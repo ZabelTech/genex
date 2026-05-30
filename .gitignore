@@ -1,0 +1,20 @@
+# Large reference / data files (exceed GitHub's 100MB limit)
+ref/
+*.fa.gz
+*.fa.gz.fai
+*.fa.gz.gzi
+*.vcf
+*.vcf.gz
+*.vcf.gz.tbi
+*.vcf.gz.csi
+*.chrmap.tsv
+
+# Logs
+*.log
+
+# Web app per-job upload/result data
+uploads/
+
+# Python virtualenv + caches
+.venv/
+__pycache__/

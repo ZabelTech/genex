@@ -1,0 +1,312 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VCF annotation</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 760px; margin: 2rem auto;
+         padding: 0 1rem; color: #1a1a1a; }
+  h1 { font-size: 1.4rem; }
+  .banner { padding: .6rem .8rem; border-radius: 6px; margin: 1rem 0; }
+  .banner.warn { background: #fff3cd; border: 1px solid #ffe08a; }
+  .banner.ok { background: #e6f4ea; border: 1px solid #b7dfc2; }
+  form { margin: 1rem 0; }
+  button { padding: .5rem 1rem; font-size: 1rem; cursor: pointer; }
+  button:disabled { cursor: default; opacity: .5; }
+
+  /* Stepper */
+  #stepper { margin: 1rem 0; border: 1px solid #e1e4e8; border-radius: 8px;
+             overflow: hidden; }
+  .step { display: flex; align-items: center; gap: .7rem; padding: .65rem .9rem;
+          border-top: 1px solid #eef0f2; }
+  .step:first-child { border-top: none; }
+  .step .icon { width: 1.3rem; text-align: center; font-size: 1.05rem;
+                flex: none; }
+  .step .label { flex: 1; }
+  .step .elapsed { color: #57606a; font-variant-numeric: tabular-nums;
+                   font-size: .9rem; }
+  .step.pending { color: #8b949e; }
+  .step.done .icon { color: #1a7f37; }
+  .step.failed .icon { color: #b42318; }
+  .step.active { background: #f6f8fa; font-weight: 600; }
+  .spinner { display: inline-block; width: .95rem; height: .95rem;
+             border: 2px solid #d0d7de; border-top-color: #0969da;
+             border-radius: 50%; animation: spin .8s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .progress-wrap { padding: 0 .9rem .7rem 3rem; margin-top: -.2rem; }
+  .progress-wrap progress { width: 100%; height: 12px; }
+  .progress-text { color: #57606a; font-size: .82rem;
+                   font-variant-numeric: tabular-nums; }
+
+  #total-elapsed { color: #57606a; font-size: .9rem; margin: .3rem 0 1rem;
+                   font-variant-numeric: tabular-nums; }
+  #message { font-size: .9rem; }
+  #message.error { color: #b42318; font-weight: 600; }
+  .downloads a { display: inline-block; margin-right: 1rem; }
+  .muted { color: #57606a; font-size: .85rem; }
+  .log-label { margin: 1rem 0 .3rem; }
+  pre { background: #0d1117; color: #d1d5da; padding: .8rem; border-radius: 6px;
+        overflow: auto; max-height: 320px; font-size: .82rem; }
+</style>
+</head>
+<body>
+<h1>VCF annotation → SQLite</h1>
+<p class="muted">Upload a DeepVariant VCF. It is PASS-filtered, normalized, and
+annotated with dbSNP rsIDs, then parsed into a downloadable SQLite database.</p>
+
+<div id="dbsnp-banner" class="banner" hidden></div>
+
+<form id="upload-form">
+  <input type="file" id="file" accept=".vcf,.vcf.gz" required>
+  <button type="submit" id="submit-btn">Upload &amp; annotate</button>
+</form>
+
+<div id="result" hidden>
+  <div id="stepper"></div>
+  <div id="total-elapsed"></div>
+  <p id="message"></p>
+  <div class="downloads" id="downloads"></div>
+  <p class="muted log-label">Pipeline log</p>
+  <pre id="log">(waiting for log…)</pre>
+  <p><button type="button" id="clean-btn">🗑 Clear jobs &amp; start new</button></p>
+</div>
+
+<script>
+const form = document.getElementById('upload-form');
+const submitBtn = document.getElementById('submit-btn');
+const resultBox = document.getElementById('result');
+const stepperEl = document.getElementById('stepper');
+const totalElapsedEl = document.getElementById('total-elapsed');
+const messageEl = document.getElementById('message');
+const downloadsEl = document.getElementById('downloads');
+const logEl = document.getElementById('log');
+
+let pollTimer = null;   // fetches /status
+let tickTimer = null;   // smooths displayed timers between polls
+let current = null;     // last /status payload
+let polledAt = 0;       // ms timestamp of last successful poll
+
+const STEP_ICONS = { done: '✓', failed: '✗', pending: '○' };
+
+function fmt(sec) {
+  if (sec == null || sec < 0) sec = 0;
+  sec = Math.round(sec);
+  const m = Math.floor(sec / 60), s = sec % 60;
+  return `${m}m${String(s).padStart(2, '0')}s`;
+}
+
+async function refreshHealth() {
+  try {
+    const r = await fetch('/health');
+    const h = await r.json();
+    const b = document.getElementById('dbsnp-banner');
+    b.hidden = false;
+    if (h.dbsnp_ready) {
+      b.className = 'banner ok';
+      b.textContent = 'dbSNP reference is ready (GRCh37/chr).';
+    } else {
+      b.className = 'banner warn';
+      b.textContent = 'dbSNP reference is NOT ready — uploads will fail the ' +
+        'preflight until the dbsnp_GRCh37_chr.vcf.gz(.tbi) cache is completed ' +
+        'offline. The app will not download it.';
+    }
+  } catch (e) { /* ignore */ }
+}
+
+function renderDownloads(job_id, downloads) {
+  downloadsEl.innerHTML = '';
+  if ((downloads || []).includes('sqlite')) {
+    const a = document.createElement('a');
+    a.href = `/download/${job_id}/sqlite`;
+    a.textContent = '⬇ Download result.sqlite';
+    downloadsEl.appendChild(a);
+  }
+  if ((downloads || []).includes('vcf')) {
+    const a = document.createElement('a');
+    a.href = `/download/${job_id}/vcf`;
+    a.textContent = '⬇ Download annotated VCF';
+    downloadsEl.appendChild(a);
+  }
+}
+
+// Re-render purely from `current`, adding a client-side time delta so the
+// active phase's elapsed / total / ETA tick smoothly between polls.
+function render() {
+  if (!current) return;
+  const running = current.state === 'queued' || current.state === 'running';
+  const delta = running ? (Date.now() - polledAt) / 1000 : 0;
+
+  const phases = current.phases || [];
+  if (phases.length === 0) {
+    // No timing (e.g. recovered-from-disk, or pre-phase queued state).
+    stepperEl.innerHTML = '';
+    totalElapsedEl.textContent = '';
+  } else {
+    stepperEl.innerHTML = '';
+    for (const p of phases) {
+      const row = document.createElement('div');
+      row.className = 'step ' + p.status;
+
+      const icon = document.createElement('span');
+      icon.className = 'icon';
+      if (p.status === 'active') icon.innerHTML = '<span class="spinner"></span>';
+      else icon.textContent = STEP_ICONS[p.status] || '○';
+      row.appendChild(icon);
+
+      const label = document.createElement('span');
+      label.className = 'label';
+      label.textContent = p.label;
+      row.appendChild(label);
+
+      const elapsed = document.createElement('span');
+      elapsed.className = 'elapsed';
+      const shown = p.elapsed + (p.status === 'active' ? delta : 0);
+      elapsed.textContent = (p.status === 'pending') ? '' : fmt(shown);
+      row.appendChild(elapsed);
+
+      stepperEl.appendChild(row);
+
+      if (p.key === 'build_db' && p.progress &&
+          (p.status === 'active' || p.status === 'done')) {
+        const wrap = document.createElement('div');
+        wrap.className = 'progress-wrap';
+        const bar = document.createElement('progress');
+        const { parsed, total, eta } = p.progress;
+        if (total) { bar.max = total; bar.value = parsed; }
+        // else: no value attr → indeterminate bar
+        wrap.appendChild(bar);
+        const txt = document.createElement('div');
+        txt.className = 'progress-text';
+        let line = total
+          ? `${parsed.toLocaleString()} / ${total.toLocaleString()} variants`
+          : `${parsed.toLocaleString()} variants`;
+        if (p.status === 'active' && eta != null) {
+          line += ` · ~${fmt(Math.max(0, eta - delta))} left`;
+        }
+        txt.textContent = line;
+        wrap.appendChild(txt);
+        // place the progress block as a full-width child after the row
+        stepperEl.appendChild(wrap);
+      }
+    }
+    const total = (current.elapsed_total || 0) + delta;
+    totalElapsedEl.textContent = 'Whole run: ' + fmt(total);
+  }
+
+  // Once the stepper is visible it conveys live status, so suppress the
+  // transient "queued"/"uploading…" line; keep the final done/error message.
+  let msg = current.message || '';
+  if (running && (current.phases || []).length > 0) msg = '';
+  messageEl.textContent = msg;
+  messageEl.className = current.state === 'error' ? 'error' : '';
+  renderDownloads(current.job_id, current.downloads);
+}
+
+async function poll(job_id) {
+  let r;
+  try {
+    r = await fetch(`/status/${job_id}`);
+  } catch (e) { return; }  // transient; try again next tick
+  if (!r.ok) {
+    current = { state: 'error', message: 'status request failed', phases: [] };
+    polledAt = Date.now(); render(); stopTimers();
+    submitBtn.disabled = false; return;
+  }
+  current = await r.json();
+  polledAt = Date.now();
+  logEl.textContent = current.log_tail || '(no log yet)';
+  render();
+  if (current.state === 'done' || current.state === 'error') {
+    stopTimers();
+    submitBtn.disabled = false;
+  }
+}
+
+function stopTimers() {
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }
+}
+
+form.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const fileInput = document.getElementById('file');
+  if (!fileInput.files.length) return;
+  submitBtn.disabled = true;
+  resultBox.hidden = false;
+  stopTimers();
+  current = { state: 'queued', message: 'uploading…', phases: [] };
+  polledAt = Date.now();
+  downloadsEl.innerHTML = '';
+  logEl.textContent = '(uploading…)';
+  render();
+
+  const fd = new FormData();
+  fd.append('file', fileInput.files[0]);
+  let res;
+  try {
+    res = await fetch('/upload', { method: 'POST', body: fd });
+  } catch (err) {
+    current = { state: 'error', message: 'upload failed: ' + err, phases: [] };
+    render(); submitBtn.disabled = false; return;
+  }
+  if (!res.ok) {
+    const detail = await res.json().catch(() => ({}));
+    current = { state: 'error', phases: [],
+                message: 'upload rejected: ' + (detail.detail || res.status) };
+    render(); submitBtn.disabled = false; return;
+  }
+  const { job_id } = await res.json();
+  poll(job_id);
+  pollTimer = setInterval(() => poll(job_id), 2000);
+  tickTimer = setInterval(render, 1000);
+});
+
+// On load, reattach to the most recent job (running or completed) if any.
+async function reattach() {
+  let r;
+  try { r = await fetch('/current'); } catch (e) { return; }
+  if (!r.ok) return;
+  const { job_id } = await r.json();
+  if (!job_id) return;
+  resultBox.hidden = false;
+  await poll(job_id);  // sets current, renders, downloads; stops timers if terminal
+  if (current && (current.state === 'queued' || current.state === 'running')) {
+    submitBtn.disabled = true;
+    stopTimers();
+    pollTimer = setInterval(() => poll(job_id), 2000);
+    tickTimer = setInterval(render, 1000);
+  }
+}
+
+// Clear all jobs (server-side delete) and reset to a fresh form.
+document.getElementById('clean-btn').addEventListener('click', async () => {
+  const btn = document.getElementById('clean-btn');
+  btn.disabled = true;
+  let r;
+  try {
+    r = await fetch('/clean', { method: 'POST' });
+  } catch (e) {
+    messageEl.textContent = 'clear failed: ' + e;
+    messageEl.className = 'error'; btn.disabled = false; return;
+  }
+  if (!r.ok) {
+    const detail = await r.json().catch(() => ({}));
+    messageEl.textContent = 'cannot clear: ' + (detail.detail || r.status);
+    messageEl.className = 'error'; btn.disabled = false; return;
+  }
+  stopTimers();
+  current = null;
+  resultBox.hidden = true;
+  downloadsEl.innerHTML = '';
+  logEl.textContent = '(waiting for log…)';
+  document.getElementById('file').value = '';
+  submitBtn.disabled = false;
+  btn.disabled = false;
+});
+
+refreshHealth();
+reattach();
+</script>
+</body>
+</html>
