@@ -18,7 +18,7 @@ set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 THREADS=$(nproc 2>/dev/null || echo 4)
 DEFAULT_REF="$SCRIPT_DIR/ref/GRCh37_chr.fa.gz"
-DEFAULT_DBSNP="$SCRIPT_DIR/dbsnp_GRCh37_chr.vcf.gz"
+DEFAULT_DBSNP="$SCRIPT_DIR/ref/dbsnp_GRCh37_chr.vcf.gz"
 
 TMPDIR=$(mktemp -d -t annotate_vcf.XXXXXX)
 trap 'rm -rf "$TMPDIR"' EXIT

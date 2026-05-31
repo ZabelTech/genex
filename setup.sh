@@ -20,9 +20,9 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 THREADS=$(nproc 2>/dev/null || echo 4)
 
 REF="$SCRIPT_DIR/ref/GRCh37_chr.fa.gz"
-DBSNP="$SCRIPT_DIR/dbsnp_GRCh37_chr.vcf.gz"
-RAW="$SCRIPT_DIR/dbsnp_GRCh37_chr.raw.vcf.gz"        # NCBI RefSeq names
-RENAMED="$SCRIPT_DIR/dbsnp_GRCh37_chr.renamed.vcf.gz" # chr-prefixed, NOT normed
+DBSNP="$SCRIPT_DIR/ref/dbsnp_GRCh37_chr.vcf.gz"
+RAW="$SCRIPT_DIR/ref/dbsnp_GRCh37_chr.raw.vcf.gz"        # NCBI RefSeq names
+RENAMED="$SCRIPT_DIR/ref/dbsnp_GRCh37_chr.renamed.vcf.gz" # chr-prefixed, NOT normed
 URL="https://ftp.ncbi.nih.gov/snp/latest_release/VCF/GCF_000001405.25.gz"
 
 for cmd in curl bcftools samtools awk; do

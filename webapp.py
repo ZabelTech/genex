@@ -107,7 +107,7 @@ def dbsnp_ready(build: str, style: str) -> bool:
     """True iff the exact cache annotate_rsids.sh needs exists and is indexed."""
     if build.startswith("UNKNOWN"):
         return False
-    db = SCRIPT_DIR / f"dbsnp_{build}_{style}.vcf.gz"
+    db = SCRIPT_DIR / "ref" / f"dbsnp_{build}_{style}.vcf.gz"
     return db.is_file() and ((db.with_suffix(db.suffix + ".tbi")).is_file()
                              or (db.with_suffix(db.suffix + ".csi")).is_file())
 
@@ -345,8 +345,8 @@ LIT_SCRIPTS = {  # phase -> script filename
 # join — instant, no NCBI, no rate limit, no cap. LitVar (build_litvar.py) is
 # text-mined; SNPedia (build_snpedia.py) is curated. Either or both are unioned
 # (deduped) by rsid_to_pmid.py; both absent falls back to the dbSNP elink path.
-LITVAR_DB = SCRIPT_DIR / "litvar_rsid2pmid.sqlite"
-SNPEDIA_DB = SCRIPT_DIR / "snpedia_rsid2pmid.sqlite"
+LITVAR_DB = SCRIPT_DIR / "data" / "litvar_rsid2pmid.sqlite"
+SNPEDIA_DB = SCRIPT_DIR / "data" / "snpedia_rsid2pmid.sqlite"
 
 
 def _run_step(job_id: str, phase: str, log_path: Path, job_dir: Path,
@@ -525,7 +525,7 @@ def run_job(job_id: str, input_path: Path) -> None:
 
         # 2. Preflight dbSNP — never trigger the 25 GB auto-download from here.
         if not dbsnp_ready(build, style):
-            db = f"dbsnp_{build}_{style}.vcf.gz"
+            db = f"ref/dbsnp_{build}_{style}.vcf.gz"
             msg = (f"dbSNP not ready for {build}/{style}: missing {db}(.tbi). "
                    "The cache is incomplete or absent; complete it offline. "
                    "The app will not download 25 GB.")

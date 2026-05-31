@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build a local rsID -> PMID index from the SNPedia mirror dump.
 
-SNPedia is a curated wiki of human variants; ref/snpedia_mirror.sql.gz is a
+SNPedia is a curated wiki of human variants; data/snpedia_mirror.sql.gz is a
 SQLite .sql dump of it, in which snpedia_variants(rsid, page_id) links each rsID
 to its wiki page and snpedia_references(page_id, pmid) lists that page's
 hand-picked citations. Joining the two gives curated rsID->PMID pairs that
@@ -16,7 +16,7 @@ which we don't need. Both tables we DO need are dumped as single-line INSERTs, s
 we stream the gz and feed sqlite only their CREATE TABLE + INSERT statements,
 never materialising the page blobs.
 
-  build_snpedia.py            # -> snpedia_rsid2pmid.sqlite from ref/snpedia_mirror.sql.gz
+  build_snpedia.py            # -> snpedia_rsid2pmid.sqlite from data/snpedia_mirror.sql.gz
   build_snpedia.py --dump path/snpedia_mirror.sql.gz -o out.sqlite
 
 Stdlib only.
@@ -33,7 +33,7 @@ import sys
 import time
 from datetime import datetime, timezone
 
-DUMP_PATH = "ref/snpedia_mirror.sql.gz"
+DUMP_PATH = "data/snpedia_mirror.sql.gz"
 WANT = ("snpedia_variants", "snpedia_references")
 RSID_RE = re.compile(r"rs?(\d+)$", re.IGNORECASE)
 PMID_RE = re.compile(r"^\d+$")

@@ -18,8 +18,9 @@ annotation pipeline scripts themselves (`annotate_vcf.sh`, `annotate_rsids.sh`,
   `_jobs_lock`). The on-disk `uploads/<job_id>/` tree is the source of truth for
   completed results; the registry is rebuilt from disk on startup (§9).
 - Paths are resolved relative to the script's own directory (`SCRIPT_DIR`), so
-  the app finds `annotate_vcf.sh`, `ref/`, and the dbSNP cache regardless of the
-  process working directory.
+  the app finds `annotate_vcf.sh`, the `ref/` reference data (genome FASTA + dbSNP
+  cache) and the `data/` rsID→PMID indexes regardless of the process working
+  directory (layout in §10).
 
 ### Configuration constants
 
@@ -119,8 +120,8 @@ teed to `run.log`, **inheriting the environment** (so `NCBI_EMAIL`/`NCBI_API_KEY
 set for the server propagate). A generous `LIT_TIMEOUT` (6 h) backstops each step.
 
 1. **pmids** — `rsid_to_pmid.py --from-sqlite result.sqlite -o pmids.tsv`. When the
-   prebuilt local indexes exist the app passes `--local-db litvar_rsid2pmid.sqlite`
-   (text-mined, build_litvar.py) and/or `--snpedia-db snpedia_rsid2pmid.sqlite`
+   prebuilt local indexes exist the app passes `--local-db data/litvar_rsid2pmid.sqlite`
+   (text-mined, build_litvar.py) and/or `--snpedia-db data/snpedia_rsid2pmid.sqlite`
    (curated, build_snpedia.py); `rsid_to_pmid.py` unions and **dedupes** them,
    tagging each PMID with the source(s) it came from (e.g. `litvar;snpedia`), so a
    PMID in both is downloaded once. With neither index it falls back to
@@ -131,8 +132,10 @@ set for the server propagate). A generous `LIT_TIMEOUT` (6 h) backstops each ste
    `fulltext/` dir is tarred to `fulltext.tgz` for download. The default backend
    (`--source s3`) downloads open-access article XML directly from the PMC Open
    Access bucket on AWS (`s3://pmc-oa-opendata`, public HTTPS, no auth, no rate
-   cap), 32 fetches in parallel — so this scales to 100k+ articles in minutes.
-   (`--source efetch` keeps the older NCBI `efetch db=pmc` path.) PMID→PMCID comes
+   cap), up to `S3_WORKERS` (default **200**) concurrent fetches — it scales to
+   whole-genome size (an actual run fetched ~104k OA articles, 0 errors, in tens
+   of minutes). (`--source efetch` keeps the older NCBI `efetch db=pmc` path.)
+   PMID→PMCID comes
    from `pubmed.sqlite` (authoritative — metadata already captured each article's
    PMC id; a row with none means it isn't in PMC), so the NCBI ID Converter is
    queried only for PMIDs metadata missed. Bucket membership is the open-access
@@ -159,8 +162,8 @@ Mirrors `annotate_rsids.sh` so the app's gate matches the script's:
 - **Chr-style:** the first standard contig id (`^(chr)?([0-9]+|X|Y|MT?)$`) →
   `chr` if it starts with `chr`, else `nochr`.
 - **`dbsnp_ready(build, style)`:** true iff
-  `SCRIPT_DIR/dbsnp_<build>_<style>.vcf.gz` exists **and** has a `.tbi` or `.csi`
-  index. An `UNKNOWN` build is never ready. This is exactly the condition the
+  `SCRIPT_DIR/ref/dbsnp_<build>_<style>.vcf.gz` exists **and** has a `.tbi` or
+  `.csi` index. An `UNKNOWN` build is never ready. This matches the condition the
   bash script uses to decide whether it would otherwise download dbSNP.
 
 > Note: this detection logic is duplicated between Python and the bash script and
@@ -313,6 +316,17 @@ uploads/<job_id>/
 The literature files are present only when those steps ran and produced output.
 `annotate_vcf.sh` keeps its PASS+norm intermediate in its own tmpdir, so no
 intermediate is ever left in the job dir to clean up.
+
+Repo-level data the app reads at fixed paths (both gitignored, regenerable):
+
+```
+ref/    GRCh37_chr.fa.gz(+.fai/.gzi)        # reference genome (prepare_reference.sh)
+        dbsnp_GRCh37_chr.vcf.gz(+.tbi)      # dbSNP cache (setup.sh)
+data/   litvar_rsid2pmid.sqlite             # text-mined rsID→PMID index (build_litvar.py)
+        snpedia_rsid2pmid.sqlite            # curated rsID→PMID index (build_snpedia.py)
+        snpedia_mirror.sql.gz               # SNPedia source dump (build_snpedia.py input)
+```
+
 
 ## 11. Safety properties
 
