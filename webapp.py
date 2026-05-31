@@ -18,7 +18,6 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-import tarfile
 import tempfile
 import threading
 import time
@@ -381,13 +380,29 @@ def _safe_step(job_id: str, phase: str, log_path: Path, job_dir: Path,
 
 
 def _make_tgz(src_dir: Path, dest: Path, log) -> None:
+    """Tar+gzip src_dir/ into dest using `gzip -1` in a dedicated process.
+
+    The full-text bundle is a regenerable convenience artifact, not archival, and
+    can hold 100k+ files / tens of GB. Gzipping that in-process at the default
+    level 9 is pathologically slow (CPU- and GIL-bound — observed ~70 KB/s);
+    `gzip -1` in a subprocess runs off the GIL at ~15 MB/s (~200x). `tar -C parent
+    name` preserves the same `<dir>/...` layout the previous tarfile call produced.
+    Writes to a .tmp and renames on success, so an interrupted run never leaves a
+    partial .tgz that the (existence-based) download endpoint would serve as
+    complete."""
     if not src_dir.is_dir():
         return
+    tmp = dest.with_name(dest.name + ".tmp")
     try:
-        with tarfile.open(dest, "w:gz") as tar:
-            tar.add(str(src_dir), arcname=src_dir.name)
-    except Exception as e:  # noqa: BLE001
-        log(f"failed to build {dest.name}: {e}")
+        subprocess.run(
+            ["tar", "-C", str(src_dir.parent), "--use-compress-program", "gzip -1",
+             "-cf", str(tmp), src_dir.name],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        tmp.replace(dest)
+    except Exception as e:  # noqa: BLE001 — best-effort bundle; record and move on
+        tmp.unlink(missing_ok=True)
+        detail = getattr(e, "stderr", "") or str(e)
+        log(f"failed to build {dest.name}: {str(detail).strip()[:300]}")
 
 
 def _count_ro(db: Path, sql: str) -> int | None:
