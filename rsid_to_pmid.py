@@ -2,14 +2,21 @@
 """Look up PubMed IDs (PMIDs) for a list of dbSNP rsIDs.
 
 Reads rsIDs from stdin (one per line) or from a result.sqlite produced by the
-annotation app (--from-sqlite), then for each rsID collects PMIDs from two NCBI
-sources, labelling where each came from:
+annotation app (--from-sqlite), then for each rsID collects PMIDs, labelling
+where each came from:
 
-  dbsnp  — curated citations, via E-utilities elink (dbfrom=snp, db=pubmed)
-  litvar — text-mined mentions, via the LitVar2 API
+  dbsnp   — curated citations, via E-utilities elink (dbfrom=snp, db=pubmed)
+  litvar  — text-mined mentions, via the LitVar2 API
+  snpedia — curated wiki citations, via a local join (--snpedia-db)
 
-Output is TSV: rsid<TAB>pmid<TAB>source, one row per (rsid, pmid). rsIDs with no
-PMIDs appear once with empty pmid/source. Stdlib only.
+NCBI queries use dbsnp and/or litvar (--source). For whole-genome scale, prefer
+the local indexes instead: --local-db (LitVar, build_litvar.py) and/or
+--snpedia-db (SNPedia, build_snpedia.py) resolve by local join — instant, no
+network, no cap — and can be combined.
+
+Output is TSV: rsid<TAB>pmid<TAB>source, one row per (rsid, pmid); a PMID found by
+several sources is emitted once with the sources ';'-joined. rsIDs with no PMIDs
+appear once with empty pmid/source. Stdlib only.
 
 NCBI etiquette: set NCBI_EMAIL and (optionally) NCBI_API_KEY in the environment,
 or pass --email / --api-key, to identify yourself and raise the rate limit.
@@ -30,9 +37,14 @@ import ncbi_eutils as ncbi
 LITVAR = "https://www.ncbi.nlm.nih.gov/research/litvar2-api"
 USER_AGENT = "rsid_to_pmid/1.0 (+https://github.com/; stdlib urllib)"
 
-# rsIDs per elink request. Kept modest because ids go in the GET query string
-# (~12 chars each); for much larger batches NCBI recommends POST instead.
-ELINK_BATCH = 200
+# rsIDs per elink request. Kept SMALL on purpose: a snp->pubmed elink for many
+# heavily-cited SNPs returns a very large link set, so big batches make NCBI drop
+# the connection mid-response (IncompleteRead) and trip rate limits faster. A
+# failed chunk is bisected (see query_dbsnp), so this is just the starting size.
+ELINK_BATCH = 20
+# Give up after this many consecutive single-rsID elink failures — at that point
+# NCBI is almost certainly blocking us and bisecting further only makes it worse.
+ELINK_ABORT_AFTER = 8
 LITVAR_INTERVAL = 0.34     # LitVar2 ~3 req/s
 RSID_RE = re.compile(r"^rs(\d+)$", re.IGNORECASE)
 SPLIT_RE = re.compile(r"[;,\s]+")
@@ -84,38 +96,96 @@ def normalize(raw_tokens: list[str]) -> tuple[list[str], int]:
 
 
 # ─── dbSNP citations via elink ────────────────────────────────────────────
+def _fetch_elink_batch(nums: list[str], params: dict[str, str], min_interval: float,
+                       num_to_rsid: dict[str, str],
+                       results: dict[str, set[str]]) -> bool:
+    """Fetch one elink batch (numeric SNP ids), populating results. Returns True
+    on success (response parsed) or False if the request failed after retries."""
+    query = ([("dbfrom", "snp"), ("db", "pubmed"), ("retmode", "json")]
+             + [("id", n) for n in nums] + list(params.items()))
+    url = f"{ncbi.EUTILS}/elink.fcgi?" + urllib.parse.urlencode(query)
+    try:
+        data = ncbi.get_json(url, user_agent=USER_AGENT, min_interval=min_interval)
+    except Exception:  # noqa: BLE001 — caller decides whether to bisect/abort
+        return False
+    for linkset in data.get("linksets", []):
+        ls_ids = linkset.get("ids") or []
+        if not ls_ids:
+            continue
+        rsid = num_to_rsid.get(str(ls_ids[0]))
+        if rsid is None:
+            continue
+        for ldb in linkset.get("linksetdbs", []):
+            if str(ldb.get("linkname", "")).startswith("snp_pubmed"):
+                for pmid in ldb.get("links", []):
+                    results[rsid].add(str(pmid))
+    return True
+
+
 def query_dbsnp(rsids: list[str], params: dict[str, str], min_interval: float,
                 results: dict[str, set[str]]) -> list[str]:
     """Populate results[rsid] with PMIDs from elink (snp -> pubmed).
 
-    Returns rsIDs whose batch failed entirely (after retries)."""
-    failed: list[str] = []
+    rsIDs are fetched in chunks of ELINK_BATCH. A chunk that fails after the HTTP
+    layer's retries is **bisected** and re-fetched recursively, so one oversized
+    or flaky response can't drop a whole batch — only an rsID that fails on its
+    own counts as failed. A circuit breaker aborts the rest after
+    ELINK_ABORT_AFTER consecutive single-rsID failures (NCBI is likely blocking;
+    bisecting further would only hammer it). Returns the rsIDs not covered by any
+    successful response."""
     num_to_rsid = {rsid[2:]: rsid for rsid in rsids}
+    done: set[str] = set()
+    state = {"consec": 0, "aborted": False}
+
+    def fetch(nums: list[str]) -> None:
+        if state["aborted"] or not nums:
+            return
+        if _fetch_elink_batch(nums, params, min_interval, num_to_rsid, results):
+            done.update(num_to_rsid[n] for n in nums)
+            state["consec"] = 0
+            return
+        if len(nums) == 1:
+            print(f"WARNING: elink failed for {num_to_rsid[nums[0]]} (after retries)",
+                  file=sys.stderr)
+            state["consec"] += 1
+            if state["consec"] >= ELINK_ABORT_AFTER:
+                state["aborted"] = True
+                print("WARNING: too many consecutive elink failures — aborting "
+                      "dbSNP lookups (NCBI may be rate-limiting/blocking this IP)",
+                      file=sys.stderr)
+            return
+        mid = len(nums) // 2
+        print(f"WARNING: elink batch of {len(nums)} failed; bisecting",
+              file=sys.stderr)
+        fetch(nums[:mid])
+        fetch(nums[mid:])
+
     nums = list(num_to_rsid)
     for i in range(0, len(nums), ELINK_BATCH):
-        batch = nums[i:i + ELINK_BATCH]
-        query = ([("dbfrom", "snp"), ("db", "pubmed"), ("retmode", "json")]
-                 + [("id", n) for n in batch] + list(params.items()))
-        url = f"{ncbi.EUTILS}/elink.fcgi?" + urllib.parse.urlencode(query)
-        try:
-            data = ncbi.get_json(url, user_agent=USER_AGENT, min_interval=min_interval)
-        except Exception as e:  # noqa: BLE001 — degrade this batch, keep going
-            print(f"WARNING: elink batch failed ({len(batch)} rsIDs): {e}",
-                  file=sys.stderr)
-            failed.extend(num_to_rsid[n] for n in batch)
-            continue
-        for linkset in data.get("linksets", []):
-            ls_ids = linkset.get("ids") or []
-            if not ls_ids:
-                continue
-            rsid = num_to_rsid.get(str(ls_ids[0]))
-            if rsid is None:
-                continue
-            for ldb in linkset.get("linksetdbs", []):
-                if str(ldb.get("linkname", "")).startswith("snp_pubmed"):
-                    for pmid in ldb.get("links", []):
-                        results[rsid].add(str(pmid))
-    return failed
+        if state["aborted"]:
+            break
+        fetch(nums[i:i + ELINK_BATCH])
+    return [rsid for rsid in rsids if rsid not in done]
+
+
+# ─── Local rsID -> PMID join (prebuilt index) ─────────────────────────────
+def query_local(rsids: list[str], db_path: str) -> dict[str, set[str]]:
+    """Resolve rsID -> {PMID} from a prebuilt rsid2pmid SQLite (build_litvar.py
+    or build_snpedia.py — both share the rsid2pmid(rsid,pmid) schema). Pure local
+    join — no network, so it scales to whole-genome rsID counts."""
+    out: dict[str, set[str]] = {rsid: set() for rsid in rsids}
+    conn = sqlite3.connect(f"file:{urllib.parse.quote(db_path)}?mode=ro", uri=True)
+    try:
+        cur = conn.cursor()
+        for i in range(0, len(rsids), 900):  # stay under SQLite's variable limit
+            chunk = rsids[i:i + 900]
+            ph = ",".join("?" * len(chunk))
+            for rsid, pmid in cur.execute(
+                    f"SELECT rsid, pmid FROM rsid2pmid WHERE rsid IN ({ph})", chunk):
+                out[rsid].add(str(pmid))
+    finally:
+        conn.close()
+    return out
 
 
 # ─── LitVar2 text-mined PMIDs ─────────────────────────────────────────────
@@ -165,25 +235,32 @@ def run(rsids: list[str], sources: set[str], params: dict[str, str],
     return dbsnp, litvar, dbsnp_failed, litvar_failed
 
 
-def write_tsv(out, rsids: list[str], dbsnp: dict[str, set[str]],
-              litvar: dict[str, set[str]]) -> tuple[int, int, int]:
-    """Write rsid/pmid/source rows. Returns (pmid_rows, dbsnp_total, litvar_total)."""
+def write_tsv(out, rsids: list[str],
+              hits_by_source: dict[str, dict[str, set[str]]]
+              ) -> tuple[int, dict[str, int]]:
+    """Write rsid/pmid/source rows from an ordered {source: {rsid: {pmid}}} map.
+
+    One row per (rsid, pmid); a PMID found by several sources is emitted once
+    with the sources ';'-joined (e.g. `litvar;snpedia`) — so the union is
+    deduplicated here, not downstream. rsIDs with no PMID get one empty row.
+    Returns (pmid_rows, {source: total_links})."""
     out.write("rsid\tpmid\tsource\n")
-    pmid_rows = dbsnp_total = litvar_total = 0
+    sources = list(hits_by_source)
+    totals = {s: 0 for s in sources}
+    pmid_rows = 0
     for rsid in rsids:
-        dh, lh = dbsnp.get(rsid, set()), litvar.get(rsid, set())
-        dbsnp_total += len(dh)
-        litvar_total += len(lh)
-        all_pmids = dh | lh
+        per = {s: hits_by_source[s].get(rsid, set()) for s in sources}
+        for s in sources:
+            totals[s] += len(per[s])
+        all_pmids: set[str] = set().union(*per.values()) if per else set()
         if not all_pmids:
             out.write(f"{rsid}\t\t\n")
             continue
         for pmid in sorted(all_pmids, key=int):
-            src = ";".join(s for s, hit in (("dbsnp", pmid in dh),
-                                            ("litvar", pmid in lh)) if hit)
+            src = ";".join(s for s in sources if pmid in per[s])
             out.write(f"{rsid}\t{pmid}\t{src}\n")
             pmid_rows += 1
-    return pmid_rows, dbsnp_total, litvar_total
+    return pmid_rows, totals
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -194,6 +271,14 @@ def main(argv: list[str] | None = None) -> int:
                          "instead of stdin")
     ap.add_argument("--source", choices=("dbsnp", "litvar", "both"), default="both",
                     help="which source(s) to query (default: both)")
+    ap.add_argument("--local-db", metavar="PATH",
+                    help="resolve rsID->PMID by a LOCAL join against a prebuilt "
+                         "LitVar index (build_litvar.py) instead of querying NCBI — "
+                         "instant, no rate limit, no cap. Bypasses --source.")
+    ap.add_argument("--snpedia-db", metavar="PATH",
+                    help="also union in curated PMIDs from a prebuilt SNPedia index "
+                         "(build_snpedia.py), local join. Combinable with --local-db; "
+                         "either local source bypasses --source/NCBI.")
     ap.add_argument("--email", default=os.environ.get("NCBI_EMAIL"),
                     help="contact email for NCBI E-utilities (or $NCBI_EMAIL)")
     ap.add_argument("--api-key", default=os.environ.get("NCBI_API_KEY"),
@@ -215,6 +300,27 @@ def main(argv: list[str] | None = None) -> int:
               f"({skipped} unparseable token(s)).", file=sys.stderr)
         return 2
 
+    # Local-join mode: resolve against prebuilt index(es), no NCBI calls. LitVar
+    # (text-mined) and SNPedia (curated) can be combined; write_tsv unions and
+    # dedups them, tagging each PMID with the source(s) it came from.
+    if args.local_db or args.snpedia_db:
+        hits: dict[str, dict[str, set[str]]] = {}
+        if args.local_db:
+            hits["litvar"] = query_local(rsids, args.local_db)
+        if args.snpedia_db:
+            hits["snpedia"] = query_local(rsids, args.snpedia_db)
+        out_fh = open(args.output, "w") if args.output else sys.stdout
+        try:
+            rows, totals = write_tsv(out_fh, rsids, hits)
+        finally:
+            if args.output:
+                out_fh.close()
+        with_hits = sum(1 for r in rsids if any(h.get(r) for h in hits.values()))
+        tot_str = ", ".join(f"{s} links={n}" for s, n in totals.items())
+        print(f"Done (local): {rows} pmid row(s) across {with_hits}/{len(rsids)} "
+              f"rsID(s) ({tot_str}) — no NCBI calls.", file=sys.stderr)
+        return 0
+
     sources = {"dbsnp", "litvar"} if args.source == "both" else {args.source}
 
     params = ncbi.etiquette_params("rsid_to_pmid", args.email, args.api_key)
@@ -230,11 +336,13 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     # Write output.
+    hits = {"dbsnp": dbsnp, "litvar": litvar}
     if args.output:
         with open(args.output, "w") as fh:
-            rows, d_tot, l_tot = write_tsv(fh, rsids, dbsnp, litvar)
+            rows, totals = write_tsv(fh, rsids, hits)
     else:
-        rows, d_tot, l_tot = write_tsv(sys.stdout, rsids, dbsnp, litvar)
+        rows, totals = write_tsv(sys.stdout, rsids, hits)
+    d_tot, l_tot = totals["dbsnp"], totals["litvar"]
 
     # An rsID "fully failed" only if every *selected* source failed for it — a
     # single-source outage (e.g. LitVar down while dbSNP succeeds) is not fatal.

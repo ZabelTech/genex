@@ -2,14 +2,16 @@
 """Shared NCBI E-utilities HTTP scaffolding for the pipeline scripts
 (rsid_to_pmid.py, pmid_metadata.py, pmc_fulltext.py): per-host rate limiting,
 bounded retries with backoff, and request-parameter helpers honoring NCBI
-etiquette. Stdlib only.
-
-Single-threaded use is assumed (the throttle state is a plain module dict).
+etiquette. Stdlib only. The throttle is thread-safe, so concurrent workers share
+one global rate cap (used by pmid_metadata.py's parallel efetch).
 """
 
 from __future__ import annotations
 
+import http.client
 import json
+import os
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -18,18 +20,49 @@ import urllib.request
 EUTILS = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
 RETRIES = 4  # attempts per HTTP call before giving up
 
-# Per-host last-call timestamps for rate limiting.
+
+def load_env(path: str) -> None:
+    """Load KEY=VALUE lines from a .env file into the process environment, if the
+    file exists. Existing real env vars are NOT overridden (so an explicit
+    NCBI_API_KEY=... on the command line still wins). Best-effort: missing file
+    or malformed lines are ignored."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, val = line.partition("=")
+                key = key.strip()
+                val = val.strip().strip('"').strip("'")
+                if key:
+                    os.environ.setdefault(key, val)
+    except OSError:
+        pass
+
+
+# Auto-load a .env sitting next to this module so the standalone scripts pick up
+# NCBI_EMAIL/NCBI_API_KEY without extra flags.
+load_env(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+
+# Per-host next-allowed-call timestamps for rate limiting. Thread-safe so
+# concurrent workers (e.g. parallel efetch) still respect one global ≤N/s cap.
 _last_call: dict[str, float] = {}
+_throttle_lock = threading.Lock()
 
 
 def _throttle(host: str, min_interval: float) -> None:
-    """Sleep so calls to `host` are spaced at least min_interval apart."""
-    prev = _last_call.get(host)
-    if prev is not None:
-        wait = min_interval - (time.monotonic() - prev)
-        if wait > 0:
-            time.sleep(wait)
-    _last_call[host] = time.monotonic()
+    """Block so calls to `host` start at least min_interval apart — globally,
+    across threads. Each caller reserves the next time slot under the lock, then
+    sleeps OUTSIDE the lock so workers overlap (aggregate rate = 1/min_interval,
+    not serialized)."""
+    now = time.monotonic()
+    with _throttle_lock:
+        prev = _last_call.get(host, 0.0)
+        start = max(now, prev + min_interval)  # reserve a distinct, spaced slot
+        _last_call[host] = start
+    if start > now:
+        time.sleep(start - now)
 
 
 def request(url: str, *, user_agent: str, min_interval: float,
@@ -59,7 +92,11 @@ def request(url: str, *, user_agent: str, min_interval: float,
             last_err = e
             if e.code != 429 and e.code < 500:
                 raise  # 400/404 etc. — not transient
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+        except (urllib.error.URLError, TimeoutError, ConnectionError,
+                http.client.HTTPException) as e:
+            # http.client.HTTPException covers IncompleteRead / BadStatusLine /
+            # RemoteDisconnected etc. — transient mid-response failures NCBI emits
+            # under load. (HTTPError above is urllib's, a different hierarchy.)
             last_err = e
         if attempt < RETRIES - 1:
             time.sleep(2 ** attempt)  # 1s, 2s, 4s

@@ -22,6 +22,7 @@ import re
 import sqlite3
 import sys
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
 import ncbi_eutils as ncbi
@@ -30,6 +31,7 @@ USER_AGENT = "pmid_metadata/1.0 (+https://github.com/; stdlib urllib)"
 
 EFETCH_BATCH = 200         # PMIDs per efetch POST
 PMID_RE = re.compile(r"^\d+$")
+RSID_RE = re.compile(r"^rs\d+$", re.IGNORECASE)
 TSV_HEADER = "rsid\tpmid\tsource"
 
 
@@ -62,7 +64,13 @@ def extract_pmids(lines: list[str]) -> tuple[list[str], int]:
             continue  # no-hit TSV row (empty pmid) — not an error
         if not PMID_RE.match(tok):
             skipped += 1
-            print(f"WARNING: skipping non-PMID token: {tok!r}", file=sys.stderr)
+            if RSID_RE.match(tok):
+                # No-hit TSV row "rsid<TAB><TAB>" whose empty pmid/source columns
+                # were dropped by the strip() above, leaving just the rsid.
+                # Expected (that rsid has no publications), not malformed input.
+                print(f"NOTE: {tok} has no PMID", file=sys.stderr)
+            else:
+                print(f"WARNING: skipping non-PMID token: {tok!r}", file=sys.stderr)
             continue
         if tok not in seen:
             seen.add(tok)
@@ -258,6 +266,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="contact email for NCBI E-utilities (or $NCBI_EMAIL)")
     ap.add_argument("--api-key", default=os.environ.get("NCBI_API_KEY"),
                     help="NCBI API key for a higher rate limit (or $NCBI_API_KEY)")
+    ap.add_argument("--workers", type=int, default=6,
+                    help="concurrent efetch batches (default 6). The shared "
+                         "throttle still caps the aggregate at NCBI's rate limit.")
     args = ap.parse_args(argv)
 
     try:
@@ -285,26 +296,35 @@ def main(argv: list[str] | None = None) -> int:
 
         fetched: set[str] = set()
         failed_batches = 0
-        n_batches = (len(pmids) + EFETCH_BATCH - 1) // EFETCH_BATCH
-        for i in range(0, len(pmids), EFETCH_BATCH):
-            batch = pmids[i:i + EFETCH_BATCH]
-            # Fetch + write + commit per batch: bounds the open transaction (a
-            # run can be thousands of multi-KB records) and makes progress
-            # durable. fetch or write failure rolls back just this batch.
-            try:
-                records = fetch_batch(batch, params, interval)
-                for rec in records:
-                    upsert(conn, rec, now)
-                conn.commit()
-            except Exception as e:  # noqa: BLE001 — degrade this batch, keep going
-                conn.rollback()
-                failed_batches += 1
-                print(f"WARNING: efetch batch failed ({len(batch)} PMIDs): {e}",
-                      file=sys.stderr)
-                continue
-            fetched.update(rec["pmid"] for rec in records)
-            print(f"  batch {i // EFETCH_BATCH + 1}/{n_batches}: "
-                  f"{len(records)} record(s)", file=sys.stderr)
+        batches = [pmids[i:i + EFETCH_BATCH]
+                   for i in range(0, len(pmids), EFETCH_BATCH)]
+        n_batches = len(batches)
+        # Fetch batches concurrently (I/O-bound); the thread-safe throttle keeps
+        # the aggregate request rate under NCBI's cap. Only this main thread
+        # writes to SQLite (single writer) — workers just fetch + parse. Each
+        # batch is committed on arrival, so a failure rolls back only that batch.
+        done_n = 0
+        with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+            futs = {pool.submit(fetch_batch, b, params, interval): b
+                    for b in batches}
+            for fut in as_completed(futs):
+                batch = futs[fut]
+                done_n += 1
+                try:
+                    records = fut.result()
+                    for rec in records:
+                        upsert(conn, rec, now)
+                    conn.commit()
+                except Exception as e:  # noqa: BLE001 — degrade this batch, keep going
+                    conn.rollback()
+                    failed_batches += 1
+                    print(f"WARNING: efetch batch failed ({len(batch)} PMIDs): {e}",
+                          file=sys.stderr)
+                    continue
+                fetched.update(rec["pmid"] for rec in records)
+                if done_n % 20 == 0 or done_n == n_batches:
+                    print(f"  {done_n}/{n_batches} batches, {len(fetched)} records",
+                          file=sys.stderr)
 
         missing = [p for p in pmids if p not in fetched]
         conn.executemany("INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)", [

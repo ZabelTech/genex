@@ -8,8 +8,10 @@ Scope is the UI; the annotation pipeline itself is out of scope.
 
 A single-page, single-user local web app. The user uploads a VCF file; it is
 PASS-filtered, normalized, and annotated with dbSNP rsIDs by a background job,
-then parsed into a per-upload SQLite database. The page shows live progress
-while the job runs and offers the SQLite database and the annotated VCF for
+then parsed into a per-upload SQLite database. The job then continues
+automatically into a **literature pipeline** — rsIDs → PubMed IDs → PubMed
+metadata → open-access full-text papers (best-effort; see §5.1/§8). The page
+shows live progress while the job runs and offers the resulting files for
 download when it finishes.
 
 There is no authentication, no client-side routing, and no build step — the page
@@ -91,41 +93,54 @@ Upload rejections surface in the message line (no stepper):
 {
   "job_id": "...",
   "state": "queued|running|done|error",
-  "phase": "preparing|normalize|annotate|build_db|done",
+  "phase": "preparing|normalize|annotate|build_db|pmids|metadata|fulltext|done",
   "message": "string",
   "phases": [ {phase row}, ... ],
   "elapsed_total": 55.4,            // seconds, or null if no timing
   "log_tail": "string",
-  "downloads": ["sqlite","vcf"]      // only when done
+  // only when done; any subset of the five keys, by which files exist:
+  "downloads": ["sqlite","vcf","pmids","pubmed","fulltext"]
 }
 ```
 
 ### 5.1 Phase stepper
 
-Three canonical work phases are shown as rows, always in this order:
+Six canonical work phases are shown as rows, always in this order:
 
-| key         | label          |
-|-------------|----------------|
-| `normalize` | Normalize      |
-| `annotate`  | Annotate rsIDs |
-| `build_db`  | Build database |
+| key         | label          | group        |
+|-------------|----------------|--------------|
+| `normalize` | Normalize      | annotation   |
+| `annotate`  | Annotate rsIDs | annotation   |
+| `build_db`  | Build database | annotation   |
+| `pmids`     | Find PubMed IDs| literature   |
+| `metadata`  | PubMed metadata| literature   |
+| `fulltext`  | Full text      | literature   |
 
-(The brief `preparing` step — input validation + dbSNP preflight — and the
-terminal `done` state are not stepper rows.)
+The first three produce the annotation result; the last three are the
+**best-effort** literature pipeline. Because the annotation result is already
+saved before they run, a literature step that fails (or is skipped) shows on its
+own row without failing the whole job — the job still ends `done`. (The brief
+`preparing` step — input validation + dbSNP preflight — and the terminal `done`
+state are not stepper rows.)
 
 Each phase row carries a `status` and `elapsed` (seconds) and renders:
 
 - **icon** by status: `done` → green `✓`; `active` → animated spinner;
-  `pending` → grey `○`; `failed` → red `✗`.
+  `pending` → grey `○`; `failed` → red `✗`; `skipped` → grey `–` (e.g. a
+  literature step not run because there were no rsIDs/PMIDs, or an upstream step
+  failed). `pending`/`skipped` rows show no elapsed time.
 - **label**.
 - **elapsed**, right-aligned, formatted `<m>m<ss>s` (e.g. `1m05s`) — blank for
   `pending` rows.
 
 The `active` row is bold with a highlighted background. Status is derived
-server-side from recorded phase-transition timestamps: a phase is `done` once a
-later phase has started (or the job completed), `active` while it is the current
-phase of a running job, `failed` if it was the current phase when the job
-errored, else `pending`.
+server-side (see backend spec §7): an **explicit recorded outcome wins** —
+each literature step stores its own `done`/`failed`/`skipped` when it finishes,
+which is how a literature row shows `skipped` or `failed` while the job overall
+still ends `done`. A phase with no recorded outcome falls back to positional
+inference from phase-transition timestamps: `done` once a later phase has started
+(or the job completed), `active` while it is the current phase of a running job,
+`failed` if it was the current phase when the job errored, else `pending`.
 
 ### 5.2 Build-database progress bar + ETA
 
@@ -157,18 +172,23 @@ or the brief pre-phase moment), the stepper and total-elapsed line are omitted.
 
 ## 6. Downloads
 
-When `state == "done"`, `downloads` lists the available artifacts and the UI
-renders links:
+When `state == "done"`, `downloads` lists the artifacts that exist on disk and the
+UI renders a link per key via `GET /download/{job_id}/{key}`:
 
-- `sqlite` → `GET /download/{job_id}/sqlite` — "⬇ Download result.sqlite".
-- `vcf` → `GET /download/{job_id}/vcf` — "⬇ Download annotated VCF".
+| key | label | file (named `<stem>.…`) |
+|-----|-------|-------------------------|
+| `sqlite`   | ⬇ result.sqlite (variants)     | `.sqlite` |
+| `vcf`      | ⬇ annotated VCF                | `.rsid.vcf.gz` |
+| `pmids`    | ⬇ PMIDs (TSV)                  | `.pmids.tsv` |
+| `pubmed`   | ⬇ PubMed metadata (SQLite)     | `.pubmed.sqlite` |
+| `fulltext` | ⬇ full-text papers (.tgz)      | `.fulltext.tgz` |
 
-Both are served as file attachments named after the original upload
-(`<stem>.sqlite`, `<stem>.rsid.vcf.gz`).
-
-Download links never appear before the job is done, and the download endpoints
-themselves reject pre-completion requests with `404` — outputs are written
-incrementally during the run, so partial files are never exposed.
+All are served as file attachments named after the original upload. Which links
+appear depends on which steps produced output (e.g. no `pmids`/`pubmed`/`fulltext`
+when the literature pipeline was skipped). Download links never appear before the
+job is done, and the endpoint rejects pre-completion or unknown-key requests with
+`404` — outputs are written incrementally during the run, so partial files are
+never exposed.
 
 ## 7. Messages
 

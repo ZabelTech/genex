@@ -18,3 +18,18 @@ uploads/
 # Python virtualenv + caches
 .venv/
 __pycache__/
+
+# Local secrets (NCBI_API_KEY etc.)
+.env
+
+# LitVar bulk dump + prebuilt rsID->PMID index (large, regenerable via build_litvar.py)
+litvar2_variants.json.gz
+litvar_rsid2pmid.sqlite
+
+# Prebuilt SNPedia rsID->PMID index (regenerable via build_snpedia.py from ref/)
+snpedia_rsid2pmid.sqlite
+
+# Whole-genome scratch outputs from running the literature scripts at the repo
+# root (per-job copies live under uploads/, already ignored). Large + regenerable.
+pmids_all.tsv
+pubmed_all.sqlite

@@ -28,9 +28,10 @@ annotation pipeline scripts themselves (`annotate_vcf.sh`, `annotate_rsids.sh`,
 | `MAX_UPLOAD_BYTES` | 500 MB | Hard upload size cap |
 | `CHUNK` | 1 MB | Upload streaming chunk size |
 | `PIPELINE_TIMEOUT` | 2 h | Watchdog kill ceiling for the pipeline subprocess |
+| `LIT_TIMEOUT` | 6 h | Backstop per literature step (`_run_step`, §4.1) |
 | `LOG_TAIL_LINES` | 50 | Lines returned in `/status` `log_tail` |
 | `INSERT_BATCH` | 5000 | SQLite insert batch size |
-| `WORK_PHASES` | normalize, annotate, build_db | Canonical phase keys/labels |
+| `WORK_PHASES` | normalize, annotate, build_db, pmids, metadata, fulltext | Canonical phase keys/labels |
 
 ## 2. HTTP endpoints
 
@@ -40,8 +41,7 @@ annotation pipeline scripts themselves (`annotate_vcf.sh`, `annotate_rsids.sh`,
 | `GET /health` | dbSNP readiness for the default build | 200 `{ok, dbsnp_ready}` | — |
 | `POST /upload` | Accept a VCF, start a job | 202 `{job_id}` | 400 empty/no file; 413 over cap |
 | `GET /status/{job_id}` | Poll job progress | 200 status JSON (§7) | 404 unknown job |
-| `GET /download/{job_id}/sqlite` | Download `result.sqlite` | 200 file | 404 if not done / missing |
-| `GET /download/{job_id}/vcf` | Download annotated VCF | 200 file | 404 if not done / missing |
+| `GET /download/{job_id}/{artifact}` | Download an artifact (§8) | 200 file | 404 unknown key / not done / missing |
 | `GET /current` | Newest job id, for reattach-on-load (§8.1) | 200 `{job_id}` | — |
 | `POST /clean` | Delete all jobs (uploads + registry) (§8.1) | 200 `{ok, removed}` | 409 if a job is running |
 
@@ -67,9 +67,10 @@ annotation pipeline scripts themselves (`annotate_vcf.sh`, `annotate_rsids.sh`,
 ## 4. Job lifecycle (`run_job`, on the worker thread)
 
 States: `queued` → `running` → (`done` | `error`). Phase progresses through
-`preparing` → `normalize` → `annotate` → `build_db` → `done`. The worker body is
-wrapped so any exception ends the job in `error` (never stuck `running`), logging
-the reason to `run.log`.
+`preparing` → `normalize` → `annotate` → `build_db` → `pmids` → `metadata` →
+`fulltext` → `done` (the last three are the best-effort literature pipeline,
+§4.1). The worker body is wrapped so any exception ends the job in `error` (never
+stuck `running`), logging the reason to `run.log`.
 
 1. Mark `running`, phase `preparing`, record `started`.
 2. **Validate + detect:** read the VCF header via `bcftools view -h`
@@ -103,8 +104,51 @@ the reason to `run.log`.
 8. **(No cleanup needed):** `annotate_vcf.sh` keeps its PASS+norm intermediate in
    its own tmpdir, so the job dir already holds only the input, the annotated
    `input.rsid.vcf.gz(+.tbi)`, `result.sqlite`, and `run.log`.
-9. Finish: `done` with a summary message (incl. the exit-2 warning if any),
-   recording `ended_at`.
+9. **Literature pipeline** (`_run_literature`, §4.1) — best-effort; runs the three
+   scripts, recording each phase's outcome.
+10. Finish: `done` with a summary message (annotation counts + literature counts,
+    incl. the exit-2 warning if any), recording `ended_at`. The job is `done`
+    **regardless of literature outcomes** — only an annotation failure (steps
+    1–7) ends it in `error`.
+
+### 4.1 Literature pipeline (best-effort, always-on)
+
+After `build_db`, the worker runs the three CLI scripts in order via
+`_run_step` — `[sys.executable, SCRIPT_DIR/<script>, …]`, cwd = job dir, output
+teed to `run.log`, **inheriting the environment** (so `NCBI_EMAIL`/`NCBI_API_KEY`
+set for the server propagate). A generous `LIT_TIMEOUT` (6 h) backstops each step.
+
+1. **pmids** — `rsid_to_pmid.py --from-sqlite result.sqlite -o pmids.tsv`. When the
+   prebuilt local indexes exist the app passes `--local-db litvar_rsid2pmid.sqlite`
+   (text-mined, build_litvar.py) and/or `--snpedia-db snpedia_rsid2pmid.sqlite`
+   (curated, build_snpedia.py); `rsid_to_pmid.py` unions and **dedupes** them,
+   tagging each PMID with the source(s) it came from (e.g. `litvar;snpedia`), so a
+   PMID in both is downloaded once. With neither index it falls back to
+   `--source dbsnp` (elink, rate-limited).
+2. **metadata** — `pmid_metadata.py pmids.tsv -o pubmed.sqlite`
+3. **fulltext** — `pmc_fulltext.py pmids.tsv --outdir fulltext` (plus
+   `--from-sqlite pubmed.sqlite` when metadata produced it); on success the
+   `fulltext/` dir is tarred to `fulltext.tgz` for download. The default backend
+   (`--source s3`) downloads open-access article XML directly from the PMC Open
+   Access bucket on AWS (`s3://pmc-oa-opendata`, public HTTPS, no auth, no rate
+   cap), 32 fetches in parallel — so this scales to 100k+ articles in minutes.
+   (`--source efetch` keeps the older NCBI `efetch db=pmc` path.) PMID→PMCID comes
+   from `pubmed.sqlite` (authoritative — metadata already captured each article's
+   PMC id; a row with none means it isn't in PMC), so the NCBI ID Converter is
+   queried only for PMIDs metadata missed. Bucket membership is the open-access
+   gate.
+
+Each step's exit code maps to a phase outcome: `0` → `done`; `2` → `skipped`
+(nothing to do — no rsIDs/PMIDs); anything else (or an exception/timeout) →
+`failed`. If **pmids** isn't `done`, metadata + fulltext are marked `skipped` and
+not run (no usable PMID list); metadata and fulltext are otherwise independent
+(both read `pmids.tsv`). With zero annotated rsIDs all three are `skipped`. The
+whole pipeline is wrapped so nothing here can raise out and fail the job.
+There is **no cap** (per configuration): rsID→PMID resolves locally (LitVar ∪
+SNPedia, or dbSNP elink as fallback), full text is bulk from AWS S3, and
+PMID→PMCID is reused from `pubmed.sqlite` — so the only remaining NCBI traffic is
+metadata efetch in the metadata step (plus ID-Converter resolution for any PMIDs
+metadata missed).
 
 ## 5. Build / chr-style detection & dbSNP preflight
 
@@ -176,43 +220,60 @@ Response JSON:
 {
   "job_id": "...",
   "state": "queued|running|done|error",
-  "phase": "preparing|normalize|annotate|build_db|done",
+  "phase": "preparing|normalize|annotate|build_db|pmids|metadata|fulltext|done",
   "message": "string",
   "phases": [
-    {"key":"normalize","label":"Normalize","status":"done|active|pending|failed","elapsed": 1.7},
+    {"key":"normalize","label":"Normalize","status":"done|active|pending|failed|skipped","elapsed": 1.7},
     {"key":"annotate","label":"Annotate rsIDs","status":"...","elapsed": 2.0},
     {"key":"build_db","label":"Build database","status":"...","elapsed": 4.8,
-     "progress": {"parsed": 400000, "total": 400000, "eta": null}}
+     "progress": {"parsed": 400000, "total": 400000, "eta": null}},
+    {"key":"pmids","label":"Find PubMed IDs","status":"...","elapsed": 3.2},
+    {"key":"metadata","label":"PubMed metadata","status":"...","elapsed": 18.4},
+    {"key":"fulltext","label":"Full text","status":"...","elapsed": 570.1}
   ],
   "elapsed_total": 8.6,
   "log_tail": "last ~50 lines of run.log",
-  "downloads": ["sqlite","vcf"]
+  "downloads": ["sqlite","vcf","pmids","pubmed","fulltext"]
 }
 ```
 
 Derivation (`_phase_view`, from a locked snapshot of the job dict):
-- Per-phase **status**: `done` once a later phase has started (or job complete);
-  `active` for the current phase of a running job; `failed` for the current phase
-  of an errored job; else `pending`.
-- Per-phase **elapsed**: from recorded phase-transition timestamps (phase end =
-  next phase's start, or `ended_at`/now for the last one).
+- Per-phase **status**: an **explicit recorded outcome** wins — `_finish_phase`
+  stores `done`/`failed`/`skipped` per phase (with an end time), which is what
+  lets the best-effort literature steps display accurately even though the job
+  ends `done`. Phases without a recorded outcome fall back to positional
+  inference: `done` once a later phase started (or job complete), `active` for the
+  current phase of a running job, `failed` for the current phase of an errored
+  job, else `pending`.
+- Per-phase **elapsed**: from recorded start/end timestamps (for in-progress
+  phases, `now − start`).
 - `build_db.progress` is included when that phase is active/done: `parsed` from
   `parsed_variants`, `total` from `total_variants`; `eta` =
   `(total − parsed) / (parsed / phase_elapsed)` while active with `parsed > 0`,
   else `null`.
 - `elapsed_total` = `ended_at`(or now) − `started`; `null` (and `phases: []`) for
   jobs with no timing (e.g. recovered from disk).
-- **`downloads`** is populated **only when `state == "done"`** (`sqlite` if
-  `result.sqlite` exists, `vcf` if the annotated VCF exists).
+- **`downloads`** is populated **only when `state == "done"`** — the `_ARTIFACTS`
+  keys (§8) whose file exists, in registry order.
 
 ## 8. Download endpoints
 
-`GET /download/{job_id}/{sqlite|vcf}` return the file as an attachment
-(`<orig-stem>.sqlite` / `<orig-stem>.rsid.vcf.gz`). Both **gate on the job being
-done** (`_is_done`, mirroring the `/status` rule, including the recovered-from-
-disk case): a request before completion returns `404`. This prevents serving a
-`result.sqlite` or annotated VCF that is still being written incrementally
-mid-run.
+A single `GET /download/{job_id}/{artifact}` serves any registered artifact from
+a small `_ARTIFACTS` registry (key → job-dir file + media type + name suffix):
+
+| key | file | attachment name | media type |
+|-----|------|-----------------|------------|
+| `sqlite`   | `result.sqlite`      | `<stem>.sqlite`        | `application/x-sqlite3` |
+| `vcf`      | `input.rsid.vcf.gz`* | `<stem>.rsid.vcf.gz`   | `application/gzip` |
+| `pmids`    | `pmids.tsv`          | `<stem>.pmids.tsv`     | `text/tab-separated-values` |
+| `pubmed`   | `pubmed.sqlite`      | `<stem>.pubmed.sqlite` | `application/x-sqlite3` |
+| `fulltext` | `fulltext.tgz`       | `<stem>.fulltext.tgz`  | `application/gzip` |
+
+(*`vcf` resolves via `_final_vcf`.) The endpoint **gates on the job being done**
+(`_is_done`, mirroring the `/status` rule incl. the recovered-from-disk case) and
+returns `404` for an unknown key, a not-done job, or a missing file — so a file
+that is still being written incrementally is never served. `/status` lists
+exactly the keys whose file currently exists (in `_ARTIFACTS` order).
 
 ## 8.1 Reattach (`GET /current`) and clear (`POST /clean`)
 
@@ -240,11 +301,16 @@ mid-run.
 ```
 uploads/<job_id>/
 ├── input.vcf[.gz]            # the uploaded file (server-named)
-├── run.log                   # combined pipeline + parse log
-├── input.rsid.vcf.gz(+.tbi)  # annotated VCF (kept, downloadable)
-└── result.sqlite             # parsed DB (kept, downloadable)
+├── run.log                   # combined pipeline + parse + literature log
+├── input.rsid.vcf.gz(+.tbi)  # annotated VCF (downloadable: vcf)
+├── result.sqlite             # parsed variants DB (downloadable: sqlite)
+├── pmids.tsv                 # rsid_to_pmid output (downloadable: pmids)
+├── pubmed.sqlite             # pmid_metadata output (downloadable: pubmed)
+├── fulltext/                 # pmc_fulltext: PMC<id>.xml + manifest.sqlite
+└── fulltext.tgz              # tarball of fulltext/ (downloadable: fulltext)
 ```
 
+The literature files are present only when those steps ran and produced output.
 `annotate_vcf.sh` keeps its PASS+norm intermediate in its own tmpdir, so no
 intermediate is ever left in the job dir to clean up.
 
@@ -273,3 +339,11 @@ intermediate is ever left in the job dir to clean up.
 - No queue visibility, cancellation, or job-history API; `/current` surfaces only
   the single newest job (which the UI reattaches to), not a list.
 - No streaming transport (progress is delivered via client polling of `/status`).
+- **Literature pipeline is always-on and uncapped** (by config). rsID→PMID is a
+  local join (LitVar ∪ SNPedia; dbSNP elink only if no index is built) and full
+  text is bulk from AWS S3, so the heavy steps no longer hit NCBI per-record — but
+  a large VCF can still make a job run long (metadata efetch + PMID→PMCID
+  resolution scale with PMID count) and tie up the single worker. For NCBI
+  etiquette/speed on those remaining calls, set `NCBI_EMAIL` and `NCBI_API_KEY` in
+  the **server's** environment — the literature subprocesses inherit them; without
+  a key they're limited to ~3 req/s. (The S3 full-text fetch needs no key.)

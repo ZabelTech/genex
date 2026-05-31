@@ -17,6 +17,8 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -31,23 +33,36 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
 from starlette.requests import Request
 
+import ncbi_eutils as ncbi
+
 # ─── Paths / config ───────────────────────────────────────────────────────
 SCRIPT_DIR = Path(__file__).resolve().parent
 UPLOADS = SCRIPT_DIR / "uploads"
 TEMPLATES = Jinja2Templates(directory=str(SCRIPT_DIR / "templates"))
 ANNOTATE = SCRIPT_DIR / "annotate_vcf.sh"
 
+# Load NCBI_EMAIL / NCBI_API_KEY from a local .env into the environment so the
+# literature subprocesses (spawned by run_job) inherit them. Real env vars set
+# at launch still take precedence.
+ncbi.load_env(str(SCRIPT_DIR / ".env"))
+
 MAX_UPLOAD_BYTES = 500 * 1024 * 1024  # 500 MB
 CHUNK = 1024 * 1024  # 1 MB
 PIPELINE_TIMEOUT = 2 * 60 * 60  # 2 h hard ceiling (preflight removes the worst case)
+LIT_TIMEOUT = 6 * 60 * 60  # generous backstop per literature step ("no cap" chosen)
 LOG_TAIL_LINES = 50
 INSERT_BATCH = 5000
 
 # Canonical work phases shown as a stepper in the UI, in execution order.
+# normalize/annotate/build_db produce the annotation result; the last three are
+# the best-effort literature pipeline (rsID -> PMID -> metadata -> full text).
 WORK_PHASES = [
     ("normalize", "Normalize"),
     ("annotate", "Annotate rsIDs"),
     ("build_db", "Build database"),
+    ("pmids", "Find PubMed IDs"),
+    ("metadata", "PubMed metadata"),
+    ("fulltext", "Full text"),
 ]
 
 # ─── Build/style detection (mirrors annotate_rsids.sh) ────────────────────
@@ -125,6 +140,16 @@ def _enter_phase(job_id: str, phase: str) -> None:
         j.setdefault("phase_log", []).append((phase, now))
 
 
+def _finish_phase(job_id: str, phase: str, status: str) -> None:
+    """Record an explicit terminal outcome for a phase: 'done' | 'failed' |
+    'skipped'. Lets best-effort literature phases display accurately even when
+    the job overall still finishes 'done'."""
+    now = time.time()
+    with _jobs_lock:
+        j = _jobs.setdefault(job_id, {})
+        j.setdefault("phase_outcomes", {})[phase] = (status, now)
+
+
 def _job_dir(job_id: str) -> Path:
     return UPLOADS / job_id
 
@@ -159,6 +184,29 @@ def _is_done(job_id: str) -> bool:
     # Not in the registry (e.g. server restarted): complete only if the result
     # DB — the last artifact written — is present on disk.
     return _result_db(_job_dir(job_id)).is_file()
+
+
+# Downloadable artifacts: key -> (job-dir filename | None=special, media type,
+# download-name suffix appended to the original upload stem). Order = UI order.
+_ARTIFACTS: dict[str, tuple[str | None, str, str]] = {
+    "sqlite":   ("result.sqlite", "application/x-sqlite3", ".sqlite"),
+    "vcf":      (None,            "application/gzip", ".rsid.vcf.gz"),  # via _final_vcf
+    "pmids":    ("pmids.tsv",     "text/tab-separated-values", ".pmids.tsv"),
+    "pubmed":   ("pubmed.sqlite", "application/x-sqlite3", ".pubmed.sqlite"),
+    "fulltext": ("fulltext.tgz",  "application/gzip", ".fulltext.tgz"),
+}
+
+
+def _artifact_path(job_id: str, key: str) -> Path | None:
+    """Existing file for a download key, or None if unknown/absent."""
+    job_dir = _job_dir(job_id)
+    if key == "vcf":
+        return _final_vcf(job_dir)
+    spec = _ARTIFACTS.get(key)
+    if spec is None:
+        return None
+    p = job_dir / spec[0]
+    return p if p.is_file() else None
 
 
 # ─── VCF -> SQLite ─────────────────────────────────────────────────────────
@@ -288,6 +336,153 @@ def parse_to_sqlite(vcf: Path, db_path: Path, meta: dict,
         conn.close()
 
 
+# ─── Literature pipeline (best-effort, post-annotation) ───────────────────
+LIT_SCRIPTS = {  # phase -> script filename
+    "pmids": "rsid_to_pmid.py",
+    "metadata": "pmid_metadata.py",
+    "fulltext": "pmc_fulltext.py",
+}
+# Prebuilt rsID->PMID indexes. When present, the pmids phase resolves by a local
+# join — instant, no NCBI, no rate limit, no cap. LitVar (build_litvar.py) is
+# text-mined; SNPedia (build_snpedia.py) is curated. Either or both are unioned
+# (deduped) by rsid_to_pmid.py; both absent falls back to the dbSNP elink path.
+LITVAR_DB = SCRIPT_DIR / "litvar_rsid2pmid.sqlite"
+SNPEDIA_DB = SCRIPT_DIR / "snpedia_rsid2pmid.sqlite"
+
+
+def _run_step(job_id: str, phase: str, log_path: Path, job_dir: Path,
+              script: str, *args: str) -> int:
+    """Run one literature script as a subprocess of this interpreter (so
+    ncbi_eutils imports resolve and the venv is reused), teeing its output to the
+    run log. Inherits the environment (NCBI_EMAIL/NCBI_API_KEY). Returns the rc."""
+    _enter_phase(job_id, phase)
+    with open(log_path, "a") as logfh:
+        logfh.write(f"\n=== {phase}: {script} {' '.join(args)} ===\n")
+        logfh.flush()
+        return subprocess.run(
+            [sys.executable, str(SCRIPT_DIR / script), *args],
+            stdout=logfh, stderr=subprocess.STDOUT, cwd=str(job_dir),
+            text=True, timeout=LIT_TIMEOUT).returncode
+
+
+def _safe_step(job_id: str, phase: str, log_path: Path, job_dir: Path,
+               log, script: str, *args: str) -> str:
+    """Run a step and record its outcome. rc 0 -> done, 2 -> skipped (nothing to
+    do), anything else (or an exception/timeout) -> failed. Never raises."""
+    try:
+        rc = _run_step(job_id, phase, log_path, job_dir, script, *args)
+        outcome = "done" if rc == 0 else ("skipped" if rc == 2 else "failed")
+        log(f"{phase}: exit {rc} -> {outcome}")
+    except Exception as e:  # noqa: BLE001 — best-effort; degrade this step
+        outcome = "failed"
+        log(f"{phase}: errored -> failed ({e})")
+    _finish_phase(job_id, phase, outcome)
+    return outcome
+
+
+def _make_tgz(src_dir: Path, dest: Path, log) -> None:
+    if not src_dir.is_dir():
+        return
+    try:
+        with tarfile.open(dest, "w:gz") as tar:
+            tar.add(str(src_dir), arcname=src_dir.name)
+    except Exception as e:  # noqa: BLE001
+        log(f"failed to build {dest.name}: {e}")
+
+
+def _count_ro(db: Path, sql: str) -> int | None:
+    if not db.is_file():
+        return None
+    try:
+        conn = sqlite3.connect(str(db))
+        try:
+            return conn.execute(sql).fetchone()[0]
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+
+
+def _lit_summary(job_dir: Path) -> str:
+    parts: list[str] = []
+    pmids_tsv = job_dir / "pmids.tsv"
+    if pmids_tsv.is_file():
+        # Stream the file (one row per (rsid, pmid) — millions at WGS scale) and
+        # count distinct PMIDs without reading it all into memory.
+        seen: set[str] = set()
+        try:
+            with open(pmids_tsv, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    line = line.rstrip("\n")
+                    if not line or line == "rsid\tpmid\tsource":
+                        continue
+                    cols = line.split("\t")
+                    pmid = cols[1].strip() if len(cols) > 1 else ""
+                    if pmid:
+                        seen.add(pmid)
+            parts.append(f"{len(seen)} PMIDs")
+        except OSError:
+            pass
+    n_meta = _count_ro(job_dir / "pubmed.sqlite", "SELECT count(*) FROM articles")
+    if n_meta is not None:
+        parts.append(f"{n_meta} metadata records")
+    n_ft = _count_ro(job_dir / "fulltext" / "manifest.sqlite",
+                     "SELECT count(*) FROM fulltext WHERE status='downloaded'")
+    if n_ft is not None:
+        parts.append(f"{n_ft} full-text")
+    return "Literature: " + (", ".join(parts) if parts else "no results") + "."
+
+
+def _run_literature(job_id: str, job_dir: Path, log_path: Path, log,
+                    with_rsid: int) -> str:
+    """Run rsID->PMID->metadata->full-text after annotation. Best-effort: each
+    step records its own phase outcome and the job still finishes 'done'."""
+    if with_rsid <= 0:
+        for ph in ("pmids", "metadata", "fulltext"):
+            _finish_phase(job_id, ph, "skipped")
+        log("No rsIDs annotated — skipping literature pipeline.")
+        return "Literature: skipped (no rsIDs)."
+
+    # Prefer the local joins (instant, no NCBI, no cap) when the prebuilt indexes
+    # exist; LitVar (text-mined) and SNPedia (curated) are unioned + deduped by
+    # rsid_to_pmid.py. With neither index, fall back to the dbSNP elink path.
+    local_args: list[str] = []
+    if LITVAR_DB.is_file():
+        local_args += ["--local-db", str(LITVAR_DB)]
+    if SNPEDIA_DB.is_file():
+        local_args += ["--snpedia-db", str(SNPEDIA_DB)]
+    if local_args:
+        srcs = ", ".join(p.name for p in (LITVAR_DB, SNPEDIA_DB) if p.is_file())
+        log(f"pmids: local join against {srcs} (no NCBI calls)")
+        pmids = _safe_step(job_id, "pmids", log_path, job_dir, log,
+                           LIT_SCRIPTS["pmids"], "--from-sqlite", "result.sqlite",
+                           *local_args, "-o", "pmids.tsv")
+    else:
+        pmids = _safe_step(job_id, "pmids", log_path, job_dir, log,
+                           LIT_SCRIPTS["pmids"], "--from-sqlite", "result.sqlite",
+                           "--source", "dbsnp", "-o", "pmids.tsv")
+    if pmids != "done":
+        for ph in ("metadata", "fulltext"):
+            _finish_phase(job_id, ph, "skipped")
+        return f"Literature: PMID lookup {pmids}; metadata/full-text skipped."
+
+    # metadata and full text both read pmids.tsv and are independent of each other.
+    _safe_step(job_id, "metadata", log_path, job_dir, log,
+               LIT_SCRIPTS["metadata"], "pmids.tsv", "-o", "pubmed.sqlite")
+    # When metadata produced pubmed.sqlite, reuse the PMCIDs it already captured
+    # (authoritative) so fulltext skips the slow PMID->PMCID ID-Converter pass —
+    # only PMIDs metadata missed get resolved. If the DB is absent (metadata
+    # failed/skipped), fulltext resolves them all itself.
+    ft_args = ["pmids.tsv", "--outdir", "fulltext"]
+    if (job_dir / "pubmed.sqlite").is_file():
+        ft_args += ["--from-sqlite", "pubmed.sqlite"]
+    ft = _safe_step(job_id, "fulltext", log_path, job_dir, log,
+                    LIT_SCRIPTS["fulltext"], *ft_args)
+    if ft == "done":
+        _make_tgz(job_dir / "fulltext", job_dir / "fulltext.tgz", log)
+    return _lit_summary(job_dir)
+
+
 # ─── Worker ───────────────────────────────────────────────────────────────
 def run_job(job_id: str, input_path: Path) -> None:
     job_dir = _job_dir(job_id)
@@ -394,14 +589,24 @@ def run_job(job_id: str, input_path: Path) -> None:
             final, _result_db(job_dir), meta,
             progress_cb=lambda n: _set(job_id, parsed_variants=n))
         log(f"Wrote {total} variants ({with_rsid} with rsID) to result.sqlite")
+        for ph in ("normalize", "annotate", "build_db"):
+            _finish_phase(job_id, ph, "done")
 
-        # 6. Nothing to clean: annotate_vcf.sh keeps its PASS+norm intermediate
-        # in its own tmpdir, so the job dir holds only the input, the annotated
-        # VCF (+index), result.sqlite, and run.log.
+        # 6. Literature pipeline (best-effort): rsID -> PMID -> metadata -> full
+        # text. annotate_vcf.sh keeps its intermediate in a tmpdir, so there's
+        # nothing to clean up. Failures here never discard the annotation result
+        # written above — the job still finishes 'done'.
+        try:
+            lit = _run_literature(job_id, job_dir, log_path, log, with_rsid)
+        except Exception as e:  # noqa: BLE001 — never fail the job for lit errors
+            log(f"literature pipeline error: {e}")
+            lit = "Literature: error (see log)."
 
         msg = f"Done: {total} variants, {with_rsid} with rsID."
         if soft_warning:
             msg += " " + soft_warning
+        if lit:
+            msg += " " + lit
         finish(state="done", phase="done", message=msg)
     except Exception as e:  # noqa: BLE001 — fail loud, never leave 'running'
         log(f"ERROR: {e}")
@@ -445,30 +650,37 @@ def _phase_view(j: dict) -> tuple[list[dict], float | None]:
     ended = j.get("ended_at")
     starts = dict(j.get("phase_log", []))  # each work phase appears once
 
+    outcomes = j.get("phase_outcomes", {})
+
     phases: list[dict] = []
     for idx, (key, label) in enumerate(WORK_PHASES):
-        if key not in starts:
+        if key in outcomes:
+            # Explicit terminal outcome (done/failed/skipped) wins — needed for
+            # best-effort literature phases that may fail/skip while the job as a
+            # whole still finishes 'done'.
+            status, end = outcomes[key]
+            start = starts.get(key, end)
+            elapsed = max(0.0, end - start)
+        elif key not in starts:
             phases.append({"key": key, "label": label,
                            "status": "pending", "elapsed": 0.0})
             continue
-        start = starts[key]
-        # This phase ends when the next started work phase begins; if it's the
-        # last one, at ended_at (terminal) or now (still running).
-        end = next((starts[nk] for nk, _ in WORK_PHASES[idx + 1:] if nk in starts),
-                   None)
-        is_last_started = end is None
-        if is_last_started:
-            end = ended if (terminal and ended) else now
-        elapsed = max(0.0, end - start)
-
-        if not is_last_started:
-            status = "done"
-        elif state == "done":
-            status = "done"
-        elif state == "error":
-            status = "failed"
         else:
-            status = "active"
+            # Started, no recorded outcome yet — infer positionally (this covers
+            # the currently-running phase and any transient state).
+            start = starts[key]
+            end = next((starts[nk] for nk, _ in WORK_PHASES[idx + 1:] if nk in starts),
+                       None)
+            is_last_started = end is None
+            if is_last_started:
+                end = ended if (terminal and ended) else now
+            elapsed = max(0.0, end - start)
+            if not is_last_started or state == "done":
+                status = "done"
+            elif state == "error":
+                status = "failed"
+            else:
+                status = "active"
 
         row = {"key": key, "label": label, "status": status,
                "elapsed": round(elapsed, 1)}
@@ -550,14 +762,11 @@ def status(job_id: str):
              "message": "(recovered from disk)"}
 
     state = j.get("state", "unknown")
-    # Only offer downloads once the job is done — bcftools/sqlite write their
-    # outputs incrementally, so exposing them mid-run would serve partial files.
+    # Only offer downloads once the job is done — outputs are written
+    # incrementally, so exposing them mid-run would serve partial files.
     downloads = []
     if state == "done":
-        if _result_db(job_dir).is_file():
-            downloads.append("sqlite")
-        if _final_vcf(job_dir) is not None:
-            downloads.append("vcf")
+        downloads = [k for k in _ARTIFACTS if _artifact_path(job_id, k) is not None]
 
     phases, elapsed_total = _phase_view(j)
 
@@ -605,26 +814,17 @@ def clean():
     return {"ok": True, "removed": removed}
 
 
-@app.get("/download/{job_id}/sqlite")
-def download_sqlite(job_id: str):
-    # Gate on done, not mere file existence: result.sqlite is written
-    # incrementally during build_db and would be partial mid-run.
+@app.get("/download/{job_id}/{artifact}")
+def download(job_id: str, artifact: str):
+    """Serve any registered artifact (sqlite, vcf, pmids, pubmed, fulltext).
+    Gated on the job being done so a still-being-written file is never served."""
+    if artifact not in _ARTIFACTS:
+        raise HTTPException(404, "unknown artifact")
     if not _is_done(job_id):
-        raise HTTPException(404, "result.sqlite not available")
-    db = _result_db(_job_dir(job_id))
-    if not db.is_file():
-        raise HTTPException(404, "result.sqlite not available")
-    return FileResponse(str(db), media_type="application/x-sqlite3",
-                        filename=f"{_orig_stem(job_id)}.sqlite")
-
-
-@app.get("/download/{job_id}/vcf")
-def download_vcf(job_id: str):
-    # Same gate: the annotated VCF is written incrementally during annotate.
-    if not _is_done(job_id):
-        raise HTTPException(404, "annotated VCF not available")
-    vcf = _final_vcf(_job_dir(job_id))
-    if vcf is None:
-        raise HTTPException(404, "annotated VCF not available")
-    return FileResponse(str(vcf), media_type="application/gzip",
-                        filename=f"{_orig_stem(job_id)}.rsid.vcf.gz")
+        raise HTTPException(404, f"{artifact} not available")
+    path = _artifact_path(job_id, artifact)
+    if path is None:
+        raise HTTPException(404, f"{artifact} not available")
+    _, media_type, suffix = _ARTIFACTS[artifact]
+    return FileResponse(str(path), media_type=media_type,
+                        filename=f"{_orig_stem(job_id)}{suffix}")

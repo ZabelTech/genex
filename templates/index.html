@@ -26,7 +26,7 @@
   .step .label { flex: 1; }
   .step .elapsed { color: #57606a; font-variant-numeric: tabular-nums;
                    font-size: .9rem; }
-  .step.pending { color: #8b949e; }
+  .step.pending, .step.skipped { color: #8b949e; }
   .step.done .icon { color: #1a7f37; }
   .step.failed .icon { color: #b42318; }
   .step.active { background: #f6f8fa; font-weight: 600; }
@@ -87,7 +87,7 @@ let tickTimer = null;   // smooths displayed timers between polls
 let current = null;     // last /status payload
 let polledAt = 0;       // ms timestamp of last successful poll
 
-const STEP_ICONS = { done: '✓', failed: '✗', pending: '○' };
+const STEP_ICONS = { done: '✓', failed: '✗', pending: '○', skipped: '–' };
 
 function fmt(sec) {
   if (sec == null || sec < 0) sec = 0;
@@ -114,18 +114,22 @@ async function refreshHealth() {
   } catch (e) { /* ignore */ }
 }
 
+const DOWNLOAD_LABELS = {
+  sqlite: '⬇ result.sqlite (variants)',
+  vcf: '⬇ annotated VCF',
+  pmids: '⬇ PMIDs (TSV)',
+  pubmed: '⬇ PubMed metadata (SQLite)',
+  fulltext: '⬇ full-text papers (.tgz)',
+};
+
 function renderDownloads(job_id, downloads) {
   downloadsEl.innerHTML = '';
-  if ((downloads || []).includes('sqlite')) {
+  for (const key of (downloads || [])) {
+    const label = DOWNLOAD_LABELS[key];
+    if (!label) continue;
     const a = document.createElement('a');
-    a.href = `/download/${job_id}/sqlite`;
-    a.textContent = '⬇ Download result.sqlite';
-    downloadsEl.appendChild(a);
-  }
-  if ((downloads || []).includes('vcf')) {
-    const a = document.createElement('a');
-    a.href = `/download/${job_id}/vcf`;
-    a.textContent = '⬇ Download annotated VCF';
+    a.href = `/download/${job_id}/${key}`;
+    a.textContent = label;
     downloadsEl.appendChild(a);
   }
 }
@@ -162,7 +166,8 @@ function render() {
       const elapsed = document.createElement('span');
       elapsed.className = 'elapsed';
       const shown = p.elapsed + (p.status === 'active' ? delta : 0);
-      elapsed.textContent = (p.status === 'pending') ? '' : fmt(shown);
+      elapsed.textContent = (p.status === 'pending' || p.status === 'skipped')
+        ? '' : fmt(shown);
       row.appendChild(elapsed);
 
       stepperEl.appendChild(row);
