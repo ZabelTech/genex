@@ -2,3 +2,8 @@ fastapi==0.115.*
 uvicorn[standard]==0.40.*
 jinja2>=3.1
 python-multipart>=0.0.7
+
+# genoscope-mcp, mounted into the webapp (mcp_server/). The fastapi==0.115.* pin
+# above transitively holds starlette <0.47, so installing mcp here will NOT
+# upgrade starlette out from under FastAPI (a bare `pip install mcp` would).
+mcp==1.27.*

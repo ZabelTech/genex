@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Build data/snpedia.db for the MCP server from data/snpedia_mirror.sql.gz.
+
+Two parts:
+  1. Load the full SNPedia mirror dump into a queryable SQLite (snpedia_pages,
+     snpedia_variants, snpedia_genotypes, snpedia_references, …). This backs
+     `search_snpedia` (wiki content + PMIDs).
+  2. Parse the wikitext in `snpedia_pages.raw_json` once into the derived table
+     the `query_findings` match needs (magnitude/repute/summary and the SNP's
+     StabilizedOrientation aren't columns in the mirror — they live in the
+     `{{Genotype}}` / `{{Rsnum}}` templates):
+        genotype_attrs(rsid, allele1, allele2, magnitude, repute, summary, orientation)
+     (gene is NOT taken from SNPedia — it comes from dbSNP via build_gene_lookup.py.)
+
+  build_snpedia_db.py                 # data/snpedia_mirror.sql.gz -> data/snpedia.db
+  build_snpedia_db.py --force         # rebuild even if data/snpedia.db exists
+
+Stdlib only (uses the system `sqlite3` CLI to load the dump robustly).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+
+DUMP = "data/snpedia_mirror.sql.gz"
+OUT = "data/snpedia.db"
+
+RSID_RE = re.compile(r"(?:rs)?(\d+)", re.IGNORECASE)  # 'rs' optional: templates use bare digits
+# A SNPedia template body: {{Name |k=v |k=v ...}} — these two have no nested {{ }}.
+_GENO_RE = re.compile(r"\{\{\s*Genotype\b(.*?)\}\}", re.S | re.I)
+_RSNUM_RE = re.compile(r"\{\{\s*Rsnum\b(.*?)\}\}", re.S | re.I)
+
+
+def norm_rsid(value) -> str | None:
+    if value is None:
+        return None
+    m = RSID_RE.search(str(value))
+    return f"rs{int(m.group(1))}" if m else None
+
+
+def template_fields(body: str) -> dict[str, str]:
+    """Parse `|key=value` pairs from a template body (the text between {{Name and }})."""
+    out: dict[str, str] = {}
+    for part in body.split("|"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            out[k.strip().lower()] = v.strip()
+    return out
+
+
+def wikitext(raw_json: str) -> str | None:
+    try:
+        j = json.loads(raw_json)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    revs = j.get("revisions") or []
+    if not revs:
+        return None
+    r = revs[0]
+    return r.get("*") or r.get("slots", {}).get("main", {}).get("*")
+
+
+def load_dump(dump: str, out: str) -> None:
+    """Load the .sql.gz mirror into `out` via `zcat | sqlite3` (robust, handles
+    the dump's quoting natively)."""
+    if os.path.exists(out):
+        os.remove(out)
+    print(f"Loading {dump} -> {out} (full mirror) ...", file=sys.stderr)
+    rc = subprocess.run(
+        f"zcat {dump!r} | sqlite3 {out!r}", shell=True).returncode
+    if rc != 0:
+        raise SystemExit(f"ERROR: loading dump failed (rc={rc})")
+
+
+def derive(out: str) -> tuple[int, int]:
+    """Parse wikitext into genotype_attrs (incl. orientation).
+    Returns (n_genotype_attrs, n_with_orientation)."""
+    conn = sqlite3.connect(out)
+    try:
+        conn.execute("PRAGMA journal_mode=OFF")
+        conn.execute("PRAGMA synchronous=OFF")
+        conn.executescript("""
+            DROP TABLE IF EXISTS genotype_attrs;
+            DROP TABLE IF EXISTS rsid_gene;   -- superseded by gene_lookup (dbSNP)
+            CREATE TABLE genotype_attrs (
+                rsid TEXT, allele1 TEXT, allele2 TEXT,
+                magnitude REAL, repute TEXT, summary TEXT, orientation TEXT);
+        """)
+        geno_raw: list[tuple] = []           # (rsid,a1,a2,mag,repute,summary)
+        orient: dict[str, str | None] = {}   # rsid -> StabilizedOrientation (plus/minus/None)
+        t0 = time.time()
+        for title, raw in conn.execute("SELECT title, raw_json FROM snpedia_pages"):
+            wt = wikitext(raw)
+            if not wt:
+                continue
+            gm = _GENO_RE.search(wt)
+            if gm:
+                f = template_fields(gm.group(1))
+                rsid = norm_rsid(f.get("rsid") or title)
+                if rsid:
+                    mag = None
+                    try:
+                        mag = float(f["magnitude"]) if f.get("magnitude") else None
+                    except ValueError:
+                        mag = None
+                    geno_raw.append((rsid, f.get("allele1"), f.get("allele2"),
+                                     mag, f.get("repute"), f.get("summary")))
+            rm = _RSNUM_RE.search(wt)
+            if rm:
+                f = template_fields(rm.group(1))
+                rsid = norm_rsid(f.get("rsid") or title)
+                if rsid:
+                    # Prefer StabilizedOrientation (relative to the current
+                    # reference); fall back to Orientation. plus/minus or None.
+                    o = (f.get("stabilizedorientation") or f.get("orientation")
+                         or "").strip().lower()
+                    orient[rsid] = o if o in ("plus", "minus") else None
+        # attach each genotype's per-rsID orientation
+        geno = [(*g, orient.get(g[0])) for g in geno_raw]
+        n_orient = sum(1 for g in geno if g[6])
+        conn.executemany("INSERT INTO genotype_attrs VALUES (?,?,?,?,?,?,?)", geno)
+        conn.execute("CREATE INDEX idx_genoattr_rsid ON genotype_attrs(rsid)")
+        conn.commit()
+        print(f"  parsed {len(geno)} genotype attrs ({n_orient} with orientation) "
+              f"in {time.time()-t0:.0f}s", file=sys.stderr)
+        return len(geno), n_orient
+    finally:
+        conn.close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Build data/snpedia.db for the MCP server.")
+    ap.add_argument("--dump", default=DUMP)
+    ap.add_argument("-o", "--output", default=OUT)
+    ap.add_argument("--force", action="store_true",
+                    help="reload the dump even if the output DB exists")
+    args = ap.parse_args(argv)
+
+    if not os.path.exists(args.dump):
+        print(f"ERROR: dump not found: {args.dump}", file=sys.stderr)
+        return 1
+    if args.force or not os.path.exists(args.output):
+        load_dump(args.dump, args.output)
+    else:
+        print(f"Using existing {args.output}; re-deriving tables. "
+              f"(--force to reload the dump)", file=sys.stderr)
+    n_geno, n_orient = derive(args.output)
+    sz = os.path.getsize(args.output) / 1e6
+    print(f"Done: {args.output} ({sz:.0f} MB) — {n_geno:,} genotype attrs "
+          f"({n_orient:,} with orientation).", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

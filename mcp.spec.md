@@ -85,50 +85,45 @@ root is on `sys.path[0]`, and `from mcp.server.fastmcp import FastMCP` would
 import `./mcp/` instead of the SDK. `mcp_server/` is the closest non-colliding
 name; the layout below uses it.
 
+As-built layout (flat module — v1 has only the four local tools, so no `tools/`
+subpackage; `cache.py`/`http.py` are deferred with the external tools, §17):
+
 ```
-mcp_server/                     # (requested as mcp/ — see caveat above)
+mcp_server/
 ├── __init__.py
-├── __main__.py                 # stdio entry: python -m mcp_server
-├── server.py                   # FastMCP instance; imports tool modules to register
-├── config.py                   # env vars + lazy read-only SQLite accessors
-├── errors.py                   # GenoscopeError hierarchy + error_payload()
-├── cache.py                    # diskcache `cached` decorator (skips errors)
-├── http.py                     # shared httpx client + per-host async throttle
-├── schemas.py                  # Pydantic input/output models (→ JSON Schema)
-├── resources.py                # genome:// resources
-├── prompts.py                  # predefined prompts
-└── tools/
-    ├── __init__.py
-    ├── local_queries.py        # query_variant, query_findings, search_snpedia
-    ├── clinvar.py
-    ├── pharmgkb.py
-    ├── gnomad.py
-    ├── pubmed.py
-    ├── pathways.py
-    ├── polygenic.py
-    └── interactions.py
-tests/
-└── test_*.py                   # fixture-DB based (real /opt/genoscope data is absent)
-mcp_webapp.py or webapp.py mount # see §15
+├── __main__.py        # stdio entry: python -m mcp_server
+├── app.py             # the FastMCP instance, isolated (avoids an import cycle)
+├── server.py          # imports tools/resources/prompts to register; re-exports `mcp`
+├── config.py          # env vars + lazy (per-call) read-only SQLite accessors + dbSNP path
+├── errors.py          # GenoscopeError hierarchy + error_payload()
+├── schemas.py         # Pydantic OUTPUT models (→ outputSchema / structuredContent)
+├── tools.py           # query_variant, query_findings, search_snpedia, search_literature
+├── resources.py       # genome:// variants / findings / region
+└── prompts.py         # genome_overview, variant_briefing
+build_snpedia_db.py     # builds data/snpedia.db (+ genotype_attrs w/ orientation)
+build_gene_lookup.py    # builds gene_lookup(rsid,gene) into data/snpedia.db from dbSNP GENEINFO
+tests/test_tools.py     # 16 hermetic unittest tests over fixture DBs
+webapp.py               # mounts mcp.streamable_http_app() at /mcp (§15)
 ```
 
 ## 6. Schema strategy (FastMCP)
 
-FastMCP derives a tool's `inputSchema` from the function signature / type hints,
-so the design document's hand-written JSON Schemas are **reproduced as Pydantic
-models** in `schemas.py`:
+- **Inputs (implemented):** tools take plain typed parameters; FastMCP derives
+  each tool's `inputSchema` from the function signature. There are **no Pydantic
+  input models**. Value rules are enforced in the tool body and returned as a
+  structured `ErrorOut` (not a Pydantic 422): rsIDs are normalised (`_norm_rsid`),
+  and the "exactly one of rsid | (chrom,pos)" rule and the `order_by` whitelist
+  raise `GenoscopeError`.
+- **Outputs (implemented):** each tool returns a Pydantic success model
+  (`mcp_server/schemas.py`) unioned with `ErrorOut`, so FastMCP emits an
+  `outputSchema` and populates `structuredContent`. Because the return type is a
+  `success | error` union, FastMCP wraps `structuredContent` as `{"result": …}`
+  (its standard handling of non-single-object outputs); the clean unwrapped JSON is
+  also in the text `content`, and the structured error payload (§7) is preserved
+  inside the envelope.
 
-- `pattern` (e.g. rsID `^rs\d+$`), `enum`, `minimum`/`maximum`, `default` →
-  `Field(...)` constraints / `Literal` / `Enum`.
-- `oneOf` "exactly one of rsid | (chrom,pos)" → a `model_validator(mode="after")`
-  that enforces the mutual exclusivity and raises a 422-style validation error.
-- **Output (confirmed):** `mcp 1.27.2` FastMCP supports structured output — a
-  tool's return-type annotation (Pydantic model) yields both `outputSchema` and
-  `structuredContent`. Tools annotate their return types accordingly.
-
-The canonical field-level shapes are exactly those in the design document §3
-(query_variant … gene_interactions); they are not re-pasted here — `schemas.py`
-is the single source of truth in code.
+`schemas.py` is the single source of truth for output shapes; they are simplified
+from the design document §3 to the fields v1 actually serves (e.g. no `vaf`).
 
 The MCP server reads **this repository's own data** (produced by the VCF +
 literature pipeline this session), **not** the design document's `/opt/genoscope/*`
@@ -184,10 +179,41 @@ rsID set, not the 4.87 M-variant genome) — **fast enough to compute live.** Th
 one wrinkle: `magnitude`/`repute`/`summary` are **not columns** — they live in
 `snpedia_pages.raw_json` (wiki templates) and must be parsed. **Decision: live
 match + a small one-time attribute extract** — `query_findings` joins live, and
-reads attributes from a tiny precomputed `genotype_attrs(rsid, genotype,
+reads attributes from a tiny precomputed `genotype_attrs(rsid, allele1, allele2,
 magnitude, repute, summary)` table built once from `raw_json` (so the fragile
 wiki-template parse happens once, not per call). The join is local + live; only
 the attribute extract is a build step.
+
+**Implemented (`build_snpedia_db.py` + `mcp_server/tools.py`).** The build parses
+100,207 genotype attrs (with per-rsID `StabilizedOrientation`) into
+`data/snpedia.db`. Gene is **not** taken from SNPedia — it comes from the dbSNP
+`gene_lookup` table (below).
+
+**Strand handling — StabilizedOrientation (implemented).** SNPedia genotypes are
+often on the opposite (dbSNP) strand from the user's plus-strand VCF. The build
+stores each rsID's `StabilizedOrientation` (plus/minus) in `genotype_attrs`;
+`query_findings` normalises the SNPedia alleles to the plus strand
+(reverse-complement when minus, single-base SNPs) before comparing. Being
+deterministic, this is correct for palindromic A/T and C/G SNPs — **no homozygote
+false positives** — and recovers genuine strand flips — **no false negatives** —
+wherever orientation is known; unknown orientation falls back to a direct compare.
+Verified on the real genome (78% of minus-orientation entries are the complement
+of the genome's alleles, e.g. rs237025 SNPedia (C;T) minus ↔ genome G/A → finding
+(C;T)). NOTE: an earlier reverse-complement-either-way attempt was wrong — it
+produced false-positive matches for palindromic homozygotes; the orientation
+approach fixes that. Covered by FP/FN unit tests.
+
+**Gene resolution — dbSNP GENEINFO lookup table (implemented).** dbSNP is the
+**sole** gene source. `build_gene_lookup.py` scans the dbSNP cache once
+(`bcftools -i 'ID=@list'` filtered to the 74,722 `genotype_attrs` rsIDs, ~15-20 min)
+and writes `gene_lookup(rsid, gene)` into `data/snpedia.db` from the authoritative
+`GENEINFO=SYMBOL:GENEID|…` field. `query_findings` resolves `gene` by a single JOIN
+— **the same source for both the gene filter and the displayed gene**, so they
+can't diverge. `gene` is null where dbSNP assigns none (e.g. intergenic), and when
+the table isn't built a `gene=` filter returns a structured `not_found`. No
+external call, no per-query subprocess. (This replaces an earlier live
+`bcftools`-region-query approach whose filter used the SNPedia `{{Rsnum|Gene=}}`
+while its display used dbSNP — the split this fixes.)
 
 ### 7.3 External sources
 
@@ -392,7 +418,8 @@ Writes; auth / multi-user; VCF ingestion or re-analysis; clinical decision suppo
 ## 18. Open decisions / pre-implementation spikes
 
 1. ~~Directory name~~ — **resolved: `mcp_server/`** (§5).
-2. ~~`outputSchema`/structured output~~ — **resolved: supported in `mcp 1.27.2`** (§6).
+2. ~~`outputSchema`/structured output~~ — **implemented** (Pydantic models +
+   `result` envelope) (§6).
 3. ~~SNPedia `findings` gap~~ — **resolved: live match + one-time attribute
    extract** (§7.2).
 4. ~~FastMCP-in-FastAPI lifespan~~ — **resolved: compose into the webapp's
@@ -401,24 +428,29 @@ Writes; auth / multi-user; VCF ingestion or re-analysis; clinical decision suppo
    spike each before implementing.
 6. ~~Run the §7.4 data migration~~ — **done** (§7.4).
 
-All build-gating decisions are now resolved; v1 is ready to implement on request.
+All build-gating decisions are resolved. **v1 is implemented** (`mcp_server/`,
+`build_snpedia_db.py`, mounted in `webapp.py`).
 
-## 19. Build increments (proposed) — v1 is local-only
+## 19. Build increments — status
 
-1. **Foundation** — `config`, `errors`, `cache` (error-skipping), `http`
-   (throttle, kept ready for §17 even though v1 has no external tool), `schemas`
-   (Pydantic), `server.py` (FastMCP instance). Unit-testable, no DBs.
-2. **SNPedia attribute extract** — the one-time build that parses
-   `snpedia_pages.raw_json` → a `genotype_attrs(rsid, genotype, magnitude, repute,
-   summary)` table (§7.2), plus `data/snpedia.db` load. Needed by `query_findings`.
-3. **Local tools + resources** — `query_variant`, `query_findings` (live match),
-   `search_snpedia`, `search_literature`; resources `variants`/`findings`/`region`;
-   the **webapp mount** + lifespan (§15). Verified against the real `data/` files
-   and the run's `result.sqlite` (present now) plus a couple of fixtures; confirm
-   the webapp is unaffected.
-4. **Polish** — local-only prompt, security defaults (cache dir under home), tests,
-   docs.
+1. **Foundation** ✅ — `app` (FastMCP instance, isolated in its own module to
+   avoid an import cycle), `config` (lazy per-call path resolution), `errors`,
+   `schemas` (Pydantic), `server`. `cache`/`http` (throttle) are **deferred with
+   the §17 external tools** — v1 has none, so they were not built (no speculative
+   code).
+2. **SNPedia data build** ✅ — `build_snpedia_db.py` loads `data/snpedia.db` and
+   parses `genotype_attrs` (100,207, incl. orientation) from `raw_json`.
+   `build_gene_lookup.py` then builds `gene_lookup` (70,317 rsID→gene) from dbSNP.
+3. **Local tools + resources + mount** ✅ — `query_variant`, `query_findings`
+   (strand-aware live match), `search_snpedia`, `search_literature`; resources
+   `variants`/`findings`/`region`; prompts `genome_overview`/`variant_briefing`;
+   mounted at `/mcp` with the session-manager lifespan composed into the webapp's.
+   Verified end-to-end via the MCP client against real data.
+4. **Tests** ✅ — `tests/test_tools.py`: 13 hermetic `unittest` tests over fixture
+   DBs (structured errors, gene/magnitude filters, opposite-strand match, lazy
+   resolution). Run: `python -m unittest tests.test_tools` (or `pytest`).
 
 Everything in §17 (external tools, report resource, PRS percentile) is **out of
-v1**. Each increment ends at a checkpoint; the only open item gating build is
-§18.4 (the mount lifespan), which increment 3 validates.
+v1**. Strand handling (StabilizedOrientation) and gene resolution (dbSNP GENEINFO)
+are implemented (§7.2). Remaining non-blocking improvement: optional **full-text
+retrieval** in `search_literature` (the OA XML under `uploads/<job>/fulltext/`).

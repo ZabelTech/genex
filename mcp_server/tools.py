@@ -1,0 +1,307 @@
+"""The four local-only v1 tools (mcp.spec.md §8). All SQLite work runs off the
+event loop via asyncio.to_thread (we share the webapp's loop). On a GenoscopeError
+`tool_guard` returns a structured `ErrorOut`; otherwise tools return their typed
+success model, so FastMCP emits outputSchema + structuredContent (spec §6)."""
+
+from __future__ import annotations
+
+import asyncio
+import functools
+import json
+import re
+from contextlib import closing
+
+from . import config
+from .app import mcp
+from .errors import GenoscopeError, NotFound
+from .schemas import (Article, ErrorOut, Finding, FindingsOut, LiteratureOut,
+                      SnpediaMatch, SnpediaPageOut, SnpediaSearchOut, VariantOut)
+
+ATTRIB = "Source: SNPedia (snpedia.com), CC-BY-NC-SA 3.0"
+_RSID = re.compile(r"(?:rs)?(\d+)$", re.IGNORECASE)
+
+
+def _norm_rsid(v) -> str | None:
+    if not v:
+        return None
+    m = _RSID.search(str(v).strip())
+    return f"rs{int(m.group(1))}" if m else None
+
+
+def _row(row) -> dict:
+    return {k: row[k] for k in row.keys()}
+
+
+def _wikitext(raw_json) -> str | None:
+    try:
+        j = json.loads(raw_json)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    revs = j.get("revisions") or []
+    if not revs:
+        return None
+    r = revs[0]
+    return r.get("*") or r.get("slots", {}).get("main", {}).get("*")
+
+
+_COMP = {"A": "T", "T": "A", "C": "G", "G": "C"}
+
+
+def _alleles_match(user, a1, a2, orientation) -> bool:
+    """True iff the user's plus-strand genotype equals the SNPedia genotype {a1,a2}
+    normalised to the plus strand via SNPedia's StabilizedOrientation: when the
+    rsID's orientation is 'minus', SNPedia's single-base alleles are
+    reverse-complemented to the plus strand before comparison; 'plus' or unknown →
+    compared directly. Being deterministic, this handles palindromic A/T and C/G
+    SNPs correctly — no homozygote false positives — and matches genuine strand
+    flips where orientation is known (no false negatives). Indels / multi-base
+    alleles are compared directly (complement undefined)."""
+    u = sorted(x.upper() for x in user)
+    a1u, a2u = (a1 or "").upper(), (a2 or "").upper()
+    if orientation == "minus" and a1u in _COMP and a2u in _COMP:
+        sn = sorted([_COMP[a1u], _COMP[a2u]])
+    else:
+        sn = sorted([a1u, a2u])
+    return u == sn
+
+
+def _gt_alleles(gt, ref, alt):
+    """User's called alleles: gt '0/1' + ref C alt T -> ['C','T']. None on no-call
+    ('./.'), missing gt, or an index outside ref/alt."""
+    if not gt:
+        return None
+    pool = [ref] + (alt.split(",") if alt else [])
+    out = []
+    for i in re.split(r"[/|]", gt.strip()):
+        if i in (".", ""):
+            return None
+        try:
+            out.append(pool[int(i)])
+        except (ValueError, IndexError):
+            return None
+    return out
+
+
+def tool_guard(fn):
+    """Convert a raised GenoscopeError into a structured ErrorOut at the tool edge
+    (never raise across the MCP boundary)."""
+    @functools.wraps(fn)
+    async def wrapper(*a, **k):
+        try:
+            return await fn(*a, **k)
+        except GenoscopeError as e:
+            return ErrorOut(error_type=e.error_type, message=e.message,
+                            entity=e.entity, suggestion=e.suggestion)
+    return wrapper
+
+
+# ─── query_variant ────────────────────────────────────────────────────────
+@mcp.tool()
+@tool_guard
+async def query_variant(rsid: str | None = None, chrom: str | None = None,
+                        pos: int | None = None) -> VariantOut | ErrorOut:
+    """Retrieve raw sequencing data for one genomic variant by rsID or by
+    chromosomal position (GRCh37): ref/alt, genotype (GT), depth, quality, filter."""
+    if not rsid and not (chrom and pos is not None):
+        raise GenoscopeError(
+            "provide either rsid, or both chrom and pos",
+            suggestion="e.g. rsid='rs53576', or chrom='3' and pos=8762685")
+    return await asyncio.to_thread(_query_variant, rsid, chrom, pos)
+
+
+def _query_variant(rsid, chrom, pos) -> VariantOut:
+    cols = "chrom,pos,rsid,ref,alt,gt,gq,dp,qual,filter"
+    with closing(config.connect_ro("genome")) as c:
+        if rsid:
+            ent = _norm_rsid(rsid)
+            row = c.execute(f"SELECT {cols} FROM variants WHERE rsid=? "
+                            "ORDER BY (filter='PASS') DESC LIMIT 1", (ent,)).fetchone()
+        else:
+            ent = f"{chrom}:{pos}"
+            row = c.execute(f"SELECT {cols} FROM variants WHERE chrom=? AND pos=? "
+                            "ORDER BY (filter='PASS') DESC LIMIT 1",
+                            (str(chrom), int(pos))).fetchone()
+    if not row:
+        raise NotFound(f"variant {ent} not found in this genome", entity="variant",
+                       suggestion="check the rsID / position (genome build is GRCh37)")
+    return VariantOut(**_row(row))
+
+
+# ─── query_findings ───────────────────────────────────────────────────────
+_ORDER = {
+    "magnitude_desc": lambda f: -(f.magnitude or 0.0),
+    "magnitude_asc": lambda f: (f.magnitude or 0.0),
+    "gene": lambda f: (f.gene or ""),
+    "chrom_pos": lambda f: (str(f.chrom), f.pos or 0),
+}
+
+
+@mcp.tool()
+@tool_guard
+async def query_findings(rsid: str | None = None, gene: str | None = None,
+                         chrom: str | None = None,
+                         min_magnitude: float | None = None,
+                         max_magnitude: float | None = None,
+                         repute: str | None = None, keyword: str | None = None,
+                         limit: int = 25,
+                         order_by: str = "magnitude_desc") -> FindingsOut | ErrorOut:
+    """SNPedia-matched findings for the user's genome: genotypes the user actually
+    carries that SNPedia annotates, with magnitude, repute (Good/Bad), gene and a
+    plain-language summary. Filter by gene, magnitude range, repute, keyword,
+    chromosome. Matching is strand-aware via SNPedia's StabilizedOrientation. `gene`
+    is the canonical dbSNP gene from a prebuilt GENEINFO lookup table — the same
+    source for both filtering and display — and may be null for variants dbSNP
+    assigns no gene (e.g. intergenic)."""
+    if order_by not in _ORDER:
+        raise GenoscopeError(f"invalid order_by; choose one of {list(_ORDER)}")
+    limit = max(1, min(int(limit), 100))
+    return await asyncio.to_thread(
+        _query_findings, rsid, gene, chrom, min_magnitude, max_magnitude,
+        repute, keyword, limit, order_by)
+
+
+def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
+                    limit, order_by) -> FindingsOut:
+    with closing(config.connect_ro("snpedia")) as sn:
+        has_genes = sn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                               "AND name='gene_lookup'").fetchone() is not None
+        where, params = [], []
+        if rsid:
+            where.append("g.rsid=?"); params.append(_norm_rsid(rsid))
+        if repute:
+            where.append("g.repute=?"); params.append(repute)
+        if min_mag is not None:
+            where.append("g.magnitude>=?"); params.append(min_mag)
+        if max_mag is not None:
+            where.append("g.magnitude<=?"); params.append(max_mag)
+        if keyword:
+            where.append("g.summary LIKE ?"); params.append(f"%{keyword}%")
+        if gene:
+            if not has_genes:
+                raise NotFound("gene lookup table not built", entity="gene_lookup",
+                               suggestion="run build_gene_lookup.py")
+            where.append("gl.gene=?"); params.append(gene)
+        # gene comes solely from the dbSNP GENEINFO lookup (filter + display).
+        gsel = "gl.gene" if has_genes else "NULL"
+        join = " LEFT JOIN gene_lookup gl ON gl.rsid=g.rsid" if has_genes else ""
+        sql = (f"SELECT g.rsid,g.allele1,g.allele2,g.magnitude,g.repute,g.summary,"
+               f"g.orientation,{gsel} AS gene FROM genotype_attrs g{join}")
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        cand = sn.execute(sql, params).fetchall()
+    if not cand:
+        return FindingsOut(total_matches=0, findings=[])
+
+    rsids = sorted({r["rsid"] for r in cand})
+    user = {}
+    with closing(config.connect_ro("genome")) as gn:
+        for i in range(0, len(rsids), 900):  # SQLite variable limit
+            chunk = rsids[i:i + 900]
+            ph = ",".join("?" * len(chunk))
+            for v in gn.execute("SELECT rsid,chrom,pos,ref,alt,gt,filter "
+                                f"FROM variants WHERE rsid IN ({ph})", chunk):
+                user[v["rsid"]] = v
+
+    findings = []
+    for r in cand:
+        v = user.get(r["rsid"])
+        if not v:
+            continue
+        alleles = _gt_alleles(v["gt"], v["ref"], v["alt"])
+        if not alleles or len(alleles) != 2:
+            continue
+        if not _alleles_match(alleles, r["allele1"], r["allele2"], r["orientation"]):
+            continue
+        if chrom and str(v["chrom"]) != str(chrom):
+            continue
+        findings.append(Finding(
+            rsid=r["rsid"], gene=r["gene"], chrom=v["chrom"], pos=v["pos"],
+            genotype=f"({r['allele1']};{r['allele2']})",
+            magnitude=r["magnitude"], repute=r["repute"], summary=r["summary"]))
+    findings.sort(key=_ORDER[order_by])
+    return FindingsOut(total_matches=len(findings), findings=findings[:limit])
+
+
+# ─── search_snpedia ───────────────────────────────────────────────────────
+@mcp.tool()
+@tool_guard
+async def search_snpedia(rsid: str | None = None, keyword: str | None = None,
+                         extract_pmids: bool = True
+                         ) -> SnpediaPageOut | SnpediaSearchOut | ErrorOut:
+    """Full SNPedia wiki content for a variant by rsID (with cited PMIDs), or a
+    keyword search across SNPedia returning up to 20 excerpts."""
+    if not rsid and not keyword:
+        raise GenoscopeError("provide rsid or keyword")
+    return await asyncio.to_thread(_search_snpedia, rsid, keyword, extract_pmids)
+
+
+def _search_snpedia(rsid, keyword, extract_pmids):
+    with closing(config.connect_ro("snpedia")) as sn:
+        if rsid:
+            r = _norm_rsid(rsid)
+            title = "Rs" + r[2:]
+            row = sn.execute("SELECT page_id,fetched_at,raw_json FROM snpedia_pages "
+                             "WHERE title=? COLLATE NOCASE", (title,)).fetchone()
+            if not row:
+                raise NotFound(f"no SNPedia entry for {r}", entity="snpedia",
+                               suggestion="try search_snpedia with a keyword")
+            pmids = None
+            if extract_pmids:
+                pmids = [str(x["pmid"]) for x in sn.execute(
+                    "SELECT DISTINCT pmid FROM snpedia_references "
+                    "WHERE page_id=? AND pmid IS NOT NULL AND pmid<>''",
+                    (row["page_id"],))]
+            return SnpediaPageOut(rsid=r, content=_wikitext(row["raw_json"]) or "",
+                                  scraped_at=row["fetched_at"], pmids=pmids,
+                                  attribution=ATTRIB)
+        rows = sn.execute("SELECT title,raw_json FROM snpedia_pages "
+                          "WHERE raw_json LIKE ? LIMIT 20", (f"%{keyword}%",)).fetchall()
+        matches = []
+        for r in rows:
+            wt = _wikitext(r["raw_json"]) or ""
+            i = wt.lower().find(keyword.lower())
+            ex = wt[max(0, i - 60):i + 140] if i >= 0 else wt[:200]
+            matches.append(SnpediaMatch(rsid=_norm_rsid(r["title"]) or r["title"],
+                                        excerpt=" ".join(ex.split())[:200]))
+        return SnpediaSearchOut(keyword=keyword, matches=matches, attribution=ATTRIB)
+
+
+# ─── search_literature (local PubMed metadata; NOT the external PubMed API) ──
+@mcp.tool()
+@tool_guard
+async def search_literature(query: str, max_results: int = 10,
+                            include_abstract: bool = True) -> LiteratureOut | ErrorOut:
+    """Search the locally downloaded PubMed metadata (title + abstract) for this
+    genome's literature: titles, journals, authors, abstracts, PMIDs, and whether
+    full text is available (PMCID). Fully local — no external API call."""
+    if not query or not query.strip():
+        raise GenoscopeError("query is required")
+    max_results = max(1, min(int(max_results), 50))
+    return await asyncio.to_thread(_search_literature, query.strip(),
+                                   max_results, include_abstract)
+
+
+def _search_literature(query, max_results, include_abstract) -> LiteratureOut:
+    like = f"%{query}%"
+    with closing(config.connect_ro("pubmed")) as pm:
+        total = pm.execute("SELECT count(*) FROM articles "
+                           "WHERE title LIKE ? OR abstract LIKE ?",
+                           (like, like)).fetchone()[0]
+        rows = pm.execute(
+            "SELECT pmid,title,abstract,journal,year,doi,pmcid FROM articles "
+            "WHERE title LIKE ? OR abstract LIKE ? "
+            "ORDER BY year DESC NULLS LAST LIMIT ?",
+            (like, like, max_results)).fetchall()
+        arts = []
+        for r in rows:
+            authors = [f"{a['last_name']} {a['initials'] or ''}".strip()
+                       for a in pm.execute(
+                           "SELECT last_name,initials FROM authors WHERE pmid=? "
+                           "ORDER BY ord LIMIT 20", (r["pmid"],)) if a["last_name"]]
+            arts.append(Article(
+                pmid=r["pmid"], title=r["title"], journal=r["journal"],
+                year=r["year"], authors=authors, doi=r["doi"], pmcid=r["pmcid"],
+                has_fulltext=bool(r["pmcid"]),
+                abstract=r["abstract"] if include_abstract else None))
+    return LiteratureOut(query=query, total_matches=total,
+                         returned=len(arts), articles=arts)

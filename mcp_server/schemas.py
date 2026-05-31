@@ -1,0 +1,87 @@
+"""Pydantic output models. Annotating a tool's return type with these makes
+FastMCP emit an `outputSchema` and populate `structuredContent` (mcp.spec.md §6).
+Each tool returns its success model or `ErrorOut`, so the declared return type is
+a union and the structured error payload (§7/§13) is preserved."""
+
+from __future__ import annotations
+
+from pydantic import BaseModel
+
+
+class ErrorOut(BaseModel):
+    error: bool = True
+    error_type: str
+    message: str
+    entity: str | None = None
+    suggestion: str | None = None
+
+
+# ─── query_variant ────────────────────────────────────────────────────────
+class VariantOut(BaseModel):
+    chrom: str
+    pos: int
+    rsid: str | None = None
+    ref: str
+    alt: str
+    gt: str | None = None
+    gq: int | None = None
+    dp: int | None = None
+    qual: float | None = None
+    filter: str | None = None
+
+
+# ─── query_findings ───────────────────────────────────────────────────────
+class Finding(BaseModel):
+    rsid: str
+    gene: str | None = None
+    chrom: str | None = None
+    pos: int | None = None
+    genotype: str
+    magnitude: float | None = None
+    repute: str | None = None
+    summary: str | None = None
+
+
+class FindingsOut(BaseModel):
+    total_matches: int
+    findings: list[Finding]
+
+
+# ─── search_snpedia (two branches) ─────────────────────────────────────────
+class SnpediaPageOut(BaseModel):
+    rsid: str
+    content: str
+    scraped_at: str | None = None
+    pmids: list[str] | None = None
+    attribution: str
+
+
+class SnpediaMatch(BaseModel):
+    rsid: str
+    excerpt: str
+
+
+class SnpediaSearchOut(BaseModel):
+    keyword: str
+    matches: list[SnpediaMatch]
+    attribution: str
+
+
+# ─── search_literature ─────────────────────────────────────────────────────
+class Article(BaseModel):
+    pmid: str
+    title: str | None = None
+    journal: str | None = None
+    year: int | None = None
+    authors: list[str]
+    doi: str | None = None
+    pmcid: str | None = None
+    has_fulltext: bool
+    abstract: str | None = None
+
+
+class LiteratureOut(BaseModel):
+    query: str
+    total_matches: int
+    returned: int
+    articles: list[Article]

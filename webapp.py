@@ -641,13 +641,23 @@ def _recover_jobs_from_disk() -> None:
             _set(d.name, state="error", message="(incomplete; recovered from disk)")
 
 
+# genoscope-mcp mounted in the same process (mcp.spec.md §15). streamable_http_app()
+# must be called before the session manager is accessed (created lazily there); the
+# manager is then run inside the webapp's lifespan so it starts/stops with the app.
+from mcp_server.server import mcp as genoscope_mcp  # noqa: E402
+
+_mcp_app = genoscope_mcp.streamable_http_app()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     _recover_jobs_from_disk()
-    yield
+    async with genoscope_mcp.session_manager.run():
+        yield
 
 
 app = FastAPI(title="VCF annotation", lifespan=lifespan)
+app.mount("/mcp", _mcp_app)
 
 
 def _phase_view(j: dict) -> tuple[list[dict], float | None]:
