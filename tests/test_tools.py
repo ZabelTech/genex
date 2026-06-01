@@ -464,6 +464,34 @@ class ToolTests(unittest.TestCase):
         a = r.articles[0]
         self.assertEqual((a.pmid, a.has_fulltext, a.authors), ("123", True, ["Smith J"]))
 
+    # ── region resource: build-aware (build-liftover) ──
+    def test_region_grch37_default(self):
+        from mcp_server.resources import _region
+        out = _region("6", 31000000, 33000000)  # default GRCh37
+        self.assertEqual((out["query_build"], out["lifted_from"]), ("GRCh37", None))
+        self.assertEqual({v["rsid"] for v in out["variants"]}, {"rs6001", "rs6002"})
+
+    def test_region_grch38_lifts_both_endpoints(self):
+        # A GRCh38 window is lifted (both endpoints) onto the chr6 GRCh37 block before
+        # the lookup. Stub the lift so no pyliftover/chain is needed.
+        from mcp_server import tools
+        from mcp_server.resources import _region
+        orig = tools._lift_to_grch37
+        tools._lift_to_grch37 = lambda chrom, pos: (
+            "6", 31000000 if pos < 50_000_000 else 33000000)
+        try:
+            out = _region("6", 40000000, 60000000, build="GRCh38")
+        finally:
+            tools._lift_to_grch37 = orig
+        self.assertEqual(out["query_build"], "GRCh38")
+        self.assertEqual(out["lifted_from"], "GRCh38 6:40000000-60000000")
+        self.assertEqual({v["rsid"] for v in out["variants"]}, {"rs6001", "rs6002"})
+
+    def test_region_unknown_build_is_structured_error(self):
+        from mcp_server.resources import _region
+        out = _region("6", 1, 2, build="hg99")
+        self.assertTrue(out.get("error"))
+
     # ── lazy path resolution (config) ──
     def test_genome_db_resolved_lazily(self):
         # repoint mid-process; tools must pick it up without reimport/restart
