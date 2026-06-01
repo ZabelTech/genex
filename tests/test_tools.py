@@ -54,6 +54,10 @@ def _build_genome(path):
         # legitimately resolves to BOTH -> query_variant returns the honest set.
         ("12", 1000, "rs_alt_c", "T", "C", 60.0, "PASS", "0/1", 40, 99),
         ("12", 1000, "rs_alt_a", "T", "A", 60.0, "PASS", "0/1", 40, 99),
+        # Two correlated chr6 (HLA-like) findings inside one LD block: G/G and T/T.
+        # Their odds ratios must not be multiplied (ld-aggregation.spec.md).
+        ("6", 32000000, "rs6001", "A", "G", 60.0, "PASS", "1/1", 40, 99),  # G/G
+        ("6", 32500000, "rs6002", "C", "T", 60.0, "PASS", "1/1", 40, 99),  # T/T
     ])
     # Coverage track (coverage-track.spec.md): 1-based inclusive intervals, NO
     # variant rows inside them — so a lookup there hits no ALT call and must be
@@ -79,7 +83,13 @@ def _build_snpedia(path):
         CREATE TABLE gene_lookup (rsid TEXT PRIMARY KEY, gene TEXT);
         CREATE TABLE snpedia_loci (rsid TEXT, chrom TEXT, pos INTEGER,
             ref TEXT, alt TEXT, PRIMARY KEY(rsid,chrom,pos,ref,alt));
+        CREATE TABLE ld_blocks (chrom TEXT, start INTEGER, end INTEGER,
+            block_id INTEGER, population TEXT,
+            PRIMARY KEY(chrom,start,population));
     """)
+    # One EUR LD block spanning both chr6 HLA-like findings -> they share a clump.
+    c.execute("INSERT INTO ld_blocks VALUES (?,?,?,?,?)",
+              ("6", 31000000, 33000000, 1, "EUR"))
     # gene comes solely from the dbSNP GENEINFO lookup table
     c.executemany("INSERT INTO gene_lookup VALUES (?,?)", [
         ("rs53576", "OXTR"), ("rs1801133", "MTHFR"), ("rs1815739", "ACTN3"),
@@ -97,6 +107,9 @@ def _build_snpedia(path):
         # an rsID lookup resolves the position, finds no ALT, and the coverage track
         # reports homozygous reference (coverage-track.spec.md).
         ("rs8888888", "20", 1500, "A", "G"),
+        # The two chr6 HLA-like findings, joined to the genome by position.
+        ("rs6001", "6", 32000000, "A", "G"),
+        ("rs6002", "6", 32500000, "C", "T"),
     ])
     c.executemany("INSERT INTO genotype_attrs VALUES (?,?,?,?,?,?,?)", [
         ("rs53576", "G", "G", 2.5, "Good", "Optimistic and empathetic", "plus"),
@@ -109,6 +122,9 @@ def _build_snpedia(path):
         ("rs55555", "T", "T", 5.0, "Bad", "palindromic homozygote T", "plus"),
         # palindromic A/T strand flip: minus (T;T) complements to plus (A;A) = user
         ("rs66666", "T", "T", 4.0, "Bad", "palindromic flip, minus == plus A;A", "minus"),
+        # Two correlated chr6 findings (different magnitudes) in one LD block.
+        ("rs6001", "G", "G", 2.3, "Bad", "HLA-region risk A", "plus"),
+        ("rs6002", "T", "T", 2.0, "Bad", "HLA-region risk B", "plus"),
         # ACTN3 R577X: SNPedia keys rs1815739; the genome keyed the co-located
         # rs1857733425 at the same site -> only a position join links them.
         ("rs1815739", "C", "C", 2.2, "Good", "muscle performance (ACTN3 R577X)", "plus"),
@@ -365,6 +381,51 @@ class ToolTests(unittest.TestCase):
                          ("rs1815739", "ACTN3", "(C;C)", "Good"))
         self.assertEqual(hit.magnitude, 2.2)
         self.assertEqual((str(hit.chrom), hit.pos), ("11", 66328095))
+
+    # ── LD clumping (ld-aggregation.spec.md) ──
+    def test_findings_clump_annotates(self):
+        # Both chr6 findings sit in one LD block -> same clump_id, clump_size 2.
+        # clump=False (default) still returns both, just annotated.
+        f = run(query_findings(chrom="6"))
+        self.assertEqual(f.total_matches, 2)
+        self.assertFalse(f.clumped)
+        self.assertEqual({hit.clump_id for hit in f.findings}, {f.findings[0].clump_id})
+        self.assertEqual([hit.clump_size for hit in f.findings], [2, 2])
+
+    def test_findings_clump_collapses_to_lead(self):
+        # clump=True -> one lead (the higher-magnitude rs6001), the other suppressed
+        # into clump_members, with a "don't multiply" note. ORs are never multiplied.
+        f = run(query_findings(chrom="6", clump=True))
+        self.assertTrue(f.clumped)
+        self.assertEqual(f.total_matches, 1)
+        lead = f.findings[0]
+        self.assertEqual((lead.rsid, lead.clump_size, lead.clump_members),
+                         ("rs6001", 2, ["rs6002"]))
+        self.assertIn("do not multiply", lead.clump_note)
+
+    def test_findings_distinct_loci_not_clumped(self):
+        # clump_id is stable WITHIN a result set: co-located findings share it, those
+        # at distinct loci do not. (It indexes groups in this response, not a global
+        # block id — so it's only comparable within one call.)
+        by_rsid = {hit.rsid: hit for hit in run(query_findings(limit=100)).findings}
+        self.assertEqual(by_rsid["rs6001"].clump_id, by_rsid["rs6002"].clump_id)
+        self.assertNotEqual(by_rsid["rs6001"].clump_id, by_rsid["rs53576"].clump_id)
+
+    def test_build_ld_blocks(self):
+        import build_ld_blocks as bl
+        bed = os.path.join(self.tmp, "ld.bed")
+        with open(bed, "w") as fh:
+            fh.write("# header\n6\t30999999\t33000000\n6\t33000000\t34000000\t7\n")
+        db = os.path.join(self.tmp, "ld.db")
+        sqlite3.connect(db).close()
+        self.assertEqual(bl.build(bed, db, population="EUR"), 2)
+        con = sqlite3.connect(db)
+        rows = con.execute("SELECT chrom,start,end,block_id,population FROM "
+                           "ld_blocks ORDER BY start").fetchall()
+        con.close()
+        # 0-based 30999999 -> 1-based 31000000; first block auto-id 0, second explicit 7.
+        self.assertEqual(rows[0], ("6", 31000000, 33000000, 0, "EUR"))
+        self.assertEqual(rows[1][3], 7)
 
     def test_gene_symbol_parser(self):
         import build_gene_lookup as b

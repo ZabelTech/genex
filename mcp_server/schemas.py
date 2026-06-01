@@ -57,11 +57,20 @@ class Finding(BaseModel):
     magnitude: float | None = None
     repute: str | None = None
     summary: str | None = None
+    # LD clumping (ld-aggregation.spec.md): findings sharing a clump_id sit in one
+    # LD block / locus and are NOT independent — their odds ratios must not be
+    # multiplied. clump_size is that group's count. When clump=True the group's lead
+    # carries clump_members (the suppressed rsIDs) + clump_note.
+    clump_id: int | None = None
+    clump_size: int = 1
+    clump_members: list[str] | None = None
+    clump_note: str | None = None
 
 
 class FindingsOut(BaseModel):
     total_matches: int
     findings: list[Finding]
+    clumped: bool = False
 
 
 # ─── search_snpedia (two branches) ─────────────────────────────────────────

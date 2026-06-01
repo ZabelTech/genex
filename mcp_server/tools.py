@@ -279,25 +279,87 @@ async def query_findings(rsid: str | None = None, gene: str | None = None,
                          min_magnitude: float | None = None,
                          max_magnitude: float | None = None,
                          repute: str | None = None, keyword: str | None = None,
-                         limit: int = 25,
-                         order_by: str = "magnitude_desc") -> FindingsOut | ErrorOut:
+                         limit: int = 25, order_by: str = "magnitude_desc",
+                         clump: bool = False) -> FindingsOut | ErrorOut:
     """SNPedia-matched findings for the user's genome: genotypes the user actually
     carries that SNPedia annotates, with magnitude, repute (Good/Bad), gene and a
     plain-language summary. Filter by gene, magnitude range, repute, keyword,
     chromosome. Matching is strand-aware via SNPedia's StabilizedOrientation. `gene`
     is the canonical dbSNP gene from a prebuilt GENEINFO lookup table — the same
     source for both filtering and display — and may be null for variants dbSNP
-    assigns no gene (e.g. intergenic)."""
+    assigns no gene (e.g. intergenic). Every finding is annotated with a clump_id /
+    clump_size grouping correlated findings in the same LD block (do not multiply
+    their odds ratios); `clump=True` collapses each clump to its lead finding."""
     if order_by not in _ORDER:
         raise GenoscopeError(f"invalid order_by; choose one of {list(_ORDER)}")
     limit = max(1, min(int(limit), 100))
     return await asyncio.to_thread(
         _query_findings, rsid, gene, chrom, min_magnitude, max_magnitude,
-        repute, keyword, limit, order_by)
+        repute, keyword, limit, order_by, clump)
+
+
+_CLUMP_WINDOW = 500_000  # bp; fallback grouping span when no LD block covers a site
+
+
+def _load_ld_blocks(sn, population="EUR"):
+    """chrom -> [(start, end, block_id)] from the optional `ld_blocks` table
+    (ld-aggregation.spec.md), 1-based inclusive. Prefers the given population; falls
+    back to all rows if that population is absent. {} if the table isn't built."""
+    if not _has_table(sn, "ld_blocks"):
+        return {}
+    rows = sn.execute("SELECT chrom,start,end,block_id FROM ld_blocks "
+                      "WHERE population=?", (population,)).fetchall()
+    if not rows:
+        rows = sn.execute("SELECT chrom,start,end,block_id FROM ld_blocks").fetchall()
+    blocks = {}
+    for r in rows:
+        blocks.setdefault(str(r["chrom"]), []).append(
+            (r["start"], r["end"], r["block_id"]))
+    return blocks
+
+
+def _clump_key(f, blocks):
+    """Group key for a finding: its LD block if one covers it, else its gene, else a
+    coarse positional window (clearly weaker than LD — flagged in the note)."""
+    for s, e, bid in blocks.get(str(f.chrom), []):
+        if f.pos is not None and s <= f.pos <= e:
+            return ("block", bid)
+    if f.gene:
+        return ("gene", f.gene)
+    return ("win", str(f.chrom), (f.pos or 0) // _CLUMP_WINDOW)
+
+
+def _assign_clumps(findings, blocks):
+    """Stamp clump_id (a stable small int per group) + clump_size on each finding."""
+    from collections import Counter
+    keys = [_clump_key(f, blocks) for f in findings]
+    sizes, ids = Counter(keys), {}
+    for f, k in zip(findings, keys):
+        f.clump_id = ids.setdefault(k, len(ids))
+        f.clump_size = sizes[k]
+
+
+def _collapse_clumps(findings):
+    """One lead per clump (highest magnitude); the lead lists its suppressed
+    members + a note. Findings must already carry clump_id (via _assign_clumps)."""
+    groups = {}
+    for f in findings:
+        groups.setdefault(f.clump_id, []).append(f)
+    leads = []
+    for members in groups.values():
+        members.sort(key=lambda f: -(f.magnitude or 0.0))
+        lead = members[0]
+        if len(members) > 1:
+            lead.clump_members = sorted(m.rsid for m in members[1:])
+            lead.clump_note = (f"{len(members)} correlated findings in this LD "
+                               "block/locus — treat as one signal; do not multiply "
+                               "their odds ratios")
+        leads.append(lead)
+    return leads
 
 
 def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
-                    limit, order_by) -> FindingsOut:
+                    limit, order_by, clump=False) -> FindingsOut:
     with closing(config.connect_ro("snpedia")) as sn:
         has_genes = _has_table(sn, "gene_lookup")
         where, params = [], []
@@ -341,6 +403,7 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
                                      f"WHERE rsid IN ({ph})", chunk):
                     loci.setdefault(lr["rsid"], set()).add(
                         (str(lr["chrom"]), int(lr["pos"])))
+        blocks = _load_ld_blocks(sn)  # for LD clumping (ld-aggregation.spec.md)
 
     # Genome variants keyed by position (for loci-resolved rsIDs) and by rsID (a
     # fallback for rsIDs dbSNP didn't place — preserves the pre-position behaviour).
@@ -385,8 +448,12 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
                 genotype=f"({r['allele1']};{r['allele2']})",
                 magnitude=r["magnitude"], repute=r["repute"], summary=r["summary"]))
             break  # one finding per SNPedia genotype row; avoid duplicate genome rows
+    _assign_clumps(findings, blocks)  # annotate correlated findings (do not stack ORs)
+    if clump:
+        findings = _collapse_clumps(findings)
     findings.sort(key=_ORDER[order_by])
-    return FindingsOut(total_matches=len(findings), findings=findings[:limit])
+    return FindingsOut(total_matches=len(findings), findings=findings[:limit],
+                       clumped=clump)
 
 
 # ─── search_snpedia ───────────────────────────────────────────────────────
