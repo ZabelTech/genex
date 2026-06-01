@@ -146,13 +146,39 @@ def _allele_compatible(g_ref, g_alt, records) -> bool:
                for ref, alt in records)
 
 
+def _callable_status(conn, sites):
+    """Resolve a no-variant lookup to a coverage status via the genome's optional
+    `callable_regions` track (coverage-track.spec.md), or None if the table is
+    absent or no interval covers any of `sites` (an iterable of (chrom, pos)).
+    A 'callable' interval means the genome was sequenced here and matches the
+    reference -> ('homozygous_reference', mean_dp); a low/no-coverage interval ->
+    ('no_coverage', mean_dp) (the site wasn't reliably read). Intervals are 1-based
+    inclusive (the builder converts 0-based half-open BED). Returns the first hit,
+    preferring a 'callable' interval when several overlap."""
+    if not _has_table(conn, "callable_regions"):
+        return None
+    for ch, p in sites:
+        row = conn.execute(
+            "SELECT status, mean_dp FROM callable_regions "
+            "WHERE chrom=? AND ? BETWEEN start AND end "
+            "ORDER BY (status='callable') DESC LIMIT 1",
+            (str(ch), int(p))).fetchone()
+        if row:
+            st = ("homozygous_reference" if row["status"] == "callable"
+                  else "no_coverage")
+            return (st, row["mean_dp"])
+    return None
+
+
 def _query_variant(rsid, chrom, pos) -> VariantsOut:
     cols = "chrom,pos,rsid,ref,alt,gt,gq,dp,qual,filter"
+    cover = None
     with closing(config.connect_ro("genome")) as c:
         if rsid:
             ent = _norm_rsid(rsid)
             rows = c.execute(f"SELECT {cols} FROM variants WHERE rsid=?",
                              (ent,)).fetchall()
+            sites = []
             if not rows:  # rsID miss: recover via the rsID's GRCh37 locus (the
                 by_loc = {}  # genome may key a co-located rsID here). Group dbSNP
                 for ch, p, ref, alt in _snpedia_loci(ent):  # records by position,
@@ -164,11 +190,18 @@ def _query_variant(rsid, chrom, pos) -> VariantsOut:
                         (ch, p)).fetchall()
                     rows += [v for v in cand
                              if _allele_compatible(v["ref"], v["alt"], recs)]
+                sites = list(by_loc.keys())  # candidate positions for coverage check
         else:
             ent = f"{chrom}:{pos}"
+            sites = [(str(chrom), int(pos))]
             rows = c.execute(f"SELECT {cols} FROM variants WHERE chrom=? AND pos=?",
                              (str(chrom), int(pos))).fetchall()
+        if not rows:  # no ALT call here — is the site callable (hom-ref) or unread?
+            cover = _callable_status(c, sites)
     if not rows:
+        if cover:
+            return VariantsOut(total_matches=0, variants=[],
+                               status=cover[0], region_mean_dp=cover[1])
         raise NotFound(f"variant {ent} not found in this genome", entity="variant",
                        suggestion="check the rsID / position (genome build is GRCh37)")
     rows.sort(key=lambda r: r["filter"] != "PASS")  # PASS first; stable otherwise

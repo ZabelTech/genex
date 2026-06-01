@@ -33,6 +33,13 @@ class VariantOut(BaseModel):
 class VariantsOut(BaseModel):
     total_matches: int
     variants: list[VariantOut]
+    # Coverage disambiguation (coverage-track.spec.md): "variant" when matches are
+    # present; on a no-variant lookup the callable_regions track resolves it to
+    # "homozygous_reference" (callable, matches the reference) or "no_coverage" (the
+    # site wasn't reliably sequenced — we don't know). Absent track / uncovered site
+    # stays a not_found error, never a fabricated negative.
+    status: str = "variant"
+    region_mean_dp: float | None = None
 
 
 # ─── query_findings ───────────────────────────────────────────────────────

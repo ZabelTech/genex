@@ -55,6 +55,16 @@ def _build_genome(path):
         ("12", 1000, "rs_alt_c", "T", "C", 60.0, "PASS", "0/1", 40, 99),
         ("12", 1000, "rs_alt_a", "T", "A", 60.0, "PASS", "0/1", 40, 99),
     ])
+    # Coverage track (coverage-track.spec.md): 1-based inclusive intervals, NO
+    # variant rows inside them — so a lookup there hits no ALT call and must be
+    # disambiguated by callability, not returned as a bare "not found".
+    c.execute("CREATE TABLE callable_regions (chrom TEXT, start INTEGER, end INTEGER,"
+              " status TEXT, mean_dp REAL, PRIMARY KEY(chrom,start))")
+    c.executemany("INSERT INTO callable_regions VALUES (?,?,?,?,?)", [
+        ("20", 1000, 2000, "callable", 42.0),     # sequenced, hom-reference here
+        ("21", 1, 100, "no_coverage", 0.0),        # site not read
+        ("21", 200, 300, "low_coverage", 3.0),     # read too shallowly to call
+    ])
     c.commit(); c.close()
 
 
@@ -83,6 +93,10 @@ def _build_snpedia(path):
         ("rs1815739", "11", 66328095, "T", "A"),
         ("rs7777777", "12", 1000, "T", "C"),
         ("rs7777777", "12", 1000, "T", "A"),
+        # rs8888888 places to 20:1500 — a callable region with NO genome variant, so
+        # an rsID lookup resolves the position, finds no ALT, and the coverage track
+        # reports homozygous reference (coverage-track.spec.md).
+        ("rs8888888", "20", 1500, "A", "G"),
     ])
     c.executemany("INSERT INTO genotype_attrs VALUES (?,?,?,?,?,?,?)", [
         ("rs53576", "G", "G", 2.5, "Good", "Optimistic and empathetic", "plus"),
@@ -179,6 +193,8 @@ class ToolTests(unittest.TestCase):
         self.assertEqual({x.alt for x in v.variants}, {"C", "A"})
 
     def test_variant_not_found_is_structured_error(self):
+        # A site with neither a variant nor a callable_regions interval stays an
+        # honest not_found — coverage disambiguation never fabricates a negative.
         e = run(query_variant(rsid="rs999999"))
         self.assertIsInstance(e, ErrorOut)
         self.assertEqual(e.error_type, "not_found")
@@ -187,6 +203,66 @@ class ToolTests(unittest.TestCase):
     def test_variant_requires_input(self):
         e = run(query_variant())
         self.assertIsInstance(e, ErrorOut)
+
+    # ── coverage track: disambiguate "not found" (coverage-track.spec.md) ──
+    def test_variant_present_has_variant_status(self):
+        # A real ALT call carries status="variant" (the default), distinct from the
+        # no-variant statuses below.
+        v = run(query_variant(rsid="rs53576"))
+        self.assertIsInstance(v, VariantsOut)
+        self.assertEqual(v.status, "variant")
+
+    def test_variant_homozygous_reference_by_position(self):
+        # 20:1500 is inside a 'callable' interval with no ALT call -> the genome was
+        # sequenced here and matches the reference. NOT a bare not_found.
+        v = run(query_variant(chrom="20", pos=1500))
+        self.assertIsInstance(v, VariantsOut)
+        self.assertEqual((v.total_matches, v.status, v.region_mean_dp),
+                         (0, "homozygous_reference", 42.0))
+
+    def test_variant_homozygous_reference_by_rsid(self):
+        # rsID path: rs8888888 resolves (via snpedia_loci) to 20:1500, no ALT there,
+        # callable -> homozygous_reference.
+        v = run(query_variant(rsid="rs8888888"))
+        self.assertEqual((v.total_matches, v.status), (0, "homozygous_reference"))
+
+    def test_variant_no_coverage(self):
+        # 21:50 was not read -> "no_coverage" (we don't know), clinically opposite to
+        # homozygous_reference and must not be reported as "you don't carry it".
+        v = run(query_variant(chrom="21", pos=50))
+        self.assertEqual(v.status, "no_coverage")
+
+    def test_variant_low_coverage_is_no_coverage(self):
+        # Read too shallowly to call confidently -> also "no_coverage", not hom-ref.
+        v = run(query_variant(chrom="21", pos=250))
+        self.assertEqual(v.status, "no_coverage")
+
+    def test_variant_uncovered_site_still_not_found(self):
+        # Outside every callable interval and with no variant -> still not_found
+        # (no track information for this site).
+        e = run(query_variant(chrom="22", pos=5))
+        self.assertIsInstance(e, ErrorOut)
+        self.assertEqual(e.error_type, "not_found")
+
+    def test_build_callable_regions(self):
+        # The ingester maps a 0-based half-open depth BED to 1-based inclusive rows
+        # and derives status from depth via the thresholds.
+        import build_callable_regions as bc
+        self.assertEqual(bc.classify(40, 10, 1), "callable")
+        self.assertEqual(bc.classify(3, 10, 1), "low_coverage")
+        self.assertEqual(bc.classify(0, 10, 1), "no_coverage")
+        bed = os.path.join(self.tmp, "cov.bed")
+        with open(bed, "w") as fh:
+            fh.write("# comment\n5\t999\t2000\t40\n5\t3000\t3100\t0\n")
+        db = os.path.join(self.tmp, "cov.db")
+        self.assertEqual(bc.build(bed, db), 2)
+        con = sqlite3.connect(db)
+        rows = con.execute("SELECT chrom,start,end,status,mean_dp FROM "
+                           "callable_regions ORDER BY start").fetchall()
+        con.close()
+        # BED start 999 (0-based) -> 1000 (1-based inclusive); depth 40 -> callable.
+        self.assertEqual(rows[0], ("5", 1000, 2000, "callable", 40.0))
+        self.assertEqual(rows[1][3], "no_coverage")
 
     # ── query_findings (live allele match) ──
     def test_findings_match_direct_strand(self):
