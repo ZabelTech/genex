@@ -67,6 +67,8 @@ Added to `requirements.txt` (installed and verified in `.venv`):
 mcp==1.27.*
 diskcache>=5.6
 httpx>=0.28          # also pulled transitively by mcp
+pyliftover>=0.4      # optional: only the query_variant/region build="GRCh38" path
+                     # uses it (+ ref/hg38ToHg19.over.chain.gz); see §8, §14
 ```
 
 **Compatibility note (verified by dry-run).** A bare `pip install mcp` upgrades
@@ -98,11 +100,13 @@ mcp_server/
 ├── errors.py          # GenoscopeError hierarchy + error_payload()
 ├── schemas.py         # Pydantic OUTPUT models (→ outputSchema / structuredContent)
 ├── tools.py           # query_variant, query_findings, search_snpedia, search_literature
-├── resources.py       # genome:// variants / findings / region
+├── resources.py       # genome:// variants / findings / region (region is build-aware, §9)
 └── prompts.py         # genome_overview, variant_briefing
 build_snpedia_db.py     # builds data/snpedia.db (+ genotype_attrs w/ orientation)
-build_gene_lookup.py    # builds gene_lookup(rsid,gene) into data/snpedia.db from dbSNP GENEINFO
-tests/test_tools.py     # 19 hermetic unittest tests over fixture DBs
+build_gene_lookup.py    # builds gene_lookup(rsid,gene) + snpedia_loci into data/snpedia.db from dbSNP
+build_callable_regions.py  # ingests a coverage/callability BED -> genome callable_regions (§7.2)
+build_ld_blocks.py      # ingests an LD-block BED -> ld_blocks in data/snpedia.db (§7.2)
+tests/test_tools.py     # 38 hermetic unittest tests over fixture DBs
 webapp.py               # mounts mcp.streamable_http_app() at /mcp (§15)
 ```
 
@@ -134,8 +138,8 @@ reference data the setup script downloads.
 
 ```
 data/                      # session data the MCP server reads (gitignored)
-├── snpedia.db             # SNPedia wiki + genotype_attrs/gene_lookup/snpedia_loci
-│                          #   tables (built; see §7.2)
+├── snpedia.db             # SNPedia wiki + genotype_attrs/gene_lookup/snpedia_loci/
+│                          #   ld_blocks tables (built; see §7.2)
 ├── snpedia_mirror.sql.gz  # SNPedia source dump (moved out of ref/)
 ├── snpedia_rsid2pmid.sqlite   # curated rsID->PMID index (build_snpedia.py)
 ├── litvar_rsid2pmid.sqlite    # text-mined rsID->PMID index (build_litvar.py)
@@ -215,7 +219,7 @@ external call, no per-query subprocess. (This replaces an earlier live
 `bcftools`-region-query approach whose filter used the SNPedia `{{Rsnum|Gene=}}`
 while its display used dbSNP — the split this fixes.)
 
-**Position join — `snpedia_loci` (implemented; see `actn3.bug.md`).** The genome's
+**Position join — `snpedia_loci` (implemented).** The genome's
 assigned rsID can differ from SNPedia's at a site: dbSNP can carry **co-located
 records** (a famous SNV and a newer INDEL at the same POS/REF/ALT) or genuine
 merges, and `bcftools annotate -c ID` keys the genome to whichever record it picks
@@ -240,7 +244,36 @@ allele-identical co-located records are the same physical variant (one genome
 row), and a true multiallelic site legitimately yields more than one row — hence
 `query_variant` returns **all** surviving matches (§8). `query_findings` already
 allele-matches every genome row at the site (StabilizedOrientation), so it needs
-no `ref`/`alt` and is unchanged. See `query_variant_allele_fallback.spec.md`.
+no `ref`/`alt` and is unchanged.
+
+**Coverage track — `callable_regions` (implemented).** A variants-only VCF can't
+distinguish three cases `query_variant` collapsed into one `not_found`: the site
+wasn't sequenced, the genome is **homozygous reference** (such sites aren't emitted),
+or it genuinely isn't a variant — and the first two are clinically opposite. An
+**optional** genome-side `callable_regions(chrom, start, end, status, mean_dp)` table
+(1-based inclusive intervals; `status` ∈ callable | low_coverage | no_coverage)
+disambiguates: on a no-variant lookup, a site inside a `callable` interval →
+`homozygous_reference` (+`region_mean_dp`); inside a low/no-coverage interval →
+`no_coverage`; an absent table or an uncovered site stays `not_found` (never a
+fabricated negative). `VariantsOut` carries `status` + `region_mean_dp`.
+`build_callable_regions.py` ingests a coverage/callability BED (0-based half-open →
+1-based inclusive) into the run's `result.sqlite`. The upstream coverage source
+(mosdepth / GATK CallableLoci over the BAM, or a gVCF's non-variant blocks) is the
+operator's to supply — the VCF pipeline doesn't yet emit it; absent it, behaviour is
+unchanged.
+
+**LD blocks — `ld_blocks` (implemented).** Several `query_findings` matches in one LD
+block (e.g. the HLA region) are correlated — their odds ratios must **not** be
+multiplied. An **optional**, population-specific
+`ld_blocks(chrom, start, end, block_id, population)` table (1-based inclusive; e.g.
+the Berisa–Pickrell approximately-independent EUR blocks) lets `query_findings` stamp
+every finding with a `clump_id` + `clump_size` (falling back to gene, then a coarse
+positional window when no block covers a site). `clump=True` collapses each clump to
+its highest-magnitude lead, listing the suppressed `clump_members` + a "do not
+multiply odds ratios" `clump_note`. It deliberately **flags** correlation rather than
+computing a combined OR (invalid without effect sizes / independence — that's PRS,
+§17). `build_ld_blocks.py` ingests an LD-block BED into `data/snpedia.db`. LD is
+population-specific, so the block set is tagged by ancestry (default EUR).
 
 ### 7.3 External sources
 
@@ -288,12 +321,22 @@ Implementation notes:
   multiallelic sites, so all are returned. On an **rsID miss**, fall back to the
   rsID's GRCh37 locus via `snpedia_loci` and retry by position, keeping only
   **allele-compatible** rows (recovers co-located / merged rsIDs, drops co-located
-  decoys — §7.2). The `genome://variants/{rsid}` resource follows this payload.
+  decoys — §7.2). A **`build`** parameter (default GRCh37, the genome's build; plus
+  GRCh38/hg-style aliases) lets a **GRCh38** `(chrom,pos)` be lifted to GRCh37 via
+  `pyliftover` + the UCSC chain before lookup — a missing dep/chain or an unmappable
+  coordinate returns a structured `not_found`, never a wrong-build hit; rsIDs are
+  build-independent and never lifted (`query_build`/`lifted_from` record provenance).
+  A no-variant lookup is disambiguated against the `callable_regions` track
+  (`status`/`region_mean_dp` — §7.2). The `genome://variants/{rsid}` resource follows
+  this payload.
 - **query_findings** — live allele-match (§7.2) joined by **GRCh37 position**:
   resolve each candidate SNPedia rsID to its locus via `snpedia_loci`, then
   allele-match against **all** genome rows at that position (rsID fallback for
   rsIDs dbSNP didn't place). `order_by` against a **whitelist** (never
-  interpolate); page + `COUNT(*)` queries; runs off the event loop (§12).
+  interpolate); page + `COUNT(*)` queries; runs off the event loop (§12). Every
+  finding is annotated with an LD **`clump_id`/`clump_size`** (`ld_blocks` — §7.2);
+  **`clump=True`** collapses correlated findings to one lead so their odds ratios
+  aren't naively stacked.
 - **search_snpedia** — our `snpedia.db` schema is `snpedia_pages(raw_json)/
   variants/genotypes/references`, **not** `snps(content,…)`: content from
   `raw_json`, PMIDs from `snpedia_references`; normalise rsID to `Rs<digits>`;
@@ -310,7 +353,10 @@ Implementation notes:
 
 `genome://variants/{rsid}`, `genome://findings/{rsid}`,
 `genome://region/{chrom}/{start}/{end}` — all local. FastMCP resource functions
-return content (str/bytes); `region` runs **off the event loop** (§12).
+return content (str/bytes); `region` runs **off the event loop** (§12). A second
+**build-aware** template `genome://region/{build}/{chrom}/{start}/{end}` lifts a
+GRCh38 window (both endpoints) to GRCh37 before the lookup (§8); the 3-segment form
+defaults to GRCh37, so neither breaks the other (distinct segment counts).
 `genome://report/{rsid}` is **out of scope** — no allele-match `*.md` reports in
 our data (§17). (If reports are added later, validate `rsid` against `^rs\d+$`
 before building `REPORTS_DIR / f"{rsid}.md"` to close path traversal, and return
@@ -373,6 +419,7 @@ Env vars (with dev-friendly handling when unset/absent — D4), defaulting to th
 | `GENOME_DB` | the run's `uploads/<job_id>/result.sqlite` (no default copy) |
 | `SNPEDIA_DB` | `data/snpedia.db` |
 | `PUBMED_DB` | `data/pubmed.sqlite` |
+| `LIFTOVER_CHAIN` | `ref/hg38ToHg19.over.chain.gz` (only read for a `build="GRCh38"` query — §8) |
 | `CACHE_DIR` | under the user's home, **not** `/tmp` (§16) |
 | `NCBI_API_KEY` / `NCBI_EMAIL` | from `.env` (shared with the webapp) |
 
@@ -482,12 +529,26 @@ All build-gating decisions are resolved. **v1 is implemented** (`mcp_server/`,
    `variants`/`findings`/`region`; prompts `genome_overview`/`variant_briefing`;
    mounted at `/mcp` with the session-manager lifespan composed into the webapp's.
    Verified end-to-end via the MCP client against real data.
-4. **Tests** ✅ — `tests/test_tools.py`: 19 hermetic `unittest` tests over fixture
+4. **Tests** ✅ — `tests/test_tools.py`: 38 hermetic `unittest` tests over fixture
    DBs (structured errors, gene/magnitude filters, opposite-strand match, lazy
-   resolution, and the `snpedia_loci` position join — co-located-rsID recovery for
+   resolution, the `snpedia_loci` position join — co-located-rsID recovery for
    both `query_variant` and `query_findings`, ACTN3-style, incl. allele-aware
-   decoy exclusion and the multiallelic multi-match case). Run:
+   decoy exclusion and the multiallelic multi-match case — plus the increment-5
+   improvements below). Run:
    `python -m unittest tests.test_tools` (or `pytest`).
+5. **Post-v1 data/tool improvements** ✅ — three fixes from a genome-analysis
+   session (the others — genotype-confidence, literature fallback, PRS, PGx,
+   ancestry — remain unimplemented):
+   - **Coverage track** — `callable_regions` disambiguates `query_variant`'s
+     `not_found` into homozygous_reference / no_coverage (§7.2).
+   - **Build-aware lookups** — `query_variant` / `genome://region` accept GRCh38
+     coordinates, lifted to GRCh37 (§8, §9).
+   - **LD clumping** — `query_findings` annotates / collapses correlated findings so
+     odds ratios aren't naively stacked (§7.2).
+   Each ships query-side logic + a tested ingester (`build_callable_regions.py`,
+   `build_ld_blocks.py`); populating the new tables needs upstream data (coverage
+   track; LD-block map) the pipeline doesn't yet emit — absent it, behaviour is
+   unchanged.
 
 Everything in §17 (external tools, report resource, PRS percentile) is **out of
 v1**. Strand handling (StabilizedOrientation) and gene resolution (dbSNP GENEINFO)

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Ingest a coverage / callability track into the genome's `callable_regions`
-table (coverage-track.spec.md).
+table (mcp.spec.md §7.2).
 
 `query_variant` collapses three distinct situations into one "not found": the site
 wasn't sequenced, the genome is homozygous reference (a variants-only VCF omits such
@@ -101,7 +101,7 @@ def build(bed_path: str, db_path: str, callable_min: float = 10.0,
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Ingest a coverage track into "
-                                 "callable_regions (coverage-track.spec.md).")
+                                 "callable_regions (mcp.spec.md §7.2).")
     ap.add_argument("bed", help="BED-like coverage/callability track (TAB-separated)")
     ap.add_argument("--genome", required=True, help="the run's result.sqlite")
     ap.add_argument("--callable-min-dp", type=float, default=10.0)

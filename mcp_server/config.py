@@ -36,8 +36,8 @@ def pubmed_db_path() -> str:
 
 
 def liftover_chain_path() -> str:
-    """UCSC GRCh38->GRCh37 chain for query_variant's build= path (build-liftover
-    .spec.md). Optional — only read when a GRCh38 coordinate is queried."""
+    """UCSC GRCh38->GRCh37 chain for query_variant's build= path (mcp.spec.md §8).
+    Optional — only read when a GRCh38 coordinate is queried."""
     return (os.environ.get("LIFTOVER_CHAIN")
             or str(SCRIPT_DIR / "ref" / "hg38ToHg19.over.chain.gz"))
 

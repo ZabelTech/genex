@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Ingest an LD-block BED into the `ld_blocks` table in data/snpedia.db
-(ld-aggregation.spec.md).
+(mcp.spec.md §7.2).
 
 query_findings returns one row per SNPedia genotype match. Several matches in the
 same LD block (e.g. the HLA region) are correlated — their odds ratios must NOT be
@@ -79,7 +79,7 @@ def build(bed_path: str, db_path: str, population: str = "EUR") -> int:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Ingest an LD-block BED into ld_blocks "
-                                 "(ld-aggregation.spec.md).")
+                                 "(mcp.spec.md §7.2).")
     ap.add_argument("bed", help="LD-block BED (TAB-separated)")
     ap.add_argument("--snpedia", default="data/snpedia.db")
     ap.add_argument("--population", default="EUR",

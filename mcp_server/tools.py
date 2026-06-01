@@ -153,7 +153,7 @@ def _allele_compatible(g_ref, g_alt, records) -> bool:
 
 def _callable_status(conn, sites):
     """Resolve a no-variant lookup to a coverage status via the genome's optional
-    `callable_regions` track (coverage-track.spec.md), or None if the table is
+    `callable_regions` track (mcp.spec.md §7.2), or None if the table is
     absent or no interval covers any of `sites` (an iterable of (chrom, pos)).
     A 'callable' interval means the genome was sequenced here and matches the
     reference -> ('homozygous_reference', mean_dp); a low/no-coverage interval ->
@@ -190,7 +190,7 @@ def _normalize_build(build) -> str:
 
 def _lift_to_grch37(chrom, pos):
     """Lift a GRCh38 (chrom, pos) to GRCh37 via pyliftover + the UCSC chain
-    (build-liftover.spec.md). Returns (chrom37, pos37). Raises a structured NotFound
+    (mcp.spec.md §8). Returns (chrom37, pos37). Raises a structured NotFound
     — never a silent wrong-build lookup — when pyliftover/the chain is missing or the
     coordinate is unmappable. The chromosome name's 'chr' prefix style is preserved
     from the input; only the position (and, rarely, the chromosome) changes."""
@@ -303,7 +303,7 @@ _CLUMP_WINDOW = 500_000  # bp; fallback grouping span when no LD block covers a 
 
 def _load_ld_blocks(sn, population="EUR"):
     """chrom -> [(start, end, block_id)] from the optional `ld_blocks` table
-    (ld-aggregation.spec.md), 1-based inclusive. Prefers the given population; falls
+    (mcp.spec.md §7.2), 1-based inclusive. Prefers the given population; falls
     back to all rows if that population is absent. {} if the table isn't built."""
     if not _has_table(sn, "ld_blocks"):
         return {}
@@ -403,7 +403,7 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
                                      f"WHERE rsid IN ({ph})", chunk):
                     loci.setdefault(lr["rsid"], set()).add(
                         (str(lr["chrom"]), int(lr["pos"])))
-        blocks = _load_ld_blocks(sn)  # for LD clumping (ld-aggregation.spec.md)
+        blocks = _load_ld_blocks(sn)  # for LD clumping (mcp.spec.md §7.2)
 
     # Genome variants keyed by position (for loci-resolved rsIDs) and by rsID (a
     # fallback for rsIDs dbSNP didn't place — preserves the pre-position behaviour).

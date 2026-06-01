@@ -55,11 +55,11 @@ def _build_genome(path):
         ("12", 1000, "rs_alt_c", "T", "C", 60.0, "PASS", "0/1", 40, 99),
         ("12", 1000, "rs_alt_a", "T", "A", 60.0, "PASS", "0/1", 40, 99),
         # Two correlated chr6 (HLA-like) findings inside one LD block: G/G and T/T.
-        # Their odds ratios must not be multiplied (ld-aggregation.spec.md).
+        # Their odds ratios must not be multiplied (mcp.spec.md §7.2).
         ("6", 32000000, "rs6001", "A", "G", 60.0, "PASS", "1/1", 40, 99),  # G/G
         ("6", 32500000, "rs6002", "C", "T", 60.0, "PASS", "1/1", 40, 99),  # T/T
     ])
-    # Coverage track (coverage-track.spec.md): 1-based inclusive intervals, NO
+    # Coverage track (mcp.spec.md §7.2): 1-based inclusive intervals, NO
     # variant rows inside them — so a lookup there hits no ALT call and must be
     # disambiguated by callability, not returned as a bare "not found".
     c.execute("CREATE TABLE callable_regions (chrom TEXT, start INTEGER, end INTEGER,"
@@ -105,7 +105,7 @@ def _build_snpedia(path):
         ("rs7777777", "12", 1000, "T", "A"),
         # rs8888888 places to 20:1500 — a callable region with NO genome variant, so
         # an rsID lookup resolves the position, finds no ALT, and the coverage track
-        # reports homozygous reference (coverage-track.spec.md).
+        # reports homozygous reference (mcp.spec.md §7.2).
         ("rs8888888", "20", 1500, "A", "G"),
         # The two chr6 HLA-like findings, joined to the genome by position.
         ("rs6001", "6", 32000000, "A", "G"),
@@ -220,7 +220,7 @@ class ToolTests(unittest.TestCase):
         e = run(query_variant())
         self.assertIsInstance(e, ErrorOut)
 
-    # ── coverage track: disambiguate "not found" (coverage-track.spec.md) ──
+    # ── coverage track: disambiguate "not found" (mcp.spec.md §7.2) ──
     def test_variant_present_has_variant_status(self):
         # A real ALT call carries status="variant" (the default), distinct from the
         # no-variant statuses below.
@@ -280,7 +280,7 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(rows[0], ("5", 1000, 2000, "callable", 40.0))
         self.assertEqual(rows[1][3], "no_coverage")
 
-    # ── build-aware lookups + liftover (build-liftover.spec.md) ──
+    # ── build-aware lookups + liftover (mcp.spec.md §8) ──
     def test_build_default_grch37_unchanged(self):
         # Default build is the genome's GRCh37: no liftover, provenance echoes it.
         v = run(query_variant(rsid="rs53576"))
@@ -382,7 +382,7 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(hit.magnitude, 2.2)
         self.assertEqual((str(hit.chrom), hit.pos), ("11", 66328095))
 
-    # ── LD clumping (ld-aggregation.spec.md) ──
+    # ── LD clumping (mcp.spec.md §7.2) ──
     def test_findings_clump_annotates(self):
         # Both chr6 findings sit in one LD block -> same clump_id, clump_size 2.
         # clump=False (default) still returns both, just annotated.

@@ -9,6 +9,6 @@ python-multipart>=0.0.7
 mcp==1.27.*
 
 # Optional: only used by query_variant(build="GRCh38") to lift a GRCh38 coordinate
-# to the genome's GRCh37 before lookup (build-liftover.spec.md). Needs the UCSC
+# to the genome's GRCh37 before lookup (mcp.spec.md §8). Needs the UCSC
 # ref/hg38ToHg19.over.chain.gz chain; a missing dep/chain -> a structured not_found.
 pyliftover>=0.4

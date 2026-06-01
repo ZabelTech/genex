@@ -33,14 +33,14 @@ class VariantOut(BaseModel):
 class VariantsOut(BaseModel):
     total_matches: int
     variants: list[VariantOut]
-    # Coverage disambiguation (coverage-track.spec.md): "variant" when matches are
+    # Coverage disambiguation (mcp.spec.md §7.2): "variant" when matches are
     # present; on a no-variant lookup the callable_regions track resolves it to
     # "homozygous_reference" (callable, matches the reference) or "no_coverage" (the
     # site wasn't reliably sequenced — we don't know). Absent track / uncovered site
     # stays a not_found error, never a fabricated negative.
     status: str = "variant"
     region_mean_dp: float | None = None
-    # Build provenance (build-liftover.spec.md): query_build echoes the requested
+    # Build provenance (mcp.spec.md §8): query_build echoes the requested
     # build; lifted_from records the original GRCh38 coordinate when a GRCh38 query
     # was lifted to the genome's GRCh37 before lookup (else null).
     query_build: str = "GRCh37"
@@ -57,7 +57,7 @@ class Finding(BaseModel):
     magnitude: float | None = None
     repute: str | None = None
     summary: str | None = None
-    # LD clumping (ld-aggregation.spec.md): findings sharing a clump_id sit in one
+    # LD clumping (mcp.spec.md §7.2): findings sharing a clump_id sit in one
     # LD block / locus and are NOT independent — their odds ratios must not be
     # multiplied. clump_size is that group's count. When clump=True the group's lead
     # carries clump_members (the suppressed rsIDs) + clump_note.
