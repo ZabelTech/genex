@@ -37,3 +37,6 @@ pubmed_all.sqlite
 # Session data the MCP server reads (genome.db, snpedia, litvar, pubmed, fulltext,
 # …). Large + regenerable. The dbSNP cache moved into the already-ignored ref/.
 data/
+
+# Claude Code local config + runtime state (machine-local, not project code)
+.claude/

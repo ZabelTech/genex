@@ -18,7 +18,7 @@ import tempfile
 import unittest
 
 from mcp_server.schemas import (ErrorOut, FindingsOut, LiteratureOut,
-                                SnpediaPageOut, SnpediaSearchOut, VariantOut)
+                                SnpediaPageOut, SnpediaSearchOut, VariantsOut)
 from mcp_server.tools import (query_findings, query_variant, search_literature,
                               search_snpedia)
 
@@ -44,6 +44,16 @@ def _build_genome(path):
         ("5", 500, "rs99999", "C", "T", 50.0, "PASS", "1/1", 30, 70),       # T/T (plus)
         ("7", 700, "rs55555", "A", "T", 50.0, "PASS", "0/0", 30, 70),       # A/A palindromic
         ("8", 800, "rs66666", "A", "T", 50.0, "PASS", "0/0", 30, 70),       # A/A palindromic
+        # ACTN3 R577X: the genome was keyed the co-located INDEL rsID (rs1857733425),
+        # NOT SNPedia's canonical rs1815739. Plus a decoy indel sharing the site, so
+        # the allele-aware fallback must keep the T->C SNV and drop the T->TA indel.
+        ("11", 66328095, "rs1857733425", "T", "C", 60.0, "PASS", "1/1", 40, 99),  # C/C
+        ("11", 66328095, "rs_indel_decoy", "T", "TA", 60.0, "PASS", "0/1", 40, 99),  # T/TA
+        # True multiallelic site: two co-located SNVs (T->C, T->A) the genome both
+        # calls, keyed under other rsIDs. A query for rs_multi (covering both ALTs)
+        # legitimately resolves to BOTH -> query_variant returns the honest set.
+        ("12", 1000, "rs_alt_c", "T", "C", 60.0, "PASS", "0/1", 40, 99),
+        ("12", 1000, "rs_alt_a", "T", "A", 60.0, "PASS", "0/1", 40, 99),
     ])
     c.commit(); c.close()
 
@@ -57,10 +67,22 @@ def _build_snpedia(path):
             raw_json TEXT);
         CREATE TABLE snpedia_references (page_id INTEGER, pmid TEXT);
         CREATE TABLE gene_lookup (rsid TEXT PRIMARY KEY, gene TEXT);
+        CREATE TABLE snpedia_loci (rsid TEXT, chrom TEXT, pos INTEGER,
+            ref TEXT, alt TEXT, PRIMARY KEY(rsid,chrom,pos,ref,alt));
     """)
     # gene comes solely from the dbSNP GENEINFO lookup table
     c.executemany("INSERT INTO gene_lookup VALUES (?,?)", [
-        ("rs53576", "OXTR"), ("rs1801133", "MTHFR"),
+        ("rs53576", "OXTR"), ("rs1801133", "MTHFR"), ("rs1815739", "ACTN3"),
+    ])
+    # snpedia_loci carries every dbSNP record (with ref/alt) for an rsID. rs1815739
+    # has two co-located records (T->C and T->A); rs_multi covers both ALTs of the
+    # 12:1000 multiallelic site. Other genotype_attrs rsIDs are absent here -> they
+    # exercise the rsID fallback; these exercise the allele-aware position lookup.
+    c.executemany("INSERT INTO snpedia_loci VALUES (?,?,?,?,?)", [
+        ("rs1815739", "11", 66328095, "T", "C"),
+        ("rs1815739", "11", 66328095, "T", "A"),
+        ("rs7777777", "12", 1000, "T", "C"),
+        ("rs7777777", "12", 1000, "T", "A"),
     ])
     c.executemany("INSERT INTO genotype_attrs VALUES (?,?,?,?,?,?,?)", [
         ("rs53576", "G", "G", 2.5, "Good", "Optimistic and empathetic", "plus"),
@@ -73,6 +95,10 @@ def _build_snpedia(path):
         ("rs55555", "T", "T", 5.0, "Bad", "palindromic homozygote T", "plus"),
         # palindromic A/T strand flip: minus (T;T) complements to plus (A;A) = user
         ("rs66666", "T", "T", 4.0, "Bad", "palindromic flip, minus == plus A;A", "minus"),
+        # ACTN3 R577X: SNPedia keys rs1815739; the genome keyed the co-located
+        # rs1857733425 at the same site -> only a position join links them.
+        ("rs1815739", "C", "C", 2.2, "Good", "muscle performance (ACTN3 R577X)", "plus"),
+        ("rs1815739", "C", "T", 2.1, "Good", "ACTN3 R577X heterozygote", "plus"),
     ])
     raw = json.dumps({"pageid": 7, "title": "Rs53576",
                       "revisions": [{"*": "{{Rsnum|rsid=53576|Gene=OXTR}}\n"
@@ -117,12 +143,40 @@ class ToolTests(unittest.TestCase):
     # ── query_variant ──
     def test_variant_by_rsid(self):
         v = run(query_variant(rsid="rs53576"))
-        self.assertIsInstance(v, VariantOut)
-        self.assertEqual((v.chrom, v.gt, v.filter), ("3", "1/1", "PASS"))
+        self.assertIsInstance(v, VariantsOut)
+        self.assertEqual(v.total_matches, 1)
+        self.assertEqual((v.variants[0].chrom, v.variants[0].gt,
+                          v.variants[0].filter), ("3", "1/1", "PASS"))
 
     def test_variant_by_position(self):
         v = run(query_variant(chrom="1", pos=11796321))
-        self.assertEqual(v.rsid, "rs1801133")
+        self.assertEqual(v.total_matches, 1)
+        self.assertEqual(v.variants[0].rsid, "rs1801133")
+
+    def test_variant_rsid_recovered_via_position_drops_decoy(self):
+        # rs1815739 is NOT a key in this genome (it was keyed rs1857733425 at the
+        # same GRCh37 site, with a co-located T->TA indel also present). The
+        # allele-aware fallback returns the SAME single record as the genome's rsID
+        # and EXCLUDES the indel (its alleles aren't in rs1815739's {T->C, T->A}).
+        a = run(query_variant(rsid="rs1815739"))
+        b = run(query_variant(rsid="rs1857733425"))
+        self.assertIsInstance(a, VariantsOut)
+        self.assertEqual(a.total_matches, 1)               # decoy dropped, not 2
+        self.assertEqual((a.variants[0].chrom, a.variants[0].pos,
+                          a.variants[0].gt, a.variants[0].rsid),
+                         ("11", 66328095, "1/1", "rs1857733425"))
+        self.assertNotIn("TA", [v.alt for v in a.variants])  # indel excluded
+        self.assertEqual([v.rsid for v in a.variants],
+                         [v.rsid for v in b.variants])
+
+    def test_variant_multiallelic_fallback_returns_all(self):
+        # rs7777777 covers both ALTs (T->C, T->A) of the co-located 12:1000 site, and
+        # the genome carries both calls under other rsIDs. The fallback can't (and
+        # shouldn't) collapse them -> it returns the honest set of both, allele-
+        # compatible rows only.
+        v = run(query_variant(rsid="rs7777777"))
+        self.assertEqual(v.total_matches, 2)
+        self.assertEqual({x.alt for x in v.variants}, {"C", "A"})
 
     def test_variant_not_found_is_structured_error(self):
         e = run(query_variant(rsid="rs999999"))
@@ -166,6 +220,21 @@ class ToolTests(unittest.TestCase):
         f = run(query_findings(rsid="rs66666"))
         self.assertEqual(f.total_matches, 1)
         self.assertEqual(f.findings[0].genotype, "(T;T)")
+
+    def test_findings_position_join_colocated_rsid(self):
+        # The ACTN3 bug: SNPedia's page is rs1815739, but the genome variant at the
+        # same site is keyed rs1857733425. An rsID join drops it (0 matches); the
+        # GRCh37 position join recovers it. Genome call is C/C, orientation plus ->
+        # (C;C) "Good", mag 2.2. The (C;T) row must NOT also match (user is C/C), and
+        # the co-located decoy indel at the site must not produce a false match.
+        f = run(query_findings(gene="ACTN3"))
+        self.assertIsInstance(f, FindingsOut)
+        self.assertEqual(f.total_matches, 1)
+        hit = f.findings[0]
+        self.assertEqual((hit.rsid, hit.gene, hit.genotype, hit.repute),
+                         ("rs1815739", "ACTN3", "(C;C)", "Good"))
+        self.assertEqual(hit.magnitude, 2.2)
+        self.assertEqual((str(hit.chrom), hit.pos), ("11", 66328095))
 
     def test_gene_symbol_parser(self):
         import build_gene_lookup as b
@@ -216,7 +285,7 @@ class ToolTests(unittest.TestCase):
         finally:
             os.environ["GENOME_DB"] = prev
         # restored: works again
-        self.assertIsInstance(run(query_variant(rsid="rs53576")), VariantOut)
+        self.assertIsInstance(run(query_variant(rsid="rs53576")), VariantsOut)
 
 
 if __name__ == "__main__":

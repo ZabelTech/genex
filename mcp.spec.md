@@ -1,6 +1,6 @@
 # genoscope-mcp — Implementation Specification
 
-Status: **Draft / as-planned** (no code written yet). This is the build spec for an
+Status: **As-built** (v1 implemented; see §18–19). This is the build spec for an
 MCP server that exposes personal-genome analysis tools, derived from the
 `genoscope-mcp` design document and adapted to **this repository** and the
 decisions taken in review (below). Where this spec and the design document
@@ -102,7 +102,7 @@ mcp_server/
 └── prompts.py         # genome_overview, variant_briefing
 build_snpedia_db.py     # builds data/snpedia.db (+ genotype_attrs w/ orientation)
 build_gene_lookup.py    # builds gene_lookup(rsid,gene) into data/snpedia.db from dbSNP GENEINFO
-tests/test_tools.py     # 16 hermetic unittest tests over fixture DBs
+tests/test_tools.py     # 19 hermetic unittest tests over fixture DBs
 webapp.py               # mounts mcp.streamable_http_app() at /mcp (§15)
 ```
 
@@ -134,9 +134,9 @@ reference data the setup script downloads.
 
 ```
 data/                      # session data the MCP server reads (gitignored)
-├── snpedia.db             # SNPedia wiki, loaded from snpedia_mirror.sql.gz (built)
+├── snpedia.db             # SNPedia wiki + genotype_attrs/gene_lookup/snpedia_loci
+│                          #   tables (built; see §7.2)
 ├── snpedia_mirror.sql.gz  # SNPedia source dump (moved out of ref/)
-├── genotype_attrs.db      # magnitude/repute extract for findings, built (§7.2)
 ├── snpedia_rsid2pmid.sqlite   # curated rsID->PMID index (build_snpedia.py)
 ├── litvar_rsid2pmid.sqlite    # text-mined rsID->PMID index (build_litvar.py)
 ├── litvar2_variants.json.gz   # LitVar source dump
@@ -215,6 +215,33 @@ external call, no per-query subprocess. (This replaces an earlier live
 `bcftools`-region-query approach whose filter used the SNPedia `{{Rsnum|Gene=}}`
 while its display used dbSNP — the split this fixes.)
 
+**Position join — `snpedia_loci` (implemented; see `actn3.bug.md`).** The genome's
+assigned rsID can differ from SNPedia's at a site: dbSNP can carry **co-located
+records** (a famous SNV and a newer INDEL at the same POS/REF/ALT) or genuine
+merges, and `bcftools annotate -c ID` keys the genome to whichever record it picks
+first. An rsID-keyed join then silently drops the finding (e.g. ACTN3 R577X — the
+genome is keyed `rs1857733425`, SNPedia's page is `rs1815739`, same chr11:66328095
+site). The robust shared key is the **GRCh37 coordinate**, and **no liftover is
+needed** — the dbSNP cache is GRCh37, the genome's build (avoid SNPedia's own
+GRCh38 positions). So the same `build_gene_lookup.py` scan also emits
+`snpedia_loci(rsid, chrom, pos, ref, alt)` (`ref`/`alt` in the PK so an rsID's
+several dbSNP records are all kept), and `query_findings`/`query_variant` join by
+position rather than rsID (below). Strictly more general than a merge-alias map —
+handles merges **and** co-located records.
+
+`query_variant`'s rsID-miss fallback uses the stored `ref`/`alt` as an **allele
+relevance filter**: it resolves the rsID to its GRCh37 locus, then keeps only
+genome rows at that position whose `(ref,alt)` is allele-compatible with one of the
+rsID's dbSNP records (same REF, overlapping ALT) — dropping co-located variants
+with different alleles (e.g. an INDEL sharing the site). dbSNP and genome alleles
+are both plus-strand reference coordinates, so this is a direct compare (no
+StabilizedOrientation). It is a *relevance* filter, not a *uniqueness* one:
+allele-identical co-located records are the same physical variant (one genome
+row), and a true multiallelic site legitimately yields more than one row — hence
+`query_variant` returns **all** surviving matches (§8). `query_findings` already
+allele-matches every genome row at the site (StabilizedOrientation), so it needs
+no `ref`/`alt` and is unchanged. See `query_variant_allele_fallback.spec.md`.
+
 ### 7.3 External sources
 
 `httpx`, via the §11 per-host throttle + cache: ClinVar & PubMed
@@ -256,10 +283,17 @@ caching/throttle/`httpx` scaffolding is still built so they drop in later.
 
 Implementation notes:
 
-- **query_variant** — `(chrom,pos)`/rsID can match several rows at multiallelic
-  sites; return the PASS row (or a list). Order FILTER=PASS first.
-- **query_findings** — live allele-match (§7.2); `order_by` against a **whitelist**
-  (never interpolate); page + `COUNT(*)` queries; runs off the event loop (§12).
+- **query_variant** — returns **`VariantsOut`** (a `total_matches` + `variants`
+  list, PASS-first; usually one). `(chrom,pos)`/rsID can match several rows at
+  multiallelic sites, so all are returned. On an **rsID miss**, fall back to the
+  rsID's GRCh37 locus via `snpedia_loci` and retry by position, keeping only
+  **allele-compatible** rows (recovers co-located / merged rsIDs, drops co-located
+  decoys — §7.2). The `genome://variants/{rsid}` resource follows this payload.
+- **query_findings** — live allele-match (§7.2) joined by **GRCh37 position**:
+  resolve each candidate SNPedia rsID to its locus via `snpedia_loci`, then
+  allele-match against **all** genome rows at that position (rsID fallback for
+  rsIDs dbSNP didn't place). `order_by` against a **whitelist** (never
+  interpolate); page + `COUNT(*)` queries; runs off the event loop (§12).
 - **search_snpedia** — our `snpedia.db` schema is `snpedia_pages(raw_json)/
   variants/genotypes/references`, **not** `snps(content,…)`: content from
   `raw_json`, PMIDs from `snpedia_references`; normalise rsID to `Rs<digits>`;
@@ -440,15 +474,20 @@ All build-gating decisions are resolved. **v1 is implemented** (`mcp_server/`,
    code).
 2. **SNPedia data build** ✅ — `build_snpedia_db.py` loads `data/snpedia.db` and
    parses `genotype_attrs` (100,207, incl. orientation) from `raw_json`.
-   `build_gene_lookup.py` then builds `gene_lookup` (70,317 rsID→gene) from dbSNP.
+   `build_gene_lookup.py` then builds, in one dbSNP scan, `gene_lookup` (70,317
+   rsID→gene) and `snpedia_loci` (72,160 rsID→GRCh37 locus rows) — the latter
+   keying the position join that fixes the co-located-rsID drop (§7.2).
 3. **Local tools + resources + mount** ✅ — `query_variant`, `query_findings`
    (strand-aware live match), `search_snpedia`, `search_literature`; resources
    `variants`/`findings`/`region`; prompts `genome_overview`/`variant_briefing`;
    mounted at `/mcp` with the session-manager lifespan composed into the webapp's.
    Verified end-to-end via the MCP client against real data.
-4. **Tests** ✅ — `tests/test_tools.py`: 13 hermetic `unittest` tests over fixture
+4. **Tests** ✅ — `tests/test_tools.py`: 19 hermetic `unittest` tests over fixture
    DBs (structured errors, gene/magnitude filters, opposite-strand match, lazy
-   resolution). Run: `python -m unittest tests.test_tools` (or `pytest`).
+   resolution, and the `snpedia_loci` position join — co-located-rsID recovery for
+   both `query_variant` and `query_findings`, ACTN3-style, incl. allele-aware
+   decoy exclusion and the multiallelic multi-match case). Run:
+   `python -m unittest tests.test_tools` (or `pytest`).
 
 Everything in §17 (external tools, report resource, PRS percentile) is **out of
 v1**. Strand handling (StabilizedOrientation) and gene resolution (dbSNP GENEINFO)

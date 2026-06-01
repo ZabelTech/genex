@@ -15,7 +15,8 @@ from .tools import _row, query_findings, query_variant
 
 @mcp.resource("genome://variants/{rsid}")
 async def variant_resource(rsid: str) -> str:
-    """Raw sequencing data for one variant (same payload as query_variant)."""
+    """Raw sequencing data for the variant(s) at an rsID (same VariantsOut payload
+    as query_variant: total_matches + a variants list, usually one)."""
     return (await query_variant(rsid=rsid)).model_dump_json()
 
 

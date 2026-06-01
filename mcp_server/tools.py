@@ -15,7 +15,8 @@ from . import config
 from .app import mcp
 from .errors import GenoscopeError, NotFound
 from .schemas import (Article, ErrorOut, Finding, FindingsOut, LiteratureOut,
-                      SnpediaMatch, SnpediaPageOut, SnpediaSearchOut, VariantOut)
+                      SnpediaMatch, SnpediaPageOut, SnpediaSearchOut, VariantOut,
+                      VariantsOut)
 
 ATTRIB = "Source: SNPedia (snpedia.com), CC-BY-NC-SA 3.0"
 _RSID = re.compile(r"(?:rs)?(\d+)$", re.IGNORECASE)
@@ -99,9 +100,12 @@ def tool_guard(fn):
 @mcp.tool()
 @tool_guard
 async def query_variant(rsid: str | None = None, chrom: str | None = None,
-                        pos: int | None = None) -> VariantOut | ErrorOut:
-    """Retrieve raw sequencing data for one genomic variant by rsID or by
-    chromosomal position (GRCh37): ref/alt, genotype (GT), depth, quality, filter."""
+                        pos: int | None = None) -> VariantsOut | ErrorOut:
+    """Retrieve raw sequencing data for genomic variant(s) by rsID or by
+    chromosomal position (GRCh37): ref/alt, genotype (GT), depth, quality, filter.
+    Returns all matches (usually one): a position can hold several co-located
+    records, and on an rsID miss the lookup retries by the rsID's GRCh37 position
+    (recovering co-located/merged rsIDs), keeping only allele-compatible rows."""
     if not rsid and not (chrom and pos is not None):
         raise GenoscopeError(
             "provide either rsid, or both chrom and pos",
@@ -109,22 +113,67 @@ async def query_variant(rsid: str | None = None, chrom: str | None = None,
     return await asyncio.to_thread(_query_variant, rsid, chrom, pos)
 
 
-def _query_variant(rsid, chrom, pos) -> VariantOut:
+def _has_table(conn, name) -> bool:
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                        "AND name=?", (name,)).fetchone() is not None
+
+
+def _snpedia_loci(rsid):
+    """All GRCh37 (chrom,pos,ref,alt) dbSNP records for an rsID from snpedia_loci,
+    or [] if the table/rsID is absent. Lets query_variant recover when the genome's
+    stored rsID differs from the queried one (co-located dbSNP records / merges) —
+    they share the position; ref/alt let the fallback drop allele-incompatible
+    co-located variants."""
+    try:
+        with closing(config.connect_ro("snpedia")) as sn:
+            if not _has_table(sn, "snpedia_loci"):
+                return []
+            return [(r["chrom"], r["pos"], r["ref"], r["alt"]) for r in sn.execute(
+                "SELECT chrom,pos,ref,alt FROM snpedia_loci WHERE rsid=?", (rsid,))]
+    except GenoscopeError:
+        return []
+
+
+def _allele_compatible(g_ref, g_alt, records) -> bool:
+    """True iff the genome row (g_ref,g_alt) matches any (ref,alt) in `records`:
+    same REF and an overlapping ALT allele. dbSNP and genome alleles are both
+    plus-strand reference coordinates, so this is a direct compare (no
+    StabilizedOrientation). Drops co-located variants with different alleles (e.g.
+    an INDEL sharing the site). The genome VCF is decomposed (one ALT/row), so the
+    comma-split only matters for multiallelic dbSNP ALT like 'C,A'."""
+    g_alts = set((g_alt or "").split(","))
+    return any(ref == g_ref and g_alts & set((alt or "").split(","))
+               for ref, alt in records)
+
+
+def _query_variant(rsid, chrom, pos) -> VariantsOut:
     cols = "chrom,pos,rsid,ref,alt,gt,gq,dp,qual,filter"
     with closing(config.connect_ro("genome")) as c:
         if rsid:
             ent = _norm_rsid(rsid)
-            row = c.execute(f"SELECT {cols} FROM variants WHERE rsid=? "
-                            "ORDER BY (filter='PASS') DESC LIMIT 1", (ent,)).fetchone()
+            rows = c.execute(f"SELECT {cols} FROM variants WHERE rsid=?",
+                             (ent,)).fetchall()
+            if not rows:  # rsID miss: recover via the rsID's GRCh37 locus (the
+                by_loc = {}  # genome may key a co-located rsID here). Group dbSNP
+                for ch, p, ref, alt in _snpedia_loci(ent):  # records by position,
+                    by_loc.setdefault((str(ch), int(p)), []).append((ref, alt))
+                rows = []  # then keep only genome rows whose alleles match this
+                for (ch, p), recs in by_loc.items():  # rsID — drops co-located
+                    cand = c.execute(  # decoys with different alleles.
+                        f"SELECT {cols} FROM variants WHERE chrom=? AND pos=?",
+                        (ch, p)).fetchall()
+                    rows += [v for v in cand
+                             if _allele_compatible(v["ref"], v["alt"], recs)]
         else:
             ent = f"{chrom}:{pos}"
-            row = c.execute(f"SELECT {cols} FROM variants WHERE chrom=? AND pos=? "
-                            "ORDER BY (filter='PASS') DESC LIMIT 1",
-                            (str(chrom), int(pos))).fetchone()
-    if not row:
+            rows = c.execute(f"SELECT {cols} FROM variants WHERE chrom=? AND pos=?",
+                             (str(chrom), int(pos))).fetchall()
+    if not rows:
         raise NotFound(f"variant {ent} not found in this genome", entity="variant",
                        suggestion="check the rsID / position (genome build is GRCh37)")
-    return VariantOut(**_row(row))
+    rows.sort(key=lambda r: r["filter"] != "PASS")  # PASS first; stable otherwise
+    return VariantsOut(total_matches=len(rows),
+                       variants=[VariantOut(**_row(v)) for v in rows])
 
 
 # ─── query_findings ───────────────────────────────────────────────────────
@@ -163,8 +212,7 @@ async def query_findings(rsid: str | None = None, gene: str | None = None,
 def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
                     limit, order_by) -> FindingsOut:
     with closing(config.connect_ro("snpedia")) as sn:
-        has_genes = sn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
-                               "AND name='gene_lookup'").fetchone() is not None
+        has_genes = _has_table(sn, "gene_lookup")
         where, params = [], []
         if rsid:
             where.append("g.rsid=?"); params.append(_norm_rsid(rsid))
@@ -189,35 +237,67 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
         if where:
             sql += " WHERE " + " AND ".join(where)
         cand = sn.execute(sql, params).fetchall()
-    if not cand:
-        return FindingsOut(total_matches=0, findings=[])
+        if not cand:
+            return FindingsOut(total_matches=0, findings=[])
+        # Resolve each candidate rsID to its GRCh37 locus so we can join to the
+        # genome by POSITION, not rsID: the genome's stored rsID can differ from
+        # SNPedia's at co-located dbSNP sites / merges (e.g. ACTN3 rs1815739 vs the
+        # genome's rs1857733425 at chr11:66328095). dbSNP is GRCh37 = genome build.
+        has_loci = _has_table(sn, "snpedia_loci")
+        rsids = sorted({r["rsid"] for r in cand})
+        loci = {}  # rsid -> set[(chrom, pos)]
+        if has_loci:
+            for i in range(0, len(rsids), 900):  # SQLite variable limit
+                chunk = rsids[i:i + 900]
+                ph = ",".join("?" * len(chunk))
+                for lr in sn.execute("SELECT rsid,chrom,pos FROM snpedia_loci "
+                                     f"WHERE rsid IN ({ph})", chunk):
+                    loci.setdefault(lr["rsid"], set()).add(
+                        (str(lr["chrom"]), int(lr["pos"])))
 
-    rsids = sorted({r["rsid"] for r in cand})
-    user = {}
+    # Genome variants keyed by position (for loci-resolved rsIDs) and by rsID (a
+    # fallback for rsIDs dbSNP didn't place — preserves the pre-position behaviour).
+    positions = sorted({p for ps in loci.values() for p in ps})
+    no_locus = sorted(r for r in rsids if r not in loci)
+    by_pos, by_rsid = {}, {}
+    cols = "rsid,chrom,pos,ref,alt,gt,filter"
     with closing(config.connect_ro("genome")) as gn:
-        for i in range(0, len(rsids), 900):  # SQLite variable limit
-            chunk = rsids[i:i + 900]
+        by_chrom = {}  # chrom -> [pos, ...]
+        for c, p in positions:
+            by_chrom.setdefault(c, []).append(p)
+        for c, ps in by_chrom.items():
+            for i in range(0, len(ps), 900):
+                chunk = ps[i:i + 900]
+                ph = ",".join("?" * len(chunk))
+                for v in gn.execute(f"SELECT {cols} FROM variants WHERE chrom=? "
+                                    f"AND pos IN ({ph})", [c, *chunk]):
+                    by_pos.setdefault((str(v["chrom"]), int(v["pos"])), []).append(v)
+        for i in range(0, len(no_locus), 900):
+            chunk = no_locus[i:i + 900]
             ph = ",".join("?" * len(chunk))
-            for v in gn.execute("SELECT rsid,chrom,pos,ref,alt,gt,filter "
-                                f"FROM variants WHERE rsid IN ({ph})", chunk):
-                user[v["rsid"]] = v
+            for v in gn.execute(f"SELECT {cols} FROM variants WHERE rsid IN ({ph})",
+                                chunk):
+                by_rsid.setdefault(v["rsid"], []).append(v)
 
     findings = []
     for r in cand:
-        v = user.get(r["rsid"])
-        if not v:
-            continue
-        alleles = _gt_alleles(v["gt"], v["ref"], v["alt"])
-        if not alleles or len(alleles) != 2:
-            continue
-        if not _alleles_match(alleles, r["allele1"], r["allele2"], r["orientation"]):
-            continue
-        if chrom and str(v["chrom"]) != str(chrom):
-            continue
-        findings.append(Finding(
-            rsid=r["rsid"], gene=r["gene"], chrom=v["chrom"], pos=v["pos"],
-            genotype=f"({r['allele1']};{r['allele2']})",
-            magnitude=r["magnitude"], repute=r["repute"], summary=r["summary"]))
+        locs = loci.get(r["rsid"])
+        rows = ([v for cp in locs for v in by_pos.get(cp, [])] if locs
+                else by_rsid.get(r["rsid"], []))
+        for v in rows:  # match against every genome row at the site, not just one
+            alleles = _gt_alleles(v["gt"], v["ref"], v["alt"])
+            if not alleles or len(alleles) != 2:
+                continue
+            if not _alleles_match(alleles, r["allele1"], r["allele2"],
+                                  r["orientation"]):
+                continue
+            if chrom and str(v["chrom"]) != str(chrom):
+                continue
+            findings.append(Finding(
+                rsid=r["rsid"], gene=r["gene"], chrom=v["chrom"], pos=v["pos"],
+                genotype=f"({r['allele1']};{r['allele2']})",
+                magnitude=r["magnitude"], repute=r["repute"], summary=r["summary"]))
+            break  # one finding per SNPedia genotype row; avoid duplicate genome rows
     findings.sort(key=_ORDER[order_by])
     return FindingsOut(total_matches=len(findings), findings=findings[:limit])
 

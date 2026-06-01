@@ -30,6 +30,11 @@ class VariantOut(BaseModel):
     filter: str | None = None
 
 
+class VariantsOut(BaseModel):
+    total_matches: int
+    variants: list[VariantOut]
+
+
 # ─── query_findings ───────────────────────────────────────────────────────
 class Finding(BaseModel):
     rsid: str
