@@ -364,6 +364,29 @@ def _collapse_clumps(findings):
     return leads
 
 
+def _findings_pmids(sn, rsids):
+    """rsid -> sorted distinct SNPedia-cited PMIDs, for the given rsIDs (mcp.spec.md
+    §8). Joins each rsID's SNPedia page (title 'Rs<digits>', as `_search_snpedia`
+    builds it) to `snpedia_references`, so a finding ships with its evidence
+    handles. {} if the citation tables aren't present."""
+    if not (_has_table(sn, "snpedia_references") and _has_table(sn, "snpedia_pages")):
+        return {}
+    title_to_rsid = {f"Rs{r[2:]}": r for r in rsids}
+    titles, out = list(title_to_rsid), {}
+    for i in range(0, len(titles), 900):
+        chunk = titles[i:i + 900]
+        ph = ",".join("?" * len(chunk))
+        for row in sn.execute(
+                f"SELECT p.title AS title, r.pmid AS pmid FROM snpedia_pages p "
+                "JOIN snpedia_references r ON r.page_id=p.page_id "
+                f"WHERE p.title IN ({ph}) AND r.pmid IS NOT NULL AND r.pmid<>''",
+                chunk):
+            rs = title_to_rsid.get(row["title"])
+            if rs:
+                out.setdefault(rs, set()).add(str(row["pmid"]))
+    return {k: sorted(v) for k, v in out.items()}
+
+
 def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
                     limit, order_by, clump=False) -> FindingsOut:
     with closing(config.connect_ro("snpedia")) as sn:
@@ -458,8 +481,15 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
     if clump:
         findings = _collapse_clumps(findings)
     findings.sort(key=_ORDER[order_by])
-    return FindingsOut(total_matches=len(findings), findings=findings[:limit],
-                       clumped=clump)
+    returned = findings[:limit]
+    # Attach SNPedia-cited PMIDs to the returned findings only (≤limit) so each ships
+    # with its evidence handles without a per-finding round-trip (mcp.spec.md §8).
+    if returned:
+        with closing(config.connect_ro("snpedia")) as sn:
+            pmids = _findings_pmids(sn, sorted({f.rsid for f in returned}))
+        for f in returned:
+            f.pmids = pmids.get(f.rsid)
+    return FindingsOut(total_matches=len(findings), findings=returned, clumped=clump)
 
 
 # ─── search_snpedia ───────────────────────────────────────────────────────

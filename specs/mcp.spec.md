@@ -106,7 +106,7 @@ build_snpedia_db.py     # builds data/snpedia.db (+ genotype_attrs w/ orientatio
 build_gene_lookup.py    # builds gene_lookup(rsid,gene) + snpedia_loci into data/snpedia.db from dbSNP
 build_callable_regions.py  # ingests a coverage/callability BED -> genome callable_regions (§7.2)
 build_ld_blocks.py      # ingests an LD-block BED -> ld_blocks in data/snpedia.db (§7.2)
-tests/test_tools.py     # 44 hermetic unittest tests over fixture DBs
+tests/test_tools.py     # 45 hermetic unittest tests over fixture DBs
 webapp.py               # mounts mcp.streamable_http_app() at /mcp (§15)
 ```
 
@@ -336,7 +336,10 @@ Implementation notes:
   interpolate); page + `COUNT(*)` queries; runs off the event loop (§12). Every
   finding is annotated with an LD **`clump_id`/`clump_size`** (`ld_blocks` — §7.2);
   **`clump=True`** collapses correlated findings to one lead so their odds ratios
-  aren't naively stacked.
+  aren't naively stacked. Each returned finding also carries its SNPedia-cited
+  **`pmids`** (joined from `snpedia_references` for the returned set only, ≤`limit`)
+  as evidence handles — so a claim can be backed without a per-finding round-trip,
+  resolving the paper via `search_literature(pmid=…)` / `genome://literature/{pmid}`.
 - **search_snpedia** — our `snpedia.db` schema is `snpedia_pages(raw_json)/
   variants/genotypes/references`, **not** `snps(content,…)`: content from
   `raw_json`, PMIDs from `snpedia_references`; normalise rsID to `Rs<digits>`;
@@ -372,12 +375,23 @@ our data (§17). (If reports are added later, validate `rsid` against `^rs\d+$`
 before building `REPORTS_DIR / f"{rsid}.md"` to close path traversal, and return
 `NotFound` for a missing file.)
 
-## 10. Prompts
+## 10. Prompts & server instructions
 
 The design doc's prompts (`cardiovascular_risk_report`, `drug_interaction_check`,
 `pathway_deep_dive`) orchestrate external/findings tools → **out of scope** for v1
 (§17). A local-only prompt — e.g. "summarise my notable SNPedia findings" over
 `query_findings`/`search_snpedia` — can ship instead.
+
+**Server `instructions` (implemented).** The FastMCP instance (`app.py`) sets an
+`instructions` string, returned to the host at `initialize` and *optionally* injected
+into the model's system prompt. It asks the model to **back claims with evidence**
+(cite the `pmids` on findings; retrieve via `search_literature` / the literature
+resource; say so when the curated mirror has no paper), to **distinguish
+no_coverage from homozygous_reference** (§7.2), and to **not multiply clumped odds
+ratios** (§7.2). This is **advisory, not enforceable** — MCP is cooperative, the host
+decides whether to honour it. Inline `pmids` (§8) make the citation ask cheap; a hard
+"always cite" guarantee belongs in the **client/host system prompt** or a
+deterministic post-check in the consuming app, outside this server.
 
 ## 11. Caching & rate limiting
 
@@ -539,7 +553,7 @@ All build-gating decisions are resolved. **v1 is implemented** (`mcp_server/`,
    `variants`/`findings`/`region`/`literature`; prompts `genome_overview`/`variant_briefing`;
    mounted at `/mcp` with the session-manager lifespan composed into the webapp's.
    Verified end-to-end via the MCP client against real data.
-4. **Tests** ✅ — `tests/test_tools.py`: 44 hermetic `unittest` tests over fixture
+4. **Tests** ✅ — `tests/test_tools.py`: 45 hermetic `unittest` tests over fixture
    DBs (structured errors, gene/magnitude filters, opposite-strand match, lazy
    resolution, the `snpedia_loci` position join — co-located-rsID recovery for
    both `query_variant` and `query_findings`, ACTN3-style, incl. allele-aware

@@ -343,6 +343,15 @@ class ToolTests(unittest.TestCase):
         self.assertEqual((hit.genotype, hit.repute, hit.gene), ("(G;G)", "Good", "OXTR"))
         self.assertEqual(hit.magnitude, 2.5)
 
+    def test_findings_carry_cited_pmids(self):
+        # A finding ships with its SNPedia-cited PMIDs (evidence handles) so claims
+        # can be backed without a per-finding round-trip; an rsID with no references
+        # gets pmids=None.
+        f = run(query_findings(rsid="rs53576"))
+        self.assertEqual(f.findings[0].pmids, ["20724662"])
+        g = run(query_findings(rsid="rs1801133"))
+        self.assertIsNone(g.findings[0].pmids)
+
     def test_findings_opposite_strand_match(self):
         # non-palindromic flip: user T/T (plus); SNPedia (A;A) minus complements to
         # plus (T;T) -> must match. (StabilizedOrientation makes this deterministic.)
