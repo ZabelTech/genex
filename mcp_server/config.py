@@ -35,6 +35,13 @@ def pubmed_db_path() -> str:
     return os.environ.get("PUBMED_DB") or str(SCRIPT_DIR / "data" / "pubmed.sqlite")
 
 
+def liftover_chain_path() -> str:
+    """UCSC GRCh38->GRCh37 chain for query_variant's build= path (build-liftover
+    .spec.md). Optional — only read when a GRCh38 coordinate is queried."""
+    return (os.environ.get("LIFTOVER_CHAIN")
+            or str(SCRIPT_DIR / "ref" / "hg38ToHg19.over.chain.gz"))
+
+
 _RESOLVE = {"genome": genome_db_path, "snpedia": snpedia_db_path, "pubmed": pubmed_db_path}
 _ENV = {"genome": "GENOME_DB", "snpedia": "SNPEDIA_DB", "pubmed": "PUBMED_DB"}
 

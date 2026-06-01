@@ -40,6 +40,11 @@ class VariantsOut(BaseModel):
     # stays a not_found error, never a fabricated negative.
     status: str = "variant"
     region_mean_dp: float | None = None
+    # Build provenance (build-liftover.spec.md): query_build echoes the requested
+    # build; lifted_from records the original GRCh38 coordinate when a GRCh38 query
+    # was lifted to the genome's GRCh37 before lookup (else null).
+    query_build: str = "GRCh37"
+    lifted_from: str | None = None
 
 
 # ─── query_findings ───────────────────────────────────────────────────────

@@ -264,6 +264,60 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(rows[0], ("5", 1000, 2000, "callable", 40.0))
         self.assertEqual(rows[1][3], "no_coverage")
 
+    # ── build-aware lookups + liftover (build-liftover.spec.md) ──
+    def test_build_default_grch37_unchanged(self):
+        # Default build is the genome's GRCh37: no liftover, provenance echoes it.
+        v = run(query_variant(rsid="rs53576"))
+        self.assertIsInstance(v, VariantsOut)
+        self.assertEqual((v.query_build, v.lifted_from), ("GRCh37", None))
+        # explicit alias spelling resolves to the same build
+        self.assertEqual(run(query_variant(chrom="1", pos=11796321,
+                                           build="hg19")).query_build, "GRCh37")
+
+    def test_build_unknown_is_structured_error(self):
+        e = run(query_variant(chrom="1", pos=11796321, build="hg99"))
+        self.assertIsInstance(e, ErrorOut)
+        self.assertEqual(e.error_type, "error")
+
+    def test_build_grch38_lifts_before_lookup(self):
+        # A GRCh38 coordinate is lifted to GRCh37 before the lookup. Stub the lift
+        # (no pyliftover/chain needed) to map a GRCh38 position to rs1801133's GRCh37
+        # site; the variant is then found, with provenance recorded.
+        from mcp_server import tools
+        orig = tools._lift_to_grch37
+        tools._lift_to_grch37 = lambda chrom, pos: ("1", 11796321)
+        try:
+            v = run(query_variant(chrom="1", pos=99999999, build="GRCh38"))
+        finally:
+            tools._lift_to_grch37 = orig
+        self.assertIsInstance(v, VariantsOut)
+        self.assertEqual(v.variants[0].rsid, "rs1801133")          # GRCh37 site
+        self.assertEqual((v.query_build, v.lifted_from),
+                         ("GRCh38", "GRCh38 1:99999999"))
+
+    def test_build_grch38_without_chain_is_structured_error(self):
+        # GRCh38 requested but the lift can't run (no pyliftover and/or no chain) ->
+        # a structured not_found, NOT a silent wrong-build hit.
+        prev = os.environ.get("LIFTOVER_CHAIN")
+        os.environ["LIFTOVER_CHAIN"] = os.path.join(self.tmp, "no_such.chain.gz")
+        try:
+            e = run(query_variant(chrom="1", pos=11796321, build="GRCh38"))
+        finally:
+            if prev is None:
+                os.environ.pop("LIFTOVER_CHAIN", None)
+            else:
+                os.environ["LIFTOVER_CHAIN"] = prev
+        self.assertIsInstance(e, ErrorOut)
+        self.assertEqual(e.error_type, "not_found")
+        self.assertIn(e.entity, ("liftover", "liftover_chain"))
+
+    def test_build_rsid_never_lifted(self):
+        # rsIDs are build-independent: build= is honoured in provenance but the rsID
+        # path never calls the lift (so it works even with no chain configured).
+        v = run(query_variant(rsid="rs53576", build="GRCh38"))
+        self.assertIsInstance(v, VariantsOut)
+        self.assertEqual((v.query_build, v.lifted_from), ("GRCh38", None))
+
     # ── query_findings (live allele match) ──
     def test_findings_match_direct_strand(self):
         f = run(query_findings(rsid="rs53576"))

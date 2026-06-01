@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
+import os
 import re
 from contextlib import closing
 
@@ -100,17 +101,21 @@ def tool_guard(fn):
 @mcp.tool()
 @tool_guard
 async def query_variant(rsid: str | None = None, chrom: str | None = None,
-                        pos: int | None = None) -> VariantsOut | ErrorOut:
+                        pos: int | None = None,
+                        build: str = "GRCh37") -> VariantsOut | ErrorOut:
     """Retrieve raw sequencing data for genomic variant(s) by rsID or by
-    chromosomal position (GRCh37): ref/alt, genotype (GT), depth, quality, filter.
+    chromosomal position: ref/alt, genotype (GT), depth, quality, filter.
     Returns all matches (usually one): a position can hold several co-located
     records, and on an rsID miss the lookup retries by the rsID's GRCh37 position
-    (recovering co-located/merged rsIDs), keeping only allele-compatible rows."""
+    (recovering co-located/merged rsIDs), keeping only allele-compatible rows.
+    `build` is the build of a supplied chrom/pos: GRCh37 (default; the genome's
+    build) or GRCh38, which is lifted to GRCh37 before lookup. rsIDs are
+    build-independent and never lifted."""
     if not rsid and not (chrom and pos is not None):
         raise GenoscopeError(
             "provide either rsid, or both chrom and pos",
             suggestion="e.g. rsid='rs53576', or chrom='3' and pos=8762685")
-    return await asyncio.to_thread(_query_variant, rsid, chrom, pos)
+    return await asyncio.to_thread(_query_variant, rsid, chrom, pos, build)
 
 
 def _has_table(conn, name) -> bool:
@@ -170,7 +175,54 @@ def _callable_status(conn, sites):
     return None
 
 
-def _query_variant(rsid, chrom, pos) -> VariantsOut:
+_BUILDS = {"grch37": "GRCh37", "hg19": "GRCh37", "b37": "GRCh37", "37": "GRCh37",
+           "grch38": "GRCh38", "hg38": "GRCh38", "b38": "GRCh38", "38": "GRCh38"}
+_LIFTOVER: dict = {}  # chain_path -> LiftOver (cached; chain load is ~tens of MB)
+
+
+def _normalize_build(build) -> str:
+    key = str(build).strip().lower()
+    if key not in _BUILDS:
+        raise GenoscopeError(f"unknown build {build!r}; use GRCh37 or GRCh38",
+                             suggestion="GRCh37 (hg19) is this genome's build")
+    return _BUILDS[key]
+
+
+def _lift_to_grch37(chrom, pos):
+    """Lift a GRCh38 (chrom, pos) to GRCh37 via pyliftover + the UCSC chain
+    (build-liftover.spec.md). Returns (chrom37, pos37). Raises a structured NotFound
+    — never a silent wrong-build lookup — when pyliftover/the chain is missing or the
+    coordinate is unmappable. The chromosome name's 'chr' prefix style is preserved
+    from the input; only the position (and, rarely, the chromosome) changes."""
+    try:
+        from pyliftover import LiftOver
+    except ImportError:
+        raise NotFound("GRCh38->GRCh37 liftover unavailable: pyliftover not installed",
+                       entity="liftover", suggestion="pip install pyliftover")
+    chain = config.liftover_chain_path()
+    if not os.path.exists(chain):
+        raise NotFound(f"liftover chain not found: {chain}", entity="liftover_chain",
+                       suggestion="place ref/hg38ToHg19.over.chain.gz or set $LIFTOVER_CHAIN")
+    lo = _LIFTOVER.get(chain) or _LIFTOVER.setdefault(chain, LiftOver(chain))
+    has_chr = str(chrom).startswith("chr")
+    res = lo.convert_coordinate(str(chrom) if has_chr else f"chr{chrom}",
+                                int(pos) - 1)  # pyliftover is 0-based; VCF POS is 1-based
+    if not res:
+        raise NotFound(f"{chrom}:{pos} does not lift from GRCh38 to GRCh37",
+                       entity="liftover", suggestion="the coordinate may fall in an "
+                       "assembly gap or inversion; try querying by rsID instead")
+    new_chrom, new_pos0 = res[0][0], res[0][1]
+    if not has_chr and new_chrom.startswith("chr"):
+        new_chrom = new_chrom[3:]
+    return (new_chrom, new_pos0 + 1)
+
+
+def _query_variant(rsid, chrom, pos, build="GRCh37") -> VariantsOut:
+    b = _normalize_build(build)
+    lifted_from = None
+    if chrom is not None and pos is not None and b == "GRCh38":
+        lifted_from = f"GRCh38 {chrom}:{pos}"  # record the input before we overwrite it
+        chrom, pos = _lift_to_grch37(chrom, pos)
     cols = "chrom,pos,rsid,ref,alt,gt,gq,dp,qual,filter"
     cover = None
     with closing(config.connect_ro("genome")) as c:
@@ -200,13 +252,15 @@ def _query_variant(rsid, chrom, pos) -> VariantsOut:
             cover = _callable_status(c, sites)
     if not rows:
         if cover:
-            return VariantsOut(total_matches=0, variants=[],
-                               status=cover[0], region_mean_dp=cover[1])
+            return VariantsOut(total_matches=0, variants=[], status=cover[0],
+                               region_mean_dp=cover[1], query_build=b,
+                               lifted_from=lifted_from)
         raise NotFound(f"variant {ent} not found in this genome", entity="variant",
                        suggestion="check the rsID / position (genome build is GRCh37)")
     rows.sort(key=lambda r: r["filter"] != "PASS")  # PASS first; stable otherwise
     return VariantsOut(total_matches=len(rows),
-                       variants=[VariantOut(**_row(v)) for v in rows])
+                       variants=[VariantOut(**_row(v)) for v in rows],
+                       query_build=b, lifted_from=lifted_from)
 
 
 # ─── query_findings ───────────────────────────────────────────────────────
