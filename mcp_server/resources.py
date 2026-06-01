@@ -10,7 +10,7 @@ from contextlib import closing
 from . import config, tools
 from .app import mcp
 from .errors import GenoscopeError, error_payload
-from .tools import _row, query_findings, query_variant
+from .tools import _row, query_findings, query_variant, search_literature
 
 
 @mcp.resource("genome://variants/{rsid}")
@@ -24,6 +24,14 @@ async def variant_resource(rsid: str) -> str:
 async def findings_resource(rsid: str) -> str:
     """SNPedia-matched findings for one rsID (same payload as query_findings)."""
     return (await query_findings(rsid=rsid)).model_dump_json()
+
+
+@mcp.resource("genome://literature/{pmid}")
+async def article_resource(pmid: str) -> str:
+    """One article by PubMed ID — title, abstract, authors, journal, has_fulltext —
+    from the local PubMed mirror (same payload as search_literature(pmid=...)).
+    The addressable GET-by-PMID counterpart to the keyword search tool."""
+    return (await search_literature(pmid=pmid)).model_dump_json()
 
 
 @mcp.resource("genome://region/{chrom}/{start}/{end}")

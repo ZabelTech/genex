@@ -100,13 +100,13 @@ mcp_server/
 ├── errors.py          # GenoscopeError hierarchy + error_payload()
 ├── schemas.py         # Pydantic OUTPUT models (→ outputSchema / structuredContent)
 ├── tools.py           # query_variant, query_findings, search_snpedia, search_literature
-├── resources.py       # genome:// variants / findings / region (region is build-aware, §9)
+├── resources.py       # genome:// variants / findings / region / literature (§9)
 └── prompts.py         # genome_overview, variant_briefing
 build_snpedia_db.py     # builds data/snpedia.db (+ genotype_attrs w/ orientation)
 build_gene_lookup.py    # builds gene_lookup(rsid,gene) + snpedia_loci into data/snpedia.db from dbSNP
 build_callable_regions.py  # ingests a coverage/callability BED -> genome callable_regions (§7.2)
 build_ld_blocks.py      # ingests an LD-block BED -> ld_blocks in data/snpedia.db (§7.2)
-tests/test_tools.py     # 38 hermetic unittest tests over fixture DBs
+tests/test_tools.py     # 44 hermetic unittest tests over fixture DBs
 webapp.py               # mounts mcp.streamable_http_app() at /mcp (§15)
 ```
 
@@ -345,18 +345,28 @@ Implementation notes:
   (title, abstract, authors, journal, pub_date, MeSH, keywords) — **fully local,
   no external call**, distinct from the out-of-scope external `pubmed_search`
   (§17). FTS or `LIKE` over the `articles` table; runs off the event loop (§12).
-  Full-text *retrieval* (the OA XML under `uploads/<job_id>/fulltext/`) is a later
-  add-on; v1 returns metadata + abstract and a `has_fulltext` flag if the
-  manifest is reachable.
+  A `pmid=` argument does an **exact fetch of one article by PubMed ID** (the
+  model-driven counterpart to the addressable `genome://literature/{pmid}` resource,
+  §9; both share `_fetch_article`); keyword search remains a tool because it's a
+  query, not an identifier. `has_fulltext` reflects only whether a **PMCID** exists,
+  **not** whether full text was actually cached — a PMID can be present (abstract
+  from the MEDLINE harvest) while its full text is `no_pmcid`/`not_open_access` in
+  the fulltext manifest. Full-text *retrieval* (the OA XML under
+  `uploads/<job_id>/fulltext/`) is a later add-on; v1 returns metadata + abstract.
 
 ## 9. Resources (in scope)
 
 `genome://variants/{rsid}`, `genome://findings/{rsid}`,
-`genome://region/{chrom}/{start}/{end}` — all local. FastMCP resource functions
-return content (str/bytes); `region` runs **off the event loop** (§12). A second
-**build-aware** template `genome://region/{build}/{chrom}/{start}/{end}` lifts a
-GRCh38 window (both endpoints) to GRCh37 before the lookup (§8); the 3-segment form
-defaults to GRCh37, so neither breaks the other (distinct segment counts).
+`genome://region/{chrom}/{start}/{end}`, `genome://literature/{pmid}` — all local.
+FastMCP resource functions return content (str/bytes); `region` runs **off the event
+loop** (§12). A second **build-aware** template
+`genome://region/{build}/{chrom}/{start}/{end}` lifts a GRCh38 window (both
+endpoints) to GRCh37 before the lookup (§8); the 3-segment form defaults to GRCh37,
+so neither breaks the other (distinct segment counts). `genome://literature/{pmid}`
+is the addressable GET-by-PMID counterpart to the `search_literature` keyword tool
+(§8) — both thin over `_fetch_article`, mirroring how `variants`/`findings` wrap
+their tools. (Per MCP, resource reads are host/app-controlled; the `pmid=` tool
+branch covers model-driven fetch where a client only exposes tools.)
 `genome://report/{rsid}` is **out of scope** — no allele-match `*.md` reports in
 our data (§17). (If reports are added later, validate `rsid` against `^rs\d+$`
 before building `REPORTS_DIR / f"{rsid}.md"` to close path traversal, and return
@@ -526,10 +536,10 @@ All build-gating decisions are resolved. **v1 is implemented** (`mcp_server/`,
    keying the position join that fixes the co-located-rsID drop (§7.2).
 3. **Local tools + resources + mount** ✅ — `query_variant`, `query_findings`
    (strand-aware live match), `search_snpedia`, `search_literature`; resources
-   `variants`/`findings`/`region`; prompts `genome_overview`/`variant_briefing`;
+   `variants`/`findings`/`region`/`literature`; prompts `genome_overview`/`variant_briefing`;
    mounted at `/mcp` with the session-manager lifespan composed into the webapp's.
    Verified end-to-end via the MCP client against real data.
-4. **Tests** ✅ — `tests/test_tools.py`: 38 hermetic `unittest` tests over fixture
+4. **Tests** ✅ — `tests/test_tools.py`: 44 hermetic `unittest` tests over fixture
    DBs (structured errors, gene/magnitude filters, opposite-strand match, lazy
    resolution, the `snpedia_loci` position join — co-located-rsID recovery for
    both `query_variant` and `query_findings`, ACTN3-style, incl. allele-aware

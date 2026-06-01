@@ -492,6 +492,40 @@ class ToolTests(unittest.TestCase):
         out = _region("6", 1, 2, build="hg99")
         self.assertTrue(out.get("error"))
 
+    # ── fetch one article by PMID (tool branch + resource) ──
+    def test_article_by_pmid(self):
+        r = run(search_literature(pmid="123"))
+        self.assertIsInstance(r, LiteratureOut)
+        self.assertEqual((r.total_matches, r.returned), (1, 1))
+        a = r.articles[0]
+        self.assertEqual((a.pmid, a.has_fulltext), ("123", True))
+        self.assertIn("rs53576", a.abstract)
+
+    def test_article_pmid_normalized(self):
+        # 'PMID: 123' / 'pmid123' resolve to the same record as '123'.
+        self.assertEqual(run(search_literature(pmid="PMID: 123")).articles[0].pmid,
+                         "123")
+
+    def test_article_pmid_no_fulltext_flag(self):
+        # 124 has no PMCID -> has_fulltext is False (the no_pmcid case).
+        self.assertFalse(run(search_literature(pmid="124")).articles[0].has_fulltext)
+
+    def test_article_pmid_not_found(self):
+        e = run(search_literature(pmid="999"))
+        self.assertIsInstance(e, ErrorOut)
+        self.assertEqual((e.error_type, e.entity), ("not_found", "article"))
+
+    def test_search_literature_requires_query_or_pmid(self):
+        self.assertIsInstance(run(search_literature()), ErrorOut)
+
+    def test_article_resource(self):
+        from mcp_server.resources import article_resource
+        out = json.loads(run(article_resource("123")))
+        self.assertEqual(out["articles"][0]["pmid"], "123")
+        # a missing PMID surfaces as a structured error payload in the resource too
+        miss = json.loads(run(article_resource("999")))
+        self.assertEqual(miss["error_type"], "not_found")
+
     # ── lazy path resolution (config) ──
     def test_genome_db_resolved_lazily(self):
         # repoint mid-process; tools must pick it up without reimport/restart

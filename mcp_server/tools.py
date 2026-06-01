@@ -30,6 +30,12 @@ def _norm_rsid(v) -> str | None:
     return f"rs{int(m.group(1))}" if m else None
 
 
+def _norm_pmid(v) -> str | None:
+    """Digits of a PMID, accepting 'PMID: 123' / 'pmid123' / 123; None if none."""
+    m = re.search(r"\d+", str(v or ""))
+    return m.group(0) if m else None
+
+
 def _row(row) -> dict:
     return {k: row[k] for k in row.keys()}
 
@@ -503,16 +509,61 @@ def _search_snpedia(rsid, keyword, extract_pmids):
 # ─── search_literature (local PubMed metadata; NOT the external PubMed API) ──
 @mcp.tool()
 @tool_guard
-async def search_literature(query: str, max_results: int = 10,
-                            include_abstract: bool = True) -> LiteratureOut | ErrorOut:
+async def search_literature(query: str | None = None, max_results: int = 10,
+                            include_abstract: bool = True,
+                            pmid: str | None = None) -> LiteratureOut | ErrorOut:
     """Search the locally downloaded PubMed metadata (title + abstract) for this
     genome's literature: titles, journals, authors, abstracts, PMIDs, and whether
-    full text is available (PMCID). Fully local — no external API call."""
+    full text is available (PMCID). Fully local — no external API call. Pass `query`
+    for a keyword search, or `pmid` to fetch one specific article by its PubMed ID
+    (the same record as the `genome://literature/{pmid}` resource). `has_fulltext`
+    reflects only whether a PMCID exists, not whether full text was actually
+    cached."""
+    if pmid:
+        p = _norm_pmid(pmid)
+        if not p:
+            raise GenoscopeError(f"invalid pmid {pmid!r}",
+                                 suggestion="e.g. pmid='22499569'")
+        return await asyncio.to_thread(_fetch_article, p, include_abstract)
     if not query or not query.strip():
-        raise GenoscopeError("query is required")
+        raise GenoscopeError("provide query or pmid")
     max_results = max(1, min(int(max_results), 50))
     return await asyncio.to_thread(_search_literature, query.strip(),
                                    max_results, include_abstract)
+
+
+_ART_COLS = "pmid,title,abstract,journal,year,doi,pmcid"
+
+
+def _article_from_row(pm, r, include_abstract) -> Article:
+    """Build an Article from an `articles` row + its authors. `has_fulltext` reflects
+    only whether a PMCID exists — NOT whether full text is actually cached (a PMCID
+    can still be `no_pmcid`/`not_open_access` in the fulltext manifest)."""
+    authors = [f"{a['last_name']} {a['initials'] or ''}".strip()
+               for a in pm.execute(
+                   "SELECT last_name,initials FROM authors WHERE pmid=? "
+                   "ORDER BY ord LIMIT 20", (r["pmid"],)) if a["last_name"]]
+    return Article(
+        pmid=r["pmid"], title=r["title"], journal=r["journal"],
+        year=r["year"], authors=authors, doi=r["doi"], pmcid=r["pmcid"],
+        has_fulltext=bool(r["pmcid"]),
+        abstract=r["abstract"] if include_abstract else None)
+
+
+def _fetch_article(pmid, include_abstract) -> LiteratureOut:
+    """Exact fetch of one article by PMID — the addressable counterpart to the
+    keyword search. NotFound when the PMID isn't in the local mirror (a curated
+    subset, not all of PubMed)."""
+    with closing(config.connect_ro("pubmed")) as pm:
+        r = pm.execute(f"SELECT {_ART_COLS} FROM articles WHERE pmid=?",
+                       (pmid,)).fetchone()
+        if not r:
+            raise NotFound(f"PMID {pmid} not in the local PubMed mirror",
+                           entity="article", suggestion="the mirror is a curated "
+                           "subset; use search_literature(query=...) to find PMIDs")
+        art = _article_from_row(pm, r, include_abstract)
+    return LiteratureOut(query=f"pmid:{pmid}", total_matches=1, returned=1,
+                         articles=[art])
 
 
 def _search_literature(query, max_results, include_abstract) -> LiteratureOut:
@@ -522,20 +573,10 @@ def _search_literature(query, max_results, include_abstract) -> LiteratureOut:
                            "WHERE title LIKE ? OR abstract LIKE ?",
                            (like, like)).fetchone()[0]
         rows = pm.execute(
-            "SELECT pmid,title,abstract,journal,year,doi,pmcid FROM articles "
+            f"SELECT {_ART_COLS} FROM articles "
             "WHERE title LIKE ? OR abstract LIKE ? "
             "ORDER BY year DESC NULLS LAST LIMIT ?",
             (like, like, max_results)).fetchall()
-        arts = []
-        for r in rows:
-            authors = [f"{a['last_name']} {a['initials'] or ''}".strip()
-                       for a in pm.execute(
-                           "SELECT last_name,initials FROM authors WHERE pmid=? "
-                           "ORDER BY ord LIMIT 20", (r["pmid"],)) if a["last_name"]]
-            arts.append(Article(
-                pmid=r["pmid"], title=r["title"], journal=r["journal"],
-                year=r["year"], authors=authors, doi=r["doi"], pmcid=r["pmcid"],
-                has_fulltext=bool(r["pmcid"]),
-                abstract=r["abstract"] if include_abstract else None))
+        arts = [_article_from_row(pm, r, include_abstract) for r in rows]
     return LiteratureOut(query=query, total_matches=total,
                          returned=len(arts), articles=arts)
