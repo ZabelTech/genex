@@ -14,6 +14,11 @@ the local indexes instead: --local-db (LitVar, build_litvar.py) and/or
 --snpedia-db (SNPedia, build_snpedia.py) resolve by local join — instant, no
 network, no cap — and can be combined.
 
+With --from-sqlite, --loci-db (a DB carrying snpedia_loci, e.g. data/snpedia.db)
+adds the canonical rsIDs the genome carries at a SNPedia locus but keys under a
+different, co-located/merged rsID — so their literature isn't dropped (the
+rsID-keyed read alone misses them; ACTN3 rs1815739 vs the genome's rs1857733425).
+
 Output is TSV: rsid<TAB>pmid<TAB>source, one row per (rsid, pmid); a PMID found by
 several sources is emitted once with the sources ';'-joined. rsIDs with no PMIDs
 appear once with empty pmid/source. Stdlib only.
@@ -65,6 +70,33 @@ def read_rsids_sqlite(path: str) -> list[str]:
     finally:
         conn.close()
     return [r[0] for r in rows]
+
+
+def colocated_rsids(genome_path: str, loci_db_path: str) -> list[str]:
+    """Canonical SNPedia rsIDs the genome carries (GRCh37 position + alleles) but
+    keys under a DIFFERENT rsID — co-located dbSNP records or merges. The harvest is
+    rsID-keyed, so it silently skips these and drops their literature: e.g. ACTN3
+    rs1815739 when the genome is keyed the co-located rs1857733425 at the same site.
+    Resolve them via `snpedia_loci` (in `loci_db_path`, e.g. data/snpedia.db) so
+    their PMIDs are pulled in too. Allele-aware — same REF, overlapping ALT —
+    mirroring query_variant's fallback, so an allele-incompatible co-located record
+    (e.g. an INDEL sharing the site) is NOT pulled. [] if snpedia_loci is absent."""
+    conn = sqlite3.connect(f"file:{urllib.parse.quote(genome_path)}?mode=ro", uri=True)
+    try:
+        conn.execute("ATTACH DATABASE ? AS loci", (loci_db_path,))
+        if not conn.execute("SELECT 1 FROM loci.sqlite_master WHERE type='table' "
+                            "AND name='snpedia_loci'").fetchone():
+            return []
+        rows = conn.execute(
+            "SELECT DISTINCT sl.rsid FROM loci.snpedia_loci sl "
+            "WHERE EXISTS (SELECT 1 FROM variants v WHERE v.chrom=sl.chrom "
+            "  AND v.pos=sl.pos AND v.ref=sl.ref "
+            "  AND instr(','||sl.alt||',', ','||v.alt||',')>0) "
+            "AND NOT EXISTS (SELECT 1 FROM variants v2 WHERE v2.rsid=sl.rsid)"
+        ).fetchall()
+        return [r[0] for r in rows]
+    finally:
+        conn.close()
 
 
 def normalize(raw_tokens: list[str]) -> tuple[list[str], int]:
@@ -269,6 +301,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--from-sqlite", metavar="PATH",
                     help="read distinct rsids from a result.sqlite variants table "
                          "instead of stdin")
+    ap.add_argument("--loci-db", metavar="PATH",
+                    help="with --from-sqlite: also query co-located canonical rsIDs "
+                         "the genome carries at a SNPedia locus but keys under a "
+                         "different rsID (reads snpedia_loci from this DB, e.g. "
+                         "data/snpedia.db) — recovers ACTN3-style co-located/merged "
+                         "rsID literature the rsID-keyed harvest would drop")
     ap.add_argument("--source", choices=("dbsnp", "litvar", "both"), default="both",
                     help="which source(s) to query (default: both)")
     ap.add_argument("--local-db", metavar="PATH",
@@ -299,6 +337,21 @@ def main(argv: list[str] | None = None) -> int:
         print("ERROR: no valid rsIDs to query "
               f"({skipped} unparseable token(s)).", file=sys.stderr)
         return 2
+
+    # Position-aware expansion: add canonical SNPedia rsIDs the genome carries at a
+    # locus but keys under a different (co-located/merged) rsID, which the rsID-keyed
+    # read above misses (ACTN3-style). Their PMIDs then flow through either mode.
+    if args.from_sqlite and args.loci_db:
+        try:
+            extra = colocated_rsids(args.from_sqlite, args.loci_db)
+        except sqlite3.Error as e:
+            print(f"WARNING: co-located rsID expansion failed: {e}", file=sys.stderr)
+            extra = []
+        seen = set(rsids)
+        added = [r for r in extra if r not in seen]
+        rsids.extend(added)
+        print(f"Position-aware: +{len(added)} co-located canonical rsID(s) "
+              f"from snpedia_loci.", file=sys.stderr)
 
     # Local-join mode: resolve against prebuilt index(es), no NCBI calls. LitVar
     # (text-mined) and SNPedia (curated) can be combined; write_tsv unions and
