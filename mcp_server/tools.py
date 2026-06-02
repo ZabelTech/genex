@@ -290,7 +290,10 @@ async def query_findings(rsid: str | None = None, gene: str | None = None,
     """SNPedia-matched findings for the user's genome: genotypes the user actually
     carries that SNPedia annotates, with magnitude, repute (Good/Bad), gene and a
     plain-language summary. Filter by gene, magnitude range, repute, keyword,
-    chromosome. Matching is strand-aware via SNPedia's StabilizedOrientation. `gene`
+    chromosome. `keyword` matches a finding across its genotype summary, its SNPedia
+    page (title + wikitext), and the abstracts of papers SNPedia cites for it — so a
+    thematic term reaches findings whose terse summary omits it. Matching is
+    strand-aware via SNPedia's StabilizedOrientation. `gene`
     is the canonical dbSNP gene from a prebuilt GENEINFO lookup table — the same
     source for both filtering and display — and may be null for variants dbSNP
     assigns no gene (e.g. intergenic). Every finding is annotated with a clump_id /
@@ -387,6 +390,48 @@ def _findings_pmids(sn, rsids):
     return {k: sorted(v) for k, v in out.items()}
 
 
+def _keyword_match_rsids(sn, keyword) -> set:
+    """rsIDs whose finding matches `keyword` across three text layers: the genotype
+    `summary`, the variant's SNPedia page (title + wikitext in raw_json), and the
+    abstract of any paper SNPedia cites for it (via snpedia_references ->
+    pubmed.sqlite). Broader than the old summary-only match, so a thematic term
+    (e.g. 'power') reaches a finding whose one-line summary uses different words."""
+    like = f"%{keyword}%"
+    rsids = set()
+    # (a) genotype summary
+    for (r,) in sn.execute("SELECT DISTINCT rsid FROM genotype_attrs "
+                           "WHERE summary LIKE ?", (like,)):
+        if r:
+            rsids.add(r)
+    # (b) SNPedia page title + wikitext (raw_json carries the wiki content)
+    if _has_table(sn, "snpedia_pages"):
+        for (title,) in sn.execute("SELECT title FROM snpedia_pages "
+                                   "WHERE title LIKE ? OR raw_json LIKE ?",
+                                   (like, like)):
+            rr = _norm_rsid(title)  # 'Rs53576' -> 'rs53576'; genotype pages -> None
+            if rr:
+                rsids.add(rr)
+    # (c) abstracts of SNPedia-cited papers (only if the pubmed mirror is reachable)
+    pm = config.pubmed_db_path()
+    if pm and os.path.exists(pm) and _has_table(sn, "snpedia_references"):
+        try:
+            sn.execute("ATTACH ? AS pmdb", (pm,))
+            for (title,) in sn.execute(
+                    "SELECT DISTINCT p.title FROM snpedia_references sr "
+                    "JOIN snpedia_pages p ON p.page_id=sr.page_id "
+                    "JOIN pmdb.articles a ON a.pmid=sr.pmid "
+                    "WHERE a.abstract LIKE ?", (like,)):
+                rr = _norm_rsid(title)
+                if rr:
+                    rsids.add(rr)
+        finally:
+            try:
+                sn.execute("DETACH pmdb")
+            except Exception:
+                pass
+    return rsids
+
+
 def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
                     limit, order_by, clump=False) -> FindingsOut:
     with closing(config.connect_ro("snpedia")) as sn:
@@ -401,7 +446,14 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
         if max_mag is not None:
             where.append("g.magnitude<=?"); params.append(max_mag)
         if keyword:
-            where.append("g.summary LIKE ?"); params.append(f"%{keyword}%")
+            kw = _keyword_match_rsids(sn, keyword)  # summary + page text + abstracts
+            if not kw:
+                return FindingsOut(total_matches=0, findings=[], clumped=clump)
+            sn.execute("CREATE TEMP TABLE IF NOT EXISTS kw_rsids(rsid TEXT PRIMARY KEY)")
+            sn.execute("DELETE FROM kw_rsids")
+            sn.executemany("INSERT OR IGNORE INTO kw_rsids VALUES (?)",
+                           [(r,) for r in kw])
+            where.append("g.rsid IN (SELECT rsid FROM kw_rsids)")
         if gene:
             if not has_genes:
                 raise NotFound("gene lookup table not built", entity="gene_lookup",
@@ -542,13 +594,13 @@ def _search_snpedia(rsid, keyword, extract_pmids):
 async def search_literature(query: str | None = None, max_results: int = 10,
                             include_abstract: bool = True,
                             pmid: str | None = None) -> LiteratureOut | ErrorOut:
-    """Search the locally downloaded PubMed metadata (title + abstract) for this
-    genome's literature: titles, journals, authors, abstracts, PMIDs, and whether
-    full text is available (PMCID). Fully local — no external API call. Pass `query`
-    for a keyword search, or `pmid` to fetch one specific article by its PubMed ID
-    (the same record as the `genome://literature/{pmid}` resource). `has_fulltext`
-    reflects only whether a PMCID exists, not whether full text was actually
-    cached."""
+    """Search this genome's literature (title + abstract) — titles, journals,
+    authors, abstracts, PMIDs. Fully local — no external API call. A `query` keyword
+    search returns ONLY papers whose full text is cached locally (the deep layer;
+    abstract-only papers are reached via query_findings instead). `pmid` fetches one
+    specific article by PubMed ID (unrestricted — same record as the
+    `genome://literature/{pmid}` resource). `has_fulltext` reflects only whether a
+    PMCID exists, not whether full text was actually cached."""
     if pmid:
         p = _norm_pmid(pmid)
         if not p:
@@ -599,12 +651,22 @@ def _fetch_article(pmid, include_abstract) -> LiteratureOut:
 def _search_literature(query, max_results, include_abstract) -> LiteratureOut:
     like = f"%{query}%"
     with closing(config.connect_ro("pubmed")) as pm:
-        total = pm.execute("SELECT count(*) FROM articles "
-                           "WHERE title LIKE ? OR abstract LIKE ?",
+        # Restrict to papers whose full text is actually CACHED (manifest
+        # status='downloaded'). Without a reachable manifest, no paper qualifies as
+        # full-text, so the search returns nothing rather than silently widening.
+        man = config.manifest_db_path()
+        if man and os.path.exists(man):
+            pm.execute("ATTACH ? AS man", (man,))
+            ft = (" AND pmid IN (SELECT pmid FROM man.fulltext "
+                  "WHERE status='downloaded')")
+        else:
+            ft = " AND 0"
+        total = pm.execute(f"SELECT count(*) FROM articles "
+                           f"WHERE (title LIKE ? OR abstract LIKE ?){ft}",
                            (like, like)).fetchone()[0]
         rows = pm.execute(
             f"SELECT {_ART_COLS} FROM articles "
-            "WHERE title LIKE ? OR abstract LIKE ? "
+            f"WHERE (title LIKE ? OR abstract LIKE ?){ft} "
             "ORDER BY year DESC NULLS LAST LIMIT ?",
             (like, like, max_results)).fetchall()
         arts = [_article_from_row(pm, r, include_abstract) for r in rows]

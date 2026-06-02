@@ -152,7 +152,26 @@ def _build_pubmed(path):
                "J Test", 2020, "10.x/y", "PMC1"))
     c.execute("INSERT INTO articles VALUES (?,?,?,?,?,?,?)",
               ("124", "Unrelated paper", "nothing here", "J Other", 2019, None, None))
+    # Cited by SNPedia's rs53576 page (snpedia_references 7->20724662). Its abstract
+    # carries a word ('vasopressin') absent from the genotype summary/wikitext, and
+    # its title a word ('neuropeptide') for the full-text-restriction test. Full text
+    # is NOT cached for it (manifest below), so search_literature must exclude it.
+    c.execute("INSERT INTO articles VALUES (?,?,?,?,?,?,?)",
+              ("20724662", "Oxytocin neuropeptide study", "vasopressin signaling",
+               "J Neuro", 2010, None, None))
     c.execute("INSERT INTO authors VALUES (?,?,?,?)", ("123", 1, "Smith", "J"))
+    c.commit(); c.close()
+
+
+def _build_manifest(path):
+    # Full-text manifest: search_literature returns only status='downloaded' papers.
+    c = sqlite3.connect(path)
+    c.execute("CREATE TABLE fulltext (pmid TEXT PRIMARY KEY, pmcid TEXT, status TEXT)")
+    c.executemany("INSERT INTO fulltext VALUES (?,?,?)", [
+        ("123", "PMC1", "downloaded"),          # full text cached -> searchable
+        ("124", None, "no_pmcid"),              # no full text -> excluded
+        ("20724662", None, "not_open_access"),  # matches queries but excluded
+    ])
     c.commit(); c.close()
 
 
@@ -163,12 +182,15 @@ class ToolTests(unittest.TestCase):
         cls.genome = os.path.join(cls.tmp, "genome.db")
         cls.snpedia = os.path.join(cls.tmp, "snpedia.db")
         cls.pubmed = os.path.join(cls.tmp, "pubmed.db")
+        cls.manifest = os.path.join(cls.tmp, "manifest.db")
         _build_genome(cls.genome)
         _build_snpedia(cls.snpedia)
         _build_pubmed(cls.pubmed)
+        _build_manifest(cls.manifest)
         os.environ["GENOME_DB"] = cls.genome
         os.environ["SNPEDIA_DB"] = cls.snpedia
         os.environ["PUBMED_DB"] = cls.pubmed
+        os.environ["FULLTEXT_MANIFEST"] = cls.manifest
 
     # ── query_variant ──
     def test_variant_by_rsid(self):
@@ -453,6 +475,27 @@ class ToolTests(unittest.TestCase):
     def test_findings_bad_order_by(self):
         self.assertIsInstance(run(query_findings(order_by="nope")), ErrorOut)
 
+    # ── query_findings keyword across summary / SNPedia page / cited abstracts ──
+    def test_findings_keyword_matches_wikitext(self):
+        # 'oxytocin' is in rs53576's SNPedia wikitext but NOT its genotype summary
+        # ('Optimistic and empathetic') — the broadened keyword still finds it.
+        f = run(query_findings(keyword="oxytocin"))
+        self.assertEqual((f.total_matches, f.findings[0].rsid), (1, "rs53576"))
+
+    def test_findings_keyword_matches_cited_abstract(self):
+        # 'vasopressin' appears only in the abstract of a paper SNPedia cites for
+        # rs53576 (snpedia_references -> pubmed) — reached via the abstract layer.
+        f = run(query_findings(keyword="vasopressin"))
+        self.assertEqual((f.total_matches, f.findings[0].rsid), (1, "rs53576"))
+
+    def test_findings_keyword_summary_still_matches(self):
+        # The original summary path is retained.
+        self.assertEqual(run(query_findings(keyword="empathetic")).findings[0].rsid,
+                         "rs53576")
+
+    def test_findings_keyword_no_match(self):
+        self.assertEqual(run(query_findings(keyword="qwzxnotaword")).total_matches, 0)
+
     # ── search_snpedia ──
     def test_snpedia_by_rsid(self):
         r = run(search_snpedia(rsid="rs53576"))
@@ -467,11 +510,20 @@ class ToolTests(unittest.TestCase):
 
     # ── search_literature (local PubMed) ──
     def test_literature(self):
+        # 'oxytocin' matches 123 (full text cached) and 20724662 (not cached); the
+        # full-text restriction keeps only 123.
         r = run(search_literature(query="oxytocin"))
         self.assertIsInstance(r, LiteratureOut)
         self.assertEqual(r.total_matches, 1)
         a = r.articles[0]
         self.assertEqual((a.pmid, a.has_fulltext, a.authors), ("123", True, ["Smith J"]))
+
+    def test_literature_restricted_to_fulltext(self):
+        # 20724662 matches 'neuropeptide' but its full text isn't cached -> excluded.
+        self.assertEqual(run(search_literature(query="neuropeptide")).total_matches, 0)
+        # 123's full text IS cached -> returned.
+        e = run(search_literature(query="empathy"))
+        self.assertEqual((e.total_matches, e.articles[0].pmid), (1, "123"))
 
     # ── region resource: build-aware (build-liftover) ──
     def test_region_grch37_default(self):

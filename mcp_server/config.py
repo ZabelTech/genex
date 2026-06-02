@@ -35,6 +35,17 @@ def pubmed_db_path() -> str:
     return os.environ.get("PUBMED_DB") or str(SCRIPT_DIR / "data" / "pubmed.sqlite")
 
 
+def manifest_db_path() -> str | None:
+    """The full-text manifest (pmid -> download status) for `search_literature`'s
+    full-text restriction: $FULLTEXT_MANIFEST, else the genome run's sibling
+    `fulltext/manifest.sqlite`. None if neither is resolvable."""
+    p = os.environ.get("FULLTEXT_MANIFEST")
+    if p:
+        return p
+    g = genome_db_path()
+    return os.path.join(os.path.dirname(g), "fulltext", "manifest.sqlite") if g else None
+
+
 def liftover_chain_path() -> str:
     """UCSC GRCh38->GRCh37 chain for query_variant's build= path (mcp.spec.md §8).
     Optional — only read when a GRCh38 coordinate is queried."""

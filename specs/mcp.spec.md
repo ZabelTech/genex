@@ -340,22 +340,28 @@ Implementation notes:
   **`pmids`** (joined from `snpedia_references` for the returned set only, ≤`limit`)
   as evidence handles — so a claim can be backed without a per-finding round-trip,
   resolving the paper via `search_literature(pmid=…)` / `genome://literature/{pmid}`.
+  **`keyword`** matches a finding across **three text layers** — the genotype
+  `summary`, the variant's SNPedia page (title + wikitext), and the abstracts of its
+  SNPedia-cited papers (`snpedia_references` → `pubmed.sqlite`, `pubmed` ATTACHed) —
+  so a thematic term reaches a finding whose terse summary omits it (e.g. `power` →
+  rs2070744/NOS3, rs1815739/ACTN3). Matching rsIDs are staged in a temp table and
+  intersected into the candidate query.
 - **search_snpedia** — our `snpedia.db` schema is `snpedia_pages(raw_json)/
   variants/genotypes/references`, **not** `snps(content,…)`: content from
   `raw_json`, PMIDs from `snpedia_references`; normalise rsID to `Rs<digits>`;
   `extract_pmids` on the rsid branch only.
-- **search_literature** — keyword/filter search over `data/pubmed.sqlite`
-  (title, abstract, authors, journal, pub_date, MeSH, keywords) — **fully local,
-  no external call**, distinct from the out-of-scope external `pubmed_search`
-  (§17). FTS or `LIKE` over the `articles` table; runs off the event loop (§12).
-  A `pmid=` argument does an **exact fetch of one article by PubMed ID** (the
+- **search_literature** — `LIKE` over `data/pubmed.sqlite` `articles`
+  (title/abstract) — **fully local, no external call**, distinct from the
+  out-of-scope external `pubmed_search` (§17); runs off the event loop (§12). The
+  `query` keyword search is the **full-text layer**: it returns **only papers whose
+  full text is cached** (`fulltext` manifest `status='downloaded'`, ATTACHed read-only
+  from the genome's sibling `fulltext/manifest.sqlite` or `$FULLTEXT_MANIFEST`, §14).
+  No reachable manifest → no paper qualifies (empty), never a silent widen.
+  Abstract-only discovery moves to `query_findings`'s keyword (above). A `pmid=`
+  argument does an **exact, UNrestricted fetch of one article by PubMed ID** (the
   model-driven counterpart to the addressable `genome://literature/{pmid}` resource,
-  §9; both share `_fetch_article`); keyword search remains a tool because it's a
-  query, not an identifier. `has_fulltext` reflects only whether a **PMCID** exists,
-  **not** whether full text was actually cached — a PMID can be present (abstract
-  from the MEDLINE harvest) while its full text is `no_pmcid`/`not_open_access` in
-  the fulltext manifest. Full-text *retrieval* (the OA XML under
-  `uploads/<job_id>/fulltext/`) is a later add-on; v1 returns metadata + abstract.
+  §9; both share `_fetch_article`). `has_fulltext` reflects only whether a **PMCID**
+  exists, not whether full text was cached.
 
 ## 9. Resources (in scope)
 
@@ -443,6 +449,7 @@ Env vars (with dev-friendly handling when unset/absent — D4), defaulting to th
 | `GENOME_DB` | the run's `uploads/<job_id>/result.sqlite` (no default copy) |
 | `SNPEDIA_DB` | `data/snpedia.db` |
 | `PUBMED_DB` | `data/pubmed.sqlite` |
+| `FULLTEXT_MANIFEST` | the genome run's sibling `fulltext/manifest.sqlite` (search_literature full-text restriction — §8) |
 | `LIFTOVER_CHAIN` | `ref/hg38ToHg19.over.chain.gz` (only read for a `build="GRCh38"` query — §8) |
 | `CACHE_DIR` | under the user's home, **not** `/tmp` (§16) |
 | `NCBI_API_KEY` / `NCBI_EMAIL` | from `.env` (shared with the webapp) |
