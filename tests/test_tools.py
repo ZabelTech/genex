@@ -146,7 +146,12 @@ def _build_pubmed(path):
             journal TEXT, year INTEGER, doi TEXT, pmcid TEXT);
         CREATE TABLE authors (pmid TEXT, ord INTEGER, last_name TEXT,
             initials TEXT);
+        CREATE TABLE pub_types (pmid TEXT, pub_type TEXT);
     """)
+    c.executemany("INSERT INTO pub_types VALUES (?,?)", [
+        ("20724662", "Journal Article"),
+        ("20724662", "Randomized Controlled Trial"),
+    ])
     c.execute("INSERT INTO articles VALUES (?,?,?,?,?,?,?)",
               ("123", "Oxytocin receptor gene and empathy", "studies of rs53576",
                "J Test", 2020, "10.x/y", "PMC1"))
@@ -408,8 +413,8 @@ class ToolTests(unittest.TestCase):
         self.assertIsInstance(f, FindingsOut)
         self.assertEqual(f.total_matches, 1)
         hit = f.findings[0]
-        self.assertEqual((hit.rsid, hit.gene, hit.genotype, hit.repute),
-                         ("rs1815739", "ACTN3", "(C;C)", "Good"))
+        self.assertEqual((hit.type, hit.id, hit.gene, hit.genotype, hit.repute),
+                         ("snpedia", "rs1815739", "ACTN3", "(C;C)", "Good"))
         self.assertEqual(hit.magnitude, 2.2)
         self.assertEqual((str(hit.chrom), hit.pos), ("11", 66328095))
 
@@ -430,7 +435,7 @@ class ToolTests(unittest.TestCase):
         self.assertTrue(f.clumped)
         self.assertEqual(f.total_matches, 1)
         lead = f.findings[0]
-        self.assertEqual((lead.rsid, lead.clump_size, lead.clump_members),
+        self.assertEqual((lead.id, lead.clump_size, lead.clump_members),
                          ("rs6001", 2, ["rs6002"]))
         self.assertIn("do not multiply", lead.clump_note)
 
@@ -438,9 +443,9 @@ class ToolTests(unittest.TestCase):
         # clump_id is stable WITHIN a result set: co-located findings share it, those
         # at distinct loci do not. (It indexes groups in this response, not a global
         # block id — so it's only comparable within one call.)
-        by_rsid = {hit.rsid: hit for hit in run(query_findings(limit=100)).findings}
-        self.assertEqual(by_rsid["rs6001"].clump_id, by_rsid["rs6002"].clump_id)
-        self.assertNotEqual(by_rsid["rs6001"].clump_id, by_rsid["rs53576"].clump_id)
+        by_id = {hit.id: hit for hit in run(query_findings(limit=100)).findings}
+        self.assertEqual(by_id["rs6001"].clump_id, by_id["rs6002"].clump_id)
+        self.assertNotEqual(by_id["rs6001"].clump_id, by_id["rs53576"].clump_id)
 
     def test_build_ld_blocks(self):
         import build_ld_blocks as bl
@@ -467,7 +472,7 @@ class ToolTests(unittest.TestCase):
     def test_findings_gene_filter(self):
         f = run(query_findings(gene="MTHFR"))
         self.assertEqual(f.total_matches, 1)
-        self.assertEqual(f.findings[0].rsid, "rs1801133")
+        self.assertEqual(f.findings[0].id, "rs1801133")
 
     def test_findings_magnitude_filter_excludes(self):
         self.assertEqual(run(query_findings(min_magnitude=9)).total_matches, 0)
@@ -475,42 +480,46 @@ class ToolTests(unittest.TestCase):
     def test_findings_bad_order_by(self):
         self.assertIsInstance(run(query_findings(order_by="nope")), ErrorOut)
 
-    # ── query_findings keyword across summary / SNPedia page / cited abstracts ──
-    def test_findings_keyword_matches_wikitext(self):
-        # 'oxytocin' is in rs53576's SNPedia wikitext but NOT its genotype summary
-        # ('Optimistic and empathetic') — the broadened keyword still finds it.
+    # ── generic findings: type=snpedia | pmid (mcp.spec.md §8) ──
+    def test_findings_content_is_wikitext(self):
+        # A snpedia finding's content is its full SNPedia page wikitext, always.
+        h = run(query_findings(rsid="rs53576")).findings[0]
+        self.assertEqual((h.type, h.id, h.variant_id), ("snpedia", "rs53576", "rs53576"))
+        self.assertIn("oxytocin", (h.content or "").lower())
+        self.assertEqual(h.pmids, ["20724662"])      # the page's cited PMIDs
+
+    def test_findings_keyword_emits_snpedia_and_pmid(self):
+        # 'oxytocin' is in rs53576's wikitext (snpedia finding) AND in the title of a
+        # paper SNPedia cites for it (pmid finding) — both are returned.
         f = run(query_findings(keyword="oxytocin"))
-        self.assertEqual((f.total_matches, f.findings[0].rsid), (1, "rs53576"))
+        self.assertEqual(f.total_matches, 2)
+        by_type = {x.type: x for x in f.findings}
+        self.assertEqual(by_type["snpedia"].id, "rs53576")
+        self.assertIn("oxytocin", (by_type["snpedia"].content or "").lower())
+        self.assertEqual((by_type["pmid"].id, by_type["pmid"].variant_id),
+                         ("20724662", "rs53576"))
 
-    def test_findings_keyword_matches_cited_abstract(self):
-        # 'vasopressin' appears only in the abstract of a paper SNPedia cites for
-        # rs53576 (snpedia_references -> pubmed) — reached via the abstract layer.
+    def test_findings_pmid_finding_shape(self):
+        # 'vasopressin' is only in a cited paper's abstract -> a single pmid finding.
         f = run(query_findings(keyword="vasopressin"))
-        self.assertEqual((f.total_matches, f.findings[0].rsid), (1, "rs53576"))
+        self.assertEqual(f.total_matches, 1)
+        p = f.findings[0]
+        self.assertEqual((p.type, p.id, p.variant_id), ("pmid", "20724662", "rs53576"))
+        self.assertEqual(p.summary, "Oxytocin neuropeptide study")   # = paper title
+        self.assertIn("vasopressin", (p.content or "").lower())      # = abstract
+        self.assertEqual((p.year, p.journal), (2010, "J Neuro"))
+        self.assertIn("Randomized Controlled Trial", p.pub_types)    # evidence signal
+        self.assertIsNone(p.magnitude)        # SNPedia scoring n/a for a paper
+        self.assertIsNone(p.pmids)            # its reference list is deferred
 
-    def test_findings_keyword_summary_still_matches(self):
-        # The original summary path is retained.
-        self.assertEqual(run(query_findings(keyword="empathetic")).findings[0].rsid,
-                         "rs53576")
+    def test_findings_keyword_summary_emits_snpedia_only(self):
+        # 'empathetic' is in the genotype summary only -> a snpedia finding, no pmid.
+        f = run(query_findings(keyword="empathetic"))
+        self.assertEqual(f.total_matches, 1)
+        self.assertEqual((f.findings[0].type, f.findings[0].id), ("snpedia", "rs53576"))
 
     def test_findings_keyword_no_match(self):
         self.assertEqual(run(query_findings(keyword="qwzxnotaword")).total_matches, 0)
-
-    def test_findings_detail_inline_context(self):
-        # detail=True attaches the SNPedia wikitext + cited-paper abstracts inline,
-        # while pmids keeps the full cited list.
-        f = run(query_findings(keyword="oxytocin", detail=True))
-        hit = f.findings[0]
-        self.assertEqual(hit.rsid, "rs53576")
-        self.assertIn("oxytocin", (hit.wikitext or "").lower())
-        self.assertEqual(hit.pmids, ["20724662"])
-        self.assertTrue(hit.abstracts and hit.abstracts[0].pmid == "20724662")
-        self.assertIn("vasopressin", (hit.abstracts[0].abstract or "").lower())
-
-    def test_findings_detail_off_by_default(self):
-        # Without detail, the inline context fields stay null (lean default output).
-        hit = run(query_findings(rsid="rs53576")).findings[0]
-        self.assertEqual((hit.wikitext, hit.abstracts), (None, None))
 
     # ── search_snpedia ──
     def test_snpedia_by_rsid(self):

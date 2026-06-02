@@ -15,9 +15,9 @@ from contextlib import closing
 from . import config
 from .app import mcp
 from .errors import GenoscopeError, NotFound
-from .schemas import (Article, CitedPaper, ErrorOut, Finding, FindingsOut,
-                      LiteratureOut, SnpediaMatch, SnpediaPageOut, SnpediaSearchOut,
-                      VariantOut, VariantsOut)
+from .schemas import (Article, ErrorOut, Finding, FindingsOut, LiteratureOut,
+                      SnpediaMatch, SnpediaPageOut, SnpediaSearchOut, VariantOut,
+                      VariantsOut)
 
 ATTRIB = "Source: SNPedia (snpedia.com), CC-BY-NC-SA 3.0"
 _RSID = re.compile(r"(?:rs)?(\d+)$", re.IGNORECASE)
@@ -286,29 +286,26 @@ async def query_findings(rsid: str | None = None, gene: str | None = None,
                          max_magnitude: float | None = None,
                          repute: str | None = None, keyword: str | None = None,
                          limit: int = 25, order_by: str = "magnitude_desc",
-                         clump: bool = False,
-                         detail: bool = False) -> FindingsOut | ErrorOut:
-    """SNPedia-matched findings for the user's genome: genotypes the user actually
-    carries that SNPedia annotates, with magnitude, repute (Good/Bad), gene and a
-    plain-language summary. Filter by gene, magnitude range, repute, keyword,
-    chromosome. `keyword` matches a finding across its genotype summary, its SNPedia
-    page (title + wikitext), and the abstracts of papers SNPedia cites for it — so a
-    thematic term reaches findings whose terse summary omits it. Matching is
-    strand-aware via SNPedia's StabilizedOrientation. `gene`
-    is the canonical dbSNP gene from a prebuilt GENEINFO lookup table — the same
-    source for both filtering and display — and may be null for variants dbSNP
-    assigns no gene (e.g. intergenic). Every finding is annotated with a clump_id /
-    clump_size grouping correlated findings in the same LD block (do not multiply
-    their odds ratios); `clump=True` collapses each clump to its lead finding.
-    `detail=True` attaches inline context to each returned finding: its SNPedia page
-    `wikitext` and the `abstracts` of its cited papers in the local mirror (capped,
-    keyword-matching first) — `pmids` keeps the full cited list for further research."""
+                         clump: bool = False) -> FindingsOut | ErrorOut:
+    """Findings for the user's genome — generic `Finding` objects with a `type`:
+    "snpedia" (a genotype you carry that SNPedia annotates: id=rsid, content=page
+    wikitext, magnitude/repute, pmids=papers the page cites) and "pmid" (a paper
+    cited by a variant you carry whose title/abstract matched `keyword`: id=PMID,
+    content=abstract, year/journal/pub_types, anchored to the variant via
+    variant_id). Without `keyword` only snpedia findings are returned. With `keyword`
+    you get snpedia findings whose own annotation (summary or page) matches PLUS pmid
+    findings for cited papers whose abstract/title matches — both. Filter by gene,
+    magnitude range, repute, chromosome. `content` (full wikitext/abstract) is always
+    populated for the returned set. Snpedia findings carry a clump_id/clump_size
+    grouping correlated odds ratios (don't multiply); `clump=True` collapses each
+    clump to its lead. `gene` is the canonical dbSNP GENEINFO gene (null if dbSNP
+    assigns none)."""
     if order_by not in _ORDER:
         raise GenoscopeError(f"invalid order_by; choose one of {list(_ORDER)}")
     limit = max(1, min(int(limit), 100))
     return await asyncio.to_thread(
         _query_findings, rsid, gene, chrom, min_magnitude, max_magnitude,
-        repute, keyword, limit, order_by, clump, detail)
+        repute, keyword, limit, order_by, clump)
 
 
 _CLUMP_WINDOW = 500_000  # bp; fallback grouping span when no LD block covers a site
@@ -363,7 +360,7 @@ def _collapse_clumps(findings):
         members.sort(key=lambda f: -(f.magnitude or 0.0))
         lead = members[0]
         if len(members) > 1:
-            lead.clump_members = sorted(m.rsid for m in members[1:])
+            lead.clump_members = sorted(m.id for m in members[1:])
             lead.clump_note = (f"{len(members)} correlated findings in this LD "
                                "block/locus — treat as one signal; do not multiply "
                                "their odds ratios")
@@ -394,100 +391,122 @@ def _findings_pmids(sn, rsids):
     return {k: sorted(v) for k, v in out.items()}
 
 
-_DETAIL_ABSTRACTS = 5  # cap of inline abstracts per finding; full list stays in pmids
-
-
-def _attach_detail(findings, keyword):
-    """Populate each finding's `wikitext` (its SNPedia page) and `abstracts` (cited
-    papers in the local mirror, ≤_DETAIL_ABSTRACTS, keyword-matching first) — the
-    inline context for query_findings(detail=True). The complete cited-PMID list
-    stays in `pmids` for further research; `abstracts` is a bounded preview."""
-    if not findings:
-        return
-    titles = {f.rsid: f"Rs{f.rsid[2:]}" for f in findings}
-    with closing(config.connect_ro("snpedia")) as sn:
-        if _has_table(sn, "snpedia_pages"):
-            wiki = {}
-            want = sorted(set(titles.values()))
-            for i in range(0, len(want), 900):
-                chunk = want[i:i + 900]
-                ph = ",".join("?" * len(chunk))
-                for row in sn.execute("SELECT title, raw_json FROM snpedia_pages "
-                                      f"WHERE title IN ({ph})", chunk):
-                    wt = _wikitext(row["raw_json"])
-                    if wt:
-                        wiki[row["title"]] = wt
-            for f in findings:
-                f.wikitext = wiki.get(titles[f.rsid])
-    # Abstracts of the cited PMIDs that are in the pubmed mirror.
-    all_pmids = sorted({p for f in findings for p in (f.pmids or [])})
-    if not all_pmids:
-        return
-    arts = {}
-    try:
-        with closing(config.connect_ro("pubmed")) as pm:
-            for i in range(0, len(all_pmids), 900):
-                chunk = all_pmids[i:i + 900]
-                ph = ",".join("?" * len(chunk))
-                for r in pm.execute("SELECT pmid,title,abstract FROM articles "
-                                    f"WHERE pmid IN ({ph})", chunk):
-                    arts[str(r["pmid"])] = (r["title"], r["abstract"])
-    except GenoscopeError:
-        return  # no pubmed mirror -> leave abstracts unset (wikitext still attached)
-    kw = (keyword or "").lower()
-    for f in findings:
-        cited = [p for p in (f.pmids or []) if p in arts]
-        if kw:  # papers whose title/abstract contain the keyword come first
-            cited.sort(key=lambda p: kw not in
-                       ((arts[p][0] or "") + " " + (arts[p][1] or "")).lower())
-        f.abstracts = [CitedPaper(pmid=p, title=arts[p][0], abstract=arts[p][1])
-                       for p in cited[:_DETAIL_ABSTRACTS]] or None
-
-
-def _keyword_match_rsids(sn, keyword) -> set:
-    """rsIDs whose finding matches `keyword` across three text layers: the genotype
-    `summary`, the variant's SNPedia page (title + wikitext in raw_json), and the
-    abstract of any paper SNPedia cites for it (via snpedia_references ->
-    pubmed.sqlite). Broader than the old summary-only match, so a thematic term
-    (e.g. 'power') reaches a finding whose one-line summary uses different words."""
+def _snpedia_keyword_rsids(sn, keyword) -> set:
+    """rsIDs whose SNPedia annotation matches `keyword` — its genotype `summary` or
+    its page (title + wikitext in raw_json). The abstract layer is handled separately
+    (a cited paper whose abstract matches becomes its own type='pmid' finding)."""
     like = f"%{keyword}%"
     rsids = set()
-    # (a) genotype summary
     for (r,) in sn.execute("SELECT DISTINCT rsid FROM genotype_attrs "
                            "WHERE summary LIKE ?", (like,)):
         if r:
             rsids.add(r)
-    # (b) SNPedia page title + wikitext (raw_json carries the wiki content)
     if _has_table(sn, "snpedia_pages"):
         for (title,) in sn.execute("SELECT title FROM snpedia_pages "
                                    "WHERE title LIKE ? OR raw_json LIKE ?",
                                    (like, like)):
-            rr = _norm_rsid(title)  # 'Rs53576' -> 'rs53576'; genotype pages -> None
+            rr = _norm_rsid(title)
             if rr:
                 rsids.add(rr)
-    # (c) abstracts of SNPedia-cited papers (only if the pubmed mirror is reachable)
-    pm = config.pubmed_db_path()
-    if pm and os.path.exists(pm) and _has_table(sn, "snpedia_references"):
-        try:
-            sn.execute("ATTACH ? AS pmdb", (pm,))
-            for (title,) in sn.execute(
-                    "SELECT DISTINCT p.title FROM snpedia_references sr "
-                    "JOIN snpedia_pages p ON p.page_id=sr.page_id "
-                    "JOIN pmdb.articles a ON a.pmid=sr.pmid "
-                    "WHERE a.abstract LIKE ?", (like,)):
-                rr = _norm_rsid(title)
-                if rr:
-                    rsids.add(rr)
-        finally:
-            try:
-                sn.execute("DETACH pmdb")
-            except Exception:
-                pass
     return rsids
 
 
+def _pmid_findings(carried, keyword) -> list:
+    """type='pmid' findings: papers cited by the user's carried variants whose title
+    or abstract matches `keyword`. Each is anchored to a carried variant (variant_id,
+    the highest-magnitude one citing it); content = the abstract; year/journal/
+    pub_types carry the evidence signal. `pmids` (this paper's own reference list) is
+    deferred until reference extraction (mcp.spec.md §8) — null for now."""
+    if not carried or not keyword:
+        return []
+    like = f"%{keyword}%"
+    anchor = {}  # rsid -> carried finding to anchor to (highest magnitude)
+    for f in carried:
+        cur = anchor.get(f.id)
+        if cur is None or (f.magnitude or 0.0) > (cur.magnitude or 0.0):
+            anchor[f.id] = f
+    titles = {f"Rs{r[2:]}": r for r in anchor}
+    cited = {}  # pmid -> set(rsid) of carried variants citing it
+    with closing(config.connect_ro("snpedia")) as sn:
+        if not (_has_table(sn, "snpedia_pages")
+                and _has_table(sn, "snpedia_references")):
+            return []
+        page_rsid = {}  # page_id -> rsid
+        tl = list(titles)
+        for i in range(0, len(tl), 900):
+            ch = tl[i:i + 900]; ph = ",".join("?" * len(ch))
+            for row in sn.execute(f"SELECT page_id,title FROM snpedia_pages "
+                                  f"WHERE title IN ({ph})", ch):
+                rr = titles.get(row["title"])
+                if rr:
+                    page_rsid[row["page_id"]] = rr
+        pids = list(page_rsid)
+        for i in range(0, len(pids), 900):
+            ch = pids[i:i + 900]; ph = ",".join("?" * len(ch))
+            for row in sn.execute("SELECT page_id,pmid FROM snpedia_references "
+                                  f"WHERE page_id IN ({ph}) AND pmid IS NOT NULL "
+                                  "AND pmid<>''", ch):
+                rr = page_rsid.get(row["page_id"])
+                if rr:
+                    cited.setdefault(str(row["pmid"]), set()).add(rr)
+    if not cited:
+        return []
+    meta, ptypes = {}, {}
+    allp = sorted(cited)
+    try:
+        with closing(config.connect_ro("pubmed")) as pm:
+            for i in range(0, len(allp), 900):
+                ch = allp[i:i + 900]; ph = ",".join("?" * len(ch))
+                for r in pm.execute(
+                        f"SELECT pmid,title,abstract,year,journal FROM articles "
+                        f"WHERE pmid IN ({ph}) AND (abstract LIKE ? OR title LIKE ?)",
+                        [*ch, like, like]):
+                    meta[str(r["pmid"])] = (r["title"], r["abstract"], r["year"],
+                                            r["journal"])
+            if meta and _has_table(pm, "pub_types"):
+                matched = sorted(meta)
+                for i in range(0, len(matched), 900):
+                    ch = matched[i:i + 900]; ph = ",".join("?" * len(ch))
+                    for r in pm.execute("SELECT pmid,pub_type FROM pub_types "
+                                        f"WHERE pmid IN ({ph})", ch):
+                        ptypes.setdefault(str(r["pmid"]), []).append(r["pub_type"])
+    except GenoscopeError:
+        return []
+    out = []
+    for pmid in sorted(meta):
+        title, abstract, year, journal = meta[pmid]
+        a = max((anchor[r] for r in cited[pmid]),
+                key=lambda f: (f.magnitude or 0.0))
+        out.append(Finding(
+            type="pmid", id=pmid, variant_id=a.id, summary=title, content=abstract,
+            pmids=None, gene=a.gene, chrom=a.chrom, pos=a.pos, genotype=a.genotype,
+            year=year, journal=journal, pub_types=ptypes.get(pmid) or None))
+    return out
+
+
+def _attach_content_and_pmids(snpedia_findings):
+    """For type='snpedia' findings (the returned set): content = the SNPedia page
+    wikitext (always), pmids = the page's cited PMIDs (evidence handles)."""
+    if not snpedia_findings:
+        return
+    by_title = {f"Rs{f.id[2:]}": f for f in snpedia_findings}
+    with closing(config.connect_ro("snpedia")) as sn:
+        if _has_table(sn, "snpedia_pages"):
+            tl = list(by_title)
+            for i in range(0, len(tl), 900):
+                ch = tl[i:i + 900]; ph = ",".join("?" * len(ch))
+                for row in sn.execute("SELECT title,raw_json FROM snpedia_pages "
+                                      f"WHERE title IN ({ph})", ch):
+                    f = by_title.get(row["title"])
+                    if f:
+                        f.content = _wikitext(row["raw_json"])
+        pmids = _findings_pmids(sn, [f.id for f in snpedia_findings])
+    for f in snpedia_findings:
+        f.pmids = pmids.get(f.id)
+
+
 def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
-                    limit, order_by, clump=False, detail=False) -> FindingsOut:
+                    limit, order_by, clump=False) -> FindingsOut:
     with closing(config.connect_ro("snpedia")) as sn:
         has_genes = _has_table(sn, "gene_lookup")
         where, params = [], []
@@ -499,21 +518,15 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
             where.append("g.magnitude>=?"); params.append(min_mag)
         if max_mag is not None:
             where.append("g.magnitude<=?"); params.append(max_mag)
-        if keyword:
-            kw = _keyword_match_rsids(sn, keyword)  # summary + page text + abstracts
-            if not kw:
-                return FindingsOut(total_matches=0, findings=[], clumped=clump)
-            sn.execute("CREATE TEMP TABLE IF NOT EXISTS kw_rsids(rsid TEXT PRIMARY KEY)")
-            sn.execute("DELETE FROM kw_rsids")
-            sn.executemany("INSERT OR IGNORE INTO kw_rsids VALUES (?)",
-                           [(r,) for r in kw])
-            where.append("g.rsid IN (SELECT rsid FROM kw_rsids)")
         if gene:
             if not has_genes:
                 raise NotFound("gene lookup table not built", entity="gene_lookup",
                                suggestion="run build_gene_lookup.py")
             where.append("gl.gene=?"); params.append(gene)
-        # gene comes solely from the dbSNP GENEINFO lookup (filter + display).
+        # Candidates are filtered by gene/magnitude/repute/rsid but NOT keyword: the
+        # keyword splits the *result* into snpedia + pmid findings below, and pmid
+        # findings depend on papers cited by ALL the carried variants (a paper can
+        # match while the citing variant's own annotation doesn't).
         gsel = "gl.gene" if has_genes else "NULL"
         join = " LEFT JOIN gene_lookup gl ON gl.rsid=g.rsid" if has_genes else ""
         sql = (f"SELECT g.rsid,g.allele1,g.allele2,g.magnitude,g.repute,g.summary,"
@@ -522,7 +535,7 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
             sql += " WHERE " + " AND ".join(where)
         cand = sn.execute(sql, params).fetchall()
         if not cand:
-            return FindingsOut(total_matches=0, findings=[])
+            return FindingsOut(total_matches=0, findings=[], clumped=clump)
         # Resolve each candidate rsID to its GRCh37 locus so we can join to the
         # genome by POSITION, not rsID: the genome's stored rsID can differ from
         # SNPedia's at co-located dbSNP sites / merges (e.g. ACTN3 rs1815739 vs the
@@ -539,6 +552,7 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
                     loci.setdefault(lr["rsid"], set()).add(
                         (str(lr["chrom"]), int(lr["pos"])))
         blocks = _load_ld_blocks(sn)  # for LD clumping (mcp.spec.md §7.2)
+        kw_snpedia = _snpedia_keyword_rsids(sn, keyword) if keyword else None
 
     # Genome variants keyed by position (for loci-resolved rsIDs) and by rsID (a
     # fallback for rsIDs dbSNP didn't place — preserves the pre-position behaviour).
@@ -564,7 +578,7 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
                                 chunk):
                 by_rsid.setdefault(v["rsid"], []).append(v)
 
-    findings = []
+    carried = []  # every type='snpedia' finding under the (non-keyword) filters
     for r in cand:
         locs = loci.get(r["rsid"])
         rows = ([v for cp in locs for v in by_pos.get(cp, [])] if locs
@@ -578,26 +592,33 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
                 continue
             if chrom and str(v["chrom"]) != str(chrom):
                 continue
-            findings.append(Finding(
-                rsid=r["rsid"], gene=r["gene"], chrom=v["chrom"], pos=v["pos"],
+            carried.append(Finding(
+                type="snpedia", id=r["rsid"], variant_id=r["rsid"], gene=r["gene"],
+                chrom=v["chrom"], pos=v["pos"],
                 genotype=f"({r['allele1']};{r['allele2']})",
                 magnitude=r["magnitude"], repute=r["repute"], summary=r["summary"]))
             break  # one finding per SNPedia genotype row; avoid duplicate genome rows
-    _assign_clumps(findings, blocks)  # annotate correlated findings (do not stack ORs)
+
+    # Keyword splits the result: snpedia findings whose own annotation matches, PLUS
+    # pmid findings for cited papers whose abstract/title matches (both returned).
+    if keyword:
+        results = [f for f in carried if f.id in kw_snpedia]
+        results += _pmid_findings(carried, keyword)
+    else:
+        results = carried
+
+    snp = [f for f in results if f.type == "snpedia"]
+    _assign_clumps(snp, blocks)  # clumping is a SNPedia odds-ratio concept (pmid: n/a)
     if clump:
-        findings = _collapse_clumps(findings)
-    findings.sort(key=_ORDER[order_by])
-    returned = findings[:limit]
-    # Attach SNPedia-cited PMIDs to the returned findings only (≤limit) so each ships
-    # with its evidence handles without a per-finding round-trip (mcp.spec.md §8).
-    if returned:
-        with closing(config.connect_ro("snpedia")) as sn:
-            pmids = _findings_pmids(sn, sorted({f.rsid for f in returned}))
-        for f in returned:
-            f.pmids = pmids.get(f.rsid)
-    if detail:  # inline SNPedia wikitext + cited-paper abstracts for the returned set
-        _attach_detail(returned, keyword)
-    return FindingsOut(total_matches=len(findings), findings=returned, clumped=clump)
+        results = _collapse_clumps(snp) + [f for f in results if f.type == "pmid"]
+
+    total = len(results)
+    results.sort(key=_ORDER[order_by])
+    returned = results[:limit]
+    # content (full wikitext) + cited pmids for the returned snpedia findings; pmid
+    # findings already carry content (the abstract).
+    _attach_content_and_pmids([f for f in returned if f.type == "snpedia"])
+    return FindingsOut(total_matches=total, findings=returned, clumped=clump)
 
 
 # ─── search_snpedia ───────────────────────────────────────────────────────

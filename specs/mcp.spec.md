@@ -329,28 +329,31 @@ Implementation notes:
   A no-variant lookup is disambiguated against the `callable_regions` track
   (`status`/`region_mean_dp` — §7.2). The `genome://variants/{rsid}` resource follows
   this payload.
-- **query_findings** — live allele-match (§7.2) joined by **GRCh37 position**:
-  resolve each candidate SNPedia rsID to its locus via `snpedia_loci`, then
-  allele-match against **all** genome rows at that position (rsID fallback for
-  rsIDs dbSNP didn't place). `order_by` against a **whitelist** (never
-  interpolate); page + `COUNT(*)` queries; runs off the event loop (§12). Every
-  finding is annotated with an LD **`clump_id`/`clump_size`** (`ld_blocks` — §7.2);
-  **`clump=True`** collapses correlated findings to one lead so their odds ratios
-  aren't naively stacked. Each returned finding also carries its SNPedia-cited
-  **`pmids`** (joined from `snpedia_references` for the returned set only, ≤`limit`)
-  as evidence handles — so a claim can be backed without a per-finding round-trip,
-  resolving the paper via `search_literature(pmid=…)` / `genome://literature/{pmid}`.
-  **`keyword`** matches a finding across **three text layers** — the genotype
-  `summary`, the variant's SNPedia page (title + wikitext), and the abstracts of its
-  SNPedia-cited papers (`snpedia_references` → `pubmed.sqlite`, `pubmed` ATTACHed) —
-  so a thematic term reaches a finding whose terse summary omits it (e.g. `power` →
-  rs2070744/NOS3, rs1815739/ACTN3). Matching rsIDs are staged in a temp table and
-  intersected into the candidate query. **`detail=True`** attaches inline context to
-  each returned finding — its SNPedia page **`wikitext`** and the **`abstracts`** of
-  its cited papers in the mirror (capped per finding, keyword-matching first; the
-  full cited list stays in `pmids`) — so the read-and-research loop needs no extra
-  round-trip. Off by default to keep the findings list lean (it can run to hundreds
-  of rows).
+- **query_findings** — returns generic **`Finding`** objects with a **`type`**
+  discriminator (`schemas.py`):
+  - **`type="snpedia"`** — a genotype you carry that SNPedia annotates. Built by the
+    live allele-match (§7.2) joined by **GRCh37 position** (`snpedia_loci`,
+    allele-matched against **all** genome rows at the site; rsID fallback for rsIDs
+    dbSNP didn't place). `id`=rsid, `content`=the page **wikitext** (always
+    populated for the returned set), `pmids`=the papers the page **cites**
+    (`snpedia_references`), `magnitude`/`repute` from `genotype_attrs`. Annotated with
+    an LD **`clump_id`/`clump_size`** (`ld_blocks` — §7.2); **`clump=True`** collapses
+    a clump to its lead so correlated odds ratios aren't stacked.
+  - **`type="pmid"`** — a paper cited by a carried variant whose **abstract/title**
+    matched `keyword`. `id`=PMID, `content`=the **abstract**, `summary`=the paper
+    title, `year`/`journal`/`pub_types` carry the evidence signal (no `magnitude` —
+    that's a SNPedia effect-size concept). Anchored to the citing variant via
+    **`variant_id`** (the highest-magnitude one). `pmids` (this paper's own reference
+    list) is **deferred** until reference extraction (a follow-up) — null for now.
+
+  Without `keyword`, only snpedia findings are returned. **With `keyword` you get
+  both** — snpedia findings whose own annotation (summary or page) matches, **plus**
+  pmid findings for cited papers whose abstract/title matches (e.g. `power` →
+  rs2070744/NOS3 snpedia + dozens of sports-genomics pmid findings). `id` is generic
+  (rsid | PMID); group a variant with its papers by `variant_id`. Candidates are
+  filtered by gene/magnitude/repute/rsid (not keyword — pmid findings depend on
+  papers cited by **all** carried variants); `order_by` against a **whitelist**;
+  runs off the event loop (§12).
 - **search_snpedia** — our `snpedia.db` schema is `snpedia_pages(raw_json)/
   variants/genotypes/references`, **not** `snps(content,…)`: content from
   `raw_json`, PMIDs from `snpedia_references`; normalise rsID to `Rs<digits>`;

@@ -48,34 +48,41 @@ class VariantsOut(BaseModel):
 
 
 # ─── query_findings ───────────────────────────────────────────────────────
-class CitedPaper(BaseModel):
-    pmid: str
-    title: str | None = None
-    abstract: str | None = None
-
-
 class Finding(BaseModel):
-    rsid: str
+    """A generic finding (mcp.spec.md §8). `type` discriminates the source:
+      - "snpedia": a genotype you carry that SNPedia annotates. id=rsid;
+        summary=genotype blurb; content=the SNPedia page wikitext; pmids=papers the
+        page cites; magnitude/repute populated.
+      - "pmid": a paper (cited by a variant you carry) whose title/abstract matched
+        the keyword. id=PMID; summary=paper title; content=the abstract; pmids=papers
+        THIS paper cites (its reference list — deferred, null for now);
+        year/journal/pub_types carry the evidence signal; magnitude/repute null."""
+    type: str                          # "snpedia" | "pmid"
+    id: str                            # rsid (snpedia) | PMID (pmid)
+
+    summary: str | None = None         # genotype blurb | paper title
+    content: str | None = None         # full SNPedia wikitext | full abstract
+    pmids: list[str] | None = None     # papers cited BY this source
+
+    # Linked variant context (optional; the carried variant this finding is about).
+    variant_id: str | None = None      # the variant's rsid (== id for snpedia)
     gene: str | None = None
     chrom: str | None = None
     pos: int | None = None
-    genotype: str
+    genotype: str | None = None
+
+    # SNPedia effect-size scoring (type=snpedia only; null for pmid).
     magnitude: float | None = None
     repute: str | None = None
-    summary: str | None = None
-    # SNPedia-cited PMIDs for this rsID (evidence handles, mcp.spec.md §8): cite
-    # these and retrieve the paper via search_literature / genome://literature/{pmid}.
-    # The full list (for further research) even when `abstracts` below is capped.
-    pmids: list[str] | None = None
-    # Inline context, populated only when query_findings(detail=True) (mcp.spec.md §8):
-    # the variant's SNPedia page wikitext, and the abstracts of its cited papers that
-    # are in the local mirror (capped per finding; keyword-matching first).
-    wikitext: str | None = None
-    abstracts: list[CitedPaper] | None = None
-    # LD clumping (mcp.spec.md §7.2): findings sharing a clump_id sit in one
-    # LD block / locus and are NOT independent — their odds ratios must not be
-    # multiplied. clump_size is that group's count. When clump=True the group's lead
-    # carries clump_members (the suppressed rsIDs) + clump_note.
+
+    # Paper evidence metadata (type=pmid only; null for snpedia).
+    year: int | None = None
+    journal: str | None = None
+    pub_types: list[str] | None = None
+
+    # LD clumping (mcp.spec.md §7.2; snpedia findings only — odds ratios that share a
+    # clump_id are correlated and must not be multiplied). clump=True collapses each
+    # clump to its lead, which carries clump_members + clump_note.
     clump_id: int | None = None
     clump_size: int = 1
     clump_members: list[str] | None = None
