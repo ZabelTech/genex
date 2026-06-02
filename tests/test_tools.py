@@ -496,6 +496,22 @@ class ToolTests(unittest.TestCase):
     def test_findings_keyword_no_match(self):
         self.assertEqual(run(query_findings(keyword="qwzxnotaword")).total_matches, 0)
 
+    def test_findings_detail_inline_context(self):
+        # detail=True attaches the SNPedia wikitext + cited-paper abstracts inline,
+        # while pmids keeps the full cited list.
+        f = run(query_findings(keyword="oxytocin", detail=True))
+        hit = f.findings[0]
+        self.assertEqual(hit.rsid, "rs53576")
+        self.assertIn("oxytocin", (hit.wikitext or "").lower())
+        self.assertEqual(hit.pmids, ["20724662"])
+        self.assertTrue(hit.abstracts and hit.abstracts[0].pmid == "20724662")
+        self.assertIn("vasopressin", (hit.abstracts[0].abstract or "").lower())
+
+    def test_findings_detail_off_by_default(self):
+        # Without detail, the inline context fields stay null (lean default output).
+        hit = run(query_findings(rsid="rs53576")).findings[0]
+        self.assertEqual((hit.wikitext, hit.abstracts), (None, None))
+
     # ── search_snpedia ──
     def test_snpedia_by_rsid(self):
         r = run(search_snpedia(rsid="rs53576"))

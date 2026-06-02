@@ -15,9 +15,9 @@ from contextlib import closing
 from . import config
 from .app import mcp
 from .errors import GenoscopeError, NotFound
-from .schemas import (Article, ErrorOut, Finding, FindingsOut, LiteratureOut,
-                      SnpediaMatch, SnpediaPageOut, SnpediaSearchOut, VariantOut,
-                      VariantsOut)
+from .schemas import (Article, CitedPaper, ErrorOut, Finding, FindingsOut,
+                      LiteratureOut, SnpediaMatch, SnpediaPageOut, SnpediaSearchOut,
+                      VariantOut, VariantsOut)
 
 ATTRIB = "Source: SNPedia (snpedia.com), CC-BY-NC-SA 3.0"
 _RSID = re.compile(r"(?:rs)?(\d+)$", re.IGNORECASE)
@@ -286,7 +286,8 @@ async def query_findings(rsid: str | None = None, gene: str | None = None,
                          max_magnitude: float | None = None,
                          repute: str | None = None, keyword: str | None = None,
                          limit: int = 25, order_by: str = "magnitude_desc",
-                         clump: bool = False) -> FindingsOut | ErrorOut:
+                         clump: bool = False,
+                         detail: bool = False) -> FindingsOut | ErrorOut:
     """SNPedia-matched findings for the user's genome: genotypes the user actually
     carries that SNPedia annotates, with magnitude, repute (Good/Bad), gene and a
     plain-language summary. Filter by gene, magnitude range, repute, keyword,
@@ -298,13 +299,16 @@ async def query_findings(rsid: str | None = None, gene: str | None = None,
     source for both filtering and display — and may be null for variants dbSNP
     assigns no gene (e.g. intergenic). Every finding is annotated with a clump_id /
     clump_size grouping correlated findings in the same LD block (do not multiply
-    their odds ratios); `clump=True` collapses each clump to its lead finding."""
+    their odds ratios); `clump=True` collapses each clump to its lead finding.
+    `detail=True` attaches inline context to each returned finding: its SNPedia page
+    `wikitext` and the `abstracts` of its cited papers in the local mirror (capped,
+    keyword-matching first) — `pmids` keeps the full cited list for further research."""
     if order_by not in _ORDER:
         raise GenoscopeError(f"invalid order_by; choose one of {list(_ORDER)}")
     limit = max(1, min(int(limit), 100))
     return await asyncio.to_thread(
         _query_findings, rsid, gene, chrom, min_magnitude, max_magnitude,
-        repute, keyword, limit, order_by, clump)
+        repute, keyword, limit, order_by, clump, detail)
 
 
 _CLUMP_WINDOW = 500_000  # bp; fallback grouping span when no LD block covers a site
@@ -390,6 +394,56 @@ def _findings_pmids(sn, rsids):
     return {k: sorted(v) for k, v in out.items()}
 
 
+_DETAIL_ABSTRACTS = 5  # cap of inline abstracts per finding; full list stays in pmids
+
+
+def _attach_detail(findings, keyword):
+    """Populate each finding's `wikitext` (its SNPedia page) and `abstracts` (cited
+    papers in the local mirror, ≤_DETAIL_ABSTRACTS, keyword-matching first) — the
+    inline context for query_findings(detail=True). The complete cited-PMID list
+    stays in `pmids` for further research; `abstracts` is a bounded preview."""
+    if not findings:
+        return
+    titles = {f.rsid: f"Rs{f.rsid[2:]}" for f in findings}
+    with closing(config.connect_ro("snpedia")) as sn:
+        if _has_table(sn, "snpedia_pages"):
+            wiki = {}
+            want = sorted(set(titles.values()))
+            for i in range(0, len(want), 900):
+                chunk = want[i:i + 900]
+                ph = ",".join("?" * len(chunk))
+                for row in sn.execute("SELECT title, raw_json FROM snpedia_pages "
+                                      f"WHERE title IN ({ph})", chunk):
+                    wt = _wikitext(row["raw_json"])
+                    if wt:
+                        wiki[row["title"]] = wt
+            for f in findings:
+                f.wikitext = wiki.get(titles[f.rsid])
+    # Abstracts of the cited PMIDs that are in the pubmed mirror.
+    all_pmids = sorted({p for f in findings for p in (f.pmids or [])})
+    if not all_pmids:
+        return
+    arts = {}
+    try:
+        with closing(config.connect_ro("pubmed")) as pm:
+            for i in range(0, len(all_pmids), 900):
+                chunk = all_pmids[i:i + 900]
+                ph = ",".join("?" * len(chunk))
+                for r in pm.execute("SELECT pmid,title,abstract FROM articles "
+                                    f"WHERE pmid IN ({ph})", chunk):
+                    arts[str(r["pmid"])] = (r["title"], r["abstract"])
+    except GenoscopeError:
+        return  # no pubmed mirror -> leave abstracts unset (wikitext still attached)
+    kw = (keyword or "").lower()
+    for f in findings:
+        cited = [p for p in (f.pmids or []) if p in arts]
+        if kw:  # papers whose title/abstract contain the keyword come first
+            cited.sort(key=lambda p: kw not in
+                       ((arts[p][0] or "") + " " + (arts[p][1] or "")).lower())
+        f.abstracts = [CitedPaper(pmid=p, title=arts[p][0], abstract=arts[p][1])
+                       for p in cited[:_DETAIL_ABSTRACTS]] or None
+
+
 def _keyword_match_rsids(sn, keyword) -> set:
     """rsIDs whose finding matches `keyword` across three text layers: the genotype
     `summary`, the variant's SNPedia page (title + wikitext in raw_json), and the
@@ -433,7 +487,7 @@ def _keyword_match_rsids(sn, keyword) -> set:
 
 
 def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
-                    limit, order_by, clump=False) -> FindingsOut:
+                    limit, order_by, clump=False, detail=False) -> FindingsOut:
     with closing(config.connect_ro("snpedia")) as sn:
         has_genes = _has_table(sn, "gene_lookup")
         where, params = [], []
@@ -541,6 +595,8 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
             pmids = _findings_pmids(sn, sorted({f.rsid for f in returned}))
         for f in returned:
             f.pmids = pmids.get(f.rsid)
+    if detail:  # inline SNPedia wikitext + cited-paper abstracts for the returned set
+        _attach_detail(returned, keyword)
     return FindingsOut(total_matches=len(findings), findings=returned, clumped=clump)
 
 

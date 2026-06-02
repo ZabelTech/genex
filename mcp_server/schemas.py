@@ -48,6 +48,12 @@ class VariantsOut(BaseModel):
 
 
 # ─── query_findings ───────────────────────────────────────────────────────
+class CitedPaper(BaseModel):
+    pmid: str
+    title: str | None = None
+    abstract: str | None = None
+
+
 class Finding(BaseModel):
     rsid: str
     gene: str | None = None
@@ -59,7 +65,13 @@ class Finding(BaseModel):
     summary: str | None = None
     # SNPedia-cited PMIDs for this rsID (evidence handles, mcp.spec.md §8): cite
     # these and retrieve the paper via search_literature / genome://literature/{pmid}.
+    # The full list (for further research) even when `abstracts` below is capped.
     pmids: list[str] | None = None
+    # Inline context, populated only when query_findings(detail=True) (mcp.spec.md §8):
+    # the variant's SNPedia page wikitext, and the abstracts of its cited papers that
+    # are in the local mirror (capped per finding; keyword-matching first).
+    wikitext: str | None = None
+    abstracts: list[CitedPaper] | None = None
     # LD clumping (mcp.spec.md §7.2): findings sharing a clump_id sit in one
     # LD block / locus and are NOT independent — their odds ratios must not be
     # multiplied. clump_size is that group's count. When clump=True the group's lead

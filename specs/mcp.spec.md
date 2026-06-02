@@ -345,7 +345,12 @@ Implementation notes:
   SNPedia-cited papers (`snpedia_references` → `pubmed.sqlite`, `pubmed` ATTACHed) —
   so a thematic term reaches a finding whose terse summary omits it (e.g. `power` →
   rs2070744/NOS3, rs1815739/ACTN3). Matching rsIDs are staged in a temp table and
-  intersected into the candidate query.
+  intersected into the candidate query. **`detail=True`** attaches inline context to
+  each returned finding — its SNPedia page **`wikitext`** and the **`abstracts`** of
+  its cited papers in the mirror (capped per finding, keyword-matching first; the
+  full cited list stays in `pmids`) — so the read-and-research loop needs no extra
+  round-trip. Off by default to keep the findings list lean (it can run to hundreds
+  of rows).
 - **search_snpedia** — our `snpedia.db` schema is `snpedia_pages(raw_json)/
   variants/genotypes/references`, **not** `snps(content,…)`: content from
   `raw_json`, PMIDs from `snpedia_references`; normalise rsID to `Rs<digits>`;
