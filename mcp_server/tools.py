@@ -270,11 +270,13 @@ def _query_variant(rsid, chrom, pos, build="GRCh37") -> VariantsOut:
 
 
 # ─── query_findings ───────────────────────────────────────────────────────
+# Each key ends with `id` so the order is TOTAL (deterministic ties) — required for
+# stable offset pagination: without it, tied findings could reshuffle between pages.
 _ORDER = {
-    "magnitude_desc": lambda f: -(f.magnitude or 0.0),
-    "magnitude_asc": lambda f: (f.magnitude or 0.0),
-    "gene": lambda f: (f.gene or ""),
-    "chrom_pos": lambda f: (str(f.chrom), f.pos or 0),
+    "magnitude_desc": lambda f: (-(f.magnitude or 0.0), f.id),
+    "magnitude_asc": lambda f: ((f.magnitude or 0.0), f.id),
+    "gene": lambda f: ((f.gene or ""), f.id),
+    "chrom_pos": lambda f: (str(f.chrom), f.pos or 0, f.id),
 }
 
 
@@ -285,7 +287,8 @@ async def query_findings(rsid: str | None = None, gene: str | None = None,
                          min_magnitude: float | None = None,
                          max_magnitude: float | None = None,
                          repute: str | None = None, keyword: str | None = None,
-                         limit: int = 25, order_by: str = "magnitude_desc",
+                         limit: int = 25, offset: int = 0,
+                         order_by: str = "magnitude_desc",
                          clump: bool = False) -> FindingsOut | ErrorOut:
     """Findings for the user's genome — generic `Finding` objects with a `type`:
     "snpedia" (a genotype you carry that SNPedia annotates: id=rsid, content=page
@@ -299,13 +302,15 @@ async def query_findings(rsid: str | None = None, gene: str | None = None,
     populated for the returned set. Snpedia findings carry a clump_id/clump_size
     grouping correlated odds ratios (don't multiply); `clump=True` collapses each
     clump to its lead. `gene` is the canonical dbSNP GENEINFO gene (null if dbSNP
-    assigns none)."""
+    assigns none). `total_matches` is the full count; page the ordered result with
+    `limit` (≤100) + `offset`."""
     if order_by not in _ORDER:
         raise GenoscopeError(f"invalid order_by; choose one of {list(_ORDER)}")
     limit = max(1, min(int(limit), 100))
+    offset = max(0, int(offset))
     return await asyncio.to_thread(
         _query_findings, rsid, gene, chrom, min_magnitude, max_magnitude,
-        repute, keyword, limit, order_by, clump)
+        repute, keyword, limit, offset, order_by, clump)
 
 
 _CLUMP_WINDOW = 500_000  # bp; fallback grouping span when no LD block covers a site
@@ -506,7 +511,7 @@ def _attach_content_and_pmids(snpedia_findings):
 
 
 def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
-                    limit, order_by, clump=False) -> FindingsOut:
+                    limit, offset, order_by, clump=False) -> FindingsOut:
     with closing(config.connect_ro("snpedia")) as sn:
         has_genes = _has_table(sn, "gene_lookup")
         where, params = [], []
@@ -614,7 +619,7 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
 
     total = len(results)
     results.sort(key=_ORDER[order_by])
-    returned = results[:limit]
+    returned = results[offset:offset + limit]  # stable page (id tiebreaker, above)
     # content (full wikitext) + cited pmids for the returned snpedia findings; pmid
     # findings already carry content (the abstract).
     _attach_content_and_pmids([f for f in returned if f.type == "snpedia"])
@@ -625,16 +630,21 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
 @mcp.tool()
 @tool_guard
 async def search_snpedia(rsid: str | None = None, keyword: str | None = None,
-                         extract_pmids: bool = True
+                         extract_pmids: bool = True, limit: int = 20,
+                         offset: int = 0
                          ) -> SnpediaPageOut | SnpediaSearchOut | ErrorOut:
     """Full SNPedia wiki content for a variant by rsID (with cited PMIDs), or a
-    keyword search across SNPedia returning up to 20 excerpts."""
+    keyword search across SNPedia returning excerpts. The keyword search reports
+    `total_matches` and pages with `limit` (≤50) + `offset`."""
     if not rsid and not keyword:
         raise GenoscopeError("provide rsid or keyword")
-    return await asyncio.to_thread(_search_snpedia, rsid, keyword, extract_pmids)
+    limit = max(1, min(int(limit), 50))
+    offset = max(0, int(offset))
+    return await asyncio.to_thread(_search_snpedia, rsid, keyword, extract_pmids,
+                                   limit, offset)
 
 
-def _search_snpedia(rsid, keyword, extract_pmids):
+def _search_snpedia(rsid, keyword, extract_pmids, limit=20, offset=0):
     with closing(config.connect_ro("snpedia")) as sn:
         if rsid:
             r = _norm_rsid(rsid)
@@ -653,8 +663,14 @@ def _search_snpedia(rsid, keyword, extract_pmids):
             return SnpediaPageOut(rsid=r, content=_wikitext(row["raw_json"]) or "",
                                   scraped_at=row["fetched_at"], pmids=pmids,
                                   attribution=ATTRIB)
+        like = f"%{keyword}%"
+        total = sn.execute("SELECT count(*) FROM snpedia_pages WHERE raw_json LIKE ?",
+                           (like,)).fetchone()[0]
+        # ORDER BY page_id makes paging deterministic (matches aren't ranked yet —
+        # relevance ranking is a backlog item, see specs/backlog/relevance-ranking).
         rows = sn.execute("SELECT title,raw_json FROM snpedia_pages "
-                          "WHERE raw_json LIKE ? LIMIT 20", (f"%{keyword}%",)).fetchall()
+                          "WHERE raw_json LIKE ? ORDER BY page_id LIMIT ? OFFSET ?",
+                          (like, limit, offset)).fetchall()
         matches = []
         for r in rows:
             wt = _wikitext(r["raw_json"]) or ""
@@ -662,20 +678,22 @@ def _search_snpedia(rsid, keyword, extract_pmids):
             ex = wt[max(0, i - 60):i + 140] if i >= 0 else wt[:200]
             matches.append(SnpediaMatch(rsid=_norm_rsid(r["title"]) or r["title"],
                                         excerpt=" ".join(ex.split())[:200]))
-        return SnpediaSearchOut(keyword=keyword, matches=matches, attribution=ATTRIB)
+        return SnpediaSearchOut(keyword=keyword, total_matches=total, matches=matches,
+                                attribution=ATTRIB)
 
 
 # ─── search_literature (local PubMed metadata; NOT the external PubMed API) ──
 @mcp.tool()
 @tool_guard
 async def search_literature(query: str | None = None, max_results: int = 10,
-                            include_abstract: bool = True,
-                            pmid: str | None = None) -> LiteratureOut | ErrorOut:
+                            include_abstract: bool = True, pmid: str | None = None,
+                            offset: int = 0) -> LiteratureOut | ErrorOut:
     """Search this genome's literature (title + abstract) — titles, journals,
     authors, abstracts, PMIDs. Fully local — no external API call. A `query` keyword
     search returns ONLY papers whose full text is cached locally (the deep layer;
-    abstract-only papers are reached via query_findings instead). `pmid` fetches one
-    specific article by PubMed ID (unrestricted — same record as the
+    abstract-only papers are reached via query_findings instead), newest first; page
+    with `max_results` (≤50) + `offset` (`total_matches` is the full count). `pmid`
+    fetches one specific article by PubMed ID (unrestricted — same record as the
     `genome://literature/{pmid}` resource). `has_fulltext` reflects only whether a
     PMCID exists, not whether full text was actually cached."""
     if pmid:
@@ -687,8 +705,9 @@ async def search_literature(query: str | None = None, max_results: int = 10,
     if not query or not query.strip():
         raise GenoscopeError("provide query or pmid")
     max_results = max(1, min(int(max_results), 50))
+    offset = max(0, int(offset))
     return await asyncio.to_thread(_search_literature, query.strip(),
-                                   max_results, include_abstract)
+                                   max_results, offset, include_abstract)
 
 
 _ART_COLS = "pmid,title,abstract,journal,year,doi,pmcid"
@@ -725,7 +744,7 @@ def _fetch_article(pmid, include_abstract) -> LiteratureOut:
                          articles=[art])
 
 
-def _search_literature(query, max_results, include_abstract) -> LiteratureOut:
+def _search_literature(query, max_results, offset, include_abstract) -> LiteratureOut:
     like = f"%{query}%"
     with closing(config.connect_ro("pubmed")) as pm:
         # Restrict to papers whose full text is actually CACHED (manifest
@@ -741,11 +760,12 @@ def _search_literature(query, max_results, include_abstract) -> LiteratureOut:
         total = pm.execute(f"SELECT count(*) FROM articles "
                            f"WHERE (title LIKE ? OR abstract LIKE ?){ft}",
                            (like, like)).fetchone()[0]
+        # `pmid` as a tiebreaker makes the year-desc order TOTAL -> stable paging.
         rows = pm.execute(
             f"SELECT {_ART_COLS} FROM articles "
             f"WHERE (title LIKE ? OR abstract LIKE ?){ft} "
-            "ORDER BY year DESC NULLS LAST LIMIT ?",
-            (like, like, max_results)).fetchall()
+            "ORDER BY year DESC NULLS LAST, pmid LIMIT ? OFFSET ?",
+            (like, like, max_results, offset)).fetchall()
         arts = [_article_from_row(pm, r, include_abstract) for r in rows]
     return LiteratureOut(query=query, total_matches=total,
                          returned=len(arts), articles=arts)

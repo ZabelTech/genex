@@ -111,6 +111,7 @@ class SnpediaMatch(BaseModel):
 
 class SnpediaSearchOut(BaseModel):
     keyword: str
+    total_matches: int = 0
     matches: list[SnpediaMatch]
     attribution: str
 

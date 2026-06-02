@@ -352,12 +352,17 @@ Implementation notes:
   rs2070744/NOS3 snpedia + dozens of sports-genomics pmid findings). `id` is generic
   (rsid | PMID); group a variant with its papers by `variant_id`. Candidates are
   filtered by gene/magnitude/repute/rsid (not keyword — pmid findings depend on
-  papers cited by **all** carried variants); `order_by` against a **whitelist**;
-  runs off the event loop (§12).
+  papers cited by **all** carried variants); `order_by` against a **whitelist**
+  whose keys end in `id` so the order is **total/stable** — required for
+  **`offset` pagination** (`limit` ≤100 + `offset`; `total_matches` is the full
+  count, so the previously-unreachable tail beyond the cap is now pageable). Runs
+  off the event loop (§12).
 - **search_snpedia** — our `snpedia.db` schema is `snpedia_pages(raw_json)/
   variants/genotypes/references`, **not** `snps(content,…)`: content from
   `raw_json`, PMIDs from `snpedia_references`; normalise rsID to `Rs<digits>`;
-  `extract_pmids` on the rsid branch only.
+  `extract_pmids` on the rsid branch only. Keyword search reports `total_matches`
+  and pages with `limit`/`offset`, ordered by `page_id` (deterministic; relevance
+  ranking is backlog — `specs/backlog/relevance-ranking`).
 - **search_literature** — `LIKE` over `data/pubmed.sqlite` `articles`
   (title/abstract) — **fully local, no external call**, distinct from the
   out-of-scope external `pubmed_search` (§17); runs off the event loop (§12). The
@@ -369,7 +374,9 @@ Implementation notes:
   argument does an **exact, UNrestricted fetch of one article by PubMed ID** (the
   model-driven counterpart to the addressable `genome://literature/{pmid}` resource,
   §9; both share `_fetch_article`). `has_fulltext` reflects only whether a **PMCID**
-  exists, not whether full text was cached.
+  exists, not whether full text was cached. The keyword search pages with
+  `max_results` (≤50) + `offset`, ordered newest-first with `pmid` as a tiebreaker
+  (total/stable).
 
 ## 9. Resources (in scope)
 

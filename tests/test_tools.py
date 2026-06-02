@@ -136,6 +136,12 @@ def _build_snpedia(path):
     c.execute("INSERT INTO snpedia_pages VALUES (?,?,?,?)",
               (7, "Rs53576", "2025-01-01T00:00:00Z", raw))
     c.execute("INSERT INTO snpedia_references VALUES (?,?)", (7, "20724662"))
+    # Two extra pages matching a unique word, for search_snpedia offset paging
+    # (rsIDs not in genotype_attrs/genome, so they don't affect query_findings).
+    for pid, title in ((8, "Rs777001"), (9, "Rs777002")):
+        c.execute("INSERT INTO snpedia_pages VALUES (?,?,?,?)",
+                  (pid, title, "2025-01-01T00:00:00Z",
+                   json.dumps({"revisions": [{"*": "pagingword content"}]})))
     c.commit(); c.close()
 
 
@@ -164,6 +170,11 @@ def _build_pubmed(path):
     c.execute("INSERT INTO articles VALUES (?,?,?,?,?,?,?)",
               ("20724662", "Oxytocin neuropeptide study", "vasopressin signaling",
                "J Neuro", 2010, None, None))
+    # Two full-text-cached papers matching a unique word, for offset paging tests.
+    c.execute("INSERT INTO articles VALUES (?,?,?,?,?,?,?)",
+              ("125", "pagingdoc one", "x", "J", 2021, None, "PMC3"))
+    c.execute("INSERT INTO articles VALUES (?,?,?,?,?,?,?)",
+              ("126", "pagingdoc two", "y", "J", 2020, None, "PMC4"))
     c.execute("INSERT INTO authors VALUES (?,?,?,?)", ("123", 1, "Smith", "J"))
     c.commit(); c.close()
 
@@ -176,6 +187,8 @@ def _build_manifest(path):
         ("123", "PMC1", "downloaded"),          # full text cached -> searchable
         ("124", None, "no_pmcid"),              # no full text -> excluded
         ("20724662", None, "not_open_access"),  # matches queries but excluded
+        ("125", "PMC3", "downloaded"),          # paging fixtures
+        ("126", "PMC4", "downloaded"),
     ])
     c.commit(); c.close()
 
@@ -521,6 +534,18 @@ class ToolTests(unittest.TestCase):
     def test_findings_keyword_no_match(self):
         self.assertEqual(run(query_findings(keyword="qwzxnotaword")).total_matches, 0)
 
+    def test_findings_offset_pagination(self):
+        # Contiguous, non-overlapping pages over a stable (id-tiebroken) order;
+        # total_matches stays the full count regardless of offset.
+        full = [f.id for f in run(query_findings(limit=100)).findings]
+        self.assertGreaterEqual(len(full), 6)
+        a = run(query_findings(limit=3, offset=0))
+        b = run(query_findings(limit=3, offset=3))
+        self.assertEqual([f.id for f in a.findings], full[:3])
+        self.assertEqual([f.id for f in b.findings], full[3:6])
+        self.assertEqual((a.total_matches, b.total_matches), (len(full), len(full)))
+        self.assertFalse(set(f.id for f in a.findings) & set(f.id for f in b.findings))
+
     # ── search_snpedia ──
     def test_snpedia_by_rsid(self):
         r = run(search_snpedia(rsid="rs53576"))
@@ -532,6 +557,14 @@ class ToolTests(unittest.TestCase):
         r = run(search_snpedia(keyword="oxytocin"))
         self.assertIsInstance(r, SnpediaSearchOut)
         self.assertTrue(any(m.rsid == "rs53576" for m in r.matches))
+
+    def test_snpedia_keyword_offset_pagination(self):
+        r = run(search_snpedia(keyword="pagingword"))
+        self.assertEqual(r.total_matches, 2)            # full count, not page size
+        p0 = run(search_snpedia(keyword="pagingword", limit=1, offset=0))
+        p1 = run(search_snpedia(keyword="pagingword", limit=1, offset=1))
+        self.assertEqual((p0.total_matches, len(p0.matches)), (2, 1))
+        self.assertNotEqual(p0.matches[0].rsid, p1.matches[0].rsid)
 
     # ── search_literature (local PubMed) ──
     def test_literature(self):
@@ -549,6 +582,15 @@ class ToolTests(unittest.TestCase):
         # 123's full text IS cached -> returned.
         e = run(search_literature(query="empathy"))
         self.assertEqual((e.total_matches, e.articles[0].pmid), (1, "123"))
+
+    def test_literature_offset_pagination(self):
+        # Newest-first, pmid-tiebroken order; offset pages through it.
+        both = [a.pmid for a in run(search_literature(query="pagingdoc",
+                                                      max_results=10)).articles]
+        self.assertEqual(both, ["125", "126"])          # 2021 before 2020
+        pg = run(search_literature(query="pagingdoc", max_results=1, offset=1))
+        self.assertEqual((pg.total_matches, [a.pmid for a in pg.articles]),
+                         (2, ["126"]))
 
     # ── region resource: build-aware (build-liftover) ──
     def test_region_grch37_default(self):
