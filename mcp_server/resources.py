@@ -76,6 +76,37 @@ def _region(chrom, start, end, build="GRCh37") -> dict:
                 (str(chrom), s, e)).fetchall()
     except GenoscopeError as ex:
         return error_payload(ex)
-    return {"chrom": chrom, "start": s, "end": e, "query_build": b,
-            "lifted_from": lifted_from, "count": len(rows),
-            "variants": [_row(r) for r in rows]}
+    return _cap_region(
+        {"chrom": chrom, "start": s, "end": e, "query_build": b,
+         "lifted_from": lifted_from, "count": len(rows),
+         "variants": [_row(r) for r in rows]},
+        config.max_response_chars())
+
+
+def _cap_region(payload: dict, budget: int) -> dict:
+    """The region resource bypasses tool_guard (it returns a dict, not a tool model),
+    so enforce the same response-size cap here (response-size-limit spec): shed
+    trailing variants until the JSON fits, lower `count`, and surface `truncated`/
+    `truncation`. A narrower window is the way to get the rest."""
+    full = payload.get("variants")
+    if not full or len(json.dumps(payload)) <= budget:
+        return payload
+    n = len(full)
+
+    def measure(k: int) -> int:  # include the marker — it costs budget too
+        payload["variants"], payload["count"] = full[:k], k
+        payload["truncated"] = True
+        payload["truncation"] = (
+            f"response capped at {budget} chars: returned {k} of {n} variants in this "
+            "window; query a narrower region for the rest")
+        return len(json.dumps(payload))
+
+    lo, hi, best = 0, n, 0
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if measure(mid) <= budget:
+            best, lo = mid, mid + 1
+        else:
+            hi = mid - 1
+    measure(best)
+    return payload

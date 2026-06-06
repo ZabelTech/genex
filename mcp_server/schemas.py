@@ -5,7 +5,9 @@ a union and the structured error payload (§7/§13) is preserved."""
 
 from __future__ import annotations
 
-from pydantic import BaseModel
+from typing import ClassVar
+
+from pydantic import BaseModel, PrivateAttr
 
 
 class ErrorOut(BaseModel):
@@ -14,6 +16,69 @@ class ErrorOut(BaseModel):
     message: str
     entity: str | None = None
     suggestion: str | None = None
+
+
+class Capped(BaseModel):
+    """Base for list-shaped responses that the tool edge may shrink to fit the
+    response-size cap (response-size-limit spec). A subclass declares its sheddable
+    list (`LIST_FIELD`) and, if it has a per-page count to keep in sync, `COUNT_FIELD`
+    (`total_matches` always stays the true full count and is never touched). When a
+    response is over budget, `tool_guard` calls `cap()`, which drops trailing items;
+    `truncated`/`truncation` surface that so it's never a silent drop (Rule 11).
+
+    `_cap_exempt` marks an exact by-id result (e.g. search_literature(pmid=...)) the
+    caller explicitly asked for in full — the guard skips capping it entirely."""
+
+    truncated: bool = False
+    truncation: str | None = None
+
+    LIST_FIELD: ClassVar[str | None] = None
+    COUNT_FIELD: ClassVar[str | None] = None
+    _cap_exempt: bool = PrivateAttr(False)
+
+    def cap(self, budget: int, offset: int = 0):
+        """Shed trailing items from the declared list until the serialized JSON is
+        ≤ `budget`. Returns None when it fits — leaving the model trimmed with
+        `truncated`/`truncation` set, the note naming the resume offset (`offset` +
+        kept) so a re-query continues with no overlap or gap. Returns the first list
+        item when even a single item overflows — an irreducible result the caller
+        hard-errors on instead, pointing at that item's by-id retrieval. The note is
+        measured as part of each candidate (it costs budget too), so the kept prefix
+        fits *with* the marker. Mutates the model in place."""
+        field = type(self).LIST_FIELD
+        if field is None:
+            return None
+        full = list(getattr(self, field))
+        n = len(full)
+        count_field = type(self).COUNT_FIELD
+
+        def measure(k: int) -> int:
+            setattr(self, field, full[:k])
+            if count_field:
+                setattr(self, count_field, k)
+            self.truncated = True
+            self.truncation = (
+                f"response capped at {budget} chars: returned the first {k} of "
+                f"{getattr(self, 'total_matches', n)} match(es); "
+                f"continue from offset={offset + k}")
+            return len(self.model_dump_json())
+
+        self.truncated, self.truncation = False, None
+        if len(self.model_dump_json()) <= budget:
+            return None  # fits at full size (caller normally checks first)
+        # largest prefix length in [0, n] that fits *with its marker* — monotonic.
+        lo, hi, best = 0, n, 0
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            if measure(mid) <= budget:
+                best, lo = mid, mid + 1
+            else:
+                hi = mid - 1
+        if best == 0 and n > 0:
+            self.truncated, self.truncation = False, None  # hard-error; model discarded
+            return full[0]  # first item alone overflows -> caller hard-errors
+        measure(best)  # leave the model at the best-fitting prefix, marker set
+        return None
 
 
 # ─── query_variant ────────────────────────────────────────────────────────
@@ -30,7 +95,8 @@ class VariantOut(BaseModel):
     filter: str | None = None
 
 
-class VariantsOut(BaseModel):
+class VariantsOut(Capped):
+    LIST_FIELD: ClassVar[str | None] = "variants"  # response-size-limit spec
     total_matches: int
     variants: list[VariantOut]
     # Coverage disambiguation (mcp.spec.md §7.2): "variant" when matches are
@@ -93,8 +159,19 @@ class Finding(BaseModel):
     clump_members: list[str] | None = None
     clump_note: str | None = None
 
+    def by_id_hint(self) -> str | None:
+        """The by-id retrieval call for this finding, named in the hard-error
+        suggestion when a single finding's content overflows the response cap
+        (response-size-limit spec)."""
+        if self.type == "snpedia":
+            return f"search_snpedia(rsid={self.id!r})"
+        if self.type == "pmid":
+            return f"search_literature(pmid={self.id!r})"
+        return None
 
-class FindingsOut(BaseModel):
+
+class FindingsOut(Capped):
+    LIST_FIELD: ClassVar[str | None] = "findings"  # response-size-limit spec
     total_matches: int
     findings: list[Finding]
     clumped: bool = False
@@ -121,7 +198,8 @@ class SnpediaMatch(BaseModel):
     score: float | None = None
 
 
-class SnpediaSearchOut(BaseModel):
+class SnpediaSearchOut(Capped):
+    LIST_FIELD: ClassVar[str | None] = "matches"  # response-size-limit spec
     keyword: str
     total_matches: int = 0
     matches: list[SnpediaMatch]
@@ -147,8 +225,15 @@ class Article(BaseModel):
     # None when the build hasn't populated the column (graceful degradation).
     evidence_tier: int | None = None
 
+    def by_id_hint(self) -> str:
+        """The by-id retrieval call for this article, named in the hard-error
+        suggestion when a single abstract overflows the response cap."""
+        return f"search_literature(pmid={self.pmid!r})"
 
-class LiteratureOut(BaseModel):
+
+class LiteratureOut(Capped):
+    LIST_FIELD: ClassVar[str | None] = "articles"  # response-size-limit spec
+    COUNT_FIELD: ClassVar[str | None] = "returned"
     query: str
     total_matches: int
     returned: int

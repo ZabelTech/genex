@@ -16,9 +16,9 @@ from contextlib import closing
 from . import config
 from .app import mcp
 from .errors import GenoscopeError, NotFound
-from .schemas import (Article, ErrorOut, Finding, FindingsOut, LiteratureOut,
-                      SnpediaMatch, SnpediaPageOut, SnpediaSearchOut, VariantOut,
-                      VariantsOut)
+from .schemas import (Article, Capped, ErrorOut, Finding, FindingsOut,
+                      LiteratureOut, SnpediaMatch, SnpediaPageOut, SnpediaSearchOut,
+                      VariantOut, VariantsOut)
 
 ATTRIB = "Source: SNPedia (snpedia.com), CC-BY-NC-SA 3.0"
 _RSID = re.compile(r"(?:rs)?(\d+)$", re.IGNORECASE)
@@ -102,16 +102,41 @@ def _gt_alleles(gt, ref, alt):
 
 
 def tool_guard(fn):
-    """Convert a raised GenoscopeError into a structured ErrorOut at the tool edge
-    (never raise across the MCP boundary)."""
+    """The tool edge. Converts a raised GenoscopeError into a structured ErrorOut
+    (never raise across the MCP boundary), then enforces the response-size cap on the
+    success payload (response-size-limit spec)."""
     @functools.wraps(fn)
     async def wrapper(*a, **k):
         try:
-            return await fn(*a, **k)
+            result = await fn(*a, **k)
         except GenoscopeError as e:
             return ErrorOut(error_type=e.error_type, message=e.message,
                             entity=e.entity, suggestion=e.suggestion)
+        return _cap_response(result, k)
     return wrapper
+
+
+def _cap_response(result, kwargs):
+    """Hold a tool response to config.max_response_chars() (response-size-limit spec).
+    Exact by-id results are cap-exempt and pass through whole; non-list responses
+    (ErrorOut, SnpediaPageOut) too. A list response over budget sheds trailing items
+    (surfaced via `truncated`/`truncation`); if even its first item overflows, that
+    single item can't be returned inline, so we hard-error and name its by-id path."""
+    if getattr(result, "_cap_exempt", False) or not isinstance(result, Capped):
+        return result
+    budget = config.max_response_chars()
+    if len(result.model_dump_json()) <= budget:
+        return result
+    offending = result.cap(budget, kwargs.get("offset", 0) or 0)
+    if offending is not None:
+        hint = getattr(offending, "by_id_hint", lambda: None)()
+        return ErrorOut(
+            error_type="response_too_large",
+            message=f"a single result exceeds the {budget}-char response cap "
+                    "and cannot be returned inline",
+            suggestion=(f"fetch that record directly: {hint}" if hint
+                        else "fetch the individual record by its id"))
+    return result
 
 
 # ─── query_variant ────────────────────────────────────────────────────────
@@ -892,8 +917,12 @@ def _fetch_article(pmid, include_abstract) -> LiteratureOut:
                            "subset; use search_literature(query=...) to find PMIDs")
         art = _article_from_row(pm, r, include_abstract,
                                 evidence_tier=_evidence_tier(pm, r))
-    return LiteratureOut(query=f"pmid:{pmid}", total_matches=1, returned=1,
-                         articles=[art])
+    out = LiteratureOut(query=f"pmid:{pmid}", total_matches=1, returned=1,
+                        articles=[art])
+    # Exact by-PMID fetch: the caller asked for this one record in full, so it's
+    # the uncapped escape hatch — never trimmed by the response-size cap.
+    out._cap_exempt = True
+    return out
 
 
 def _search_literature(query, max_results, offset, include_abstract,

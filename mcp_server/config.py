@@ -53,6 +53,18 @@ def liftover_chain_path() -> str:
             or str(SCRIPT_DIR / "ref" / "hg38ToHg19.over.chain.gz"))
 
 
+def max_response_chars() -> int:
+    """Ceiling on a tool response's serialized JSON length (response-size-limit
+    spec). $GENOSCOPE_MAX_RESPONSE_CHARS, else 50_000. Resolved per call so a test or
+    operator can retune it without a restart. A non-integer value degrades to the
+    default rather than crashing the tool edge."""
+    v = os.environ.get("GENOSCOPE_MAX_RESPONSE_CHARS")
+    try:
+        return int(v) if v else 50_000
+    except ValueError:
+        return 50_000
+
+
 _RESOLVE = {"genome": genome_db_path, "snpedia": snpedia_db_path, "pubmed": pubmed_db_path}
 _ENV = {"genome": "GENOME_DB", "snpedia": "SNPEDIA_DB", "pubmed": "PUBMED_DB"}
 

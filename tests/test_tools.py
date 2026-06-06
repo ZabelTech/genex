@@ -16,15 +16,33 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from contextlib import contextmanager
 
-from mcp_server.schemas import (ErrorOut, FindingsOut, LiteratureOut,
-                                SnpediaPageOut, SnpediaSearchOut, VariantsOut)
-from mcp_server.tools import (query_findings, query_variant, search_literature,
-                              search_snpedia)
+from mcp_server.resources import _cap_region
+from mcp_server.schemas import (Article, ErrorOut, Finding, FindingsOut,
+                                LiteratureOut, SnpediaMatch, SnpediaPageOut,
+                                SnpediaSearchOut, VariantOut, VariantsOut)
+from mcp_server.tools import (_cap_response, query_findings, query_variant,
+                              search_literature, search_snpedia)
 
 
 def run(coro):
     return asyncio.run(coro)
+
+
+@contextmanager
+def budget(n):
+    """Temporarily set the response-size cap (response-size-limit spec) so a test can
+    force the trim/hard-error branches without giant fixtures. Restored on exit."""
+    key, prev = "GENOSCOPE_MAX_RESPONSE_CHARS", os.environ.get("GENOSCOPE_MAX_RESPONSE_CHARS")
+    os.environ[key] = str(n)
+    try:
+        yield
+    finally:
+        if prev is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = prev
 
 
 def _build_genome(path):
@@ -965,6 +983,130 @@ class ToolTests(unittest.TestCase):
             self.assertTrue(any(x.id == "rs53576" for x in qf.findings))
         finally:
             os.environ["PUBMED_DB"], os.environ["SNPEDIA_DB"] = prev_p, prev_s
+
+    # ── response-size cap (response-size-limit spec; acceptance criteria 1-8) ──
+    def _lit(self, n, abstract_len=200):
+        return LiteratureOut(query="q", total_matches=n, returned=n,
+                             articles=[Article(pmid=str(i), title=f"t{i}", authors=[],
+                                               has_fulltext=False, abstract="y" * abstract_len)
+                                       for i in range(n)])
+
+    def test_cap_measure_is_json_and_boundary_inclusive(self):
+        # Criterion 1: the measure is len(model_dump_json()) and the rule is `<=`.
+        out = self._lit(3, abstract_len=50)
+        exact = len(out.model_dump_json())
+        with budget(exact):                                   # exactly N fits
+            r = _cap_response(self._lit(3, abstract_len=50), {})
+        self.assertFalse(r.truncated)
+        self.assertEqual(r.returned, 3)
+        with budget(exact - 1):                               # N-1 forces a shed
+            r2 = _cap_response(self._lit(3, abstract_len=50), {})
+        self.assertTrue(r2.truncated)
+        self.assertLess(r2.returned, 3)
+
+    def test_cap_sheds_trailing_items_prefix_intact(self):
+        # Criterion 2: shed from the END (keep the prefix, byte-for-byte) and keep
+        # total_matches the true full count; returned syncs to the kept tally.
+        out = self._lit(8)
+        full = len(out.model_dump_json())
+        with budget(full // 2):
+            r = _cap_response(out, {})
+        self.assertTrue(r.truncated)
+        self.assertEqual(r.total_matches, 8)                  # full count untouched
+        self.assertTrue(0 < len(r.articles) < 8)
+        self.assertEqual(r.returned, len(r.articles))
+        self.assertEqual([a.pmid for a in r.articles],
+                         [str(i) for i in range(len(r.articles))])  # prefix, in order
+        self.assertLessEqual(len(r.model_dump_json()), full // 2)
+
+    def test_cap_sheds_every_list_response_type(self):
+        # Criterion 2 (coverage): the contract holds for all four Capped list types.
+        for out in (
+            FindingsOut(total_matches=6, findings=[
+                Finding(type="snpedia", id=f"rs{i}", content="w" * 300) for i in range(6)]),
+            SnpediaSearchOut(keyword="k", total_matches=6, attribution="a", matches=[
+                SnpediaMatch(rsid=f"rs{i}", excerpt="e" * 150) for i in range(6)]),
+            VariantsOut(total_matches=6, variants=[
+                VariantOut(chrom="1", pos=i, ref="A", alt="T", gt="0/1") for i in range(6)]),
+        ):
+            full = len(out.model_dump_json())
+            tot = out.total_matches
+            with budget(full // 2):
+                r = _cap_response(out, {})
+            lst = getattr(r, type(r).LIST_FIELD)
+            self.assertTrue(r.truncated, type(r).__name__)
+            self.assertTrue(0 < len(lst) < 6, type(r).__name__)
+            self.assertEqual(r.total_matches, tot)            # truthful, not lowered
+            self.assertLessEqual(len(r.model_dump_json()), full // 2)
+
+    def test_cap_note_names_resume_offset(self):
+        # Criterion 3: the note's resume point is original offset + kept (so a re-query
+        # at that offset continues with no overlap and no gap).
+        out = self._lit(8)
+        full = len(out.model_dump_json())
+        with budget(full // 2):
+            r = _cap_response(out, {"offset": 10})
+        self.assertIn(f"offset={10 + r.returned}", r.truncation)
+
+    def test_cap_hard_errors_on_irreducible_item(self):
+        # Criterion 4: a single item bigger than the whole budget can't be returned
+        # inline (no clamped half-prose) -> ErrorOut naming the by-id retrieval.
+        with budget(500):
+            r = _cap_response(FindingsOut(total_matches=1, findings=[
+                Finding(type="snpedia", id="rs1815739", content="z" * 5000)]), {})
+        self.assertIsInstance(r, ErrorOut)
+        self.assertEqual(r.error_type, "response_too_large")
+        self.assertIn("search_snpedia(rsid='rs1815739')", r.suggestion)
+        with budget(500):
+            r2 = _cap_response(LiteratureOut(query="q", total_matches=1, returned=1, articles=[
+                Article(pmid="999", authors=[], has_fulltext=False, abstract="z" * 5000)]), {})
+        self.assertIsInstance(r2, ErrorOut)
+        self.assertIn("search_literature(pmid='999')", r2.suggestion)
+
+    def test_by_id_fetch_is_cap_exempt(self):
+        # Criterion 5: the by-id escape hatch the hard error points at returns the full
+        # record even under a budget it would otherwise blow.
+        with budget(10):
+            r = run(search_literature(pmid="300"))            # exact PMID fetch
+        self.assertIsInstance(r, LiteratureOut)
+        self.assertEqual(r.returned, 1)
+        self.assertFalse(r.truncated)
+        self.assertGreater(len(r.model_dump_json()), 10)
+        with budget(10):
+            s = run(search_snpedia(rsid="rs53576"))           # full SNPedia page
+        self.assertIsInstance(s, SnpediaPageOut)
+        self.assertGreater(len(s.model_dump_json()), 10)
+
+    def test_cap_region_resource_sheds(self):
+        # Criterion 6: the one non-tool path (region) gets the same list-shed contract.
+        payload = {"chrom": "1", "start": 1, "end": 100, "query_build": "GRCh37",
+                   "lifted_from": None, "count": 10,
+                   "variants": [{"chrom": "1", "pos": i, "rsid": None, "ref": "A",
+                                 "alt": "T", "gt": "0/1", "filter": "PASS"}
+                                for i in range(10)]}
+        full = len(json.dumps(payload))
+        capped = _cap_region(json.loads(json.dumps(payload)), full // 2)
+        self.assertTrue(capped["truncated"])
+        self.assertTrue(0 < len(capped["variants"]) < 10)
+        self.assertEqual(capped["count"], len(capped["variants"]))
+        self.assertLessEqual(len(json.dumps(capped)), full // 2)
+        # A within-budget payload is untouched (no truncated/truncation keys added).
+        self.assertNotIn("truncated", _cap_region({"variants": [{"x": 1}], "count": 1}, 10_000))
+
+    def test_cap_default_leaves_normal_response_untouched(self):
+        # Criterion 7: at the default 50k a normal response is unflagged (no regression).
+        r = run(search_literature(query="powerword"))
+        self.assertFalse(r.truncated)
+        self.assertIsNone(r.truncation)
+
+    def test_cap_env_override_caps_what_default_would_not(self):
+        # Criterion 8: the limit is read from the env, not hard-coded at the call site.
+        big = run(search_literature(query="powerword"))       # 2 articles, default: fine
+        self.assertFalse(big.truncated)
+        with budget(len(big.model_dump_json()) - 1):
+            capped = run(search_literature(query="powerword"))
+        self.assertTrue(capped.truncated)
+        self.assertEqual([a.pmid for a in capped.articles], ["300"])  # shed the trailing 301
 
 
 if __name__ == "__main__":
