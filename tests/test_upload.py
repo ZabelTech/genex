@@ -1,0 +1,158 @@
+"""Verification for content-based VCF upload acceptance + gzip integrity preflight.
+
+Covers the gzipped-vcf-upload spec:
+  - acceptance/routing keys off gzip magic bytes, never the filename extension;
+  - plain `gzip` and `bgzip` are read identically (the "non-gap" — must stay true);
+  - a corrupt/truncated gzip yields a distinct error, not the generic
+    "not a readable VCF".
+
+pytest is not installed in this env, so this also runs standalone:
+    .venv/bin/python tests/test_upload.py
+"""
+import gzip
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import webapp  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+# Minimal valid VCF with a GRCh37-recognizable chr1 contig (nochr style).
+VCF = (
+    "##fileformat=VCFv4.2\n"
+    "##contig=<ID=1,length=249250621>\n"
+    "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+    "1\t100\t.\tA\tG\t50\tPASS\t.\n"
+).encode()
+
+
+def _bgzip(data: bytes) -> bytes:
+    return subprocess.run(["bgzip", "-c"], input=data,
+                          capture_output=True, check=True).stdout
+
+
+def _job_files(job_id: str) -> list[str]:
+    d = webapp.UPLOADS / job_id
+    return sorted(p.name for p in d.iterdir()) if d.is_dir() else []
+
+
+def test_routing_by_content():
+    """The on-disk input name follows the bytes, not the filename."""
+    client = TestClient(webapp.app)
+    orig_run = webapp.run_job
+    webapp.run_job = lambda *a, **k: None  # don't launch the real pipeline
+
+    cases = [
+        # (filename, body, expected on-disk input file)
+        ("sample.txt", gzip.compress(VCF), "input.vcf.gz"),   # gz, wrong ext
+        ("sample", gzip.compress(VCF), "input.vcf.gz"),       # gz, no ext
+        ("sample.vcf.gz", _bgzip(VCF), "input.vcf.gz"),       # bgzip, right ext
+        ("sample.vcf.gz", VCF, "input.vcf"),                  # plain, misnamed .gz
+        ("sample.vcf", VCF, "input.vcf"),                     # plain, right ext
+    ]
+    created = []
+    try:
+        for filename, body, expected in cases:
+            r = client.post("/upload",
+                            files={"file": (filename, body, "application/octet-stream")})
+            assert r.status_code == 202, (filename, r.status_code, r.text)
+            job_id = r.json()["job_id"]
+            created.append(job_id)
+            files = _job_files(job_id)
+            assert expected in files, f"{filename!r}: expected {expected}, got {files}"
+            # exactly one input file, so the other branch never also fired
+            assert files == [expected], f"{filename!r}: stray files {files}"
+    finally:
+        webapp.run_job = orig_run
+        for job_id in created:
+            shutil.rmtree(webapp.UPLOADS / job_id, ignore_errors=True)
+
+
+def test_empty_upload_rejected():
+    client = TestClient(webapp.app)
+    orig_run = webapp.run_job
+    webapp.run_job = lambda *a, **k: None
+    try:
+        r = client.post("/upload",
+                        files={"file": ("empty.vcf", b"", "application/octet-stream")})
+        assert r.status_code == 400, r.text
+    finally:
+        webapp.run_job = orig_run
+
+
+def test_header_equivalence_gzip_vs_bgzip():
+    """The non-gap: bcftools reads plain gzip and bgzip identically."""
+    job = webapp.UPLOADS / "_verify_hdr"
+    job.mkdir(parents=True, exist_ok=True)
+    try:
+        g, b = job / "g.vcf.gz", job / "b.vcf.gz"
+        g.write_bytes(gzip.compress(VCF))
+        b.write_bytes(_bgzip(VCF))
+        # bcftools appends a "##bcftools_*Command=...;Date=..." provenance line
+        # embedding the input path + timestamp; strip it before comparing content.
+        strip = lambda h: [l for l in h if not l.startswith("##bcftools")]
+        hg, hb = webapp._header_lines(g), webapp._header_lines(b)
+        assert strip(hg) == strip(hb), "plain-gzip and bgzip headers differ"
+        assert webapp.detect_build(hg) == "GRCh37", webapp.detect_build(hg)
+    finally:
+        shutil.rmtree(job, ignore_errors=True)
+
+
+def test_corrupt_gzip_distinct_error():
+    """A truncated gzip fails the integrity preflight with a specific message."""
+    job_id = "_verify_corrupt"
+    job = webapp.UPLOADS / job_id
+    job.mkdir(parents=True, exist_ok=True)
+    try:
+        # Valid gzip, trailer chopped off -> magic bytes ok, `gzip -t` fails.
+        (job / "input.vcf.gz").write_bytes(gzip.compress(VCF)[:-5])
+        webapp._set(job_id, state="queued", source_filename="x.vcf.gz")
+        webapp.run_job(job_id, job / "input.vcf.gz")
+        j = webapp._get(job_id)
+        assert j["state"] == "error", j
+        assert "corrupt or truncated" in j["message"], j["message"]
+        assert "not a readable VCF" not in j["message"], j["message"]
+    finally:
+        shutil.rmtree(job, ignore_errors=True)
+        with webapp._jobs_lock:
+            webapp._jobs.pop(job_id, None)
+
+
+def test_valid_gzip_passes_validation():
+    """A valid gzipped VCF clears gzip+VCF validation (reaches dbSNP preflight)."""
+    job_id = "_verify_valid"
+    job = webapp.UPLOADS / job_id
+    job.mkdir(parents=True, exist_ok=True)
+    orig_ready = webapp.dbsnp_ready
+    webapp.dbsnp_ready = lambda *a, **k: False  # stop before the real pipeline
+    try:
+        (job / "input.vcf.gz").write_bytes(gzip.compress(VCF))
+        webapp._set(job_id, state="queued", source_filename="x.vcf.gz")
+        webapp.run_job(job_id, job / "input.vcf.gz")
+        j = webapp._get(job_id)
+        # Got past gzip integrity + VCF header parse: the only error is dbSNP.
+        assert j["state"] == "error", j
+        assert "dbSNP not ready" in j["message"], j["message"]
+        assert j.get("build") == "GRCh37", j
+    finally:
+        webapp.dbsnp_ready = orig_ready
+        shutil.rmtree(job, ignore_errors=True)
+        with webapp._jobs_lock:
+            webapp._jobs.pop(job_id, None)
+
+
+if __name__ == "__main__":
+    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+    failed = 0
+    for t in tests:
+        try:
+            t()
+            print(f"PASS {t.__name__}")
+        except Exception as e:
+            failed += 1
+            print(f"FAIL {t.__name__}: {e!r}")
+    print(f"\n{len(tests) - failed}/{len(tests)} passed")
+    sys.exit(1 if failed else 0)
