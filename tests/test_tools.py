@@ -44,6 +44,7 @@ def _build_genome(path):
         ("5", 500, "rs99999", "C", "T", 50.0, "PASS", "1/1", 30, 70),       # T/T (plus)
         ("7", 700, "rs55555", "A", "T", 50.0, "PASS", "0/0", 30, 70),       # A/A palindromic
         ("8", 800, "rs66666", "A", "T", 50.0, "PASS", "0/0", 30, 70),       # A/A palindromic
+        ("9", 900, "rs54321", "C", "T", 50.0, "PASS", "1/1", 30, 70),       # T/T; cites a retracted paper
         # ACTN3 R577X: the genome was keyed the co-located INDEL rsID (rs1857733425),
         # NOT SNPedia's canonical rs1815739. Plus a decoy indel sharing the site, so
         # the allele-aware fallback must keep the T->C SNV and drop the T->TA indel.
@@ -122,6 +123,10 @@ def _build_snpedia(path):
         ("rs55555", "T", "T", 5.0, "Bad", "palindromic homozygote T", "plus"),
         # palindromic A/T strand flip: minus (T;T) complements to plus (A;A) = user
         ("rs66666", "T", "T", 4.0, "Bad", "palindromic flip, minus == plus A;A", "minus"),
+        # User carries rs54321 (T;T). Its SNPedia page cites only a retracted paper
+        # (pmid 200) -> a keyword hitting that paper makes one pmid finding the default
+        # filter must drop. Page wikitext deliberately omits the keyword 'retractme'.
+        ("rs54321", "T", "T", 2.0, "Bad", "carries a retracted citation", "plus"),
         # Two correlated chr6 findings (different magnitudes) in one LD block.
         ("rs6001", "G", "G", 2.3, "Bad", "HLA-region risk A", "plus"),
         ("rs6002", "T", "T", 2.0, "Bad", "HLA-region risk B", "plus"),
@@ -136,6 +141,13 @@ def _build_snpedia(path):
     c.execute("INSERT INTO snpedia_pages VALUES (?,?,?,?)",
               (7, "Rs53576", "2025-01-01T00:00:00Z", raw))
     c.execute("INSERT INTO snpedia_references VALUES (?,?)", (7, "20724662"))
+    # rs54321's page cites only the retracted pmid 200 (its wikitext omits the test
+    # keyword 'retractme', so it never produces a snpedia finding for that keyword —
+    # isolating the pmid-finding retraction filter).
+    c.execute("INSERT INTO snpedia_pages VALUES (?,?,?,?)",
+              (10, "Rs54321", "2025-01-01T00:00:00Z",
+               json.dumps({"revisions": [{"*": "a variant citing a retracted paper"}]})))
+    c.execute("INSERT INTO snpedia_references VALUES (?,?)", (10, "200"))
     # Two extra pages matching a unique word, for search_snpedia offset paging
     # (rsIDs not in genotype_attrs/genome, so they don't affect query_findings).
     for pid, title in ((8, "Rs777001"), (9, "Rs777002")):
@@ -145,11 +157,24 @@ def _build_snpedia(path):
     c.commit(); c.close()
 
 
+def _pubtype_xml(*pub_types):
+    """A minimal <PubmedArticle> raw_xml carrying just a <PublicationTypeList> —
+    exactly the structure build_pubtypes parses (pmid_metadata's re-serialization),
+    so the build derives the same evidence_tier/retracted it would from real data."""
+    items = "".join(f"<PublicationType>{p}</PublicationType>" for p in pub_types)
+    return ("<PubmedArticle><MedlineCitation><Article>"
+            f"<PublicationTypeList>{items}</PublicationTypeList>"
+            "</Article></MedlineCitation></PubmedArticle>")
+
+
 def _build_pubmed(path):
+    import build_pubtypes
     c = sqlite3.connect(path)
+    # raw_xml is present (100% in the real corpus) so build_pubtypes can derive the
+    # evidence_tier/retracted columns from <PublicationTypeList>, end to end.
     c.executescript("""
         CREATE TABLE articles (pmid TEXT PRIMARY KEY, title TEXT, abstract TEXT,
-            journal TEXT, year INTEGER, doi TEXT, pmcid TEXT);
+            journal TEXT, year INTEGER, doi TEXT, pmcid TEXT, raw_xml TEXT);
         CREATE TABLE authors (pmid TEXT, ord INTEGER, last_name TEXT,
             initials TEXT);
         CREATE TABLE pub_types (pmid TEXT, pub_type TEXT);
@@ -158,25 +183,38 @@ def _build_pubmed(path):
         ("20724662", "Journal Article"),
         ("20724662", "Randomized Controlled Trial"),
     ])
-    c.execute("INSERT INTO articles VALUES (?,?,?,?,?,?,?)",
-              ("123", "Oxytocin receptor gene and empathy", "studies of rs53576",
-               "J Test", 2020, "10.x/y", "PMC1"))
-    c.execute("INSERT INTO articles VALUES (?,?,?,?,?,?,?)",
-              ("124", "Unrelated paper", "nothing here", "J Other", 2019, None, None))
-    # Cited by SNPedia's rs53576 page (snpedia_references 7->20724662). Its abstract
-    # carries a word ('vasopressin') absent from the genotype summary/wikitext, and
-    # its title a word ('neuropeptide') for the full-text-restriction test. Full text
-    # is NOT cached for it (manifest below), so search_literature must exclude it.
-    c.execute("INSERT INTO articles VALUES (?,?,?,?,?,?,?)",
-              ("20724662", "Oxytocin neuropeptide study", "vasopressin signaling",
-               "J Neuro", 2010, None, None))
-    # Two full-text-cached papers matching a unique word, for offset paging tests.
-    c.execute("INSERT INTO articles VALUES (?,?,?,?,?,?,?)",
-              ("125", "pagingdoc one", "x", "J", 2021, None, "PMC3"))
-    c.execute("INSERT INTO articles VALUES (?,?,?,?,?,?,?)",
-              ("126", "pagingdoc two", "y", "J", 2020, None, "PMC4"))
+    # (pmid, title, abstract, journal, year, doi, pmcid, raw_xml). raw_xml's
+    # <PublicationType>s drive the tier the build writes (asserted below).
+    rows = [
+        ("123", "Oxytocin receptor gene and empathy", "studies of rs53576",
+         "J Test", 2020, "10.x/y", "PMC1", _pubtype_xml("Journal Article")),
+        ("124", "Unrelated paper", "nothing here", "J Other", 2019, None, None,
+         _pubtype_xml("Journal Article")),
+        # Cited by SNPedia's rs53576 page (snpedia_references 7->20724662). Its
+        # abstract carries 'vasopressin' (absent from the genotype summary/wikitext)
+        # and its title 'neuropeptide' for the full-text-restriction test. Full text
+        # is NOT cached (manifest below) so search_literature excludes it. RCT+Review
+        # -> tier 3 (the MAX, not Review's tier 2).
+        ("20724662", "Oxytocin neuropeptide study", "vasopressin signaling",
+         "J Neuro", 2010, None, None,
+         _pubtype_xml("Randomized Controlled Trial", "Review")),
+        # Two full-text-cached papers matching a unique word, for offset paging tests.
+        ("125", "pagingdoc one", "x", "J", 2021, None, "PMC3",
+         _pubtype_xml("Meta-Analysis")),         # tier 4
+        ("126", "pagingdoc two", "y", "J", 2020, None, "PMC4",
+         _pubtype_xml("Case Reports")),          # tier 1 (unlisted -> default)
+        # A retracted meta-analysis: tier=4, retracted=1. Matches 'retractme' (title
+        # + abstract); full text cached -> would surface, but the default filter drops
+        # it. Exercises retracted_excluded + include_retracted on both tools.
+        ("200", "retractme synthesis", "retractme oxytocin retracted study",
+         "J Ret", 2018, None, "PMC9",
+         _pubtype_xml("Meta-Analysis", "Retracted Publication")),
+    ]
+    c.executemany("INSERT INTO articles VALUES (?,?,?,?,?,?,?,?)", rows)
     c.execute("INSERT INTO authors VALUES (?,?,?,?)", ("123", 1, "Smith", "J"))
     c.commit(); c.close()
+    # Materialize evidence_tier + retracted from raw_xml (the standalone build path).
+    build_pubtypes.build(path)
 
 
 def _build_manifest(path):
@@ -189,6 +227,7 @@ def _build_manifest(path):
         ("20724662", None, "not_open_access"),  # matches queries but excluded
         ("125", "PMC3", "downloaded"),          # paging fixtures
         ("126", "PMC4", "downloaded"),
+        ("200", "PMC9", "downloaded"),          # retracted; default-filtered, not by FT
     ])
     c.commit(); c.close()
 
@@ -522,6 +561,9 @@ class ToolTests(unittest.TestCase):
         self.assertIn("vasopressin", (p.content or "").lower())      # = abstract
         self.assertEqual((p.year, p.journal), (2010, "J Neuro"))
         self.assertIn("Randomized Controlled Trial", p.pub_types)    # evidence signal
+        # RCT (tier 3) + Review (tier 2) -> evidence_tier=3 (the MAX), surfaced on the
+        # pmid finding from query_findings (not only search_literature).
+        self.assertEqual(p.evidence_tier, 3)
         self.assertIsNone(p.magnitude)        # SNPedia scoring n/a for a paper
         self.assertIsNone(p.pmids)            # its reference list is deferred
 
@@ -533,6 +575,21 @@ class ToolTests(unittest.TestCase):
 
     def test_findings_keyword_no_match(self):
         self.assertEqual(run(query_findings(keyword="qwzxnotaword")).total_matches, 0)
+
+    def test_findings_pmid_excludes_retracted_by_default(self):
+        # 'retractme' is in a retracted cited paper's abstract (pmid 200), and in no
+        # genotype summary/wikitext -> the only candidate finding is that pmid. The
+        # default filter drops it and surfaces the count (Rule 11 / spec §3), so the
+        # result is empty but the exclusion is visible.
+        f = run(query_findings(keyword="retractme"))
+        self.assertEqual((f.total_matches, f.retracted_excluded), (0, 1))
+
+    def test_findings_pmid_include_retracted_opt_in(self):
+        # The opt-in returns the retracted pmid finding with its tier, count back to 0.
+        f = run(query_findings(keyword="retractme", include_retracted=True))
+        self.assertEqual((f.total_matches, f.retracted_excluded), (1, 0))
+        p = f.findings[0]
+        self.assertEqual((p.type, p.id, p.evidence_tier), ("pmid", "200", 4))
 
     def test_findings_offset_pagination(self):
         # Contiguous, non-overlapping pages over a stable (id-tiebroken) order;
@@ -591,6 +648,82 @@ class ToolTests(unittest.TestCase):
         pg = run(search_literature(query="pagingdoc", max_results=1, offset=1))
         self.assertEqual((pg.total_matches, [a.pmid for a in pg.articles]),
                          (2, ["126"]))
+
+    # ── evidence tier + retraction (evidence-tier.spec.md) ──
+    def test_pubtype_tier_mapping(self):
+        # The fixed {PublicationType -> tier} dict, the MAX rule, and tier-1 default
+        # for unlisted/no-type — the heart of build_pubtypes. WHY: a meta-analysis
+        # and a case report must not score equal; a multi-type paper takes its
+        # strongest design (max), not the last-seen or weakest.
+        from build_pubtypes import tier_and_retracted
+        self.assertEqual(tier_and_retracted(["Meta-Analysis"]), (4, 0))
+        self.assertEqual(tier_and_retracted(["Systematic Review"]), (4, 0))
+        self.assertEqual(tier_and_retracted(["Randomized Controlled Trial"]), (3, 0))
+        self.assertEqual(tier_and_retracted(["Clinical Trial, Phase III"]), (3, 0))
+        self.assertEqual(tier_and_retracted(["Controlled Clinical Trial"]), (3, 0))
+        self.assertEqual(tier_and_retracted(["Review"]), (2, 0))
+        self.assertEqual(tier_and_retracted(["Case Reports"]), (1, 0))
+        # MAX, not last-seen or lower: RCT (3) + Review (2) -> 3.
+        self.assertEqual(tier_and_retracted(
+            ["Review", "Randomized Controlled Trial"]), (3, 0))
+        # Unlisted-only and empty both fall to tier 1 (never NULL).
+        self.assertEqual(tier_and_retracted(["Journal Article"]), (1, 0))
+        self.assertEqual(tier_and_retracted([]), (1, 0))
+        # Retraction is orthogonal: a retracted meta-analysis stays tier 4.
+        self.assertEqual(tier_and_retracted(
+            ["Meta-Analysis", "Retracted Publication"]), (4, 1))
+
+    def test_build_pubtypes_writes_columns(self):
+        # The standalone build populated evidence_tier/retracted on the fixture's
+        # articles directly from raw_xml — never NULL (tier 1 is the floor).
+        con = sqlite3.connect(self.pubmed)
+        got = dict(con.execute(
+            "SELECT pmid, evidence_tier FROM articles").fetchall())
+        ret = dict(con.execute(
+            "SELECT pmid, retracted FROM articles").fetchall())
+        con.close()
+        self.assertEqual(got["125"], 4)        # Meta-Analysis
+        self.assertEqual(got["126"], 1)        # Case Reports -> default tier 1
+        self.assertEqual(got["20724662"], 3)   # RCT+Review -> max 3
+        self.assertEqual(got["200"], 4)        # retracted meta-analysis: still tier 4
+        self.assertNotIn(None, got.values())   # NULL is never written
+        self.assertEqual(ret["200"], 1)
+        self.assertEqual(ret["125"], 0)
+
+    def test_literature_carries_evidence_tier(self):
+        # search_literature surfaces evidence_tier on each article (a returned field).
+        a = run(search_literature(query="pagingdoc", max_results=10)).articles
+        by_pmid = {x.pmid: x for x in a}
+        self.assertEqual(by_pmid["125"].evidence_tier, 4)   # Meta-Analysis
+        self.assertEqual(by_pmid["126"].evidence_tier, 1)   # Case Reports
+
+    def test_literature_excludes_retracted_by_default(self):
+        # 'retractme' matches only pmid 200 (a retracted, full-text-cached paper).
+        # Default: excluded from results, surfaced as retracted_excluded (NOT a
+        # silent drop — Rule 11 / spec §3).
+        r = run(search_literature(query="retractme"))
+        self.assertEqual((r.total_matches, r.returned), (0, 0))
+        self.assertEqual(r.retracted_excluded, 1)
+
+    def test_literature_include_retracted_opt_in(self):
+        # The escape hatch returns the retracted paper and zeroes the excluded count.
+        r = run(search_literature(query="retractme", include_retracted=True))
+        self.assertEqual((r.total_matches, r.retracted_excluded), (1, 0))
+        self.assertEqual(r.articles[0].pmid, "200")
+        self.assertEqual(r.articles[0].evidence_tier, 4)
+
+    def test_literature_retracted_excluded_zero_explicit(self):
+        # A query hitting no retracted paper still reports the count explicitly (0),
+        # so the absence of a drop is visible, not inferred.
+        r = run(search_literature(query="pagingdoc"))
+        self.assertEqual(r.retracted_excluded, 0)
+
+    def test_fetch_by_pmid_unrestricted_returns_retracted(self):
+        # The single-PMID fetch is the citation-chasing escape hatch: it returns the
+        # retracted paper directly (no default filter on the addressable lookup).
+        r = run(search_literature(pmid="200"))
+        self.assertIsInstance(r, LiteratureOut)
+        self.assertEqual((r.articles[0].pmid, r.articles[0].evidence_tier), ("200", 4))
 
     # ── region resource: build-aware (build-liftover) ──
     def test_region_grch37_default(self):

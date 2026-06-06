@@ -129,6 +129,14 @@ def _has_table(conn, name) -> bool:
                         "AND name=?", (name,)).fetchone() is not None
 
 
+def _has_columns(conn, table, *cols) -> bool:
+    """True iff `table` exists and carries every named column. Lets the tier/
+    retraction features degrade gracefully when build_pubtypes.py hasn't run:
+    no evidence_tier column -> no signal; no retracted column -> no filter."""
+    have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+    return bool(have) and all(c in have for c in cols)
+
+
 def _snpedia_loci(rsid):
     """All GRCh37 (chrom,pos,ref,alt) dbSNP records for an rsID from snpedia_loci,
     or [] if the table/rsID is absent. Lets query_variant recover when the genome's
@@ -289,7 +297,8 @@ async def query_findings(rsid: str | None = None, gene: str | None = None,
                          repute: str | None = None, keyword: str | None = None,
                          limit: int = 25, offset: int = 0,
                          order_by: str = "magnitude_desc",
-                         clump: bool = False) -> FindingsOut | ErrorOut:
+                         clump: bool = False,
+                         include_retracted: bool = False) -> FindingsOut | ErrorOut:
     """Findings for the user's genome — generic `Finding` objects with a `type`:
     "snpedia" (a genotype you carry that SNPedia annotates: id=rsid, content=page
     wikitext, magnitude/repute, pmids=papers the page cites) and "pmid" (a paper
@@ -303,14 +312,16 @@ async def query_findings(rsid: str | None = None, gene: str | None = None,
     grouping correlated odds ratios (don't multiply); `clump=True` collapses each
     clump to its lead. `gene` is the canonical dbSNP GENEINFO gene (null if dbSNP
     assigns none). `total_matches` is the full count; page the ordered result with
-    `limit` (≤100) + `offset`."""
+    `limit` (≤100) + `offset`. pmid findings carry `evidence_tier` (1..4, study-type
+    strength) and exclude retracted papers by default (count surfaced as
+    `retracted_excluded`); `include_retracted=True` keeps them."""
     if order_by not in _ORDER:
         raise GenoscopeError(f"invalid order_by; choose one of {list(_ORDER)}")
     limit = max(1, min(int(limit), 100))
     offset = max(0, int(offset))
     return await asyncio.to_thread(
         _query_findings, rsid, gene, chrom, min_magnitude, max_magnitude,
-        repute, keyword, limit, offset, order_by, clump)
+        repute, keyword, limit, offset, order_by, clump, include_retracted)
 
 
 _CLUMP_WINDOW = 500_000  # bp; fallback grouping span when no LD block covers a site
@@ -416,14 +427,16 @@ def _snpedia_keyword_rsids(sn, keyword) -> set:
     return rsids
 
 
-def _pmid_findings(carried, keyword) -> list:
+def _pmid_findings(carried, keyword, include_retracted=False):
     """type='pmid' findings: papers cited by the user's carried variants whose title
     or abstract matches `keyword`. Each is anchored to a carried variant (variant_id,
     the highest-magnitude one citing it); content = the abstract; year/journal/
-    pub_types carry the evidence signal. `pmids` (this paper's own reference list) is
-    deferred until reference extraction (mcp.spec.md §8) — null for now."""
+    pub_types/evidence_tier carry the evidence signal. `pmids` (this paper's own
+    reference list) is deferred until reference extraction (mcp.spec.md §8) — null
+    for now. Retracted papers are excluded by default (include_retracted to keep
+    them). Returns (findings, retracted_excluded)."""
     if not carried or not keyword:
-        return []
+        return [], 0
     like = f"%{keyword}%"
     anchor = {}  # rsid -> carried finding to anchor to (highest magnitude)
     for f in carried:
@@ -435,7 +448,7 @@ def _pmid_findings(carried, keyword) -> list:
     with closing(config.connect_ro("snpedia")) as sn:
         if not (_has_table(sn, "snpedia_pages")
                 and _has_table(sn, "snpedia_references")):
-            return []
+            return [], 0
         page_rsid = {}  # page_id -> rsid
         tl = list(titles)
         for i in range(0, len(tl), 900):
@@ -455,19 +468,29 @@ def _pmid_findings(carried, keyword) -> list:
                 if rr:
                     cited.setdefault(str(row["pmid"]), set()).add(rr)
     if not cited:
-        return []
+        return [], 0
     meta, ptypes = {}, {}
+    retracted_excluded = 0
     allp = sorted(cited)
     try:
         with closing(config.connect_ro("pubmed")) as pm:
+            # evidence_tier/retracted only when build_pubtypes.py has run; otherwise
+            # degrade — no tier signal, no retraction filter (graceful fallback).
+            has_tier = _has_columns(pm, "articles", "evidence_tier", "retracted")
+            extra = ",evidence_tier,retracted" if has_tier else ""
             for i in range(0, len(allp), 900):
                 ch = allp[i:i + 900]; ph = ",".join("?" * len(ch))
                 for r in pm.execute(
-                        f"SELECT pmid,title,abstract,year,journal FROM articles "
+                        f"SELECT pmid,title,abstract,year,journal{extra} FROM articles "
                         f"WHERE pmid IN ({ph}) AND (abstract LIKE ? OR title LIKE ?)",
                         [*ch, like, like]):
-                    meta[str(r["pmid"])] = (r["title"], r["abstract"], r["year"],
-                                            r["journal"])
+                    if (has_tier and not include_retracted
+                            and r["retracted"]):
+                        retracted_excluded += 1
+                        continue
+                    meta[str(r["pmid"])] = (
+                        r["title"], r["abstract"], r["year"], r["journal"],
+                        r["evidence_tier"] if has_tier else None)
             if meta and _has_table(pm, "pub_types"):
                 matched = sorted(meta)
                 for i in range(0, len(matched), 900):
@@ -476,17 +499,18 @@ def _pmid_findings(carried, keyword) -> list:
                                         f"WHERE pmid IN ({ph})", ch):
                         ptypes.setdefault(str(r["pmid"]), []).append(r["pub_type"])
     except GenoscopeError:
-        return []
+        return [], 0
     out = []
     for pmid in sorted(meta):
-        title, abstract, year, journal = meta[pmid]
+        title, abstract, year, journal, tier = meta[pmid]
         a = max((anchor[r] for r in cited[pmid]),
                 key=lambda f: (f.magnitude or 0.0))
         out.append(Finding(
             type="pmid", id=pmid, variant_id=a.id, summary=title, content=abstract,
             pmids=None, gene=a.gene, chrom=a.chrom, pos=a.pos, genotype=a.genotype,
-            year=year, journal=journal, pub_types=ptypes.get(pmid) or None))
-    return out
+            year=year, journal=journal, pub_types=ptypes.get(pmid) or None,
+            evidence_tier=tier))
+    return out, retracted_excluded
 
 
 def _attach_content_and_pmids(snpedia_findings):
@@ -511,7 +535,8 @@ def _attach_content_and_pmids(snpedia_findings):
 
 
 def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
-                    limit, offset, order_by, clump=False) -> FindingsOut:
+                    limit, offset, order_by, clump=False,
+                    include_retracted=False) -> FindingsOut:
     with closing(config.connect_ro("snpedia")) as sn:
         has_genes = _has_table(sn, "gene_lookup")
         where, params = [], []
@@ -606,9 +631,12 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
 
     # Keyword splits the result: snpedia findings whose own annotation matches, PLUS
     # pmid findings for cited papers whose abstract/title matches (both returned).
+    retracted_excluded = 0
     if keyword:
         results = [f for f in carried if f.id in kw_snpedia]
-        results += _pmid_findings(carried, keyword)
+        pmid_findings, retracted_excluded = _pmid_findings(
+            carried, keyword, include_retracted)
+        results += pmid_findings
     else:
         results = carried
 
@@ -623,7 +651,8 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
     # content (full wikitext) + cited pmids for the returned snpedia findings; pmid
     # findings already carry content (the abstract).
     _attach_content_and_pmids([f for f in returned if f.type == "snpedia"])
-    return FindingsOut(total_matches=total, findings=returned, clumped=clump)
+    return FindingsOut(total_matches=total, findings=returned, clumped=clump,
+                       retracted_excluded=retracted_excluded)
 
 
 # ─── search_snpedia ───────────────────────────────────────────────────────
@@ -687,7 +716,9 @@ def _search_snpedia(rsid, keyword, extract_pmids, limit=20, offset=0):
 @tool_guard
 async def search_literature(query: str | None = None, max_results: int = 10,
                             include_abstract: bool = True, pmid: str | None = None,
-                            offset: int = 0) -> LiteratureOut | ErrorOut:
+                            offset: int = 0,
+                            include_retracted: bool = False
+                            ) -> LiteratureOut | ErrorOut:
     """Search this genome's literature (title + abstract) — titles, journals,
     authors, abstracts, PMIDs. Fully local — no external API call. A `query` keyword
     search returns ONLY papers whose full text is cached locally (the deep layer;
@@ -695,7 +726,10 @@ async def search_literature(query: str | None = None, max_results: int = 10,
     with `max_results` (≤50) + `offset` (`total_matches` is the full count). `pmid`
     fetches one specific article by PubMed ID (unrestricted — same record as the
     `genome://literature/{pmid}` resource). `has_fulltext` reflects only whether a
-    PMCID exists, not whether full text was actually cached."""
+    PMCID exists, not whether full text was actually cached. Each article carries
+    `evidence_tier` (1..4, study-type strength). The `query` search excludes retracted
+    papers by default (count surfaced as `retracted_excluded`); `include_retracted=True`
+    keeps them. The single-`pmid` fetch is unrestricted (always returns the record)."""
     if pmid:
         p = _norm_pmid(pmid)
         if not p:
@@ -707,10 +741,26 @@ async def search_literature(query: str | None = None, max_results: int = 10,
     max_results = max(1, min(int(max_results), 50))
     offset = max(0, int(offset))
     return await asyncio.to_thread(_search_literature, query.strip(),
-                                   max_results, offset, include_abstract)
+                                   max_results, offset, include_abstract,
+                                   include_retracted)
 
 
 _ART_COLS = "pmid,title,abstract,journal,year,doi,pmcid"
+
+
+def _art_cols(pm) -> str:
+    """`_ART_COLS` plus `evidence_tier` when build_pubtypes.py has added it (so the
+    field flows through), or the base list otherwise — keeps the SELECT valid on a
+    pre-build DB."""
+    return (_ART_COLS + ",evidence_tier"
+            if _has_columns(pm, "articles", "evidence_tier") else _ART_COLS)
+
+
+def _evidence_tier(pm, r):
+    """`evidence_tier` from an `articles` row when build_pubtypes.py has populated
+    the column, else None (graceful degradation — the row may predate the build)."""
+    keys = r.keys() if hasattr(r, "keys") else ()
+    return r["evidence_tier"] if "evidence_tier" in keys else None
 
 
 def _article_from_row(pm, r, include_abstract) -> Article:
@@ -725,7 +775,8 @@ def _article_from_row(pm, r, include_abstract) -> Article:
         pmid=r["pmid"], title=r["title"], journal=r["journal"],
         year=r["year"], authors=authors, doi=r["doi"], pmcid=r["pmcid"],
         has_fulltext=bool(r["pmcid"]),
-        abstract=r["abstract"] if include_abstract else None)
+        abstract=r["abstract"] if include_abstract else None,
+        evidence_tier=_evidence_tier(pm, r))
 
 
 def _fetch_article(pmid, include_abstract) -> LiteratureOut:
@@ -733,7 +784,7 @@ def _fetch_article(pmid, include_abstract) -> LiteratureOut:
     keyword search. NotFound when the PMID isn't in the local mirror (a curated
     subset, not all of PubMed)."""
     with closing(config.connect_ro("pubmed")) as pm:
-        r = pm.execute(f"SELECT {_ART_COLS} FROM articles WHERE pmid=?",
+        r = pm.execute(f"SELECT {_art_cols(pm)} FROM articles WHERE pmid=?",
                        (pmid,)).fetchone()
         if not r:
             raise NotFound(f"PMID {pmid} not in the local PubMed mirror",
@@ -744,7 +795,8 @@ def _fetch_article(pmid, include_abstract) -> LiteratureOut:
                          articles=[art])
 
 
-def _search_literature(query, max_results, offset, include_abstract) -> LiteratureOut:
+def _search_literature(query, max_results, offset, include_abstract,
+                       include_retracted=False) -> LiteratureOut:
     like = f"%{query}%"
     with closing(config.connect_ro("pubmed")) as pm:
         # Restrict to papers whose full text is actually CACHED (manifest
@@ -757,15 +809,25 @@ def _search_literature(query, max_results, offset, include_abstract) -> Literatu
                   "WHERE status='downloaded')")
         else:
             ft = " AND 0"
-        total = pm.execute(f"SELECT count(*) FROM articles "
-                           f"WHERE (title LIKE ? OR abstract LIKE ?){ft}",
+        # Default hard filter on retractions (evidence-tier.spec.md §3): drop
+        # retracted=1, surface the count, never silently. Degrades to no filter when
+        # build_pubtypes.py hasn't added the column.
+        has_ret = _has_columns(pm, "articles", "retracted")
+        ret = " AND COALESCE(retracted,0)=0" if (has_ret and not include_retracted) else ""
+        base = f"FROM articles WHERE (title LIKE ? OR abstract LIKE ?){ft}"
+        total = pm.execute(f"SELECT count(*) {base}{ret}",
                            (like, like)).fetchone()[0]
+        retracted_excluded = 0
+        if has_ret and not include_retracted:
+            retracted_excluded = pm.execute(
+                f"SELECT count(*) {base} AND retracted=1",
+                (like, like)).fetchone()[0]
         # `pmid` as a tiebreaker makes the year-desc order TOTAL -> stable paging.
         rows = pm.execute(
-            f"SELECT {_ART_COLS} FROM articles "
-            f"WHERE (title LIKE ? OR abstract LIKE ?){ft} "
+            f"SELECT {_art_cols(pm)} {base}{ret} "
             "ORDER BY year DESC NULLS LAST, pmid LIMIT ? OFFSET ?",
             (like, like, max_results, offset)).fetchall()
         arts = [_article_from_row(pm, r, include_abstract) for r in rows]
     return LiteratureOut(query=query, total_matches=total,
-                         returned=len(arts), articles=arts)
+                         returned=len(arts), articles=arts,
+                         retracted_excluded=retracted_excluded)
