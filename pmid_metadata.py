@@ -26,6 +26,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
 import ncbi_eutils as ncbi
+from build_pubtypes import tier_and_retracted
 
 USER_AGENT = "pmid_metadata/1.0 (+https://github.com/; stdlib urllib)"
 
@@ -212,7 +213,9 @@ CREATE TABLE IF NOT EXISTS articles (
     pmcid       TEXT,
     language    TEXT,
     raw_xml     TEXT,
-    fetched_utc TEXT
+    fetched_utc TEXT,
+    evidence_tier INTEGER,
+    retracted     INTEGER
 );
 CREATE TABLE IF NOT EXISTS authors  (pmid TEXT, ord INTEGER, last_name TEXT,
     fore_name TEXT, initials TEXT, collective_name TEXT, affiliation TEXT);
@@ -234,13 +237,19 @@ def upsert(conn: sqlite3.Connection, rec: dict, fetched_utc: str) -> None:
     pmid = rec["pmid"]
     for tbl in _CHILD_TABLES:
         conn.execute(f"DELETE FROM {tbl} WHERE pmid = ?", (pmid,))
+    # Evidence tier + retraction flag from the already-parsed pub_types (the
+    # in-builder caller of build_pubtypes' shared function — Design §1, so fresh
+    # downloads populate the columns; build_pubtypes.py backfills the corpus).
+    evidence_tier, retracted = tier_and_retracted(rec["pub_types"])
     conn.execute(
         "INSERT OR REPLACE INTO articles(pmid,title,abstract,journal,journal_iso,"
-        "year,volume,issue,pages,doi,pmcid,language,raw_xml,fetched_utc) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "year,volume,issue,pages,doi,pmcid,language,raw_xml,fetched_utc,"
+        "evidence_tier,retracted) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (pmid, rec["title"], rec["abstract"], rec["journal"], rec["journal_iso"],
          rec["year"], rec["volume"], rec["issue"], rec["pages"], rec["doi"],
-         rec["pmcid"], rec["language"], rec["raw_xml"], fetched_utc))
+         rec["pmcid"], rec["language"], rec["raw_xml"], fetched_utc,
+         evidence_tier, retracted))
     conn.executemany(
         "INSERT INTO authors(pmid,ord,last_name,fore_name,initials,collective_name,"
         "affiliation) VALUES (?,?,?,?,?,?,?)",

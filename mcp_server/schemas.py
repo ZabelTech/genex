@@ -79,6 +79,11 @@ class Finding(BaseModel):
     year: int | None = None
     journal: str | None = None
     pub_types: list[str] | None = None
+    # Intrinsic evidence strength from <PublicationType> (1..4; 4 = meta-analysis/
+    # systematic review, 1 = no qualifying signal). A returned field the model
+    # weighs — NOT a hidden multiplier (evidence-tier.spec.md §3). None when the
+    # build hasn't run (column absent) — graceful degradation, no fabricated tier.
+    evidence_tier: int | None = None
 
     # LD clumping (mcp.spec.md §7.2; snpedia findings only — odds ratios that share a
     # clump_id are correlated and must not be multiplied). clump=True collapses each
@@ -93,6 +98,10 @@ class FindingsOut(BaseModel):
     total_matches: int
     findings: list[Finding]
     clumped: bool = False
+    # Retracted pmid findings dropped by the default filter (0 shown explicitly —
+    # never a silent drop; evidence-tier.spec.md §3). include_retracted=True keeps
+    # them and leaves this 0.
+    retracted_excluded: int = 0
 
 
 # ─── search_snpedia (two branches) ─────────────────────────────────────────
@@ -127,6 +136,9 @@ class Article(BaseModel):
     pmcid: str | None = None
     has_fulltext: bool
     abstract: str | None = None
+    # Intrinsic evidence strength from <PublicationType> (1..4; see Finding).
+    # None when the build hasn't populated the column (graceful degradation).
+    evidence_tier: int | None = None
 
 
 class LiteratureOut(BaseModel):
@@ -134,3 +146,6 @@ class LiteratureOut(BaseModel):
     total_matches: int
     returned: int
     articles: list[Article]
+    # Retracted papers dropped by the default filter (0 shown explicitly — never a
+    # silent drop; evidence-tier.spec.md §3). include_retracted=True keeps them.
+    retracted_excluded: int = 0
