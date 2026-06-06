@@ -513,6 +513,17 @@ def run_job(job_id: str, input_path: Path) -> None:
 
     try:
         # 1. Validate it's a readable VCF + detect build/style.
+        # If gzip, check integrity first so a truncated/corrupt upload gives a
+        # clear error instead of a generic bcftools "not a readable VCF".
+        if input_path.name.endswith(".gz"):
+            chk = subprocess.run(["gzip", "-t", str(input_path)],
+                                 capture_output=True, text=True)
+            if chk.returncode != 0:
+                msg = ("upload is gzip but corrupt or truncated — re-create it "
+                       f"and re-upload ({chk.stderr.strip()})")
+                log("VALIDATION FAILED: " + msg)
+                finish(state="error", message=msg)
+                return
         try:
             header = _header_lines(input_path)
         except subprocess.CalledProcessError as e:
@@ -752,23 +763,30 @@ async def upload(file: UploadFile):
     job_dir = _job_dir(job_id)
     job_dir.mkdir(parents=True)
 
-    is_gz = file.filename.lower().endswith(".gz")
+    # Route by content, not by filename: a gzip magic-byte prefix means gzip
+    # whatever the extension (so a VCF named sample.gz / sample.txt / no
+    # extension is still accepted). bcftools is the final VCF validator either
+    # way; the filename is kept only for display + download naming.
+    first = await file.read(CHUNK)
+    if not first:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise HTTPException(400, "uploaded file is empty")
+    is_gz = first[:2] == b"\x1f\x8b"
     input_path = job_dir / ("input.vcf.gz" if is_gz else "input.vcf")
 
     size = 0
     try:
         with open(input_path, "wb") as out:
-            while chunk := await file.read(CHUNK):
+            chunk = first
+            while chunk:
                 size += len(chunk)
                 if size > MAX_UPLOAD_BYTES:
                     raise HTTPException(413, "upload exceeds 500 MB limit")
                 out.write(chunk)
+                chunk = await file.read(CHUNK)
     except HTTPException:
         shutil.rmtree(job_dir, ignore_errors=True)
         raise
-    if size == 0:
-        shutil.rmtree(job_dir, ignore_errors=True)
-        raise HTTPException(400, "uploaded file is empty")
 
     _set(job_id, state="queued", message="queued",
          source_filename=file.filename)

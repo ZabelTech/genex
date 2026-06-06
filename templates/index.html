@@ -54,11 +54,14 @@
 <h1>VCF annotation → SQLite</h1>
 <p class="muted">Upload a DeepVariant VCF. It is PASS-filtered, normalized, and
 annotated with dbSNP rsIDs, then parsed into a downloadable SQLite database.</p>
+<p class="muted">Plain VCF or gzipped (<code>gzip</code> or <code>bgzip</code> both
+fine); detected by content, so the file extension doesn't matter. 500&nbsp;MB
+compressed max.</p>
 
 <div id="dbsnp-banner" class="banner" hidden></div>
 
 <form id="upload-form">
-  <input type="file" id="file" accept=".vcf,.vcf.gz" required>
+  <input type="file" id="file" accept=".vcf,.vcf.gz,.gz,application/gzip" required>
   <button type="submit" id="submit-btn">Upload &amp; annotate</button>
 </form>
 
