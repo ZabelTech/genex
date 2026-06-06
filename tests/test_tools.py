@@ -130,9 +130,14 @@ def _build_snpedia(path):
         ("rs1815739", "C", "C", 2.2, "Good", "muscle performance (ACTN3 R577X)", "plus"),
         ("rs1815739", "C", "T", 2.1, "Good", "ACTN3 R577X heterozygote", "plus"),
     ])
-    raw = json.dumps({"pageid": 7, "title": "Rs53576",
+    # rs53576's page. 'prosematch53576' is in the wikitext PROSE; 'rawonlymarker'
+    # is ONLY a raw_json key (never in the revision text) — the FTS index over
+    # extracted wikitext must match the former and NOT the latter (the raw_json
+    # false positive the switch removes; relevance-ranking spec §5).
+    raw = json.dumps({"pageid": 7, "title": "Rs53576", "rawonlymarker": "yes",
                       "revisions": [{"*": "{{Rsnum|rsid=53576|Gene=OXTR}}\n"
-                                          "The oxytocin receptor gene."}]})
+                                          "The oxytocin receptor gene. "
+                                          "prosematch53576 marker."}]})
     c.execute("INSERT INTO snpedia_pages VALUES (?,?,?,?)",
               (7, "Rs53576", "2025-01-01T00:00:00Z", raw))
     c.execute("INSERT INTO snpedia_references VALUES (?,?)", (7, "20724662"))
@@ -142,6 +147,23 @@ def _build_snpedia(path):
         c.execute("INSERT INTO snpedia_pages VALUES (?,?,?,?)",
                   (pid, title, "2025-01-01T00:00:00Z",
                    json.dumps({"revisions": [{"*": "pagingword content"}]})))
+    # Ranking + deep pagination: 25 pages whose wikitext body carries 'snprank',
+    # plus ONE whose body's title-line also carries it (a title-field hit must
+    # outrank a body-only hit via bm25 rsid>title>body). 25 > the default page
+    # size of 20, so the 21st+ are only reachable with an offset — the bug.
+    c.execute("INSERT INTO snpedia_pages VALUES (?,?,?,?)",
+              (50, "Snprank", "2025-01-01T00:00:00Z",
+               json.dumps({"revisions": [{"*": "Snprank title-field hit. body."}]})))
+    for k in range(25):
+        pid = 100 + k
+        c.execute("INSERT INTO snpedia_pages VALUES (?,?,?,?)",
+                  (pid, f"Rs9000{k:02d}", "2025-01-01T00:00:00Z",
+                   json.dumps({"revisions": [{"*": "filler text snprank in body"}]})))
+    # A page where 'snprawonly' appears ONLY in a raw_json key, never in the
+    # extracted wikitext -> must be absent from the prose index (precision gain).
+    c.execute("INSERT INTO snpedia_pages VALUES (?,?,?,?)",
+              (60, "Rs606060", "2025-01-01T00:00:00Z",
+               json.dumps({"snprawonly": "key", "revisions": [{"*": "plain body"}]})))
     c.commit(); c.close()
 
 
@@ -175,6 +197,16 @@ def _build_pubmed(path):
               ("125", "pagingdoc one", "x", "J", 2021, None, "PMC3"))
     c.execute("INSERT INTO articles VALUES (?,?,?,?,?,?,?)",
               ("126", "pagingdoc two", "y", "J", 2020, None, "PMC4"))
+    # Relevance ranking: 'powerword' is in 200's TITLE (older) and 201's ABSTRACT
+    # only (newer). bm25 (title ×10) must rank the title hit above the body-only
+    # hit by default; order_by="year" must instead surface the newer body hit
+    # first — the two orders disagree, which is the whole point of the spec.
+    c.execute("INSERT INTO articles VALUES (?,?,?,?,?,?,?)",
+              ("200", "powerword in the title", "nothing relevant here",
+               "J", 2000, None, "PMC200"))
+    c.execute("INSERT INTO articles VALUES (?,?,?,?,?,?,?)",
+              ("201", "an unrelated heading", "a study of the powerword mechanism",
+               "J", 2024, None, "PMC201"))
     c.execute("INSERT INTO authors VALUES (?,?,?,?)", ("123", 1, "Smith", "J"))
     c.commit(); c.close()
 
@@ -189,6 +221,8 @@ def _build_manifest(path):
         ("20724662", None, "not_open_access"),  # matches queries but excluded
         ("125", "PMC3", "downloaded"),          # paging fixtures
         ("126", "PMC4", "downloaded"),
+        ("200", "PMC200", "downloaded"),        # relevance-ranking fixtures
+        ("201", "PMC201", "downloaded"),
     ])
     c.commit(); c.close()
 
@@ -205,6 +239,12 @@ class ToolTests(unittest.TestCase):
         _build_snpedia(cls.snpedia)
         _build_pubmed(cls.pubmed)
         _build_manifest(cls.manifest)
+        # Build the FTS5 relevance indexes the same way the corpus builders do —
+        # via the shared population functions (relevance-ranking spec §4), so the
+        # ranked/paginated search paths are exercised hermetically.
+        import build_search_index
+        build_search_index.build_pubmed_index(cls.pubmed)
+        build_search_index.build_snpedia_index(cls.snpedia)
         os.environ["GENOME_DB"] = cls.genome
         os.environ["SNPEDIA_DB"] = cls.snpedia
         os.environ["PUBMED_DB"] = cls.pubmed
@@ -667,6 +707,131 @@ class ToolTests(unittest.TestCase):
             os.environ["GENOME_DB"] = prev
         # restored: works again
         self.assertIsInstance(run(query_variant(rsid="rs53576")), VariantsOut)
+
+    # ── relevance ranking: search_literature (FTS5 + BM25) ──
+    def test_literature_title_hit_outranks_body_only(self):
+        # 'powerword' is in 200's TITLE (older) and 201's ABSTRACT only (newer).
+        # The whole point of the spec: a title hit must come first under the
+        # default relevance order (bm25 title ×10), even though 201 is newer — the
+        # year-desc bug buried exactly such a paper.
+        r = run(search_literature(query="powerword"))
+        self.assertIsInstance(r, LiteratureOut)
+        self.assertEqual(r.total_matches, 2)
+        self.assertEqual([a.pmid for a in r.articles], ["200", "201"])
+        # bm25 score is surfaced (more negative = more relevant), title hit lower.
+        self.assertIsNotNone(r.articles[0].score)
+        self.assertLess(r.articles[0].score, r.articles[1].score)
+
+    def test_literature_default_is_relevance_not_year(self):
+        # Default (no order_by) is relevance, NOT year: the older title hit (200)
+        # outranks the newer body hit (201). Proves the default flipped off year.
+        self.assertEqual(
+            [a.pmid for a in run(search_literature(query="powerword")).articles],
+            ["200", "201"])
+
+    def test_literature_order_by_year_regression(self):
+        # order_by="year" preserves the old newest-first behaviour: 201 (2024)
+        # before 200 (2000) — the inverse of the relevance order above.
+        r = run(search_literature(query="powerword", order_by="year"))
+        self.assertEqual([a.pmid for a in r.articles], ["201", "200"])
+
+    def test_literature_order_by_evidence_degrades_without_tier(self):
+        # `evidence_tier` is produced by the sibling evidence-tier branch and does
+        # NOT exist on this branch. order_by="evidence" must NOT crash: it degrades
+        # to relevance and surfaces evidence_tier as null (defensive consumption).
+        r = run(search_literature(query="powerword", order_by="evidence"))
+        self.assertIsInstance(r, LiteratureOut)
+        self.assertEqual([a.pmid for a in r.articles], ["200", "201"])  # = relevance
+        self.assertIsNone(r.articles[0].evidence_tier)
+
+    def test_literature_bad_order_by(self):
+        self.assertIsInstance(
+            run(search_literature(query="x", order_by="nope")), ErrorOut)
+
+    def test_literature_sanitization_no_syntax_error(self):
+        # FTS5 metacharacters ('-786 T/C', quotes) must be sanitized to a safe
+        # phrase query, never raise 'fts5: syntax error'. An empty result set is
+        # acceptable (no such phrase in the corpus); an ErrorOut is a failure.
+        for q in ("-786 T/C", 'power "sports', "AND OR NOT", "*("):
+            r = run(search_literature(query=q))
+            self.assertIsInstance(r, LiteratureOut, f"query {q!r} raised")
+
+    def test_literature_and_semantics(self):
+        # Multi-term queries combine with AND: 'powerword mechanism' requires both,
+        # so only 201 (whose abstract has both) matches, not 200.
+        r = run(search_literature(query="powerword mechanism"))
+        self.assertEqual([a.pmid for a in r.articles], ["201"])
+
+    # ── relevance ranking: search_snpedia (FTS5 + BM25, paginated) ──
+    def test_snpedia_keyword_ranked_and_deep_paginated(self):
+        # 26 pages carry 'snprank' in wikitext; the default page size is 20, so the
+        # 21st+ are ONLY reachable past an offset (the truncation bug). The page
+        # whose TITLE field carries the term (rsid 'Snprank') must rank first
+        # (bm25 title ×5 > body ×1). Scores are surfaced.
+        r = run(search_snpedia(keyword="snprank"))
+        self.assertIsInstance(r, SnpediaSearchOut)
+        self.assertEqual(r.total_matches, 26)
+        self.assertEqual(len(r.matches), 20)                 # default page
+        self.assertEqual(r.matches[0].rsid, "Snprank")       # title-field hit first
+        self.assertIsNotNone(r.matches[0].score)
+        tail = run(search_snpedia(keyword="snprank", offset=20))
+        self.assertEqual(len(tail.matches), 6)               # reachable past 20
+        first20 = {m.rsid for m in r.matches}
+        self.assertFalse(first20 & {m.rsid for m in tail.matches})  # disjoint pages
+
+    def test_snpedia_keyword_drops_raw_json_only_match(self):
+        # 'snprawonly' lives ONLY in a raw_json key (never in extracted wikitext),
+        # so the prose index correctly excludes it — the precision gain over the
+        # old raw_json LIKE scan.
+        self.assertEqual(run(search_snpedia(keyword="snprawonly")).total_matches, 0)
+
+    def test_snpedia_keyword_sanitization_no_syntax_error(self):
+        for q in ("-786 T/C", 'a "b', "AND OR"):
+            r = run(search_snpedia(keyword=q))
+            self.assertIsInstance(r, SnpediaSearchOut, f"keyword {q!r} raised")
+
+    # ── relevance ranking: query_findings keyword membership over wikitext ──
+    def test_findings_keyword_matches_wikitext_prose(self):
+        # 'prosematch53576' is in rs53576's wikitext PROSE -> the carried snpedia
+        # finding is retained (membership via the snpedia_fts prose index).
+        f = run(query_findings(keyword="prosematch53576"))
+        self.assertEqual(f.total_matches, 1)
+        self.assertEqual((f.findings[0].type, f.findings[0].id),
+                         ("snpedia", "rs53576"))
+
+    def test_findings_keyword_drops_raw_json_only(self):
+        # 'rawonlymarker' is ONLY a raw_json key on rs53576's page (not in the
+        # wikitext) -> the prose index drops it. Under the old raw_json LIKE scan
+        # this was a false-positive snpedia finding; now it is correctly absent.
+        self.assertEqual(run(query_findings(keyword="rawonlymarker")).total_matches, 0)
+
+    # ── relevance ranking: graceful LIKE fallback when the FTS index is absent ──
+    def test_search_fallback_without_fts_index(self):
+        # With the FTS tables absent, all three paths must still return the old LIKE
+        # results (no crash, no false ranking claim). Build FTS-less copies and
+        # repoint the env vars at them for this test only.
+        nf_pub = os.path.join(self.tmp, "pubmed_nofts.db")
+        nf_snp = os.path.join(self.tmp, "snpedia_nofts.db")
+        _build_pubmed(nf_pub)
+        _build_snpedia(nf_snp)  # no build_search_index call -> no *_fts tables
+        prev_p, prev_s = os.environ["PUBMED_DB"], os.environ["SNPEDIA_DB"]
+        os.environ["PUBMED_DB"], os.environ["SNPEDIA_DB"] = nf_pub, nf_snp
+        try:
+            # literature: LIKE still finds the 'powerword' papers (year-desc order,
+            # no bm25 score available).
+            lit = run(search_literature(query="powerword"))
+            self.assertIsInstance(lit, LiteratureOut)
+            self.assertEqual({a.pmid for a in lit.articles}, {"200", "201"})
+            self.assertIsNone(lit.articles[0].score)
+            # snpedia: LIKE over raw_json still returns matches (unranked).
+            snp = run(search_snpedia(keyword="oxytocin"))
+            self.assertIsInstance(snp, SnpediaSearchOut)
+            self.assertTrue(any(m.rsid == "rs53576" for m in snp.matches))
+            # query_findings: LIKE leg still matches the page (raw_json) + summary.
+            qf = run(query_findings(keyword="oxytocin"))
+            self.assertTrue(any(x.id == "rs53576" for x in qf.findings))
+        finally:
+            os.environ["PUBMED_DB"], os.environ["SNPEDIA_DB"] = prev_p, prev_s
 
 
 if __name__ == "__main__":

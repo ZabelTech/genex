@@ -10,6 +10,7 @@ import functools
 import json
 import os
 import re
+import sqlite3
 from contextlib import closing
 
 from . import config
@@ -21,6 +22,16 @@ from .schemas import (Article, ErrorOut, Finding, FindingsOut, LiteratureOut,
 
 ATTRIB = "Source: SNPedia (snpedia.com), CC-BY-NC-SA 3.0"
 _RSID = re.compile(r"(?:rs)?(\d+)$", re.IGNORECASE)
+
+# BM25 column weights for relevance ranking (relevance-ranking spec §1-2). Named
+# constants, tuned against the eval set — not magic numbers. A title hit must
+# outrank a body-only hit, so title is weighted far above the body/abstract.
+BM25_TITLE_W = 10.0
+BM25_ABSTRACT_W = 1.0
+# SNPedia: an rsid token is a near-identifier match (> title mention > body).
+BM25_SNP_RSID_W = 10.0
+BM25_SNP_TITLE_W = 5.0
+BM25_SNP_BODY_W = 1.0
 
 
 def _norm_rsid(v) -> str | None:
@@ -127,6 +138,46 @@ async def query_variant(rsid: str | None = None, chrom: str | None = None,
 def _has_table(conn, name) -> bool:
     return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
                         "AND name=?", (name,)).fetchone() is not None
+
+
+def _has_column(conn, table, column) -> bool:
+    """True iff `table` has `column`. Used to consume the sibling evidence-tier
+    spec's `articles.evidence_tier` defensively — it does NOT exist on this branch,
+    so the evidence sort must degrade gracefully rather than reference a missing
+    column (relevance-ranking spec, evidence_tier consumption)."""
+    try:
+        return any(r["name"] == column
+                   for r in conn.execute(f"PRAGMA table_info({table})"))
+    except sqlite3.Error:
+        return False
+
+
+def _fts_query(text) -> str | None:
+    """Sanitize raw user keyword input into a safe FTS5 MATCH expression
+    (relevance-ranking spec §3). Tokenize on whitespace, escape embedded `"`, and
+    re-quote each token as a phrase; tokens combine with FTS5's implicit AND. A
+    user's explicit "quoted phrase" is preserved as one phrase token. Metachars
+    like `-786 T/C` become quoted phrases instead of FTS5 operators, so the query
+    can't raise `fts5: syntax error`. Returns None when there are no real tokens
+    (caller treats that as "no results", not an error)."""
+    if not text:
+        return None
+    tokens, buf, in_quote = [], [], False
+    for ch in str(text):
+        if ch == '"':
+            in_quote = not in_quote
+            if not in_quote:  # closing quote -> flush the phrase (may be empty)
+                tokens.append("".join(buf))
+                buf = []
+        elif ch.isspace() and not in_quote:
+            if buf:
+                tokens.append("".join(buf)); buf = []
+        else:
+            buf.append(ch)
+    if buf:  # trailing token / unterminated quote -> treat the rest as one token
+        tokens.append("".join(buf))
+    phrases = ['"' + t.replace('"', '""') + '"' for t in tokens if t.strip()]
+    return " ".join(phrases) or None
 
 
 def _snpedia_loci(rsid):
@@ -397,8 +448,13 @@ def _findings_pmids(sn, rsids):
 
 
 def _snpedia_keyword_rsids(sn, keyword) -> set:
-    """rsIDs whose SNPedia annotation matches `keyword` — its genotype `summary` or
-    its page (title + wikitext in raw_json). The abstract layer is handled separately
+    """rsIDs whose SNPedia annotation matches `keyword` — its genotype `summary`
+    OR its page (matched over the EXTRACTED wikitext via `snpedia_fts`, not
+    raw_json; relevance-ranking spec §5). Membership only — order is irrelevant
+    here (query_findings keeps its own order_by). Routing the page leg through
+    the FTS index matches real prose (porter-stemmed) instead of raw_json keys/
+    markup: better recall, fewer false positives. Falls back to the raw_json LIKE
+    scan when `snpedia_fts` is absent. The abstract layer is handled separately
     (a cited paper whose abstract matches becomes its own type='pmid' finding)."""
     like = f"%{keyword}%"
     rsids = set()
@@ -406,7 +462,19 @@ def _snpedia_keyword_rsids(sn, keyword) -> set:
                            "WHERE summary LIKE ?", (like,)):
         if r:
             rsids.add(r)
-    if _has_table(sn, "snpedia_pages"):
+    if _has_table(sn, "snpedia_fts"):
+        match = _fts_query(keyword)
+        if match:
+            try:
+                for (rsid,) in sn.execute(
+                        "SELECT rsid FROM snpedia_fts WHERE snpedia_fts MATCH ?",
+                        (match,)):
+                    rr = _norm_rsid(rsid)
+                    if rr:
+                        rsids.add(rr)
+            except sqlite3.OperationalError:
+                pass  # malformed MATCH -> no page-text matches (summary leg stands)
+    elif _has_table(sn, "snpedia_pages"):
         for (title,) in sn.execute("SELECT title FROM snpedia_pages "
                                    "WHERE title LIKE ? OR raw_json LIKE ?",
                                    (like, like)):
@@ -663,11 +731,42 @@ def _search_snpedia(rsid, keyword, extract_pmids, limit=20, offset=0):
             return SnpediaPageOut(rsid=r, content=_wikitext(row["raw_json"]) or "",
                                   scraped_at=row["fetched_at"], pmids=pmids,
                                   attribution=ATTRIB)
+        # Relevance-ranked, paginated keyword search over the EXTRACTED wikitext
+        # (snpedia_fts), ranked by bm25 with rsid > title > body (relevance-ranking
+        # spec §2). Falls back to the raw_json LIKE scan when the index is absent.
+        match = _fts_query(keyword) if _has_table(sn, "snpedia_fts") else None
+        if _has_table(sn, "snpedia_fts"):
+            try:
+                if match is None:  # no real tokens -> no results (not an error)
+                    return SnpediaSearchOut(keyword=keyword, total_matches=0,
+                                            matches=[], attribution=ATTRIB)
+                total = sn.execute("SELECT count(*) FROM snpedia_fts "
+                                   "WHERE snpedia_fts MATCH ?", (match,)).fetchone()[0]
+                rows = sn.execute(
+                    "SELECT rsid, title, body, "
+                    "bm25(snpedia_fts, ?, ?, ?) AS score FROM snpedia_fts "
+                    "WHERE snpedia_fts MATCH ? "
+                    "ORDER BY score, title LIMIT ? OFFSET ?",
+                    (BM25_SNP_RSID_W, BM25_SNP_TITLE_W, BM25_SNP_BODY_W,
+                     match, limit, offset)).fetchall()
+                matches = []
+                for r in rows:
+                    wt = r["body"] or ""
+                    i = wt.lower().find(keyword.lower())
+                    ex = wt[max(0, i - 60):i + 140] if i >= 0 else wt[:200]
+                    matches.append(SnpediaMatch(
+                        rsid=_norm_rsid(r["title"]) or r["title"],
+                        excerpt=" ".join(ex.split())[:200], score=r["score"]))
+                return SnpediaSearchOut(keyword=keyword, total_matches=total,
+                                        matches=matches, attribution=ATTRIB)
+            except sqlite3.OperationalError:
+                pass  # malformed MATCH -> empty result set, not an FTS5 syntax error
+            return SnpediaSearchOut(keyword=keyword, total_matches=0, matches=[],
+                                    attribution=ATTRIB)
+        # Fallback: unranked raw_json LIKE scan (no FTS index built).
         like = f"%{keyword}%"
         total = sn.execute("SELECT count(*) FROM snpedia_pages WHERE raw_json LIKE ?",
                            (like,)).fetchone()[0]
-        # ORDER BY page_id makes paging deterministic (matches aren't ranked yet —
-        # relevance ranking is a backlog item, see specs/backlog/relevance-ranking).
         rows = sn.execute("SELECT title,raw_json FROM snpedia_pages "
                           "WHERE raw_json LIKE ? ORDER BY page_id LIMIT ? OFFSET ?",
                           (like, limit, offset)).fetchall()
@@ -683,19 +782,27 @@ def _search_snpedia(rsid, keyword, extract_pmids, limit=20, offset=0):
 
 
 # ─── search_literature (local PubMed metadata; NOT the external PubMed API) ──
+_LIT_ORDER = ("relevance", "year", "evidence")
+
+
 @mcp.tool()
 @tool_guard
 async def search_literature(query: str | None = None, max_results: int = 10,
                             include_abstract: bool = True, pmid: str | None = None,
-                            offset: int = 0) -> LiteratureOut | ErrorOut:
+                            offset: int = 0,
+                            order_by: str = "relevance") -> LiteratureOut | ErrorOut:
     """Search this genome's literature (title + abstract) — titles, journals,
     authors, abstracts, PMIDs. Fully local — no external API call. A `query` keyword
     search returns ONLY papers whose full text is cached locally (the deep layer;
-    abstract-only papers are reached via query_findings instead), newest first; page
-    with `max_results` (≤50) + `offset` (`total_matches` is the full count). `pmid`
-    fetches one specific article by PubMed ID (unrestricted — same record as the
-    `genome://literature/{pmid}` resource). `has_fulltext` reflects only whether a
-    PMCID exists, not whether full text was actually cached."""
+    abstract-only papers are reached via query_findings instead), ranked by
+    relevance (BM25, title weighted above abstract) by default; page with
+    `max_results` (≤50) + `offset` (`total_matches` is the full count). `order_by`:
+    "relevance" (default), "year" (newest first), or "evidence" (evidence tier
+    desc, then relevance). Each result carries a `score` (BM25 relevance) and
+    `evidence_tier`. `pmid` fetches one specific article by PubMed ID (unrestricted
+    — same record as the `genome://literature/{pmid}` resource). `has_fulltext`
+    reflects only whether a PMCID exists, not whether full text was actually
+    cached."""
     if pmid:
         p = _norm_pmid(pmid)
         if not p:
@@ -704,19 +811,25 @@ async def search_literature(query: str | None = None, max_results: int = 10,
         return await asyncio.to_thread(_fetch_article, p, include_abstract)
     if not query or not query.strip():
         raise GenoscopeError("provide query or pmid")
+    if order_by not in _LIT_ORDER:
+        raise GenoscopeError(f"invalid order_by; choose one of {list(_LIT_ORDER)}")
     max_results = max(1, min(int(max_results), 50))
     offset = max(0, int(offset))
     return await asyncio.to_thread(_search_literature, query.strip(),
-                                   max_results, offset, include_abstract)
+                                   max_results, offset, include_abstract, order_by)
 
 
 _ART_COLS = "pmid,title,abstract,journal,year,doi,pmcid"
 
 
-def _article_from_row(pm, r, include_abstract) -> Article:
+def _article_from_row(pm, r, include_abstract, score=None,
+                      evidence_tier=None) -> Article:
     """Build an Article from an `articles` row + its authors. `has_fulltext` reflects
     only whether a PMCID exists — NOT whether full text is actually cached (a PMCID
-    can still be `no_pmcid`/`not_open_access` in the fulltext manifest)."""
+    can still be `no_pmcid`/`not_open_access` in the fulltext manifest). `score`
+    (BM25 relevance) and `evidence_tier` ride along when the keyword search supplies
+    them; null for an exact-PMID fetch or when the FTS index / tier column is
+    absent."""
     authors = [f"{a['last_name']} {a['initials'] or ''}".strip()
                for a in pm.execute(
                    "SELECT last_name,initials FROM authors WHERE pmid=? "
@@ -725,7 +838,8 @@ def _article_from_row(pm, r, include_abstract) -> Article:
         pmid=r["pmid"], title=r["title"], journal=r["journal"],
         year=r["year"], authors=authors, doi=r["doi"], pmcid=r["pmcid"],
         has_fulltext=bool(r["pmcid"]),
-        abstract=r["abstract"] if include_abstract else None)
+        abstract=r["abstract"] if include_abstract else None,
+        score=score, evidence_tier=evidence_tier)
 
 
 def _fetch_article(pmid, include_abstract) -> LiteratureOut:
@@ -744,8 +858,8 @@ def _fetch_article(pmid, include_abstract) -> LiteratureOut:
                          articles=[art])
 
 
-def _search_literature(query, max_results, offset, include_abstract) -> LiteratureOut:
-    like = f"%{query}%"
+def _search_literature(query, max_results, offset, include_abstract,
+                       order_by="relevance") -> LiteratureOut:
     with closing(config.connect_ro("pubmed")) as pm:
         # Restrict to papers whose full text is actually CACHED (manifest
         # status='downloaded'). Without a reachable manifest, no paper qualifies as
@@ -753,19 +867,71 @@ def _search_literature(query, max_results, offset, include_abstract) -> Literatu
         man = config.manifest_db_path()
         if man and os.path.exists(man):
             pm.execute("ATTACH ? AS man", (man,))
-            ft = (" AND pmid IN (SELECT pmid FROM man.fulltext "
+            ft = (" AND a.pmid IN (SELECT pmid FROM man.fulltext "
                   "WHERE status='downloaded')")
         else:
             ft = " AND 0"
-        total = pm.execute(f"SELECT count(*) FROM articles "
-                           f"WHERE (title LIKE ? OR abstract LIKE ?){ft}",
+        if _has_table(pm, "articles_fts"):
+            out = _search_literature_fts(pm, query, max_results, offset,
+                                         include_abstract, order_by, ft)
+            if out is not None:
+                return out
+        # Fallback: no FTS index -> the original LIKE scan, newest-first. No
+        # relevance/evidence signal is available, so those modes degrade to this
+        # ordering rather than claim a ranking they can't produce.
+        like = f"%{query}%"
+        # `ft` references `a.pmid`; the LIKE scan aliases articles AS a too.
+        total = pm.execute(f"SELECT count(*) FROM articles a "
+                           f"WHERE (a.title LIKE ? OR a.abstract LIKE ?){ft}",
                            (like, like)).fetchone()[0]
         # `pmid` as a tiebreaker makes the year-desc order TOTAL -> stable paging.
         rows = pm.execute(
-            f"SELECT {_ART_COLS} FROM articles "
-            f"WHERE (title LIKE ? OR abstract LIKE ?){ft} "
-            "ORDER BY year DESC NULLS LAST, pmid LIMIT ? OFFSET ?",
+            f"SELECT {_ART_COLS} FROM articles a "
+            f"WHERE (a.title LIKE ? OR a.abstract LIKE ?){ft} "
+            "ORDER BY a.year DESC NULLS LAST, a.pmid LIMIT ? OFFSET ?",
             (like, like, max_results, offset)).fetchall()
         arts = [_article_from_row(pm, r, include_abstract) for r in rows]
+    return LiteratureOut(query=query, total_matches=total,
+                         returned=len(arts), articles=arts)
+
+
+def _search_literature_fts(pm, query, max_results, offset, include_abstract,
+                           order_by, ft):
+    """FTS5/BM25 keyword search over `articles_fts`. Joins each match back to
+    `articles` for the surfaced columns + the full-text restriction (`ft`). Ranks
+    by bm25 (title ×10 > abstract ×1) so a title hit outranks a body-only hit;
+    `year` is the tiebreaker (and the primary key for order_by="year"). Consumes
+    `articles.evidence_tier` defensively (sibling evidence-tier spec): surfaced as
+    a field always, used as the primary sort only for order_by="evidence", and if
+    that column is absent the evidence mode degrades to pure relevance — never
+    references a missing column. Returns None on a malformed MATCH so the caller
+    falls back to LIKE (no FTS5 syntax error escapes)."""
+    match = _fts_query(query)
+    if match is None:
+        return LiteratureOut(query=query, total_matches=0, returned=0, articles=[])
+    has_tier = _has_column(pm, "articles", "evidence_tier")
+    tier_sel = "a.evidence_tier AS evidence_tier" if has_tier else "NULL AS evidence_tier"
+    # bm25() is more-negative = more-relevant; ascending puts best first.
+    rank = "bm25(articles_fts, ?, ?)"
+    if order_by == "year":
+        order = "a.year DESC NULLS LAST, score, a.pmid"
+    elif order_by == "evidence" and has_tier:
+        # tier desc, then relevance (best bm25), then year — explicit quality-first.
+        order = "a.evidence_tier DESC NULLS LAST, score, a.year DESC NULLS LAST, a.pmid"
+    else:  # relevance (default), or evidence degraded to relevance (no tier column)
+        order = "score, a.year DESC NULLS LAST, a.pmid"
+    base = ("FROM articles_fts JOIN articles a ON a.rowid = articles_fts.rowid "
+            f"WHERE articles_fts MATCH ?{ft}")
+    try:
+        total = pm.execute(f"SELECT count(*) {base}", (match,)).fetchone()[0]
+        rows = pm.execute(
+            f"SELECT {', '.join('a.' + c for c in _ART_COLS.split(','))}, "
+            f"{rank} AS score, {tier_sel} {base} "
+            f"ORDER BY {order} LIMIT ? OFFSET ?",
+            (BM25_TITLE_W, BM25_ABSTRACT_W, match, max_results, offset)).fetchall()
+    except sqlite3.OperationalError:
+        return None  # malformed MATCH -> caller's LIKE fallback (no syntax error out)
+    arts = [_article_from_row(pm, r, include_abstract, score=r["score"],
+                              evidence_tier=r["evidence_tier"]) for r in rows]
     return LiteratureOut(query=query, total_matches=total,
                          returned=len(arts), articles=arts)

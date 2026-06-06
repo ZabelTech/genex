@@ -333,6 +333,18 @@ def main(argv: list[str] | None = None) -> int:
             ("last_missing", str(len(missing))),
         ])
         conn.commit()
+        # Rebuild the FTS5 relevance index over the (now-current) articles so a
+        # fresh ingest stays searchable by relevance (relevance-ranking spec §4).
+        if fetched:
+            try:
+                import build_search_index
+                n_idx = build_search_index.build_articles_fts(conn)
+                conn.commit()
+                print(f"  articles_fts: indexed {n_idx} articles",
+                      file=sys.stderr)
+            except Exception as e:  # noqa: BLE001 — index optional (LIKE fallback)
+                print(f"WARNING: could not build articles_fts: {e}",
+                      file=sys.stderr)
     finally:
         conn.close()
 

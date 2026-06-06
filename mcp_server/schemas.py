@@ -107,6 +107,9 @@ class SnpediaPageOut(BaseModel):
 class SnpediaMatch(BaseModel):
     rsid: str
     excerpt: str
+    # BM25 relevance score (rsid > title > body) when the keyword search runs over
+    # the FTS index; null in the LIKE fallback. More negative = more relevant.
+    score: float | None = None
 
 
 class SnpediaSearchOut(BaseModel):
@@ -127,6 +130,13 @@ class Article(BaseModel):
     pmcid: str | None = None
     has_fulltext: bool
     abstract: str | None = None
+    # Relevance ranking (relevance-ranking spec). `score` is the BM25 relevance
+    # (title weighted above abstract) from the keyword search — null for an exact
+    # PMID fetch or in the LIKE fallback; more negative = more relevant.
+    # `evidence_tier` rides along from the sibling evidence-tier spec; null when
+    # that column isn't present.
+    score: float | None = None
+    evidence_tier: int | None = None
 
 
 class LiteratureOut(BaseModel):
