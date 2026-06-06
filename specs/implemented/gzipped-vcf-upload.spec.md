@@ -1,10 +1,11 @@
 # Spec: Robust gzipped VCF upload
 
-Status: **proposed — but read "Current behavior" first.** The happy path already
-works; this spec is about **hardening and honesty**, not adding a missing feature.
-Touches `webapp.py` (`upload`, `_header_lines`, `run_job` validation) and
-`templates/index.html`. No pipeline change (`annotate_vcf.sh` is already
-gzip-agnostic — see below).
+Status: **implemented.** The happy path already worked; this was **hardening and
+honesty**, not adding a missing feature. Touched `webapp.py` (`upload`, `run_job`
+validation), `templates/index.html`, and a new `tests/test_upload.py`. No pipeline
+change (`annotate_vcf.sh` is already gzip-agnostic — see below). All open judgement
+calls were resolved as proposed: content-based acceptance, `gzip -t` integrity
+check, and a widened picker `accept`.
 
 ## Motivation
 
