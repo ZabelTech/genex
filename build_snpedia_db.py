@@ -152,6 +152,16 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Using existing {args.output}; re-deriving tables. "
               f"(--force to reload the dump)", file=sys.stderr)
     n_geno, n_orient = derive(args.output)
+    # Build the FTS5 relevance index over the extracted wikitext (after pages /
+    # genotype_attrs), so search_snpedia / query_findings rank by relevance and
+    # match prose, not raw_json (relevance-ranking spec §4). Optional — a build
+    # failure leaves the LIKE fallback intact.
+    try:
+        import build_search_index
+        n_fts = build_search_index.build_snpedia_index(args.output)
+        print(f"  snpedia_fts: indexed {n_fts:,} pages", file=sys.stderr)
+    except Exception as e:  # noqa: BLE001 — index optional (LIKE fallback)
+        print(f"WARNING: could not build snpedia_fts: {e}", file=sys.stderr)
     sz = os.path.getsize(args.output) / 1e6
     print(f"Done: {args.output} ({sz:.0f} MB) — {n_geno:,} genotype attrs "
           f"({n_orient:,} with orientation).", file=sys.stderr)
