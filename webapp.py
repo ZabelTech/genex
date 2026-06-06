@@ -655,6 +655,7 @@ def _recover_jobs_from_disk() -> None:
 # genoscope-mcp mounted in the same process (mcp.spec.md §15). streamable_http_app()
 # must be called before the session manager is accessed (created lazily there); the
 # manager is then run inside the webapp's lifespan so it starts/stops with the app.
+from mcp_server import auth as mcp_auth  # noqa: E402
 from mcp_server.server import mcp as genoscope_mcp  # noqa: E402
 
 _mcp_app = genoscope_mcp.streamable_http_app()
@@ -668,7 +669,12 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="VCF annotation", lifespan=lifespan)
-app.mount("/mcp", _mcp_app)
+# OAuth gate on the MCP surface (public-mcp-auth.spec.md): the protected-resource
+# metadata at the root, and the gate wrapping the mounted /mcp app. Default fail-closed
+# (require auth); the local single-user run sets GENOSCOPE_REQUIRE_AUTH=0 to bypass.
+for _route in mcp_auth.protected_resource_routes():
+    app.router.routes.append(_route)
+app.mount("/mcp", mcp_auth.RequireAuthMiddleware(_mcp_app))
 
 
 def _phase_view(j: dict) -> tuple[list[dict], float | None]:

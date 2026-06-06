@@ -8,6 +8,12 @@ python-multipart>=0.0.7
 # upgrade starlette out from under FastAPI (a bare `pip install mcp` would).
 mcp==1.27.*
 
+# OAuth 2.1 resource-server token verification (public-mcp-auth.spec.md): validate
+# AuthKit-issued JWTs against the IdP JWKS (RS256). Already pulled in transitively by
+# `mcp`, but the MCP auth surface depends on it directly, so pin it explicitly. The
+# `[crypto]` extra brings the `cryptography` backend RS256 needs.
+pyjwt[crypto]>=2.10
+
 # Optional: only used by query_variant(build="GRCh38") to lift a GRCh38 coordinate
 # to the genome's GRCh37 before lookup (mcp.spec.md §8). Needs the UCSC
 # ref/hg38ToHg19.over.chain.gz chain; a missing dep/chain -> a structured not_found.

@@ -53,6 +53,49 @@ def liftover_chain_path() -> str:
             or str(SCRIPT_DIR / "ref" / "hg38ToHg19.over.chain.gz"))
 
 
+# ─── OAuth / auth gate (public-mcp-auth.spec.md) ────────────────────────────
+_FALSEY = {"0", "false", "no", "off"}
+
+
+def require_auth() -> bool:
+    """Whether the HTTP MCP surface requires OAuth (public-mcp-auth.spec.md §2).
+
+    **Fail-closed: default True.** Required unless $GENOSCOPE_REQUIRE_AUTH is set to an
+    explicit falsey value (`0`/`false`/`no`/`off`); unset or empty -> required. The
+    bypass is the deliberate, named opt-out for the local single-user context — the
+    secure mode needs no configuration. No source-IP/peer reasoning anywhere, so there
+    is no spoofable signal in this decision."""
+    v = os.environ.get("GENOSCOPE_REQUIRE_AUTH")
+    return True if v is None else v.strip().lower() not in _FALSEY
+
+
+def oauth_issuer() -> str | None:
+    """The OAuth authorization server (WorkOS AuthKit) issuer URL — advertised in the
+    protected-resource metadata and checked as the JWT `iss`. $GENOSCOPE_OAUTH_ISSUER."""
+    return os.environ.get("GENOSCOPE_OAUTH_ISSUER")
+
+
+def oauth_jwks_url() -> str | None:
+    """The IdP JWKS endpoint the token signatures are verified against.
+    $GENOSCOPE_OAUTH_JWKS_URL."""
+    return os.environ.get("GENOSCOPE_OAUTH_JWKS_URL")
+
+
+def oauth_resource_url() -> str | None:
+    """This resource server's public URL (the `/mcp` endpoint) — the JWT `aud` and the
+    resource named in the protected-resource metadata (RFC 8707/9728).
+    $GENOSCOPE_OAUTH_RESOURCE."""
+    return os.environ.get("GENOSCOPE_OAUTH_RESOURCE")
+
+
+def allowed_subjects() -> set[str]:
+    """The single-subject allowlist (public-mcp-auth.spec.md §2 step 3): the token
+    `sub`(s) permitted to reach the genome. Comma-separated $GENOSCOPE_ALLOWED_SUBJECTS.
+    Empty -> nobody passes the gate (authentication alone is never authorization)."""
+    raw = os.environ.get("GENOSCOPE_ALLOWED_SUBJECTS", "")
+    return {s.strip() for s in raw.split(",") if s.strip()}
+
+
 def max_response_chars() -> int:
     """Ceiling on a tool response's serialized JSON length (response-size-limit
     spec). $GENOSCOPE_MAX_RESPONSE_CHARS, else 50_000. Resolved per call so a test or

@@ -1,12 +1,20 @@
 # Spec: MCP authentication — OAuth 2.1 resource server (deferred)
 
-Status: **proposed (backlog), new auth surface. Gated.** Adds OAuth 2.1
-authentication to the `genoscope-mcp` streamable-HTTP server (mcp.spec.md §15) so it
-can be exposed to remote clients without leaving one person's genome open to anyone
-who reaches the URL. This is the inbound inverse of mcp.spec.md §16's threat model:
-today the leak risk is *outbound* (external tool calls); here it is *inbound*. The
-hosting that makes the server reachable is a **separate** concern —
-[[public-mcp-deploy]] (split out so auth can be built and tested locally first).
+Status: **implemented (resource server + gate, local-tested); public exposure still
+gated on [[public-mcp-deploy]] + a real IdP.** Adds OAuth 2.1 authentication to the
+`genoscope-mcp` streamable-HTTP server (mcp.spec.md §15) so it can be exposed to remote
+clients without leaving one person's genome open to anyone who reaches the URL. This is
+the inbound inverse of mcp.spec.md §16's threat model: today the leak risk is *outbound*
+(external tool calls); here it is *inbound*. The hosting that makes the server reachable
+is a **separate** concern — [[public-mcp-deploy]] (split out so auth was built and tested
+locally first).
+
+Built: `mcp_server/auth.py` (`JwksTokenVerifier`, `RequireAuthMiddleware`,
+`protected_resource_routes`), `config.require_auth()` + the `GENOSCOPE_OAUTH_*` /
+`GENOSCOPE_ALLOWED_SUBJECTS` accessors, the `/mcp` gate + PRM route wired in `webapp.py`,
+and `tests/test_auth.py`. Not yet done (this spec): provisioning a real WorkOS AuthKit
+tenant and validating end-to-end against live Claude/ChatGPT — that lands with the
+deployment.
 
 **Auth is on by default and disabled only by an explicit env var** (§2). There is no
 source-IP / loopback reasoning anywhere in the auth decision — that earlier design
