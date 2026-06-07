@@ -656,6 +656,7 @@ def _recover_jobs_from_disk() -> None:
 # must be called before the session manager is accessed (created lazily there); the
 # manager is then run inside the webapp's lifespan so it starts/stops with the app.
 from mcp_server import auth as mcp_auth  # noqa: E402
+from mcp_server import auth_server as mcp_auth_server  # noqa: E402
 from mcp_server.server import mcp as genoscope_mcp  # noqa: E402
 
 _mcp_app = genoscope_mcp.streamable_http_app()
@@ -674,7 +675,18 @@ app = FastAPI(title="VCF annotation", lifespan=lifespan)
 # (require auth); the local single-user run sets GENOSCOPE_REQUIRE_AUTH=0 to bypass.
 for _route in mcp_auth.protected_resource_routes():
     app.router.routes.append(_route)
+# Self-hosted authorization server (self-hosted-oauth-as.spec.md), when enabled — the
+# AS metadata / JWKS / authorize / token endpoints at the app root.
+for _route in mcp_auth_server.auth_server_routes():
+    app.router.routes.append(_route)
+# First-party browser login for the webapp UI (public-mcp-deploy.spec.md §1).
+for _route in mcp_auth_server.webapp_login_routes():
+    app.router.routes.append(_route)
 app.mount("/mcp", mcp_auth.RequireAuthMiddleware(_mcp_app))
+# Gate the webapp UI (/, /upload, /download, ...) behind a session cookie or bearer
+# token, redirecting unauthenticated browsers to /login. Self-bypasses locally
+# (GENOSCOPE_REQUIRE_AUTH=0). Outermost: public/bootstrap paths and /mcp pass through.
+app.add_middleware(mcp_auth_server.WebappSessionMiddleware)
 
 
 def _phase_view(j: dict) -> tuple[list[dict], float | None]:

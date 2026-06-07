@@ -10,6 +10,7 @@ import glob
 import os
 import sqlite3
 from pathlib import Path
+from urllib.parse import urlparse
 
 from .errors import NotFound
 
@@ -70,8 +71,9 @@ def require_auth() -> bool:
 
 
 def oauth_issuer() -> str | None:
-    """The OAuth authorization server (WorkOS AuthKit) issuer URL — advertised in the
-    protected-resource metadata and checked as the JWT `iss`. $GENOSCOPE_OAUTH_ISSUER."""
+    """The OAuth authorization server issuer URL — advertised in the protected-resource
+    metadata and checked as the JWT `iss`. When the AS is self-hosted ([[self-hosted-
+    oauth-as]]) this is our own public base URL. $GENOSCOPE_OAUTH_ISSUER."""
     return os.environ.get("GENOSCOPE_OAUTH_ISSUER")
 
 
@@ -94,6 +96,77 @@ def allowed_subjects() -> set[str]:
     Empty -> nobody passes the gate (authentication alone is never authorization)."""
     raw = os.environ.get("GENOSCOPE_ALLOWED_SUBJECTS", "")
     return {s.strip() for s in raw.split(",") if s.strip()}
+
+
+# ─── self-hosted authorization server (self-hosted-oauth-as.spec.md) ─────────
+def as_enabled() -> bool:
+    """Whether the in-process OAuth authorization server mounts (default off — on for the
+    public deploy, off for the local auth-bypassed run). $GENOSCOPE_AS_ENABLED."""
+    return (os.environ.get("GENOSCOPE_AS_ENABLED") or "").strip().lower() in {
+        "1", "true", "yes", "on"}
+
+
+def as_username() -> str | None:
+    """The single fixed account's username; also the `sub` the AS stamps into tokens
+    (so $GENOSCOPE_ALLOWED_SUBJECTS should equal it). $GENOSCOPE_AS_USERNAME."""
+    return os.environ.get("GENOSCOPE_AS_USERNAME")
+
+
+def as_password_hash() -> str | None:
+    """The fixed password as a `pbkdf2_sha256$rounds$salt$dk` hash (auth_server.
+    hash_password) — never the plaintext, never in git. $GENOSCOPE_AS_PASSWORD_HASH."""
+    return os.environ.get("GENOSCOPE_AS_PASSWORD_HASH")
+
+
+def as_signing_key() -> str | None:
+    """PEM RSA private key the AS signs tokens with; stable across restarts so issued
+    tokens survive a redeploy. $GENOSCOPE_AS_SIGNING_KEY."""
+    return os.environ.get("GENOSCOPE_AS_SIGNING_KEY")
+
+
+def as_token_ttl() -> int:
+    """Access-token lifetime in seconds (default 8 h; no refresh tokens).
+    $GENOSCOPE_AS_TOKEN_TTL."""
+    v = os.environ.get("GENOSCOPE_AS_TOKEN_TTL")
+    try:
+        return int(v) if v else 28_800
+    except ValueError:
+        return 28_800
+
+
+def mcp_allowed_hosts() -> list[str]:
+    """`Host` values the streamable-HTTP transport accepts (the SDK's DNS-rebinding
+    protection, on by default for a 127.0.0.1 bind). localhost always; the public
+    resource host derived from GENOSCOPE_OAUTH_RESOURCE when set (so a tunnel/Fly
+    hostname is trusted automatically); plus any comma-separated
+    $GENOSCOPE_MCP_ALLOWED_HOSTS. Without this a public Host -> 421 Misdirected."""
+    hosts = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
+    res = oauth_resource_url()
+    if res and (netloc := urlparse(res).netloc):
+        hosts += [netloc, netloc.split(":")[0] + ":*"]
+    hosts += [h.strip() for h in
+              os.environ.get("GENOSCOPE_MCP_ALLOWED_HOSTS", "").split(",") if h.strip()]
+    return hosts
+
+
+def mcp_allowed_origins() -> list[str]:
+    """`Origin` values the transport accepts. Server-to-server clients (e.g. Claude)
+    send none (absent passes); browsers send one, so allow localhost and the public
+    origin derived from GENOSCOPE_OAUTH_RESOURCE."""
+    origins = ["http://127.0.0.1:*", "http://localhost:*",
+               "https://127.0.0.1:*", "https://localhost:*"]
+    res = oauth_resource_url()
+    if res and (p := urlparse(res)).scheme and p.netloc:
+        origins.append(f"{p.scheme}://{p.netloc}")
+    return origins
+
+
+def as_client_id_allowlist() -> set[str]:
+    """Hosts whose CIMD `client_id` URLs the AS will fetch (the SSRF guard): the known
+    connector identities. Comma-separated $GENOSCOPE_AS_CLIENT_ID_ALLOWLIST. Empty ->
+    no client can register."""
+    raw = os.environ.get("GENOSCOPE_AS_CLIENT_ID_ALLOWLIST", "")
+    return {h.strip() for h in raw.split(",") if h.strip()}
 
 
 def max_response_chars() -> int:

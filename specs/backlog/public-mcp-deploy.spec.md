@@ -45,18 +45,18 @@ surfaces, because the clients differ:
 - **MCP clients** send an OAuth **bearer** token → the existing
   `RequireAuthMiddleware` ([[public-mcp-auth]]) verifies it.
 - **The browser upload UI** can't put an `Authorization: Bearer` header on a normal
-  navigation, so bearer-only verification doesn't secure it. Resolve one of two ways
-  (**open decision**, §6):
-  - *(recommended)* a **browser OAuth login** against the self-hosted AS
-    ([[self-hosted-oauth-as]]) that sets a session cookie, reusing the same
-    single-subject allowlist — the UI works in a browser, MCP clients keep using bearer
-    tokens; or
-  - **CLI-only upload**: leave the HTML UI unexposed and upload via an authenticated
-    request (curl/script carrying the bearer token), so one mechanism covers everything.
+  navigation, so bearer-only verification doesn't secure it. **Built** (`auth_server.py`
+  `WebappSessionMiddleware` + `/login`/`/logout`, wired in `webapp.py`): a first-party
+  **session login** against the same fixed credential sets a signed cookie, and the gate
+  admits a request with **either a valid session cookie or a bearer token** — so the
+  browser UI and MCP/CLI clients are both covered by one gate.
 
-This browser-session path is **the main new auth work the deployment adds** on top of
-[[public-mcp-auth]] (which only gated `/mcp`). The gate must wrap the whole app except
-the auth-discovery (`/.well-known/*`) and any health endpoint.
+This gate wraps the whole app: every path except `/health`, the login pages, and the
+auth bootstrap (`/.well-known/*`, `/authorize`, `/token`, and `/mcp` which keeps its own
+bearer gate) requires auth; an unauthenticated **browser** GET is **redirected to
+`/login`**, a programmatic request gets `401`. It self-bypasses when
+`GENOSCOPE_REQUIRE_AUTH=0` (local single-user), so the existing local experience is
+unchanged. (`tests/test_webapp_auth.py`.)
 
 ## 2. Data + tooling — volume and image both grow
 
@@ -135,8 +135,8 @@ the auth-discovery (`/.well-known/*`) and any health endpoint.
 
 ## 6. Open decisions
 
-- **Browser OAuth session vs CLI-only upload** (§1) — the UX-vs-simplicity call for
-  authenticating the human upload.
+- ~~Browser session vs CLI-only upload~~ — *resolved & built* (§1): a session-cookie
+  login plus bearer, one gate admitting either.
 - **`uploads/` retention / volume size** — how many genomes + full-text bundles to keep.
 - **Seed reference data vs first-run auto-download** (~25 GB either way).
 - **Single-genome semantics:** `genome_db_path()` serves the *newest* upload, so a new

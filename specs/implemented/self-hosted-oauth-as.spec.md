@@ -1,8 +1,10 @@
 # Spec: Minimal self-hosted OAuth 2.1 authorization server (deferred)
 
-Status: **proposed (backlog), gated.** **The authorization server for [[public-mcp-auth]]**
-— a tiny OAuth 2.1 AS run in-process, so **no third party sits in the identity path**.
-Same contract — it issues JWTs the already-implemented resource-server verifier validates
+Status: **implemented — verified end-to-end with Claude over a tunnel** (`mcp_server/
+auth_server.py`, `tests/test_auth_server.py`); only the persistent Fly hosting remains
+([[public-mcp-deploy]]). **The authorization server for [[public-mcp-auth]]** — a tiny
+OAuth 2.1 AS run in-process, so **no third party sits in the identity path**. Same
+contract — it issues JWTs the already-implemented resource-server verifier validates
 ([[public-mcp-auth]]), so it drops in behind the existing gate with no code change there.
 Co-hosted with the resource server + webapp ([[public-mcp-deploy]]); the **issuer is our
 own public URL** and the verifier points back at our own endpoints.

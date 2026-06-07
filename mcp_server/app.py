@@ -5,6 +5,9 @@ here, never from `server`, which is what registers them)."""
 from __future__ import annotations
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
+
+from . import config
 
 # Server `instructions` are surfaced to the host at initialize and MAY be injected
 # into the model's system prompt (advisory, not enforceable — the host decides). We
@@ -25,7 +28,15 @@ INSTRUCTIONS = (
     "informational, not medical advice."
 )
 
-mcp = FastMCP("genoscope-mcp", instructions=INSTRUCTIONS)
+# DNS-rebinding protection (the SDK default for a 127.0.0.1 bind allows only
+# localhost Hosts -> a public/tunnel Host gets 421). Trust localhost + the configured
+# public host (public-mcp-deploy.spec.md); resolved at import from the env.
+mcp = FastMCP(
+    "genoscope-mcp", instructions=INSTRUCTIONS,
+    transport_security=TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=config.mcp_allowed_hosts(),
+        allowed_origins=config.mcp_allowed_origins()))
 # App is mounted at /mcp by the webapp; serve at the mount root so the endpoint is
 # exactly /mcp (not /mcp/mcp). Must be set before streamable_http_app() is called.
 mcp.settings.streamable_http_path = "/"
