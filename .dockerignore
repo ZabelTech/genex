@@ -1,0 +1,34 @@
+# Keep the image small: the ~36 GB of reference/corpus data lives on the Fly
+# volume (DEPLOY.md), not in the image. Mirrors .gitignore's large-file set.
+
+# Reference + query corpus (seeded onto the volume at /data, not baked in)
+ref/
+data/
+uploads/
+*.fa.gz
+*.fa.gz.fai
+*.fa.gz.gzi
+*.vcf
+*.vcf.gz
+*.vcf.gz.tbi
+*.vcf.gz.csi
+*.chrmap.tsv
+litvar2_variants.json.gz
+litvar_rsid2pmid.sqlite
+snpedia_rsid2pmid.sqlite
+pmids_all.tsv
+pubmed_all.sqlite
+
+# Secrets — provided via `fly secrets`, never in the image
+.env
+
+# Local-only state and caches
+.venv/
+__pycache__/
+*.pyc
+.git/
+.claude/
+*.log
+
+# Tests aren't needed at runtime
+tests/

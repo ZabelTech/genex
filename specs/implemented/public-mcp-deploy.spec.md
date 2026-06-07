@@ -1,6 +1,7 @@
-# Spec: Public deployment — Fly.io, full app with on-host upload + annotation (deferred)
+# Spec: Public deployment — Fly.io, full app with on-host upload + annotation
 
-Status: **proposed (backlog), external infra. Gated.** Hosts the **whole** genoscope
+Status: **implemented — deployed on Fly.io (`genoscope-rz`; second single-owner box
+`genoscope-cz`). External infra. Gated.** Hosts the **whole** genoscope
 app on a public HTTPS URL — the annotation webapp (raw-VCF `/upload` + the
 `annotate_vcf.sh` pipeline + the literature pipeline) **and** the MCP server
 (mcp.spec.md §15) — all behind authentication, so the owner can upload a genome to the

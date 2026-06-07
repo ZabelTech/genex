@@ -1,0 +1,40 @@
+# Fly.io config — full genoscope app (webapp + /upload + /mcp), single always-on
+# machine. public-mcp-deploy.spec.md §3. Rename `app` and pick `primary_region`
+# before first deploy. Secrets (auth + NCBI) are set via `fly secrets`, see DEPLOY.md.
+app = "genoscope-rz"
+primary_region = "fra"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # Single machine, no scale-to-zero: FastMCP's session manager and the webapp's
+  # in-memory _jobs registry are per-process, and a scale-down mid-annotation would
+  # kill a running multi-hour job (spec §3).
+  auto_stop_machines = false
+  auto_start_machines = false
+  min_machines_running = 1
+
+  # /health is the only unauthenticated, side-effect-free route (spec §1).
+  [[http_service.checks]]
+    method = "GET"
+    path = "/health"
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "30s"
+
+# Annotation (bcftools norm/annotate) is CPU-heavy and multi-hour — size for a real
+# pass, not the slim plan's small box (spec §3). Tune up if jobs are slow.
+[[vm]]
+  cpu_kind = "performance"
+  cpus = 4
+  memory = "8gb"
+
+# Reference + corpus (read-only in practice) and the writable uploads/ live here.
+# Create with: fly volumes create genoscope_data --size 80 --region fra
+# (~36 GB static + headroom for uploads and full-text bundles — spec §2/§7).
+[mounts]
+  source = "genoscope_data"
+  destination = "/data"
