@@ -22,8 +22,9 @@ import re
 import sqlite3
 import sys
 import xml.etree.ElementTree as ET
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
+from itertools import islice
 
 import ncbi_eutils as ncbi
 from build_pubtypes import tier_and_retracted
@@ -313,27 +314,39 @@ def main(argv: list[str] | None = None) -> int:
         # writes to SQLite (single writer) — workers just fetch + parse. Each
         # batch is committed on arrival, so a failure rolls back only that batch.
         done_n = 0
+        # Bounded sliding window. Submitting all batches up front and holding their
+        # futures until the loop ends retains every finished batch's parsed records
+        # (each carrying a full raw_xml blob), so memory grows with the corpus and
+        # OOMs at whole-genome scale (~158k PMIDs killed an 8 GB host at ~batch 300).
+        # Keeping only ~2x workers batches in flight caps peak memory regardless of
+        # corpus size; results are freed as each future is popped.
+        window = max(2, args.workers) * 2
+        pending = iter(batches)
         with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
-            futs = {pool.submit(fetch_batch, b, params, interval): b
-                    for b in batches}
-            for fut in as_completed(futs):
-                batch = futs[fut]
-                done_n += 1
-                try:
-                    records = fut.result()
-                    for rec in records:
-                        upsert(conn, rec, now)
-                    conn.commit()
-                except Exception as e:  # noqa: BLE001 — degrade this batch, keep going
-                    conn.rollback()
-                    failed_batches += 1
-                    print(f"WARNING: efetch batch failed ({len(batch)} PMIDs): {e}",
-                          file=sys.stderr)
-                    continue
-                fetched.update(rec["pmid"] for rec in records)
-                if done_n % 20 == 0 or done_n == n_batches:
-                    print(f"  {done_n}/{n_batches} batches, {len(fetched)} records",
-                          file=sys.stderr)
+            inflight = {pool.submit(fetch_batch, b, params, interval): b
+                        for b in islice(pending, window)}
+            while inflight:
+                done, _ = wait(inflight, return_when=FIRST_COMPLETED)
+                for fut in done:
+                    batch = inflight.pop(fut)
+                    done_n += 1
+                    try:
+                        records = fut.result()
+                        for rec in records:
+                            upsert(conn, rec, now)
+                        conn.commit()
+                        fetched.update(rec["pmid"] for rec in records)
+                    except Exception as e:  # noqa: BLE001 — degrade this batch, keep going
+                        conn.rollback()
+                        failed_batches += 1
+                        print(f"WARNING: efetch batch failed ({len(batch)} PMIDs): {e}",
+                              file=sys.stderr)
+                    if done_n % 20 == 0 or done_n == n_batches:
+                        print(f"  {done_n}/{n_batches} batches, {len(fetched)} records",
+                              file=sys.stderr)
+                    nb = next(pending, None)
+                    if nb is not None:
+                        inflight[pool.submit(fetch_batch, nb, params, interval)] = nb
 
         missing = [p for p in pmids if p not in fetched]
         conn.executemany("INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)", [

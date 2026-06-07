@@ -482,6 +482,9 @@ def _run_literature(job_id: str, job_dir: Path, log_path: Path, log,
         return f"Literature: PMID lookup {pmids}; metadata/full-text skipped."
 
     # metadata and full text both read pmids.tsv and are independent of each other.
+    # pmid_metadata.py builds the articles_fts relevance index itself after the
+    # upsert, so the MCP-served corpus (config.pubmed_db_path → genome sibling)
+    # ranks well with no extra step here.
     _safe_step(job_id, "metadata", log_path, job_dir, log,
                LIT_SCRIPTS["metadata"], "pmids.tsv", "-o", "pubmed.sqlite")
     # When metadata produced pubmed.sqlite, reuse the PMCIDs it already captured
@@ -683,10 +686,34 @@ for _route in mcp_auth_server.auth_server_routes():
 for _route in mcp_auth_server.webapp_login_routes():
     app.router.routes.append(_route)
 app.mount("/mcp", mcp_auth.RequireAuthMiddleware(_mcp_app))
+
+
+class _McpSlashNormalizer:
+    """Serve the MCP transport at both /mcp and /mcp/. The transport is mounted at
+    /mcp and serves at the mount root, so Starlette would 307-redirect a bare /mcp ->
+    /mcp/. MCP clients (e.g. Claude) don't replay the POST body + Authorization header
+    across that redirect, so the connection silently fails. Rewrite an exact /mcp
+    request to /mcp/ in process (no HTTP redirect) so both forms reach the handler."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http" and scope.get("path") == "/mcp":
+            scope = dict(scope)
+            scope["path"] = "/mcp/"
+            raw = scope.get("raw_path")
+            if raw is not None:
+                scope["raw_path"] = raw + b"/"
+        await self.app(scope, receive, send)
+
+
 # Gate the webapp UI (/, /upload, /download, ...) behind a session cookie or bearer
 # token, redirecting unauthenticated browsers to /login. Self-bypasses locally
 # (GENOSCOPE_REQUIRE_AUTH=0). Outermost: public/bootstrap paths and /mcp pass through.
 app.add_middleware(mcp_auth_server.WebappSessionMiddleware)
+# Outermost: normalize bare /mcp -> /mcp/ before routing so the mount serves both.
+app.add_middleware(_McpSlashNormalizer)
 
 
 def _phase_view(j: dict) -> tuple[list[dict], float | None]:

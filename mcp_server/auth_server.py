@@ -163,9 +163,23 @@ def _fetch_json(url: str) -> dict:
         return json.loads(r.read(256 * 1024))
 
 
+# Vetted CIMD fallback for known connectors. Some metadata docs sit behind bot
+# protection that 403s a server-side fetch from datacenter egress — claude.ai is
+# Cloudflare-challenged from a Fly host, though it serves fine from a browser/
+# residential IP. When the live fetch fails we fall back to these values (verified
+# from an unblocked network) so the connector still works. Still allowlist-gated
+# and still exact-matched against the request's redirect_uri downstream.
+_KNOWN_CLIENT_REDIRECT_URIS = {
+    "https://claude.ai/oauth/mcp-oauth-client-metadata":
+        ["https://claude.ai/api/mcp/auth_callback"],
+}
+
+
 def _client_redirect_uris(client_id: str) -> list[str]:
     """CIMD: the `client_id` is an HTTPS URL whose host must be allowlisted; fetch it and
-    return its `redirect_uris`. Raises ValueError on any problem (no DCR fallback)."""
+    return its `redirect_uris`. On fetch failure, fall back to a vetted built-in registry
+    for known connectors (bot-protected docs). Raises ValueError on any unresolved
+    problem (no DCR fallback)."""
     u = urlparse(client_id)
     if u.scheme != "https" or not u.netloc:
         raise ValueError("client_id must be an https URL (CIMD)")
@@ -173,7 +187,10 @@ def _client_redirect_uris(client_id: str) -> list[str]:
         raise ValueError("client_id host is not allowlisted")
     try:
         doc = _fetch_json(client_id)
-    except Exception as e:  # noqa: BLE001 — HTTP error / non-JSON / timeout -> bad client
+    except Exception as e:  # noqa: BLE001 — HTTP error / non-JSON / timeout
+        known = _KNOWN_CLIENT_REDIRECT_URIS.get(client_id)
+        if known:
+            return list(known)
         raise ValueError(f"could not fetch client metadata: {e}")
     uris = doc.get("redirect_uris") if isinstance(doc, dict) else None
     if not isinstance(uris, list) or not uris:

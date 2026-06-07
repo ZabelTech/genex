@@ -33,7 +33,20 @@ def snpedia_db_path() -> str:
 
 
 def pubmed_db_path() -> str:
-    return os.environ.get("PUBMED_DB") or str(SCRIPT_DIR / "data" / "pubmed.sqlite")
+    """The PubMed corpus search_literature reads. It is genome-specific — built per
+    upload, holding only papers cited for that genome's rsIDs. Resolution order:
+    $PUBMED_DB; else a manually-built global data/pubmed.sqlite if present (local
+    dev); else the served genome's sibling pubmed.sqlite (the per-upload build the
+    webapp produces — the public deploy, where data/pubmed.sqlite is not seeded).
+    Resolved per call, so a new upload's corpus is served without a restart."""
+    env = os.environ.get("PUBMED_DB")
+    if env:
+        return env
+    default = str(SCRIPT_DIR / "data" / "pubmed.sqlite")
+    if os.path.exists(default):
+        return default
+    g = genome_db_path()
+    return os.path.join(os.path.dirname(g), "pubmed.sqlite") if g else default
 
 
 def manifest_db_path() -> str | None:
