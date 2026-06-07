@@ -49,6 +49,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
+from itertools import islice
 
 import ncbi_eutils as ncbi
 
@@ -401,27 +402,42 @@ def main(argv: list[str] | None = None) -> int:
 
         done = 0
         t0 = time.monotonic()
+        n = len(pmids)
+        # Bounded sliding window. Submitting all PMIDs up front and holding their
+        # futures retains every downloaded article's raw XML bytes until the loop
+        # ends, so memory grows with the corpus and OOMs at whole-genome scale
+        # (worker count is irrelevant — it's the retained results, not concurrency).
+        # Keep only ~2x workers in flight; each result is freed as its future is popped.
+        win = max(2, workers) * 2
+        pending = iter(pmids)
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-            futures = {ex.submit(fetch_one, p): p for p in pmids}
-            for fut in concurrent.futures.as_completed(futures):
-                row, raw = fut.result()
-                if raw is not None:
-                    pmcid = row["pmcid"]
-                    fname = f"{pmcid if pmcid.upper().startswith('PMC') else 'PMC' + pmcid}.xml"
-                    with open(os.path.join(outdir, fname), "wb") as fh:
-                        fh.write(raw)
-                    row.update(format="jats-xml", path=fname, bytes=len(raw))
-                record(conn, row)
-                counts[row["status"]] = counts.get(row["status"], 0) + 1
-                done += 1
-                if done % 200 == 0 or done == len(pmids):
-                    conn.commit()
-                    rate = done / max(1e-9, time.monotonic() - t0)
-                    print(f"\r  {done}/{len(pmids)} ({rate:.0f}/s) "
-                          f"downloaded={counts['downloaded']} "
-                          f"oa_no={counts['not_open_access']} "
-                          f"no_pmcid={counts['no_pmcid']} err={counts['error']}",
-                          end="", file=sys.stderr)
+            inflight = {ex.submit(fetch_one, p): p for p in islice(pending, win)}
+            while inflight:
+                completed, _ = concurrent.futures.wait(
+                    inflight, return_when=concurrent.futures.FIRST_COMPLETED)
+                for fut in completed:
+                    inflight.pop(fut)
+                    row, raw = fut.result()
+                    if raw is not None:
+                        pmcid = row["pmcid"]
+                        fname = f"{pmcid if pmcid.upper().startswith('PMC') else 'PMC' + pmcid}.xml"
+                        with open(os.path.join(outdir, fname), "wb") as fh:
+                            fh.write(raw)
+                        row.update(format="jats-xml", path=fname, bytes=len(raw))
+                    record(conn, row)
+                    counts[row["status"]] = counts.get(row["status"], 0) + 1
+                    done += 1
+                    if done % 200 == 0 or done == n:
+                        conn.commit()
+                        rate = done / max(1e-9, time.monotonic() - t0)
+                        print(f"\r  {done}/{n} ({rate:.0f}/s) "
+                              f"downloaded={counts['downloaded']} "
+                              f"oa_no={counts['not_open_access']} "
+                              f"no_pmcid={counts['no_pmcid']} err={counts['error']}",
+                              end="", file=sys.stderr)
+                    nxt = next(pending, None)
+                    if nxt is not None:
+                        inflight[ex.submit(fetch_one, nxt)] = nxt
         print(file=sys.stderr)
 
         conn.executemany("INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)", [
