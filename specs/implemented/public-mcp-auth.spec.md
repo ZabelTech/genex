@@ -12,8 +12,8 @@ locally first).
 Built: `mcp_server/auth.py` (`JwksTokenVerifier`, `RequireAuthMiddleware`,
 `protected_resource_routes`), `config.require_auth()` + the `GENOSCOPE_OAUTH_*` /
 `GENOSCOPE_ALLOWED_SUBJECTS` accessors, the `/mcp` gate + PRM route wired in `webapp.py`,
-and `tests/test_auth.py`. Not yet done (this spec): provisioning a real WorkOS AuthKit
-tenant and validating end-to-end against live Claude/ChatGPT — that lands with the
+and `tests/test_auth.py`. Not yet done (this spec): standing up the authorization server
+([[self-hosted-oauth-as]]) and validating end-to-end against live Claude/ChatGPT — that lands with the
 deployment.
 
 **Auth is on by default and disabled only by an explicit env var** (§2). There is no
@@ -45,22 +45,20 @@ Because **claude.ai web is in scope and has no token field**, the server MUST im
 OAuth 2.1. The upside: one OAuth implementation satisfies *every* surface above at
 once, so there is no per-client work.
 
-## 1. IdP — decision: **WorkOS AuthKit** (front the server, don't hand-roll)
+## 1. IdP — decision: **self-hosted minimal AS** ([[self-hosted-oauth-as]])
 
 The MCP authorization spec wants the server to behave as an OAuth **resource server**
-and to point clients at an **authorization server** that supports Dynamic Client
-Registration (DCR) + PKCE/S256 — Claude (`https://claude.ai/api/mcp/auth_callback`)
-and ChatGPT both self-register via DCR. Hand-rolling a spec-compliant AS is multi-day
-work; use a managed IdP that already does it.
+and to point clients at an **authorization server** supporting PKCE/S256 + client
+registration (CIMD, with DCR deprecated). To keep identity fully self-contained — no
+third party touching the genome's gate — the authorization server is **hand-rolled
+in-process**; see [[self-hosted-oauth-as]]. The single-owner + CIMD constraints shrink
+that to ~4 stateless endpoints (~a day), which is why hand-rolling — normally a
+multi-day slog to avoid — is acceptable here.
 
-**Chosen: WorkOS AuthKit.** Rationale: free tier well past a single user, **hosted
-login UI** (nothing to build), first-class MCP guide, supports **DCR + PKCE/S256**, and
-issues JWTs verifiable against a JWKS — all the resource server needs. *Alternative
-flagged for cleanup (Rule 6):* **Stytch Connected Apps** is equally purpose-built for
-MCP; pick it only if WorkOS's DCR/issuer URLs don't line up. Do not blend the two.
-
-The IdP is the **authorization server**; our FastMCP app is the **resource server**. We
-never see passwords or run the login screen.
+The split is the standard one: the AS is the **authorization server**, our FastMCP app
+is the **resource server**, and **this spec's resource-server code is IdP-agnostic** —
+it validates whatever JWTs the configured issuer/JWKS produce, so swapping the
+authorization server is pure configuration here.
 
 ## 2. Auth model — default-require, env-var override (no source-IP logic)
 
@@ -103,23 +101,23 @@ ASGI middleware wrapping `mcp.streamable_http_app()`:
 **Resource-server behaviour** (when auth is required). The `mcp` SDK exposes the pieces
 (`TokenVerifier`, `AuthSettings`); they are invoked from the middleware. Concretely:
 
-1. A `TokenVerifier` that validates the bearer JWT against the AuthKit **JWKS**
-   (issuer, audience = the public `/mcp` resource URL, expiry, signature). Pin the JWKS
-   URL; cache keys. `required_scopes` minimal (single user).
+1. A `TokenVerifier` that validates the bearer JWT against the authorization server's
+   **JWKS** (issuer, audience = the public `/mcp` resource URL, expiry, signature) — the
+   self-hosted AS's JWKS ([[self-hosted-oauth-as]]). Pin the JWKS URL; cache keys.
+   `required_scopes` minimal (single user).
 2. Serve the discovery documents the spec requires:
-   - `/.well-known/oauth-protected-resource` → advertises the AuthKit AS (RFC 9728).
-   - `/.well-known/oauth-authorization-server` is served by **AuthKit**, not us — the
-     PRM just points there. Confirm it advertises
-     `"code_challenge_methods_supported": ["S256"]`.
+   - `/.well-known/oauth-protected-resource` → advertises the AS (RFC 9728).
+   - `/.well-known/oauth-authorization-server` (RFC 8414) — now served by **us**, since
+     the AS is self-hosted ([[self-hosted-oauth-as]]); the PRM points at our own issuer.
+     It must advertise `"code_challenge_methods_supported": ["S256"]`.
    Verify the emitted PRM resource URL is exactly the public `/mcp` URL (cf. mcp.spec.md
    §15's `/mcp` vs `/mcp/mcp` footgun, `app.py:30`).
-3. **Single-subject gate (do not skip).** DCR lets *any* client register and AuthKit
-   lets *anyone* sign up by default. After token validation, reject unless the token's
-   subject is the one allowed identity. Match on the immutable **`sub`** (an allowlist
-   of one, from env); accept `email` only if AuthKit guarantees it verified — emails can
-   be re-assigned. Without this gate, "authenticated" ≠ "you" and the genome is open to
-   any AuthKit account. Return a structured `403` (errors.py style) and log the rejected
-   subject.
+3. **Single-subject gate (do not skip).** Token validity ≠ "you": CIMD lets *any* client
+   register, so after token validation, reject unless the token's subject is the one
+   allowed identity. Match on the immutable **`sub`** (an allowlist of one, from env) —
+   the self-hosted AS issues a fixed owner `sub` ([[self-hosted-oauth-as]]). (With a
+   managed IdP this also guards against its open signup.) Return a structured `403`
+   (errors.py style) and log the rejected subject.
 
 Unauthenticated requests must get `401` + a `WWW-Authenticate` header pointing at the
 PRM (this is what triggers the host's OAuth flow). Keep the existing `instructions`.
@@ -141,21 +139,24 @@ PRM (this is what triggers the host's OAuth flow). Keep the existing `instructio
 ## 4. Build increments (auth only — no deploy)
 
 1. `TokenVerifier` (JWKS) + PRM endpoint, invoked from the §2 middleware; verify
-   401 → OAuth → 200 against AuthKit with the MCP inspector.
+   401 → OAuth → 200 against the self-hosted AS ([[self-hosted-oauth-as]]) with the MCP
+   inspector.
 2. **Default-require test:** with no env set, a request without a token → `401`; with a
    valid token → `200`. **Bypass test:** `GENOSCOPE_REQUIRE_AUTH=0` → `200` with no
    token. (This is the fail-closed proof; it replaces the old anti-spoof test, which is
    moot now that no IP is consulted.)
-3. Single-subject gate + rejection logging; prove a second AuthKit account gets `403`.
+3. Single-subject gate + rejection logging; prove a token with a non-allowlisted `sub`
+   gets `403`.
 
 ## 5. Open decisions
 
-- WorkOS AuthKit vs Stytch — confirm AuthKit's DCR + issuer metadata satisfy both
-  Claude and ChatGPT before committing (spike against the inspector).
-- Allowlist on `sub` (recommended) vs `email` — depends on whether AuthKit marks email
-  verified and stable.
+- Resolved: the IdP is the self-hosted AS ([[self-hosted-oauth-as]]); its own open
+  decisions (token TTL, etc.) live in that spec.
+- Allowlist on `sub` — settled; the self-hosted AS issues a fixed owner `sub`, so the
+  email-stability question doesn't arise.
 
 ## 6. Cost
 
-WorkOS AuthKit: free at this scale. No external API calls at runtime (still
-local-data-only; mcp.spec.md §1), so no per-query third-party cost.
+Self-hosted AS: no vendor and no per-query third-party cost; it runs in the same process
+(negligible footprint). No external API calls at runtime (still local-data-only;
+mcp.spec.md §1).

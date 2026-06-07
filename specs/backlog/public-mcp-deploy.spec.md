@@ -1,125 +1,150 @@
-# Spec: Public MCP deployment — Fly.io (deferred)
+# Spec: Public deployment — Fly.io, full app with on-host upload + annotation (deferred)
 
-Status: **proposed (backlog), external infra. Gated.** Hosts the `genoscope-mcp`
-streamable-HTTP server (mcp.spec.md §15) on a public HTTPS URL so it can be added as a
-**custom connector** in Claude (web + Code/Desktop), ChatGPT, and the Gemini CLI.
-**Authentication is a hard prerequisite and lives in its own spec — [[public-mcp-auth]];
-do not expose the URL until that is in place.** This spec is the hosting half: a slim
-public app, the read-only data, and the Fly topology.
+Status: **proposed (backlog), external infra. Gated.** Hosts the **whole** genoscope
+app on a public HTTPS URL — the annotation webapp (raw-VCF `/upload` + the
+`annotate_vcf.sh` pipeline + the literature pipeline) **and** the MCP server
+(mcp.spec.md §15) — all behind authentication, so the owner can upload a genome to the
+box and query it from the hosted assistant UIs. Authentication is a hard prerequisite
+— [[public-mcp-auth]]; **do not expose the URL until that is in place and extended to
+cover `/upload` (§1).**
 
-The deployment's single auth responsibility: **leave `GENOSCOPE_REQUIRE_AUTH` at its
-default (require) — never set the bypass.** Because auth defaults to on
-([[public-mcp-auth]] §2), a deployment that configures nothing is already secure; the
-only way to ship an open genome is to *explicitly* set the bypass, which the deploy
-config must never do.
+**Decision recorded — annotate on Fly** (vs. pushing a pre-annotated `result.sqlite`).
+Rationale: a self-contained hosted instance — upload a VCF, get it annotated and
+queryable with no local toolchain. Accepted cost: ~28 GB of annotation reference data,
+a bigger always-on machine, and a file-upload + subprocess attack surface (mitigations
+in §4). This **reverses** the earlier MCP-only slim-surface plan.
 
 ## Motivation
 
-The server speaks Streamable HTTP but has no public HTTPS URL. The user wants to reach
-the genome from hosted assistant UIs, not just a local stdio client.
+The server speaks Streamable HTTP but has no public URL, and today annotating a genome
+needs a local checkout + the reference data. The user wants to do everything remotely:
+upload their VCF to Fly, have it annotated there, and query it from Claude/ChatGPT —
+without running anything locally.
 
 ## Scope
 
-- In: a slim public surface (MCP only, **not** the annotation webapp); Fly.io hosting
-  with read-only data on a volume; inbound hardening.
-- Out: exposing the annotation pipeline / `/upload` (500 MB uploads + subprocess) to
-  the internet; multi-user accounts; the external-API tools (still mcp.spec.md §17.A);
-  the auth implementation itself ([[public-mcp-auth]]).
+- In: the full `webapp.py` (UI + `/upload` + the annotate/literature pipelines +
+  downloads) **and** the mounted `/mcp`, on a public HTTPS URL, **all behind auth**;
+  the query corpus + the annotation reference data on a volume.
+- Out: multi-user accounts — still a **single owner** (the single-subject gate,
+  [[public-mcp-auth]] §2 step 3); the external-API MCP *tools* (still mcp.spec.md
+  §17.A). Note this is distinct from the annotation *pipeline*, which **does** make
+  outbound NCBI calls (§4) — runtime "local-data-only" holds for MCP queries, not for an
+  annotation job.
 
-## 1. Slim public surface — deploy the MCP server alone, over HTTP
+## 1. Surface — the full webapp, behind auth (reverses the slim plan)
 
-Two problems with shipping `webapp.py` as-is:
-- It exposes `/upload` (500 MB cap, runs the annotation subprocess) — must **not** be
-  public.
-- The standalone runner `python -m mcp_server` uses **stdio** (`__main__.py`), not HTTP.
+Deploy `uvicorn webapp:app` (not a slim `asgi.py`): the UI, `/upload` (202 + background
+job), the download routes, and the `/mcp` mount.
 
-**Build a dedicated ASGI entrypoint** (e.g. `mcp_server/asgi.py`) that serves *only*
-`mcp.streamable_http_app()` under uvicorn, chaining the session-manager lifespan
-exactly as `webapp.py` does (mcp.spec.md §15, `webapp.py:655-671`) — no upload route, no
-pipeline, no job registry. The §2 auth middleware ([[public-mcp-auth]]) wraps this app.
-The public app is then: `/.well-known/*` (auth discovery) + `/mcp`. Smaller image, far
-smaller attack surface.
+**Auth must cover `/upload` and the result/download routes — not just `/mcp`.** An
+unauthenticated `/upload` is arbitrary file upload feeding a shell pipeline on your box;
+the single-subject gate must mean only the owner can upload or read results. Two auth
+surfaces, because the clients differ:
 
-## 2. Data on Fly.io — volume, not image
+- **MCP clients** send an OAuth **bearer** token → the existing
+  `RequireAuthMiddleware` ([[public-mcp-auth]]) verifies it.
+- **The browser upload UI** can't put an `Authorization: Bearer` header on a normal
+  navigation, so bearer-only verification doesn't secure it. Resolve one of two ways
+  (**open decision**, §6):
+  - *(recommended)* a **browser OAuth login** against the self-hosted AS
+    ([[self-hosted-oauth-as]]) that sets a session cookie, reusing the same
+    single-subject allowlist — the UI works in a browser, MCP clients keep using bearer
+    tokens; or
+  - **CLI-only upload**: leave the HTML UI unexposed and upload via an authenticated
+    request (curl/script carrying the bearer token), so one mechanism covers everything.
 
-The MCP server reads (config.py):
+This browser-session path is **the main new auth work the deployment adds** on top of
+[[public-mcp-auth]] (which only gated `/mcp`). The gate must wrap the whole app except
+the auth-discovery (`/.well-known/*`) and any health endpoint.
 
-| Source | Path / env | Size | Needed publicly? |
+## 2. Data + tooling — volume and image both grow
+
+| Class | Examples | Size | On Fly |
 |---|---|---|---|
-| genome | `GENOME_DB` → `result.sqlite` | per-upload | yes (the genome) |
-| SNPedia | `SNPEDIA_DB` → `data/snpedia.db` | **1.1 GB** | yes |
-| PubMed mirror | `PUBMED_DB` → `data/pubmed.sqlite` | **4.8 GB** | yes |
-| rsID→PMID | `data/snpedia_rsid2pmid.sqlite` (+ litvar) | ~5 MB (+890 MB) | yes (snpedia map; litvar if used) |
-| fulltext manifest | `FULLTEXT_MANIFEST` → sibling of genome | small | optional |
-| liftover chain | `LIFTOVER_CHAIN` → `ref/hg38ToHg19.over.chain.gz` | small | optional |
+| Query corpus | `pubmed.sqlite`, `snpedia.db` (**built**: tiers + FTS), rsID→PMID maps | ~6 GB | volume (read-only) |
+| Annotation reference | dbSNP `GRCh37` VCF + `.tbi`, `GRCh37` FASTA + indexes | **~28 GB** | volume (read-only) |
+| Working dir | `uploads/<id>/` — genomes, per-upload `pubmed.sqlite`, full-text bundles | tens of GB | volume (**writable**) |
 
-It does **not** need the 27 GB `ref/` genome FASTA (annotation-only). Net public
-payload is ~6 GB of read-only SQLite + a small genome `result.sqlite`.
+- **Seed the *built* query DBs** (the `evidence_tier`/`retracted` columns +
+  `articles_fts`/`snpedia_fts`) — same point as before; a pre-build copy silently runs
+  in degradation mode ([[evidence-tier]], [[relevance-ranking]]).
+- **Seed the reference data** rather than letting `annotate_rsids.sh` trigger its
+  multi-hour ~25 GB auto-download on first run.
+- The **image** must now include the annotation toolchain (bcftools/tabix/samtools, the
+  `annotate_*.sh` scripts, the `rsid_to_pmid.py`/`pmid_metadata.py`/`pmc_fulltext.py`
+  literature scripts) — a much heavier image than the MCP-only plan.
+- Budget a **~64 GB+ volume**: ~34 GB static + headroom for uploads and the full-text
+  bundles (the `_make_tgz` path can produce tens of GB).
 
-**Seed the *built* databases.** The `pubmed.sqlite` / `snpedia.db` placed on the volume
-must be the post-build artifacts — with the `evidence_tier`/`retracted` columns
-([[evidence-tier]]) and the `articles_fts`/`snpedia_fts` indexes ([[relevance-ranking]]).
-Seeding a pre-build copy silently leaves the public server in degradation mode (no BM25
-ranking, no tiers, no retraction filter). Run `build_pubtypes.py` + `build_search_index.py`
-before (or while) seeding.
+## 3. Fly topology — bigger, always-on, single machine
 
-~6 GB is too large to bake into a container image. Put the SQLite files on a **Fly
-Volume** mounted read-only, and set `GENOME_DB`/`SNPEDIA_DB`/`PUBMED_DB`/… to paths
-under the mount. Seed the volume once (`fly volumes create` + `fly sftp` / one-off
-seeding machine), then the image stays small (just code + deps). Treat the data as
-immutable; rebuild + reseed when the PubMed mirror refreshes.
+- **Dockerfile**: `webapp/` + `mcp_server/` + the annotation/literature tooling; run
+  `uvicorn webapp:app --host 0.0.0.0 --port 8080`.
+- **Machine size**: annotation is CPU/RAM-heavy and **multi-hour**; size for a real
+  `bcftools` pass + the literature fetch — not the "one small machine" of the slim plan.
+- **Single machine, always on.** Two in-memory states force this: FastMCP's
+  streamable-HTTP session manager **and** the webapp's job registry (`_jobs`). Set
+  `min_machines_running = 1` and **no scale-to-zero** — a scale-down mid-annotation
+  would kill a running job. `uploads/` on the volume + `_recover_jobs_from_disk()` lets
+  the registry survive a restart.
+- Long jobs don't fight Fly request timeouts: `/upload` returns **202** and the pipeline
+  runs as a background subprocess (existing webapp design), so the HTTP request is
+  short-lived.
+- Fly's edge terminates **TLS**; `https://<app>.fly.dev` or a custom domain.
+- **Secrets** (`fly secrets`): for the self-hosted AS ([[self-hosted-oauth-as]]) —
+  `GENOSCOPE_AS_SIGNING_KEY`, `GENOSCOPE_AS_USERNAME`, `GENOSCOPE_AS_PASSWORD_HASH`,
+  `GENOSCOPE_AS_CLIENT_ID_ALLOWLIST`, and `GENOSCOPE_AS_ENABLED=1`; plus the
+  resource-server side (`GENOSCOPE_OAUTH_ISSUER`/`_JWKS_URL`/`_RESOURCE` pointed at our
+  own URL, `GENOSCOPE_ALLOWED_SUBJECTS`); and `NCBI_EMAIL`/`NCBI_API_KEY` for the
+  literature pipeline. **Never** set the `GENOSCOPE_REQUIRE_AUTH` bypass.
 
-## 3. Fly.io topology
+## 4. Security hardening (inbound, expanded for upload)
 
-- **Dockerfile**: Python base, install MCP deps (no FASTA/pipeline tooling), copy
-  `mcp_server/` + `asgi.py`, run `uvicorn mcp_server.asgi:app --host 0.0.0.0 --port 8080`.
-- **fly.toml**: one `[http_service]` on internal port 8080. Fly's edge terminates
-  **TLS** and forces HTTPS automatically (no Caddy/nginx needed) — public URL
-  `https://<app>.fly.dev` (or a custom domain with auto-cert).
-- **Statefulness caveat:** FastMCP's streamable-HTTP **session manager is in-memory**.
-  Run a **single machine** and set `min_machines_running = 1` (avoid scale-to-zero and
-  multi-machine load-balancing, which would split/drop sessions). Single-user load makes
-  one small machine ample; the ~6 GB volume just needs to be in the same region.
-- **Secrets** (`fly secrets`): the WorkOS API key / client id, AuthKit issuer, JWKS URL,
-  and the allowed-subject allowlist — all consumed by [[public-mcp-auth]]. Do **not**
-  set `GENOSCOPE_REQUIRE_AUTH` here (its default already requires auth; setting it is
-  only ever to *disable*, which the public deploy must never do).
+- **Auth covers `/upload`** (§1) — the load-bearing control; unauthenticated upload =
+  remote file → shell pipeline on your host.
+- **Resource bounds:** keep the 500 MB upload cap (`MAX_UPLOAD_BYTES`) and the job
+  timeout (`LIT_TIMEOUT`); add a **disk quota / retention policy** for `uploads/` (the
+  full-text bundles are large) so a few uploads can't fill the volume.
+- **Subprocess inputs:** the pipeline runs shell scripts over the uploaded file; now
+  that the input is remote, re-review `annotate_vcf.sh` and the step runner for path /
+  shell-injection on the filename/contents before exposing it.
+- **Outbound calls:** the literature pipeline calls **NCBI** (E-utilities, PMC) during a
+  job — revises the slim plan's "no runtime external calls" (true for MCP queries, not
+  for annotation). The `pmids` phase can resolve locally against the seeded
+  litvar/snpedia maps (no NCBI); `metadata`/`fulltext` hit NCBI.
+- Run uvicorn **non-root**; reference/corpus mounted **read-only**, `uploads/` writable;
+  **request logging on** (audit: subject + tool + rsIDs); **rate-limit/shield** (Fly
+  limits or Cloudflare). Per-MCP-call payload is already bounded by
+  [[response-size-limit]].
+- Re-check that `query_findings` content and `genome://literature/{pmid}` expose only
+  what a remote connector should see.
 
-## 4. Security hardening (mcp.spec.md §16, inbound edition)
+## 5. Build increments (assumes [[public-mcp-auth]] done)
 
-Mandatory before the URL is live:
-- **Auth is in place and default-on** ([[public-mcp-auth]]) — the load-bearing inbound
-  control. This spec just must not disable it.
-- **Turn on request logging** (off by default per §16) — an audit trail of who hit the
-  genome once it is public: subject + tool + rsIDs queried.
-- **Rate-limit / shield** — §16 notes the endpoint is DoS-able; put Fly's built-in
-  limits (or Cloudflare in front of a custom domain) on it. (Per-call payload is already
-  bounded by [[response-size-limit]].)
-- Run uvicorn as a **non-root** user; mount the data volume **read-only**; keep any
-  cache dir (§16 query history) off world-readable paths.
-- Re-check that `query_findings` (full `content`) and `genome://literature/{pmid}`
-  expose only what you want a remote connector to surface.
-
-## 5. Build increments (deploy — assumes [[public-mcp-auth]] done)
-
-1. `mcp_server/asgi.py` slim app (MCP only); confirm `/upload` is absent and `/mcp`
-   works locally under uvicorn, with the auth middleware wrapping it.
-2. Dockerfile + fly.toml; seed the volume with the **built** DBs; deploy single-machine.
-3. Add the `.fly.dev` URL as a custom connector in **Claude Code** first (lowest risk),
-   confirming the OAuth flow end-to-end.
-4. Add to **claude.ai web**, **ChatGPT** (Developer Mode), **Gemini CLI** — each
-   exercises the same OAuth path. Verify DeepSeek-as-model via an MCP host if wanted.
+1. **Extend auth to the whole app**: wrap `webapp:app` with the gate, add the browser
+   OAuth login (or document the CLI-upload path); prove `/upload` returns **401**
+   without auth and **403** for a non-allowlisted subject.
+2. **Dockerfile** with the annotation toolchain; **seed the volume** (built query DBs +
+   reference data); deploy a **single always-on** machine sized for annotation.
+3. **End-to-end on Fly**: upload a VCF → annotate → confirm `result.sqlite` lands in
+   `uploads/<id>/` on the volume and the MCP server (newest-upload resolution,
+   `config.genome_db_path()`) serves it; query it via `/mcp`.
+4. Add the URL as a connector — **Claude Code** first, then claude.ai web, ChatGPT
+   (Developer Mode), Gemini CLI.
 
 ## 6. Open decisions
 
-- Custom domain vs `.fly.dev` — custom domain lets you layer Cloudflare; `.fly.dev` is
-  zero-config TLS.
-- Whether to ship `litvar_rsid2pmid.sqlite` (890 MB) — include only if the tools
-  actually read it; otherwise drop it from the volume to shrink the payload (Rule 2).
-- Volume seeding mechanism (sftp vs one-off machine vs object-storage pull on boot).
+- **Browser OAuth session vs CLI-only upload** (§1) — the UX-vs-simplicity call for
+  authenticating the human upload.
+- **`uploads/` retention / volume size** — how many genomes + full-text bundles to keep.
+- **Seed reference data vs first-run auto-download** (~25 GB either way).
+- **Single-genome semantics:** `genome_db_path()` serves the *newest* upload, so a new
+  upload silently becomes the served genome — confirm that's wanted vs. pinning one.
 
 ## 7. Cost & footprint
 
-Fly.io: one small always-on machine + ~6 GB volume — low single-digit USD/month. No
-external API calls at runtime (still local-data-only; mcp.spec.md §1), so no per-query
-third-party cost. (IdP cost is in [[public-mcp-auth]].)
+A bigger always-on machine (annotation) + a **~64 GB+ volume** → above the MCP-only
+estimate; well into low-tens of USD/month depending on machine size. Annotation makes
+outbound NCBI calls (free, rate-limited). The auth server is self-hosted in-process
+([[self-hosted-oauth-as]]) — no IdP vendor cost.
