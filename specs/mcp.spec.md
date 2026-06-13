@@ -166,8 +166,9 @@ webapp's existing per-run output:
 `uploads/166a93774a2f47a884c04e449e92bf67/result.sqlite` (465 M; set this to the
 chosen run's `result.sqlite`). Full-text papers, if a future tool needs them,
 likewise stay where the pipeline wrote them: `uploads/<job_id>/fulltext/` (+
-`manifest.sqlite`). `prs_distributions.db` is absent (→ percentile `null`, but
-PRS is external/out-of-scope anyway — §17).
+`manifest.sqlite`). `data/prs.db` (PGS weights + topics + 1000G reference
+distributions) backs the local `polygenic_scores` tool ([[prs-scoring]]); a score with
+no built distribution returns percentile `null`.
 
 ### 7.2 Local sources mapped to session files
 
@@ -176,7 +177,7 @@ PRS is external/out-of-scope anyway — §17).
 | `genome_db` | `GENOME_DB` | the run's `uploads/<job_id>/result.sqlite` (referenced in place, not copied) | variants present; SNPedia `findings` computed live (§7.2) |
 | `snpedia_db` | `SNPEDIA_DB` | `data/snpedia.db` (from `snpedia_mirror.sql.gz`) | schema is `snpedia_pages/variants/genotypes/references`, **not** the doc's `snps(content,…)` — `query_findings` adapts |
 | `pubmed_db` | `PUBMED_DB` | `data/pubmed.sqlite` | metadata + abstracts — backs the local `search_literature` (§8) |
-| `prs_distributions` | `PRS_DISTRIBUTIONS_DB` | absent | out of scope (§17) |
+| `prs` | `PRS_DB` | `data/prs.db` (built by `build_prs_models.py` + `build_prs_distributions.py`) | PGS Catalog weights + topics + 1000G reference distributions — backs `polygenic_scores` ([[prs-scoring]]) |
 | `reports` | `REPORTS_DIR` | absent | out of scope (§17) |
 
 Connections: `?mode=ro` URI, `check_same_thread=False`, `row_factory=sqlite3.Row`,
@@ -321,6 +322,7 @@ caching/throttle/`httpx` scaffolding is still built so they drop in later.
 | 1 | `query_variant` | `result.sqlite` | none | ready (variants present) |
 | 2 | `query_findings` | `result.sqlite` × `snpedia.db` | none | live match + attribute extract (§7.2); also the by-id SNPedia page retrieval (was `search_snpedia`) |
 | 3 | `search_literature` | `data/pubmed.sqlite` | none | local — our downloaded PubMed metadata |
+| 4 | `polygenic_scores` | `result.sqlite` × `data/prs.db` | none | ranked PGS Catalog risk factors over the genome ([[prs-scoring]]); topic filter validated against `genome://prs/topics` |
 
 Implementation notes:
 
@@ -392,7 +394,9 @@ Implementation notes:
 ## 9. Resources (in scope)
 
 `genome://variants/{rsid}`, `genome://findings/{rsid}`,
-`genome://region/{chrom}/{start}/{end}`, `genome://literature/{pmid}` — all local.
+`genome://region/{chrom}/{start}/{end}`, `genome://literature/{pmid}`, and the fixed
+`genome://prs/topics` (the PGS trait-category vocabulary the `polygenic_scores` topic
+filter is validated against — [[prs-scoring]]) — all local.
 FastMCP resource functions return content (str/bytes); `region` runs **off the event
 loop** (§12). A second **build-aware** template
 `genome://region/{build}/{chrom}/{start}/{end}` lifts a GRCh38 window (both
@@ -530,7 +534,7 @@ design document §3.4–§3.10.
 | `get_gnomad_frequency` | population allele frequencies | gnomAD |
 | `pubmed_search` | live literature search | PubMed (NCBI) |
 | `pathway_lookup` | gene → pathways + user variants | Reactome + UniProt |
-| `polygenic_risk` | aggregate PRS for a trait | GWAS Catalog |
+| `polygenic_risk` | derive a PRS from raw associations at query time | GWAS Catalog |
 | `gene_interactions` | gene–gene functional network | STRING + Reactome |
 
 Each also needs the endpoint **spikes** (§18.4) before implementation; several of
@@ -539,13 +543,17 @@ gnomAD `variant(rsid:…)` arg + dataset enum; GWAS `findByEfoTrait` needing an 
 **ID**; Reactome `/data/` path + participant→gene). Note `pubmed_search` here is
 the *live PubMed* search; the **local** `search_literature` over our downloaded
 `data/pubmed.sqlite` is **in scope** (§8 #4) and covers offline literature needs.
+Likewise `polygenic_risk` here is the *external, query-time GWAS-Catalog derivation*;
+the **local** `polygenic_scores` over prebuilt PGS Catalog weights (`data/prs.db`) is
+now **in scope** (§8 #4, [[prs-scoring]]) and covers offline PRS needs.
 
 ### B. Features lacking local data
 
 - **SNPedia allele-match reports** (`genome://report/{rsid}`) — no `*.md` reports
   in our data → `not_found`.
-- **PRS percentile** — no `prs_distributions` DB (and `polygenic_risk` is external
-  anyway); percentile would be `null` regardless.
+- ~~**PRS percentile**~~ — **now in scope** ([[prs-scoring]]): `build_prs_distributions.py`
+  builds `prs_distributions` offline from a public 1000G panel, so `polygenic_scores`
+  returns a percentile (still `null` for a score with no built distribution).
 - **ClinVar submitter-level detail / ClinGen actionability** — external + data we
   don't mirror.
 - **Pathway / interaction cross-referencing of user findings** — the findings side
@@ -554,7 +562,9 @@ the *live PubMed* search; the **local** `search_literature` over our downloaded
 ### C. Always out (design doc)
 
 Writes; auth / multi-user; VCF ingestion or re-analysis; clinical decision support
-(informational only — not a medical device); PRS distribution generation.
+(informational only — not a medical device); **query-time / per-user** PRS distribution
+generation (the offline `build_prs_distributions.py` panel build is a static artifact and
+is **in scope** — [[prs-scoring]] narrows this exclusion to query-time generation).
 
 ## 18. Open decisions / pre-implementation spikes
 
@@ -611,7 +621,8 @@ All build-gating decisions are resolved. **v1 is implemented** (`mcp_server/`,
    track; LD-block map) the pipeline doesn't yet emit — absent it, behaviour is
    unchanged.
 
-Everything in §17 (external tools, report resource, PRS percentile) is **out of
-v1**. Strand handling (StabilizedOrientation) and gene resolution (dbSNP GENEINFO)
-are implemented (§7.2). Remaining non-blocking improvement: optional **full-text
+Most of §17 (external tools, report resource) stays **out of v1**; the local PRS path
+(`polygenic_scores` + percentile from a 1000G-built distribution) shipped post-v1
+([[prs-scoring]]). Strand handling (StabilizedOrientation) and gene resolution (dbSNP
+GENEINFO) are implemented (§7.2). Remaining non-blocking improvement: optional **full-text
 retrieval** in `search_literature` (the OA XML under `uploads/<job>/fulltext/`).

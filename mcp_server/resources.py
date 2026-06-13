@@ -111,6 +111,45 @@ def _region(chrom, start, end, build="GRCh37") -> dict:
         config.max_response_chars())
 
 
+@mcp.resource("genome://prs/topics")
+async def prs_topics_resource() -> str:
+    """The polygenic-score topic vocabulary ([[prs-scoring]]) — the PGS Catalog
+    `trait_category` labels present in this server's ingested scores. Each entry:
+    `topic`, `score_count` (distinct scores under it), `example_traits`, most scores
+    first. **Pass only these values to `polygenic_scores(topics=…)`** — unknown topics
+    are rejected. Empty `{total:0, topics:[]}` when no PRS source is built."""
+    return json.dumps(await _emit_resource("genome://prs/topics", {}, _prs_topics))
+
+
+def _prs_topics() -> dict:
+    """PGS trait_category labels with distinct-score counts + example traits, most
+    scores first. Capped to the response budget (never a silent cut)."""
+    try:
+        with closing(config.connect_ro("prs")) as prs:
+            if not tools._has_table(prs, "prs_score_topics"):
+                return {"total": 0, "topics": [],
+                        "note": "no PRS source built (run build_prs_models.py)"}
+            rows = prs.execute(
+                "SELECT topic, count(DISTINCT score_id) AS score_count "
+                "FROM prs_score_topics GROUP BY topic "
+                "ORDER BY score_count DESC, topic").fetchall()
+            topics = []
+            for r in rows:
+                ex = prs.execute(
+                    "SELECT DISTINCT s.trait_reported FROM prs_score_topics t "
+                    "JOIN prs_scores s ON s.score_id=t.score_id "
+                    "WHERE t.topic=? AND s.trait_reported IS NOT NULL "
+                    "ORDER BY s.trait_reported LIMIT 5", (r["topic"],)).fetchall()
+                topics.append({"topic": r["topic"], "score_count": r["score_count"],
+                               "example_traits": [e["trait_reported"] for e in ex]})
+    except GenoscopeError as ex:
+        return error_payload(ex)
+    return _cap_list(
+        {"total": len(topics), "topics": topics}, "topics", config.max_response_chars(),
+        "response capped at {budget} chars: returned the {k} most common of {n} PRS "
+        "topics; raise GENOSCOPE_MAX_RESPONSE_CHARS for the full list")
+
+
 def _mesh_vocabulary() -> dict:
     """All MeSH descriptors in the pubmed corpus with document frequency + UI, most
     frequent first. Capped to the response budget (most-frequent kept) — never a

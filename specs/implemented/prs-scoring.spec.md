@@ -1,11 +1,13 @@
 # Spec: Polygenic (PRS) scoring
 
-Status: **proposed — v3 design sketch.** Source: `improvements.spec.md` B, superseding
-the v2 single-trait sketch. Larger than the A-fixes; relates to the §17 deferral
-below. New build step + a new local data source + one tool + one resource; reuses the
-existing position-join + strand machinery (`_gt_alleles` + the `_COMP` complement and
-the `snpedia_loci` position-join in `_query_findings`; effect-allele *dosage* needs a
-new directional helper — see Design step 2).
+Status: **implemented.** Source: `improvements.spec.md` B, superseding the v2
+single-trait sketch. Ships `build_prs_models.py` + `build_prs_distributions.py`, the
+`prs` data source (`mcp_server/config.py`), `RiskFactor`/`PrsOut` (`schemas.py`), the
+`polygenic_scores` tool + directional dosage helper (`tools.py`), the
+`genome://prs/topics` resource (`resources.py`), a server-instructions line (`app.py`),
+and `tests/test_prs.py`. Reuses the existing position-join + strand machinery
+(`_gt_alleles` + the `_COMP` complement and the `snpedia_loci` position-join in
+`_query_findings`); effect-allele *dosage* uses a new directional helper (Design step 2).
 
 ## Motivation
 

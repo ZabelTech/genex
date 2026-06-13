@@ -245,3 +245,34 @@ class LiteratureOut(Capped):
     # In-band nudge on a zero-result query: reformulate a lay term to formal MeSH
     # vocabulary and retry (see mesh-entry-expansion.spec).
     suggestion: str | None = None
+
+
+# ─── polygenic_scores ([[prs-scoring]]) ─────────────────────────────────────
+class RiskFactor(BaseModel):
+    """One published PGS Catalog score evaluated against this genome. `raw_score` is
+    `Σ wᵢ·dosageᵢ` over the model's variants (OR/HR weights summed in log space); missing
+    variants are mean-imputed at `2·effect_allele_freq`, not dropped, so the score spans
+    the full mapped variant set and is comparable to the panel distribution. `coverage`
+    = variants_used / variants_total (the published variants_number) — the honest
+    reliability signal. `percentile` is the standing within `reference_population`'s 1000G
+    distribution, or null when no distribution is present (`no_reference_distribution`)."""
+    score_id: str
+    trait_reported: str | None = None
+    trait_efo: str | None = None
+    topics: list[str] = []
+    weight_type: str | None = None
+    raw_score: float
+    variants_used: int          # observed (genuinely called), not imputed
+    variants_mapped: int        # rows ingested into prs_models for this score
+    variants_total: int         # the published variants_number (coverage denominator)
+    coverage: float
+    percentile: float | None = None
+    reference_population: str | None = None
+    ancestry_flag: str | None = None   # "reference_population_mismatch" when applicable
+    caveats: list[str] = []            # "low_coverage", "no_reference_distribution", ...
+
+
+class PrsOut(Capped):
+    LIST_FIELD: ClassVar[str | None] = "factors"  # response-size-limit spec
+    total_matches: int
+    factors: list[RiskFactor]

@@ -6,6 +6,7 @@ success model, so FastMCP emits outputSchema + structuredContent (spec §6)."""
 from __future__ import annotations
 
 import asyncio
+import bisect
 import functools
 import json
 import math
@@ -19,7 +20,7 @@ from . import config, usage
 from .app import mcp
 from .errors import GenoscopeError, NotFound
 from .schemas import (AncestryOut, Article, Capped, ErrorOut, Finding, FindingsOut,
-                      LiteratureOut, VariantOut, VariantsOut)
+                      LiteratureOut, PrsOut, RiskFactor, VariantOut, VariantsOut)
 
 _RSID = re.compile(r"(?:rs)?(\d+)$", re.IGNORECASE)
 
@@ -1436,3 +1437,216 @@ def _search_literature_fts(pm, query, max_results, offset, include_abstract,
     return LiteratureOut(query=_qdisplay(query), total_matches=total,
                          returned=len(arts), articles=arts,
                          retracted_excluded=retracted_excluded)
+
+
+# ─── polygenic_scores ([[prs-scoring]]) ──────────────────────────────────────
+# Ordering keys end in score_id so each is total/stable -> offset pagination is safe.
+_PRS_ORDER = {
+    # interpretable block first (has a percentile), most-elevated risk first; then the
+    # percentile=null scores by coverage desc; score_id the final tiebreaker.
+    "percentile_then_coverage": lambda f: (
+        f.percentile is None, -(f.percentile or 0.0), -(f.coverage or 0.0), f.score_id),
+    "coverage_desc": lambda f: (-(f.coverage or 0.0), f.score_id),
+    "trait": lambda f: ((f.trait_efo or ""), f.score_id),
+}
+_PRS_LOW_COVERAGE = 0.95  # clears min_coverage but still incomplete -> low_coverage caveat
+
+
+def _effect_dosage(alleles, effect, other):
+    """Copies (0/1/2) of `effect` in the user's called `alleles`, strand-aware. Returns
+    (dosage, palindromic); dosage is None when the call is incompatible with this SNP
+    (caller mean-imputes). Palindromic A/T,C/G SNPs can't be strand-resolved by
+    complement, so they're scored on the reported strand and flagged — not silently
+    mis-dosed. This is a directional per-allele COUNT, distinct from `_alleles_match`'s
+    unordered-pair equality."""
+    e, o = (effect or "").upper(), (other or "").upper()
+    palindromic = e in _COMP and o in _COMP and _COMP[e] == o
+    ua = [x.upper() for x in alleles]
+    if all(x in (e, o) for x in ua):
+        return ua.count(e), palindromic
+    ce, co = _COMP.get(e), _COMP.get(o)
+    if ce and co and not palindromic and all(x in (ce, co) for x in ua):
+        return ua.count(ce), palindromic            # opposite strand
+    return None, palindromic
+
+
+def _prs_percentile(raw, lattice) -> float:
+    """Percentile (0..100) of `raw` against a sorted `lattice` of reference raw scores."""
+    n = len(lattice)
+    if n == 0:
+        return 0.0
+    return round(100.0 * bisect.bisect_right(lattice, raw) / n, 1)
+
+
+def _prs_candidates(prs, topics, score_id, trait):
+    """The prs_scores rows under the filters (topic membership / score_id / trait_efo)."""
+    where, params = [], []
+    if score_id:
+        where.append("s.score_id=?"); params.append(score_id)
+    if trait:  # match one of the comma-joined EFO ids, not the free-text label
+        where.append("(',' || s.trait_efo || ',') LIKE ?"); params.append(f"%,{trait},%")
+    sql = "SELECT s.* FROM prs_scores s"
+    if topics:
+        ph = ",".join("?" * len(topics))
+        sql += (" JOIN (SELECT DISTINCT score_id FROM prs_score_topics "
+                f"WHERE topic IN ({ph})) t ON t.score_id=s.score_id")
+        params = list(topics) + params
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    return prs.execute(sql, params).fetchall()
+
+
+def _by_score(prs, sids, sql_tmpl):
+    """Run `sql_tmpl` (a single {ph} placeholder for an IN list) over sids in chunks."""
+    for i in range(0, len(sids), 900):
+        chunk = sids[i:i + 900]
+        ph = ",".join("?" * len(chunk))
+        yield from prs.execute(sql_tmpl.format(ph=ph), chunk)
+
+
+def _polygenic_scores(topics, score_id, trait, min_coverage, population,
+                      order_by, limit, offset) -> PrsOut:
+    with closing(config.connect_ro("prs")) as prs:
+        valid = {r["topic"] for r in prs.execute(
+            "SELECT DISTINCT topic FROM prs_score_topics")}
+        if topics:
+            bad = [t for t in topics if t not in valid]
+            if bad:
+                raise GenoscopeError(
+                    f"unknown topic(s): {bad}", entity="topics",
+                    suggestion=("read the genome://prs/topics resource and pass only "
+                                f"its values; valid topics: {sorted(valid)}"))
+        scores = _prs_candidates(prs, topics, score_id, trait)
+        if not scores:
+            return PrsOut(total_matches=0, factors=[])
+        sids = [r["score_id"] for r in scores]
+        topic_map: dict[str, list[str]] = {}
+        for r in _by_score(prs, sids, "SELECT score_id,topic FROM prs_score_topics "
+                                       "WHERE score_id IN ({ph})"):
+            topic_map.setdefault(r["score_id"], []).append(r["topic"])
+        models: dict[str, list] = {}
+        positions = set()
+        for r in _by_score(prs, sids,
+                           "SELECT score_id,chrom,pos,effect_allele,other_allele,weight,"
+                           "effect_allele_freq FROM prs_models WHERE score_id IN ({ph})"):
+            models.setdefault(r["score_id"], []).append(r)
+            positions.add((str(r["chrom"]), int(r["pos"])))
+        dists: dict[str, dict] = {}
+        for r in _by_score(prs, sids,
+                           "SELECT score_id,reference_population,stats_json,n "
+                           "FROM prs_distributions WHERE score_id IN ({ph})"):
+            try:
+                lat = json.loads(r["stats_json"])
+            except (TypeError, json.JSONDecodeError):
+                lat = []
+            dists.setdefault(r["score_id"], {})[r["reference_population"]] = (lat, r["n"])
+
+    # Genome variants at every model position — one bulk position-join, then aggregate
+    # per score (not a query per score). The no-filter call is the hot path.
+    by_pos: dict = {}
+    with closing(config.connect_ro("genome")) as gn:
+        by_chrom: dict = {}
+        for c, p in positions:
+            by_chrom.setdefault(c, []).append(p)
+        for c, ps in by_chrom.items():
+            for i in range(0, len(ps), 900):
+                chunk = ps[i:i + 900]
+                ph = ",".join("?" * len(chunk))
+                for v in gn.execute(f"SELECT chrom,pos,ref,alt,gt FROM variants "
+                                    f"WHERE chrom=? AND pos IN ({ph})", [c, *chunk]):
+                    by_pos.setdefault((str(v["chrom"]), int(v["pos"])), []).append(v)
+
+    factors = []
+    for s in scores:
+        sid = s["score_id"]
+        wtype = s["weight_type"]
+        raw = 0.0
+        used = 0
+        palindromic = False
+        mv = models.get(sid, [])
+        for m in mv:
+            w = m["weight"]
+            if wtype in ("OR", "HR"):  # per-allele ratio -> log space
+                try:
+                    w = math.log(w)
+                except (ValueError, TypeError):
+                    continue
+            dosage = None
+            for v in by_pos.get((str(m["chrom"]), int(m["pos"])), []):
+                al = _gt_alleles(v["gt"], v["ref"], v["alt"])
+                if al and len(al) == 2:
+                    d, pal = _effect_dosage(al, m["effect_allele"], m["other_allele"])
+                    if d is not None:
+                        dosage, palindromic = d, palindromic or pal
+                        break
+            if dosage is not None:
+                used += 1
+            else:  # mean-impute, never silently 0 (coverage still reports it)
+                dosage = 2.0 * (m["effect_allele_freq"] or 0.0)
+            raw += w * dosage
+        mapped = len(mv)
+        total = s["variants_number"] or mapped or 1
+        coverage = used / total if total else 0.0
+        if coverage < min_coverage:
+            continue  # too sparse for even an imputed score to be trustworthy
+        pct = ref_pop = ancestry_flag = None
+        caveats: list[str] = []
+        sd = dists.get(sid, {})
+        if sd:
+            if population and population in sd:
+                ref_pop = population
+            else:
+                ref_pop = max(sd, key=lambda p: sd[p][1] or 0)  # most-populated panel
+                if population:
+                    ancestry_flag = "reference_population_mismatch"
+            pct = _prs_percentile(raw, sd[ref_pop][0])
+        else:
+            caveats.append("no_reference_distribution")
+        if coverage < _PRS_LOW_COVERAGE:
+            caveats.append("low_coverage")
+        if palindromic:
+            caveats.append("palindromic")
+        factors.append(RiskFactor(
+            score_id=sid, trait_reported=s["trait_reported"], trait_efo=s["trait_efo"],
+            topics=sorted(topic_map.get(sid, [])), weight_type=wtype,
+            raw_score=round(raw, 6), variants_used=used, variants_mapped=mapped,
+            variants_total=total, coverage=round(coverage, 4), percentile=pct,
+            reference_population=ref_pop, ancestry_flag=ancestry_flag, caveats=caveats))
+
+    factors.sort(key=_PRS_ORDER[order_by])
+    return PrsOut(total_matches=len(factors), factors=factors[offset:offset + limit])
+
+
+@mcp.tool()
+@tool_guard
+async def polygenic_scores(topics: list[str] | str | None = None,
+                           score_id: str | None = None, trait: str | None = None,
+                           min_coverage: float = 0.9, population: str | None = None,
+                           order_by: str = "percentile_then_coverage",
+                           limit: int = 25, offset: int = 0) -> PrsOut | ErrorOut:
+    """Rank this genome against published **PGS Catalog** polygenic scores — an ordered
+    list of evaluated **risk factors**, one `RiskFactor` per score (raw_score, coverage,
+    and a percentile vs a 1000 Genomes reference when available). `raw_score` is
+    `Σ wᵢ·dosageᵢ` over the score's variants (OR/HR weights summed in log space); a
+    variant the genome doesn't call is **mean-imputed** at `2·effect_allele_freq`, not
+    dropped, so `coverage = variants_used/variants_total` is a separate reliability signal
+    (`variants_total` = the published variant count). Scores below `min_coverage`
+    (default 0.9) are dropped; those still incomplete carry a `low_coverage` caveat.
+    **`topics`** filters by trait category (membership — a score under any matching
+    category is kept). **Pass only topics from the `genome://prs/topics` resource;
+    unknown topics are rejected** with the valid set. `score_id` selects one score;
+    `trait` matches an EFO id (`trait_efo`). `population` (a superpopulation EUR/EAS/AFR/
+    SAS/AMR — from `infer_ancestry`) picks the reference distribution and flags an
+    ancestry mismatch. `order_by` ∈ {percentile_then_coverage (default — interpretable
+    scores first, then by coverage), coverage_desc, trait}; page with `limit` (≤100) +
+    `offset`; `total_matches` is the full count. Percentiles are relative to the
+    reference panel, **not** a clinical diagnosis — informational only."""
+    if order_by not in _PRS_ORDER:
+        raise GenoscopeError(f"invalid order_by; choose one of {list(_PRS_ORDER)}")
+    if isinstance(topics, str):
+        topics = [topics]
+    limit = max(1, min(int(limit), 100))
+    offset = max(0, int(offset))
+    return await asyncio.to_thread(
+        _polygenic_scores, topics, score_id, trait, float(min_coverage), population,
+        order_by, limit, offset)

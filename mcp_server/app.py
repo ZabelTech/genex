@@ -28,8 +28,11 @@ INSTRUCTIONS = (
     "findings that share a clump_id (they are correlated; use clump=True). The "
     "literature/findings keyword search indexes FORMAL biomedical (MeSH) vocabulary: "
     "if a lay term returns nothing, reformulate to the clinical name ('heart attack' "
-    "-> 'myocardial infarction') and retry (the genome://mesh resource lists it). This "
-    "is informational, not medical advice."
+    "-> 'myocardial infarction') and retry (the genome://mesh resource lists it). To "
+    "rank polygenic risk factors, call polygenic_scores; filter by topic ONLY with "
+    "values from the genome://prs/topics resource (unknown topics are rejected), and "
+    "treat a PRS percentile as relative to a reference panel, not a diagnosis. This is "
+    "informational, not medical advice."
 )
 
 def _subject_line() -> str:

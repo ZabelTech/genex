@@ -53,6 +53,13 @@ def snpedia_db_path() -> str:
     return os.environ.get("SNPEDIA_DB") or str(SCRIPT_DIR / "data" / "snpedia.db")
 
 
+def prs_db_path() -> str:
+    """The PRS source the polygenic_scores tool reads ([[prs-scoring]]) — published PGS
+    Catalog weights + topics + reference distributions, built by build_prs_models.py /
+    build_prs_distributions.py. $PRS_DB, else data/prs.db. Optional (NotFound when absent)."""
+    return os.environ.get("PRS_DB") or str(SCRIPT_DIR / "data" / "prs.db")
+
+
 def pubmed_db_path() -> str:
     """The PubMed corpus search_literature reads. It is genome-specific — built per
     upload, holding only papers cited for that genome's rsIDs. Resolution order:
@@ -231,8 +238,10 @@ def usage_log_path() -> str | None:
     return v
 
 
-_RESOLVE = {"genome": genome_db_path, "snpedia": snpedia_db_path, "pubmed": pubmed_db_path}
-_ENV = {"genome": "GENOME_DB", "snpedia": "SNPEDIA_DB", "pubmed": "PUBMED_DB"}
+_RESOLVE = {"genome": genome_db_path, "snpedia": snpedia_db_path,
+            "pubmed": pubmed_db_path, "prs": prs_db_path}
+_ENV = {"genome": "GENOME_DB", "snpedia": "SNPEDIA_DB", "pubmed": "PUBMED_DB",
+        "prs": "PRS_DB"}
 
 
 def connect_ro(label: str) -> sqlite3.Connection:
