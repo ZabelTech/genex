@@ -508,7 +508,9 @@ validated first with a one-tool vertical slice (increment 3, §19).
   encrypted FS), never world-readable `/tmp`.
 - **Path traversal** on `report/{rsid}` is closed by the `^rs\d+$` check (§9).
 - **No egress enforcement** at runtime — pin allowed hosts at deployment.
-- No request logging by default.
+- **Usage logging is on by default** and records tool calls with their argument
+  values ([[usage-logging]]) — acceptable because this is a single-user server the
+  operator controls. Disable it with a falsey `GENOSCOPE_USAGE_LOG`.
 
 ## 17. Out of scope (v1)
 
