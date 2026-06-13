@@ -71,6 +71,42 @@ def test_routing_by_content():
             shutil.rmtree(webapp.UPLOADS / job_id, ignore_errors=True)
 
 
+def test_upload_captures_demographics():
+    """Optional name/sex/age are validated and stored on the job (-> genome meta)."""
+    client = TestClient(webapp.app)
+    orig_run = webapp.run_job
+    webapp.run_job = lambda *a, **k: None
+    created = []
+    try:
+        r = client.post(
+            "/upload",
+            data={"name": "Ada Lovelace", "sex": "Female", "age": "36"},
+            files={"file": ("s.vcf", VCF, "application/octet-stream")})
+        assert r.status_code == 202, r.text
+        job_id = r.json()["job_id"]; created.append(job_id)
+        j = webapp._get(job_id)
+        assert j["subject_name"] == "Ada Lovelace", j
+        assert j["subject_sex"] == "female", j      # normalized to lowercase
+        assert j["subject_age"] == "36", j
+
+        # invalid values are rejected (400), not silently dropped
+        for bad in ({"sex": "dog"}, {"age": "200"}, {"age": "x"}):
+            rr = client.post("/upload", data=bad,
+                             files={"file": ("s.vcf", VCF, "application/octet-stream")})
+            assert rr.status_code == 400, (bad, rr.status_code)
+
+        # omitting them all still works (back-compat) and records nothing
+        r2 = client.post("/upload",
+                         files={"file": ("s.vcf", VCF, "application/octet-stream")})
+        assert r2.status_code == 202
+        jid2 = r2.json()["job_id"]; created.append(jid2)
+        assert "subject_name" not in webapp._get(jid2)
+    finally:
+        webapp.run_job = orig_run
+        for jid in created:
+            shutil.rmtree(webapp.UPLOADS / jid, ignore_errors=True)
+
+
 def test_empty_upload_rejected():
     client = TestClient(webapp.app)
     orig_run = webapp.run_job

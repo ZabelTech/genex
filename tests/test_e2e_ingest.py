@@ -225,10 +225,13 @@ class E2EIngestTests(unittest.TestCase):
             f"annotate_vcf.sh failed (rc={res.returncode}):\n{res.stdout}\n{res.stderr}")
         cls.annotate_log = res.stdout
 
-        # (3) real parse_to_sqlite over the freshly annotated VCF -> result.sqlite
+        # (3) real parse_to_sqlite over the freshly annotated VCF -> result.sqlite,
+        # carrying the subject demographics captured at upload (-> the MCP description)
         cls.genome = cls.job / "result.sqlite"
         cls.total, cls.with_rsid = webapp.parse_to_sqlite(
-            annotated, cls.genome, meta={"source": "e2e-test"})
+            annotated, cls.genome, meta={
+                "source": "e2e-test", "subject_name": "Ada Lovelace",
+                "subject_sex": "female", "subject_age": "36"})
 
         # static reference data (snpedia.db) + the local rsid->PMID index
         cls.snpedia = cls.tmp / "snpedia.db"; _build_snpedia(cls.snpedia)
@@ -363,6 +366,19 @@ class E2EIngestTests(unittest.TestCase):
         self.assertIsInstance(r, LiteratureOut)
         self.assertEqual(r.articles[0].pmid, "1003")
         self.assertIn("folate", (r.articles[0].title or "").lower())
+
+    def test_demographics_in_mcp_description(self):
+        # The subject captured at upload flows to the genome meta, then into the MCP
+        # server's initialize-time `instructions` (the description) right away.
+        import mcp_server.config as config
+        from mcp_server.app import mcp
+        self.assertEqual(
+            config.genome_demographics(),
+            {"name": "Ada Lovelace", "sex": "female", "age": "36"})
+        instructions = mcp._mcp_server.create_initialization_options().instructions
+        self.assertIn("Ada Lovelace", instructions)
+        self.assertIn("female", instructions)
+        self.assertIn("age 36", instructions)
 
 
 if __name__ == "__main__":

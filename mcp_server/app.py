@@ -29,6 +29,22 @@ INSTRUCTIONS = (
     "informational, not medical advice."
 )
 
+def _subject_line() -> str:
+    """A one-sentence description of whose genome this is, from the demographics
+    captured at upload (config.genome_demographics). Empty when none are recorded."""
+    d = config.genome_demographics()
+    if not d:
+        return ""
+    attrs = []
+    if d.get("sex"):
+        attrs.append(d["sex"])
+    if d.get("age"):
+        attrs.append(f"age {d['age']}")
+    who = d.get("name") or "the subject"
+    return (f" The genome under analysis belongs to {who}"
+            + (f" ({', '.join(attrs)})" if attrs else "") + ".")
+
+
 # DNS-rebinding protection (the SDK default for a 127.0.0.1 bind allows only
 # localhost Hosts -> a public/tunnel Host gets 421). Trust localhost + the configured
 # public host (public-mcp-deploy.spec.md); resolved at import from the env.
@@ -51,9 +67,16 @@ _create_init_options = mcp._mcp_server.create_initialization_options
 
 def _create_init_options_list_changed(notification_options=None,
                                       experimental_capabilities=None):
-    return _create_init_options(
+    opts = _create_init_options(
         notification_options or NotificationOptions(tools_changed=True),
         experimental_capabilities)
+    # Fold the subject demographics into the description at initialize time (computed
+    # per connection, so a freshly uploaded genome is reflected without a restart).
+    try:
+        opts.instructions = INSTRUCTIONS + _subject_line()
+    except Exception:  # noqa: BLE001 — never let the description break initialize
+        pass
+    return opts
 
 
 mcp._mcp_server.create_initialization_options = _create_init_options_list_changed

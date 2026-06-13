@@ -27,7 +27,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, UploadFile
+from fastapi import FastAPI, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
 from starlette.requests import Request
@@ -607,13 +607,19 @@ def run_job(job_id: str, input_path: Path) -> None:
         log(f"Parsing {final.name} -> result.sqlite ...")
         _enter_phase(job_id, "build_db")
         _set(job_id, parsed_variants=0)
+        job = _get(job_id) or {}
         meta = {
-            "source_filename": (_get(job_id) or {}).get("source_filename", ""),
+            "source_filename": job.get("source_filename", ""),
             "build": build,
             "chr_style": style,
             "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "pipeline_exit_code": str(rc),
         }
+        # Subject demographics captured at upload (optional) -> result.sqlite meta,
+        # where the MCP server reads them for its description (config.genome_demographics).
+        for k in ("subject_name", "subject_sex", "subject_age"):
+            if job.get(k):
+                meta[k] = job[k]
         total, with_rsid = parse_to_sqlite(
             final, _result_db(job_dir), meta,
             progress_cb=lambda n: _set(job_id, parsed_variants=n))
@@ -799,10 +805,39 @@ def health():
     return {"ok": True, "dbsnp_ready": dbsnp_ready("GRCh37", "chr")}
 
 
+def _clean_demographics(name: str | None, sex: str | None,
+                        age: str | None) -> dict:
+    """Validate the optional subject fields from the upload form into
+    meta keys (subject_name/subject_sex/subject_age). Each is optional; an
+    invalid value is a 400 (never silently dropped). Returns only the keys given."""
+    demo: dict[str, str] = {}
+    nm = (name or "").strip()
+    if nm:
+        if len(nm) > 100:
+            raise HTTPException(400, "name too long (max 100 characters)")
+        demo["subject_name"] = nm
+    sx = (sex or "").strip().lower()
+    if sx:
+        if sx not in {"male", "female", "other"}:
+            raise HTTPException(400, "sex must be one of: male, female, other")
+        demo["subject_sex"] = sx
+    ag = (age or "").strip()
+    if ag:
+        if not ag.isdigit() or not (0 <= int(ag) <= 120):
+            raise HTTPException(400, "age must be a whole number between 0 and 120")
+        demo["subject_age"] = str(int(ag))
+    return demo
+
+
 @app.post("/upload", status_code=202)
-async def upload(file: UploadFile):
+async def upload(file: UploadFile,
+                 name: str | None = Form(None),
+                 sex: str | None = Form(None),
+                 age: str | None = Form(None)):
     if not file or not file.filename:
         raise HTTPException(400, "no file provided")
+    # Validate the optional subject fields before creating any job state.
+    demographics = _clean_demographics(name, sex, age)
 
     job_id = uuid.uuid4().hex
     job_dir = _job_dir(job_id)
@@ -834,7 +869,7 @@ async def upload(file: UploadFile):
         raise
 
     _set(job_id, state="queued", message="queued",
-         source_filename=file.filename)
+         source_filename=file.filename, **demographics)
     _executor.submit(run_job, job_id, input_path)
     return {"job_id": job_id}
 
