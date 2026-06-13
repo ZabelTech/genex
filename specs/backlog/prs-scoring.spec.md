@@ -59,9 +59,9 @@ and logged — we never guess the scale.
 
 ## Design
 
-1. **Ingest published score files (build time).** `build_prs_models.py` downloads PGS
-   Catalog **GRCh37-harmonised** scoring files + per-score metadata into a new
-   `data/prs.db`:
+1. **Ingest published score files (build time).** `build_prs_models.py` ingests PGS
+   Catalog **GRCh37-harmonised** scoring files + per-score metadata (downloaded
+   out-of-band — see "Production DB build") into a new `data/prs.db`:
 
    ```sql
    CREATE TABLE prs_scores (
@@ -238,12 +238,67 @@ topic, first read `genome://prs/topics` and pass only those values.*
   always-out exclusion covers only *query-time/per-user* distribution generation — the
   offline `build_prs_distributions.py` panel build is now in scope (see Design step 5).
 
+## Production DB build (`data/prs.db`)
+
+Both builders follow the repo's existing build-script conventions (cf.
+`build_snpedia_db.py`): **stdlib + `sqlite3` only**, a `main(argv)` parsed with
+`argparse`, `PRAGMA journal_mode=OFF` / `synchronous=OFF` for bulk load, idempotent via a
+`--force` flag (else skip when the output exists), schema applied with `executescript`
+(`DROP TABLE IF EXISTS` + `CREATE TABLE`), and indexes built after the inserts. Heavy
+source data is **downloaded out-of-band** and the script ingests a **local path** — same
+as snpedia's dump (`--dump`) — so the build is reproducible offline and the egress-locked
+CI never fetches at build time.
+
+**Single source of truth for the schema (fixture parity — the explicit ask).** The
+`CREATE TABLE` DDL for all four tables lives in **one** module-level constant
+`SCHEMA` in `build_prs_models.py`; the test-fixture builder **imports and runs that same
+constant** instead of hand-rolling its own `CREATE TABLE`s, so a fixture can never drift
+from the production shape. (The snpedia tests currently duplicate DDL by hand — exactly
+the drift this avoids; centralised here deliberately, flagged not silently forked —
+Rule 6.)
+
+### `build_prs_models.py` → `prs_scores`, `prs_score_topics`, `prs_models`
+
+- **Inputs (local):** a directory of PGS Catalog **GRCh37-harmonised** scoring files
+  (`PGS*_hmPOS_GRCh37.txt.gz`) + per-score metadata (PGS Catalog bulk metadata / REST
+  `trait_category`), fetched out-of-band from the PGS Catalog FTP/REST. A companion fetch
+  helper (or a documented `curl`/`wget` recipe) downloads them; the build reads the local
+  dir via `--scores-dir`.
+- **Per file:** parse the `#`-prefixed header (`genome_build`, `variants_number`,
+  `weight_type`, `trait_reported`, `trait_efo`) → one `prs_scores` row; map each
+  `trait_efo` to its PGS `trait_category` → `prs_score_topics` rows (many-to-many). Parse
+  the body columns (`hm_chr`, `hm_pos`, `effect_allele`, `other_allele`, `effect_weight`,
+  `allelefrequency_effect`) → `prs_models` rows. Drop body rows whose harmonisation code
+  is an `hm_match_*` failure; **skip whole scores** whose `weight_type ∉ {beta,OR,HR}`
+  (logged). `variants_number` is stored as published (the coverage denominator).
+- **Indexes:** `prs_models(chrom,pos)` (the query-time join) and `prs_score_topics(topic)`
+  (the resource + filter).
+- **CLI:** `--scores-dir DIR`, `-o/--output data/prs.db`, `--force`.
+
+### `build_prs_distributions.py` → `prs_distributions`
+
+- **Inputs (local):** the built `data/prs.db` (`--prs-db`), a 1000 Genomes **GRCh37**
+  genotype panel (`--panel`, VCF/plink) and its sample→superpopulation map (`--samples`)
+  — all downloaded out-of-band.
+- **Per `(score_id, superpopulation)`:** score every panel sample with the *same*
+  directional dosage + mean-imputation as query time (`2·effect_allele_freq` where the
+  panel lacks a variant for that sample), collect the raw scores, and store a quantile
+  lattice (e.g. 1001 sorted breakpoints) as `stats_json` with `panel`/`n` provenance.
+  Resumable: skip `(score_id, superpopulation)` rows already present unless `--force`.
+- **CLI:** `--prs-db data/prs.db`, `--panel`, `--samples`, `--force`.
+
+Run order: `build_prs_models.py`, then `build_prs_distributions.py` (it reads the former's
+output). Neither is wired into CI as a step — `data/prs.db` is a prebuilt artifact shipped
+like `data/snpedia.db`.
+
 ## Files in play
 
 - `build_prs_models.py` (new) — PGS Catalog GRCh37-harmonised ingest + metadata +
-  trait→topic mapping; documents the data footprint of ingesting all scores.
+  trait→topic mapping; **holds the shared `SCHEMA` constant** (imported by the fixture
+  for shape parity); documents the data footprint of ingesting all scores.
 - `build_prs_distributions.py` (new) — score the 1000G panel per superpopulation →
   `prs_distributions` quantile lattices (the percentile reference).
+- `tests/` — fixture builder imports `build_prs_models.SCHEMA` (no hand-rolled DDL).
 - `mcp_server/tools.py` — `polygenic_scores`; reuse `_gt_alleles` + `_COMP` and the
   position-join pattern, plus a **new directional dosage helper** (not `_alleles_match`);
   topic-validation error like the `order_by` whitelist.
@@ -276,6 +331,9 @@ topic, first read `genome://prs/topics` and pass only those values.*
   (not an empty success).
 - Two scores, one with a percentile and one without → default ordering puts the
   percentile one first, the null one after, `score_id`-stable across an `offset` page.
+- **Fixture parity:** the test fixture builds its `prs.db` from `build_prs_models.SCHEMA`
+  (the same DDL prod uses), and a parity check asserts each table's `PRAGMA table_info`
+  matches the build script's output — a fixture can't pass while diverging from prod shape.
 
 ## Potential improvements (not in scope for the first build)
 
