@@ -19,8 +19,9 @@ load-bearing claims without knowing it's doing so.
 `abstract` in the local `articles` table and returns `total_matches` /`returned`.
 There's no statement that the corpus is partial, and no path to the wider evidence
 base. Meanwhile SNPedia pages **do** cite PMIDs, already extracted into
-`snpedia_references(page_id, pmid)` and surfaced by `search_snpedia`
-(`tools.py:304-309`).
+`snpedia_references(page_id, pmid)` and surfaced on `query_findings` snpedia
+findings via `_findings_pmids` (the former `search_snpedia` tool that also exposed
+them has been removed — see `mcp.spec.md` §1).
 
 ## Design
 
@@ -36,7 +37,7 @@ Two changes, both local and honest:
    to `search_literature`. When given (or when a text query returns few hits and
    the caller passes an rsID), pull that rsID's cited PMIDs from
    `snpedia_references` (join `snpedia_pages.title = 'Rs'+digits` → `page_id` →
-   PMIDs, mirroring `_search_snpedia`'s rsID branch) and, for each:
+   PMIDs, mirroring `_findings_pmids`'s rsID→PMID join) and, for each:
    - if the PMID **is** in the local `articles` table → return the full `Article`
      (title/abstract/etc.), as today;
    - if it **is not** → return a stub `Article` flagged `in_mirror=False` with just
@@ -63,7 +64,7 @@ Two changes, both local and honest:
 
 - `mcp_server/tools.py` — `corpus` count; rsID→PMID fallback in
   `_search_literature` (reuse the `Rs<digits>` normalization + `snpedia_references`
-  join from `_search_snpedia`).
+  join from `_findings_pmids`).
 - `mcp_server/schemas.py` — `LiteratureOut.corpus`, `Article.in_mirror`.
 - `tests/test_tools.py` — fixtures for a cited-but-un-mirrored PMID.
 

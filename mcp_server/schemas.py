@@ -164,7 +164,7 @@ class Finding(BaseModel):
         suggestion when a single finding's content overflows the response cap
         (response-size-limit spec)."""
         if self.type == "snpedia":
-            return f"search_snpedia(rsid={self.id!r})"
+            return f"query_findings(rsid={self.id!r})"
         if self.type == "pmid":
             return f"search_literature(pmid={self.id!r})"
         return None
@@ -179,31 +179,6 @@ class FindingsOut(Capped):
     # never a silent drop; evidence-tier.spec.md §3). include_retracted=True keeps
     # them and leaves this 0.
     retracted_excluded: int = 0
-
-
-# ─── search_snpedia (two branches) ─────────────────────────────────────────
-class SnpediaPageOut(BaseModel):
-    rsid: str
-    content: str
-    scraped_at: str | None = None
-    pmids: list[str] | None = None
-    attribution: str
-
-
-class SnpediaMatch(BaseModel):
-    rsid: str
-    excerpt: str
-    # BM25 relevance score (rsid > title > body) when the keyword search runs over
-    # the FTS index; null in the LIKE fallback. More negative = more relevant.
-    score: float | None = None
-
-
-class SnpediaSearchOut(Capped):
-    LIST_FIELD: ClassVar[str | None] = "matches"  # response-size-limit spec
-    keyword: str
-    total_matches: int = 0
-    matches: list[SnpediaMatch]
-    attribution: str
 
 
 # ─── search_literature ─────────────────────────────────────────────────────

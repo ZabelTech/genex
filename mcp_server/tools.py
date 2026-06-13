@@ -17,10 +17,8 @@ from . import config
 from .app import mcp
 from .errors import GenoscopeError, NotFound
 from .schemas import (Article, Capped, ErrorOut, Finding, FindingsOut,
-                      LiteratureOut, SnpediaMatch, SnpediaPageOut, SnpediaSearchOut,
-                      VariantOut, VariantsOut)
+                      LiteratureOut, VariantOut, VariantsOut)
 
-ATTRIB = "Source: SNPedia (snpedia.com), CC-BY-NC-SA 3.0"
 _RSID = re.compile(r"(?:rs)?(\d+)$", re.IGNORECASE)
 
 # BM25 column weights for relevance ranking (relevance-ranking spec §1-2). Named
@@ -28,10 +26,6 @@ _RSID = re.compile(r"(?:rs)?(\d+)$", re.IGNORECASE)
 # outrank a body-only hit, so title is weighted far above the body/abstract.
 BM25_TITLE_W = 10.0
 BM25_ABSTRACT_W = 1.0
-# SNPedia: an rsid token is a near-identifier match (> title mention > body).
-BM25_SNP_RSID_W = 10.0
-BM25_SNP_TITLE_W = 5.0
-BM25_SNP_BODY_W = 1.0
 
 
 def _norm_rsid(v) -> str | None:
@@ -119,7 +113,7 @@ def tool_guard(fn):
 def _cap_response(result, kwargs):
     """Hold a tool response to config.max_response_chars() (response-size-limit spec).
     Exact by-id results are cap-exempt and pass through whole; non-list responses
-    (ErrorOut, SnpediaPageOut) too. A list response over budget sheds trailing items
+    (ErrorOut) too. A list response over budget sheds trailing items
     (surfaced via `truncated`/`truncation`); if even its first item overflows, that
     single item can't be returned inline, so we hard-error and name its by-id path."""
     if getattr(result, "_cap_exempt", False) or not isinstance(result, Capped):
@@ -451,8 +445,8 @@ def _collapse_clumps(findings):
 
 def _findings_pmids(sn, rsids):
     """rsid -> sorted distinct SNPedia-cited PMIDs, for the given rsIDs (mcp.spec.md
-    §8). Joins each rsID's SNPedia page (title 'Rs<digits>', as `_search_snpedia`
-    builds it) to `snpedia_references`, so a finding ships with its evidence
+    §8). Joins each rsID's SNPedia page (title 'Rs<digits>') to
+    `snpedia_references`, so a finding ships with its evidence
     handles. {} if the citation tables aren't present."""
     if not (_has_table(sn, "snpedia_references") and _has_table(sn, "snpedia_pages")):
         return {}
@@ -733,95 +727,15 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
     # content (full wikitext) + cited pmids for the returned snpedia findings; pmid
     # findings already carry content (the abstract).
     _attach_content_and_pmids([f for f in returned if f.type == "snpedia"])
-    return FindingsOut(total_matches=total, findings=returned, clumped=clump,
-                       retracted_excluded=retracted_excluded)
-
-
-# ─── search_snpedia ───────────────────────────────────────────────────────
-@mcp.tool()
-@tool_guard
-async def search_snpedia(rsid: str | None = None, keyword: str | None = None,
-                         extract_pmids: bool = True, limit: int = 20,
-                         offset: int = 0
-                         ) -> SnpediaPageOut | SnpediaSearchOut | ErrorOut:
-    """Full SNPedia wiki content for a variant by rsID (with cited PMIDs), or a
-    keyword search across SNPedia returning excerpts. The keyword search reports
-    `total_matches` and pages with `limit` (≤50) + `offset`."""
-    if not rsid and not keyword:
-        raise GenoscopeError("provide rsid or keyword")
-    limit = max(1, min(int(limit), 50))
-    offset = max(0, int(offset))
-    return await asyncio.to_thread(_search_snpedia, rsid, keyword, extract_pmids,
-                                   limit, offset)
-
-
-def _search_snpedia(rsid, keyword, extract_pmids, limit=20, offset=0):
-    with closing(config.connect_ro("snpedia")) as sn:
-        if rsid:
-            r = _norm_rsid(rsid)
-            title = "Rs" + r[2:]
-            row = sn.execute("SELECT page_id,fetched_at,raw_json FROM snpedia_pages "
-                             "WHERE title=? COLLATE NOCASE", (title,)).fetchone()
-            if not row:
-                raise NotFound(f"no SNPedia entry for {r}", entity="snpedia",
-                               suggestion="try search_snpedia with a keyword")
-            pmids = None
-            if extract_pmids:
-                pmids = [str(x["pmid"]) for x in sn.execute(
-                    "SELECT DISTINCT pmid FROM snpedia_references "
-                    "WHERE page_id=? AND pmid IS NOT NULL AND pmid<>''",
-                    (row["page_id"],))]
-            return SnpediaPageOut(rsid=r, content=_wikitext(row["raw_json"]) or "",
-                                  scraped_at=row["fetched_at"], pmids=pmids,
-                                  attribution=ATTRIB)
-        # Relevance-ranked, paginated keyword search over the EXTRACTED wikitext
-        # (snpedia_fts), ranked by bm25 with rsid > title > body (relevance-ranking
-        # spec §2). Falls back to the raw_json LIKE scan when the index is absent.
-        match = _fts_query(keyword) if _has_table(sn, "snpedia_fts") else None
-        if _has_table(sn, "snpedia_fts"):
-            try:
-                if match is None:  # no real tokens -> no results (not an error)
-                    return SnpediaSearchOut(keyword=keyword, total_matches=0,
-                                            matches=[], attribution=ATTRIB)
-                total = sn.execute("SELECT count(*) FROM snpedia_fts "
-                                   "WHERE snpedia_fts MATCH ?", (match,)).fetchone()[0]
-                rows = sn.execute(
-                    "SELECT rsid, title, body, "
-                    "bm25(snpedia_fts, ?, ?, ?) AS score FROM snpedia_fts "
-                    "WHERE snpedia_fts MATCH ? "
-                    "ORDER BY score, title LIMIT ? OFFSET ?",
-                    (BM25_SNP_RSID_W, BM25_SNP_TITLE_W, BM25_SNP_BODY_W,
-                     match, limit, offset)).fetchall()
-                matches = []
-                for r in rows:
-                    wt = r["body"] or ""
-                    i = wt.lower().find(keyword.lower())
-                    ex = wt[max(0, i - 60):i + 140] if i >= 0 else wt[:200]
-                    matches.append(SnpediaMatch(
-                        rsid=_norm_rsid(r["title"]) or r["title"],
-                        excerpt=" ".join(ex.split())[:200], score=r["score"]))
-                return SnpediaSearchOut(keyword=keyword, total_matches=total,
-                                        matches=matches, attribution=ATTRIB)
-            except sqlite3.OperationalError:
-                pass  # malformed MATCH -> empty result set, not an FTS5 syntax error
-            return SnpediaSearchOut(keyword=keyword, total_matches=0, matches=[],
-                                    attribution=ATTRIB)
-        # Fallback: unranked raw_json LIKE scan (no FTS index built).
-        like = f"%{keyword}%"
-        total = sn.execute("SELECT count(*) FROM snpedia_pages WHERE raw_json LIKE ?",
-                           (like,)).fetchone()[0]
-        rows = sn.execute("SELECT title,raw_json FROM snpedia_pages "
-                          "WHERE raw_json LIKE ? ORDER BY page_id LIMIT ? OFFSET ?",
-                          (like, limit, offset)).fetchall()
-        matches = []
-        for r in rows:
-            wt = _wikitext(r["raw_json"]) or ""
-            i = wt.lower().find(keyword.lower())
-            ex = wt[max(0, i - 60):i + 140] if i >= 0 else wt[:200]
-            matches.append(SnpediaMatch(rsid=_norm_rsid(r["title"]) or r["title"],
-                                        excerpt=" ".join(ex.split())[:200]))
-        return SnpediaSearchOut(keyword=keyword, total_matches=total, matches=matches,
-                                attribution=ATTRIB)
+    out = FindingsOut(total_matches=total, findings=returned, clumped=clump,
+                      retracted_excluded=retracted_excluded)
+    # A bare rsID query is an exact by-id fetch (the by-id retrieval Finding.by_id_hint
+    # names): the caller asked for that one variant's findings in full, so it's the
+    # uncapped escape hatch — never trimmed by the response-size cap, even when a
+    # single finding's wikitext overflows the budget.
+    if rsid and not keyword:
+        out._cap_exempt = True
+    return out
 
 
 # ─── search_literature (local PubMed metadata; NOT the external PubMed API) ──

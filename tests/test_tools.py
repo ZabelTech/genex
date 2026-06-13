@@ -20,10 +20,9 @@ from contextlib import contextmanager
 
 from mcp_server.resources import _cap_region
 from mcp_server.schemas import (Article, ErrorOut, Finding, FindingsOut,
-                                LiteratureOut, SnpediaMatch, SnpediaPageOut,
-                                SnpediaSearchOut, VariantOut, VariantsOut)
+                                LiteratureOut, VariantOut, VariantsOut)
 from mcp_server.tools import (_cap_response, query_findings, query_variant,
-                              search_literature, search_snpedia)
+                              search_literature)
 
 
 def run(coro):
@@ -171,29 +170,6 @@ def _build_snpedia(path):
               (10, "Rs54321", "2025-01-01T00:00:00Z",
                json.dumps({"revisions": [{"*": "a variant citing a retracted paper"}]})))
     c.execute("INSERT INTO snpedia_references VALUES (?,?)", (10, "200"))
-    # Two extra pages matching a unique word, for search_snpedia offset paging
-    # (rsIDs not in genotype_attrs/genome, so they don't affect query_findings).
-    for pid, title in ((8, "Rs777001"), (9, "Rs777002")):
-        c.execute("INSERT INTO snpedia_pages VALUES (?,?,?,?)",
-                  (pid, title, "2025-01-01T00:00:00Z",
-                   json.dumps({"revisions": [{"*": "pagingword content"}]})))
-    # Ranking + deep pagination: 25 pages whose wikitext body carries 'snprank',
-    # plus ONE whose body's title-line also carries it (a title-field hit must
-    # outrank a body-only hit via bm25 rsid>title>body). 25 > the default page
-    # size of 20, so the 21st+ are only reachable with an offset — the bug.
-    c.execute("INSERT INTO snpedia_pages VALUES (?,?,?,?)",
-              (50, "Snprank", "2025-01-01T00:00:00Z",
-               json.dumps({"revisions": [{"*": "Snprank title-field hit. body."}]})))
-    for k in range(25):
-        pid = 100 + k
-        c.execute("INSERT INTO snpedia_pages VALUES (?,?,?,?)",
-                  (pid, f"Rs9000{k:02d}", "2025-01-01T00:00:00Z",
-                   json.dumps({"revisions": [{"*": "filler text snprank in body"}]})))
-    # A page where 'snprawonly' appears ONLY in a raw_json key, never in the
-    # extracted wikitext -> must be absent from the prose index (precision gain).
-    c.execute("INSERT INTO snpedia_pages VALUES (?,?,?,?)",
-              (60, "Rs606060", "2025-01-01T00:00:00Z",
-               json.dumps({"snprawonly": "key", "revisions": [{"*": "plain body"}]})))
     c.commit(); c.close()
 
 
@@ -660,26 +636,6 @@ class ToolTests(unittest.TestCase):
         self.assertEqual((a.total_matches, b.total_matches), (len(full), len(full)))
         self.assertFalse(set(f.id for f in a.findings) & set(f.id for f in b.findings))
 
-    # ── search_snpedia ──
-    def test_snpedia_by_rsid(self):
-        r = run(search_snpedia(rsid="rs53576"))
-        self.assertIsInstance(r, SnpediaPageOut)
-        self.assertIn("oxytocin", r.content.lower())
-        self.assertIn("20724662", r.pmids)
-
-    def test_snpedia_keyword(self):
-        r = run(search_snpedia(keyword="oxytocin"))
-        self.assertIsInstance(r, SnpediaSearchOut)
-        self.assertTrue(any(m.rsid == "rs53576" for m in r.matches))
-
-    def test_snpedia_keyword_offset_pagination(self):
-        r = run(search_snpedia(keyword="pagingword"))
-        self.assertEqual(r.total_matches, 2)            # full count, not page size
-        p0 = run(search_snpedia(keyword="pagingword", limit=1, offset=0))
-        p1 = run(search_snpedia(keyword="pagingword", limit=1, offset=1))
-        self.assertEqual((p0.total_matches, len(p0.matches)), (2, 1))
-        self.assertNotEqual(p0.matches[0].rsid, p1.matches[0].rsid)
-
     # ── search_literature (local PubMed) ──
     def test_literature(self):
         # 'oxytocin' matches 123 (full text cached) and 20724662 (not cached); the
@@ -913,33 +869,13 @@ class ToolTests(unittest.TestCase):
         r = run(search_literature(query="powerword mechanism"))
         self.assertEqual([a.pmid for a in r.articles], ["301"])
 
-    # ── relevance ranking: search_snpedia (FTS5 + BM25, paginated) ──
-    def test_snpedia_keyword_ranked_and_deep_paginated(self):
-        # 26 pages carry 'snprank' in wikitext; the default page size is 20, so the
-        # 21st+ are ONLY reachable past an offset (the truncation bug). The page
-        # whose TITLE field carries the term (rsid 'Snprank') must rank first
-        # (bm25 title ×5 > body ×1). Scores are surfaced.
-        r = run(search_snpedia(keyword="snprank"))
-        self.assertIsInstance(r, SnpediaSearchOut)
-        self.assertEqual(r.total_matches, 26)
-        self.assertEqual(len(r.matches), 20)                 # default page
-        self.assertEqual(r.matches[0].rsid, "Snprank")       # title-field hit first
-        self.assertIsNotNone(r.matches[0].score)
-        tail = run(search_snpedia(keyword="snprank", offset=20))
-        self.assertEqual(len(tail.matches), 6)               # reachable past 20
-        first20 = {m.rsid for m in r.matches}
-        self.assertFalse(first20 & {m.rsid for m in tail.matches})  # disjoint pages
-
-    def test_snpedia_keyword_drops_raw_json_only_match(self):
-        # 'snprawonly' lives ONLY in a raw_json key (never in extracted wikitext),
-        # so the prose index correctly excludes it — the precision gain over the
-        # old raw_json LIKE scan.
-        self.assertEqual(run(search_snpedia(keyword="snprawonly")).total_matches, 0)
-
-    def test_snpedia_keyword_sanitization_no_syntax_error(self):
+    def test_findings_keyword_sanitization_no_syntax_error(self):
+        # The query_findings keyword leg routes through _fts_query/_snpedia_keyword_rsids
+        # over snpedia_fts; FTS5 metacharacters must be sanitized to a safe query, never
+        # raise 'fts5: syntax error'. An empty/whole result is fine; an ErrorOut fails.
         for q in ("-786 T/C", 'a "b', "AND OR"):
-            r = run(search_snpedia(keyword=q))
-            self.assertIsInstance(r, SnpediaSearchOut, f"keyword {q!r} raised")
+            r = run(query_findings(keyword=q))
+            self.assertIsInstance(r, FindingsOut, f"keyword {q!r} raised")
 
     # ── relevance ranking: query_findings keyword membership over wikitext ──
     def test_findings_keyword_matches_wikitext_prose(self):
@@ -974,10 +910,6 @@ class ToolTests(unittest.TestCase):
             self.assertIsInstance(lit, LiteratureOut)
             self.assertEqual({a.pmid for a in lit.articles}, {"300", "301"})
             self.assertIsNone(lit.articles[0].score)
-            # snpedia: LIKE over raw_json still returns matches (unranked).
-            snp = run(search_snpedia(keyword="oxytocin"))
-            self.assertIsInstance(snp, SnpediaSearchOut)
-            self.assertTrue(any(m.rsid == "rs53576" for m in snp.matches))
             # query_findings: LIKE leg still matches the page (raw_json) + summary.
             qf = run(query_findings(keyword="oxytocin"))
             self.assertTrue(any(x.id == "rs53576" for x in qf.findings))
@@ -1020,12 +952,10 @@ class ToolTests(unittest.TestCase):
         self.assertLessEqual(len(r.model_dump_json()), full // 2)
 
     def test_cap_sheds_every_list_response_type(self):
-        # Criterion 2 (coverage): the contract holds for all four Capped list types.
+        # Criterion 2 (coverage): the contract holds for every Capped list type.
         for out in (
             FindingsOut(total_matches=6, findings=[
                 Finding(type="snpedia", id=f"rs{i}", content="w" * 300) for i in range(6)]),
-            SnpediaSearchOut(keyword="k", total_matches=6, attribution="a", matches=[
-                SnpediaMatch(rsid=f"rs{i}", excerpt="e" * 150) for i in range(6)]),
             VariantsOut(total_matches=6, variants=[
                 VariantOut(chrom="1", pos=i, ref="A", alt="T", gt="0/1") for i in range(6)]),
         ):
@@ -1056,7 +986,7 @@ class ToolTests(unittest.TestCase):
                 Finding(type="snpedia", id="rs1815739", content="z" * 5000)]), {})
         self.assertIsInstance(r, ErrorOut)
         self.assertEqual(r.error_type, "response_too_large")
-        self.assertIn("search_snpedia(rsid='rs1815739')", r.suggestion)
+        self.assertIn("query_findings(rsid='rs1815739')", r.suggestion)
         with budget(500):
             r2 = _cap_response(LiteratureOut(query="q", total_matches=1, returned=1, articles=[
                 Article(pmid="999", authors=[], has_fulltext=False, abstract="z" * 5000)]), {})
@@ -1073,8 +1003,9 @@ class ToolTests(unittest.TestCase):
         self.assertFalse(r.truncated)
         self.assertGreater(len(r.model_dump_json()), 10)
         with budget(10):
-            s = run(search_snpedia(rsid="rs53576"))           # full SNPedia page
-        self.assertIsInstance(s, SnpediaPageOut)
+            s = run(query_findings(rsid="rs53576"))           # full SNPedia finding by id
+        self.assertIsInstance(s, FindingsOut)
+        self.assertFalse(s.truncated)
         self.assertGreater(len(s.model_dump_json()), 10)
 
     def test_cap_region_resource_sheds(self):

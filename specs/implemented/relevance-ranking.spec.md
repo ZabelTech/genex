@@ -5,6 +5,20 @@ Status: **implemented.** Touches `mcp_server/tools.py`
 steps (`pmid_metadata.py`, `build_snpedia_db.py`), and `tests/test_tools.py`. Relates
 to [[literature-fallback]] (the other `search_literature` gap).
 
+> **Post-implementation update — `search_snpedia` removed.** The `search_snpedia`
+> tool (and `_search_snpedia`, `SnpediaMatch`/`SnpediaPageOut`/`SnpediaSearchOut`,
+> the `BM25_SNP_*` weights) was later removed as redundant with `query_findings`
+> (see `mcp.spec.md` §1, §8). **What survives from this spec:** the `articles_fts`
+> literature index + `search_literature` BM25 ranking; the `snpedia_fts` index and
+> its BM25 weights *as built by* `build_search_index.py`; and **Design item 5** —
+> `_snpedia_keyword_rsids` matching `query_findings`' keyword leg over `snpedia_fts`
+> prose. **What's gone:** the `_search_snpedia` keyword branch and its ranked,
+> paginated whole-SNPedia keyword search (`search_snpedia(keyword=…)`) — that tool
+> no longer exists, so its eval cases (`search_snpedia(keyword="power")`, etc.)
+> below are historical only. The `snpedia_fts` table itself is still built and used
+> (by `query_findings`), so its `bm25(snpedia_fts, …)` ranking SQL is *built* but no
+> longer *queried for ordering* (`query_findings` keeps its own `order_by`).
+
 ## Motivation
 
 Both keyword searches **match the right record but fail to return it** — a matching

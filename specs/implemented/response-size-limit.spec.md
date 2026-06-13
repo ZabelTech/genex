@@ -7,6 +7,20 @@ already passes through), `mcp_server/schemas.py` (a shared truncation marker), a
 the existing `limit`/`offset` pagination (mcp.spec.md §8) and to [[relevance-ranking]]
 (the per-finding `content` inlining is the main offender).
 
+> **Post-implementation update — `search_snpedia` removed.** This spec was built
+> when `search_snpedia(rsid=…)` was the cap-exempt by-id escape hatch for an
+> oversized SNPedia finding (it returned a non-`Capped` `SnpediaPageOut`). That tool
+> has since been removed (see `mcp.spec.md` §1, §8). **The escape hatch is preserved
+> by `query_findings(rsid=…)`** (no keyword): it returns the same full page
+> `content` + cited `pmids` and is now tagged `_cap_exempt`, exactly as
+> `search_literature(pmid=…)` is. So everywhere below reads
+> `search_snpedia(rsid=…)` → now **`query_findings(rsid=…)`**, and the
+> `Finding.by_id_hint()` for a snpedia finding emits `query_findings(rsid=…)`. The
+> `SnpediaSearchOut`/`SnpediaPageOut`/`SnpediaMatch` models referenced below no
+> longer exist; the surviving `Capped` list types are `FindingsOut`, `LiteratureOut`,
+> `VariantsOut`. The contract (shed lists, hard-error the irreducible item, exempt
+> by-id fetches) is otherwise unchanged.
+
 ## Motivation
 
 Nothing currently bounds how much a tool returns. The token-hungry paths are real

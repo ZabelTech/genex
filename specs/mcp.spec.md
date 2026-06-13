@@ -23,11 +23,20 @@ disagree, **this spec wins** — it folds in the review fixes.
 `genoscope-mcp` is a **read-only** Model Context Protocol server over a user's
 personal genome. The design document defines ten tools spanning local data and
 external biomedical databases (ClinVar, gnomAD, GWAS Catalog, PharmGKB, PubMed,
-Reactome, STRING, UniProt); **v1 (this spec) ships only the four tools that run
-purely on local session data** (§8) — `query_variant`, `query_findings`,
-`search_snpedia`, and `search_literature` (over our downloaded PubMed metadata) —
-plus their resources. **The seven external-API tools and every feature needing
-data we don't have are deferred to §17.**
+Reactome, STRING, UniProt); **v1 (this spec) ships only the three tools that run
+purely on local session data** (§8) — `query_variant`, `query_findings`, and
+`search_literature` (over our downloaded PubMed metadata) — plus their resources.
+**The seven external-API tools and every feature needing data we don't have are
+deferred to §17.**
+
+> **Post-v1 change.** A fourth local tool, `search_snpedia`, was implemented and
+> then **removed** as redundant with `query_findings`: its by-rsID page lookup
+> (full wikitext + cited PMIDs) is exactly what a `query_findings(rsid=…)` finding
+> already carries, so that call became the by-id SNPedia retrieval (and the
+> cap-exempt escape hatch — §8). The one capability not retained is
+> `search_snpedia`'s **whole-encyclopedia keyword search** over SNPedia pages the
+> user does *not* carry; `query_findings`' keyword leg is scoped to carried
+> variants. Mentions below are kept for historical context and flagged.
 
 Scope: **read-only, single-user, localhost.** No writes, no ingestion, no auth,
 not a medical device. (Full out-of-scope list: §17.)
@@ -87,7 +96,7 @@ root is on `sys.path[0]`, and `from mcp.server.fastmcp import FastMCP` would
 import `./mcp/` instead of the SDK. `mcp_server/` is the closest non-colliding
 name; the layout below uses it.
 
-As-built layout (flat module — v1 has only the four local tools, so no `tools/`
+As-built layout (flat module — v1 has only the three local tools, so no `tools/`
 subpackage; `cache.py`/`http.py` are deferred with the external tools, §17):
 
 ```
@@ -99,7 +108,7 @@ mcp_server/
 ├── config.py          # env vars + lazy (per-call) read-only SQLite accessors + dbSNP path
 ├── errors.py          # GenoscopeError hierarchy + error_payload()
 ├── schemas.py         # Pydantic OUTPUT models (→ outputSchema / structuredContent)
-├── tools.py           # query_variant, query_findings, search_snpedia, search_literature
+├── tools.py           # query_variant, query_findings, search_literature
 ├── resources.py       # genome:// variants / findings / region / literature (§9)
 └── prompts.py         # genome_overview, variant_briefing
 build_snpedia_db.py     # builds data/snpedia.db (+ genotype_attrs w/ orientation)
@@ -165,7 +174,7 @@ PRS is external/out-of-scope anyway — §17).
 | genoscope ID | Env var | Backed by (this session) | Notes / gaps |
 |---|---|---|---|
 | `genome_db` | `GENOME_DB` | the run's `uploads/<job_id>/result.sqlite` (referenced in place, not copied) | variants present; SNPedia `findings` computed live (§7.2) |
-| `snpedia_db` | `SNPEDIA_DB` | `data/snpedia.db` (from `snpedia_mirror.sql.gz`) | schema is `snpedia_pages/variants/genotypes/references`, **not** the doc's `snps(content,…)` — `search_snpedia` adapts |
+| `snpedia_db` | `SNPEDIA_DB` | `data/snpedia.db` (from `snpedia_mirror.sql.gz`) | schema is `snpedia_pages/variants/genotypes/references`, **not** the doc's `snps(content,…)` — `query_findings` adapts |
 | `pubmed_db` | `PUBMED_DB` | `data/pubmed.sqlite` | metadata + abstracts — backs the local `search_literature` (§8) |
 | `prs_distributions` | `PRS_DISTRIBUTIONS_DB` | absent | out of scope (§17) |
 | `reports` | `REPORTS_DIR` | absent | out of scope (§17) |
@@ -310,9 +319,8 @@ caching/throttle/`httpx` scaffolding is still built so they drop in later.
 | # | Tool | Source | Cache | Status |
 |---|------|--------|-------|--------|
 | 1 | `query_variant` | `result.sqlite` | none | ready (variants present) |
-| 2 | `query_findings` | `result.sqlite` × `snpedia.db` | none | live match + attribute extract (§7.2) |
-| 3 | `search_snpedia` | `snpedia.db` | none | adapt to mirror schema |
-| 4 | `search_literature` | `data/pubmed.sqlite` | none | local — our downloaded PubMed metadata |
+| 2 | `query_findings` | `result.sqlite` × `snpedia.db` | none | live match + attribute extract (§7.2); also the by-id SNPedia page retrieval (was `search_snpedia`) |
+| 3 | `search_literature` | `data/pubmed.sqlite` | none | local — our downloaded PubMed metadata |
 
 Implementation notes:
 
@@ -356,13 +364,16 @@ Implementation notes:
   whose keys end in `id` so the order is **total/stable** — required for
   **`offset` pagination** (`limit` ≤100 + `offset`; `total_matches` is the full
   count, so the previously-unreachable tail beyond the cap is now pageable). Runs
-  off the event loop (§12).
-- **search_snpedia** — our `snpedia.db` schema is `snpedia_pages(raw_json)/
-  variants/genotypes/references`, **not** `snps(content,…)`: content from
-  `raw_json`, PMIDs from `snpedia_references`; normalise rsID to `Rs<digits>`;
-  `extract_pmids` on the rsid branch only. Keyword search reports `total_matches`
-  and pages with `limit`/`offset`, ordered by `page_id` (deterministic; relevance
-  ranking is backlog — `specs/backlog/relevance-ranking`).
+  off the event loop (§12). A **bare `rsid` query** (no keyword) is the **by-id
+  SNPedia page retrieval** that replaced `search_snpedia(rsid=…)`: it returns that
+  variant's finding with full page `content` (wikitext) + cited `pmids`, and is
+  **cap-exempt** (the uncapped escape hatch the over-budget hard-error points at —
+  response-size-limit spec). The page-text comes from `snpedia_pages.raw_json`
+  (normalised rsID `Rs<digits>`), PMIDs from `snpedia_references` — the adaptation
+  to the mirror schema (`snpedia_pages(raw_json)/variants/genotypes/references`,
+  **not** the doc's `snps(content,…)`) that `search_snpedia` used to carry.
+  *(Removed: `search_snpedia`'s whole-encyclopedia keyword search over non-carried
+  SNPedia pages — `query_findings`' keyword leg is scoped to carried variants.)*
 - **search_literature** — `LIKE` over `data/pubmed.sqlite` `articles`
   (title/abstract) — **fully local, no external call**, distinct from the
   out-of-scope external `pubmed_search` (§17); runs off the event loop (§12). The
@@ -401,7 +412,7 @@ before building `REPORTS_DIR / f"{rsid}.md"` to close path traversal, and return
 The design doc's prompts (`cardiovascular_risk_report`, `drug_interaction_check`,
 `pathway_deep_dive`) orchestrate external/findings tools → **out of scope** for v1
 (§17). A local-only prompt — e.g. "summarise my notable SNPedia findings" over
-`query_findings`/`search_snpedia` — can ship instead.
+`query_findings` — can ship instead.
 
 **Server `instructions` (implemented).** The FastMCP instance (`app.py`) sets an
 `instructions` string, returned to the host at `initialize` and *optionally* injected
@@ -571,7 +582,8 @@ All build-gating decisions are resolved. **v1 is implemented** (`mcp_server/`,
    rsID→gene) and `snpedia_loci` (72,160 rsID→GRCh37 locus rows) — the latter
    keying the position join that fixes the co-located-rsID drop (§7.2).
 3. **Local tools + resources + mount** ✅ — `query_variant`, `query_findings`
-   (strand-aware live match), `search_snpedia`, `search_literature`; resources
+   (strand-aware live match; also the by-id SNPedia page retrieval after
+   `search_snpedia` was removed — see §1, §8), `search_literature`; resources
    `variants`/`findings`/`region`/`literature`; prompts `genome_overview`/`variant_briefing`;
    mounted at `/mcp` with the session-manager lifespan composed into the webapp's.
    Verified end-to-end via the MCP client against real data.

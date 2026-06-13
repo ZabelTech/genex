@@ -4,7 +4,7 @@
 Two parts:
   1. Load the full SNPedia mirror dump into a queryable SQLite (snpedia_pages,
      snpedia_variants, snpedia_genotypes, snpedia_references, …). This backs
-     `search_snpedia` (wiki content + PMIDs).
+     `query_findings` (wiki content + cited PMIDs).
   2. Parse the wikitext in `snpedia_pages.raw_json` once into the derived table
      the `query_findings` match needs (magnitude/repute/summary and the SNP's
      StabilizedOrientation aren't columns in the mirror — they live in the
@@ -153,8 +153,8 @@ def main(argv: list[str] | None = None) -> int:
               f"(--force to reload the dump)", file=sys.stderr)
     n_geno, n_orient = derive(args.output)
     # Build the FTS5 relevance index over the extracted wikitext (after pages /
-    # genotype_attrs), so search_snpedia / query_findings rank by relevance and
-    # match prose, not raw_json (relevance-ranking spec §4). Optional — a build
+    # genotype_attrs), so query_findings ranks by relevance and
+    # matches prose, not raw_json (relevance-ranking spec §4). Optional — a build
     # failure leaves the LIKE fallback intact.
     try:
         import build_search_index

@@ -12,7 +12,7 @@ Two indexes, one shared population function each:
     (via the same `_wikitext()` the tools use), keyed by rsID/title, in
     snpedia.db. NOT external-content: the body is a transform of `raw_json`, not
     a stored column, so it's a plain FTS5 table populated by inserts.
-    `_search_snpedia` / `_snpedia_keyword_rsids` query it.
+    `_snpedia_keyword_rsids` (the query_findings keyword leg) queries it.
 
 Both are idempotent: each builder DROPs and recreates its table, so re-running
 (`build_search_index.py`, or the in-builder calls) rebuilds from scratch. For the
@@ -56,7 +56,7 @@ def _wikitext(raw_json):
 
 def _norm_rsid(title):
     """SNPedia page titles are 'Rs<digits>'; return 'rs<digits>' (lowercased) so
-    the index's rsid column carries the canonical form _search_snpedia surfaces.
+    the index's rsid column carries the canonical form the tools surface.
     Falls back to the raw title when it isn't an Rs-page."""
     t = (title or "").strip()
     if len(t) > 2 and t[:2].lower() == "rs" and t[2:].isdigit():

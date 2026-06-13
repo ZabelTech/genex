@@ -130,7 +130,7 @@ PRM (this is what triggers the host's OAuth flow). Keep the existing `instructio
   authentication alone doesn't mean "you". Pin to `sub`.
 - **Response cap is defense-in-depth, already shipped.** [[response-size-limit]] bounds
   what any remote connector can pull per call; note that the by-id exemption
-  (`search_literature(pmid=...)`, `search_snpedia(rsid=...)`) is reachable remotely and
+  (`search_literature(pmid=...)`, `query_findings(rsid=...)`) is reachable remotely and
   returns a single full record uncapped — intended, but re-confirm it's acceptable to
   expose.
 - **Audit logging is in [[public-mcp-deploy]] §hardening** (it's a hosting concern):

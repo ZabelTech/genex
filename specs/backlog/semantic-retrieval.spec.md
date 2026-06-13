@@ -80,7 +80,7 @@ Absent (2), this stays unbuilt — the eval is the trigger, not a hunch.
    leg alone; that is the whole point of fusing rather than replacing.
 
 4. **SNPedia (optional extension).** A parallel `snpedia_embeddings` over extracted
-   wikitext would give `search_snpedia` / `query_findings` the same semantic recall.
+   wikitext would give `query_findings` the same semantic recall.
    Out of scope for the first cut (literature is where vocabulary mismatch bites
    most); note it, don't build it preemptively.
 
