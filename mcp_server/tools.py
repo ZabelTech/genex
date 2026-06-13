@@ -228,6 +228,17 @@ def _qdisplay(value) -> str:
     return " OR ".join(_terms(value))
 
 
+def _reformulate_suggestion(value) -> str:
+    """In-band nudge on a zero-result keyword search: steer the client to reformulate
+    a lay term to formal MeSH vocabulary and retry (mesh-entry-expansion.spec — the
+    local steering chosen over a built-in synonym map)."""
+    q = _qdisplay(value) or "your query"
+    return (f"No matches for '{q}'. This corpus indexes formal biomedical (MeSH) "
+            "vocabulary — reformulate lay terms to their clinical name (e.g. 'heart "
+            "attack' -> 'myocardial infarction', 'sugar diabetes' -> 'type 2 diabetes') "
+            "and retry; the genome://mesh resource lists the vocabulary.")
+
+
 def _like_or(terms, *columns) -> tuple[str, list]:
     """SQL `(clause, params)` matching ANY term as a substring in ANY of `columns`:
     per term a `(col LIKE ? [OR col2 LIKE ?])` group, the groups OR'd. Substring per
@@ -418,7 +429,10 @@ async def query_findings(rsid: str | None = None, gene: str | None = None,
     matches PLUS pmid findings for cited papers whose abstract/title OR MeSH terms
     match — both. MeSH adds curated-vocabulary recall (e.g. keyword "hypertension"
     catches papers NLM tagged with that descriptor though the word is absent from the
-    abstract; see the `genome://mesh` resource for the vocabulary). Filter by gene,
+    abstract; see the `genome://mesh` resource for the vocabulary). The corpus indexes
+    FORMAL biomedical (MeSH) vocabulary, so if a lay term returns nothing, reformulate
+    to the clinical name ("heart attack" -> "myocardial infarction") and retry — a
+    zero-result keyword search returns a `suggestion` reminding you. Filter by gene,
     magnitude range, repute, chromosome. `keyword` is a string OR a list of strings:
     list items are OR'd, while whitespace WITHIN an item stays AND-bound (e.g.
     ["resistance training", "hypertension"] = (resistance AND training) OR hypertension).
@@ -438,10 +452,13 @@ async def query_findings(rsid: str | None = None, gene: str | None = None,
         raise GenoscopeError(f"invalid order_by; choose one of {list(_ORDER)}")
     limit = max(1, min(int(limit), 100))
     offset = max(0, int(offset))
-    return await asyncio.to_thread(
+    out = await asyncio.to_thread(
         _query_findings, rsid, gene, chrom, min_magnitude, max_magnitude,
         repute, keyword, limit, offset, order_by, clump, include_retracted,
         population)
+    if _terms(keyword) and out.total_matches == 0:
+        out.suggestion = _reformulate_suggestion(keyword)
+    return out
 
 
 @mcp.tool()
@@ -1213,7 +1230,10 @@ async def search_literature(query: list[str] | str | None = None,
     after scored text hits) by default. `query` is a string OR a list of strings:
     list items are OR'd, while whitespace WITHIN an item stays AND-bound (e.g.
     ["resistance training", "hypertension"] = (resistance AND training) OR
-    hypertension). Page with
+    hypertension). The corpus indexes FORMAL biomedical (MeSH) vocabulary, so if a lay
+    term returns nothing, reformulate to the clinical name ("heart attack" ->
+    "myocardial infarction") and retry — a zero-result search returns a `suggestion`
+    reminding you. Page with
     `max_results` (≤50) + `offset` (`total_matches` is the full count). `order_by`:
     "relevance" (default), "year" (newest first), or "evidence" (evidence tier
     desc, then relevance). Each result carries a `score` (BM25 relevance) and
@@ -1235,9 +1255,12 @@ async def search_literature(query: list[str] | str | None = None,
         raise GenoscopeError(f"invalid order_by; choose one of {list(_LIT_ORDER)}")
     max_results = max(1, min(int(max_results), 50))
     offset = max(0, int(offset))
-    return await asyncio.to_thread(_search_literature, query,
-                                   max_results, offset, include_abstract,
-                                   order_by, include_retracted)
+    out = await asyncio.to_thread(_search_literature, query,
+                                  max_results, offset, include_abstract,
+                                  order_by, include_retracted)
+    if out.total_matches == 0:
+        out.suggestion = _reformulate_suggestion(query)
+    return out
 
 
 _ART_COLS = "pmid,title,abstract,journal,year,doi,pmcid"

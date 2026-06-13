@@ -54,6 +54,9 @@ Example searches to always consider:
 - `"[gene name] clinical guidelines"` for actionable recommendations
 - `"[condition] polygenic risk latest meta-analysis"` for disease risk context
 
+## Searching the local corpus (query_findings / search_literature)
+The local literature + findings keyword search indexes **formal biomedical (MeSH) vocabulary**, not lay terms. If a keyword returns nothing, **reformulate to the clinical name and retry** — "heart attack" → "myocardial infarction", "sugar diabetes" → "type 2 diabetes", "high blood pressure" → "hypertension". A zero-result search returns a `suggestion` flagging this; the `genome://mesh` resource lists the exact vocabulary if you're unsure.
+
 ## Response Style
 - Lead with the key finding, then provide supporting detail
 - Use tables for comparing multiple variants

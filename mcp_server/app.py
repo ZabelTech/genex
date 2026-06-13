@@ -25,8 +25,11 @@ INSTRUCTIONS = (
     "Distinguish a negative finding from missing data: query_variant returns "
     "status=homozygous_reference vs no_coverage vs not_found — never report "
     "'no_coverage' as 'you don't carry it'. Do not multiply the odds ratios of "
-    "findings that share a clump_id (they are correlated; use clump=True). This is "
-    "informational, not medical advice."
+    "findings that share a clump_id (they are correlated; use clump=True). The "
+    "literature/findings keyword search indexes FORMAL biomedical (MeSH) vocabulary: "
+    "if a lay term returns nothing, reformulate to the clinical name ('heart attack' "
+    "-> 'myocardial infarction') and retry (the genome://mesh resource lists it). This "
+    "is informational, not medical advice."
 )
 
 def _subject_line() -> str:
