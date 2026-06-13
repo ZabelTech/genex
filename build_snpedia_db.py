@@ -159,8 +159,9 @@ def derive_genosets(out: str) -> int:
                 genoset TEXT PRIMARY KEY, magnitude REAL, repute TEXT,
                 summary TEXT, criteria TEXT);
         """)
-        attrs: dict[str, tuple] = {}   # gsid -> (magnitude, repute, summary)
+        attrs: dict[str, tuple] = {}   # gsid -> (magnitude, repute, summary) (templated)
         crit_wt: dict[str, str] = {}   # 'gs<n>/criteria' (lower) -> wikitext
+        seen: set[str] = set()         # genoset pages that exist and aren't redirects
         for title, raw in conn.execute("SELECT title, raw_json FROM snpedia_pages"):
             t = (title or "").strip()
             if t.lower().endswith("/criteria"):
@@ -171,28 +172,40 @@ def derive_genosets(out: str) -> int:
             gs = norm_gs(t)
             if not gs:
                 continue
-            wt = wikitext(raw)
-            m = _GENOSET_RE.search(wt) if wt else None
-            if not m:
+            wt = (wikitext(raw) or "").strip()
+            if _REDIRECT_RE.match(wt):        # page-level alias -> skip (canonical kept)
                 continue
-            f = template_fields(m.group(1))
-            try:
-                mag = float(f["magnitude"]) if f.get("magnitude") else None
-            except ValueError:
-                mag = None
-            attrs[gs] = (mag, f.get("repute"), f.get("summary"))
+            seen.add(gs)
+            m = _GENOSET_RE.search(wt)        # the {{Genoset}} template is OPTIONAL:
+            if m:                             # some real genosets (e.g. Gs222) lack it
+                f = template_fields(m.group(1))
+                try:
+                    mag = float(f["magnitude"]) if f.get("magnitude") else None
+                except ValueError:
+                    mag = None
+                attrs[gs] = (mag, f.get("repute"), f.get("summary"))
 
-        def resolve(key: str, seen: tuple = ()) -> str | None:
+        def resolve(key: str, seen_keys: tuple = ()) -> str | None:
             wt = crit_wt.get(key)
-            if wt is None or key in seen:
+            if wt is None or key in seen_keys:
                 return None
             r = _REDIRECT_RE.match(wt) or _REDIRECT_RE.search(wt[:80])
             if r:
-                return resolve(r.group(1).strip().lower(), seen + (key,))
+                return resolve(r.group(1).strip().lower(), seen_keys + (key,))
             return wt
 
-        rows = [(gs, mag, rep, summ, resolve(f"{gs}/criteria"))
-                for gs, (mag, rep, summ) in attrs.items()]
+        # Include every genoset that has EITHER a parseable rule (>=1 rs/gs/i atom)
+        # OR template attrs — so atleast-only / template-less genosets are not lost.
+        # Page-redirect aliases and empty/deprecated/removed stubs are excluded.
+        rows = []
+        for gs in sorted(seen):
+            crit = resolve(f"{gs}/criteria")
+            if crit and not re.search(r"(?:rs|gs|i)\d", crit, re.I):
+                crit = None               # comment/placeholder, not a real rule
+            if crit is None and gs not in attrs:
+                continue
+            mag, rep, summ = attrs.get(gs, (None, None, None))
+            rows.append((gs, mag, rep, summ, crit))
         conn.executemany("INSERT OR REPLACE INTO genoset_attrs VALUES (?,?,?,?,?)", rows)
         conn.commit()
         n_crit = sum(1 for r in rows if r[4])

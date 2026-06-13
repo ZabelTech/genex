@@ -1173,6 +1173,14 @@ class GenosetEvalTests(unittest.TestCase):
         self.assertTrue(self._fires("or(rs1(A))", {"rs1": ["T", "T"]}, {"rs1": "minus"}))
         self.assertFalse(self._fires("and(rs1(A;A))", {"rs1": ["T", "T"]}, {"rs1": "plus"}))
 
+    def test_atleast(self):
+        # atleast(N, ...) fires when >= N of the listed atoms are true.
+        crit = "atleast(2, rs1(A), rs2(A), rs3(A))"
+        self.assertTrue(self._fires(crit, {"rs1": ["A", "C"], "rs2": ["A", "G"]}))   # 2
+        self.assertFalse(self._fires(crit, {"rs1": ["A", "C"]}))                     # 1
+        self.assertTrue(self._fires(crit, {"rs1": ["A", "A"], "rs2": ["A", "T"],
+                                           "rs3": ["A", "G"]}))                      # 3
+
     def test_nested_genoset(self):
         self.assertTrue(self._fires("and(gs2, not(gs3))", {"rs1": ["C", "C"]},
                                     gcrit={"gs2": "rs1(C;C)", "gs3": "rs1(A;A)"}))

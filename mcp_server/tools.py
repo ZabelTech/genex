@@ -718,7 +718,8 @@ _GS_ATOM = re.compile(r"(rs\d+|gs\d+|i\d+)", re.I)
 
 def _parse_criteria(s, i=0):
     """Parse a genoset /criteria expression into a node, returning (node, next_index):
-      ('op', 'and'|'or'|'not', [nodes])  — combinator
+      ('op', 'and'|'or'|'not'|'atleast', [nodes], threshold)  — combinator (threshold
+                                          is the N for atleast(N, ...); None otherwise)
       ('geno', rsid, a1, a2)             — exact genotype atom   rs123(A;B)
       ('allele', rsid, a)                — allele-presence atom   rs123(A)
       ('gs', id)                         — nested genoset ref     gs123
@@ -731,12 +732,21 @@ def _parse_criteria(s, i=0):
         return j
 
     i = ws(i)
-    m = re.match(r"(and|or|not)\b", s[i:], re.I)
+    m = re.match(r"(and|or|not|atleast)\b", s[i:], re.I)
     if m:
         op = m.group(1).lower(); i = ws(i + m.end())
         if i >= n or s[i] != "(":
             raise ValueError("expected '(' after operator")
         i += 1
+        threshold = None
+        if op == "atleast":                # atleast(N, expr, expr, ...)
+            i = ws(i)
+            mm = re.match(r"\d+", s[i:])
+            if not mm:
+                raise ValueError("atleast expects a count")
+            threshold = int(mm.group()); i = ws(i + mm.end())
+            if i < n and s[i] == ",":
+                i += 1
         args = []
         while True:
             i = ws(i)
@@ -752,7 +762,7 @@ def _parse_criteria(s, i=0):
         i = ws(i)
         if i >= n or s[i] != ")":
             raise ValueError("expected ')'")
-        return ("op", op, args), i + 1
+        return ("op", op, args, threshold), i + 1
     m = _GS_ATOM.match(s[i:])
     if not m:
         raise ValueError(f"unexpected token: {s[i:i + 20]!r}")
@@ -784,8 +794,14 @@ def _eval_node(node, alleles, orient, gcrit, cache, stack) -> bool:
         op, args = node[1], node[2]
         if op == "not":
             return not _eval_node(args[0], alleles, orient, gcrit, cache, stack)
-        vals = (_eval_node(a, alleles, orient, gcrit, cache, stack) for a in args)
-        return all(vals) if op == "and" else any(list(vals))
+        vals = [_eval_node(a, alleles, orient, gcrit, cache, stack) for a in args]
+        if op == "and":
+            return all(vals)
+        if op == "or":
+            return any(vals)
+        if op == "atleast":              # >= N of the listed sub-expressions true
+            return sum(1 for v in vals if v) >= (node[3] or 0)
+        return False
     if kind == "geno":
         _, rsid, a1, a2 = node
         u = alleles.get(rsid)
