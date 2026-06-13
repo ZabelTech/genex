@@ -37,7 +37,7 @@ when the panel has no distribution for it, never a fabricated number.
 | Source | What it gives us | How it's used | Why / caveat |
 |---|---|---|---|
 | **PGS Catalog** (EBI, open) | ~5,000+ **published, author-validated** scores across ~650 traits; per-score **harmonised scoring files in GRCh37 *and* GRCh38**; metadata (`trait_reported`, `trait_efo`, `variants_number`, `weight_type`, sample **ancestry distribution**, performance metrics) | **Primary source.** Ingest the **GRCh37-harmonised** scoring file per score → per-variant `(chrom,pos,effect_allele,other_allele,weight)`; ingest metadata per score | Curated and validated by the original authors — preferred over rolling our own from raw associations (Rule 6: pick the more-tested). GRCh37-harmonised files mean **no query-time liftover** and no build-time liftover for most scores |
-| **GWAS Catalog** parent-trait diagram / EFO | A **closed, controlled** trait-category vocabulary (~17 parents: Cancer, Cardiovascular disease, Cardiovascular measurement, Metabolic disorder, Immune system disorder, Neurological disorder, Digestive system disorder, Body measurement, Lipid or lipoprotein measurement, Haematological measurement, Inflammatory measurement, Liver enzyme measurement, Response to drug, Biological process, Other measurement, Other disease, Other trait). Each EFO trait maps to **exactly one** category | The category becomes the **topic** taxonomy: one category per score, stored at build time. Backs the topics resource + the `topics` filter | Controlled and finite → a good resource-backed enum the client must choose from (see "Topics" below) |
+| **PGS Catalog `trait_category`** (+ underlying GWAS-Catalog/EFO taxonomy) | A **closed, controlled** category vocabulary (~17 parents: Cancer, Cardiovascular disease, Cardiovascular measurement, Metabolic disorder, Immune system disorder, Neurological disorder, Digestive system disorder, Body measurement, Lipid or lipoprotein measurement, Haematological measurement, Inflammatory measurement, Liver enzyme measurement, Response to drug, Biological process, Other measurement, Other disease, Other trait) | **Source of truth = PGS Catalog's own `trait_category`** (same provider we ingest scores from → self-consistent, no second dependency, refreshed atomically with the score dump). A score can map to **>1** category (it can have multiple EFO traits), so categories are **many-to-many**. Backs the topics resource + the `topics` filter | PGS's categories are already aligned with the EBI/GWAS EFO parents, so we get that taxonomy **without** maintaining an EFO→category join ourselves. Controlled and finite → a good resource-backed enum the client must choose from |
 | **1000 Genomes / HGDP** reference panels (public, downloadable genotypes) | The genotypes needed to **build an ancestry-stratified raw-score distribution** ourselves | **In-scope** build step (`build_prs_distributions.py`): run each scoring file over the panel → per-`(score_id, superpopulation)` distribution → percentile. The **only** way to get a percentile without access-controlled data | A percentile reference is **not a downloadable artifact** — it must be *computed* by scoring a cohort (what `pgsc_calc` does on the fly). PRS portability across ancestries is poor → distributions are **per reference-population** ([[ancestry-frequencies]]) |
 | **UK Biobank / other biobank** percentile tables | Ready-made percentile reference distributions | Would populate `prs_distributions` if ever licensed | **Access-controlled, not public** → we cannot ship them; the public 1000G/HGDP build above is the substitute |
 | ClinVar / PharmGKB | Clinical-significance / pharmacogenomic calls | **Not used here** | Monogenic / external (§17.A), not polygenic |
@@ -64,11 +64,14 @@ and the scorer log-transforms OR/HR weights. Stored, not inferred.
    CREATE TABLE prs_scores (
      score_id TEXT PRIMARY KEY,          -- PGSxxxxxx
      trait_reported TEXT, trait_efo TEXT,
-     topic TEXT,                         -- the single GWAS-Catalog parent category
      weight_type TEXT,                   -- 'beta' | 'OR' | 'HR'
      variants_number INTEGER,            -- as published (the denominator)
      genome_build TEXT,                  -- 'GRCh37' after harmonisation
      ancestry_distribution TEXT          -- JSON: development-sample ancestry mix
+   );
+   CREATE TABLE prs_score_topics (        -- many-to-many: PGS trait_category
+     score_id TEXT, topic TEXT,           -- a score can sit under >1 category
+     PRIMARY KEY (score_id, topic)
    );
    CREATE TABLE prs_models (
      score_id TEXT, chrom TEXT, pos INTEGER,   -- GRCh37 (hm_chr / hm_pos)
@@ -136,16 +139,18 @@ and the scorer log-transforms OR/HR weights. Stored, not inferred.
 
 ## Topics (resource-backed, the client is steered to use them)
 
-The `topic` column (one GWAS-Catalog parent category per score) is the filter axis. It
-is a **closed controlled vocabulary**, so it is exposed as a **resource** and the tool
-**validates against it** — three layers of steering, only the last of which is
-enforceable (MCP topic enums are advisory; a validation error is not):
+PGS Catalog's `trait_category` (the `prs_score_topics` join — a score may have several)
+is the filter axis. It is a **closed controlled vocabulary**, so it is exposed as a
+**resource** and the tool **validates against it** — three layers of steering, only the
+last of which is enforceable (MCP topic enums are advisory; a validation error is not):
 
 1. **Resource `genome://prs/topics`** — the authoritative list. Returns
    `{ total, topics: [{ topic, score_count, example_traits:[…] }] }`, derived live via
-   `SELECT topic, count(*) … GROUP BY topic` over `prs_scores` (only topics that
-   actually have ingested scores appear — no dead options). Same `_emit_resource` +
-   `_cap_list` plumbing as `genome://mesh`.
+   `SELECT topic, count(DISTINCT score_id) … FROM prs_score_topics GROUP BY topic` (only
+   topics that actually have ingested scores appear — no dead options). Same
+   `_emit_resource` + `_cap_list` plumbing as `genome://mesh`. The `topics` filter is a
+   **membership** match: a score is returned when **any** of its categories is in the
+   requested set (`WHERE topic IN (…)` over the join).
 2. **Tool description** tells the client, in words: *topics must be drawn from the
    `genome://prs/topics` resource; unknown topics are rejected.*
 3. **Validation in the tool** (the real enforcement, Rule 5 — code answers): an unknown
@@ -167,7 +172,7 @@ topic, first read `genome://prs/topics` and pass only those values.*
   ```
   PrsOut { total_matches, factors: [RiskFactor], truncated, truncation }   # Capped
   RiskFactor {
-    score_id, trait_reported, trait_efo, topic, weight_type,
+    score_id, trait_reported, trait_efo, topics: [str], weight_type,
     raw_score, variants_used, variants_total, coverage,
     percentile | null, reference_population | null,
     ancestry_flag | null,        # "reference_population_mismatch" when applicable
@@ -175,8 +180,9 @@ topic, first read `genome://prs/topics` and pass only those values.*
   }
   ```
 
-  - `topics` filters by category (validated against `genome://prs/topics`); `score_id` /
-    `trait` narrow to one score / trait (a one-item list — the by-id path).
+  - `topics` filters by category — **membership** match (a score with any matching
+    category is kept), validated against `genome://prs/topics`; `score_id` / `trait`
+    narrow to one score / trait (a one-item list — the by-id path).
   - `min_coverage` (default 0.9) **drops** scores below it; a fixed `LOW_COVERAGE=0.95`
     bar **flags** (not drops) the rest as `low_coverage` — two distinct behaviours.
   - **Default ordering `percentile_then_coverage` (decided):** the interpretable block
@@ -192,7 +198,8 @@ topic, first read `genome://prs/topics` and pass only those values.*
 - **New data source** `prs` in `config.py` (`_RESOLVE`/`_ENV`, `PRS_DB`, default
   `data/prs.db`), connected read-only like `snpedia`/`pubmed`; optional → `NotFound`
   with a "run build_prs_models.py" suggestion when absent.
-- **New tables** `prs_scores`, `prs_models`, `prs_distributions` (all three in scope).
+- **New tables** `prs_scores`, `prs_score_topics`, `prs_models`, `prs_distributions`
+  (all in scope).
 - **mcp.spec.md §8/§9/§10/§17** — move PRS (local raw score **+ percentile**) from
   out-of-scope-B into a scoped tool + resource; keep the **external
   GWAS-Catalog-derivation** path deferred (§17.A); and **narrow §17.C** so the
@@ -244,11 +251,13 @@ topic, first read `genome://prs/topics` and pass only those values.*
   returns all scores, ordered and paginated; revisit only if the redundancy proves
   unwieldy in practice.
 
-## Open decisions
+## Resolved decisions
 
-- **Topic source of truth.** Categories above are the GWAS-Catalog parent set; confirm at
-  build whether to read PGS Catalog's own `trait_category` endpoint or derive from the
-  GWAS diagram (they can differ slightly). One must be pinned so the resource is stable.
+- **Topic source of truth → PGS Catalog `trait_category`.** Use the catalog's own
+  categories (same provider as the scores → self-consistent, no second dependency,
+  refreshed with the dump), not a self-maintained EFO→category join off the GWAS
+  diagram. Because a score can carry several categories, topics are stored many-to-many
+  (`prs_score_topics`) and the filter is a membership match (above).
 
 ## Caveats / non-goals
 
