@@ -178,7 +178,7 @@ def _mesh(article: ET.Element) -> list[dict]:
     for mh in article.findall(".//MeshHeadingList/MeshHeading/DescriptorName"):
         name = _text(mh)
         if name:
-            out.append({"descriptor": name,
+            out.append({"descriptor": name, "ui": mh.get("UI"),
                         "major": 1 if mh.get("MajorTopicYN") == "Y" else 0})
     return out
 
@@ -220,12 +220,13 @@ CREATE TABLE IF NOT EXISTS articles (
 );
 CREATE TABLE IF NOT EXISTS authors  (pmid TEXT, ord INTEGER, last_name TEXT,
     fore_name TEXT, initials TEXT, collective_name TEXT, affiliation TEXT);
-CREATE TABLE IF NOT EXISTS mesh     (pmid TEXT, descriptor TEXT, major INTEGER);
+CREATE TABLE IF NOT EXISTS mesh     (pmid TEXT, descriptor TEXT, major INTEGER, ui TEXT);
 CREATE TABLE IF NOT EXISTS keywords (pmid TEXT, keyword TEXT);
 CREATE TABLE IF NOT EXISTS pub_types(pmid TEXT, pub_type TEXT);
 CREATE TABLE IF NOT EXISTS meta     (key TEXT PRIMARY KEY, value TEXT);
 CREATE INDEX IF NOT EXISTS idx_authors_pmid   ON authors(pmid);
 CREATE INDEX IF NOT EXISTS idx_mesh_pmid       ON mesh(pmid);
+CREATE INDEX IF NOT EXISTS idx_mesh_descriptor ON mesh(descriptor);
 CREATE INDEX IF NOT EXISTS idx_keywords_pmid   ON keywords(pmid);
 CREATE INDEX IF NOT EXISTS idx_pub_types_pmid  ON pub_types(pmid);
 """
@@ -256,8 +257,9 @@ def upsert(conn: sqlite3.Connection, rec: dict, fetched_utc: str) -> None:
         "affiliation) VALUES (?,?,?,?,?,?,?)",
         [(pmid, a["ord"], a["last_name"], a["fore_name"], a["initials"],
           a["collective_name"], a["affiliation"]) for a in rec["authors"]])
-    conn.executemany("INSERT INTO mesh(pmid,descriptor,major) VALUES (?,?,?)",
-                     [(pmid, m["descriptor"], m["major"]) for m in rec["mesh"]])
+    conn.executemany("INSERT INTO mesh(pmid,descriptor,major,ui) VALUES (?,?,?,?)",
+                     [(pmid, m["descriptor"], m["major"], m.get("ui"))
+                      for m in rec["mesh"]])
     conn.executemany("INSERT INTO keywords(pmid,keyword) VALUES (?,?)",
                      [(pmid, k) for k in rec["keywords"]])
     conn.executemany("INSERT INTO pub_types(pmid,pub_type) VALUES (?,?)",
@@ -303,6 +305,10 @@ def main(argv: list[str] | None = None) -> int:
         conn.execute("PRAGMA journal_mode=MEMORY")
         conn.execute("PRAGMA synchronous=OFF")
         conn.executescript(DDL)
+        # Migrate corpora that predate the mesh.ui column (DDL's CREATE IF NOT EXISTS
+        # won't add it to an existing table) so the ui-aware INSERT below stays valid.
+        if "ui" not in {r[1] for r in conn.execute("PRAGMA table_info(mesh)")}:
+            conn.execute("ALTER TABLE mesh ADD COLUMN ui TEXT")
 
         fetched: set[str] = set()
         failed_batches = 0

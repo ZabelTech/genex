@@ -18,7 +18,7 @@ import tempfile
 import unittest
 from contextlib import contextmanager
 
-from mcp_server.resources import _cap_region
+from mcp_server.resources import _cap_region, mesh_vocabulary_resource
 from mcp_server.schemas import (Article, ErrorOut, Finding, FindingsOut,
                                 LiteratureOut, VariantOut, VariantsOut)
 from mcp_server.tools import (_cap_response, query_findings, query_variant,
@@ -194,7 +194,24 @@ def _build_pubmed(path):
         CREATE TABLE authors (pmid TEXT, ord INTEGER, last_name TEXT,
             initials TEXT);
         CREATE TABLE pub_types (pmid TEXT, pub_type TEXT);
+        CREATE TABLE mesh (pmid TEXT, descriptor TEXT, major INTEGER, ui TEXT);
     """)
+    # MeSH descriptors (mesh-enrichment): each chosen NOT to appear in its paper's
+    # title/abstract, so a keyword hit can only come via the MeSH leg.
+    #   20724662 (cited by carried rs53576) -> 'Social Behavior': query_findings recall
+    #   125 (full-text cached) -> 'Hypertension': search_literature recall
+    #   'Humans' on several -> the high-frequency check-tag for the vocabulary resource
+    c.executemany("INSERT INTO mesh VALUES (?,?,?,?)", [
+        ("123", "Empathy", 1, "D004645"),
+        ("20724662", "Social Behavior", 1, "D012919"),
+        ("20724662", "Humans", 0, "D006801"),
+        ("125", "Hypertension", 1, "D006973"),
+        ("125", "Humans", 0, "D006801"),
+        ("301", "Humans", 0, "D006801"),
+        # 300's title has 'powerword' but not 'empathy'; tagged 'Empathy' so a query
+        # for 'empathy' hits 123 by TEXT (title) and 300 by MeSH only -> ordering test.
+        ("300", "Empathy", 0, "D004645"),
+    ])
     c.executemany("INSERT INTO pub_types VALUES (?,?)", [
         ("20724662", "Journal Article"),
         ("20724662", "Randomized Controlled Trial"),
@@ -649,8 +666,9 @@ class ToolTests(unittest.TestCase):
     def test_literature_restricted_to_fulltext(self):
         # 20724662 matches 'neuropeptide' but its full text isn't cached -> excluded.
         self.assertEqual(run(search_literature(query="neuropeptide")).total_matches, 0)
-        # 123's full text IS cached -> returned.
-        e = run(search_literature(query="empathy"))
+        # 123's full text IS cached -> returned. 'receptor' is unique to 123's title
+        # and matches no MeSH tag, so it isolates the full-text restriction.
+        e = run(search_literature(query="receptor"))
         self.assertEqual((e.total_matches, e.articles[0].pmid), (1, "123"))
 
     def test_literature_offset_pagination(self):
@@ -892,6 +910,56 @@ class ToolTests(unittest.TestCase):
         # this was a false-positive snpedia finding; now it is correctly absent.
         self.assertEqual(run(query_findings(keyword="rawonlymarker")).total_matches, 0)
 
+    # ── MeSH-tag recall (mesh-enrichment): keyword also matches MeSH descriptors ──
+    def test_findings_keyword_matches_mesh(self):
+        # 20724662 is cited by carried rs53576 and tagged MeSH 'Social Behavior' — a
+        # phrase absent from its title ('Oxytocin neuropeptide study') and abstract
+        # ('vasopressin signaling'). The keyword reaches it ONLY via the MeSH leg,
+        # surfacing a pmid finding anchored to the citing variant.
+        f = run(query_findings(keyword="Social Behavior"))
+        pmid_f = {x.id: x for x in f.findings if x.type == "pmid"}
+        self.assertIn("20724662", pmid_f)
+        self.assertEqual(pmid_f["20724662"].variant_id, "rs53576")
+
+    def test_literature_keyword_matches_mesh(self):
+        # 125 is full-text cached and tagged MeSH 'Hypertension' (not in its title
+        # 'pagingdoc one' / abstract 'x'). The keyword matches via MeSH; a MeSH-only
+        # hit carries no bm25 score.
+        r = run(search_literature(query="Hypertension"))
+        hit = next((a for a in r.articles if a.pmid == "125"), None)
+        self.assertIsNotNone(hit, "MeSH-only paper not returned")
+        self.assertIsNone(hit.score)            # matched on MeSH, not text -> no bm25
+
+    def test_literature_text_hit_outranks_mesh_only(self):
+        # 'empathy' is in 123's TITLE (text hit, scored) and is the MeSH tag on 300
+        # (word absent from 300 -> MeSH-only, no score). The scored text hit must rank
+        # before the MeSH-only hit.
+        r = run(search_literature(query="empathy"))
+        pmids = [a.pmid for a in r.articles]
+        self.assertIn("123", pmids)
+        self.assertIn("300", pmids)
+        self.assertLess(pmids.index("123"), pmids.index("300"))
+        self.assertIsNotNone(r.articles[pmids.index("123")].score)
+        self.assertIsNone(r.articles[pmids.index("300")].score)
+
+    def test_mesh_vocabulary_resource(self):
+        v = json.loads(run(mesh_vocabulary_resource()))
+        names = {d["descriptor"]: d for d in v["descriptors"]}
+        self.assertIn("Social Behavior", names)
+        self.assertEqual(names["Social Behavior"]["ui"], "D012919")
+        # 'Humans' tags the most papers (20724662, 125, 301) -> first, count 3.
+        self.assertEqual(v["descriptors"][0]["descriptor"], "Humans")
+        self.assertEqual(names["Humans"]["n"], 3)
+        self.assertEqual(v["total_descriptors"], len(v["descriptors"]))
+
+    def test_mesh_vocabulary_resource_caps(self):
+        # The full-vocabulary dump honours the response cap (most-frequent kept),
+        # never a silent cut — total stays the true count.
+        with budget(220):
+            v = json.loads(run(mesh_vocabulary_resource()))
+        self.assertTrue(v.get("truncated"))
+        self.assertGreater(v["total_descriptors"], len(v["descriptors"]))
+
     # ── relevance ranking: graceful LIKE fallback when the FTS index is absent ──
     def test_search_fallback_without_fts_index(self):
         # With the FTS tables absent, all three paths must still return the old LIKE
@@ -913,6 +981,10 @@ class ToolTests(unittest.TestCase):
             # query_findings: LIKE leg still matches the page (raw_json) + summary.
             qf = run(query_findings(keyword="oxytocin"))
             self.assertTrue(any(x.id == "rs53576" for x in qf.findings))
+            # MeSH-tag recall still works without mesh_fts (token-AND LIKE fallback
+            # over the mesh table): 'Social Behavior' -> cited paper 20724662.
+            qm = run(query_findings(keyword="Social Behavior"))
+            self.assertIn("20724662", [x.id for x in qm.findings if x.type == "pmid"])
         finally:
             os.environ["PUBMED_DB"], os.environ["SNPEDIA_DB"] = prev_p, prev_s
 

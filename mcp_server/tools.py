@@ -361,11 +361,14 @@ async def query_findings(rsid: str | None = None, gene: str | None = None,
     """Findings for the user's genome — generic `Finding` objects with a `type`:
     "snpedia" (a genotype you carry that SNPedia annotates: id=rsid, content=page
     wikitext, magnitude/repute, pmids=papers the page cites) and "pmid" (a paper
-    cited by a variant you carry whose title/abstract matched `keyword`: id=PMID,
-    content=abstract, year/journal/pub_types, anchored to the variant via
-    variant_id). Without `keyword` only snpedia findings are returned. With `keyword`
-    you get snpedia findings whose own annotation (summary or page) matches PLUS pmid
-    findings for cited papers whose abstract/title matches — both. Filter by gene,
+    cited by a variant you carry whose title/abstract OR MeSH descriptors matched
+    `keyword`: id=PMID, content=abstract, year/journal/pub_types, anchored to the
+    variant via variant_id). Without `keyword` only snpedia findings are returned.
+    With `keyword` you get snpedia findings whose own annotation (summary or page)
+    matches PLUS pmid findings for cited papers whose abstract/title OR MeSH terms
+    match — both. MeSH adds curated-vocabulary recall (e.g. keyword "hypertension"
+    catches papers NLM tagged with that descriptor though the word is absent from the
+    abstract; see the `genome://mesh` resource for the vocabulary). Filter by gene,
     magnitude range, repute, chromosome. `content` (full wikitext/abstract) is always
     populated for the returned set. Snpedia findings carry a clump_id/clump_size
     grouping correlated odds ratios (don't multiply); `clump=True` collapses each
@@ -503,10 +506,40 @@ def _snpedia_keyword_rsids(sn, keyword) -> set:
     return rsids
 
 
+def _mesh_match_pmids(pm, keyword) -> set | None:
+    """PMIDs whose MeSH descriptors match `keyword` — curated-vocabulary recall
+    (mesh-enrichment spec, Consumer A: tag match, not thesaurus expansion). Prefers
+    the `mesh_fts` index (porter-stemmed, AND-tokenized via `_fts_query`, same
+    surface as the title/abstract search); falls back to a token-AND LIKE over the
+    `mesh` table when the index isn't built. Returns the matching PMID set, an empty
+    set when the keyword has no usable tokens, or None when the corpus carries no
+    MeSH data at all (so the caller skips the MeSH leg rather than claiming a miss)."""
+    if _has_table(pm, "mesh_fts"):
+        m = _fts_query(keyword)
+        if not m:
+            return set()
+        try:
+            return {r[0] for r in pm.execute(
+                "SELECT pmid FROM mesh_fts WHERE mesh_fts MATCH ?", (m,))}
+        except sqlite3.OperationalError:
+            pass  # malformed MATCH -> fall through to the LIKE scan
+    if _has_table(pm, "mesh"):
+        toks = [t for t in re.split(r"\s+", keyword.strip()) if t]
+        if not toks:
+            return set()
+        where = " AND ".join(["descriptor LIKE ?"] * len(toks))
+        return {r[0] for r in pm.execute(
+            f"SELECT DISTINCT pmid FROM mesh WHERE {where}",
+            [f"%{t}%" for t in toks])}
+    return None
+
+
 def _pmid_findings(carried, keyword, include_retracted=False):
     """type='pmid' findings: papers cited by the user's carried variants whose title
-    or abstract matches `keyword`. Each is anchored to a carried variant (variant_id,
-    the highest-magnitude one citing it); content = the abstract; year/journal/
+    or abstract matches `keyword` — OR whose MeSH descriptors match it (curated-
+    vocabulary recall, mesh-enrichment spec; `_mesh_match_pmids`). Each is anchored
+    to a carried variant (variant_id, the highest-magnitude one citing it); content =
+    the abstract; year/journal/
     pub_types/evidence_tier carry the evidence signal. `pmids` (this paper's own
     reference list) is deferred until reference extraction (mcp.spec.md §8) — null
     for now. Retracted papers are excluded by default (include_retracted to keep
@@ -554,12 +587,22 @@ def _pmid_findings(carried, keyword, include_retracted=False):
             # degrade — no tier signal, no retraction filter (graceful fallback).
             has_tier = _has_columns(pm, "articles", "evidence_tier", "retracted")
             extra = ",evidence_tier,retracted" if has_tier else ""
+            # MeSH-tag recall: cited papers whose descriptors match the keyword, even
+            # when the title/abstract don't (mesh-enrichment spec). Scoped to the
+            # cited set so the per-batch predicate stays bounded.
+            mesh_hit = _mesh_match_pmids(pm, keyword)
+            mesh_hit = (mesh_hit & set(cited)) if mesh_hit else set()
             for i in range(0, len(allp), 900):
                 ch = allp[i:i + 900]; ph = ",".join("?" * len(ch))
+                mh = [p for p in ch if p in mesh_hit]
+                cond = "abstract LIKE ? OR title LIKE ?"
+                params = [*ch, like, like]
+                if mh:
+                    cond += f" OR pmid IN ({','.join('?' * len(mh))})"
+                    params += mh
                 for r in pm.execute(
                         f"SELECT pmid,title,abstract,year,journal{extra} FROM articles "
-                        f"WHERE pmid IN ({ph}) AND (abstract LIKE ? OR title LIKE ?)",
-                        [*ch, like, like]):
+                        f"WHERE pmid IN ({ph}) AND ({cond})", params):
                     if (has_tier and not include_retracted
                             and r["retracted"]):
                         retracted_excluded += 1
@@ -749,11 +792,14 @@ async def search_literature(query: str | None = None, max_results: int = 10,
                             offset: int = 0,
                             include_retracted: bool = False,
                             order_by: str = "relevance") -> LiteratureOut | ErrorOut:
-    """Search this genome's literature (title + abstract) — titles, journals,
-    authors, abstracts, PMIDs. Fully local — no external API call. A `query` keyword
-    search returns ONLY papers whose full text is cached locally (the deep layer;
-    abstract-only papers are reached via query_findings instead), ranked by
-    relevance (BM25, title weighted above abstract) by default; page with
+    """Search this genome's literature (title + abstract + MeSH terms) — titles,
+    journals, authors, abstracts, PMIDs. Fully local — no external API call. A
+    `query` keyword search matches the title/abstract AND the paper's MeSH descriptors
+    (curated-vocabulary recall — no extra parameter; the `genome://mesh` resource
+    lists the vocabulary), and returns ONLY papers whose full text is cached locally
+    (the deep layer; abstract-only papers are reached via query_findings instead),
+    ranked by relevance (BM25, title weighted above abstract; MeSH-only hits rank
+    after scored text hits) by default; page with
     `max_results` (≤50) + `offset` (`total_matches` is the full count). `order_by`:
     "relevance" (default), "year" (newest first), or "evidence" (evidence tier
     desc, then relevance). Each result carries a `score` (BM25 relevance) and
@@ -893,44 +939,58 @@ def _search_literature(query, max_results, offset, include_abstract,
 
 def _search_literature_fts(pm, query, max_results, offset, include_abstract,
                            order_by, ft, ret, has_ret, include_retracted):
-    """FTS5/BM25 keyword search over `articles_fts`. Joins each match back to
-    `articles` for the surfaced columns + the full-text restriction (`ft`) + the
-    retraction filter (`ret`). Ranks by bm25 (title ×10 > abstract ×1) so a title
-    hit outranks a body-only hit; `year` is the tiebreaker (and the primary key for
-    order_by="year"). Consumes `articles.evidence_tier` defensively (sibling
-    evidence-tier spec): surfaced as a field always, used as the primary sort only
-    for order_by="evidence", and if that column is absent the evidence mode degrades
-    to pure relevance — never references a missing column. Drops retracted papers by
-    default and surfaces the count (`retracted_excluded`), mirroring the LIKE path.
+    """FTS5/BM25 keyword search over `articles_fts`, widened by MeSH-tag recall
+    (mesh-enrichment spec). A paper matches when its title/abstract match the query
+    (scored by bm25, title ×10 > abstract ×1) OR — when `mesh_fts` is built — when a
+    MeSH descriptor matches the same keyword (curated-vocabulary recall, no extra
+    parameter). The bm25 score rides a LEFT JOIN so text hits keep their score and
+    rank first; MeSH-only hits have score=null and sort after (by year). Joins back
+    to `articles` for the surfaced columns + the full-text restriction (`ft`) + the
+    retraction filter (`ret`). Consumes `articles.evidence_tier` defensively (sibling
+    evidence-tier spec): surfaced always, the primary sort only for
+    order_by="evidence", degrading to relevance when the column is absent. Drops
+    retracted papers by default and surfaces the count (`retracted_excluded`).
     Returns None on a malformed MATCH so the caller falls back to LIKE (no FTS5
     syntax error escapes)."""
     match = _fts_query(query)
     if match is None:
         return LiteratureOut(query=query, total_matches=0, returned=0, articles=[])
+    mesh_on = _has_table(pm, "mesh_fts")
     has_tier = _has_columns(pm, "articles", "evidence_tier")
     tier_sel = "a.evidence_tier AS evidence_tier" if has_tier else "NULL AS evidence_tier"
-    # bm25() is more-negative = more-relevant; ascending puts best first.
-    rank = "bm25(articles_fts, ?, ?)"
+    # Candidate = text hit (LEFT JOIN matched -> t.rowid not null) OR MeSH hit.
+    cand = "t.rowid IS NOT NULL"
+    mesh_p = []
+    if mesh_on:
+        cand += " OR a.pmid IN (SELECT pmid FROM mesh_fts WHERE mesh_fts MATCH ?)"
+        mesh_p = [match]
+    # `t.score IS NULL` == MeSH-only hit -> always ranked after scored text hits.
     if order_by == "year":
-        order = "a.year DESC NULLS LAST, score, a.pmid"
+        order = "a.year DESC NULLS LAST, (t.score IS NULL), t.score, a.pmid"
     elif order_by == "evidence" and has_tier:
-        # tier desc, then relevance (best bm25), then year — explicit quality-first.
-        order = "a.evidence_tier DESC NULLS LAST, score, a.year DESC NULLS LAST, a.pmid"
+        order = ("a.evidence_tier DESC NULLS LAST, (t.score IS NULL), t.score, "
+                 "a.year DESC NULLS LAST, a.pmid")
     else:  # relevance (default), or evidence degraded to relevance (no tier column)
-        order = "score, a.year DESC NULLS LAST, a.pmid"
-    base = ("FROM articles_fts JOIN articles a ON a.rowid = articles_fts.rowid "
-            f"WHERE articles_fts MATCH ?{ft}")
+        order = "(t.score IS NULL), t.score, a.year DESC NULLS LAST, a.pmid"
+    cnt_join = ("LEFT JOIN (SELECT rowid FROM articles_fts WHERE articles_fts MATCH ?) "
+                "t ON t.rowid = a.rowid")
+    sel_join = ("LEFT JOIN (SELECT rowid, bm25(articles_fts, ?, ?) AS score "
+                "FROM articles_fts WHERE articles_fts MATCH ?) t ON t.rowid = a.rowid")
     try:
-        total = pm.execute(f"SELECT count(*) {base}{ret}", (match,)).fetchone()[0]
+        cbase = f"FROM articles a {cnt_join} WHERE ({cand}){ft}"
+        total = pm.execute(f"SELECT count(*) {cbase}{ret}",
+                           [match, *mesh_p]).fetchone()[0]
         retracted_excluded = 0
         if has_ret and not include_retracted:
             retracted_excluded = pm.execute(
-                f"SELECT count(*) {base} AND a.retracted=1", (match,)).fetchone()[0]
+                f"SELECT count(*) {cbase} AND a.retracted=1",
+                [match, *mesh_p]).fetchone()[0]
         rows = pm.execute(
             f"SELECT {', '.join('a.' + c for c in _ART_COLS.split(','))}, "
-            f"{rank} AS score, {tier_sel} {base}{ret} "
-            f"ORDER BY {order} LIMIT ? OFFSET ?",
-            (BM25_TITLE_W, BM25_ABSTRACT_W, match, max_results, offset)).fetchall()
+            f"t.score AS score, {tier_sel} FROM articles a {sel_join} "
+            f"WHERE ({cand}){ft}{ret} ORDER BY {order} LIMIT ? OFFSET ?",
+            [BM25_TITLE_W, BM25_ABSTRACT_W, match, *mesh_p,
+             max_results, offset]).fetchall()
     except sqlite3.OperationalError:
         return None  # malformed MATCH -> caller's LIKE fallback (no syntax error out)
     arts = [_article_from_row(pm, r, include_abstract, score=r["score"],

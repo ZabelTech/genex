@@ -2,12 +2,16 @@
 """Build the FTS5 search indexes that back relevance ranking (specs/backlog/
 relevance-ranking.spec.md).
 
-Two indexes, one shared population function each:
+Indexes, one shared population function each:
 
   * `articles_fts(title, abstract)` — an external-content FTS5 table over
     `articles` in pubmed.sqlite. `journal` is deliberately NOT indexed (journal
     names match everywhere and add noise). `_search_literature` queries it and
     ranks by bm25 with the title weighted above the abstract.
+  * `mesh_fts(pmid, descriptor)` — an FTS5 table over the `mesh` descriptors in
+    pubmed.sqlite (`pmid` UNINDEXED — it rides along for retrieval, not matching).
+    Lets the literature/findings keyword search match MeSH terms (curated-vocabulary
+    recall, mesh-enrichment.spec). Built only when a `mesh` table is present.
   * `snpedia_fts(rsid, title, body)` — an FTS5 table over the EXTRACTED wikitext
     (via the same `_wikitext()` the tools use), keyed by rsID/title, in
     snpedia.db. NOT external-content: the body is a transform of `raw_json`, not
@@ -80,6 +84,22 @@ def build_articles_fts(conn: sqlite3.Connection) -> int:
     return conn.execute("SELECT count(*) FROM articles_fts").fetchone()[0]
 
 
+def build_mesh_fts(conn: sqlite3.Connection) -> int:
+    """(Re)build `mesh_fts(pmid UNINDEXED, descriptor)` over the `mesh` table in an
+    open pubmed.sqlite connection, so the keyword search can match MeSH descriptors
+    (mesh-enrichment spec). `pmid` is UNINDEXED — carried for retrieval, never a
+    MATCH target. Idempotent: drops + recreates. Returns the indexed row count, or 0
+    (and drops any stale table) when there is no `mesh` table. The caller commits."""
+    conn.execute("DROP TABLE IF EXISTS mesh_fts")
+    if not _has_table(conn, "mesh"):
+        return 0
+    conn.execute("CREATE VIRTUAL TABLE mesh_fts USING fts5("
+                 "pmid UNINDEXED, descriptor, tokenize='porter unicode61')")
+    conn.execute("INSERT INTO mesh_fts(pmid,descriptor) "
+                 "SELECT pmid, descriptor FROM mesh")
+    return conn.execute("SELECT count(*) FROM mesh_fts").fetchone()[0]
+
+
 def build_snpedia_fts(conn: sqlite3.Connection) -> int:
     """(Re)build `snpedia_fts(rsid, title, body)` over the EXTRACTED wikitext of
     `snpedia_pages` in an open snpedia.db connection. Not external-content: the
@@ -113,14 +133,17 @@ def _has_table(conn, name) -> bool:
                         "AND name=?", (name,)).fetchone() is not None
 
 
-def build_pubmed_index(path: str) -> int:
+def build_pubmed_index(path: str) -> tuple[int, int]:
+    """Build articles_fts and (when a `mesh` table is present) mesh_fts in the
+    pubmed.sqlite at `path`. Returns (articles_indexed, mesh_rows_indexed)."""
     conn = sqlite3.connect(path)
     try:
         if not _has_table(conn, "articles"):
             raise SystemExit(f"ERROR: no 'articles' table in {path}")
         n = build_articles_fts(conn)
+        m = build_mesh_fts(conn)
         conn.commit()
-        return n
+        return n, m
     finally:
         conn.close()
 
@@ -159,8 +182,10 @@ def main(argv: list[str] | None = None) -> int:
         if not os.path.exists(pubmed):
             print(f"ERROR: pubmed DB not found: {pubmed}", file=sys.stderr)
             return 1
-        n = build_pubmed_index(pubmed)
+        n, m = build_pubmed_index(pubmed)
         print(f"articles_fts: indexed {n:,} articles in {pubmed}", file=sys.stderr)
+        if m:
+            print(f"mesh_fts: indexed {m:,} MeSH rows in {pubmed}", file=sys.stderr)
         did = True
     if snpedia:
         if not os.path.exists(snpedia):

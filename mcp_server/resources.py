@@ -34,6 +34,19 @@ async def article_resource(pmid: str) -> str:
     return (await search_literature(pmid=pmid)).model_dump_json()
 
 
+@mcp.resource("genome://mesh")
+async def mesh_vocabulary_resource() -> str:
+    """The full MeSH controlled vocabulary present in this genome's literature corpus
+    — every descriptor the keyword search matches against (mesh-enrichment spec).
+    Each entry: `descriptor`, `ui` (MeSH UI, e.g. D006973), `n` (papers carrying it),
+    `major_n` (papers where it's a major topic), most frequent first. Use it to pick a
+    precise descriptor: search_literature / query_findings match MeSH by keyword, so a
+    `query`/`keyword` of an exact descriptor is the highest-recall way in. Large; the
+    response cap may trim the long tail (the most frequent are kept — see
+    `truncation`)."""
+    return json.dumps(await asyncio.to_thread(_mesh_vocabulary))
+
+
 @mcp.resource("genome://region/{chrom}/{start}/{end}")
 async def region_resource(chrom: str, start: str, end: str) -> str:
     """All variants in a GRCh37 region [start, end] (capped at 1000)."""
@@ -81,6 +94,59 @@ def _region(chrom, start, end, build="GRCh37") -> dict:
          "lifted_from": lifted_from, "count": len(rows),
          "variants": [_row(r) for r in rows]},
         config.max_response_chars())
+
+
+def _mesh_vocabulary() -> dict:
+    """All MeSH descriptors in the pubmed corpus with document frequency + UI, most
+    frequent first. Capped to the response budget (most-frequent kept) — never a
+    silent cut. {total_descriptors:0, descriptors:[]} when the corpus has no MeSH."""
+    try:
+        with closing(config.connect_ro("pubmed")) as pm:
+            if not tools._has_table(pm, "mesh"):
+                return {"total_descriptors": 0, "descriptors": [],
+                        "note": "this corpus carries no MeSH data"}
+            rows = pm.execute(
+                "SELECT descriptor, MAX(ui) AS ui, count(*) AS n, "
+                "COALESCE(sum(major),0) AS major_n FROM mesh "
+                "GROUP BY descriptor ORDER BY n DESC, descriptor").fetchall()
+    except GenoscopeError as ex:
+        return error_payload(ex)
+    descriptors = [{"descriptor": r["descriptor"], "ui": r["ui"],
+                    "n": r["n"], "major_n": r["major_n"]} for r in rows]
+    payload = {"total_descriptors": len(descriptors), "descriptors": descriptors,
+               "attribution": "MeSH (Medical Subject Headings), U.S. NLM"}
+    return _cap_list(
+        payload, "descriptors", config.max_response_chars(),
+        "response capped at {budget} chars: returned the {k} most frequent of {n} "
+        "MeSH descriptors; raise GENOSCOPE_MAX_RESPONSE_CHARS for the full vocabulary")
+
+
+def _cap_list(payload: dict, key: str, budget: int, note: str) -> dict:
+    """Shed trailing items from `payload[key]` (already ordered most-useful-first)
+    until the JSON fits `budget`, setting `truncated`/`truncation` (response-size-limit
+    spec — never a silent cut). A scalar total alongside the list (e.g.
+    `total_descriptors`) stays the true full count. Mirrors `_cap_region`'s binary
+    search; generic over the list key so non-tool resources share the contract."""
+    full = payload.get(key)
+    if not full or len(json.dumps(payload)) <= budget:
+        return payload
+    n = len(full)
+
+    def measure(k: int) -> int:
+        payload[key] = full[:k]
+        payload["truncated"] = True
+        payload["truncation"] = note.format(budget=budget, k=k, n=n)
+        return len(json.dumps(payload))
+
+    lo, hi, best = 0, n, 0
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if measure(mid) <= budget:
+            best, lo = mid, mid + 1
+        else:
+            hi = mid - 1
+    measure(best)
+    return payload
 
 
 def _cap_region(payload: dict, budget: int) -> dict:
