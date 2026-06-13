@@ -22,12 +22,15 @@ caller narrow to the topics they care about."**
 ## Relationship to existing scope (§17)
 
 mcp.spec.md §17.A defers `polygenic_risk` as an **external** tool (GWAS Catalog at
-query time), and §17.B notes the `prs_distributions` DB is absent → percentile `null`.
-This spec is the **local-data** version: ingest published PGS Catalog weight files into
-`data/` at build time (like `snpedia.db` / `pubmed.sqlite`), and at query time compute
-the **raw score** by position-join against the genome — **no external API call at query
-time.** Percentile is returned **only if** a reference distribution is present;
-otherwise `null` with a reason, exactly as §17.B already states.
+query time); §17.B notes the `prs_distributions` DB is absent → percentile `null`; and
+§17.C lists PRS distribution generation as always-out. This spec is the **local-data**
+version: ingest published PGS Catalog weight files into `data/` at build time (like
+`snpedia.db` / `pubmed.sqlite`), and at query time compute the **raw score** by
+position-join against the genome — **no external API call at query time.** It also
+**builds `prs_distributions` offline** from a public reference panel (1000G), so a
+percentile is normally available — this narrows §17.B/§17.C rather than living within
+them (see Design step 5 and the scope note there). A score still returns `percentile=null`
+when the panel has no distribution for it, never a fabricated number.
 
 ## Research — what public data can be factored in
 
@@ -35,8 +38,8 @@ otherwise `null` with a reason, exactly as §17.B already states.
 |---|---|---|---|
 | **PGS Catalog** (EBI, open) | ~5,000+ **published, author-validated** scores across ~650 traits; per-score **harmonised scoring files in GRCh37 *and* GRCh38**; metadata (`trait_reported`, `trait_efo`, `variants_number`, `weight_type`, sample **ancestry distribution**, performance metrics) | **Primary source.** Ingest the **GRCh37-harmonised** scoring file per score → per-variant `(chrom,pos,effect_allele,other_allele,weight)`; ingest metadata per score | Curated and validated by the original authors — preferred over rolling our own from raw associations (Rule 6: pick the more-tested). GRCh37-harmonised files mean **no query-time liftover** and no build-time liftover for most scores |
 | **GWAS Catalog** parent-trait diagram / EFO | A **closed, controlled** trait-category vocabulary (~17 parents: Cancer, Cardiovascular disease, Cardiovascular measurement, Metabolic disorder, Immune system disorder, Neurological disorder, Digestive system disorder, Body measurement, Lipid or lipoprotein measurement, Haematological measurement, Inflammatory measurement, Liver enzyme measurement, Response to drug, Biological process, Other measurement, Other disease, Other trait). Each EFO trait maps to **exactly one** category | The category becomes the **topic** taxonomy: one category per score, stored at build time. Backs the topics resource + the `topics` filter | Controlled and finite → a good resource-backed enum the client must choose from (see "Topics" below) |
-| **1000 Genomes / HGDP** reference panels (public) | Per-population genotypes to **build an ancestry-stratified raw-score distribution** offline | *Optional* build step → `prs_distributions`; the **only** way to get a percentile without access-controlled data | PRS portability across ancestries is poor — a distribution is **per reference-population** ([[ancestry-frequencies]]) |
-| **UK Biobank / other biobank** percentile tables | Ready-made percentile reference distributions | Would populate `prs_distributions` if ever licensed | **Access-controlled, not public** → we cannot ship them; another reason percentile defaults to `null` |
+| **1000 Genomes / HGDP** reference panels (public, downloadable genotypes) | The genotypes needed to **build an ancestry-stratified raw-score distribution** ourselves | **In-scope** build step (`build_prs_distributions.py`): run each scoring file over the panel → per-`(score_id, superpopulation)` distribution → percentile. The **only** way to get a percentile without access-controlled data | A percentile reference is **not a downloadable artifact** — it must be *computed* by scoring a cohort (what `pgsc_calc` does on the fly). PRS portability across ancestries is poor → distributions are **per reference-population** ([[ancestry-frequencies]]) |
+| **UK Biobank / other biobank** percentile tables | Ready-made percentile reference distributions | Would populate `prs_distributions` if ever licensed | **Access-controlled, not public** → we cannot ship them; the public 1000G/HGDP build above is the substitute |
 | ClinVar / PharmGKB | Clinical-significance / pharmacogenomic calls | **Not used here** | Monogenic / external (§17.A), not polygenic |
 | Raw GWAS Catalog associations | SNP→trait betas we could sum ourselves | **Not used here** | Uncurated, LD-confounded, unvalidated — exactly the naive stacking the PGS Catalog scores exist to replace |
 
@@ -72,11 +75,14 @@ and the scorer log-transforms OR/HR weights. Stored, not inferred.
      effect_allele TEXT, other_allele TEXT, weight REAL,
      PRIMARY KEY (score_id, chrom, pos)
    );
-   -- optional, usually absent (built separately from a public reference panel):
+   -- populated in-scope by build_prs_distributions.py (step 5), per superpopulation:
    CREATE TABLE prs_distributions (
-     score_id TEXT, reference_population TEXT,
-     -- e.g. a quantile lattice or mean/sd for a normal approximation
-     stats_json TEXT, PRIMARY KEY (score_id, reference_population)
+     score_id TEXT, reference_population TEXT,  -- EUR/AFR/EAS/SAS/AMR (1000G superpops)
+     -- a quantile lattice (e.g. 1001 sorted percentile breakpoints) computed by
+     -- scoring the panel; raw_score -> percentile is a binary search over it
+     stats_json TEXT,
+     panel TEXT, n INTEGER,                     -- provenance: '1000G', cohort size
+     PRIMARY KEY (score_id, reference_population)
    );
    ```
 
@@ -95,15 +101,38 @@ and the scorer log-transforms OR/HR weights. Stored, not inferred.
 
 3. **Report coverage honestly** (Rule 11; ties into mcp.spec.md §7.2 coverage track).
    Each evaluated score returns `variants_used / variants_total` and a `coverage`
-   fraction. Below `min_coverage` (default 0.9) the score is **flagged** (kept in the
-   list with a `low_coverage` caveat) rather than silently returned as if complete; a
-   per-call `min_coverage` can drop them entirely.
+   fraction. `min_coverage` (default 0.9) is a single **drop** threshold: scores below
+   it are excluded from the list (their coverage is too low for the raw score to mean
+   anything). A separate **fixed** advisory bar (`LOW_COVERAGE = 0.95`) attaches a
+   `low_coverage` caveat to scores that clear `min_coverage` but are still incomplete —
+   so "dropped" and "flagged" are two distinct, non-overlapping behaviours, not one
+   ambiguous knob. Missing variants are never imputed as dosage 0 (step 2).
 
-4. **Percentile only with a distribution.** If `prs_distributions` has a matching
-   `(score_id, reference_population)` row, map the raw score to a percentile; otherwise
-   `percentile=null` with a clear reason. **Ancestry matters for the reference** — see
-   [[ancestry-frequencies]]; pass `population` (from `infer_ancestry`) to pick the
-   reference and to flag a EUR-derived score evaluated on a non-EUR genome.
+4. **Percentile from the reference distribution.** With `prs_distributions` populated
+   (step 5, in scope), map the raw score to a percentile by binary search over the
+   matching `(score_id, reference_population)` quantile lattice. **Ancestry picks the
+   reference**: pass `population` (from `infer_ancestry`) → use that superpopulation's
+   distribution and set `ancestry_flag` when the score's development ancestry differs
+   (a EUR-derived score read against an AFR genome is poorly calibrated,
+   [[ancestry-frequencies]]). When no `population` is given, default to the score's
+   majority development ancestry and say so. A score with **no** distribution row (panel
+   coverage gap) still returns `percentile=null` with `no_reference_distribution` — never
+   a fabricated percentile.
+
+5. **Build the reference distribution from a public panel (in scope).**
+   `build_prs_distributions.py` runs each ingested scoring file over the **1000 Genomes**
+   panel (public genotypes; HGDP optional), grouped by the 1000G **superpopulation**
+   labels, and stores a per-`(score_id, superpopulation)` quantile lattice in
+   `prs_distributions`. This is a one-off **build artifact**, not query-time generation,
+   and it is what turns the raw score into an interpretable percentile.
+
+   > **Scope note (reverses a standing exclusion).** mcp.spec.md §17.C lists "PRS
+   > distribution generation" as *always out*. This step **deliberately reverses that**,
+   > on the rationale that an *offline build over a public reference panel* is a static
+   > artifact (like `snpedia.db`), categorically different from *per-user, query-time*
+   > distribution generation — which stays out. Amend §17.C to scope the exclusion to
+   > query-time/per-user generation when this lands. Flagged rather than averaged
+   > (Rule 6).
 
 ## Topics (resource-backed, the client is steered to use them)
 
@@ -148,6 +177,8 @@ topic, first read `genome://prs/topics` and pass only those values.*
 
   - `topics` filters by category (validated against `genome://prs/topics`); `score_id` /
     `trait` narrow to one score / trait (a one-item list — the by-id path).
+  - `min_coverage` (default 0.9) **drops** scores below it; a fixed `LOW_COVERAGE=0.95`
+    bar **flags** (not drops) the rest as `low_coverage` — two distinct behaviours.
   - **Default ordering `percentile_then_coverage` (decided):** the interpretable block
     first — scores with a percentile, most-elevated risk first — then the
     `percentile=null` scores ranked by `coverage` desc. `score_id` is the final
@@ -161,16 +192,19 @@ topic, first read `genome://prs/topics` and pass only those values.*
 - **New data source** `prs` in `config.py` (`_RESOLVE`/`_ENV`, `PRS_DB`, default
   `data/prs.db`), connected read-only like `snpedia`/`pubmed`; optional → `NotFound`
   with a "run build_prs_models.py" suggestion when absent.
-- **New tables** `prs_scores`, `prs_models` (+ optional `prs_distributions`).
-- **mcp.spec.md §8/§9/§10/§17** — move PRS (local raw score) from out-of-scope-B into a
-  scoped tool + resource; keep the **external GWAS-Catalog-derivation** path deferred
-  (§17.A), and keep PRS **distribution generation** out (§17.C — we only *use* a
-  supplied distribution).
+- **New tables** `prs_scores`, `prs_models`, `prs_distributions` (all three in scope).
+- **mcp.spec.md §8/§9/§10/§17** — move PRS (local raw score **+ percentile**) from
+  out-of-scope-B into a scoped tool + resource; keep the **external
+  GWAS-Catalog-derivation** path deferred (§17.A); and **narrow §17.C** so the
+  always-out exclusion covers only *query-time/per-user* distribution generation — the
+  offline `build_prs_distributions.py` panel build is now in scope (see Design step 5).
 
 ## Files in play
 
 - `build_prs_models.py` (new) — PGS Catalog GRCh37-harmonised ingest + metadata +
   trait→topic mapping; documents the data footprint of ingesting all scores.
+- `build_prs_distributions.py` (new) — score the 1000G panel per superpopulation →
+  `prs_distributions` quantile lattices (the percentile reference).
 - `mcp_server/tools.py` — `polygenic_scores`; reuse `_alleles_match`/`_gt_alleles` and
   the position-join pattern; topic-validation error like the `order_by` whitelist.
 - `mcp_server/resources.py` — `genome://prs/topics`.
@@ -185,25 +219,45 @@ topic, first read `genome://prs/topics` and pass only those values.*
   strand-flipped effect alleles still dosed correctly; an `OR` fixture is summed in
   **log** space.
 - A model variant absent from the genome → counted in `variants_total` but not
-  `variants_used`; `coverage` reflects it; below `min_coverage` → flagged with
-  `low_coverage`, never silently zero-imputed.
-- No `prs_distributions` → `percentile=null` with `no_reference_distribution`; matches
-  §17.B.
+  `variants_used`; `coverage` reflects it; never silently zero-imputed. A score below
+  `min_coverage` is **dropped**; one between `min_coverage` and `LOW_COVERAGE` is **kept
+  with** `low_coverage` — verify both, distinctly.
+- `build_prs_distributions.py` over a fixture panel → a known raw score maps to the
+  hand-computed percentile (e.g. the panel median → ~50th); the right superpopulation
+  lattice is selected for a given `population`.
+- A `score_id` with no `prs_distributions` row → `percentile=null` with
+  `no_reference_distribution` (panel gap), never fabricated.
 - `genome://prs/topics` returns only categories with ingested scores; an unknown
   `topics=["nonsense"]` → structured error naming the resource and listing valid topics
   (not an empty success).
 - Two scores, one with a percentile and one without → default ordering puts the
   percentile one first, the null one after, `score_id`-stable across an `offset` page.
 
+## Open decisions
+
+- **Per-trait redundancy.** "All scores" means a popular trait (CAD, T2D) appears as
+  many near-duplicate `RiskFactor`s. The `topics` filter + pagination tame this *across*
+  traits but not *within* one. Undecided: add an optional `best_per_trait` collapse
+  (keep the highest-coverage, or highest-percentile, score per `trait_efo` — modelled on
+  the existing LD-clump collapse), or accept the redundancy and rely on paging. Default
+  proposed: return all, collapse opt-in — but flagged for a call before build.
+- **Topic source of truth.** Categories above are the GWAS-Catalog parent set; confirm at
+  build whether to read PGS Catalog's own `trait_category` endpoint or derive from the
+  GWAS diagram (they can differ slightly). One must be pinned so the resource is stable.
+
 ## Caveats / non-goals
 
 - **Not clinical** (mcp.spec.md §17.C — informational only, not a medical device).
 - PRS are **ancestry-specific**; a EUR-derived score on a non-EUR genome is poorly
   calibrated — surface `reference_population` + `ancestry_flag` ([[ancestry-frequencies]]).
-- Raw scores without a distribution are **not interpretable as risk** — say so
-  (`no_reference_distribution`) rather than implying meaning; this is why the default
-  ordering separates the interpretable (percentile) block from the rest.
-- No PRS **distribution generation** at query time (§17.C); we only *use* a distribution
-  if one was built offline from a public reference panel and supplied in `prs_distributions`.
-- No live PGS Catalog / GWAS Catalog calls at query time — all network access is the
-  offline `build_prs_models.py` step (§17.A external path stays deferred).
+- Raw scores for a score whose panel distribution is missing are **not interpretable as
+  risk** — say so (`no_reference_distribution`) rather than implying meaning; the default
+  ordering keeps those out of the interpretable (percentile) block.
+- **Percentile is relative to the reference panel** (1000G), not an absolute or clinical
+  risk; a 90th-percentile PRS is "high vs this panel," not a diagnosis. Informational
+  only, not a medical device (§17.C).
+- No PRS **distribution generation at query time / per user** (§17.C, as narrowed) — the
+  panel build is offline and static; query time only *reads* `prs_distributions`.
+- No live PGS Catalog / GWAS Catalog / panel calls at query time — all network access is
+  the offline `build_prs_models.py` + `build_prs_distributions.py` steps (§17.A external
+  path stays deferred).
