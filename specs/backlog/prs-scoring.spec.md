@@ -3,8 +3,9 @@
 Status: **proposed — v3 design sketch.** Source: `improvements.spec.md` B, superseding
 the v2 single-trait sketch. Larger than the A-fixes; relates to the §17 deferral
 below. New build step + a new local data source + one tool + one resource; reuses the
-existing position-join + strand machinery (`_alleles_match`/`_gt_alleles`, the
-`snpedia_loci` position-join in `_query_findings`).
+existing position-join + strand machinery (`_gt_alleles` + the `_COMP` complement and
+the `snpedia_loci` position-join in `_query_findings`; effect-allele *dosage* needs a
+new directional helper — see Design step 2).
 
 ## Motivation
 
@@ -52,7 +53,9 @@ footprint is the dominant cost of this spec — call it out in the build script'
 **weight_type matters (correctness).** PGS files declare `weight_type` — `beta` (sum
 directly) vs `OR`/`HR` (a per-allele *odds/hazard ratio* that must be **log-transformed**
 before summing). Mixing them silently is a real bug; the model row carries `weight_type`
-and the scorer log-transforms OR/HR weights. Stored, not inferred.
+and the scorer log-transforms OR/HR weights. Stored, not inferred. Scores whose
+`weight_type` is neither `beta`/`OR`/`HR` (e.g. `NR`/missing) are **skipped at build**
+and logged — we never guess the scale.
 
 ## Design
 
@@ -76,6 +79,7 @@ and the scorer log-transforms OR/HR weights. Stored, not inferred.
    CREATE TABLE prs_models (
      score_id TEXT, chrom TEXT, pos INTEGER,   -- GRCh37 (hm_chr / hm_pos)
      effect_allele TEXT, other_allele TEXT, weight REAL,
+     effect_allele_freq REAL,                  -- allelefrequency_effect; mean-imputation
      PRIMARY KEY (score_id, chrom, pos)
    );
    -- populated in-scope by build_prs_distributions.py (step 5), per superpopulation:
@@ -90,44 +94,69 @@ and the scorer log-transforms OR/HR weights. Stored, not inferred.
    ```
 
    Keep only variants whose harmonisation code confidently places them on GRCh37 (drop
-   the unmappable `hm_match_*` failures); the dropped count feeds `variants_number` vs
-   what we could actually map. Because we ingest the **already-GRCh37** file, query-time
-   stays single-build GRCh37 — consistent with the `snpedia_loci` invariant; **the v2
-   sketch's build-time liftover is unnecessary** and dropped.
+   the unmappable `hm_match_*` failures). `variants_number` stays the **published** total
+   (the coverage denominator, step 3); the rows that actually land in `prs_models` are the
+   **mapped** set, so `variants_number − rows` is the harmonisation loss surfaced as
+   `variants_total − variants_mapped`. Because we ingest the **already-GRCh37** file,
+   query-time stays single-build GRCh37 — consistent with the `snpedia_loci` invariant;
+   **the v2 sketch's build-time liftover is unnecessary** and dropped.
 
-2. **Score at query time, by position.** For each in-scope score, join each model
-   variant to the genome by **GRCh37 position** (same approach as `_query_findings`,
-   `tools.py:1107-1129`), compute the **effect-allele dosage** (0/1/2) from `gt` with
-   strand handling (`_alleles_match`/`_gt_alleles`), apply `weight_type`
-   (`OR`/`HR` → `log(weight)`), and sum `Σ wᵢ · dosageᵢ`. Missing model variants are
-   **never** silently dosed 0 — they lower coverage (step 3).
+2. **Score at query time, by position.** Resolve all in-scope scores' model variants to
+   the genome in **one bulk position-join** over the union of their GRCh37 positions (the
+   `_query_findings` candidate pattern, `tools.py:1107-1129`), then aggregate per score —
+   not 5,000 per-score loops (the no-filter call scores every model, so this is the hot
+   path). For each model variant compute the **effect-allele dosage** — the *count* of
+   `effect_allele` copies (0/1/2), strand-aware: reuse `_gt_alleles` to read the called
+   alleles and the `_COMP` complement to strand-normalise, in a **new directional dosage
+   helper**. `_alleles_match` is an unordered-pair *equality* test, not a per-allele
+   count, so it is **not** reused here. **Palindromic SNPs (A/T, C/G) can't be
+   strand-resolved by complement alone**, so they are aligned by effect-allele frequency
+   or flagged (`palindromic`), never silently mis-dosed. Apply `weight_type`
+   (`OR`/`HR` → `log(weight)`) and sum `Σ wᵢ · dosageᵢ`.
+
+   **Missing variants are mean-imputed, not dropped (resolves the percentile-bias gap).**
+   A mapped model variant the genome doesn't call is dosed at its **population expected
+   dosage** `2 · effect_allele_freq` (the scoring file's `allelefrequency_effect`,
+   panel-frequency fallback) — *not* 0 — so the user's score spans the **full mapped
+   variant set** and is directly comparable to the panel distribution (step 5), which
+   imputes identically. Observed-vs-imputed counts feed coverage (step 3); imputation is
+   surfaced, never hidden as a real call.
 
 3. **Report coverage honestly** (Rule 11; ties into mcp.spec.md §7.2 coverage track).
-   Each evaluated score returns `variants_used / variants_total` and a `coverage`
-   fraction. `min_coverage` (default 0.9) is a single **drop** threshold: scores below
-   it are excluded from the list (their coverage is too low for the raw score to mean
-   anything). A separate **fixed** advisory bar (`LOW_COVERAGE = 0.95`) attaches a
-   `low_coverage` caveat to scores that clear `min_coverage` but are still incomplete —
-   so "dropped" and "flagged" are two distinct, non-overlapping behaviours, not one
-   ambiguous knob. Missing variants are never imputed as dosage 0 (step 2).
+   `coverage = variants_used / variants_total`, where **`variants_total` is the published
+   `variants_number`** (so coverage reflects *both* harmonisation loss and genome
+   no-calls — the honest denominator) and `variants_used` is the count the genome
+   actually **observed** (not imputed). `variants_mapped` (rows ingested into
+   `prs_models`) is surfaced too, so the loss sources separate cleanly:
+   `variants_total − variants_mapped` = harmonisation loss; `variants_mapped −
+   variants_used` = mean-imputed no-calls. `min_coverage` (default 0.9) **drops** scores
+   whose observed fraction is so low the (imputed) score rests mostly on population
+   averages; a fixed `LOW_COVERAGE = 0.95` bar attaches a `low_coverage` caveat to the
+   rest — two distinct, non-overlapping behaviours. The raw score still uses the imputed
+   full set (step 2); coverage gates how far to trust it.
 
 4. **Percentile from the reference distribution.** With `prs_distributions` populated
    (step 5, in scope), map the raw score to a percentile by binary search over the
-   matching `(score_id, reference_population)` quantile lattice. **Ancestry picks the
-   reference**: pass `population` (from `infer_ancestry`) → use that superpopulation's
-   distribution and set `ancestry_flag` when the score's development ancestry differs
-   (a EUR-derived score read against an AFR genome is poorly calibrated,
-   [[ancestry-frequencies]]). When no `population` is given, default to the score's
-   majority development ancestry and say so. A score with **no** distribution row (panel
-   coverage gap) still returns `percentile=null` with `no_reference_distribution` — never
-   a fabricated percentile.
+   matching `(score_id, reference_population)` quantile lattice. Because the user's score
+   and every panel score are computed over the **same mapped variant set with the same
+   mean-imputation**, the percentile is **comparable** — no partial-vs-full bias;
+   coverage stays a separate reliability signal. **Ancestry picks the reference**: pass
+   `population` (from `infer_ancestry`) → use that superpopulation's distribution and set
+   `ancestry_flag` when the score's development ancestry differs (a EUR-derived score read
+   against an AFR genome is poorly calibrated, [[ancestry-frequencies]]). With no
+   `population`, default to the score's majority development ancestry and say so. A score
+   with **no** distribution row (panel coverage gap) returns `percentile=null` with
+   `no_reference_distribution` — never a fabricated percentile.
 
 5. **Build the reference distribution from a public panel (in scope).**
    `build_prs_distributions.py` runs each ingested scoring file over the **1000 Genomes**
-   panel (public genotypes; HGDP optional), grouped by the 1000G **superpopulation**
+   panel (public GRCh37 genotypes; HGDP optional), grouped by the 1000G **superpopulation**
    labels, and stores a per-`(score_id, superpopulation)` quantile lattice in
-   `prs_distributions`. This is a one-off **build artifact**, not query-time generation,
-   and it is what turns the raw score into an interpretable percentile.
+   `prs_distributions`. Panel samples missing a model variant are mean-imputed identically
+   (same `effect_allele_freq`), so every sample — and the user at query time — is scored
+   on the same full variant set; otherwise the percentile would compare unlike scores.
+   This is a one-off **build artifact**, not query-time generation, and it is what turns
+   the raw score into an interpretable percentile.
 
    > **Scope note (reverses a standing exclusion).** mcp.spec.md §17.C lists "PRS
    > distribution generation" as *always out*. This step **deliberately reverses that**,
@@ -173,16 +202,19 @@ topic, first read `genome://prs/topics` and pass only those values.*
   PrsOut { total_matches, factors: [RiskFactor], truncated, truncation }   # Capped
   RiskFactor {
     score_id, trait_reported, trait_efo, topics: [str], weight_type,
-    raw_score, variants_used, variants_total, coverage,
+    raw_score,
+    variants_used, variants_mapped, variants_total, coverage,
+    # variants_total = published variants_number; variants_used = observed (non-imputed)
     percentile | null, reference_population | null,
     ancestry_flag | null,        # "reference_population_mismatch" when applicable
-    caveats: [str]               # e.g. "low_coverage", "no_reference_distribution"
+    caveats: [str]               # e.g. "low_coverage", "no_reference_distribution", "palindromic"
   }
   ```
 
   - `topics` filters by category — **membership** match (a score with any matching
-    category is kept), validated against `genome://prs/topics`; `score_id` / `trait`
-    narrow to one score / trait (a one-item list — the by-id path).
+    category is kept), validated against `genome://prs/topics`. `score_id` narrows to one
+    score (the by-id path); `trait` matches `trait_efo` (the stable EFO id —
+    `trait_reported` is display-only) and may select **several** scores.
   - `min_coverage` (default 0.9) **drops** scores below it; a fixed `LOW_COVERAGE=0.95`
     bar **flags** (not drops) the rest as `low_coverage` — two distinct behaviours.
   - **Default ordering `percentile_then_coverage` (decided):** the interpretable block
@@ -212,8 +244,9 @@ topic, first read `genome://prs/topics` and pass only those values.*
   trait→topic mapping; documents the data footprint of ingesting all scores.
 - `build_prs_distributions.py` (new) — score the 1000G panel per superpopulation →
   `prs_distributions` quantile lattices (the percentile reference).
-- `mcp_server/tools.py` — `polygenic_scores`; reuse `_alleles_match`/`_gt_alleles` and
-  the position-join pattern; topic-validation error like the `order_by` whitelist.
+- `mcp_server/tools.py` — `polygenic_scores`; reuse `_gt_alleles` + `_COMP` and the
+  position-join pattern, plus a **new directional dosage helper** (not `_alleles_match`);
+  topic-validation error like the `order_by` whitelist.
 - `mcp_server/resources.py` — `genome://prs/topics`.
 - `mcp_server/schemas.py` — `RiskFactor`, `PrsOut`.
 - `mcp_server/config.py` — `prs` source + `prs_db_path()`.
@@ -223,15 +256,19 @@ topic, first read `genome://prs/topics` and pass only those values.*
 
 - A small fixture model (3–4 variants, known weights, `weight_type='beta'`) over a
   fixture genome → `raw_score` equals the hand-computed `Σ weight·dosage`;
-  strand-flipped effect alleles still dosed correctly; an `OR` fixture is summed in
-  **log** space.
-- A model variant absent from the genome → counted in `variants_total` but not
-  `variants_used`; `coverage` reflects it; never silently zero-imputed. A score below
-  `min_coverage` is **dropped**; one between `min_coverage` and `LOW_COVERAGE` is **kept
-  with** `low_coverage` — verify both, distinctly.
-- `build_prs_distributions.py` over a fixture panel → a known raw score maps to the
-  hand-computed percentile (e.g. the panel median → ~50th); the right superpopulation
-  lattice is selected for a given `population`.
+  strand-flipped effect alleles dosed correctly via the directional helper (not
+  `_alleles_match`); a palindromic (A/T) variant is frequency-aligned or `palindromic`-
+  flagged, never silently mis-dosed; an `OR` fixture is summed in **log** space.
+- A mapped variant absent from the genome → **mean-imputed** at `2·effect_allele_freq`
+  (verify the imputed term is in `raw_score`, *not* 0); it is excluded from
+  `variants_used` but counted in `variants_mapped`. `coverage` uses the published
+  `variants_number`, so a score with harmonisation drops shows
+  `variants_mapped < variants_total`. A score below `min_coverage` is **dropped**; one
+  between `min_coverage` and `LOW_COVERAGE` is **kept with** `low_coverage` — verify both.
+- `build_prs_distributions.py` over a fixture panel (with some samples missing a variant,
+  mean-imputed identically) → a known raw score maps to the hand-computed percentile (the
+  panel median → ~50th even with imputation); the right superpopulation lattice is
+  selected for a given `population`.
 - A `score_id` with no `prs_distributions` row → `percentile=null` with
   `no_reference_distribution` (panel gap), never fabricated.
 - `genome://prs/topics` returns only categories with ingested scores; an unknown
@@ -270,6 +307,11 @@ topic, first read `genome://prs/topics` and pass only those values.*
 - **Percentile is relative to the reference panel** (1000G), not an absolute or clinical
   risk; a 90th-percentile PRS is "high vs this panel," not a diagnosis. Informational
   only, not a medical device (§17.C).
+- **Low coverage leans on imputation.** Missing variants are mean-imputed at the
+  population expected dosage, so a low-`coverage` score's percentile rests largely on
+  population averages rather than this genome — `low_coverage` flags it, and below
+  `min_coverage` the score is dropped entirely. Imputation keeps the percentile
+  *comparable*; it does not make a sparsely-covered score *reliable*.
 - No PRS **distribution generation at query time / per user** (§17.C, as narrowed) — the
   panel build is offline and static; query time only *reads* `prs_distributions`.
 - No live PGS Catalog / GWAS Catalog / panel calls at query time — all network access is
