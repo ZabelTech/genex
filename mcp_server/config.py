@@ -215,6 +215,22 @@ def max_response_chars() -> int:
         return 50_000
 
 
+def usage_log_path() -> str | None:
+    """Path the usage log appends one JSON line per tool/resource call to
+    ([[usage-logging]]). **On by default:** $GENOSCOPE_USAGE_LOG unset -> data/usage.jsonl.
+    A falsey value — empty or one of _FALSEY (`0`/`false`/`no`/`off`) — disables logging
+    (-> None, emit is a no-op). Any other value is used as the path. Mirrors
+    require_auth's falsey handling, inverted to default-on. Resolved per call so it can be
+    retuned without a restart."""
+    v = os.environ.get("GENOSCOPE_USAGE_LOG")
+    if v is None:
+        return str(SCRIPT_DIR / "data" / "usage.jsonl")
+    v = v.strip()
+    if not v or v.lower() in _FALSEY:
+        return None
+    return v
+
+
 _RESOLVE = {"genome": genome_db_path, "snpedia": snpedia_db_path, "pubmed": pubmed_db_path}
 _ENV = {"genome": "GENOME_DB", "snpedia": "SNPEDIA_DB", "pubmed": "PUBMED_DB"}
 

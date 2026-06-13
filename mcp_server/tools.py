@@ -12,9 +12,10 @@ import math
 import os
 import re
 import sqlite3
+import time
 from contextlib import closing
 
-from . import config
+from . import config, usage
 from .app import mcp
 from .errors import GenoscopeError, NotFound
 from .schemas import (AncestryOut, Article, Capped, ErrorOut, Finding, FindingsOut,
@@ -102,12 +103,15 @@ def tool_guard(fn):
     success payload (response-size-limit spec)."""
     @functools.wraps(fn)
     async def wrapper(*a, **k):
+        t0 = time.perf_counter()
         try:
             result = await fn(*a, **k)
+            final = _cap_response(result, k)
         except GenoscopeError as e:
-            return ErrorOut(error_type=e.error_type, message=e.message,
-                            entity=e.entity, suggestion=e.suggestion)
-        return _cap_response(result, k)
+            final = ErrorOut(error_type=e.error_type, message=e.message,
+                             entity=e.entity, suggestion=e.suggestion)
+        usage.record(fn.__name__, k, final, (time.perf_counter() - t0) * 1000)
+        return final
     return wrapper
 
 
