@@ -33,6 +33,10 @@ jobs:
           pip install -r requirements.txt
 
       - name: Run tests
+        # Usage logging is on by default (usage-logging.spec.md); disable it so the
+        # suite doesn't write events to data/usage.jsonl (test_usage sets its own path).
+        env:
+          GENOSCOPE_USAGE_LOG: "off"
         run: python -m unittest discover -s tests -v
 
       # test_upload.py uses bare test functions (not unittest.TestCase), so
