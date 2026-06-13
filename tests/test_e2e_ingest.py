@@ -1,22 +1,24 @@
 """End-to-end ingest test: fake genome VCF -> the real pipeline -> MCP tools.
 
-Exercises the actual ingest code with only the external (NCBI network) call mocked:
+Exercises the actual ingest code end-to-end with only the external (NCBI network)
+call mocked — NO pipeline stage is skipped:
 
-  1. a small fake, pre-annotated VCF (rsIDs already in ID — annotate_vcf.sh, which
-     needs a dbSNP cache for real coordinates, is the one stage bypassed; everything
-     downstream is the real code);
-  2. webapp.parse_to_sqlite  -> result.sqlite                (real; uses bcftools);
-  3. rsid_to_pmid.main       -> pmids.tsv  (real; LOCAL rsid2pmid join, no network);
-  4. pmid_metadata.main      -> pubmed.sqlite + articles_fts + mesh_fts
-                                (real; ncbi_eutils.request monkeypatched to canned XML);
-  5. fake static snpedia.db + a full-text manifest (reference data, not per-upload);
-  6. the MCP tools (query_variant / query_findings / search_literature) over the
+  1. a small UN-annotated VCF (ID='.') + a tiny fake reference and dbSNP cache;
+  2. annotate_vcf.sh        -> rsID-annotated VCF (real; bcftools norm + annotate
+                               against the fake dbSNP — fills the rsIDs);
+  3. webapp.parse_to_sqlite -> result.sqlite                (real; uses bcftools);
+  4. rsid_to_pmid.main      -> pmids.tsv  (real; LOCAL rsid2pmid join, no network);
+  5. pmid_metadata.main     -> pubmed.sqlite + articles_fts + mesh_fts
+                               (real; ncbi_eutils.request monkeypatched to canned XML);
+  6. fake static snpedia.db + a full-text manifest (reference data, not per-upload);
+  7. the MCP tools (query_variant / query_findings / search_literature) over the
      generated DBs — including MeSH-tag recall and the list-keyword OR.
 
-Asserts the databases are generated correctly (schemas/contents, the auto-built
-mesh_fts with its ui column) and that the tools return the right results.
+Asserts the databases are generated correctly (the annotate stage actually filled
+the rsIDs, schemas/contents, the auto-built mesh_fts with its ui column) and that the
+tools return the right results.
 
-Skips if bcftools/bgzip are absent. Runs under unittest (no pytest dependency):
+Skips if bcftools/bgzip/samtools/tabix are absent. Runs under unittest (no pytest):
     .venv/bin/python -m unittest tests.test_e2e_ingest
 """
 from __future__ import annotations
@@ -26,6 +28,7 @@ import json
 import os
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -44,22 +47,56 @@ def run(coro):
     return asyncio.new_event_loop().run_until_complete(coro)
 
 
-# ── the fake genome: a pre-annotated VCF (rsIDs in ID, GT:DP:GQ sample) ──────
-# rs53576 het (A;G) at OXTR; rs1801133 hom-alt (A;A) at MTHFR — alleles chosen to
-# match the fake snpedia.db genotype_attrs so query_findings produces findings.
-FAKE_VCF = """\
+# ── the fake genome: an UN-annotated VCF (ID='.') run through the real
+# annotate_vcf.sh against a tiny fake reference + dbSNP cache, which fills the
+# rsIDs. Small coordinates (chr3:5, chr1:10) keep the reference tiny; query_findings
+# joins by rsID (snpedia_loci empty), so the positions need not be the real loci.
+# rs53576 het (A;G); rs1801133 hom-alt (A;A) — alleles match the fake genotype_attrs.
+INPUT_VCF = """\
 ##fileformat=VCFv4.2
-##contig=<ID=chr3,length=198295559>
-##contig=<ID=chr1,length=248956422>
 ##FILTER=<ID=PASS,Description="passing">
-##INFO=<ID=DP,Number=1,Type=Integer,Description="depth">
+##contig=<ID=chr3,length=12>
+##contig=<ID=chr1,length=15>
 ##FORMAT=<ID=GT,Number=1,Type=String,Description="genotype">
 ##FORMAT=<ID=DP,Number=1,Type=Integer,Description="depth">
 ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description="geno qual">
 #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tSAMPLE
-chr3\t8762685\trs53576\tA\tG\t60\tPASS\t.\tGT:DP:GQ\t0/1:30:99
-chr1\t11856378\trs1801133\tG\tA\t55\tPASS\t.\tGT:DP:GQ\t1/1:25:90
+chr3\t5\t.\tA\tG\t60\tPASS\t.\tGT:DP:GQ\t0/1:30:99
+chr1\t10\t.\tG\tA\t55\tPASS\t.\tGT:DP:GQ\t1/1:25:90
 """
+
+# Tiny reference whose bases at the variant positions match the input REF
+# (chr3:5=A, chr1:10=G) so `bcftools norm -f` doesn't flag a ref mismatch.
+REFERENCE = {"chr3": "GGGG" + "A" + "T" * 7, "chr1": "C" * 9 + "G" + "C" * 5}
+
+# Tiny dbSNP cache: records at the variant sites carrying the rsIDs annotate copies
+# into the ID column (matched by CHROM/POS/REF/ALT).
+DBSNP_VCF = """\
+##fileformat=VCFv4.2
+##contig=<ID=chr3,length=12>
+##contig=<ID=chr1,length=15>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO
+chr3\t5\trs53576\tA\tG\t.\t.\t.
+chr1\t10\trs1801133\tG\tA\t.\t.\t.
+"""
+
+
+def _build_reference(fa: Path) -> Path:
+    """Write + bgzip + faidx a tiny reference FASTA; return the .fa.gz path."""
+    fa.write_text("".join(f">{c}\n{s}\n" for c, s in REFERENCE.items()))
+    subprocess.run(["bgzip", "-f", str(fa)], check=True)
+    gz = fa.with_name(fa.name + ".gz")
+    subprocess.run(["samtools", "faidx", str(gz)], check=True)  # .fai + .gzi
+    return gz
+
+
+def _build_dbsnp(vcf: Path) -> Path:
+    """Write + sort/bgzip + index a tiny dbSNP cache; return the .vcf.gz path."""
+    vcf.write_text(DBSNP_VCF)
+    gz = vcf.with_name(vcf.name + ".gz")
+    subprocess.run(["bcftools", "sort", str(vcf), "-O", "z", "-o", str(gz)], check=True)
+    subprocess.run(["bcftools", "index", "-t", str(gz)], check=True)
+    return gz
 
 
 def _mesh_xml(items):
@@ -164,42 +201,56 @@ def _build_manifest(path):
     c.commit(); c.close()
 
 
-@unittest.skipUnless(shutil.which("bcftools") and shutil.which("bgzip"),
-                     "bcftools/bgzip required for the ingest stage")
+@unittest.skipUnless(all(shutil.which(t) for t in
+                         ("bcftools", "bgzip", "samtools", "tabix")),
+                     "bcftools/bgzip/samtools/tabix required for the ingest stage")
 class E2EIngestTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = Path(tempfile.mkdtemp(prefix="genoscope-e2e-"))
         cls.job = cls.tmp / "job"; cls.job.mkdir()
 
-        # (1) fake genome VCF -> (2) real parse_to_sqlite -> result.sqlite
-        vcf = cls.job / "annotated.vcf"
-        vcf.write_text(FAKE_VCF)
+        # tiny fake reference + dbSNP cache for the real annotate stage
+        ref = _build_reference(cls.tmp / "ref.fa")
+        dbsnp = _build_dbsnp(cls.tmp / "dbsnp.vcf")
+
+        # (1) un-annotated VCF -> (2) REAL annotate_vcf.sh fills rsIDs from dbSNP
+        inp = cls.job / "input.vcf"; inp.write_text(INPUT_VCF)
+        annotated = cls.job / "input.rsid.vcf.gz"
+        ann_sh = Path(__file__).resolve().parent.parent / "annotate_vcf.sh"
+        res = subprocess.run(
+            ["bash", str(ann_sh), str(inp), str(annotated), str(ref), str(dbsnp)],
+            capture_output=True, text=True)
+        assert res.returncode == 0, (
+            f"annotate_vcf.sh failed (rc={res.returncode}):\n{res.stdout}\n{res.stderr}")
+        cls.annotate_log = res.stdout
+
+        # (3) real parse_to_sqlite over the freshly annotated VCF -> result.sqlite
         cls.genome = cls.job / "result.sqlite"
         cls.total, cls.with_rsid = webapp.parse_to_sqlite(
-            vcf, cls.genome, meta={"source": "e2e-test"})
+            annotated, cls.genome, meta={"source": "e2e-test"})
 
         # static reference data (snpedia.db) + the local rsid->PMID index
         cls.snpedia = cls.tmp / "snpedia.db"; _build_snpedia(cls.snpedia)
         cls.rsidmap = cls.tmp / "rsid2pmid.sqlite"; _build_rsid2pmid(cls.rsidmap)
 
-        # (3) real rsid_to_pmid (local join, no network) -> pmids.tsv
+        # (4) real rsid_to_pmid (local join, no network) -> pmids.tsv
         cls.pmids_tsv = cls.job / "pmids.tsv"
         rc = rsid_to_pmid.main(["--from-sqlite", str(cls.genome),
                                 "--snpedia-db", str(cls.rsidmap),
                                 "-o", str(cls.pmids_tsv)])
         assert rc == 0, f"rsid_to_pmid rc={rc}"
 
-        # (4) real pmid_metadata with the NCBI call mocked -> pubmed.sqlite (+fts+mesh_fts)
+        # (5) real pmid_metadata with the NCBI call mocked -> pubmed.sqlite (+fts+mesh_fts)
         cls.pubmed = cls.job / "pubmed.sqlite"
         with mock.patch.object(pmid_metadata.ncbi, "request", _fake_request):
             rc = pmid_metadata.main([str(cls.pmids_tsv), "-o", str(cls.pubmed)])
         assert rc == 0, f"pmid_metadata rc={rc}"
 
-        # (5) full-text manifest (per-upload, normally written by pmc_fulltext.py)
+        # (6) full-text manifest (per-upload, normally written by pmc_fulltext.py)
         cls.manifest = cls.job / "manifest.sqlite"; _build_manifest(cls.manifest)
 
-        # (6) point the MCP tools at the generated artifacts
+        # (7) point the MCP tools at the generated artifacts
         cls._env = {k: os.environ.get(k) for k in
                     ("GENOME_DB", "SNPEDIA_DB", "PUBMED_DB", "FULLTEXT_MANIFEST")}
         os.environ.update(GENOME_DB=str(cls.genome), SNPEDIA_DB=str(cls.snpedia),
@@ -215,6 +266,11 @@ class E2EIngestTests(unittest.TestCase):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
     # ── database generation ──────────────────────────────────────────────
+    def test_annotate_added_rsids(self):
+        # The input VCF had ID='.'; annotate_vcf.sh must have filled both rsIDs from
+        # the fake dbSNP cache (proves the real annotate stage ran, not pre-seeded IDs).
+        self.assertIn("+2 new", self.annotate_log)
+
     def test_genome_db_built_correctly(self):
         self.assertEqual((self.total, self.with_rsid), (2, 2))
         with sqlite3.connect(self.genome) as c:
@@ -224,7 +280,7 @@ class E2EIngestTests(unittest.TestCase):
             self.assertEqual(set(rows), {"rs53576", "rs1801133"})
             v = rows["rs53576"]
             self.assertEqual((v["chrom"], v["pos"], v["ref"], v["alt"], v["gt"],
-                              v["dp"], v["gq"]), ("chr3", 8762685, "A", "G", "0/1", 30, 99))
+                              v["dp"], v["gq"]), ("chr3", 5, "A", "G", "0/1", 30, 99))
             meta = dict(c.execute("SELECT key,value FROM meta"))
             self.assertEqual(meta["total_variants"], "2")
             self.assertEqual(meta["variants_with_rsid"], "2")
