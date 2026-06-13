@@ -9,6 +9,7 @@ from __future__ import annotations
 import glob
 import os
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -26,6 +27,26 @@ def genome_db_path() -> str | None:
     """The user's genome: $GENOME_DB, else the most recent webapp run's
     result.sqlite (referenced in place — mcp.spec.md §7)."""
     return os.environ.get("GENOME_DB") or _newest_result()
+
+
+def genome_demographics() -> dict:
+    """Subject name/sex/age recorded at upload (result.sqlite `meta` table), surfaced
+    in the MCP server description (app.py). Keys: name, sex, age — only those present.
+    Resolved per call (a new upload is picked up) and best-effort: returns {} when the
+    genome / meta is unavailable rather than raising."""
+    try:
+        with closing(connect_ro("genome")) as c:
+            rows = dict(c.execute(
+                "SELECT key,value FROM meta WHERE key IN "
+                "('subject_name','subject_sex','subject_age')"))
+    except (NotFound, sqlite3.Error):
+        return {}
+    out = {}
+    for key, field in (("subject_name", "name"), ("subject_sex", "sex"),
+                       ("subject_age", "age")):
+        if rows.get(key):
+            out[field] = rows[key]
+    return out
 
 
 def snpedia_db_path() -> str:
