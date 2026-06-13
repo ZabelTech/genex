@@ -158,6 +158,8 @@ def _build_snpedia(path):
             alt TEXT, PRIMARY KEY(rsid,chrom,pos,ref,alt));
         CREATE TABLE ld_blocks (chrom TEXT, start INTEGER, end INTEGER,
             block_id INTEGER, population TEXT, PRIMARY KEY(chrom,start,population));
+        CREATE TABLE genoset_attrs (genoset TEXT PRIMARY KEY, magnitude REAL,
+            repute TEXT, summary TEXT, criteria TEXT);
     """)
     c.executemany("INSERT INTO genotype_attrs VALUES (?,?,?,?,?,?,?)", [
         ("rs53576", "A", "G", 2.5, "Good", "empathy and social behavior", "plus"),
@@ -165,6 +167,17 @@ def _build_snpedia(path):
     ])
     c.executemany("INSERT INTO gene_lookup VALUES (?,?)", [
         ("rs53576", "OXTR"), ("rs1801133", "MTHFR")])
+    # Genosets over the carried genotypes (genome: rs53576 A/G, rs1801133 A/A).
+    c.executemany("INSERT INTO genoset_attrs VALUES (?,?,?,?,?)", [
+        ("gs900", 3.0, "Bad", "combined risk genoset",
+         "and(rs53576(A;G), rs1801133(A;A))"),                 # fires
+        ("gs901", 2.0, "Bad", "does not fire",
+         "and(rs53576(C;C))"),                                 # rs53576 is A/G -> no
+        ("gs902", 1.0, "Good", "carries G allele",
+         "or(rs53576(G))"),                                    # allele atom -> fires
+        ("gs903", 2.5, "Bad", "nested genoset",
+         "and(gs900, not(gs901))"),                            # nested+not -> fires
+    ])
 
     def page(pid, title, body):
         return (pid, title, "2025-01-01T00:00:00Z",
@@ -172,9 +185,10 @@ def _build_snpedia(path):
     c.executemany("INSERT INTO snpedia_pages VALUES (?,?,?,?)", [
         page(1, "Rs53576", "rs53576 in OXTR relates to empathy."),
         page(2, "Rs1801133", "rs1801133 in MTHFR affects folate."),
+        page(3, "Gs900", "Detected by rs53576(A;G) and rs1801133(A;A)."),
     ])
     c.executemany("INSERT INTO snpedia_references VALUES (?,?)", [
-        (1, "1001"), (1, "1002"), (2, "1003")])
+        (1, "1001"), (1, "1002"), (2, "1003"), (3, "1001")])
     c.commit(); c.close()
     build_search_index.build_snpedia_index(path)  # snpedia_fts
 
@@ -366,6 +380,24 @@ class E2EIngestTests(unittest.TestCase):
         self.assertIsInstance(r, LiteratureOut)
         self.assertEqual(r.articles[0].pmid, "1003")
         self.assertIn("folate", (r.articles[0].title or "").lower())
+
+    def test_genosets_fire_in_query_findings(self):
+        # Genosets (boolean rules over multiple genotypes) evaluate against the genome
+        # and surface as type="genoset" findings — fired ones only.
+        from mcp_server.tools import query_findings
+        r = run(query_findings(limit=100))
+        gs = {f.id: f for f in r.findings if f.type == "genoset"}
+        self.assertEqual(set(gs), {"gs900", "gs902", "gs903"})  # gs901 must NOT fire
+        self.assertEqual(gs["gs900"].magnitude, 3.0)
+        self.assertEqual(gs["gs900"].repute, "Bad")
+        self.assertTrue(gs["gs900"].content)            # genoset page attached
+        self.assertIn("1001", gs["gs900"].pmids or [])  # cited PMID attached
+
+    def test_genosets_excluded_under_single_variant_filter(self):
+        # A by-rsID query is about one variant — genosets (multi-variant) are excluded.
+        from mcp_server.tools import query_findings
+        r = run(query_findings(rsid="rs53576"))
+        self.assertFalse([f for f in r.findings if f.type == "genoset"])
 
     def test_demographics_in_mcp_description(self):
         # The subject captured at upload flows to the genome meta, then into the MCP

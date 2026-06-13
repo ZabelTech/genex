@@ -1141,5 +1141,62 @@ class ToolTests(unittest.TestCase):
         self.assertEqual([a.pmid for a in capped.articles], ["300"])  # shed the trailing 301
 
 
+class GenosetEvalTests(unittest.TestCase):
+    """Unit tests for the genoset criteria parser + evaluator (no DB), covering the
+    atom types, boolean combinators, orientation handling, nesting and edge cases."""
+
+    def _fires(self, criteria, alleles, orient=None, gcrit=None):
+        from mcp_server.tools import _gs_fires
+        g = {"gs1": criteria}
+        if gcrit:
+            g.update(gcrit)
+        return _gs_fires("gs1", alleles, orient or {}, g, {}, set())
+
+    def test_genotype_atom_and(self):
+        self.assertTrue(self._fires("and(rs1(C;C), rs2(A;G))",
+                                    {"rs1": ["C", "C"], "rs2": ["A", "G"]}))
+        self.assertFalse(self._fires("and(rs1(C;C), rs2(A;G))",
+                                     {"rs1": ["C", "T"], "rs2": ["A", "G"]}))
+
+    def test_or_and_not(self):
+        self.assertTrue(self._fires("or(rs1(C;C), rs1(C;T))", {"rs1": ["C", "T"]}))
+        self.assertTrue(self._fires("not(rs1(C;C))", {"rs1": ["C", "T"]}))
+        self.assertFalse(self._fires("not(rs1(C;C))", {"rs1": ["C", "C"]}))
+
+    def test_allele_atom(self):
+        self.assertTrue(self._fires("or(rs1(G))", {"rs1": ["A", "G"]}))
+        self.assertFalse(self._fires("or(rs1(T))", {"rs1": ["A", "G"]}))
+
+    def test_orientation_minus_complements(self):
+        # SNPedia 'minus' (A;A) complements to plus (T;T) == the user's genotype.
+        self.assertTrue(self._fires("and(rs1(A;A))", {"rs1": ["T", "T"]}, {"rs1": "minus"}))
+        self.assertTrue(self._fires("or(rs1(A))", {"rs1": ["T", "T"]}, {"rs1": "minus"}))
+        self.assertFalse(self._fires("and(rs1(A;A))", {"rs1": ["T", "T"]}, {"rs1": "plus"}))
+
+    def test_atleast(self):
+        # atleast(N, ...) fires when >= N of the listed atoms are true.
+        crit = "atleast(2, rs1(A), rs2(A), rs3(A))"
+        self.assertTrue(self._fires(crit, {"rs1": ["A", "C"], "rs2": ["A", "G"]}))   # 2
+        self.assertFalse(self._fires(crit, {"rs1": ["A", "C"]}))                     # 1
+        self.assertTrue(self._fires(crit, {"rs1": ["A", "A"], "rs2": ["A", "T"],
+                                           "rs3": ["A", "G"]}))                      # 3
+
+    def test_nested_genoset(self):
+        self.assertTrue(self._fires("and(gs2, not(gs3))", {"rs1": ["C", "C"]},
+                                    gcrit={"gs2": "rs1(C;C)", "gs3": "rs1(A;A)"}))
+
+    def test_reference_cycle_is_not_fired(self):
+        # gs1 -> gs2 -> gs1: a cycle resolves to not-fired, never recurses forever.
+        self.assertFalse(self._fires("gs2", {}, gcrit={"gs2": "gs1"}))
+
+    def test_missing_genotype_is_false(self):
+        self.assertFalse(self._fires("rs1(C;C)", {}))   # rsID absent from the genome
+
+    def test_whitespace_and_trailing_commas(self):
+        self.assertTrue(self._fires(
+            " and(\n  rs1(C;C),\n  or(rs2(A), rs2(G)),\n  )",
+            {"rs1": ["C", "C"], "rs2": ["A", "T"]}))
+
+
 if __name__ == "__main__":
     unittest.main()

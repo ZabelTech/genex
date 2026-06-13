@@ -400,10 +400,14 @@ async def query_findings(rsid: str | None = None, gene: str | None = None,
                          include_retracted: bool = False) -> FindingsOut | ErrorOut:
     """Findings for the user's genome — generic `Finding` objects with a `type`:
     "snpedia" (a genotype you carry that SNPedia annotates: id=rsid, content=page
-    wikitext, magnitude/repute, pmids=papers the page cites) and "pmid" (a paper
+    wikitext, magnitude/repute, pmids=papers the page cites), "pmid" (a paper
     cited by a variant you carry whose title/abstract OR MeSH descriptors matched
     `keyword`: id=PMID, content=abstract, year/journal/pub_types, anchored to the
-    variant via variant_id). Without `keyword` only snpedia findings are returned.
+    variant via variant_id), and "genoset" (a SNPedia boolean rule over MULTIPLE of
+    your genotypes that fires: id=gsNNN, content=the genoset page listing its
+    constituent genotypes, magnitude/repute, pmids=papers it cites). Genosets are
+    returned only for whole-genome queries (no rsid/gene/chrom filter). Without
+    `keyword` only snpedia + genoset findings are returned.
     With `keyword` you get snpedia findings whose own annotation (summary or page)
     matches PLUS pmid findings for cited papers whose abstract/title OR MeSH terms
     match — both. MeSH adds curated-vocabulary recall (e.g. keyword "hypertension"
@@ -708,6 +712,217 @@ def _attach_content_and_pmids(snpedia_findings):
         f.pmids = pmids.get(f.id)
 
 
+# ─── genosets: SNPedia boolean rules over multiple genotypes ─────────────────
+_GS_ATOM = re.compile(r"(rs\d+|gs\d+|i\d+)", re.I)
+
+
+def _parse_criteria(s, i=0):
+    """Parse a genoset /criteria expression into a node, returning (node, next_index):
+      ('op', 'and'|'or'|'not'|'atleast', [nodes], threshold)  — combinator (threshold
+                                          is the N for atleast(N, ...); None otherwise)
+      ('geno', rsid, a1, a2)             — exact genotype atom   rs123(A;B)
+      ('allele', rsid, a)                — allele-presence atom   rs123(A)
+      ('gs', id)                         — nested genoset ref     gs123
+    Tolerant of whitespace/newlines and trailing commas (both occur in the mirror)."""
+    n = len(s)
+
+    def ws(j):
+        while j < n and s[j] in " \t\r\n":
+            j += 1
+        return j
+
+    i = ws(i)
+    m = re.match(r"(and|or|not|atleast)\b", s[i:], re.I)
+    if m:
+        op = m.group(1).lower(); i = ws(i + m.end())
+        if i >= n or s[i] != "(":
+            raise ValueError("expected '(' after operator")
+        i += 1
+        threshold = None
+        if op == "atleast":                # atleast(N, expr, expr, ...)
+            i = ws(i)
+            mm = re.match(r"\d+", s[i:])
+            if not mm:
+                raise ValueError("atleast expects a count")
+            threshold = int(mm.group()); i = ws(i + mm.end())
+            if i < n and s[i] == ",":
+                i += 1
+        args = []
+        while True:
+            i = ws(i)
+            if i < n and s[i] == ")":      # end / trailing comma
+                break
+            node, i = _parse_criteria(s, i)
+            args.append(node)
+            i = ws(i)
+            if i < n and s[i] == ",":
+                i += 1
+                continue
+            break
+        i = ws(i)
+        if i >= n or s[i] != ")":
+            raise ValueError("expected ')'")
+        return ("op", op, args, threshold), i + 1
+    m = _GS_ATOM.match(s[i:])
+    if not m:
+        raise ValueError(f"unexpected token: {s[i:i + 20]!r}")
+    ident = m.group(1).lower(); i += m.end(); j = ws(i)
+    if j < n and s[j] == "(":          # rs/gs atom carrying a genotype/allele
+        k = s.index(")", j)
+        arg = s[j + 1:k].strip()
+        i = k + 1
+        if ";" in arg:
+            a1, a2 = (x.strip() for x in arg.split(";", 1))
+            return ("geno", ident, a1, a2), i
+        return ("allele", ident, arg), i
+    return ("gs", ident), i            # bare reference (a nested genoset)
+
+
+def _allele_carried(user, allele, orientation) -> bool:
+    """True iff the user's plus-strand genotype carries `allele`, normalising the
+    SNPedia allele to the plus strand via StabilizedOrientation (reverse-complement
+    when 'minus'; single-base only) — same convention as `_alleles_match`."""
+    a = allele.upper()
+    if orientation == "minus" and a in _COMP:
+        a = _COMP[a]
+    return a in [x.upper() for x in user]
+
+
+def _eval_node(node, alleles, orient, gcrit, cache, stack) -> bool:
+    kind = node[0]
+    if kind == "op":
+        op, args = node[1], node[2]
+        if op == "not":
+            return not _eval_node(args[0], alleles, orient, gcrit, cache, stack)
+        vals = [_eval_node(a, alleles, orient, gcrit, cache, stack) for a in args]
+        if op == "and":
+            return all(vals)
+        if op == "or":
+            return any(vals)
+        if op == "atleast":              # >= N of the listed sub-expressions true
+            return sum(1 for v in vals if v) >= (node[3] or 0)
+        return False
+    if kind == "geno":
+        _, rsid, a1, a2 = node
+        u = alleles.get(rsid)
+        return bool(u) and _alleles_match(u, a1, a2, orient.get(rsid))
+    if kind == "allele":
+        _, rsid, a = node
+        u = alleles.get(rsid)
+        return bool(u) and _allele_carried(u, a, orient.get(rsid))
+    if kind == "gs":
+        return _gs_fires(node[1], alleles, orient, gcrit, cache, stack)
+    return False
+
+
+def _gs_fires(gs, alleles, orient, gcrit, cache, stack) -> bool:
+    """Whether genoset `gs` fires for the user's genotypes. Memoised; a missing
+    criteria or a reference cycle counts as not-fired (never raises)."""
+    if gs in cache:
+        return cache[gs]
+    crit = gcrit.get(gs)
+    if not crit or gs in stack:
+        cache[gs] = False
+        return False
+    stack.add(gs)
+    try:
+        node, _ = _parse_criteria(crit)
+        res = bool(_eval_node(node, alleles, orient, gcrit, cache, stack))
+    except (ValueError, IndexError):
+        res = False
+    stack.discard(gs)
+    cache[gs] = res
+    return res
+
+
+def _genoset_findings(min_mag, max_mag, repute, keyword) -> list:
+    """type='genoset' Findings for SNPedia genosets that FIRE against the genome —
+    boolean rules (`genoset_attrs.criteria`) over the user's genotypes, looked up by
+    rsID. Filtered by magnitude/repute and (by summary) keyword. [] when genoset_attrs
+    isn't built. Content + cited PMIDs are attached later, for the paged set only."""
+    with closing(config.connect_ro("snpedia")) as sn:
+        if not _has_table(sn, "genoset_attrs"):
+            return []
+        rows = sn.execute("SELECT genoset,magnitude,repute,summary,criteria "
+                          "FROM genoset_attrs").fetchall()
+        gcrit = {r["genoset"]: r["criteria"] for r in rows if r["criteria"]}
+        if not gcrit:
+            return []
+        attrs = {r["genoset"]: r for r in rows}
+        orient = {r["rsid"]: r["orientation"] for r in
+                  sn.execute("SELECT DISTINCT rsid,orientation FROM genotype_attrs")}
+    # The genome genotypes the criteria reference (by rsID).
+    rsids = {r for c in gcrit.values()
+             for r in (_norm_rsid(x) for x in re.findall(r"rs\d+", c, re.I)) if r}
+    alleles = {}  # rsid -> [allele, allele] (the user's plus-strand genotype)
+    try:
+        with closing(config.connect_ro("genome")) as gn:
+            rl = sorted(rsids)
+            for i in range(0, len(rl), 900):
+                ch = rl[i:i + 900]; ph = ",".join("?" * len(ch))
+                for v in gn.execute(f"SELECT rsid,ref,alt,gt FROM variants "
+                                    f"WHERE rsid IN ({ph})", ch):
+                    al = _gt_alleles(v["gt"], v["ref"], v["alt"])
+                    if al and len(al) == 2:
+                        alleles[v["rsid"]] = al
+    except GenoscopeError:
+        return []
+    terms = _terms(keyword)
+    cache, out = {}, []
+    for gs in gcrit:
+        if not _gs_fires(gs, alleles, orient, gcrit, cache, set()):
+            continue
+        a = attrs[gs]
+        mag = a["magnitude"]
+        if min_mag is not None and (mag is None or mag < min_mag):
+            continue
+        if max_mag is not None and (mag is None or mag > max_mag):
+            continue
+        if repute and (a["repute"] or "").lower() != repute.lower():
+            continue
+        if terms:
+            hay = (a["summary"] or "").lower()
+            if not any(all(t in hay for t in item.lower().split()) for item in terms):
+                continue
+        out.append(Finding(type="genoset", id=gs, summary=a["summary"],
+                           magnitude=mag, repute=a["repute"]))
+    return out
+
+
+def _attach_genoset_content(genoset_findings):
+    """For type='genoset' findings (the returned set): content = the genoset page
+    wikitext (lists its constituent genotypes), pmids = the page's cited PMIDs."""
+    if not genoset_findings:
+        return
+    by_title = {f"Gs{f.id[2:]}": f for f in genoset_findings}
+    with closing(config.connect_ro("snpedia")) as sn:
+        if not _has_table(sn, "snpedia_pages"):
+            return
+        page_f = {}  # page_id -> finding
+        tl = list(by_title)
+        for i in range(0, len(tl), 900):
+            ch = tl[i:i + 900]; ph = ",".join("?" * len(ch))
+            for row in sn.execute("SELECT page_id,title,raw_json FROM snpedia_pages "
+                                  f"WHERE title IN ({ph})", ch):
+                f = by_title.get(row["title"])
+                if f:
+                    f.content = _wikitext(row["raw_json"])
+                    page_f[row["page_id"]] = f
+        if page_f and _has_table(sn, "snpedia_references"):
+            pids = list(page_f)
+            for i in range(0, len(pids), 900):
+                ch = pids[i:i + 900]; ph = ",".join("?" * len(ch))
+                for row in sn.execute("SELECT page_id,pmid FROM snpedia_references "
+                                      f"WHERE page_id IN ({ph}) AND pmid IS NOT NULL "
+                                      "AND pmid<>''", ch):
+                    f = page_f.get(row["page_id"])
+                    if f is not None:
+                        f.pmids = (f.pmids or []) + [str(row["pmid"])]
+    for f in genoset_findings:
+        if f.pmids:
+            f.pmids = sorted(set(f.pmids))
+
+
 def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
                     limit, offset, order_by, clump=False,
                     include_retracted=False) -> FindingsOut:
@@ -814,17 +1029,24 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
     else:
         results = carried
 
+    # Genosets: SNPedia boolean rules over multiple genotypes that fire as their own
+    # type='genoset' findings. They span several variants, so they're included only
+    # for whole-genome queries (no single-variant rsid/gene/chrom filter).
+    if not (rsid or gene or chrom):
+        results = results + _genoset_findings(min_mag, max_mag, repute, keyword)
+
     snp = [f for f in results if f.type == "snpedia"]
     _assign_clumps(snp, blocks)  # clumping is a SNPedia odds-ratio concept (pmid: n/a)
     if clump:
-        results = _collapse_clumps(snp) + [f for f in results if f.type == "pmid"]
+        results = _collapse_clumps(snp) + [f for f in results if f.type != "snpedia"]
 
     total = len(results)
     results.sort(key=_ORDER[order_by])
     returned = results[offset:offset + limit]  # stable page (id tiebreaker, above)
     # content (full wikitext) + cited pmids for the returned snpedia findings; pmid
-    # findings already carry content (the abstract).
+    # findings already carry content (the abstract); genosets get the genoset page.
     _attach_content_and_pmids([f for f in returned if f.type == "snpedia"])
+    _attach_genoset_content([f for f in returned if f.type == "genoset"])
     out = FindingsOut(total_matches=total, findings=returned, clumped=clump,
                       retracted_excluded=retracted_excluded)
     # A bare rsID query is an exact by-id fetch (the by-id retrieval Finding.by_id_hint
