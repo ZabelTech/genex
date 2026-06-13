@@ -37,5 +37,10 @@ jobs:
 
       # test_upload.py uses bare test functions (not unittest.TestCase), so
       # `unittest discover` does not collect it — run its standalone runner too.
+      # It posts to /upload, which is behind the fail-closed auth gate; these tests
+      # exercise upload behaviour (the gate itself is covered by test_webapp_auth),
+      # so run them with auth disabled — as the local .env does.
       - name: Run standalone test_upload
+        env:
+          GENOSCOPE_REQUIRE_AUTH: "0"
         run: python tests/test_upload.py
