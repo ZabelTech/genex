@@ -1,11 +1,12 @@
 # Spec: Usage logging — capture MCP tool calls to identify common usage patterns
 
-Status: **proposed.** Local, no network, no new dependencies (stdlib `logging` only).
-A single cross-cutting instrument at the one edge every tool call already passes
-through (`mcp_server/tools.py` `tool_guard`, `tools.py:99-111`). The change is
-surgical: a new `mcp_server/usage.py`, one `config.py` accessor, and a few lines added
-to `tool_guard` — **no tool signatures change, and no other module is touched**.
-Relates to [[response-size-limit]] (same edge, reuses its `Capped` base). `mcp.spec.md`
+Status: **implemented.** Local, no network, no new dependencies (stdlib `logging` only).
+A cross-cutting instrument at the one edge every tool call already passes through
+(`mcp_server/tools.py` `tool_guard`, `tools.py:99-111`), plus an explicit `emit` at the
+two non-tool resource helpers. The change is surgical: a new `mcp_server/usage.py`, one
+`config.py` accessor, a few lines in `tool_guard`, and one helper in `resources.py` —
+**no tool signatures change**. Relates to [[response-size-limit]] (same edge, reuses its
+`Capped` base). `mcp.spec.md`
 §16 records the matching security/privacy posture (usage logging on by default,
 argument values included — acceptable for this single-user, operator-controlled
 server).
@@ -42,10 +43,10 @@ shapes.
 - Resources split two ways (`resources.py`). The three that **mirror a tool** —
   `genome://variants/{rsid}`, `genome://findings/{rsid}`, `genome://literature/{pmid}`
   — `await` the wrapped tool (`resources.py:20,26,34`), so they pass through
-  `tool_guard` and will be logged **for free**. The non-tool resources —
+  `tool_guard` and are logged **for free**. The non-tool resources —
   `genome://region/...` (×2 templates, both via `_region`, `resources.py:50-62,65`) and
-  `genome://mesh` (`_mesh_vocabulary`, `resources.py:37-47`) — bypass `tool_guard` and
-  are **out of scope** here (Decisions).
+  `genome://mesh` (`_mesh_vocabulary`, `resources.py:37-47`) — bypass `tool_guard`, so
+  they get **one explicit `emit`** at a shared resource helper (Design).
 - No `logging` config exists for tools; `config.py` has no logging knob. uvicorn's own
   access log is the only request trace, and it sees only `POST /mcp` — not which tool or
   with what arguments.
@@ -115,6 +116,15 @@ unable to break a tool call.
   list/count, so `result` is `null` — the call itself (name + that it succeeded) is the
   signal. No `isinstance` ladder, no edit to `schemas.py`.
 
+- **Cover the non-tool resources.** `genome://region` (×2) and `genome://mesh` bypass
+  `tool_guard`, returning a plain `dict` (a payload or an `error_payload`). A small
+  `_emit_resource(name, args, thunk)` helper in `resources.py` wraps each one's
+  `asyncio.to_thread(...)` call (3 call sites): it times the work and emits via
+  `usage.record_resource(...)`, which derives `outcome`/`result` from the dict
+  (`error` key → `outcome="error"`; else pull `count`/`total_*`/`truncated`). Tagged
+  `tool:"genome://region"` / `"genome://mesh"`. The three tool-mirroring resources need
+  nothing — they already log via the tool.
+
 - **Where it writes (respects §12, kept simple).** A plain `logging.FileHandler` on
   `genoscope.usage`; `emit` does one buffered line append. At single-user volume that
   inline write is sub-millisecond — well within the event-loop budget the SQLite work
@@ -156,7 +166,7 @@ unable to break a tool call.
 - `v` — event-schema version, so offline analysis can evolve (cheap, set once).
 - `ts` — UTC ISO-8601 (the formatter's clock, not the caller's).
 - `tool` — `fn.__name__` (`query_variant` | `query_findings` | `search_literature` |
-  `infer_ancestry`).
+  `infer_ancestry`) or a resource URI base (`genome://region` | `genome://mesh`).
 - `outcome` ∈ `ok` | `error`; `error_type` from `ErrorOut` (`not_found`,
   `response_too_large`, …) — the **error histogram is a roadmap signal**.
 - `args` — every supplied (non-`None`) parameter and its value; `{}` for an argless tool.
@@ -189,7 +199,8 @@ mounted volume.
 
 The JSONL is analysed offline (`jq` / a few lines of pandas — no dashboard in scope):
 
-- **Tool mix** — `jq -r .tool | sort | uniq -c`: which of the four dominate.
+- **Tool mix** — `jq -r .tool | sort | uniq -c`: which of the four tools (and the two
+  resource paths) dominate.
 - **Parameter combinations** — `uniq -c` over `.args | keys`: e.g. is `query_findings`
   mostly bare-rsID lookups, keyword search, or gene filters?
 - **Actual queries** — value frequencies over `.args.gene` / `.args.keyword` /
@@ -206,14 +217,12 @@ The JSONL is analysed offline (`jq` / a few lines of pandas — no dashboard in 
 
 ## Decisions
 
-1. **Tools only; non-tool resources out of scope.** The model-driven tool surface is the
-   usage signal of interest, and the three tool-mirroring resources are already covered
-   free (they call the wrapped tool). The remaining non-tool paths — `genome://region`
-   (×2) and `genome://mesh` — bypass `tool_guard`; instrumenting them means an explicit
-   `emit` in each helper (`_region`, `_mesh_vocabulary`), which is whack-a-mole as
-   resources grow. Deferred. If resource usage later matters, one `usage.emit(...)` per
-   helper is the (small, noted) addition. *(This is a judgment call — see the surfaced
-   question.)*
+1. **Instrument every call path.** Tools are caught at the `tool_guard` edge; the three
+   tool-mirroring resources are covered free (they call the wrapped tool); and the two
+   non-tool resources (`genome://region` ×2, `genome://mesh`) get an explicit `emit` via
+   the shared `_emit_resource` helper (Design). So nothing the model or host can invoke
+   is a blind spot. The per-resource `emit` is the accepted cost of full coverage; the
+   shared helper keeps it to one timing/emit site, not one per resource.
 2. **No per-model `usage_summary` hook.** An earlier draft added an optional
    `usage_summary()` on the Out models for tool-specific signal (finding `type` mix,
    `query_variant` `status`). No model needs it for v1, so it's a speculative abstraction
@@ -232,8 +241,14 @@ The JSONL is analysed offline (`jq` / a few lines of pandas — no dashboard in 
 - `mcp_server/tools.py` — extend `tool_guard`: time the call, build + `emit` the event on
   every outcome (success / `GenoscopeError` / `response_too_large`). No tool signatures
   change; ~6 lines.
+- `mcp_server/resources.py` — `_emit_resource(name, args, thunk)` helper; the two region
+  resources and the mesh resource route their `to_thread` call through it.
 - `mcp_server/config.py` — `usage_log_path()`.
-- `tests/test_usage.py` — fixtures per acceptance item.
+- `tests/test_usage.py` — 14 tests (`unittest`), each mapped to an acceptance criterion.
+- `tests/__init__.py` + `.github/workflows/tests.yml` — default `GENOSCOPE_USAGE_LOG=off`
+  for the suite so on-by-default logging doesn't write `data/usage.jsonl` as a test side
+  effect (`__init__` covers package-style runs; the workflow env covers
+  `unittest discover`, which imports modules top-level and skips the package init).
 
 ## Acceptance criteria
 
@@ -257,10 +272,11 @@ Numbered, each independently checkable (a test per item).
    `result.truncated == true` — computed from `Capped.LIST_FIELD` with **no per-type
    branch**. A non-`Capped` success (`infer_ancestry`) records `result == null` without
    crashing.
-6. **Tool-mirroring resources covered free; non-tool ones silent.** Reading
-   `genome://variants/{rsid}` appends one event with `tool == "query_variant"` (it awaits
-   the wrapped tool); a `genome://region/...` or `genome://mesh` read appends **nothing**
-   (documented out of scope, Decision 1).
+6. **Every resource path logs.** Reading `genome://variants/{rsid}` appends one event
+   with `tool == "query_variant"` (it awaits the wrapped tool); reading
+   `genome://region/...` appends one with `tool == "genome://region"` and
+   `args == {chrom,start,end,build}`; `genome://mesh` appends one with
+   `tool == "genome://mesh"` and `args == {}`.
 7. **A logging failure never breaks a tool, and is surfaced.** With `GENOSCOPE_USAGE_LOG`
    pointed at an unwritable path, the tool still returns its normal result; a single
    `WARNING` is logged on `genoscope.usage`; subsequent calls no-op rather than re-failing

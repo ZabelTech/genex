@@ -5,12 +5,23 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from contextlib import closing
 
-from . import config, tools
+from . import config, tools, usage
 from .app import mcp
 from .errors import GenoscopeError, error_payload
 from .tools import _row, query_findings, query_variant, search_literature
+
+
+async def _emit_resource(name: str, args: dict, thunk) -> dict:
+    """Run a non-tool resource's blocking work off the event loop and log one usage
+    event for it ([[usage-logging]]) — these bypass tool_guard, so they're instrumented
+    here. Returns the payload dict unchanged."""
+    t0 = time.perf_counter()
+    payload = await asyncio.to_thread(thunk)
+    usage.record_resource(name, args, payload, (time.perf_counter() - t0) * 1000)
+    return payload
 
 
 @mcp.resource("genome://variants/{rsid}")
@@ -44,13 +55,15 @@ async def mesh_vocabulary_resource() -> str:
     `query`/`keyword` of an exact descriptor is the highest-recall way in. Large; the
     response cap may trim the long tail (the most frequent are kept — see
     `truncation`)."""
-    return json.dumps(await asyncio.to_thread(_mesh_vocabulary))
+    return json.dumps(await _emit_resource("genome://mesh", {}, _mesh_vocabulary))
 
 
 @mcp.resource("genome://region/{chrom}/{start}/{end}")
 async def region_resource(chrom: str, start: str, end: str) -> str:
     """All variants in a GRCh37 region [start, end] (capped at 1000)."""
-    return json.dumps(await asyncio.to_thread(_region, chrom, start, end, "GRCh37"))
+    args = {"chrom": chrom, "start": start, "end": end, "build": "GRCh37"}
+    return json.dumps(await _emit_resource(
+        "genome://region", args, lambda: _region(chrom, start, end, "GRCh37")))
 
 
 @mcp.resource("genome://region/{build}/{chrom}/{start}/{end}")
@@ -59,7 +72,9 @@ async def region_resource_build(build: str, chrom: str, start: str,
     """All variants in a region [start, end] on the given build — GRCh37, or GRCh38
     (both endpoints are lifted to the genome's GRCh37 first; build-aware lookups,
     §8). Capped at 1000. The 3-segment form above defaults to GRCh37."""
-    return json.dumps(await asyncio.to_thread(_region, chrom, start, end, build))
+    args = {"chrom": chrom, "start": start, "end": end, "build": build}
+    return json.dumps(await _emit_resource(
+        "genome://region", args, lambda: _region(chrom, start, end, build)))
 
 
 def _region(chrom, start, end, build="GRCh37") -> dict:
