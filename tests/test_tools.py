@@ -1198,5 +1198,53 @@ class GenosetEvalTests(unittest.TestCase):
             {"rs1": ["C", "C"], "rs2": ["A", "T"]}))
 
 
+class AncestryTests(unittest.TestCase):
+    """Unit tests for the ancestry scorer + the pop-freq build parser (no DB)."""
+
+    def test_plus_genotype_orientation_and_sort(self):
+        import build_pop_freq as b
+        self.assertEqual(b._plus_genotype("(C;T)", "plus"), "C;T")
+        self.assertEqual(b._plus_genotype("(C;T)", "minus"), "A;G")  # C->G, T->A, sorted
+        self.assertEqual(b._plus_genotype("(G;G)", "plus"), "G;G")
+
+    def test_parse_block_drops_zero_rows(self):
+        import build_pop_freq as b
+        body = ("| geno1=(C;C)\n| geno2=(C;T)\n| geno3=(T;T)\n"
+                "| CEU | 20.0 | 50.0 | 30.0\n| YRI | 0.0 | 0.0 | 0.0\n"
+                "| JPT | 10 | 40 | 50\n")
+        labels, pops = b._parse_block(body)
+        self.assertEqual(labels, ["(C;C)", "(C;T)", "(T;T)"])
+        self.assertEqual(pops["CEU"], [0.2, 0.5, 0.3])
+        self.assertEqual(pops["JPT"], [0.1, 0.4, 0.5])
+        self.assertNotIn("YRI", pops)            # all-zero -> no data -> dropped
+
+    def test_score_ancestry_picks_top(self):
+        from mcp_server.tools import _score_ancestry
+        freq, user = {}, {}
+        for i in range(25):                       # >= the marker floor, EUR-favouring
+            rs = f"rs{1000 + i}"
+            freq[rs] = {"A;G": {"EUR": 0.6, "AFR": 0.02, "AMR": 0.05,
+                                "EAS": 0.03, "SAS": 0.04}}
+            user[rs] = "A;G"
+        a = _score_ancestry(user, freq)
+        self.assertEqual(a.superpopulation, "EUR")
+        self.assertGreater(a.confidence, 0.9)
+        self.assertEqual(a.markers_used, 25)
+
+    def test_score_ancestry_uncertain_below_floor(self):
+        from mcp_server.tools import _score_ancestry
+        freq = {"rs1": {"A;G": {p: 0.2 for p in
+                                ("AFR", "AMR", "EAS", "EUR", "SAS")}}}
+        a = _score_ancestry({"rs1": "A;G"}, freq)
+        self.assertIsNone(a.superpopulation)      # 1 marker < floor
+        self.assertEqual(a.markers_used, 1)
+
+    def test_score_ancestry_skips_partial_coverage(self):
+        from mcp_server.tools import _score_ancestry
+        # a marker without data for all five superpops can't be compared -> skipped
+        a = _score_ancestry({"rs1": "A;G"}, {"rs1": {"A;G": {"EUR": 0.5}}})
+        self.assertEqual(a.markers_used, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

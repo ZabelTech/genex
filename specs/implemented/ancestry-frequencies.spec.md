@@ -1,8 +1,29 @@
 # Spec: Ancestry-aware allele frequencies
 
-Status: **proposed — v2 design sketch.** Source: `improvements.spec.md` B.
-Two parts (infer ancestry; apply ancestry-matched frequencies). Relates to the §17
-deferral below; underpins mcp.spec.md §7.2 (LD clumping) and [[prs-scoring]] correctness.
+Status: **implemented.** Source: `improvements.spec.md` B. Two parts (infer ancestry;
+apply ancestry-matched frequencies). Underpins mcp.spec.md §7.2 (LD clumping) and
+[[prs-scoring]] correctness.
+
+> **As-built (deviates from the sketch below).** No external panel was bundled — the
+> frequencies come from SNPedia's own `{{population diversity}}` blocks already in the
+> mirror (the "newly cheap" path). Concretely:
+> - **`build_pop_freq.py`** parses those blocks into `pop_freq(rsid, population,
+>   genotype, freq)` — **plus-strand** (genotype labels reverse-complemented when the
+>   page's StabilizedOrientation is `minus`, so the genome matches directly), keyed by
+>   **rsID** (not chrom/pos), with the 12 HapMap cohorts aggregated into the five 1000G
+>   superpopulations (AFR/AMR/EAS/EUR/SAS) by mean. Wired into `build_snpedia_db.py`.
+>   Real corpus: ~373k rows over ~28k rsIDs.
+> - **`infer_ancestry()`** (new tool → `AncestryOut`) does naive-Bayes over `pop_freq`,
+>   using only markers with data for **all five** superpops (so coverage doesn't bias
+>   the result); returns top superpop + `confidence` + `runner_up` + all `posteriors` +
+>   `markers_used`, or "uncertain" below a marker floor. Markers are LD-correlated, so
+>   the confidence is overstated — reported as approximate (Rule 11), never a hard label.
+> - **`query_findings(..., population=...)`** annotates each snpedia finding with
+>   `population_geno_freq` (frequency of the user's *genotype* in that superpopulation —
+>   not an allele AF) + `frequency_flag` (`rare_in_population` <1% / `absent_in_population`).
+>   Auto-defaulting to the inferred population was **not** done — the caller passes
+>   `population` (e.g. from `infer_ancestry`), keeping `query_findings` free of hidden
+>   inference. The external gnomAD lookup stays deferred (§17).
 
 ## Motivation
 

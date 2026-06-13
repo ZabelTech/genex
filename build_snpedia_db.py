@@ -234,6 +234,12 @@ def main(argv: list[str] | None = None) -> int:
               f"(--force to reload the dump)", file=sys.stderr)
     n_geno, n_orient = derive(args.output)
     n_gs = derive_genosets(args.output)
+    try:
+        import build_pop_freq
+        n_pf = build_pop_freq.build_pop_freq(args.output)
+    except Exception as e:  # noqa: BLE001 — pop_freq is optional (frequency annotation)
+        print(f"WARNING: could not build pop_freq: {e}", file=sys.stderr)
+        n_pf = 0
     # Build the FTS5 relevance index over the extracted wikitext (after pages /
     # genotype_attrs), so query_findings ranks by relevance and
     # matches prose, not raw_json (relevance-ranking spec §4). Optional — a build
@@ -246,7 +252,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"WARNING: could not build snpedia_fts: {e}", file=sys.stderr)
     sz = os.path.getsize(args.output) / 1e6
     print(f"Done: {args.output} ({sz:.0f} MB) — {n_geno:,} genotype attrs "
-          f"({n_orient:,} with orientation), {n_gs:,} genosets.", file=sys.stderr)
+          f"({n_orient:,} with orientation), {n_gs:,} genosets, "
+          f"{n_pf:,} pop-freq rsIDs.", file=sys.stderr)
     return 0
 
 
