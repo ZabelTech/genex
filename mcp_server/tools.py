@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
+import math
 import os
 import re
 import sqlite3
@@ -16,7 +17,7 @@ from contextlib import closing
 from . import config
 from .app import mcp
 from .errors import GenoscopeError, NotFound
-from .schemas import (Article, Capped, ErrorOut, Finding, FindingsOut,
+from .schemas import (AncestryOut, Article, Capped, ErrorOut, Finding, FindingsOut,
                       LiteratureOut, VariantOut, VariantsOut)
 
 _RSID = re.compile(r"(?:rs)?(\d+)$", re.IGNORECASE)
@@ -397,7 +398,8 @@ async def query_findings(rsid: str | None = None, gene: str | None = None,
                          limit: int = 25, offset: int = 0,
                          order_by: str = "magnitude_desc",
                          clump: bool = False,
-                         include_retracted: bool = False) -> FindingsOut | ErrorOut:
+                         include_retracted: bool = False,
+                         population: str | None = None) -> FindingsOut | ErrorOut:
     """Findings for the user's genome — generic `Finding` objects with a `type`:
     "snpedia" (a genotype you carry that SNPedia annotates: id=rsid, content=page
     wikitext, magnitude/repute, pmids=papers the page cites), "pmid" (a paper
@@ -423,14 +425,34 @@ async def query_findings(rsid: str | None = None, gene: str | None = None,
     assigns none). `total_matches` is the full count; page the ordered result with
     `limit` (≤100) + `offset`. pmid findings carry `evidence_tier` (1..4, study-type
     strength) and exclude retracted papers by default (count surfaced as
-    `retracted_excluded`); `include_retracted=True` keeps them."""
+    `retracted_excluded`); `include_retracted=True` keeps them. `population` (a
+    superpopulation: EUR/EAS/AFR/SAS/AMR — get it from `infer_ancestry`) annotates each
+    snpedia finding with `population_geno_freq` (how common your genotype is there) and
+    a `frequency_flag` ("rare_in_population"/"absent_in_population") — flagging when a
+    European-derived odds ratio likely doesn't transfer to your ancestry."""
     if order_by not in _ORDER:
         raise GenoscopeError(f"invalid order_by; choose one of {list(_ORDER)}")
     limit = max(1, min(int(limit), 100))
     offset = max(0, int(offset))
     return await asyncio.to_thread(
         _query_findings, rsid, gene, chrom, min_magnitude, max_magnitude,
-        repute, keyword, limit, offset, order_by, clump, include_retracted)
+        repute, keyword, limit, offset, order_by, clump, include_retracted,
+        population)
+
+
+@mcp.tool()
+@tool_guard
+async def infer_ancestry() -> AncestryOut | ErrorOut:
+    """Infer the genome's most likely **superpopulation** (AFR/AMR/EAS/EUR/SAS) from
+    its genotypes — a LOCAL, approximate estimate via naive Bayes over SNPedia's
+    HapMap population-genotype frequencies (no external call). Returns the top
+    superpopulation + `confidence`, the `runner_up`, all five `posteriors`, and
+    `markers_used`. APPROXIMATE and superpopulation-level: markers are LD-correlated
+    so confidence is overstated, and real people are admixed — treat it as a hint, not
+    a label. Pass the result as `query_findings(population=...)` to flag findings whose
+    risk allele is rare/absent in your ancestry (a European odds ratio may not
+    transfer)."""
+    return await asyncio.to_thread(_infer_ancestry)
 
 
 _CLUMP_WINDOW = 500_000  # bp; fallback grouping span when no LD block covers a site
@@ -923,9 +945,114 @@ def _attach_genoset_content(genoset_findings):
             f.pmids = sorted(set(f.pmids))
 
 
+# ─── ancestry + ancestry-matched frequencies (ancestry-frequencies.spec) ─────
+_SUPERPOPS = ("AFR", "AMR", "EAS", "EUR", "SAS")
+_ANCESTRY_MIN_MARKERS = 20      # below this, report "uncertain" (Rule 11)
+_FREQ_EPS = 0.005              # floor for log-likelihood / "absent" genotypes
+
+
+def _user_plus_genotypes(rsids):
+    """rsid -> the user's plus-strand genotype as a sorted 'A;G' key, for the given
+    rsIDs, from the genome (by rsID). Missing/ no-call rsIDs are omitted."""
+    out = {}
+    if not rsids:
+        return out
+    with closing(config.connect_ro("genome")) as gn:
+        rl = sorted(rsids)
+        for i in range(0, len(rl), 900):
+            ch = rl[i:i + 900]; ph = ",".join("?" * len(ch))
+            for v in gn.execute(f"SELECT rsid,ref,alt,gt FROM variants "
+                                f"WHERE rsid IN ({ph})", ch):
+                al = _gt_alleles(v["gt"], v["ref"], v["alt"])
+                if al and len(al) == 2:
+                    out[v["rsid"]] = ";".join(sorted(x.upper() for x in al))
+    return out
+
+
+def _score_ancestry(user_genos, freq) -> AncestryOut:
+    """Pure naive-Bayes scoring. `user_genos`: rsid -> plus-strand 'A;G' genotype;
+    `freq`: rsid -> {genotype -> {superpop -> af}}. Uses only markers with data for
+    ALL five superpops (so coverage doesn't bias the result), scoring the user's
+    genotype under each. Returns AncestryOut (uncertain below the marker floor)."""
+    full = {rs for rs, gm in freq.items()
+            if set(_SUPERPOPS) <= {p for g in gm.values() for p in g}}
+    logp = {p: 0.0 for p in _SUPERPOPS}
+    used = 0
+    for rs, geno in user_genos.items():
+        if rs not in full:
+            continue
+        gmap = freq[rs].get(geno)
+        if gmap is None:        # the user's genotype isn't a recorded label here
+            continue
+        used += 1
+        for p in _SUPERPOPS:
+            logp[p] += math.log(max(gmap.get(p, 0.0), _FREQ_EPS))
+    if used < _ANCESTRY_MIN_MARKERS:
+        return AncestryOut(superpopulation=None, confidence=0.0, markers_used=used,
+                           note="too few ancestry-informative markers in the genome")
+    mx = max(logp.values())
+    exp = {p: math.exp(logp[p] - mx) for p in _SUPERPOPS}
+    z = sum(exp.values())
+    post = {p: exp[p] / z for p in _SUPERPOPS}
+    ranked = sorted(_SUPERPOPS, key=lambda p: post[p], reverse=True)
+    return AncestryOut(
+        superpopulation=ranked[0], confidence=round(post[ranked[0]], 3),
+        runner_up=ranked[1], markers_used=used,
+        posteriors={p: round(post[p], 3) for p in _SUPERPOPS},
+        note="approximate, superpopulation-level (naive Bayes over SNPedia HapMap "
+             "frequencies); markers are LD-correlated so confidence is overstated")
+
+
+def _infer_ancestry() -> AncestryOut:
+    """Load SNPedia's `pop_freq` + the genome's genotypes at those markers, then score
+    (via `_score_ancestry`). NotFound when pop_freq isn't built."""
+    with closing(config.connect_ro("snpedia")) as sn:
+        if not _has_table(sn, "pop_freq"):
+            raise NotFound("population frequencies not built", entity="pop_freq",
+                           suggestion="run build_pop_freq.py")
+        freq = {}            # rsid -> {genotype -> {pop -> af}}
+        for r in sn.execute("SELECT rsid,population,genotype,freq FROM pop_freq"):
+            freq.setdefault(r["rsid"], {}).setdefault(r["genotype"], {})[
+                r["population"]] = r["freq"]
+    return _score_ancestry(_user_plus_genotypes(set(freq)), freq)
+
+
+def _attach_population_freq(snpedia_findings, population):
+    """Annotate snpedia findings with the user's genotype frequency in `population`
+    (a superpopulation: EUR/EAS/AFR/SAS/AMR) and a frequency_flag when it's rare/
+    absent there. Uses the genome's plus-strand genotype at each finding's position,
+    matched to plus-strand `pop_freq`. No-ops when pop_freq is absent."""
+    pop = (population or "").upper()
+    if not snpedia_findings or pop not in _SUPERPOPS:
+        return
+    geno = _user_plus_genotypes([f.id for f in snpedia_findings])
+    with closing(config.connect_ro("snpedia")) as sn:
+        if not _has_table(sn, "pop_freq"):
+            return
+        rsids = [f.id for f in snpedia_findings]
+        freq = {}  # rsid -> {genotype -> af}
+        for i in range(0, len(rsids), 900):
+            ch = rsids[i:i + 900]; ph = ",".join("?" * len(ch))
+            for r in sn.execute("SELECT rsid,genotype,freq FROM pop_freq "
+                                f"WHERE population=? AND rsid IN ({ph})", [pop, *ch]):
+                freq.setdefault(r["rsid"], {})[r["genotype"]] = r["freq"]
+    for f in snpedia_findings:
+        gmap = freq.get(f.id)
+        g = geno.get(f.id)
+        if not gmap or g is None:
+            continue
+        f.population = pop
+        af = gmap.get(g, 0.0)        # genotype present in this pop's labels? else ~0
+        f.population_geno_freq = af
+        if af <= 0:
+            f.frequency_flag = "absent_in_population"
+        elif af < 0.01:
+            f.frequency_flag = "rare_in_population"
+
+
 def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
                     limit, offset, order_by, clump=False,
-                    include_retracted=False) -> FindingsOut:
+                    include_retracted=False, population=None) -> FindingsOut:
     with closing(config.connect_ro("snpedia")) as sn:
         has_genes = _has_table(sn, "gene_lookup")
         where, params = [], []
@@ -1047,6 +1174,8 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
     # findings already carry content (the abstract); genosets get the genoset page.
     _attach_content_and_pmids([f for f in returned if f.type == "snpedia"])
     _attach_genoset_content([f for f in returned if f.type == "genoset"])
+    if population:  # ancestry-matched genotype frequency + rarity flag (snpedia only)
+        _attach_population_freq([f for f in returned if f.type == "snpedia"], population)
     out = FindingsOut(total_matches=total, findings=returned, clumped=clump,
                       retracted_excluded=retracted_excluded)
     # A bare rsID query is an exact by-id fetch (the by-id retrieval Finding.by_id_hint

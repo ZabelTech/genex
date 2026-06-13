@@ -141,6 +141,14 @@ class Finding(BaseModel):
     magnitude: float | None = None
     repute: str | None = None
 
+    # Ancestry-matched frequency (ancestry-frequencies.spec; snpedia findings, only
+    # when a `population` is supplied/inferred). population_geno_freq = how common the
+    # user's genotype is in that superpopulation (0..1); frequency_flag warns when the
+    # genotype is rare/absent there, i.e. a European-derived odds ratio may not transfer.
+    population: str | None = None          # the superpopulation these refer to
+    population_geno_freq: float | None = None
+    frequency_flag: str | None = None      # "rare_in_population" | "absent_in_population"
+
     # Paper evidence metadata (type=pmid only; null for snpedia).
     year: int | None = None
     journal: str | None = None
@@ -179,6 +187,21 @@ class FindingsOut(Capped):
     # never a silent drop; evidence-tier.spec.md §3). include_retracted=True keeps
     # them and leaves this 0.
     retracted_excluded: int = 0
+
+
+# ─── infer_ancestry (ancestry-frequencies.spec) ─────────────────────────────
+class AncestryOut(BaseModel):
+    """Approximate, superpopulation-level ancestry from the genome, inferred by naive
+    Bayes over SNPedia's HapMap population-genotype frequencies. `superpopulation` is
+    the most likely of AFR/AMR/EAS/EUR/SAS (None when too few markers); `confidence`
+    is its posterior; `posteriors` are all five. Markers are LD-correlated, so the
+    confidence is overstated — report it as approximate, never a hard label."""
+    superpopulation: str | None
+    confidence: float
+    runner_up: str | None = None
+    markers_used: int
+    posteriors: dict[str, float] = {}
+    note: str | None = None
 
 
 # ─── search_literature ─────────────────────────────────────────────────────

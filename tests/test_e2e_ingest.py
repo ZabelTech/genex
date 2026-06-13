@@ -160,7 +160,15 @@ def _build_snpedia(path):
             block_id INTEGER, population TEXT, PRIMARY KEY(chrom,start,population));
         CREATE TABLE genoset_attrs (genoset TEXT PRIMARY KEY, magnitude REAL,
             repute TEXT, summary TEXT, criteria TEXT);
+        CREATE TABLE pop_freq (rsid TEXT, population TEXT, genotype TEXT, freq REAL,
+            PRIMARY KEY (rsid, population, genotype));
     """)
+    # Per-superpopulation genotype freqs (plus strand) for the carried genotypes
+    # (genome: rs53576 A/G, rs1801133 A/A). rs1801133 A;A is rare in EUR -> flagged.
+    c.executemany("INSERT INTO pop_freq VALUES (?,?,?,?)", [
+        ("rs53576", "EUR", "A;G", 0.40), ("rs53576", "AFR", "A;G", 0.20),
+        ("rs1801133", "EUR", "A;A", 0.005), ("rs1801133", "AFR", "A;A", 0.30),
+    ])
     c.executemany("INSERT INTO genotype_attrs VALUES (?,?,?,?,?,?,?)", [
         ("rs53576", "A", "G", 2.5, "Good", "empathy and social behavior", "plus"),
         ("rs1801133", "A", "A", 2.2, "Bad", "MTHFR reduced folate", "plus"),
@@ -398,6 +406,32 @@ class E2EIngestTests(unittest.TestCase):
         from mcp_server.tools import query_findings
         r = run(query_findings(rsid="rs53576"))
         self.assertFalse([f for f in r.findings if f.type == "genoset"])
+
+    def test_population_frequency_annotation(self):
+        # query_findings(population=...) attaches the user's genotype frequency in that
+        # superpopulation + a rarity flag (ancestry-frequencies).
+        from mcp_server.tools import query_findings
+        eur = {f.id: f for f in run(query_findings(population="EUR")).findings
+               if f.type == "snpedia"}
+        self.assertEqual(eur["rs53576"].population_geno_freq, 0.40)
+        self.assertIsNone(eur["rs53576"].frequency_flag)
+        self.assertEqual(eur["rs1801133"].population_geno_freq, 0.005)
+        self.assertEqual(eur["rs1801133"].frequency_flag, "rare_in_population")
+        # a different population yields a different frequency
+        afr = {f.id: f for f in run(query_findings(population="AFR")).findings
+               if f.type == "snpedia"}
+        self.assertEqual(afr["rs1801133"].population_geno_freq, 0.30)
+        self.assertIsNone(afr["rs1801133"].frequency_flag)
+
+    def test_infer_ancestry_uncertain_with_few_markers(self):
+        # The e2e genome has only 2 pop_freq markers (< the floor) -> uncertain, but
+        # the tool runs end-to-end over the built pop_freq table.
+        from mcp_server.tools import infer_ancestry
+        from mcp_server.schemas import AncestryOut
+        a = run(infer_ancestry())
+        self.assertIsInstance(a, AncestryOut)
+        self.assertIsNone(a.superpopulation)
+        self.assertLess(a.markers_used, 20)
 
     def test_demographics_in_mcp_description(self):
         # The subject captured at upload flows to the genome meta, then into the MCP
