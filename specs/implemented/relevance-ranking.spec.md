@@ -100,7 +100,12 @@ degrade, mcp.spec.md D4) so dev/tests without the index still work.
    error. **Terms combine with AND** (FTS5's implicit conjunction of the quoted
    tokens): `power sports` requires *both* terms present — which is higher-precision
    and actually *looser* than today's `LIKE '%power sports%'` (that required adjacency),
-   so no recall regression. Explicit quotes in user input are preserved as an exact
+   so no recall regression. (**Later — list keywords.** `_fts_query` accepts
+   `str | list[str]`: each list item is its own AND-group and the groups combine with
+   **OR**, e.g. `["resistance training", "hypertension"]` →
+   `("resistance" "training") OR ("hypertension")`. `query_findings(keyword=…)` and
+   `search_literature(query=…)` take the list form; a bare string is one item, so
+   string callers are unchanged.) Explicit quotes in user input are preserved as an exact
    phrase. Preserve the current "no results" semantics on no match.
 
 4. **Build step — one function, two callers** (not an either/or). The index-population

@@ -168,18 +168,24 @@ def _has_columns(conn, table, *cols) -> bool:
     return bool(have) and all(c in have for c in cols)
 
 
-def _fts_query(text) -> str | None:
-    """Sanitize raw user keyword input into a safe FTS5 MATCH expression
-    (relevance-ranking spec §3). Tokenize on whitespace, escape embedded `"`, and
-    re-quote each token as a phrase; tokens combine with FTS5's implicit AND. A
-    user's explicit "quoted phrase" is preserved as one phrase token. Metachars
-    like `-786 T/C` become quoted phrases instead of FTS5 operators, so the query
-    can't raise `fts5: syntax error`. Returns None when there are no real tokens
-    (caller treats that as "no results", not an error)."""
-    if not text:
-        return None
+def _terms(value) -> list[str]:
+    """Normalize a keyword argument (None | str | list[str]) to a list of non-empty,
+    stripped item strings. Each item is one AND-group (its whitespace tokens combine
+    with AND); callers OR the items together. A bare string is a single item, so
+    string callers keep today's exact behaviour."""
+    if value is None:
+        return []
+    items = value if isinstance(value, (list, tuple)) else [value]
+    return [s for s in (str(x).strip() for x in items) if s]
+
+
+def _fts_phrases(item: str) -> list[str]:
+    """Tokenize ONE keyword item into safe FTS5 phrase tokens: split on whitespace,
+    escape embedded `"`, re-quote each token as a phrase. A user's explicit "quoted
+    phrase" is kept as one token (adjacency). The tokens an item yields combine with
+    FTS5's implicit AND."""
     tokens, buf, in_quote = [], [], False
-    for ch in str(text):
+    for ch in item:
         if ch == '"':
             in_quote = not in_quote
             if not in_quote:  # closing quote -> flush the phrase (may be empty)
@@ -192,8 +198,41 @@ def _fts_query(text) -> str | None:
             buf.append(ch)
     if buf:  # trailing token / unterminated quote -> treat the rest as one token
         tokens.append("".join(buf))
-    phrases = ['"' + t.replace('"', '""') + '"' for t in tokens if t.strip()]
-    return " ".join(phrases) or None
+    return ['"' + t.replace('"', '""') + '"' for t in tokens if t.strip()]
+
+
+def _fts_query(text) -> str | None:
+    """Sanitize a keyword argument (str | list[str]) into a safe FTS5 MATCH expression
+    (relevance-ranking spec §3). Each list item is an AND-group of its whitespace
+    tokens; the groups combine with OR — so `['resistance training', 'hypertension']`
+    -> `("resistance" "training") OR ("hypertension")`. A bare string is a single
+    item (today's behaviour). Metachars like `-786 T/C` become quoted phrases instead
+    of FTS5 operators, so the query can't raise `fts5: syntax error`. Returns None
+    when there are no real tokens (caller treats that as "no results", not an error)."""
+    groups = []
+    for item in _terms(text):
+        phrases = _fts_phrases(item)
+        if phrases:
+            groups.append("(" + " ".join(phrases) + ")")
+    return " OR ".join(groups) or None
+
+
+def _qdisplay(value) -> str:
+    """A human-readable echo of a keyword argument for output models (` OR `-joined
+    items); the empty string when there are no terms."""
+    return " OR ".join(_terms(value))
+
+
+def _like_or(terms, *columns) -> tuple[str, list]:
+    """SQL `(clause, params)` matching ANY term as a substring in ANY of `columns`:
+    per term a `(col LIKE ? [OR col2 LIKE ?])` group, the groups OR'd. Substring per
+    item preserves the legs' current LIKE behaviour; the OR is across the list items.
+    `terms` must be non-empty."""
+    groups, params = [], []
+    for t in terms:
+        groups.append("(" + " OR ".join(f"{c} LIKE ?" for c in columns) + ")")
+        params += [f"%{t}%"] * len(columns)
+    return "(" + " OR ".join(groups) + ")", params
 
 
 def _snpedia_loci(rsid):
@@ -353,7 +392,8 @@ async def query_findings(rsid: str | None = None, gene: str | None = None,
                          chrom: str | None = None,
                          min_magnitude: float | None = None,
                          max_magnitude: float | None = None,
-                         repute: str | None = None, keyword: str | None = None,
+                         repute: str | None = None,
+                         keyword: list[str] | str | None = None,
                          limit: int = 25, offset: int = 0,
                          order_by: str = "magnitude_desc",
                          clump: bool = False,
@@ -369,7 +409,10 @@ async def query_findings(rsid: str | None = None, gene: str | None = None,
     match — both. MeSH adds curated-vocabulary recall (e.g. keyword "hypertension"
     catches papers NLM tagged with that descriptor though the word is absent from the
     abstract; see the `genome://mesh` resource for the vocabulary). Filter by gene,
-    magnitude range, repute, chromosome. `content` (full wikitext/abstract) is always
+    magnitude range, repute, chromosome. `keyword` is a string OR a list of strings:
+    list items are OR'd, while whitespace WITHIN an item stays AND-bound (e.g.
+    ["resistance training", "hypertension"] = (resistance AND training) OR hypertension).
+    `content` (full wikitext/abstract) is always
     populated for the returned set. Snpedia findings carry a clump_id/clump_size
     grouping correlated odds ratios (don't multiply); `clump=True` collapses each
     clump to its lead. `gene` is the canonical dbSNP GENEINFO gene (null if dbSNP
@@ -477,11 +520,16 @@ def _snpedia_keyword_rsids(sn, keyword) -> set:
     the FTS index matches real prose (porter-stemmed) instead of raw_json keys/
     markup: better recall, fewer false positives. Falls back to the raw_json LIKE
     scan when `snpedia_fts` is absent. The abstract layer is handled separately
-    (a cited paper whose abstract matches becomes its own type='pmid' finding)."""
-    like = f"%{keyword}%"
+    (a cited paper whose abstract matches becomes its own type='pmid' finding).
+    `keyword` is str | list[str]: list items are OR'd, whitespace within an item is
+    AND (the page leg) / a substring (the summary leg) — see `_fts_query`/`_like_or`."""
+    terms = _terms(keyword)
+    if not terms:
+        return set()
     rsids = set()
-    for (r,) in sn.execute("SELECT DISTINCT rsid FROM genotype_attrs "
-                           "WHERE summary LIKE ?", (like,)):
+    sclause, sparams = _like_or(terms, "summary")
+    for (r,) in sn.execute(
+            f"SELECT DISTINCT rsid FROM genotype_attrs WHERE {sclause}", sparams):
         if r:
             rsids.add(r)
     if _has_table(sn, "snpedia_fts"):
@@ -497,9 +545,9 @@ def _snpedia_keyword_rsids(sn, keyword) -> set:
             except sqlite3.OperationalError:
                 pass  # malformed MATCH -> no page-text matches (summary leg stands)
     elif _has_table(sn, "snpedia_pages"):
-        for (title,) in sn.execute("SELECT title FROM snpedia_pages "
-                                   "WHERE title LIKE ? OR raw_json LIKE ?",
-                                   (like, like)):
+        pclause, pparams = _like_or(terms, "title", "raw_json")
+        for (title,) in sn.execute(
+                f"SELECT title FROM snpedia_pages WHERE {pclause}", pparams):
             rr = _norm_rsid(title)
             if rr:
                 rsids.add(rr)
@@ -524,13 +572,18 @@ def _mesh_match_pmids(pm, keyword) -> set | None:
         except sqlite3.OperationalError:
             pass  # malformed MATCH -> fall through to the LIKE scan
     if _has_table(pm, "mesh"):
-        toks = [t for t in re.split(r"\s+", keyword.strip()) if t]
-        if not toks:
+        # per item: token-AND over descriptor; items OR'd (mirrors _fts_query).
+        groups, params = [], []
+        for item in _terms(keyword):
+            toks = [t for t in re.split(r"\s+", item) if t]
+            if not toks:
+                continue
+            groups.append("(" + " AND ".join(["descriptor LIKE ?"] * len(toks)) + ")")
+            params += [f"%{t}%" for t in toks]
+        if not groups:
             return set()
-        where = " AND ".join(["descriptor LIKE ?"] * len(toks))
         return {r[0] for r in pm.execute(
-            f"SELECT DISTINCT pmid FROM mesh WHERE {where}",
-            [f"%{t}%" for t in toks])}
+            f"SELECT DISTINCT pmid FROM mesh WHERE {' OR '.join(groups)}", params)}
     return None
 
 
@@ -543,10 +596,11 @@ def _pmid_findings(carried, keyword, include_retracted=False):
     pub_types/evidence_tier carry the evidence signal. `pmids` (this paper's own
     reference list) is deferred until reference extraction (mcp.spec.md §8) — null
     for now. Retracted papers are excluded by default (include_retracted to keep
-    them). Returns (findings, retracted_excluded)."""
-    if not carried or not keyword:
+    them). `keyword` is str | list[str]: list items OR'd, whitespace within an item
+    AND (MeSH) / a substring (title/abstract). Returns (findings, retracted_excluded)."""
+    terms = _terms(keyword)
+    if not carried or not terms:
         return [], 0
-    like = f"%{keyword}%"
     anchor = {}  # rsid -> carried finding to anchor to (highest magnitude)
     for f in carried:
         cur = anchor.get(f.id)
@@ -592,11 +646,12 @@ def _pmid_findings(carried, keyword, include_retracted=False):
             # cited set so the per-batch predicate stays bounded.
             mesh_hit = _mesh_match_pmids(pm, keyword)
             mesh_hit = (mesh_hit & set(cited)) if mesh_hit else set()
+            like_clause, like_params = _like_or(terms, "abstract", "title")
             for i in range(0, len(allp), 900):
                 ch = allp[i:i + 900]; ph = ",".join("?" * len(ch))
                 mh = [p for p in ch if p in mesh_hit]
-                cond = "abstract LIKE ? OR title LIKE ?"
-                params = [*ch, like, like]
+                cond = like_clause
+                params = [*ch, *like_params]
                 if mh:
                     cond += f" OR pmid IN ({','.join('?' * len(mh))})"
                     params += mh
@@ -701,7 +756,7 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
                     loci.setdefault(lr["rsid"], set()).add(
                         (str(lr["chrom"]), int(lr["pos"])))
         blocks = _load_ld_blocks(sn)  # for LD clumping (mcp.spec.md §7.2)
-        kw_snpedia = _snpedia_keyword_rsids(sn, keyword) if keyword else None
+        kw_snpedia = _snpedia_keyword_rsids(sn, keyword) if _terms(keyword) else None
 
     # Genome variants keyed by position (for loci-resolved rsIDs) and by rsID (a
     # fallback for rsIDs dbSNP didn't place — preserves the pre-position behaviour).
@@ -751,7 +806,7 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
     # Keyword splits the result: snpedia findings whose own annotation matches, PLUS
     # pmid findings for cited papers whose abstract/title matches (both returned).
     retracted_excluded = 0
-    if keyword:
+    if _terms(keyword):
         results = [f for f in carried if f.id in kw_snpedia]
         pmid_findings, retracted_excluded = _pmid_findings(
             carried, keyword, include_retracted)
@@ -776,7 +831,7 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
     # names): the caller asked for that one variant's findings in full, so it's the
     # uncapped escape hatch — never trimmed by the response-size cap, even when a
     # single finding's wikitext overflows the budget.
-    if rsid and not keyword:
+    if rsid and not _terms(keyword):
         out._cap_exempt = True
     return out
 
@@ -787,7 +842,8 @@ _LIT_ORDER = ("relevance", "year", "evidence")
 
 @mcp.tool()
 @tool_guard
-async def search_literature(query: str | None = None, max_results: int = 10,
+async def search_literature(query: list[str] | str | None = None,
+                            max_results: int = 10,
                             include_abstract: bool = True, pmid: str | None = None,
                             offset: int = 0,
                             include_retracted: bool = False,
@@ -799,7 +855,10 @@ async def search_literature(query: str | None = None, max_results: int = 10,
     lists the vocabulary), and returns ONLY papers whose full text is cached locally
     (the deep layer; abstract-only papers are reached via query_findings instead),
     ranked by relevance (BM25, title weighted above abstract; MeSH-only hits rank
-    after scored text hits) by default; page with
+    after scored text hits) by default. `query` is a string OR a list of strings:
+    list items are OR'd, while whitespace WITHIN an item stays AND-bound (e.g.
+    ["resistance training", "hypertension"] = (resistance AND training) OR
+    hypertension). Page with
     `max_results` (≤50) + `offset` (`total_matches` is the full count). `order_by`:
     "relevance" (default), "year" (newest first), or "evidence" (evidence tier
     desc, then relevance). Each result carries a `score` (BM25 relevance) and
@@ -815,13 +874,13 @@ async def search_literature(query: str | None = None, max_results: int = 10,
             raise GenoscopeError(f"invalid pmid {pmid!r}",
                                  suggestion="e.g. pmid='22499569'")
         return await asyncio.to_thread(_fetch_article, p, include_abstract)
-    if not query or not query.strip():
+    if not _terms(query):
         raise GenoscopeError("provide query or pmid")
     if order_by not in _LIT_ORDER:
         raise GenoscopeError(f"invalid order_by; choose one of {list(_LIT_ORDER)}")
     max_results = max(1, min(int(max_results), 50))
     offset = max(0, int(offset))
-    return await asyncio.to_thread(_search_literature, query.strip(),
+    return await asyncio.to_thread(_search_literature, query,
                                    max_results, offset, include_abstract,
                                    order_by, include_retracted)
 
@@ -914,25 +973,25 @@ def _search_literature(query, max_results, offset, include_abstract,
                 return out
         # Fallback: no FTS index -> the original LIKE scan, newest-first. No
         # relevance/evidence signal is available, so those modes degrade to this
-        # ordering rather than claim a ranking they can't produce.
-        like = f"%{query}%"
+        # ordering rather than claim a ranking they can't produce. Terms OR'd,
+        # substring per item; MeSH is not matched here (it needs mesh_fts).
+        terms = _terms(query)
+        like_clause, like_params = _like_or(terms, "a.title", "a.abstract")
         # `ft`/`ret` reference `a.*`; the LIKE scan aliases articles AS a too.
-        base = f"FROM articles a WHERE (a.title LIKE ? OR a.abstract LIKE ?){ft}"
-        total = pm.execute(f"SELECT count(*) {base}{ret}",
-                           (like, like)).fetchone()[0]
+        base = f"FROM articles a WHERE {like_clause}{ft}"
+        total = pm.execute(f"SELECT count(*) {base}{ret}", like_params).fetchone()[0]
         retracted_excluded = 0
         if has_ret and not include_retracted:
             retracted_excluded = pm.execute(
-                f"SELECT count(*) {base} AND a.retracted=1",
-                (like, like)).fetchone()[0]
+                f"SELECT count(*) {base} AND a.retracted=1", like_params).fetchone()[0]
         # `pmid` as a tiebreaker makes the year-desc order TOTAL -> stable paging.
         rows = pm.execute(
             f"SELECT {_art_cols(pm)} {base}{ret} "
             "ORDER BY a.year DESC NULLS LAST, a.pmid LIMIT ? OFFSET ?",
-            (like, like, max_results, offset)).fetchall()
+            [*like_params, max_results, offset]).fetchall()
         arts = [_article_from_row(pm, r, include_abstract,
                                   evidence_tier=_evidence_tier(pm, r)) for r in rows]
-    return LiteratureOut(query=query, total_matches=total,
+    return LiteratureOut(query=_qdisplay(query), total_matches=total,
                          returned=len(arts), articles=arts,
                          retracted_excluded=retracted_excluded)
 
@@ -954,7 +1013,8 @@ def _search_literature_fts(pm, query, max_results, offset, include_abstract,
     syntax error escapes)."""
     match = _fts_query(query)
     if match is None:
-        return LiteratureOut(query=query, total_matches=0, returned=0, articles=[])
+        return LiteratureOut(query=_qdisplay(query), total_matches=0, returned=0,
+                             articles=[])
     mesh_on = _has_table(pm, "mesh_fts")
     has_tier = _has_columns(pm, "articles", "evidence_tier")
     tier_sel = "a.evidence_tier AS evidence_tier" if has_tier else "NULL AS evidence_tier"
@@ -995,6 +1055,6 @@ def _search_literature_fts(pm, query, max_results, offset, include_abstract,
         return None  # malformed MATCH -> caller's LIKE fallback (no syntax error out)
     arts = [_article_from_row(pm, r, include_abstract, score=r["score"],
                               evidence_tier=r["evidence_tier"]) for r in rows]
-    return LiteratureOut(query=query, total_matches=total,
+    return LiteratureOut(query=_qdisplay(query), total_matches=total,
                          returned=len(arts), articles=arts,
                          retracted_excluded=retracted_excluded)

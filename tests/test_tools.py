@@ -960,6 +960,35 @@ class ToolTests(unittest.TestCase):
         self.assertTrue(v.get("truncated"))
         self.assertGreater(v["total_descriptors"], len(v["descriptors"]))
 
+    # ── keyword as a list: items OR'd, whitespace within an item stays AND ──
+    def test_findings_keyword_list_is_or(self):
+        # Two items OR'd: a MeSH item ('Social Behavior' -> cited pmid 20724662) and a
+        # SNPedia-prose item ('prosematch53576' -> snpedia rs53576). Both appear.
+        ids = {x.id for x in
+               run(query_findings(keyword=["Social Behavior", "prosematch53576"])).findings}
+        self.assertIn("20724662", ids)
+        self.assertIn("rs53576", ids)
+
+    def test_findings_keyword_item_stays_and_bound(self):
+        # 'social zzz' as ONE item -> social AND zzz; no descriptor has 'zzz' (and the
+        # text lacks both) so 20724662 is NOT matched. As a LIST ['social','zzz'] the
+        # items OR, so 'social' alone catches it via the 'Social Behavior' tag.
+        one_item = {x.id for x in run(query_findings(keyword="social zzz")).findings}
+        self.assertNotIn("20724662", one_item)
+        two_items = {x.id for x in run(query_findings(keyword=["social", "zzz"])).findings}
+        self.assertIn("20724662", two_items)
+
+    def test_literature_query_list_is_or(self):
+        # 'powerword' (300 title, 301 abstract) OR 'empathy' (123 title text, 300 MeSH).
+        pmids = {a.pmid for a in
+                 run(search_literature(query=["powerword", "empathy"], max_results=10)).articles}
+        self.assertTrue({"300", "301", "123"} <= pmids, pmids)
+
+    def test_literature_query_item_stays_and_bound(self):
+        # One item keeps AND: only 301 has BOTH 'powerword' and 'mechanism'.
+        r = run(search_literature(query=["powerword mechanism"]))
+        self.assertEqual([a.pmid for a in r.articles], ["301"])
+
     # ── relevance ranking: graceful LIKE fallback when the FTS index is absent ──
     def test_search_fallback_without_fts_index(self):
         # With the FTS tables absent, all three paths must still return the old LIKE

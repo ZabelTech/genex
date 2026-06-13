@@ -76,9 +76,12 @@ Nucleotide` is `major` on 22,130 of 61,545 — the major flag genuinely discrimi
 
 - `mesh` gains a `ui` column + `idx_mesh_descriptor` (back-compatible; migrated).
 - New `mesh_fts(pmid, descriptor)` FTS5 table in `data/pubmed.sqlite`.
-- **No tool signature change.** `query_findings`/`search_literature` match MeSH through
-  the existing keyword/query — a deliberate choice over a `mesh=` parameter, so MeSH
-  recall is automatic and the model needn't know a separate knob.
+- **No dedicated MeSH parameter.** `query_findings`/`search_literature` match MeSH
+  through the existing keyword/query — a deliberate choice over a `mesh=` parameter, so
+  MeSH recall is automatic and the model needn't know a separate knob. (The keyword/
+  query args were later broadened to `list[str] | str` for OR-of-items — see
+  [[relevance-ranking]] §3 — which the MeSH leg inherits via `_fts_query`; a bare
+  string is unchanged.)
 - New resource `genome://mesh`.
 
 ## Files in play
