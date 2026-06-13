@@ -36,6 +36,14 @@ RSID_RE = re.compile(r"(?:rs)?(\d+)", re.IGNORECASE)  # 'rs' optional: templates
 # A SNPedia template body: {{Name |k=v |k=v ...}} — these two have no nested {{ }}.
 _GENO_RE = re.compile(r"\{\{\s*Genotype\b(.*?)\}\}", re.S | re.I)
 _RSNUM_RE = re.compile(r"\{\{\s*Rsnum\b(.*?)\}\}", re.S | re.I)
+_GENOSET_RE = re.compile(r"\{\{\s*Genoset\b(.*?)\}\}", re.S | re.I)
+_REDIRECT_RE = re.compile(r"#REDIRECT\s*\[\[\s*([^\]]+?)\s*\]\]", re.I)
+
+
+def norm_gs(value) -> str | None:
+    """A genoset id 'Gs100'/'gs100' -> 'gs100' (lowercase); None if not a genoset."""
+    m = re.match(r"\s*gs(\d+)\s*$", str(value or ""), re.I)
+    return f"gs{int(m.group(1))}" if m else None
 
 
 def norm_rsid(value) -> str | None:
@@ -135,6 +143,66 @@ def derive(out: str) -> tuple[int, int]:
         conn.close()
 
 
+def derive_genosets(out: str) -> int:
+    """Parse SNPedia genosets into `genoset_attrs(genoset, magnitude, repute, summary,
+    criteria)`. A genoset page ('Gs<n>') carries a {{Genoset|Magnitude|Repute|Summary}}
+    template; its boolean rule lives on the 'Gs<n>/criteria' page (and/or/not over
+    genotype/allele/genoset atoms). `/criteria` #REDIRECTs are followed. Returns the
+    genoset count."""
+    conn = sqlite3.connect(out)
+    try:
+        conn.execute("PRAGMA journal_mode=OFF")
+        conn.execute("PRAGMA synchronous=OFF")
+        conn.executescript("""
+            DROP TABLE IF EXISTS genoset_attrs;
+            CREATE TABLE genoset_attrs (
+                genoset TEXT PRIMARY KEY, magnitude REAL, repute TEXT,
+                summary TEXT, criteria TEXT);
+        """)
+        attrs: dict[str, tuple] = {}   # gsid -> (magnitude, repute, summary)
+        crit_wt: dict[str, str] = {}   # 'gs<n>/criteria' (lower) -> wikitext
+        for title, raw in conn.execute("SELECT title, raw_json FROM snpedia_pages"):
+            t = (title or "").strip()
+            if t.lower().endswith("/criteria"):
+                wt = wikitext(raw)
+                if wt is not None:
+                    crit_wt[t.lower()] = wt.strip()
+                continue
+            gs = norm_gs(t)
+            if not gs:
+                continue
+            wt = wikitext(raw)
+            m = _GENOSET_RE.search(wt) if wt else None
+            if not m:
+                continue
+            f = template_fields(m.group(1))
+            try:
+                mag = float(f["magnitude"]) if f.get("magnitude") else None
+            except ValueError:
+                mag = None
+            attrs[gs] = (mag, f.get("repute"), f.get("summary"))
+
+        def resolve(key: str, seen: tuple = ()) -> str | None:
+            wt = crit_wt.get(key)
+            if wt is None or key in seen:
+                return None
+            r = _REDIRECT_RE.match(wt) or _REDIRECT_RE.search(wt[:80])
+            if r:
+                return resolve(r.group(1).strip().lower(), seen + (key,))
+            return wt
+
+        rows = [(gs, mag, rep, summ, resolve(f"{gs}/criteria"))
+                for gs, (mag, rep, summ) in attrs.items()]
+        conn.executemany("INSERT OR REPLACE INTO genoset_attrs VALUES (?,?,?,?,?)", rows)
+        conn.commit()
+        n_crit = sum(1 for r in rows if r[4])
+        print(f"  parsed {len(rows)} genosets ({n_crit} with criteria)",
+              file=sys.stderr)
+        return len(rows)
+    finally:
+        conn.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Build data/snpedia.db for the MCP server.")
     ap.add_argument("--dump", default=DUMP)
@@ -152,6 +220,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Using existing {args.output}; re-deriving tables. "
               f"(--force to reload the dump)", file=sys.stderr)
     n_geno, n_orient = derive(args.output)
+    n_gs = derive_genosets(args.output)
     # Build the FTS5 relevance index over the extracted wikitext (after pages /
     # genotype_attrs), so query_findings ranks by relevance and
     # matches prose, not raw_json (relevance-ranking spec §4). Optional — a build
@@ -164,7 +233,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"WARNING: could not build snpedia_fts: {e}", file=sys.stderr)
     sz = os.path.getsize(args.output) / 1e6
     print(f"Done: {args.output} ({sz:.0f} MB) — {n_geno:,} genotype attrs "
-          f"({n_orient:,} with orientation).", file=sys.stderr)
+          f"({n_orient:,} with orientation), {n_gs:,} genosets.", file=sys.stderr)
     return 0
 
 
