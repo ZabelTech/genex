@@ -1,6 +1,16 @@
 # Spec: MeSH entry-term expansion — synonym → descriptor query expansion
 
-Status: **proposed (backlog), local.** The deferred *Consumer B* of [[mesh-enrichment]]
+Status: **deferred — fallback to client steering.** Decision (2026-06-13): rather than
+build this synonym map, we **steer the client model to reformulate** lay terms to the
+formal MeSH descriptor (it does so trivially and for free, and is already in the loop).
+Shipped instead: the reformulation rule in the `query_findings`/`search_literature`
+docstrings + server `instructions` + `GoodBasePrompt`, and an in-band `suggestion` on a
+zero-result keyword search pointing at the formal vocabulary (`genome://mesh`). **Build
+this map only if a measured re-run of the gate eval against real transcripts shows the
+steered client still missing in-mirror papers** — same gate discipline as
+[[semantic-retrieval]]. The rest of this spec is the design to use if/when that happens.
+
+The deferred *Consumer B* of [[mesh-enrichment]]
 and the **local, evidence-backed alternative** to [[semantic-retrieval]] (its gate eval
 showed the recall gap is closable by reformulating a lay synonym to the formal MeSH
 descriptor — this automates that reformulation, deterministically, with no external

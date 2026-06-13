@@ -1140,6 +1140,24 @@ class ToolTests(unittest.TestCase):
         self.assertTrue(capped.truncated)
         self.assertEqual([a.pmid for a in capped.articles], ["300"])  # shed the trailing 301
 
+    # ── zero-result reformulation nudge (client steering; mesh-entry-expansion) ──
+    def test_search_literature_zero_result_suggestion(self):
+        miss = run(search_literature(query="zzznosuchterm"))
+        self.assertEqual(miss.total_matches, 0)
+        self.assertIsNotNone(miss.suggestion)
+        self.assertIn("genome://mesh", miss.suggestion)
+        hit = run(search_literature(query="powerword"))
+        self.assertGreater(hit.total_matches, 0)
+        self.assertIsNone(hit.suggestion)               # a hit gets no nudge
+
+    def test_query_findings_zero_result_suggestion(self):
+        miss = run(query_findings(keyword="zzznosuchterm"))
+        self.assertEqual(miss.total_matches, 0)
+        self.assertIsNotNone(miss.suggestion)
+        hit = run(query_findings(keyword="prosematch53576"))
+        self.assertGreater(hit.total_matches, 0)
+        self.assertIsNone(hit.suggestion)
+
 
 class GenosetEvalTests(unittest.TestCase):
     """Unit tests for the genoset criteria parser + evaluator (no DB), covering the

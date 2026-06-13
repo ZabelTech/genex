@@ -187,6 +187,9 @@ class FindingsOut(Capped):
     # never a silent drop; evidence-tier.spec.md §3). include_retracted=True keeps
     # them and leaves this 0.
     retracted_excluded: int = 0
+    # In-band nudge on a zero-result keyword search: the corpus indexes formal MeSH
+    # vocabulary, so a lay term may need reformulating (see mesh-entry-expansion.spec).
+    suggestion: str | None = None
 
 
 # ─── infer_ancestry (ancestry-frequencies.spec) ─────────────────────────────
@@ -239,3 +242,6 @@ class LiteratureOut(Capped):
     # Retracted papers dropped by the default filter (0 shown explicitly — never a
     # silent drop; evidence-tier.spec.md §3). include_retracted=True keeps them.
     retracted_excluded: int = 0
+    # In-band nudge on a zero-result query: reformulate a lay term to formal MeSH
+    # vocabulary and retry (see mesh-entry-expansion.spec).
+    suggestion: str | None = None
