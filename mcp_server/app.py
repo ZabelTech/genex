@@ -5,6 +5,7 @@ here, never from `server`, which is what registers them)."""
 from __future__ import annotations
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.lowlevel.server import NotificationOptions
 from mcp.server.transport_security import TransportSecuritySettings
 
 from . import config
@@ -40,3 +41,19 @@ mcp = FastMCP(
 # App is mounted at /mcp by the webapp; serve at the mount root so the endpoint is
 # exactly /mcp (not /mcp/mcp). Must be set before streamable_http_app() is called.
 mcp.settings.streamable_http_path = "/"
+
+# Always advertise tools.listChanged=true at initialize. FastMCP's session manager
+# calls create_initialization_options() with no NotificationOptions, which defaults
+# tools_changed=False; we override the low-level server's method to default it True
+# so clients know to re-fetch tools/list on a notifications/tools/list_changed.
+_create_init_options = mcp._mcp_server.create_initialization_options
+
+
+def _create_init_options_list_changed(notification_options=None,
+                                      experimental_capabilities=None):
+    return _create_init_options(
+        notification_options or NotificationOptions(tools_changed=True),
+        experimental_capabilities)
+
+
+mcp._mcp_server.create_initialization_options = _create_init_options_list_changed

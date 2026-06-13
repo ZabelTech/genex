@@ -1,4 +1,4 @@
-"""The four local-only v1 tools (mcp.spec.md §8). All SQLite work runs off the
+"""The three local-only v1 tools (mcp.spec.md §8). All SQLite work runs off the
 event loop via asyncio.to_thread (we share the webapp's loop). On a GenoscopeError
 `tool_guard` returns a structured `ErrorOut`; otherwise tools return their typed
 success model, so FastMCP emits outputSchema + structuredContent (spec §6)."""
