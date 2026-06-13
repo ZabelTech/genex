@@ -233,14 +233,19 @@ topic, first read `genome://prs/topics` and pass only those values.*
 - Two scores, one with a percentile and one without → default ordering puts the
   percentile one first, the null one after, `score_id`-stable across an `offset` page.
 
+## Potential improvements (not in scope for the first build)
+
+- **Best-per-trait collapse.** "All scores" means a popular trait (CAD, T2D) appears as
+  many near-duplicate `RiskFactor`s. The `topics` filter + pagination tame this *across*
+  traits but not *within* one. A later opt-in `best_per_trait` flag could collapse a
+  trait's scores to one lead `RiskFactor` (proposed rule: **highest coverage** per
+  `trait_efo`, with the folded `score_id`s named in a note — modelled on the existing
+  LD-clump collapse, `_collapse_clumps`). **Deliberately deferred:** the first build
+  returns all scores, ordered and paginated; revisit only if the redundancy proves
+  unwieldy in practice.
+
 ## Open decisions
 
-- **Per-trait redundancy.** "All scores" means a popular trait (CAD, T2D) appears as
-  many near-duplicate `RiskFactor`s. The `topics` filter + pagination tame this *across*
-  traits but not *within* one. Undecided: add an optional `best_per_trait` collapse
-  (keep the highest-coverage, or highest-percentile, score per `trait_efo` — modelled on
-  the existing LD-clump collapse), or accept the redundancy and rely on paging. Default
-  proposed: return all, collapse opt-in — but flagged for a call before build.
 - **Topic source of truth.** Categories above are the GWAS-Catalog parent set; confirm at
   build whether to read PGS Catalog's own `trait_category` endpoint or derive from the
   GWAS diagram (they can differ slightly). One must be pinned so the resource is stable.
