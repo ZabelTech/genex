@@ -9,15 +9,19 @@ scripts end to end. Stdlib only (unittest).
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import math
 import os
+import shutil
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 
 import build_prs_distributions
 import build_prs_models
+import build_prs_precomputed
 from mcp_server.resources import prs_topics_resource
 from mcp_server.schemas import ErrorOut, PrsOut
 from mcp_server.tools import polygenic_scores
@@ -25,6 +29,12 @@ from mcp_server.tools import polygenic_scores
 
 def run(coro):
     return asyncio.run(coro)
+
+
+def _precompute(genome, prs):
+    """Seed the genome DB's prs_precomputed table — the tool reads raw scores from there,
+    so every fixture that queries must run this after building the genome + prs.db."""
+    build_prs_precomputed.main(["--genome", genome, "--prs", prs])
 
 
 def _build_genome(path):
@@ -59,17 +69,18 @@ def _build_prs(path):
         ("PGS_BETA", "Cardiovascular disease"),
         ("PGS_OR", "Metabolic disorder"),
     ])
-    c.executemany("INSERT INTO prs_models VALUES (?,?,?,?,?,?,?)", [
-        # PGS_BETA: G/G dosage2*1.0 + C/T dosage1*0.5 + (1,999) missing -> impute 2*0.1
-        ("PGS_BETA", "1", 100, "G", "A", 1.0, 0.2),
-        ("PGS_BETA", "1", 200, "T", "C", 0.5, 0.3),
-        ("PGS_BETA", "1", 999, "A", "G", 2.0, 0.1),   # not in genome -> mean-imputed
+    c.executemany("INSERT INTO prs_models VALUES (?,?,?,?,?,?,?,?)", [
+        # PGS_BETA: G/G dosage2*1.0 + C/T dosage1*0.5 + (1,999) missing -> impute 2*0.1.
+        # (1,999) has ref_allele=NULL (not in any panel) so it stays imputed, not hom-ref.
+        ("PGS_BETA", "1", 100, "G", "A", 1.0, 0.2, "A"),
+        ("PGS_BETA", "1", 200, "T", "C", 0.5, 0.3, "C"),
+        ("PGS_BETA", "1", 999, "A", "G", 2.0, 0.1, None),  # not in panel -> mean-imputed
         # PGS_OR: G/G dosage2, weight 2.0 summed in log space
-        ("PGS_OR", "2", 100, "G", "C", 2.0, 0.5),
+        ("PGS_OR", "2", 100, "G", "C", 2.0, 0.5, "C"),
         # PGS_PAL: A/T palindromic, user A/A dosage2
-        ("PGS_PAL", "1", 300, "A", "T", 1.0, 0.3),
+        ("PGS_PAL", "1", 300, "A", "T", 1.0, 0.3, "A"),
         # PGS_FLIP: effect C other T, user G/G -> opposite strand, dosage2
-        ("PGS_FLIP", "1", 100, "C", "T", 1.0, 0.2),
+        ("PGS_FLIP", "1", 100, "C", "T", 1.0, 0.2, "A"),
     ])
     # EUR reference distribution for PGS_BETA only (lattice 0..9, n=10).
     c.execute("INSERT INTO prs_distributions VALUES (?,?,?,?,?)",
@@ -85,6 +96,7 @@ class PrsToolTests(unittest.TestCase):
         cls.prs = os.path.join(cls.tmp, "prs.db")
         _build_genome(cls.genome)
         _build_prs(cls.prs)
+        _precompute(cls.genome, cls.prs)
         cls._prev = {k: os.environ.get(k) for k in ("GENOME_DB", "PRS_DB")}
         os.environ["GENOME_DB"] = cls.genome
         os.environ["PRS_DB"] = cls.prs
@@ -135,6 +147,15 @@ class PrsToolTests(unittest.TestCase):
         out = run(polygenic_scores(score_id="PGS_BETA"))
         self.assertEqual(out.total_matches, 0)
 
+    def test_trait_matches_label_or_efo(self):
+        """`trait` must match the human trait_reported label (case-insensitive substring),
+        not only the exact trait_efo id — clients rarely know the catalog's ontology id
+        (e.g. height is OBA_VT0001253, not EFO_0004339), so a plain word must work."""
+        out = run(polygenic_scores(trait="coronary", min_coverage=0.0))   # label substring
+        self.assertEqual([f.score_id for f in out.factors], ["PGS_BETA"])
+        out = run(polygenic_scores(trait="EFO_0001360", min_coverage=0.0))  # exact efo id
+        self.assertEqual([f.score_id for f in out.factors], ["PGS_OR"])
+
     def test_topics_membership_filter(self):
         out = run(polygenic_scores(topics=["Cardiovascular disease"], min_coverage=0.0))
         self.assertEqual([f.score_id for f in out.factors], ["PGS_BETA"])
@@ -169,7 +190,7 @@ class PrsToolTests(unittest.TestCase):
         self.assertIn("Cardiovascular disease", labels)
         self.assertEqual(labels["Cardiovascular disease"]["score_count"], 1)
         self.assertIn("Coronary artery disease",
-                      labels["Cardiovascular disease"]["example_traits"])
+                      labels["Cardiovascular disease"]["traits"])
 
     def test_missing_prs_source_is_structured_error(self):
         prev = os.environ["PRS_DB"]
@@ -247,6 +268,62 @@ class PrsBuildTests(unittest.TestCase):
                 c.close(); return out
             self.assertEqual(info(ingested), info(bare))
 
+    def test_incremental_ingest_resumes_and_defers_partial_files(self):
+        """--incremental adds new scores without rebuilding, never re-ingests one already
+        present, and DEFERS an unreadable (mid-download) file instead of crashing — the
+        property that lets ingest run while files are still downloading. --manifest gates
+        completion (exit 3 until every expected score is in)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            d = os.path.join(tmp, "scores"); os.makedirs(d)
+            db = os.path.join(tmp, "prs.db")
+            cats = os.path.join(tmp, "cats.json")
+            with open(cats, "w") as fh:
+                json.dump({"EFO_0001645": ["Cardiovascular disease"]}, fh)
+
+            def run(*extra):
+                return build_prs_models.main(["--scores-dir", d, "--categories", cats,
+                                              "-o", db, "--incremental", *extra])
+
+            def ids():
+                c = sqlite3.connect(db)
+                out = sorted(r[0] for r in c.execute("SELECT score_id FROM prs_scores"))
+                c.close(); return out
+
+            def nrows(sid):
+                c = sqlite3.connect(db)
+                n = c.execute("SELECT COUNT(*) FROM prs_models WHERE score_id=?",
+                              (sid,)).fetchone()[0]
+                c.close(); return n
+
+            # pass 1: empty DB -> ingests PGS_TEST
+            with open(os.path.join(d, "PGS_TEST.txt"), "w") as fh:
+                fh.write(_SCOREFILE)
+            self.assertEqual(run(), 0)
+            self.assertEqual(ids(), ["PGS_TEST"])
+            rows1 = nrows("PGS_TEST")
+
+            # add a second valid score + a partial download (invalid gzip)
+            with open(os.path.join(d, "PGS_TWO.txt"), "w") as fh:
+                fh.write(_SCOREFILE.replace("PGS_TEST", "PGS_TWO"))
+            with open(os.path.join(d, "PGS_PART.txt.gz"), "wb") as fh:
+                fh.write(b"a partial download, not valid gzip yet")
+            # pass 2: adds PGS_TWO, defers PGS_PART (no crash), leaves PGS_TEST untouched
+            self.assertEqual(run(), 0)
+            self.assertEqual(ids(), ["PGS_TEST", "PGS_TWO"])
+            self.assertEqual(nrows("PGS_TEST"), rows1)   # not re-ingested / duplicated
+
+            # manifest gate: PGS_PART still missing -> fail loud
+            man = os.path.join(tmp, "manifest.txt")
+            with open(man, "w") as fh:
+                fh.write("PGS_TEST\nPGS_TWO\nPGS_PART\n")
+            self.assertEqual(run("--manifest", man), 3)
+
+            # "download finishes": replace the partial with a real gzipped file
+            with open(os.path.join(d, "PGS_PART.txt.gz"), "wb") as fh:
+                fh.write(gzip.compress(_SCOREFILE.replace("PGS_TEST", "PGS_PART").encode()))
+            self.assertEqual(run("--manifest", man), 0)  # all three present -> complete
+            self.assertEqual(ids(), ["PGS_PART", "PGS_TEST", "PGS_TWO"])
+
     def test_build_skips_bad_weight_type(self):
         with tempfile.TemporaryDirectory() as tmp:
             d, cats = self._scores_dir(tmp)
@@ -277,6 +354,7 @@ class PrsBuildTests(unittest.TestCase):
             self.assertEqual(pops, ["AFR", "EUR"])    # both superpops built
 
             genome = os.path.join(tmp, "genome.db"); _build_genome(genome)
+            _precompute(genome, db)
             prev_g, prev_p = os.environ.get("GENOME_DB"), os.environ.get("PRS_DB")
             os.environ["GENOME_DB"], os.environ["PRS_DB"] = genome, db
             try:
@@ -293,6 +371,195 @@ class PrsBuildTests(unittest.TestCase):
                         os.environ.pop(k, None)
                     else:
                         os.environ[k] = v
+
+
+    def test_uncalled_panel_site_scored_as_homref(self):
+        """A model site that is in the reference panel but has NO call in this
+        variant-only genome must be scored as homozygous-reference (dosage from the
+        panel REF), NOT mean-imputed. The decisive case: when the effect allele IS the
+        reference, hom-ref is dosage 2 — imputing it (2*freq=0.1 here) would silently
+        drop a real, large contribution and push the score off the panel distribution.
+        Drives the real builders so build_prs_distributions populates ref_allele."""
+        scorefile = (
+            "###PGS CATALOG SCORING FILE\n#pgs_id=PGS_HR\n"
+            "#trait_reported=Homref trait\n#trait_efo=EFO_HR\n#genome_build=GRCh37\n"
+            "#variants_number=1\n#weight_type=beta\n"
+            "rsID\tchr_name\tchr_position\teffect_allele\tother_allele\t"
+            "effect_weight\tallelefrequency_effect\thm_chr\thm_pos\n"
+            # effect_allele A == panel REF below; freq 0.05 so an impute would give 0.1
+            "rsZ\t1\t777\tA\tG\t1.0\t0.05\t1\t777\n")
+        # panel carries an explicit row at 1:777 (REF=A) -> ref_allele=A; the genome
+        # (_build_genome) has no call there -> hom-ref.
+        vcf = ("##fileformat=VCFv4.2\n"
+               "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\tS3\tS4\n"
+               "1\t777\trsZ\tA\tG\t.\t.\t.\tGT\t1|1\t0|1\t0|0\t1|1\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            d = os.path.join(tmp, "scores"); os.makedirs(d)
+            with open(os.path.join(d, "PGS_HR.txt"), "w") as fh:
+                fh.write(scorefile)
+            cats = os.path.join(tmp, "cats.json")
+            with open(cats, "w") as fh:
+                json.dump({}, fh)
+            db = os.path.join(tmp, "prs.db")
+            build_prs_models.main(["--scores-dir", d, "--categories", cats, "-o", db])
+            vcf_path = os.path.join(tmp, "panel.vcf")
+            with open(vcf_path, "w") as fh:
+                fh.write(vcf)
+            samples = os.path.join(tmp, "s.panel")
+            with open(samples, "w") as fh:
+                fh.write(_SAMPLES)
+            build_prs_distributions.main(["--prs-db", db, "--panel", vcf_path,
+                                          "--samples", samples])
+            c = sqlite3.connect(db)
+            ref = c.execute("SELECT ref_allele FROM prs_models "
+                            "WHERE score_id='PGS_HR' AND pos=777").fetchone()[0]
+            c.close()
+            self.assertEqual(ref, "A")   # populated from the panel
+
+            genome = os.path.join(tmp, "genome.db"); _build_genome(genome)
+            _precompute(genome, db)
+            prev_g, prev_p = os.environ.get("GENOME_DB"), os.environ.get("PRS_DB")
+            os.environ["GENOME_DB"], os.environ["PRS_DB"] = genome, db
+            try:
+                f = run(polygenic_scores(score_id="PGS_HR", min_coverage=0.0)).factors[0]
+                self.assertAlmostEqual(f.raw_score, 2.0, places=6)  # hom-ref dosage 2, NOT 0.1
+                self.assertEqual(f.variants_used, 1)                # observed, not imputed
+                self.assertEqual(f.coverage, 1.0)
+            finally:
+                for k, v in (("GENOME_DB", prev_g), ("PRS_DB", prev_p)):
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+
+    def test_log_or_score_ingested_and_summed_directly(self):
+        """A `log(OR)` score must be INGESTED (not skipped like NR) and its weights
+        summed DIRECTLY — the effect_weight column is already log-space, so applying
+        log() again (the bare-OR/HR path) would be wrong. Genome is G/G at 1:100
+        (dosage 2), weight 0.7 -> raw 1.4; a double-log would give log(0.7)*2=-0.71."""
+        scorefile = (
+            "###PGS CATALOG SCORING FILE\n#pgs_id=PGS_LOGOR\n"
+            "#trait_reported=Coronary artery disease\n#trait_efo=EFO_0001645\n"
+            "#genome_build=GRCh37\n#variants_number=1\n#weight_type=log(OR)\n"
+            "rsID\tchr_name\tchr_position\teffect_allele\tother_allele\t"
+            "effect_weight\tOR\thm_chr\thm_pos\n"
+            "rs1\t1\t100\tG\tA\t0.7\t2.0138\t1\t100\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            d = os.path.join(tmp, "scores"); os.makedirs(d)
+            with open(os.path.join(d, "PGS_LOGOR.txt"), "w") as fh:
+                fh.write(scorefile)
+            cats = os.path.join(tmp, "cats.json")
+            with open(cats, "w") as fh:
+                json.dump({"EFO_0001645": ["Cardiovascular disease"]}, fh)
+            db = os.path.join(tmp, "prs.db")
+            r = build_prs_models.main(["--scores-dir", d, "--categories", cats, "-o", db])
+            c = sqlite3.connect(db)
+            ids = [x[0] for x in c.execute("SELECT score_id FROM prs_scores")]
+            c.close()
+            self.assertEqual(ids, ["PGS_LOGOR"])     # ingested, not skipped
+
+            genome = os.path.join(tmp, "genome.db"); _build_genome(genome)
+            _precompute(genome, db)
+            prev_g, prev_p = os.environ.get("GENOME_DB"), os.environ.get("PRS_DB")
+            os.environ["GENOME_DB"], os.environ["PRS_DB"] = genome, db
+            try:
+                f = run(polygenic_scores(score_id="PGS_LOGOR",
+                                         min_coverage=0.0)).factors[0]
+                self.assertEqual(f.weight_type, "log(OR)")
+                self.assertAlmostEqual(f.raw_score, 1.4, places=6)  # direct sum, not log()
+                self.assertEqual(f.variants_used, 1)
+            finally:
+                for k, v in (("GENOME_DB", prev_g), ("PRS_DB", prev_p)):
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+
+    def test_weight_type_case_insensitive(self):
+        """Catalog header casing is inconsistent ('BETA' vs 'beta'); the builder must
+        accept it and store the canonical lowercase token, else real scores get dropped."""
+        sf = _SCOREFILE.replace("#weight_type=beta", "#weight_type=BETA").replace(
+            "PGS_TEST", "PGS_UPPER")
+        with tempfile.TemporaryDirectory() as tmp:
+            d = os.path.join(tmp, "scores"); os.makedirs(d)
+            with open(os.path.join(d, "PGS_UPPER.txt"), "w") as fh:
+                fh.write(sf)
+            cats = os.path.join(tmp, "c.json")
+            with open(cats, "w") as fh:
+                json.dump({}, fh)
+            db = os.path.join(tmp, "prs.db")
+            build_prs_models.main(["--scores-dir", d, "--categories", cats, "-o", db])
+            c = sqlite3.connect(db)
+            row = c.execute("SELECT weight_type FROM prs_scores WHERE score_id='PGS_UPPER'"
+                            ).fetchone()
+            c.close()
+            self.assertEqual(row, ("beta",))   # ingested, canonicalised
+
+    def test_query_without_precompute_is_structured_error(self):
+        """Raw scores live in prs_precomputed (per-genome). If a query matches scores but
+        the genome has no fresh precompute for the served catalog, the tool must say so
+        (actionable) — not silently return empty, and not fall back to the live scan that
+        used to hang. Distinguishes 'precompute stale/missing' from 'no scores match'."""
+        with tempfile.TemporaryDirectory() as tmp:
+            d, cats = self._scores_dir(tmp)
+            db = os.path.join(tmp, "prs.db")
+            build_prs_models.main(["--scores-dir", d, "--categories", cats, "-o", db])
+            genome = os.path.join(tmp, "genome.db"); _build_genome(genome)  # NO precompute
+            prev_g, prev_p = os.environ.get("GENOME_DB"), os.environ.get("PRS_DB")
+            os.environ["GENOME_DB"], os.environ["PRS_DB"] = genome, db
+            try:
+                e = run(polygenic_scores(score_id="PGS_TEST", min_coverage=0.0))
+                self.assertIsInstance(e, ErrorOut)
+                self.assertIn("precompute", (e.suggestion or "").lower())
+            finally:
+                for k, v in (("GENOME_DB", prev_g), ("PRS_DB", prev_p)):
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    @unittest.skipUnless(shutil.which("bcftools"), "bcftools required for region reads")
+    def test_parallel_build_matches_single_threaded(self):
+        """The multi-worker build must produce the same distributions as the single
+        stream. With this fixture (--jobs 2) the dense chromosome splits into multiple
+        single-position regions, exercising cross-worker partial-sum accumulation,
+        per-region bcftools reads, and the not-in-panel impute path (the 1:999 site)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            d, cats = self._scores_dir(tmp)
+            plain = os.path.join(tmp, "panel.vcf")
+            with open(plain, "w") as fh:
+                fh.write(_VCF)
+            vcf = os.path.join(tmp, "panel.vcf.gz")
+            subprocess.run(["bcftools", "view", "-Oz", "-o", vcf, plain], check=True)
+            subprocess.run(["bcftools", "index", "-t", vcf], check=True)
+            samples = os.path.join(tmp, "s.panel")
+            with open(samples, "w") as fh:
+                fh.write(_SAMPLES)
+
+            def run_build(jobs):
+                db = os.path.join(tmp, f"prs{jobs}.db")
+                build_prs_models.main(["--scores-dir", d, "--categories", cats, "-o", db])
+                build_prs_distributions.main(["--prs-db", db, "--panel", vcf,
+                                              "--samples", samples, "--jobs", str(jobs)])
+                c = sqlite3.connect(db)
+                out = {(r[0], r[1]): json.loads(r[2]) for r in c.execute(
+                    "SELECT score_id,reference_population,stats_json FROM prs_distributions")}
+                refs = dict(c.execute("SELECT pos, ref_allele FROM prs_models "
+                                      "WHERE score_id='PGS_TEST'"))
+                c.close()
+                return out, refs
+
+            single, single_refs = run_build(1)
+            par, par_refs = run_build(2)
+            self.assertEqual(set(single), set(par))
+            self.assertTrue(single)                       # non-empty
+            for k in single:
+                self.assertEqual(len(single[k]), len(par[k]))
+                for a, b in zip(single[k], par[k]):
+                    self.assertAlmostEqual(a, b, places=6)
+            self.assertEqual(single_refs, par_refs)       # ref_allele populated the same
 
 
 if __name__ == "__main__":

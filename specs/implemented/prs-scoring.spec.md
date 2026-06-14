@@ -52,12 +52,20 @@ the ranked list is long and *must* be navigated via the `topics` filter + pagina
 (this is what makes the topic-first API design load-bearing, not cosmetic). The local
 footprint is the dominant cost of this spec — call it out in the build script's README.
 
-**weight_type matters (correctness).** PGS files declare `weight_type` — `beta` (sum
-directly) vs `OR`/`HR` (a per-allele *odds/hazard ratio* that must be **log-transformed**
-before summing). Mixing them silently is a real bug; the model row carries `weight_type`
-and the scorer log-transforms OR/HR weights. Stored, not inferred. Scores whose
-`weight_type` is neither `beta`/`OR`/`HR` (e.g. `NR`/missing) are **skipped at build**
-and logged — we never guess the scale.
+**weight_type matters (correctness).** PGS files declare `weight_type`, on two scales:
+- **additive (sum directly):** `beta`, and the already-log-transformed ratios
+  `log(OR)`/`ln(OR)`/`log(HR)` — their `effect_weight` column is *already* log-space, so
+  re-applying `log()` would be a double-log bug. Most odds-/hazard-ratio disease scores
+  (CAD, T2D, stroke, cancers) are published as `log(OR)`, so accepting these is what makes
+  disease PRS ingestable at all.
+- **raw ratio (log-transform first):** bare `OR`/`HR` — a per-allele odds/hazard ratio
+  log-transformed before summing.
+
+Mixing the scales silently is a real bug; the model row carries `weight_type` and the
+scorer log-transforms **only the bare `OR`/`HR`** tokens — the additive scales fall
+through and are summed as-is. Stored, not inferred. Scores whose `weight_type` is none of
+`{beta, OR, HR, log(OR), ln(OR), log(HR)}` (e.g. `NR`/missing, or custom scales like
+`metaGRS`/`Dosage`) are **skipped at build** and logged — we never guess the scale.
 
 ## Design
 
@@ -69,7 +77,7 @@ and logged — we never guess the scale.
    CREATE TABLE prs_scores (
      score_id TEXT PRIMARY KEY,          -- PGSxxxxxx
      trait_reported TEXT, trait_efo TEXT,
-     weight_type TEXT,                   -- 'beta' | 'OR' | 'HR'
+     weight_type TEXT,                   -- additive: 'beta'|'log(OR)'|'ln(OR)'|'log(HR)'; raw: 'OR'|'HR'
      variants_number INTEGER,            -- as published (the denominator)
      genome_build TEXT,                  -- 'GRCh37' after harmonisation
      ancestry_distribution TEXT          -- JSON: development-sample ancestry mix
@@ -116,13 +124,25 @@ and logged — we never guess the scale.
    or flagged (`palindromic`), never silently mis-dosed. Apply `weight_type`
    (`OR`/`HR` → `log(weight)`) and sum `Σ wᵢ · dosageᵢ`.
 
-   **Missing variants are mean-imputed, not dropped (resolves the percentile-bias gap).**
-   A mapped model variant the genome doesn't call is dosed at its **population expected
-   dosage** `2 · effect_allele_freq` (the scoring file's `allelefrequency_effect`,
-   panel-frequency fallback) — *not* 0 — so the user's score spans the **full mapped
-   variant set** and is directly comparable to the panel distribution (step 5), which
-   imputes identically. Observed-vs-imputed counts feed coverage (step 3); imputation is
-   surfaced, never hidden as a real call.
+   **Uncalled sites: homozygous-reference where the panel knows the site, else
+   mean-imputed (resolves the percentile-bias gap).** The genome is a **variant-only WGS
+   store** — homozygous-reference sites are simply absent rows, not "unknown". So a mapped
+   model variant the genome doesn't call is handled in two ways:
+   - **In the reference panel** (`prs_models.ref_allele` populated from 1000G, step 5):
+     scored as **homozygous-reference** — dosage of the effect allele in `(REF, REF)`,
+     via the same directional helper. This is the **same observation model the panel
+     uses** (the panel carries explicit `0|0` rows), so the user and panel are scored
+     symmetrically. **Critical:** when the **effect allele *is* the reference**, hom-ref
+     is dosage **2**, not 0 — mean-imputing it (often `2·freq ≈ 0`, or 0 when the file has
+     no frequency) silently drops a large real contribution and pushes the score off the
+     panel distribution. Counted as **observed** (`variants_used`), not imputed.
+   - **Not in the panel** (no `ref_allele`): dosed at its **population expected dosage**
+     `2 · effect_allele_freq` — *not* 0 — so the score still spans the full mapped variant
+     set. Counted as imputed.
+
+   Either way the user's score spans the **full mapped variant set** and is directly
+   comparable to the panel distribution (step 5). Observed-vs-imputed counts feed coverage
+   (step 3); imputation is surfaced, never hidden as a real call.
 
 3. **Report coverage honestly** (Rule 11; ties into mcp.spec.md §7.2 coverage track).
    `coverage = variants_used / variants_total`, where **`variants_total` is the published
@@ -131,7 +151,8 @@ and logged — we never guess the scale.
    actually **observed** (not imputed). `variants_mapped` (rows ingested into
    `prs_models`) is surfaced too, so the loss sources separate cleanly:
    `variants_total − variants_mapped` = harmonisation loss; `variants_mapped −
-   variants_used` = mean-imputed no-calls. `min_coverage` (default 0.9) **drops** scores
+   variants_used` = imputed no-calls (mapped sites the panel doesn't cover, so hom-ref
+   can't be resolved). In-panel uncalled sites resolve to hom-ref and count as observed. `min_coverage` (default 0.9) **drops** scores
    whose observed fraction is so low the (imputed) score rests mostly on population
    averages; a fixed `LOW_COVERAGE = 0.95` bar attaches a `low_coverage` caveat to the
    rest — two distinct, non-overlapping behaviours. The raw score still uses the imputed
@@ -271,8 +292,9 @@ Rule 6.)
   `trait_efo` to its PGS `trait_category` → `prs_score_topics` rows (many-to-many). Parse
   the body columns (`hm_chr`, `hm_pos`, `effect_allele`, `other_allele`, `effect_weight`,
   `allelefrequency_effect`) → `prs_models` rows. Drop body rows whose harmonisation code
-  is an `hm_match_*` failure; **skip whole scores** whose `weight_type ∉ {beta,OR,HR}`
-  (logged). `variants_number` is stored as published (the coverage denominator).
+  is an `hm_match_*` failure; **skip whole scores** whose
+  `weight_type ∉ {beta, OR, HR, log(OR), ln(OR), log(HR)}` (logged). `variants_number` is
+  stored as published (the coverage denominator).
 - **Indexes:** `prs_models(chrom,pos)` (the query-time join) and `prs_score_topics(topic)`
   (the resource + filter).
 - **CLI:** `--scores-dir DIR`, `-o/--output data/prs.db`, `--force`.
@@ -289,9 +311,38 @@ Rule 6.)
   Resumable: skip `(score_id, superpopulation)` rows already present unless `--force`.
 - **CLI:** `--prs-db data/prs.db`, `--panel`, `--samples`, `--force`.
 
-Run order: `build_prs_models.py`, then `build_prs_distributions.py` (it reads the former's
-output). Neither is wired into CI as a step — `data/prs.db` is a prebuilt artifact shipped
-like `data/snpedia.db`.
+### `build_prs_precomputed.py` → `prs_precomputed` (in the genome DB)
+
+The original design scored **at query time** by position-join against the genome. That
+does not survive dense/genome-wide scores: a topic/trait query materialises every matched
+score's `prs_models` rows plus a genome lookup per position, which hangs the tool (it took
+a session down in practice). Since a genome is fixed, the raw score per `score_id` is
+fixed too — so it is **precomputed once per genome**, and the query becomes a keyed
+lookup.
+
+- **Inputs:** the served `prs.db` (`--prs`, default `config.prs_db_path()`) and the genome
+  (`--genome`, default `config.genome_db_path()`).
+- **Method:** load the genome's calls into memory once (it is the small side, ~5M), stream
+  `prs_models`, and sum each score with `mcp_server.tools._score_models` — **the same**
+  function the query path was extracted to, so a precomputed value can never drift from a
+  live computation (asserted by cross-check). Writes
+  `prs_precomputed(score_id, raw_score, variants_used, variants_mapped, palindromic,
+  catalog_sig)` **into the genome DB** so a new upload (new genome) has no precompute and
+  is recomputed; `catalog_sig` = `config.catalog_sig(prs.db)` (`"size:mtime"`) so a
+  rebuilt catalog invalidates stale rows.
+- **Query-time policy (skip-misses, degrade gracefully):** the tool reads only rows whose
+  `catalog_sig` matches the served `prs.db`. A score with no fresh precompute is **skipped**
+  (not scored live — the live scan is gone); but if matched scores exist and *none* are
+  precomputed, that is stale/missing precompute, not "no matches", so the tool raises an
+  actionable error pointing at this script. Only `raw_score` + coverage counts are
+  precomputed; percentile, coverage caveats and ancestry flags stay at query time (they
+  read the small `prs_distributions`), so a distribution rebuild needs no precompute rerun.
+- **CLI:** `--genome`, `--prs`.
+
+Run order: `build_prs_models.py`, then `build_prs_distributions.py` (reads the former's
+output), then — **per genome** — `build_prs_precomputed.py` (reads the catalog + that
+genome). The first two are a prebuilt catalog artifact shipped like `data/snpedia.db`;
+precompute is a per-genome step (run on upload / when the catalog changes), not CI-wired.
 
 ## Files in play
 
@@ -300,6 +351,8 @@ like `data/snpedia.db`.
   for shape parity); documents the data footprint of ingesting all scores.
 - `build_prs_distributions.py` (new) — score the 1000G panel per superpopulation →
   `prs_distributions` quantile lattices (the percentile reference).
+- `build_prs_precomputed.py` (new) — per-genome raw-score precompute → `prs_precomputed`
+  in the genome DB, via the shared `tools._score_models`; replaces query-time scoring.
 - `tests/` — fixture builder imports `build_prs_models.SCHEMA` (no hand-rolled DDL).
 - `mcp_server/tools.py` — `polygenic_scores`; reuse `_gt_alleles` + `_COMP` and the
   position-join pattern, plus a **new directional dosage helper** (not `_alleles_match`);
@@ -316,12 +369,17 @@ like `data/snpedia.db`.
   strand-flipped effect alleles dosed correctly via the directional helper (not
   `_alleles_match`); a palindromic (A/T) variant is frequency-aligned or `palindromic`-
   flagged, never silently mis-dosed; an `OR` fixture is summed in **log** space.
-- A mapped variant absent from the genome → **mean-imputed** at `2·effect_allele_freq`
-  (verify the imputed term is in `raw_score`, *not* 0); it is excluded from
-  `variants_used` but counted in `variants_mapped`. `coverage` uses the published
-  `variants_number`, so a score with harmonisation drops shows
-  `variants_mapped < variants_total`. A score below `min_coverage` is **dropped**; one
-  between `min_coverage` and `LOW_COVERAGE` is **kept with** `low_coverage` — verify both.
+- A mapped variant absent from the genome **and not in the panel** (`ref_allele` NULL) →
+  **mean-imputed** at `2·effect_allele_freq` (verify the imputed term is in `raw_score`,
+  *not* 0); excluded from `variants_used`, counted in `variants_mapped`.
+- A mapped variant absent from the genome **but in the panel** (`ref_allele` set) →
+  scored **homozygous-reference**, counted in `variants_used`. Decisive case
+  (`test_uncalled_panel_site_scored_as_homref`): effect allele == REF → dosage **2**, so
+  `raw_score` carries `weight·2`, *not* the imputed `2·freq` — proves an in-panel hom-ref
+  site is observed, not imputed. `coverage` uses the published `variants_number`, so a
+  score with harmonisation drops shows `variants_mapped < variants_total`. A score below
+  `min_coverage` is **dropped**; one between `min_coverage` and `LOW_COVERAGE` is **kept
+  with** `low_coverage` — verify both.
 - `build_prs_distributions.py` over a fixture panel (with some samples missing a variant,
   mean-imputed identically) → a known raw score maps to the hand-computed percentile (the
   panel median → ~50th even with imputation); the right superpopulation lattice is

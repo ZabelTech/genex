@@ -59,6 +59,7 @@ WORK_PHASES = [
     ("normalize", "Normalize"),
     ("annotate", "Annotate rsIDs"),
     ("build_db", "Build database"),
+    ("prs_precompute", "PRS precompute"),
     ("pmids", "Find PubMed IDs"),
     ("metadata", "PubMed metadata"),
     ("fulltext", "Full text"),
@@ -626,6 +627,14 @@ def run_job(job_id: str, input_path: Path) -> None:
         log(f"Wrote {total} variants ({with_rsid} with rsID) to result.sqlite")
         for ph in ("normalize", "annotate", "build_db"):
             _finish_phase(job_id, ph, "done")
+
+        # 5b. PRS precompute (best-effort): score every catalog PRS against this genome
+        # once, writing prs_precomputed into result.sqlite, so polygenic_scores is a keyed
+        # lookup instead of the multi-million-row prs_models scan that hangs at query time.
+        # Exit 2 -> skipped when no PRS catalog (data/prs.db) is built; a failure never
+        # fails the job — the annotation result written above already stands.
+        _safe_step(job_id, "prs_precompute", log_path, job_dir, log,
+                   "build_prs_precomputed.py", "--genome", "result.sqlite")
 
         # 6. Literature pipeline (best-effort): rsID -> PMID -> metadata -> full
         # text. annotate_vcf.sh keeps its intermediate in a tmpdir, so there's

@@ -115,15 +115,16 @@ def _region(chrom, start, end, build="GRCh37") -> dict:
 async def prs_topics_resource() -> str:
     """The polygenic-score topic vocabulary ([[prs-scoring]]) — the PGS Catalog
     `trait_category` labels present in this server's ingested scores. Each entry:
-    `topic`, `score_count` (distinct scores under it), `example_traits`, most scores
-    first. **Pass only these values to `polygenic_scores(topics=…)`** — unknown topics
+    `topic`, `score_count` (distinct scores under it), and `traits` (every distinct
+    trait label under it), most scores first. **Pass only these values to
+    `polygenic_scores(topics=…)`** — unknown topics
     are rejected. Empty `{total:0, topics:[]}` when no PRS source is built."""
     return json.dumps(await _emit_resource("genome://prs/topics", {}, _prs_topics))
 
 
 def _prs_topics() -> dict:
-    """PGS trait_category labels with distinct-score counts + example traits, most
-    scores first. Capped to the response budget (never a silent cut)."""
+    """PGS trait_category labels with distinct-score counts + every distinct trait
+    label, most scores first. Capped to the response budget (never a silent cut)."""
     try:
         with closing(config.connect_ro("prs")) as prs:
             if not tools._has_table(prs, "prs_score_topics"):
@@ -135,13 +136,13 @@ def _prs_topics() -> dict:
                 "ORDER BY score_count DESC, topic").fetchall()
             topics = []
             for r in rows:
-                ex = prs.execute(
+                tr = prs.execute(
                     "SELECT DISTINCT s.trait_reported FROM prs_score_topics t "
                     "JOIN prs_scores s ON s.score_id=t.score_id "
                     "WHERE t.topic=? AND s.trait_reported IS NOT NULL "
-                    "ORDER BY s.trait_reported LIMIT 5", (r["topic"],)).fetchall()
+                    "ORDER BY s.trait_reported", (r["topic"],)).fetchall()
                 topics.append({"topic": r["topic"], "score_count": r["score_count"],
-                               "example_traits": [e["trait_reported"] for e in ex]})
+                               "traits": [e["trait_reported"] for e in tr]})
     except GenoscopeError as ex:
         return error_payload(ex)
     return _cap_list(

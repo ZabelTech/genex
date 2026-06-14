@@ -23,6 +23,7 @@ import math
 import os
 import sqlite3
 import sys
+import zlib
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -52,8 +53,9 @@ CREATE TABLE prs_models (
     other_allele TEXT,
     weight REAL,
     effect_allele_freq REAL,
-    PRIMARY KEY (score_id, chrom, pos)
-);
+    ref_allele TEXT,            -- reference allele at this site (filled by
+    PRIMARY KEY (score_id, chrom, pos)  -- build_prs_distributions from the 1000G panel;
+);                                       -- lets query-time treat an uncalled site as hom-ref
 CREATE TABLE prs_distributions (
     score_id TEXT,
     reference_population TEXT,
@@ -69,7 +71,19 @@ CREATE INDEX IF NOT EXISTS idx_prs_models_pos ON prs_models(chrom, pos);
 CREATE INDEX IF NOT EXISTS idx_prs_score_topics_topic ON prs_score_topics(topic);
 """
 
-_WEIGHT_TYPES = {"beta", "OR", "HR"}
+# Accepted #weight_type tokens (the scoring file header). Two scales:
+#   - additive (summed directly): `beta` and the already-log-transformed ratios
+#     `log(OR)`/`ln(OR)`/`log(HR)` — their effect_weight column is already log-space.
+#   - raw ratios (log-transformed at scoring time): bare `OR`/`HR`.
+# The scoring code (tools._polygenic_scores, build_prs_distributions._accumulate)
+# log()s ONLY the bare `OR`/`HR` tokens, so the additive scales fall through and are
+# summed as-is. `NR` (scale not reported) and custom scales (metaGRS, Dosage, …) stay
+# skipped — their weights can't be safely summed. Accepting log(OR)/log(HR) is what
+# lets odds-ratio/hazard-ratio disease scores (CAD, T2D, stroke, cancers) be ingested.
+# The header casing is inconsistent across the catalog (e.g. 'BETA' vs 'beta'), so match
+# case-insensitively and store the canonical token below (the scoring code keys on it).
+_WEIGHT_CANON = {"beta": "beta", "or": "OR", "hr": "HR",
+                 "log(or)": "log(OR)", "ln(or)": "ln(OR)", "log(hr)": "log(HR)"}
 
 
 def create_schema(conn: sqlite3.Connection) -> None:
@@ -135,25 +149,58 @@ def _efos(meta: dict) -> list[str]:
     return [e.strip() for e in raw.replace("|", ",").split(",") if e.strip()]
 
 
-def ingest(scores_dir: str, categories: dict[str, list[str]], out: str) -> dict:
+def ingest(scores_dir: str, categories: dict[str, list[str]], out: str,
+           incremental: bool = False) -> dict:
     """Ingest every scoring file under `scores_dir` into `out`. `categories` maps an
-    EFO id -> category labels. Returns counters."""
+    EFO id -> category labels. Returns counters.
+
+    `incremental` adds only scores not already in the DB and keeps existing rows (no
+    drop-and-rebuild), committing per file — so it is resumable and safe to re-run while
+    files are still downloading: a truncated/unreadable file is *deferred* (counted, not
+    fatal) and picked up by a later pass once complete. This is what lets downloads and
+    ingest overlap. The fresh build keeps the fast bulk-load PRAGMAs; incremental uses
+    durable defaults so a restart resumes from committed rows."""
     conn = sqlite3.connect(out)
-    conn.execute("PRAGMA journal_mode=OFF")
-    conn.execute("PRAGMA synchronous=OFF")
-    create_schema(conn)
-    n_scores = n_variants = n_topics = n_skipped = 0
+    have = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                        "AND name='prs_scores'").fetchone()
+    if incremental:
+        if not have:
+            create_schema(conn)                     # first pass: empty schema, durable
+        existing = {r[0] for r in conn.execute("SELECT score_id FROM prs_scores")} \
+            if have else set()
+    else:
+        conn.execute("PRAGMA journal_mode=OFF")     # fast bulk load for a fresh build
+        conn.execute("PRAGMA synchronous=OFF")
+        create_schema(conn)                          # drops any partial tables
+        existing = set()
+    n_scores = n_variants = n_topics = n_skipped = n_deferred = 0
     try:
         files = sorted(f for f in os.listdir(scores_dir)
                        if f.endswith((".txt", ".txt.gz", ".tsv", ".tsv.gz")))
         for fname in files:
-            meta, variants = parse_scorefile(os.path.join(scores_dir, fname))
-            score_id = meta.get("pgs_id") or os.path.splitext(fname.split(".")[0])[0]
-            wtype = (meta.get("weight_type") or "").strip()
-            # OR/HR are summed in log space; an unrecognised scale is unsafe to guess.
-            if wtype not in _WEIGHT_TYPES:
-                print(f"  skip {score_id}: weight_type={wtype!r} not in {_WEIGHT_TYPES}",
+            # Cheap skip of already-ingested scores (the PGS id is the filename prefix),
+            # so repeated incremental passes don't re-read files already in the DB.
+            if incremental and fname.split("_")[0].split(".")[0] in existing:
+                continue
+            try:
+                meta, variants = parse_scorefile(os.path.join(scores_dir, fname))
+            except (OSError, EOFError, UnicodeError, zlib.error) as e:
+                # A file still downloading (bad magic / truncated / corrupt deflate) lands
+                # here -> defer, don't die; a later pass ingests it once complete.
+                print(f"  defer {fname}: unreadable ({type(e).__name__}); retry next pass",
                       file=sys.stderr)
+                n_deferred += 1
+                continue
+            score_id = meta.get("pgs_id") or os.path.splitext(fname.split(".")[0])[0]
+            if incremental and score_id in existing:
+                continue
+            raw_wtype = (meta.get("weight_type") or "").strip()
+            # OR/HR are summed in log space; an unrecognised scale is unsafe to guess.
+            # Match case-insensitively, store the canonical token.
+            wtype = _WEIGHT_CANON.get(raw_wtype.lower())
+            if wtype is None:
+                print(f"  skip {score_id}: weight_type={raw_wtype!r} not accepted "
+                      f"({sorted(set(_WEIGHT_CANON.values()))})", file=sys.stderr)
                 n_skipped += 1
                 continue
             if not variants:
@@ -175,9 +222,12 @@ def ingest(scores_dir: str, categories: dict[str, list[str]], out: str) -> dict:
                 [(score_id, t) for t in topics])
             n_topics += len(topics)
             conn.executemany(
-                "INSERT OR REPLACE INTO prs_models VALUES (?,?,?,?,?,?,?)",
+                "INSERT OR REPLACE INTO prs_models VALUES (?,?,?,?,?,?,?,?)",
                 [(score_id, v["chrom"], v["pos"], v["effect_allele"], v["other_allele"],
-                  v["weight"], v["freq"]) for v in variants])
+                  v["weight"], v["freq"], None) for v in variants])
+            existing.add(score_id)
+            if incremental:
+                conn.commit()       # durable per-file progress -> resumable mid-run
             n_scores += 1
             n_variants += len(variants)
         conn.executescript(_INDEXES)
@@ -185,7 +235,7 @@ def ingest(scores_dir: str, categories: dict[str, list[str]], out: str) -> dict:
     finally:
         conn.close()
     return {"scores": n_scores, "variants": n_variants, "topics": n_topics,
-            "skipped": n_skipped}
+            "skipped": n_skipped, "deferred": n_deferred}
 
 
 def _load_categories(path: str | None) -> dict[str, list[str]]:
@@ -206,20 +256,43 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("-o", "--output", default=OUT)
     ap.add_argument("--force", action="store_true",
                     help="rebuild even if the output DB exists")
+    ap.add_argument("--incremental", action="store_true",
+                    help="add only scores not already in the DB, keeping existing rows "
+                         "(no drop-and-rebuild). Resumable and safe to re-run while files "
+                         "are still downloading — unreadable/partial files are deferred to "
+                         "a later pass. Loop this alongside the downloader to overlap them.")
+    ap.add_argument("--manifest",
+                    help="file of expected PGS score IDs (one per line); after ingest, "
+                         "report any missing and exit 3 (fail loud on an incomplete "
+                         "catalog). Use as the overlap loop's stop condition.")
     args = ap.parse_args(argv)
 
-    if os.path.exists(args.output) and not args.force:
-        print(f"{args.output} exists; use --force to rebuild", file=sys.stderr)
+    if os.path.exists(args.output) and not args.force and not args.incremental:
+        print(f"{args.output} exists; use --force to rebuild or --incremental to add to it",
+              file=sys.stderr)
         return 0
     if not os.path.isdir(args.scores_dir):
         print(f"ERROR: scores-dir not found: {args.scores_dir}", file=sys.stderr)
         return 2
     os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
     cats = _load_categories(args.categories)
-    counts = ingest(args.scores_dir, cats, args.output)
-    print(f"built {args.output}: {counts['scores']} scores, {counts['variants']} "
-          f"variants, {counts['topics']} topic links, {counts['skipped']} skipped",
-          file=sys.stderr)
+    counts = ingest(args.scores_dir, cats, args.output, incremental=args.incremental)
+    print(f"{'updated' if args.incremental else 'built'} {args.output}: {counts['scores']} "
+          f"{'new ' if args.incremental else ''}scores, {counts['variants']} variants, "
+          f"{counts['topics']} topic links, {counts['skipped']} skipped, "
+          f"{counts['deferred']} deferred", file=sys.stderr)
+    if args.manifest:
+        with open(args.manifest) as fh:
+            expected = {ln.strip() for ln in fh if ln.strip()}
+        conn = sqlite3.connect(f"file:{args.output}?mode=ro", uri=True)
+        got = {r[0] for r in conn.execute("SELECT score_id FROM prs_scores")}
+        conn.close()
+        missing = expected - got
+        if missing:
+            print(f"INCOMPLETE: {len(missing)} of {len(expected)} manifest scores missing "
+                  f"(e.g. {sorted(missing)[:5]})", file=sys.stderr)
+            return 3
+        print(f"complete: all {len(expected)} manifest scores ingested", file=sys.stderr)
     return 0
 
 

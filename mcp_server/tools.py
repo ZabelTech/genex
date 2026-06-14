@@ -38,6 +38,14 @@ def _norm_rsid(v) -> str | None:
     return f"rs{int(m.group(1))}" if m else None
 
 
+def _norm_chrom(c) -> str:
+    """Canonical chromosome key — drop a leading 'chr'. The genome stores 'chr1'
+    but PGS/1000G-derived tables (prs_models) store '1'; normalize both sides so a
+    position join matches regardless of prefix style."""
+    c = str(c)
+    return c[3:] if c.lower().startswith("chr") else c
+
+
 def _norm_pmid(v) -> str | None:
     """Digits of a PMID, accepting 'PMID: 123' / 'pmid123' / 123; None if none."""
     m = re.search(r"\d+", str(v or ""))
@@ -1479,12 +1487,18 @@ def _prs_percentile(raw, lattice) -> float:
 
 
 def _prs_candidates(prs, topics, score_id, trait):
-    """The prs_scores rows under the filters (topic membership / score_id / trait_efo)."""
+    """The prs_scores rows under the filters (topic membership / score_id / trait)."""
     where, params = [], []
     if score_id:
         where.append("s.score_id=?"); params.append(score_id)
-    if trait:  # match one of the comma-joined EFO ids, not the free-text label
-        where.append("(',' || s.trait_efo || ',') LIKE ?"); params.append(f"%,{trait},%")
+    if trait:
+        # Match either an exact ontology-id token in trait_efo OR the human-readable
+        # trait_reported label (case-insensitive substring). Clients rarely know the
+        # catalog's exact id — and it isn't always EFO (height is OBA_VT0001253) — so a
+        # plain word like "height" must still find "Height" scores.
+        where.append("((',' || s.trait_efo || ',') LIKE ? "
+                     "OR lower(s.trait_reported) LIKE '%' || lower(?) || '%')")
+        params.append(f"%,{trait},%"); params.append(trait)
     sql = "SELECT s.* FROM prs_scores s"
     if topics:
         ph = ",".join("?" * len(topics))
@@ -1502,6 +1516,51 @@ def _by_score(prs, sids, sql_tmpl):
         chunk = sids[i:i + 900]
         ph = ",".join("?" * len(chunk))
         yield from prs.execute(sql_tmpl.format(ph=ph), chunk)
+
+
+def _score_models(model_rows, by_pos, wtype):
+    """Sum the per-variant effect dosages for one score against the genome's calls in
+    `by_pos` ({(_norm_chrom(chrom), pos): [variant rows]}). Returns
+    (raw, used, mapped, palindromic). THE single source of truth for PRS raw scoring —
+    shared by the polygenic_scores query path and build_prs_precomputed, so the
+    precomputed table can never drift from what a live query would compute."""
+    raw = 0.0
+    used = 0
+    palindromic = False
+    for m in model_rows:
+        w = m["weight"]
+        if wtype in ("OR", "HR"):  # raw ratio -> log space; log(OR)/log(HR) weights
+            # are already additive and fall through to be summed directly
+            try:
+                w = math.log(w)
+            except (ValueError, TypeError):
+                continue
+        dosage = None
+        for v in by_pos.get((_norm_chrom(m["chrom"]), int(m["pos"])), []):
+            al = _gt_alleles(v["gt"], v["ref"], v["alt"])
+            if al and len(al) == 2:
+                d, pal = _effect_dosage(al, m["effect_allele"], m["other_allele"])
+                if d is not None:
+                    dosage, palindromic = d, palindromic or pal
+                    break
+        if dosage is None and m["ref_allele"]:
+            # Site is in the reference panel but the genome has no variant call
+            # here -> homozygous reference (this is a WGS variant-only store, so an
+            # absent row is hom-ref, not unknown). Score it on the panel's REF, the
+            # same observation model the panel itself uses (it carries 0|0 rows) —
+            # without this, hom-ref sites where the effect allele IS the reference
+            # are wrongly imputed and the score drifts off the panel distribution.
+            d, pal = _effect_dosage(
+                (m["ref_allele"], m["ref_allele"]),
+                m["effect_allele"], m["other_allele"])
+            if d is not None:
+                dosage, palindromic = d, palindromic or pal
+        if dosage is not None:
+            used += 1
+        else:  # mean-impute, never silently 0 (coverage still reports it)
+            dosage = 2.0 * (m["effect_allele_freq"] or 0.0)
+        raw += w * dosage
+    return raw, used, len(model_rows), palindromic
 
 
 def _polygenic_scores(topics, score_id, trait, min_coverage, population,
@@ -1524,13 +1583,6 @@ def _polygenic_scores(topics, score_id, trait, min_coverage, population,
         for r in _by_score(prs, sids, "SELECT score_id,topic FROM prs_score_topics "
                                        "WHERE score_id IN ({ph})"):
             topic_map.setdefault(r["score_id"], []).append(r["topic"])
-        models: dict[str, list] = {}
-        positions = set()
-        for r in _by_score(prs, sids,
-                           "SELECT score_id,chrom,pos,effect_allele,other_allele,weight,"
-                           "effect_allele_freq FROM prs_models WHERE score_id IN ({ph})"):
-            models.setdefault(r["score_id"], []).append(r)
-            positions.add((str(r["chrom"]), int(r["pos"])))
         dists: dict[str, dict] = {}
         for r in _by_score(prs, sids,
                            "SELECT score_id,reference_population,stats_json,n "
@@ -1541,50 +1593,38 @@ def _polygenic_scores(topics, score_id, trait, min_coverage, population,
                 lat = []
             dists.setdefault(r["score_id"], {})[r["reference_population"]] = (lat, r["n"])
 
-    # Genome variants at every model position — one bulk position-join, then aggregate
-    # per score (not a query per score). The no-filter call is the hot path.
-    by_pos: dict = {}
+    # Raw scores are precomputed per-genome by build_prs_precomputed (stamped with this
+    # catalog's signature), so the query is a keyed lookup — never the multi-million-row
+    # prs_models scan + genome position-join that used to hang. A score with no fresh
+    # precompute is skipped (graceful degradation); but if NONE of the matched scores are
+    # precomputed, the precompute is stale/absent for this catalog — that's an operator
+    # error, not "no matches", so we raise instead of silently returning empty.
+    sig = config.catalog_sig(config.prs_db_path())
+    pre: dict = {}
     with closing(config.connect_ro("genome")) as gn:
-        by_chrom: dict = {}
-        for c, p in positions:
-            by_chrom.setdefault(c, []).append(p)
-        for c, ps in by_chrom.items():
-            for i in range(0, len(ps), 900):
-                chunk = ps[i:i + 900]
-                ph = ",".join("?" * len(chunk))
-                for v in gn.execute(f"SELECT chrom,pos,ref,alt,gt FROM variants "
-                                    f"WHERE chrom=? AND pos IN ({ph})", [c, *chunk]):
-                    by_pos.setdefault((str(v["chrom"]), int(v["pos"])), []).append(v)
+        try:
+            for r in gn.execute(
+                    "SELECT score_id,raw_score,variants_used,variants_mapped,palindromic "
+                    "FROM prs_precomputed WHERE catalog_sig=?", (sig,)):
+                pre[r["score_id"]] = r
+        except sqlite3.OperationalError:
+            pass  # no prs_precomputed table yet -> every score is an all-miss below
+    if not any(sid in pre for sid in sids):
+        raise GenoscopeError(
+            "matched PRS scores are not precomputed for the current catalog",
+            entity="prs_precomputed",
+            suggestion=("run build_prs_precomputed.py for this genome against the served "
+                        "prs.db (precompute is stale or missing)"))
 
     factors = []
     for s in scores:
         sid = s["score_id"]
-        wtype = s["weight_type"]
-        raw = 0.0
-        used = 0
-        palindromic = False
-        mv = models.get(sid, [])
-        for m in mv:
-            w = m["weight"]
-            if wtype in ("OR", "HR"):  # per-allele ratio -> log space
-                try:
-                    w = math.log(w)
-                except (ValueError, TypeError):
-                    continue
-            dosage = None
-            for v in by_pos.get((str(m["chrom"]), int(m["pos"])), []):
-                al = _gt_alleles(v["gt"], v["ref"], v["alt"])
-                if al and len(al) == 2:
-                    d, pal = _effect_dosage(al, m["effect_allele"], m["other_allele"])
-                    if d is not None:
-                        dosage, palindromic = d, palindromic or pal
-                        break
-            if dosage is not None:
-                used += 1
-            else:  # mean-impute, never silently 0 (coverage still reports it)
-                dosage = 2.0 * (m["effect_allele_freq"] or 0.0)
-            raw += w * dosage
-        mapped = len(mv)
+        p = pre.get(sid)
+        if p is None:
+            continue  # not precomputed for this catalog signature -> skip
+        raw = p["raw_score"]
+        used, mapped = p["variants_used"], p["variants_mapped"]
+        palindromic = bool(p["palindromic"])
         total = s["variants_number"] or mapped or 1
         coverage = used / total if total else 0.0
         if coverage < min_coverage:
@@ -1596,7 +1636,7 @@ def _polygenic_scores(topics, score_id, trait, min_coverage, population,
             if population and population in sd:
                 ref_pop = population
             else:
-                ref_pop = max(sd, key=lambda p: sd[p][1] or 0)  # most-populated panel
+                ref_pop = max(sd, key=lambda q: sd[q][1] or 0)  # most-populated panel
                 if population:
                     ancestry_flag = "reference_population_mismatch"
             pct = _prs_percentile(raw, sd[ref_pop][0])
@@ -1608,7 +1648,7 @@ def _polygenic_scores(topics, score_id, trait, min_coverage, population,
             caveats.append("palindromic")
         factors.append(RiskFactor(
             score_id=sid, trait_reported=s["trait_reported"], trait_efo=s["trait_efo"],
-            topics=sorted(topic_map.get(sid, [])), weight_type=wtype,
+            topics=sorted(topic_map.get(sid, [])), weight_type=s["weight_type"],
             raw_score=round(raw, 6), variants_used=used, variants_mapped=mapped,
             variants_total=total, coverage=round(coverage, 4), percentile=pct,
             reference_population=ref_pop, ancestry_flag=ancestry_flag, caveats=caveats))
@@ -1635,7 +1675,9 @@ async def polygenic_scores(topics: list[str] | str | None = None,
     **`topics`** filters by trait category (membership — a score under any matching
     category is kept). **Pass only topics from the `genome://prs/topics` resource;
     unknown topics are rejected** with the valid set. `score_id` selects one score;
-    `trait` matches an EFO id (`trait_efo`). `population` (a superpopulation EUR/EAS/AFR/
+    `trait` matches either an ontology id (`trait_efo`, e.g. `EFO_0001645`) or the
+    human trait label (`trait_reported`, case-insensitive substring — e.g. `height`).
+    `population` (a superpopulation EUR/EAS/AFR/
     SAS/AMR — from `infer_ancestry`) picks the reference distribution and flags an
     ancestry mismatch. `order_by` ∈ {percentile_then_coverage (default — interpretable
     scores first, then by coverage), coverage_desc, trait}; page with `limit` (≤100) +

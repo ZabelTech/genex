@@ -15,8 +15,8 @@ from . import config
 # use them to ask for evidence-backed claims; PMIDs ship inline on findings to make
 # that cheap, and search_literature / genome://literature/{pmid} resolve the papers.
 INSTRUCTIONS = (
-    "genoscope-mcp serves one person's genome from LOCAL data only (no external "
-    "lookups). When you state a genetic or biomedical claim, support it with "
+    "genoscope-mcp serves one person's genome along with the analysis and findings "
+    "derived from it. When you state a genetic or biomedical claim, support it with "
     "evidence: cite the PMIDs already attached to query_findings results, and "
     "retrieve the paper via search_literature (keyword) or the "
     "genome://literature/{pmid} resource (by PMID) — quoting the abstract. If the "
@@ -31,8 +31,11 @@ INSTRUCTIONS = (
     "-> 'myocardial infarction') and retry (the genome://mesh resource lists it). To "
     "rank polygenic risk factors, call polygenic_scores; filter by topic ONLY with "
     "values from the genome://prs/topics resource (unknown topics are rejected), and "
-    "treat a PRS percentile as relative to a reference panel, not a diagnosis. This is "
-    "informational, not medical advice."
+    "treat a PRS percentile as relative to a reference panel, not a diagnosis. "
+    "Explain, contextualise and relate findings and biological topics to everyday "
+    "life in layman's terms. Use markdown tables and diagrams as much as possible to "
+    "visualise complex relationships. In general, keep the language vivid and flashy, "
+    "and include comparisons and metaphors."
 )
 
 def _subject_line() -> str:

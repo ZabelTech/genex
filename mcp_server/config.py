@@ -60,6 +60,15 @@ def prs_db_path() -> str:
     return os.environ.get("PRS_DB") or str(SCRIPT_DIR / "data" / "prs.db")
 
 
+def catalog_sig(path: str) -> str:
+    """Signature of a built catalog file: "{size}:{mtime}". build_prs_precomputed stamps
+    each precomputed row with this for the prs.db it scored against; the tool ignores rows
+    whose sig != the served prs.db's, so a rebuilt catalog invalidates stale precompute
+    instead of serving raw scores that no longer match the weights."""
+    st = os.stat(path)
+    return f"{st.st_size}:{int(st.st_mtime)}"
+
+
 def pubmed_db_path() -> str:
     """The PubMed corpus search_literature reads. It is genome-specific — built per
     upload, holding only papers cited for that genome's rsIDs. Resolution order:

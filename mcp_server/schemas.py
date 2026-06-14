@@ -250,11 +250,13 @@ class LiteratureOut(Capped):
 # ─── polygenic_scores ([[prs-scoring]]) ─────────────────────────────────────
 class RiskFactor(BaseModel):
     """One published PGS Catalog score evaluated against this genome. `raw_score` is
-    `Σ wᵢ·dosageᵢ` over the model's variants (OR/HR weights summed in log space); missing
-    variants are mean-imputed at `2·effect_allele_freq`, not dropped, so the score spans
-    the full mapped variant set and is comparable to the panel distribution. `coverage`
-    = variants_used / variants_total (the published variants_number) — the honest
-    reliability signal. `percentile` is the standing within `reference_population`'s 1000G
+    `Σ wᵢ·dosageᵢ` over the model's variants (OR/HR weights summed in log space). The
+    genome is variant-only, so an uncalled site is scored as homozygous-reference when the
+    1000G panel knows the site (counted in variants_used, same observation model as the
+    panel) and mean-imputed at `2·effect_allele_freq` otherwise — never dropped, so the
+    score spans the full mapped variant set and is comparable to the panel distribution.
+    `coverage` = variants_used / variants_total (the published variants_number) — the
+    honest reliability signal. `percentile` is the standing within `reference_population`'s 1000G
     distribution, or null when no distribution is present (`no_reference_distribution`)."""
     score_id: str
     trait_reported: str | None = None

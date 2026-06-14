@@ -18,3 +18,8 @@ pyjwt[crypto]>=2.10
 # to the genome's GRCh37 before lookup (mcp.spec.md §8). Needs the UCSC
 # ref/hg38ToHg19.over.chain.gz chain; a missing dep/chain -> a structured not_found.
 pyliftover>=0.4
+
+# Offline PRS pipeline only (build_prs_distributions.py): vectorised panel scoring.
+# Not imported by the runtime MCP server; required because the PRS tests import the
+# builder. The ~10h pure-Python panel scan collapses to minutes via numpy.
+numpy>=1.26
