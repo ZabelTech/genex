@@ -497,6 +497,66 @@ class PrsBuildTests(unittest.TestCase):
             c.close()
             self.assertEqual(row, ("beta",))   # ingested, canonicalised
 
+    def test_score_models_callable_distinguishes_homref_from_no_coverage(self):
+        """The calibration fix: with a callable_regions track, an uncalled in-panel site
+        in a NO-COVERAGE interval is mean-imputed (no data), not asserted hom-ref; a
+        CALLABLE interval keeps the hom-ref assertion; and with NO track behaviour is
+        unchanged (hom-ref). Site 1:777 effect=A=ref, freq 0.05 -> hom-ref dosage 2 (raw
+        2.0) vs mean-impute 2*0.05 (raw 0.1)."""
+        from mcp_server.tools import _score_models, _build_callable_lookup
+        model = [{"chrom": "1", "pos": 777, "effect_allele": "A", "other_allele": "G",
+                  "weight": 1.0, "effect_allele_freq": 0.05, "ref_allele": "A"}]
+        by_pos = {}  # genome has no call at 1:777
+
+        raw, used, _, _, _ = _score_models(model, by_pos, "beta",None)   # no track
+        self.assertAlmostEqual(raw, 2.0); self.assertEqual(used, 1)    # hom-ref, observed
+
+        g = sqlite3.connect(":memory:"); g.row_factory = sqlite3.Row
+        g.executescript("CREATE TABLE callable_regions(chrom TEXT,start INTEGER,end "
+                        "INTEGER,status TEXT,mean_dp REAL,PRIMARY KEY(chrom,start));")
+        g.execute("INSERT INTO callable_regions VALUES('1',700,800,'no_coverage',0.0)")
+        raw, used, _, _, _ = _score_models(model, by_pos, "beta",_build_callable_lookup(g))
+        self.assertAlmostEqual(raw, 0.1)   # no-coverage -> mean-imputed, not hom-ref
+        self.assertEqual(used, 0)          # not counted as observed
+
+        g.execute("UPDATE callable_regions SET status='callable', mean_dp=40")
+        raw, used, _, _, _ = _score_models(model, by_pos, "beta",_build_callable_lookup(g))
+        self.assertAlmostEqual(raw, 2.0); self.assertEqual(used, 1)    # callable -> hom-ref
+
+    def test_homref_sensitive_caveat_on_coverageless_genome(self):
+        """Complementary mitigation: a reference-allele-dominated score (effect==ref at
+        every in-panel site -> ref_frac 1.0) that hits an extreme percentile on a genome
+        with NO callable_regions track is flagged 'homref_sensitive' — the extreme may be
+        a hom-ref-assumption artifact, not real signal."""
+        with tempfile.TemporaryDirectory() as tmp:
+            prs = os.path.join(tmp, "prs.db")
+            c = sqlite3.connect(prs); build_prs_models.create_schema(c)
+            c.execute("INSERT INTO prs_scores VALUES "
+                      "('PGS_RR','Ref-dominated','EFO_R','beta',2,'GRCh37',NULL)")
+            # sites the genome does NOT call (not in _build_genome) -> hom-ref assumed;
+            # effect==ref=A so hom-ref dosage is 2 (the max) -> raw 4.0, panel all 0 -> pct 100
+            c.executemany("INSERT INTO prs_models VALUES (?,?,?,?,?,?,?,?)", [
+                ("PGS_RR", "1", 500, "A", "G", 1.0, 0.5, "A"),
+                ("PGS_RR", "1", 600, "A", "G", 1.0, 0.5, "A")])
+            c.execute("INSERT INTO prs_distributions VALUES('PGS_RR','EUR',?,'1000G',10)",
+                      (json.dumps([0] * 10),))
+            c.commit(); c.close()
+            genome = os.path.join(tmp, "genome.db"); _build_genome(genome)  # no callable track
+            _precompute(genome, prs)
+            prev_g, prev_p = os.environ.get("GENOME_DB"), os.environ.get("PRS_DB")
+            os.environ["GENOME_DB"], os.environ["PRS_DB"] = genome, prs
+            try:
+                f = run(polygenic_scores(score_id="PGS_RR", min_coverage=0.0,
+                                         population="EUR")).factors[0]
+                self.assertEqual(f.percentile, 100.0)
+                self.assertIn("homref_sensitive", f.caveats)
+            finally:
+                for k, v in (("GENOME_DB", prev_g), ("PRS_DB", prev_p)):
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
     def test_query_without_precompute_is_structured_error(self):
         """Raw scores live in prs_precomputed (per-genome). If a query matches scores but
         the genome has no fresh precompute for the served catalog, the tool must say so

@@ -144,6 +144,22 @@ through and are summed as-is. Stored, not inferred. Scores whose `weight_type` i
    comparable to the panel distribution (step 5). Observed-vs-imputed counts feed coverage
    (step 3); imputation is surfaced, never hidden as a real call.
 
+   **Coverage-aware hom-ref (calibration fix).** The hom-ref assumption above is only
+   valid where the genome was *actually sequenced*. A variant-only store can't, on its
+   own, tell genuine hom-ref from **no-coverage** — so a no-coverage in-panel site would
+   be wrongly asserted hom-ref, and where the **effect allele == reference** (dosage 2,
+   the max) this systematically pins such scores to the distribution extremes (observed
+   in prod: ~40/2173 at percentile 100, correlated with effect==ref fraction). When the
+   genome carries the optional **`callable_regions`** track (built by
+   `build_callable_regions.py` from a mosdepth/GATK/gVCF coverage track, ingested by the
+   upload pipeline's `callable` phase), `_score_models` asserts hom-ref **only on
+   `callable` intervals**; no-coverage/low-coverage/untracked sites fall through to
+   mean-imputation — matching how the panel mean-imputes a sample's missing genotype, so
+   no-coverage sites no longer skew the percentile. The lookup (`_build_callable_lookup`)
+   is an in-memory sorted-interval bisect, passed through `build_prs_precomputed`. With
+   no track present, behaviour is unchanged (assume hom-ref) — the only option for a
+   coverage-less variant-only VCF, which is what most uploads are.
+
 3. **Report coverage honestly** (Rule 11; ties into mcp.spec.md §7.2 coverage track).
    `coverage = variants_used / variants_total`, where **`variants_total` is the published
    `variants_number`** (so coverage reflects *both* harmonisation loss and genome

@@ -271,7 +271,10 @@ class RiskFactor(BaseModel):
     percentile: float | None = None
     reference_population: str | None = None
     ancestry_flag: str | None = None   # "reference_population_mismatch" when applicable
-    caveats: list[str] = []            # "low_coverage", "no_reference_distribution", ...
+    caveats: list[str] = []            # "low_coverage", "no_reference_distribution",
+    # "palindromic", or "homref_sensitive" (an extreme percentile that may be a hom-ref-
+    # assumption artifact: a reference-allele-dominated score on a genome with no coverage
+    # track, so uncalled sites are assumed hom-ref rather than imputed)
 
 
 class PrsOut(Capped):

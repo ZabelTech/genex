@@ -1458,6 +1458,12 @@ _PRS_ORDER = {
     "trait": lambda f: ((f.trait_efo or ""), f.score_id),
 }
 _PRS_LOW_COVERAGE = 0.95  # clears min_coverage but still incomplete -> low_coverage caveat
+# A score whose in-panel sites are >= this fraction effect==ref is reference-allele-
+# dominated, so on a genome WITHOUT a callable-regions track its uncalled sites are
+# assumed hom-ref (dosage 2 where effect==ref) and an extreme percentile may be a
+# coverage artifact, not real signal -> "homref_sensitive" caveat. (Empirically extreme
+# scores averaged ~0.33 effect==ref vs ~0.14 mid; see prs-percentile-calibration.)
+_PRS_HOMREF_FRAC = 0.3
 
 
 def _effect_dosage(alleles, effect, other):
@@ -1518,16 +1524,54 @@ def _by_score(prs, sids, sql_tmpl):
         yield from prs.execute(sql_tmpl.format(ph=ph), chunk)
 
 
-def _score_models(model_rows, by_pos, wtype):
+def _build_callable_lookup(conn):
+    """Build an in-memory `(norm_chrom, pos) -> bool` lookup from the genome's optional
+    `callable_regions` track (see `_callable_status`), for `_score_models`. Returns None
+    when the table is absent (callers then keep the assume-hom-ref default). Only
+    `status='callable'` intervals count as "sequenced"; low/no-coverage intervals and
+    gaps are treated as no-data, so the caller mean-imputes there instead of asserting
+    hom-ref. Intervals are 1-based inclusive and (per the builder's PK) non-overlapping,
+    so a sorted-starts bisect resolves a position in O(log n)."""
+    if not _has_table(conn, "callable_regions"):
+        return None
+    starts, ends = {}, {}
+    for chrom, start, end in conn.execute(
+            "SELECT chrom,start,end FROM callable_regions WHERE status='callable' "
+            "ORDER BY chrom,start"):
+        nc = _norm_chrom(chrom)
+        starts.setdefault(nc, []).append(int(start))
+        ends.setdefault(nc, []).append(int(end))
+
+    def callable_at(nc, pos):
+        s = starts.get(nc)
+        if not s:
+            return False
+        i = bisect.bisect_right(s, pos) - 1   # rightmost interval with start <= pos
+        return i >= 0 and pos <= ends[nc][i]
+    return callable_at
+
+
+def _score_models(model_rows, by_pos, wtype, callable_at=None):
     """Sum the per-variant effect dosages for one score against the genome's calls in
     `by_pos` ({(_norm_chrom(chrom), pos): [variant rows]}). Returns
-    (raw, used, mapped, palindromic). THE single source of truth for PRS raw scoring —
+    (raw, used, mapped, palindromic, effect_eq_ref_frac). THE single source of truth for
+    PRS raw scoring —
     shared by the polygenic_scores query path and build_prs_precomputed, so the
-    precomputed table can never drift from what a live query would compute."""
+    precomputed table can never drift from what a live query would compute.
+
+    `callable_at(norm_chrom, pos) -> bool` (from `_build_callable_lookup`, optional)
+    distinguishes genuine hom-ref from no-coverage at uncalled in-panel sites. Without
+    it, every uncalled in-panel site is scored hom-ref (the only option for a coverage-
+    less variant-only genome). With it, hom-ref is asserted ONLY where the genome was
+    actually sequenced; no-coverage sites fall through to mean-imputation — matching how
+    the panel mean-imputes a sample's missing genotype, so no-coverage sites don't pin
+    effect==ref scores to the distribution extremes."""
     raw = 0.0
     used = 0
     palindromic = False
-    for m in model_rows:
+    n_panel = 0       # in-panel sites (ref_allele set) + how many have effect==ref. A high
+    n_effeqref = 0    # fraction means the (coverage-blind) hom-ref assumption drives the
+    for m in model_rows:  # score, so its percentile is fragile when there's no callable track
         w = m["weight"]
         if wtype in ("OR", "HR"):  # raw ratio -> log space; log(OR)/log(HR) weights
             # are already additive and fall through to be summed directly
@@ -1535,21 +1579,24 @@ def _score_models(model_rows, by_pos, wtype):
                 w = math.log(w)
             except (ValueError, TypeError):
                 continue
+        if m["ref_allele"]:
+            n_panel += 1
+            n_effeqref += (m["effect_allele"] or "").upper() == (m["ref_allele"]).upper()
+        nc, pos = _norm_chrom(m["chrom"]), int(m["pos"])
         dosage = None
-        for v in by_pos.get((_norm_chrom(m["chrom"]), int(m["pos"])), []):
+        for v in by_pos.get((nc, pos), []):
             al = _gt_alleles(v["gt"], v["ref"], v["alt"])
             if al and len(al) == 2:
                 d, pal = _effect_dosage(al, m["effect_allele"], m["other_allele"])
                 if d is not None:
                     dosage, palindromic = d, palindromic or pal
                     break
-        if dosage is None and m["ref_allele"]:
-            # Site is in the reference panel but the genome has no variant call
-            # here -> homozygous reference (this is a WGS variant-only store, so an
-            # absent row is hom-ref, not unknown). Score it on the panel's REF, the
-            # same observation model the panel itself uses (it carries 0|0 rows) —
-            # without this, hom-ref sites where the effect allele IS the reference
-            # are wrongly imputed and the score drifts off the panel distribution.
+        if dosage is None and m["ref_allele"] and (
+                callable_at is None or callable_at(nc, pos)):
+            # Uncalled site that IS in the reference panel -> homozygous reference (a
+            # variant-only store omits hom-ref sites; the panel carries 0|0 rows, so this
+            # matches its observation model). Gated on `callable_at` so a no-coverage site
+            # is treated as no-data (mean-imputed below), not silently asserted hom-ref.
             d, pal = _effect_dosage(
                 (m["ref_allele"], m["ref_allele"]),
                 m["effect_allele"], m["other_allele"])
@@ -1560,7 +1607,7 @@ def _score_models(model_rows, by_pos, wtype):
         else:  # mean-impute, never silently 0 (coverage still reports it)
             dosage = 2.0 * (m["effect_allele_freq"] or 0.0)
         raw += w * dosage
-    return raw, used, len(model_rows), palindromic
+    return raw, used, len(model_rows), palindromic, (n_effeqref / n_panel if n_panel else 0.0)
 
 
 def _polygenic_scores(topics, score_id, trait, min_coverage, population,
@@ -1602,13 +1649,20 @@ def _polygenic_scores(topics, score_id, trait, min_coverage, population,
     sig = config.catalog_sig(config.prs_db_path())
     pre: dict = {}
     with closing(config.connect_ro("genome")) as gn:
+        # A callable-regions track means no-coverage sites were mean-imputed (not assumed
+        # hom-ref) at precompute, so percentiles are calibrated. Without it, reference-
+        # allele-dominated scores (high precomputed ref_frac) can be skewed toward the
+        # extremes by the hom-ref assumption -> flag with a "homref_sensitive" caveat.
+        has_callable = _has_table(gn, "callable_regions")
+        cols = ("score_id,raw_score,variants_used,variants_mapped,palindromic"
+                + (",ref_frac" if _has_columns(gn, "prs_precomputed", "ref_frac") else ""))
         try:
             for r in gn.execute(
-                    "SELECT score_id,raw_score,variants_used,variants_mapped,palindromic "
-                    "FROM prs_precomputed WHERE catalog_sig=?", (sig,)):
+                    f"SELECT {cols} FROM prs_precomputed WHERE catalog_sig=?", (sig,)):
                 pre[r["score_id"]] = r
         except sqlite3.OperationalError:
             pass  # no prs_precomputed table yet -> every score is an all-miss below
+    has_ref_frac = "ref_frac" in cols
     if not any(sid in pre for sid in sids):
         raise GenoscopeError(
             "matched PRS scores are not precomputed for the current catalog",
@@ -1646,6 +1700,12 @@ def _polygenic_scores(topics, score_id, trait, min_coverage, population,
             caveats.append("low_coverage")
         if palindromic:
             caveats.append("palindromic")
+        # No coverage track + reference-allele-dominated + an extreme percentile: the
+        # extreme is likely a hom-ref-assumption artifact (uncalled sites scored dosage 2
+        # where effect==ref), not real signal. Flag it; a callable track removes the bias.
+        if (not has_callable and has_ref_frac and pct is not None
+                and (pct >= 99 or pct <= 1) and (p["ref_frac"] or 0) >= _PRS_HOMREF_FRAC):
+            caveats.append("homref_sensitive")
         factors.append(RiskFactor(
             score_id=sid, trait_reported=s["trait_reported"], trait_efo=s["trait_efo"],
             topics=sorted(topic_map.get(sid, [])), weight_type=s["weight_type"],

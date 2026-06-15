@@ -59,6 +59,7 @@ WORK_PHASES = [
     ("normalize", "Normalize"),
     ("annotate", "Annotate rsIDs"),
     ("build_db", "Build database"),
+    ("callable", "Callable regions"),
     ("prs_precompute", "PRS precompute"),
     ("pmids", "Find PubMed IDs"),
     ("metadata", "PubMed metadata"),
@@ -167,6 +168,18 @@ def _final_vcf(job_dir: Path) -> Path | None:
 
 def _result_db(job_dir: Path) -> Path:
     return job_dir / "result.sqlite"
+
+
+def _coverage_track(job_dir: Path) -> Path | None:
+    """An optional coverage/callability BED bundled with the upload (mosdepth/GATK
+    CallableLoci/gVCF-derived), used to build the genome's callable_regions track. A
+    variant-only VCF carries no depth, so this is absent for most uploads; when present
+    it lets PRS scoring tell hom-ref from no-coverage (see build_callable_regions.py)."""
+    for name in ("coverage.bed", "callable.bed"):
+        if (job_dir / name).is_file():
+            return job_dir / name
+    cands = list(job_dir.glob("*.coverage.bed")) + list(job_dir.glob("*.callable.bed"))
+    return cands[0] if cands else None
 
 
 def _orig_stem(job_id: str) -> str:
@@ -627,6 +640,20 @@ def run_job(job_id: str, input_path: Path) -> None:
         log(f"Wrote {total} variants ({with_rsid} with rsID) to result.sqlite")
         for ph in ("normalize", "annotate", "build_db"):
             _finish_phase(job_id, ph, "done")
+
+        # 5a. Callable-regions (best-effort): if a coverage/callability BED was bundled
+        # with the upload, ingest it into result.sqlite BEFORE precompute so PRS scoring
+        # can tell hom-ref from no-coverage at uncalled sites (else uncalled in-panel
+        # sites are assumed hom-ref, which skews effect==ref scores). Variant-only VCFs
+        # carry no depth, so this is skipped for most uploads.
+        cov = _coverage_track(job_dir)
+        if cov is not None:
+            _safe_step(job_id, "callable", log_path, job_dir, log,
+                       "build_callable_regions.py", cov.name, "--genome", "result.sqlite")
+        else:
+            log("callable: no coverage track bundled -> skipped "
+                "(uncalled in-panel sites scored as hom-ref)")
+            _finish_phase(job_id, "callable", "skipped")
 
         # 5b. PRS precompute (best-effort): score every catalog PRS against this genome
         # once, writing prs_precomputed into result.sqlite, so polygenic_scores is a keyed
