@@ -8,11 +8,14 @@ python-multipart>=0.0.7
 # upgrade starlette out from under FastAPI (a bare `pip install mcp` would).
 mcp==1.27.*
 
-# OAuth 2.1 resource-server token verification (public-mcp-auth.spec.md): validate
-# AuthKit-issued JWTs against the IdP JWKS (RS256). Already pulled in transitively by
-# `mcp`, but the MCP auth surface depends on it directly, so pin it explicitly. The
-# `[crypto]` extra brings the `cryptography` backend RS256 needs.
-pyjwt[crypto]>=2.10
+# Shared OAuth 2.1 auth (public-mcp-auth.spec.md / self-hosted-oauth-as.spec.md): the
+# resource-server gate + self-hosted authorization server now live in the standalone,
+# public auth-mcp repo and are imported as `mcp_oauth` (mcp_server/auth.py and
+# auth_server.py bind genoscope's config + branding into it). Pinned to a commit for a
+# reproducible build; bump the ref to pick up package changes. Brings pyjwt[crypto]
+# (the RS256 `cryptography` backend) transitively, so it is not pinned separately here.
+# Needs `git` at install time (added to the Dockerfile; present on CI runners).
+mcp-oauth @ git+https://github.com/ZabelTech/auth-mcp@180488f7b23f72c9c0379f9717686fa960ebb8a9
 
 # Optional: only used by query_variant(build="GRCh38") to lift a GRCh38 coordinate
 # to the genome's GRCh37 before lookup (mcp.spec.md §8). Needs the UCSC
