@@ -1,9 +1,9 @@
-"""Tests for the first-party webapp session gate (public-mcp-deploy.spec.md §1).
+"""Tests for the shared first-party webapp session gate (mcp_oauth.auth_server).
 
 Covers session cookie round-trip, the /login + /logout flow, and WebappSessionMiddleware:
 local bypass, public-path passthrough, browser redirect-to-login vs API 401, and access
 via either a session cookie or a bearer token. Hermetic — local RSA key, stubbed bearer
-verifier, no network.
+verifier, no network. Config is injected via mcp_oauth.configure() with a test provider.
 
     python -m unittest tests.test_webapp_auth
 """
@@ -12,11 +12,10 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import time
 import unittest
 from contextlib import contextmanager
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import urlencode
 
 import jwt
 from cryptography.hazmat.primitives import serialization
@@ -26,11 +25,13 @@ from starlette.applications import Starlette
 from starlette.responses import PlainTextResponse
 from starlette.routing import Route
 
-from mcp_server import auth as rs
-from mcp_server import auth_server as a
+import mcp_oauth
+import mcp_oauth.auth_server as a
+import mcp_oauth.resource_server as rs
 
 USERNAME = "owner"
 PASSWORD = "s3cret-pw"
+COOKIE = "test_session"
 _KEY_PEM = rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
     serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
     serialization.NoEncryption()).decode()
@@ -40,26 +41,40 @@ def run(coro):
     return asyncio.run(coro)
 
 
+class _Cfg:
+    """Mutable in-memory ConfigProvider for tests (every accessor reads its live value)."""
+
+    def __init__(self, **over):
+        self.d = {"require_auth": True, "oauth_issuer": "https://genome.example",
+                  "oauth_jwks_url": "http://jwks.invalid",
+                  "oauth_resource_url": "https://genome.example/mcp",
+                  "allowed_subjects": {USERNAME}, "as_enabled": True,
+                  "as_username": USERNAME, "as_password_hash": None,
+                  "as_signing_key": _KEY_PEM, "as_token_ttl": 3600,
+                  "as_client_id_allowlist": {"claude.ai"}}
+        self.d.update(over)
+
+    def __getattr__(self, name):
+        if name in self.__dict__.get("d", {}):
+            return lambda: self.d[name]
+        raise AttributeError(name)
+
+
 @contextmanager
 def env(**kw):
-    saved = {k: os.environ.get(k) for k in kw}
+    """Toggle settings mid-flight on the active test provider (maps old env names)."""
+    _MAP = {"GENOSCOPE_REQUIRE_AUTH": ("require_auth", lambda v: v == "1")}
+    cfg = mcp_oauth.config.provider()
+    saved = {}
     for k, v in kw.items():
-        os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        key, conv = _MAP[k]
+        saved[key] = cfg.d[key]
+        cfg.d[key] = conv(v)
     try:
         yield
     finally:
-        for k, old in saved.items():
-            os.environ.pop(k, None) if old is None else os.environ.__setitem__(k, old)
-
-
-async def _home(request):
-    return PlainTextResponse("home")
-
-
-def _gated_app():
-    routes = [Route("/", _home), Route("/health", _home), Route("/mcp/x", _home),
-              Route("/upload", _home, methods=["POST"]), *a.webapp_login_routes()]
-    return a.WebappSessionMiddleware(Starlette(routes=routes))
+        for key, old in saved.items():
+            cfg.d[key] = old
 
 
 async def _req(app, method, path, query="", headers=(), form=None):
@@ -93,13 +108,19 @@ HTML = ("accept", "text/html,application/xhtml+xml")
 API = ("accept", "*/*")
 
 
+async def _home(request):
+    return PlainTextResponse("home")
+
+
+def _gated_app():
+    routes = [Route("/", _home), Route("/health", _home), Route("/mcp/x", _home),
+              Route("/upload", _home, methods=["POST"]), *a.webapp_login_routes()]
+    return a.WebappSessionMiddleware(Starlette(routes=routes))
+
+
 class SessionHelperTests(unittest.TestCase):
     def setUp(self):
-        self._e = env(GENOSCOPE_AS_SIGNING_KEY=_KEY_PEM, GENOSCOPE_AS_TOKEN_TTL="3600")
-        self._e.__enter__()
-
-    def tearDown(self):
-        self._e.__exit__(None, None, None)
+        mcp_oauth.configure(_Cfg(), service_name="test-mcp", session_cookie=COOKIE)
 
     def test_session_round_trip(self):
         self.assertEqual(a.verify_session(a.make_session("owner")), "owner")
@@ -122,17 +143,9 @@ class SessionHelperTests(unittest.TestCase):
 
 class GateTests(unittest.TestCase):
     def setUp(self):
-        self._e = env(GENOSCOPE_AS_SIGNING_KEY=_KEY_PEM, GENOSCOPE_AS_TOKEN_TTL="3600",
-                      GENOSCOPE_AS_USERNAME=USERNAME,
-                      GENOSCOPE_AS_PASSWORD_HASH=a.hash_password(PASSWORD),
-                      GENOSCOPE_ALLOWED_SUBJECTS=USERNAME,
-                      GENOSCOPE_OAUTH_ISSUER="https://genome.example",
-                      GENOSCOPE_OAUTH_RESOURCE="https://genome.example/mcp")
-        self._e.__enter__()
+        self.cfg = _Cfg(as_password_hash=a.hash_password(PASSWORD))
+        mcp_oauth.configure(self.cfg, service_name="test-mcp", session_cookie=COOKIE)
         self.app = _gated_app()
-
-    def tearDown(self):
-        self._e.__exit__(None, None, None)
 
     def test_bypass_when_not_required(self):
         with env(GENOSCOPE_REQUIRE_AUTH="0"):
@@ -140,63 +153,57 @@ class GateTests(unittest.TestCase):
         self.assertEqual((s, b), (200, b"home"))
 
     def test_unauth_browser_redirects_to_login(self):
-        with env(GENOSCOPE_REQUIRE_AUTH="1"):
-            s, h, _ = run(_req(self.app, "GET", "/", headers=[HTML]))
+        s, h, _ = run(_req(self.app, "GET", "/", headers=[HTML]))
         self.assertEqual(s, 302)
         self.assertEqual(_hdr(h, "location"), "/login?next=/")
 
     def test_unauth_api_gets_401(self):
-        with env(GENOSCOPE_REQUIRE_AUTH="1"):
-            s, _, b = run(_req(self.app, "GET", "/", headers=[API]))
+        s, _, b = run(_req(self.app, "GET", "/", headers=[API]))
         self.assertEqual(s, 401)
         self.assertEqual(json.loads(b)["error_type"], "unauthorized")
 
     def test_session_cookie_opens_the_gate(self):
         cookie = a.make_session(USERNAME)
-        with env(GENOSCOPE_REQUIRE_AUTH="1"):
-            s, _, b = run(_req(self.app, "GET", "/",
-                               headers=[HTML, ("cookie", f"{a.SESSION_COOKIE}={cookie}")]))
+        s, _, b = run(_req(self.app, "GET", "/",
+                           headers=[HTML, ("cookie", f"{COOKIE}={cookie}")]))
         self.assertEqual((s, b), (200, b"home"))
 
     def test_bearer_token_opens_the_gate(self):
         real, rs.build_verifier = rs.build_verifier, lambda: _StubVerifier()
         try:
-            with env(GENOSCOPE_REQUIRE_AUTH="1"):
-                s, _, _ = run(_req(self.app, "POST", "/upload",
-                                   headers=[("authorization", "Bearer goodtoken")], form={}))
+            s, _, _ = run(_req(self.app, "POST", "/upload",
+                               headers=[("authorization", "Bearer goodtoken")], form={}))
         finally:
             rs.build_verifier = real
         self.assertEqual(s, 200)
 
     def test_public_paths_pass_through(self):
-        with env(GENOSCOPE_REQUIRE_AUTH="1"):
-            for path in ("/health", "/login", "/.well-known/jwks.json", "/mcp/x"):
-                s, _, _ = run(_req(self.app, "GET", path, headers=[API]))
-                self.assertNotIn(s, (302, 401), path)   # not challenged by this gate
+        for path in ("/health", "/login", "/.well-known/jwks.json", "/mcp/x"):
+            s, _, _ = run(_req(self.app, "GET", path, headers=[API]))
+            self.assertNotIn(s, (302, 401), path)   # not challenged by this gate
 
     def test_login_flow_issues_cookie_that_opens_gate(self):
-        with env(GENOSCOPE_REQUIRE_AUTH="1"):
-            bad = run(_req(self.app, "POST", "/login",
-                           form={"username": USERNAME, "password": "wrong", "next": "/"}))
-            self.assertEqual(bad[0], 401)
-            ok = run(_req(self.app, "POST", "/login",
-                          form={"username": USERNAME, "password": PASSWORD, "next": "/upload"}))
-            self.assertEqual(ok[0], 302)
-            self.assertEqual(_hdr(ok[1], "location"), "/upload")
-            setc = _hdr(ok[1], "set-cookie")
-            self.assertIn(a.SESSION_COOKIE, setc)
-            self.assertIn("HttpOnly", setc)
-            cookie = setc.split(";")[0].split("=", 1)[1]
-            # the issued cookie now opens the gate
-            s, _, b = run(_req(self.app, "GET", "/",
-                               headers=[HTML, ("cookie", f"{a.SESSION_COOKIE}={cookie}")]))
-            self.assertEqual((s, b), (200, b"home"))
+        bad = run(_req(self.app, "POST", "/login",
+                       form={"username": USERNAME, "password": "wrong", "next": "/"}))
+        self.assertEqual(bad[0], 401)
+        ok = run(_req(self.app, "POST", "/login",
+                      form={"username": USERNAME, "password": PASSWORD, "next": "/upload"}))
+        self.assertEqual(ok[0], 302)
+        self.assertEqual(_hdr(ok[1], "location"), "/upload")
+        setc = _hdr(ok[1], "set-cookie")
+        self.assertIn(COOKIE, setc)
+        self.assertIn("HttpOnly", setc)
+        cookie = setc.split(";")[0].split("=", 1)[1]
+        # the issued cookie now opens the gate
+        s, _, b = run(_req(self.app, "GET", "/",
+                           headers=[HTML, ("cookie", f"{COOKIE}={cookie}")]))
+        self.assertEqual((s, b), (200, b"home"))
 
     def test_logout_clears_cookie(self):
         s, h, _ = run(_req(self.app, "GET", "/logout"))
         self.assertEqual(s, 302)
         self.assertEqual(_hdr(h, "location"), "/login")
-        self.assertIn(a.SESSION_COOKIE, _hdr(h, "set-cookie"))
+        self.assertIn(COOKIE, _hdr(h, "set-cookie"))
 
 
 class _StubVerifier:

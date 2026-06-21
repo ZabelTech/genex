@@ -1,8 +1,9 @@
-"""Tests for the minimal self-hosted OAuth AS (self-hosted-oauth-as.spec.md).
+"""Tests for the shared minimal self-hosted OAuth AS (mcp_oauth.auth_server).
 
 Hermetic: a local RSA key signs/verifies in-process; the CIMD `client_id` fetch is
 monkeypatched (no network); RFC 7636's PKCE test vectors drive the code exchange. One
-test per acceptance criterion (1-12).
+test per acceptance criterion (1-12). Config is injected via mcp_oauth.configure() with a
+mutable test provider instead of GENOSCOPE_AS_* env.
 
     python -m unittest tests.test_auth_server
 """
@@ -11,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import time
 import unittest
 from contextlib import contextmanager
@@ -23,9 +23,9 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from jwt.algorithms import RSAAlgorithm
 from starlette.applications import Starlette
 
-from mcp_server import auth as rs
-from mcp_server import auth_server as a
-from mcp_server import config
+import mcp_oauth
+import mcp_oauth.auth_server as a
+import mcp_oauth.resource_server as rs
 
 ISS = "https://genome.example"
 RESOURCE = "https://genome.example/mcp"
@@ -48,16 +48,41 @@ def run(coro):
     return asyncio.run(coro)
 
 
+class _Cfg:
+    """Mutable in-memory ConfigProvider for tests (every accessor reads its live value)."""
+
+    def __init__(self, **over):
+        self.d = {"require_auth": True, "oauth_issuer": ISS,
+                  "oauth_jwks_url": "http://jwks.invalid", "oauth_resource_url": RESOURCE,
+                  "allowed_subjects": {USERNAME}, "as_enabled": True,
+                  "as_username": USERNAME, "as_password_hash": None,
+                  "as_signing_key": _KEY_PEM, "as_token_ttl": 3600,
+                  "as_client_id_allowlist": {"claude.ai"}}
+        self.d.update(over)
+
+    def __getattr__(self, name):
+        if name in self.__dict__.get("d", {}):
+            return lambda: self.d[name]
+        raise AttributeError(name)
+
+
 @contextmanager
 def env(**kw):
-    saved = {k: os.environ.get(k) for k in kw}
+    """Compatibility shim retained for tests that toggle settings mid-flight: maps the old
+    env names onto the active test provider's dict."""
+    _MAP = {"GENOSCOPE_AS_ENABLED": ("as_enabled", lambda v: v == "1"),
+            "GENOSCOPE_REQUIRE_AUTH": ("require_auth", lambda v: v == "1")}
+    cfg = mcp_oauth.config.provider()
+    saved = {}
     for k, v in kw.items():
-        os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        key, conv = _MAP[k]
+        saved[key] = cfg.d[key]
+        cfg.d[key] = conv(v) if v is not None else (False if key == "as_enabled" else True)
     try:
         yield
     finally:
-        for k, old in saved.items():
-            os.environ.pop(k, None) if old is None else os.environ.__setitem__(k, old)
+        for key, old in saved.items():
+            cfg.d[key] = old
 
 
 async def _request(app, method, path, query="", form=None, headers=()):
@@ -86,14 +111,8 @@ async def _request(app, method, path, query="", form=None, headers=()):
 
 class AuthServerTests(unittest.TestCase):
     def setUp(self):
-        self._env = env(GENOSCOPE_AS_ENABLED="1", GENOSCOPE_AS_USERNAME=USERNAME,
-                        GENOSCOPE_AS_PASSWORD_HASH=a.hash_password(PASSWORD),
-                        GENOSCOPE_AS_SIGNING_KEY=_KEY_PEM,
-                        GENOSCOPE_AS_CLIENT_ID_ALLOWLIST="claude.ai",
-                        GENOSCOPE_AS_TOKEN_TTL="3600",
-                        GENOSCOPE_OAUTH_ISSUER=ISS, GENOSCOPE_OAUTH_RESOURCE=RESOURCE,
-                        GENOSCOPE_ALLOWED_SUBJECTS=USERNAME)
-        self._env.__enter__()
+        self.cfg = _Cfg(as_password_hash=a.hash_password(PASSWORD))
+        mcp_oauth.configure(self.cfg, service_name="test-mcp", session_cookie="test_session")
         self.app = Starlette(routes=a.auth_server_routes())
         self._real_fetch = a._fetch_json
         a._fetch_json = lambda url: dict(CIMD_DOC)   # no network
@@ -101,7 +120,6 @@ class AuthServerTests(unittest.TestCase):
 
     def tearDown(self):
         a._fetch_json = self._real_fetch
-        self._env.__exit__(None, None, None)
 
     # helpers ----------------------------------------------------------------
     def _authorize(self, **over):
@@ -267,14 +285,13 @@ class AuthServerTests(unittest.TestCase):
             await send({"type": "http.response.start", "status": 200, "headers": []})
             await send({"type": "http.response.body", "body": b"ok"})
 
-        with env(GENOSCOPE_REQUIRE_AUTH="1"):
-            s, _, _ = run(_request(rs.RequireAuthMiddleware(inner), "POST", "/mcp",
-                                   headers=[("authorization", f"Bearer {token}")]))
+        s, _, _ = run(_request(rs.RequireAuthMiddleware(inner), "POST", "/mcp",
+                               headers=[("authorization", f"Bearer {token}")]))
         return s
 
     # criterion 11 -----------------------------------------------------------
     def test_survives_restart(self):
-        # the key + kid come from the env secret, so they're stable (a "restart" =
+        # the key + kid come from the injected secret, so they're stable (a "restart" =
         # re-reading config), and a token issued "before" verifies "after".
         jwk1, kid1 = a._public_jwk_and_kid()
         tok = a._mint_access_token(USERNAME, RESOURCE)
