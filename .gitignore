@@ -19,6 +19,11 @@ uploads/
 .venv/
 __pycache__/
 
+# Build artifacts from packaging mcp_oauth (pyproject.toml) for cross-repo installs
+build/
+dist/
+*.egg-info/
+
 # Local secrets (NCBI_API_KEY etc.)
 .env
 

@@ -1,10 +1,10 @@
-"""Tests for the MCP OAuth gate (public-mcp-auth.spec.md).
+"""Tests for the shared MCP OAuth resource-server gate (mcp_oauth.resource_server).
 
-Hermetic: a local RSA keypair mints/verifies RS256 JWTs in-process (no IdP, no
-network — the JWKS signing-key lookup is monkeypatched). Covers config.require_auth()
-fail-closed semantics, JWT validation, the conditional middleware (bypass / 401 / 403 /
-200 / 500-misconfigured), and the protected-resource-metadata route. Stdlib + the deps
-already required by the server (jwt, cryptography, starlette).
+Hermetic: a local RSA keypair mints/verifies RS256 JWTs in-process (no IdP, no network —
+the JWKS signing-key lookup is monkeypatched). Covers JWT validation, the conditional
+middleware (bypass / 401 / 403 / 200 / 500-misconfigured), and the protected-resource-
+metadata route. Config is injected via mcp_oauth.configure() with a mutable test provider
+(the genoscope-side env mapping is covered separately in test_auth_wiring.py).
 
     python -m unittest tests.test_auth
 """
@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import time
 import unittest
 from contextlib import contextmanager
@@ -23,10 +22,10 @@ import jwt
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
-import mcp_server.auth as auth
-from mcp_server import config
-from mcp_server.auth import (JwksTokenVerifier, RequireAuthMiddleware,
-                             protected_resource_routes)
+import mcp_oauth
+import mcp_oauth.resource_server as auth
+from mcp_oauth.resource_server import (JwksTokenVerifier, RequireAuthMiddleware,
+                                       protected_resource_routes)
 
 ISS = "https://idp.example"
 AUD = "https://rs.example/mcp"
@@ -54,16 +53,30 @@ def mint(sub="user-1", aud=AUD, iss=ISS, exp_delta=3600, key=PRIV_PEM, **extra):
     return jwt.encode(claims, key, algorithm="RS256")
 
 
+class _Cfg:
+    """A mutable in-memory ConfigProvider for tests: every accessor reads its live value
+    from `d`, so a test can flip require_auth/allowed_subjects mid-flight the way the old
+    env-context tests flipped GENOSCOPE_* vars."""
+
+    def __init__(self, **over):
+        self.d = {"require_auth": True, "oauth_issuer": ISS,
+                  "oauth_jwks_url": "http://jwks.invalid", "oauth_resource_url": AUD,
+                  "allowed_subjects": {"abc", "def"}, "as_enabled": False,
+                  "as_username": None, "as_password_hash": None, "as_signing_key": None,
+                  "as_token_ttl": 28800, "as_client_id_allowlist": set()}
+        self.d.update(over)
+
+    def __getattr__(self, name):
+        if name in self.__dict__.get("d", {}):
+            return lambda: self.d[name]
+        raise AttributeError(name)
+
+
 @contextmanager
-def env(**kw):
-    saved = {k: os.environ.get(k) for k in kw}
-    for k, v in kw.items():
-        os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
-    try:
-        yield
-    finally:
-        for k, old in saved.items():
-            os.environ.pop(k, None) if old is None else os.environ.__setitem__(k, old)
+def configured(**over):
+    cfg = _Cfg(**over)
+    mcp_oauth.configure(cfg, service_name="test-mcp", session_cookie="test_session")
+    yield cfg
 
 
 def _verifier():
@@ -102,24 +115,6 @@ class _Inner:
         await send({"type": "http.response.body", "body": b"ok"})
 
 
-# ── config.require_auth(): fail-closed (acceptance criterion: default require) ──
-class RequireAuthFlagTests(unittest.TestCase):
-    def test_unset_requires_auth(self):
-        with env(GENOSCOPE_REQUIRE_AUTH=None):
-            self.assertTrue(config.require_auth())
-
-    def test_non_falsey_requires_auth(self):
-        # empty, truthy, and garbage all stay fail-closed (only explicit falsey bypasses)
-        for v in ("", "1", "true", "yes", "on", "garbage"):
-            with env(GENOSCOPE_REQUIRE_AUTH=v):
-                self.assertTrue(config.require_auth(), repr(v))
-
-    def test_explicit_falsey_bypasses(self):
-        for v in ("0", "false", "no", "off", "FALSE", "  Off  "):
-            with env(GENOSCOPE_REQUIRE_AUTH=v):
-                self.assertFalse(config.require_auth(), repr(v))
-
-
 # ── JWT verification (signature / iss / aud / exp / sub) ──
 class TokenVerifierTests(unittest.TestCase):
     def test_valid_token(self):
@@ -150,56 +145,50 @@ class TokenVerifierTests(unittest.TestCase):
 # ── conditional middleware ──
 class MiddlewareTests(unittest.TestCase):
     def setUp(self):
+        self._cm = configured(allowed_subjects={"abc", "def"})
+        self.cfg = self._cm.__enter__()
         self._real_build = auth.build_verifier
         auth.build_verifier = _verifier         # avoid the live JWKS path
-        self._env = env(GENOSCOPE_OAUTH_ISSUER=ISS, GENOSCOPE_OAUTH_RESOURCE=AUD,
-                        GENOSCOPE_OAUTH_JWKS_URL="http://jwks.invalid",
-                        GENOSCOPE_ALLOWED_SUBJECTS="abc, def")
-        self._env.__enter__()
 
     def tearDown(self):
-        self._env.__exit__(None, None, None)
         auth.build_verifier = self._real_build
+        self._cm.__exit__(None, None, None)
 
     def test_bypass_when_not_required(self):
         inner = _Inner()
-        with env(GENOSCOPE_REQUIRE_AUTH="0"):
-            status, _, _ = run(_asgi(RequireAuthMiddleware(inner)))   # no token
+        self.cfg.d["require_auth"] = False                 # no token
+        status, _, _ = run(_asgi(RequireAuthMiddleware(inner)))
         self.assertTrue(inner.called)
         self.assertEqual(status, 200)
 
     def test_401_without_token(self):
         inner = _Inner()
-        with env(GENOSCOPE_REQUIRE_AUTH="1"):
-            status, headers, _ = run(_asgi(RequireAuthMiddleware(inner)))
+        status, headers, _ = run(_asgi(RequireAuthMiddleware(inner)))
         self.assertFalse(inner.called)
         self.assertEqual(status, 401)
         self.assertIn(b"resource_metadata", headers[b"www-authenticate"])
 
     def test_401_invalid_token(self):
         inner = _Inner()
-        with env(GENOSCOPE_REQUIRE_AUTH="1"):
-            status, headers, _ = run(_asgi(RequireAuthMiddleware(inner),
-                                           headers=[("authorization", "Bearer nonsense")]))
+        status, headers, _ = run(_asgi(RequireAuthMiddleware(inner),
+                                       headers=[("authorization", "Bearer nonsense")]))
         self.assertFalse(inner.called)
         self.assertEqual(status, 401)
         self.assertIn(b'error="invalid_token"', headers[b"www-authenticate"])
 
     def test_200_valid_token_allowed_subject(self):
         inner = _Inner()
-        with env(GENOSCOPE_REQUIRE_AUTH="1"):
-            tok = mint(sub="abc")
-            status, _, _ = run(_asgi(RequireAuthMiddleware(inner),
-                                     headers=[("authorization", f"Bearer {tok}")]))
+        tok = mint(sub="abc")
+        status, _, _ = run(_asgi(RequireAuthMiddleware(inner),
+                                 headers=[("authorization", f"Bearer {tok}")]))
         self.assertTrue(inner.called)
         self.assertEqual(status, 200)
 
     def test_403_authenticated_but_not_allowed(self):
         inner = _Inner()
-        with env(GENOSCOPE_REQUIRE_AUTH="1"):
-            tok = mint(sub="intruder")               # valid token, not in allowlist
-            status, _, body = run(_asgi(RequireAuthMiddleware(inner),
-                                        headers=[("authorization", f"Bearer {tok}")]))
+        tok = mint(sub="intruder")               # valid token, not in allowlist
+        status, _, body = run(_asgi(RequireAuthMiddleware(inner),
+                                    headers=[("authorization", f"Bearer {tok}")]))
         self.assertFalse(inner.called)
         self.assertEqual(status, 403)
         self.assertEqual(json.loads(body)["error_type"], "forbidden")
@@ -207,10 +196,10 @@ class MiddlewareTests(unittest.TestCase):
     def test_403_when_allowlist_empty(self):
         # a valid token is still not authorization when nobody is allowlisted
         inner = _Inner()
-        with env(GENOSCOPE_REQUIRE_AUTH="1", GENOSCOPE_ALLOWED_SUBJECTS=""):
-            tok = mint(sub="abc")
-            status, _, _ = run(_asgi(RequireAuthMiddleware(inner),
-                                     headers=[("authorization", f"Bearer {tok}")]))
+        self.cfg.d["allowed_subjects"] = set()
+        tok = mint(sub="abc")
+        status, _, _ = run(_asgi(RequireAuthMiddleware(inner),
+                                 headers=[("authorization", f"Bearer {tok}")]))
         self.assertFalse(inner.called)
         self.assertEqual(status, 403)
 
@@ -219,9 +208,8 @@ class MiddlewareTests(unittest.TestCase):
         inner = _Inner()
         auth.build_verifier = lambda: None
         try:
-            with env(GENOSCOPE_REQUIRE_AUTH="1"):
-                status, _, body = run(_asgi(RequireAuthMiddleware(inner),
-                                            headers=[("authorization", "Bearer x")]))
+            status, _, body = run(_asgi(RequireAuthMiddleware(inner),
+                                        headers=[("authorization", "Bearer x")]))
         finally:
             auth.build_verifier = _verifier
         self.assertFalse(inner.called)
@@ -235,9 +223,8 @@ class MiddlewareTests(unittest.TestCase):
         async def inner(scope, receive, send):
             seen.append(scope["type"])
 
-        with env(GENOSCOPE_REQUIRE_AUTH="1"):
-            run(RequireAuthMiddleware(inner)({"type": "lifespan"},
-                                             lambda: None, lambda m: None))
+        run(RequireAuthMiddleware(inner)({"type": "lifespan"},
+                                         lambda: None, lambda m: None))
         self.assertEqual(seen, ["lifespan"])
 
 
@@ -245,7 +232,7 @@ class MiddlewareTests(unittest.TestCase):
 class ProtectedResourceMetadataTests(unittest.TestCase):
     def test_metadata_served_and_points_at_as(self):
         from starlette.applications import Starlette
-        with env(GENOSCOPE_OAUTH_ISSUER=ISS, GENOSCOPE_OAUTH_RESOURCE=AUD):
+        with configured(oauth_issuer=ISS, oauth_resource_url=AUD):
             routes = protected_resource_routes()
             app = Starlette(routes=routes)
             from mcp.server.auth.routes import build_resource_metadata_url
@@ -257,7 +244,7 @@ class ProtectedResourceMetadataTests(unittest.TestCase):
         self.assertIn(ISS, json.dumps(json.loads(body)))
 
     def test_no_routes_when_unconfigured(self):
-        with env(GENOSCOPE_OAUTH_ISSUER=None, GENOSCOPE_OAUTH_RESOURCE=None):
+        with configured(oauth_issuer=None, oauth_resource_url=None):
             self.assertEqual(protected_resource_routes(), [])
 
 
