@@ -6,7 +6,8 @@ FROM python:3.12-slim
 
 # Annotation toolchain (bcftools/samtools, tabix provides bgzip+tabix) + curl/ca-certs
 # for the literature pipeline's NCBI calls + gosu to drop privileges past the
-# root-owned volume mount. awk/gzip/tar are already in the slim base.
+# root-owned volume mount + git so pip can install mcp-oauth from its public repo
+# (requirements.txt). awk/gzip/tar are already in the slim base.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         bcftools \
         samtools \
@@ -14,6 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         curl \
         ca-certificates \
         gosu \
+        git \
         rsync \
     && rm -rf /var/lib/apt/lists/*
 
