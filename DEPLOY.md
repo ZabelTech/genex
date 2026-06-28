@@ -45,6 +45,13 @@ fly secrets set GENOSCOPE_ALLOWED_SUBJECTS=<you>     # = GENOSCOPE_AS_USERNAME
 fly secrets set NCBI_EMAIL=<email> NCBI_API_KEY=<key>
 ```
 
+The OAuth gate + self-hosted AS are backed by the shared `mcp_oauth` package (extracted
+from this repo). Refresh tokens are **on in prod** via `GENOSCOPE_AS_REFRESH_ENABLED = "1"`
+in `fly.toml`'s `[env]`: the access token is short-lived (1h) and the client renews it
+silently with a 30-day refresh token instead of re-running the browser login. The source
+default is off, so local runs and the hermetic tests are unaffected. Tune with
+`GENOSCOPE_AS_ACCESS_TTL` (default 3600s) and `GENOSCOPE_AS_REFRESH_TTL` (default 30d).
+
 ## 3. Seed the volume (one-time, ~29 GB)
 
 The volume is empty after creation. Push the pre-built local `ref/` plus the
@@ -127,6 +134,21 @@ unbounded earlier version OOM-killed the 8 GB host at whole-genome scale.
 
 Add `https://<app>.fly.dev/mcp` as a connector — Claude Code first, then
 claude.ai web, ChatGPT (Developer Mode), Gemini CLI.
+
+## Auto-deploy (CI → Fly)
+
+Pushes to `main` deploy automatically: `.github/workflows/deploy.yml` runs
+`flyctl deploy --remote-only` after the **tests** workflow passes on `main` (gated on
+`workflow_run`, so a red suite blocks the deploy). One-time setup — add a deploy-scoped
+Fly token as the `FLY_API_TOKEN` repo secret:
+
+```sh
+fly tokens create deploy -x 999999h --app genoscope-rz | \
+  gh secret set FLY_API_TOKEN --repo ZabelTech/genex
+```
+
+The manual `fly deploy` steps above still work for the one-time volume seeding the
+auto-deploy assumes already exists.
 
 ## Notes
 

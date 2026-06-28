@@ -1,0 +1,32 @@
+name: Deploy
+
+# Autodeploy to Fly.io after the tests workflow passes on main. Gating on workflow_run
+# (rather than a bare push trigger) means a red suite blocks the deploy. The branches
+# filter keeps this to main only — tests also runs on PRs/other branches, which must never
+# ship. FLY_API_TOKEN is a deploy-scoped token (fly tokens create deploy) stored as a repo
+# secret.
+on:
+  workflow_run:
+    workflows: ["tests"]
+    types: [completed]
+    branches: [main]
+
+jobs:
+  deploy:
+    # Only when the upstream tests run actually succeeded.
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: deploy-fly
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+
+      - name: Deploy
+        run: flyctl deploy --remote-only
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}

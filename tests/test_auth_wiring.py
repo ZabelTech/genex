@@ -103,5 +103,47 @@ class WiringTests(unittest.TestCase):
             self.assertEqual(mcp_auth.protected_resource_routes(), [])
 
 
+# ── refresh tokens map through the genoscope env (the GENOSCOPE_AS_* knobs) ──
+class RefreshWiringTests(unittest.TestCase):
+    def setUp(self):
+        _reconfigure()
+
+    def test_refresh_accessors_map_genoscope_env(self):
+        with env(GENOSCOPE_AS_REFRESH_ENABLED="1", GENOSCOPE_AS_REFRESH_ROTATION="0",
+                 GENOSCOPE_AS_ACCESS_TTL="1800", GENOSCOPE_AS_REFRESH_TTL="86400"):
+            p = mcp_oauth.config.provider()
+            self.assertTrue(p.as_refresh_enabled())
+            self.assertFalse(p.as_refresh_rotation())
+            self.assertEqual(p.as_access_ttl(), 1800)
+            self.assertEqual(p.as_refresh_ttl(), 86_400)
+
+    def test_refresh_defaults_off_and_access_ttl_footgun_guard(self):
+        # When refresh is ON, the access TTL must NOT inherit a long as_token_ttl (it falls
+        # to 3600); when OFF it does. This is the guard that keeps access tokens short.
+        with env(GENOSCOPE_AS_REFRESH_ENABLED=None, GENOSCOPE_AS_ACCESS_TTL=None,
+                 GENOSCOPE_AS_REFRESH_TTL=None, GENOSCOPE_AS_TOKEN_TTL="604800"):
+            self.assertFalse(config.as_refresh_enabled())
+            self.assertEqual(config.as_refresh_ttl(), 2_592_000)
+            self.assertEqual(config.as_access_ttl(), 604_800)   # refresh off → inherits
+        with env(GENOSCOPE_AS_REFRESH_ENABLED="1", GENOSCOPE_AS_ACCESS_TTL=None,
+                 GENOSCOPE_AS_TOKEN_TTL="604800"):
+            self.assertEqual(config.as_access_ttl(), 3600)       # refresh on → short, guarded
+
+    def test_advertised_grant_types_include_refresh_when_enabled(self):
+        # The AS metadata must advertise refresh_token once enabled, or clients won't try to
+        # renew — the genoscope-visible behaviour change end to end.
+        import asyncio
+        import json
+
+        from mcp_oauth import auth_server as asrv
+        with env(GENOSCOPE_AS_ENABLED="1", GENOSCOPE_AS_REFRESH_ENABLED="1",
+                 GENOSCOPE_OAUTH_ISSUER="https://genoscope.example"):
+            class _Req:
+                query_params: dict = {}
+            resp = asyncio.run(asrv.authorization_server_metadata(_Req()))
+            meta = json.loads(resp.body)
+            self.assertIn("refresh_token", meta["grant_types_supported"])
+
+
 if __name__ == "__main__":
     unittest.main()

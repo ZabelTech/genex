@@ -175,13 +175,51 @@ def as_signing_key() -> str | None:
 
 
 def as_token_ttl() -> int:
-    """Access-token lifetime in seconds (default 8 h; no refresh tokens).
-    $GENOSCOPE_AS_TOKEN_TTL."""
+    """Webapp session-cookie lifetime in seconds (default 8 h). Also the access-token
+    fallback TTL when refresh is OFF; when refresh is ON, the access token uses
+    as_access_ttl() instead. $GENOSCOPE_AS_TOKEN_TTL."""
     v = os.environ.get("GENOSCOPE_AS_TOKEN_TTL")
     try:
         return int(v) if v else 28_800
     except ValueError:
         return 28_800
+
+
+def as_refresh_enabled() -> bool:
+    """Whether the AS issues refresh tokens so clients renew without re-login (default off).
+    $GENOSCOPE_AS_REFRESH_ENABLED."""
+    return (os.environ.get("GENOSCOPE_AS_REFRESH_ENABLED") or "").strip().lower() in {
+        "1", "true", "yes", "on"}
+
+
+def as_refresh_rotation() -> bool:
+    """Rotate refresh tokens with reuse detection (True) vs a static non-rotating token
+    (False, default). The package implements only the static path for now.
+    $GENOSCOPE_AS_REFRESH_ROTATION."""
+    return (os.environ.get("GENOSCOPE_AS_REFRESH_ROTATION") or "").strip().lower() in {
+        "1", "true", "yes", "on"}
+
+
+def as_access_ttl() -> int:
+    """Access-token lifetime in seconds when refresh is ON. Mirrors the package default:
+    an explicit $GENOSCOPE_AS_ACCESS_TTL wins; else 3600 (so it never inherits a long
+    as_token_ttl) when refresh is on, else as_token_ttl()."""
+    v = os.environ.get("GENOSCOPE_AS_ACCESS_TTL")
+    if v:
+        try:
+            return int(v)
+        except ValueError:
+            pass
+    return 3600 if as_refresh_enabled() else as_token_ttl()
+
+
+def as_refresh_ttl() -> int:
+    """Refresh-token lifetime in seconds (default 30 d). $GENOSCOPE_AS_REFRESH_TTL."""
+    v = os.environ.get("GENOSCOPE_AS_REFRESH_TTL")
+    try:
+        return int(v) if v else 2_592_000
+    except ValueError:
+        return 2_592_000
 
 
 def mcp_allowed_hosts() -> list[str]:

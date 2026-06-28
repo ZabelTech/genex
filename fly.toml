@@ -7,6 +7,12 @@ primary_region = "fra"
 [build]
   dockerfile = "Dockerfile"
 
+[env]
+  # Issue refresh tokens so the Claude client renews silently instead of re-running the
+  # full browser login each time the access token lapses. Access token is short (1h,
+  # as_access_ttl default); the refresh token lasts 30d (as_refresh_ttl), static/non-rotating.
+  GENOSCOPE_AS_REFRESH_ENABLED = "1"
+
 [http_service]
   internal_port = 8080
   force_https = true
