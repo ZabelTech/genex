@@ -13,6 +13,7 @@ cache is an offline operator task.
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import sqlite3
@@ -838,7 +839,8 @@ def index(request: Request):
 @app.get("/health")
 def health():
     # Report readiness for the build the prepared reference targets (GRCh37/chr).
-    return {"ok": True, "dbsnp_ready": dbsnp_ready("GRCh37", "chr")}
+    return {"ok": True, "commit": os.environ.get("GIT_COMMIT_SHA", "unknown"),
+            "dbsnp_ready": dbsnp_ready("GRCh37", "chr")}
 
 
 def _clean_demographics(name: str | None, sex: str | None,

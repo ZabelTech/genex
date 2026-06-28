@@ -31,6 +31,10 @@ RUN pip install --no-cache-dir -r requirements.txt
 # the data lives on the volume, secrets come from `fly secrets`.
 COPY . .
 
+# Build-time git commit SHA, surfaced by /health (the container has no .git).
+ARG GIT_COMMIT_SHA=unknown
+ENV GIT_COMMIT_SHA=$GIT_COMMIT_SHA
+
 # Run as non-root (spec §4). The volume mounts root-owned at runtime, so the
 # entrypoint creates/chowns the writable dirs and execs uvicorn via gosu.
 RUN useradd --system --create-home --shell /usr/sbin/nologin appuser
