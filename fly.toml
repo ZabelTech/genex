@@ -16,12 +16,19 @@ primary_region = "fra"
 [http_service]
   internal_port = 8080
   force_https = true
-  # Single machine, no scale-to-zero: FastMCP's session manager and the webapp's
-  # in-memory _jobs registry are per-process, and a scale-down mid-annotation would
-  # kill a running multi-hour job (spec §3).
-  auto_stop_machines = false
-  auto_start_machines = false
-  min_machines_running = 1
+  # Single machine, scale-to-zero when idle: the performance-4x box costs ~$120/month
+  # always-on, and after the initial annotation the app only serves sporadic MCP/web
+  # requests. The proxy wakes the machine on the next request (a few seconds' delay).
+  #
+  # CAVEAT: FastMCP's session manager and the webapp's in-memory _jobs registry are
+  # per-process, and the proxy stops the machine once no requests arrive, even while a
+  # multi-hour annotation runs in the background (spec §3). Before a new upload, keep
+  # the machine awake until the job finishes:
+  #   fly machine update <id> -a genoscope-rz --autostop=off
+  # and set it back with --autostop=stop afterwards.
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
 
   # /health is the only unauthenticated, side-effect-free route (spec §1).
   [[http_service.checks]]
