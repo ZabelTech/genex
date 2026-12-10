@@ -160,3 +160,19 @@ escalations that change what the owner gets; the orchestrator settles them here.
   internally comparable but sit about 0.2 points off the rest of the study. Any figure
   quoted from them says so, and D7's genome-wide build re-measures everything on one
   pool, after which the study's numbers are superseded rather than reconciled.
+- **D26. D21's floor is chosen from the measured grid, not from a continuous curve.** The
+  clustered-dropout experiment measures a fixed set of usable fractions, which the spec
+  states explicitly (for example 1.00, 0.95, 0.90, 0.85, 0.80, 0.75, 0.70); the shipped
+  floor is the lowest of those measured points at which top-1 accuracy among placed
+  genomes, under the worse of the two dropout schemes, stays within one percentage point
+  of the no-dropout figure. No interpolation. If no measured point satisfies the
+  tolerance, the floor stays at its provisional 0.80 and the caveat says the experiment
+  did not support a value. Both dropout schemes are reported, under the shipped calling
+  rule, and the existing random-dropout block is kept as it is rather than redefined.
+- **D27. D23 removes the two-candidate machinery from the shipped code, not just from
+  the recommendation.** The partition is frozen, so the builder has one partition, the
+  label table has thirteen rows, and there is no `refined14_ea` candidate, no selection
+  subcommand and no union-of-two-partitions handling anywhere in the shipped path.
+  Re-opening the question later means a new measurement and a new decision, which is
+  cheaper than carrying a mechanism nobody uses. D22's two-figure rule survives only as
+  the written bar that any future candidate must clear.
