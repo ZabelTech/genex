@@ -19,13 +19,15 @@ from contextlib import closing
 from dataclasses import dataclass, field
 from decimal import ROUND_HALF_UP, Decimal
 
-from . import config, usage
+from . import config, frequencies, usage
 from .app import mcp
 from .errors import GenoscopeError, NotFound
 from .schemas import (AncestryOut, AncestrySummary, AnnotationSummary, Article, BaseRate,
                       CallQuality, CallQualityStats, Capped, CoverageSummary, DiscoverOut,
-                      ErrorOut, Evidence, Finding, FindingsOut, GenomeSummaryOut, Insight,
-                      LiteratureOut, PrsHeadline, PrsOut, PrsValidation, Rarity, RiskFactor, SexCheck, SnpediaCounts,
+                      ErrorOut, Evidence, Finding, FindingsOut, FrequencyBands,
+                      FrequencyOut, FrequencyPopulation, FrequencySummary,
+                      GenomeSummaryOut, Insight, LiteratureOut, PrsHeadline, PrsOut,
+                      PrsValidation, Rarity, RiskFactor, SexCheck, SnpediaCounts,
                       SummarySubject, VariantCounts, VariantOut, VariantsOut)
 
 _log = logging.getLogger("genoscope.tools")
@@ -171,7 +173,9 @@ async def query_variant(rsid: str | None = None, chrom: str | None = None,
     `status` says which case it is, with `region_mean_dp`: `homozygous_reference` (read
     and matches the reference) or `no_coverage` (not reliably read; never report this
     as "you don't carry it"). Otherwise a miss is a not_found error, which is not proof
-    of absence either.
+    of absence either. Each record carries `frequency`: 1000 Genomes allele frequency
+    overall and by superpopulation, or `not_seen`, `no_reference` (contig not covered,
+    e.g. chrM) or `not_built`; unseen is not proof of a new variant.
     Give `rsid`, or both `chrom` and `pos`. `build` is the build of a supplied
     chrom/pos: GRCh37 (default, the genome's build) or GRCh38, which is lifted to
     GRCh37 first (`lifted_from` records the input). rsIDs are never lifted."""
@@ -368,6 +372,20 @@ def _lift_to_grch37(chrom, pos):
     return (new_chrom, new_pos0 + 1)
 
 
+def _row_frequencies(c, rows) -> dict:
+    """{(chrom,pos,ref,alt): frequency dict} for the stored rows; a database error in the
+    frequency tables degrades every record to `not_built` and never fails the tool."""
+    try:
+        state = frequencies.freq_state(c)
+        return {(v["chrom"], v["pos"], v["ref"], v["alt"]): (
+            frequencies.not_built_result() if state is None else
+            frequencies.lookup_frequency(c, v["chrom"], v["pos"], v["ref"], v["alt"],
+                                         state=state)) for v in rows}
+    except sqlite3.Error:
+        return {(v["chrom"], v["pos"], v["ref"], v["alt"]): frequencies.not_built_result(
+            "allele frequencies could not be read for this genome") for v in rows}
+
+
 def _query_variant(rsid, chrom, pos, build="GRCh37") -> VariantsOut:
     b = _normalize_build(build)
     lifted_from = None
@@ -401,6 +419,8 @@ def _query_variant(rsid, chrom, pos, build="GRCh37") -> VariantsOut:
                              (str(chrom), int(pos))).fetchall()
         if not rows:  # no ALT call here — is the site callable (hom-ref) or unread?
             cover = _callable_status(c, sites)
+        else:
+            freq = _row_frequencies(c, rows)
     if not rows:
         if cover:
             return VariantsOut(total_matches=0, variants=[], status=cover[0],
@@ -410,7 +430,9 @@ def _query_variant(rsid, chrom, pos, build="GRCh37") -> VariantsOut:
                        suggestion="check the rsID / position (genome build is GRCh37)")
     rows.sort(key=lambda r: r["filter"] != "PASS")  # PASS first; stable otherwise
     return VariantsOut(total_matches=len(rows),
-                       variants=[VariantOut(**_row(v)) for v in rows],
+                       variants=[VariantOut(**_row(v), frequency=FrequencyOut(
+                           **freq[(v["chrom"], v["pos"], v["ref"], v["alt"])]))
+                           for v in rows],
                        query_build=b, lifted_from=lifted_from,
                        next=_variant_next(ent if rsid else rows[0]["rsid"]))
 
@@ -2324,7 +2346,7 @@ def _wikitext_to_text(wikitext) -> str | None:
 
 
 # ── variant statistics (spec 1.3, 1.4) ───────────────────────────────────────
-STATS_VERSION = 1       # bump whenever the set or meaning of the statistics changes
+STATS_VERSION = 2       # bump whenever the set or meaning of the statistics changes
 # Sex-check bands (D8). With two X chromosomes the het share among non-reference calls
 # on non-PAR X is expected near the autosomal share (ratio near 1); with one X every het
 # call is a diploid-calling artefact (paralogous / X-transposed regions), measured 0.28 on
@@ -2380,8 +2402,16 @@ def _variant_stats(gn) -> dict:
                     par[k] += v or 0
             d["par"] = par
         chroms.append(d)
+    freq, freq_built_at = None, None
+    try:                      # a missing or damaged variant_freq must not fail the stats
+        fstate = frequencies.freq_state(gn)
+        if fstate is not None:
+            freq, freq_built_at = frequencies.band_counts(gn, fstate), fstate.built_at
+    except sqlite3.Error:
+        freq, freq_built_at = None, None
     return {"stats_version": STATS_VERSION, "row_count": sum(c["n"] for c in chroms),
-            "chroms": chroms, "has_dp": has_dp, "has_gq": has_gq}
+            "chroms": chroms, "has_dp": has_dp, "has_gq": has_gq,
+            "frequency": freq, "freq_built_at": freq_built_at}
 
 
 def _fold_stats(stats):
@@ -2525,6 +2555,13 @@ def _stored_stats(gn, raw):
         return None
     if st.get("row_count") != gn.execute("SELECT count(*) FROM variants").fetchone()[0]:
         return None
+    current = None            # frequencies built (or rebuilt) after the stats were stored
+    if _has_table(gn, "meta"):
+        r = gn.execute("SELECT value FROM meta WHERE key='variant_freq_built_at'"
+                       ).fetchone()
+        current = r[0] if r else None
+    if st.get("freq_built_at") != current:
+        return None
     return st if isinstance(st.get("chroms"), list) else None
 
 
@@ -2615,6 +2652,34 @@ def _annotation(notes) -> AnnotationSummary:
                              literature_articles=arts, ancestry=anc)
 
 
+def _frequency_summary(stats, state, anc, notes) -> FrequencySummary | None:
+    """The `frequency` section from the stats' band counts, the build's stamps and the
+    ancestry already inferred for this response. None (plus a note) when not built."""
+    fq = stats.get("frequency")
+    try:
+        if not fq or state is None:
+            raise ValueError("not built")
+        pop = None
+        if anc is None:
+            notes.append("population view unavailable: ancestry inference is not "
+                         "available on this server")
+        elif anc.superpopulation is None or anc.superpopulation not in fq:
+            notes.append("population view unavailable: ancestry could not be inferred")
+        else:
+            pop = FrequencyPopulation(superpopulation=anc.superpopulation,
+                                      confidence=anc.confidence,
+                                      bands=FrequencyBands(**fq[anc.superpopulation]))
+        return FrequencySummary(
+            source=state.source, samples=state.samples, built_at=state.built_at,
+            wording=frequencies.not_seen_sentence(state.samples),
+            rows=stats["row_count"], overall=FrequencyBands(**fq["overall"]),
+            population=pop, notes=[frequencies.INDEL_CAVEAT[0].upper()
+                                   + frequencies.INDEL_CAVEAT[1:] + "."])
+    except (ValueError, TypeError, KeyError):
+        notes.append(frequencies.NOT_BUILT_NOTE)
+        return None
+
+
 def _genome_summary() -> GenomeSummaryOut:
     notes: list[str] = []
     with closing(config.connect_ro("genome")) as gn:       # NotFound -> standard ErrorOut
@@ -2624,6 +2689,10 @@ def _genome_summary() -> GenomeSummaryOut:
             stats = _variant_stats(gn)
             notes.append(_LIVE_NOTE)
         coverage = _coverage(gn)
+        try:
+            fstate = frequencies.freq_state(gn)
+        except sqlite3.Error:
+            fstate = None
     counts, sx, quality, fold_notes = _fold_stats(stats)
     notes += fold_notes
     mt, mr = _int_or_none(meta.get("total_variants")), _int_or_none(
@@ -2645,6 +2714,7 @@ def _genome_summary() -> GenomeSummaryOut:
         notes.append("subject details are not recorded in this genome")
     sex_check = _sex_check(sx, meta.get("subject_sex"))
     annotation = _annotation(notes)
+    frequency = _frequency_summary(stats, fstate, annotation.ancestry, notes)
     nxt = []
     if annotation.snpedia is not None:
         nxt.append("discover()")
@@ -2656,7 +2726,8 @@ def _genome_summary() -> GenomeSummaryOut:
         nxt.append("discover(lens='polygenic_extremes')")
     return GenomeSummaryOut(subject=subject, variants=counts, sex_check=sex_check,
                             call_quality=quality, coverage=coverage,
-                            annotation=annotation, notes=notes, next=nxt[:3])
+                            annotation=annotation, frequency=frequency, notes=notes,
+                            next=nxt[:3])
 
 
 @mcp.tool()
@@ -2666,8 +2737,9 @@ async def genome_summary() -> GenomeSummaryOut | ErrorOut:
     what to look up. An overview: stored variant-row counts and kinds (SNV/indel,
     het/hom, Ti/Tv, rows not matched to dbSNP), an inferred sex check beside the recorded
     sex, call quality, coverage, how much annotated material exists (SNPedia genotypes,
-    polygenic scores, literature, ancestry), and `next` calls to make. Local data only;
-    not medical advice."""
+    polygenic scores, literature, ancestry), a `frequency` section (how many variants are
+    common, rare or not seen in the 1000 Genomes reference set), and `next` calls to
+    make. Local data only; not medical advice."""
     return await asyncio.to_thread(_genome_summary)
 
 

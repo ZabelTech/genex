@@ -49,6 +49,13 @@ def genome_demographics() -> dict:
     return out
 
 
+def allele_freq_sites_path() -> str:
+    """The prepared 1000 Genomes sites file build_allele_freq.py reads (prepared once by
+    setup.sh): $ALLELE_FREQ_SITES, else ref/1000G_phase3_sites_GRCh37_chr.vcf.gz."""
+    return os.environ.get("ALLELE_FREQ_SITES") or str(
+        SCRIPT_DIR / "ref" / "1000G_phase3_sites_GRCh37_chr.vcf.gz")
+
+
 def snpedia_db_path() -> str:
     return os.environ.get("SNPEDIA_DB") or str(SCRIPT_DIR / "data" / "snpedia.db")
 

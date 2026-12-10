@@ -663,6 +663,11 @@ def run_job(job_id: str, input_path: Path) -> None:
         # fails the job — the annotation result written above already stands.
         _safe_step(job_id, "prs_precompute", log_path, job_dir, log,
                    "build_prs_precomputed.py", "--genome", "result.sqlite")
+        # 5b'. allele frequencies (best-effort; exit 2 -> skipped when the 1000 Genomes
+        # reference file is not prepared on this machine). Before 5c so the stored
+        # summary stats can include the frequency counts.
+        _safe_step(job_id, "allele_freq", log_path, job_dir, log,
+                   "build_allele_freq.py", "--genome", "result.sqlite")
         # 5c. genome_summary variant statistics (best-effort; tool falls back to a live scan).
         _safe_step(job_id, "genome_summary", log_path, job_dir, log,
                    "build_genome_summary.py", "--genome", "result.sqlite")

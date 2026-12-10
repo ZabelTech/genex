@@ -375,7 +375,11 @@ Implementation notes:
   build-independent and never lifted (`query_build`/`lifted_from` record provenance).
   A no-variant lookup is disambiguated against the `callable_regions` track
   (`status`/`region_mean_dp` — §7.2). The `genome://variants/{rsid}` resource follows
-  this payload.
+  this payload. Every record carries a **`frequency`** object (allele-frequencies spec):
+  the 1000 Genomes phase 3 global and AFR/AMR/EAS/EUR/SAS allele frequency from the
+  genome's `variant_freq` table (`build_allele_freq.py`), or a `status` of `not_seen`
+  (contig covered, variant absent), `no_reference` (contig not covered, e.g. chrM) or
+  `not_built`; "not seen" is never "novel".
 - **query_findings** — returns generic **`Finding`** objects with a **`type`**
   discriminator (`schemas.py`):
   - **`type="snpedia"`** — a genotype you carry that SNPedia annotates. Built by the
@@ -459,7 +463,12 @@ Implementation notes:
   statistics are precomputed per genome by `build_genome_summary.py` (run by `webapp.py`
   after the PRS precompute; stored as `meta.genome_summary_stats`, stamped with
   `STATS_VERSION` and the row count) and fall back to the same live scan with a note;
-  run the script once per existing genome at deploy.
+  run the script once per existing genome at deploy. A **`frequency`** section counts the
+  rows by 1000 Genomes allele-frequency band (common / low-frequency / rare / very rare /
+  not seen / no reference), SNV and indel apart, overall and for the inferred
+  superpopulation (`variant_freq`, built by `build_allele_freq.py` before this step;
+  `null` plus a note when not built; stored stats are stale when `variant_freq` was
+  rebuilt since).
 - **Result hooks on the other tools** — `next` (at most three follow-up call strings,
   built in the tool's blocking worker; a failing prerequisite check omits the string and
   logs a warning on `genoscope.tools`, never failing the tool), `rarity_phrase` on
