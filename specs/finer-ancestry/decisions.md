@@ -53,3 +53,19 @@ escalations that change what the owner gets; the orchestrator settles them here.
   pool (until D7's rebuild), the partly circular derivation of the grouping, the
   confidence intervals that ignore fold-assignment variance, and the absent relatedness
   check.
+- **D12. Corrections from the research's own consistency pass are binding** over the
+  first hand-back: scoring 20,000 markers costs 0.17 s (not 0.47 s) and 0.81 s
+  end-to-end, almost all of it parsing the 3.9 MB file, which is the measured argument
+  for the SQLite form of D8; backcross detection by the between/outside rule is 54-97%,
+  not 81-97% (two Europe x South-Asia backcrosses at 57.6% and 54.4%), so the wording
+  must not promise that admixture is reliably flagged; the weakest group is Northern
+  South Asia (93.0%), with the American group second (93.4%); the genome-wide gain of
+  D7's rebuild is certain in direction but its size is not estimated.
+- **D13. The partition may become 14 groups if, and only if, the measurement supports
+  it.** `refined13` plus a CDX/KHV split was 97.4% when called per population and
+  mapped, with every group above the floor, but it has not been measured under the
+  group-posterior rule the tool actually uses, where both become singletons (the one
+  singleton measured, BEB, lost 8.2 points). The measurement is running; `refined13`
+  stands unless it comes back at or above the 93% per-group floor under the shipped
+  rule, and the spec must read the final partition and its table out of `results.json`
+  rather than hard-coding either variant.

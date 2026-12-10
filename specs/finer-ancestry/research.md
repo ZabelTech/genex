@@ -34,7 +34,7 @@ the same panel manages only **84.9%**, and the failures are not spread evenly: A
 American 34.4%, British 45.1%, African-Caribbean 60.4%, Mexican-American 60.9%, Han Chinese
 (Beijing) 72.8%. Those are not fixable with more markers — the 1000 Genomes project's own
 F_ST table puts CEU/GBR at 0.0003 and CHB/CHS at 0.0011 (§2.4), and eight of the nine pairs
-my own confusion matrix merges first are among the ten lowest-F_ST pairs in that table
+my own confusion matrix merges first are among the eleven lowest-F_ST rows in that table
 (§5.3). The
 continent-level answer, by contrast, is already **98.9%** at 500 markers and **99.1%** at
 20,000: every marker past the first few hundred buys within-continent resolution and nothing
@@ -52,7 +52,7 @@ else.
 2. **Admixture must be detected or the answer is actively misleading.** A simulated
    first-generation European × West African genome is called **ASW (African-American) 99
    times out of 99**; European × East Asian is called CLM or BEB. A mixture-margin rule
-   catches **100%** of cross-continental F1s and 81–97% of backcrosses, at a 5% false-alarm
+   catches **100%** of cross-continental F1s and 54–97% of backcrosses, at a 5% false-alarm
    rate on unadmixed samples, and correctly stays quiet for within-group crosses (CEU × GBR:
    1.1%). Not optional.
 3. **The honest limit is the panel, not the method.** Removing a population from the
@@ -78,7 +78,7 @@ American blocks (the European, South Asian and East Asian blocks were identical 
 and the independently published SNP2pop partition (PMID 32179800) agrees with mine almost
 completely (§2.5), which is the best available check. No real genome was scored — the brief
 forbids it — so the SQLite path is measured against the real schema but a synthetic genome.
-Twenty-one further gaps are listed in §11.
+Twenty-three further gaps are listed in §11.
 
 ### 1.1 Why this is not the same answer as D7
 
@@ -518,7 +518,7 @@ cannot tell populations apart), but it is a leak and it is not hidden here.
       predictions for comparison (§5.4).
 16. **Confidence intervals**: Wilson score intervals at 95%, computed on the held-out
     counts. These treat samples as independent; the phase 3 set is nominally unrelated (see
-    §6 on cryptic relatives).
+    §11.7 on cryptic relatives).
 17. **Calibration**: 10 equal-width bins of the reported confidence, with expected
     calibration error `Σ (n_b/N)·|mean confidence − empirical accuracy|`.
 18. **Missingness**: each test genotype independently forced to 0 ALT copies with
@@ -642,9 +642,11 @@ independent check on §2.4's F_ST table:
 
 **The agreement with the published F_ST table is good but not exact, and the disagreement is
 itself informative.** My algorithm makes **nine** single-population merges first; **eight of
-them are among the ten lowest-F_ST pairs** in the official table (CEU–GBR 0.0003, ESN–YRI
-0.0009, CHS–CHB 0.0011, ITU–STU 0.0012, IBS–TSI 0.0016, CDX–KHV 0.0019, ACB–ASW 0.0026,
-GIH–PJL 0.0037). **[measured, cross-checked against a quoted table]** The merge order is
+them are among the eleven lowest-F_ST rows quoted in §2.4** — CEU–GBR 0.0003 (rank 1),
+ESN–YRI 0.0009 (2), CHS–CHB 0.0011 (3), ITU–STU 0.0012 (4), IBS–TSI 0.0016 (5),
+CDX–KHV 0.0019 (6), ACB–ASW 0.0026 (9), GIH–PJL 0.0037 (joint 10). **[measured,
+cross-checked against a quoted table]** Ranks are within §2.4's quoted rows, which are a
+selection from the supplement rather than the full 325-pair matrix. The merge order is
 therefore clearly tracking the same structure F_ST tracks, and is not an artefact of my
 marker choice.
 
@@ -654,12 +656,12 @@ Three honest discrepancies:
   row I have for that block is PEL–PUR at 0.0564, which is high). Two Indigenous-American-
   and-European admixed populations are *far* more confusable to a classifier than a drift
   statistic suggests, because what separates them is a mixture proportion rather than drift.
-- **ACB + ASW is my second merge but only the eighth-lowest F_ST pair** (0.0026), and
-  **GIH + PJL is my eighth merge but the ninth-lowest** (0.0037). Same explanation for
-  ACB/ASW: both are admixed, so a likelihood classifier confuses them more than F_ST
-  predicts.
-- **GWD + MSL (F_ST 0.0037, joint ninth-lowest) is never merged** in my 18 groups: both are
-  called at 99–100%, so the classifier separates them better than their F_ST suggests.
+- **ACB + ASW is my second merge but only the ninth-lowest quoted F_ST pair** (0.0026), and
+  **GIH + PJL is my eighth merge but joint tenth** (0.0037). Same explanation for ACB/ASW:
+  both are admixed, so a likelihood classifier confuses them far more than F_ST predicts.
+- **GWD + MSL (F_ST 0.0037, joint tenth) is never merged** in my 18 groups: they are called
+  at 100.0% and 98.8% respectively, so the classifier separates them *better* than their
+  F_ST suggests — the opposite direction of error from ACB/ASW.
 
 So: F_ST predicts the *drift* structure, and the confusion matrix measures what a classifier
 can actually do. They agree on the unadmixed populations and diverge, in both directions, on
@@ -729,23 +731,28 @@ second is what the tool would do (§4.3), and it is the one J2 decides on.
 | `snp2pop10` (published, PMID 32179800) | 10 | 98.8% (98.3–99.2) | — | CLM+MXL+PEL+PUR 94.2% (mapped) |
 | `superpop5` (continents) | 5 | 99.1% (98.6–99.4) | — | AMR 94.2% (mapped) |
 
-The two rules agree to within 0.2 points everywhere except `refined14`, where the posterior
-rule costs 0.2 points overall but **8.2 points on the singleton BEB group** — see "Why 13"
-below.
+The two rules agree to within 0.2 points on every partition's **overall** accuracy. Where
+they diverge sharply is at the **group** level: in `refined14` the posterior rule costs BEB
+**8.2 points** (94.2% mapped → 86.0% posterior), because a singleton group's single
+posterior competes against multi-population sums. See "Why 13" below.
 
 **The published `snp2pop10` partition and my own confusion-derived grouping agree almost
 completely** (§2.5), which is the strongest available evidence that the grouping is not an
 artefact of my marker panel: an independent group, with a different method and a different
 marker set, collapsed the same 26 populations into the same ten blocks. `refined13` differs
-from `snp2pop10` in exactly two directions — it **splits** South Asia, East Asia and West
-Africa finer, and it **never splits** the American block.
+from `snp2pop10` by **three splits and nothing else**: it separates GWD from MSL, splits
+`{CDX,CHB,CHS,KHV}` into `{CHB,CHS}` and `{CDX,KHV}`, and splits South Asia into
+`{BEB,GIH,PJL}` and `{ITU,STU}`. It adds no merge SNP2pop did not make, and like SNP2pop it
+keeps the four American populations as a single block.
 
 **My numbers also land where SNP2pop's did.** They report 26-group cross-validated accuracy
 of **75–85%** and over **99%** after collapsing to 10 groups **[quoted]**; I measure
-**84.9%** at 26 and **98.8%** on their partition **[measured]**. Two independent studies,
-different markers, different classifiers, same two numbers. That is the strongest evidence
-in this document that the resolution limit is a property of the reference data rather than
-of my method.
+**84.9%** at 26 and **98.8%** on their partition **[measured]**. My 26-group figure sits
+inside their stated range; my 10-group figure is 0.2–0.4 points below their "over 99%", which
+is as close as two different marker sets and classifiers could reasonably land. Two
+independent studies converging on the same two numbers is the strongest evidence in this
+document that the resolution limit is a property of the reference data rather than of my
+method.
 
 **`refined13`, called the way the tool would call it** — argmax of the summed tempered
 population posteriors within each group. Overall **97.6% (96.9–98.1)**:
@@ -781,10 +788,18 @@ population posteriors within each group. Overall **97.6% (96.9–98.1)**:
   to **86.0%**, because summing one population's posterior competes against a two-population
   sum. **[measured]** That is a real and slightly counter-intuitive property of the group
   rule — it penalises small groups — and it is enough to rule out the 14-group partition.
-- **13 → 18** costs 1.7 more points overall and drops the weakest group to 81.9%, and every
-  split it buys is one I refuse on independent grounds: splitting the American block (an
-  admixture-proportion difference, J7), splitting IBS from TSI (90.7%, Spain-vs-Italy,
-  nationality-adjacent), splitting CDX from KHV (the fold-unstable split, §5.3).
+- **13 → 18** costs 1.7 more points overall and drops the weakest group to **81.9%**, which
+  fails the floor outright. The splits it buys are ones I refuse on independent grounds:
+  splitting the American block three ways (an admixture-proportion difference, J7, and the
+  block that was least stable across folds, §5.3) and splitting IBS from TSI (90.7%,
+  Spain-vs-Italy, nationality-adjacent).
+- **One refinement I did not settle: splitting CDX from KHV**, giving 14 groups. On the
+  mapped metric it scores **97.4% (96.7–98.0)** with the weakest group still
+  BEB+GIH+PJL 93.0% (CDX 94.6%, KHV 97.0%) — so it clears the floor, and the East Asian
+  block was identical in all five fold-stability runs. **I did not score it from the group
+  posterior**, and the BEB result above is a direct warning: both CDX and KHV would become
+  singleton groups, and the one singleton I measured lost 8.2 points under that rule. This is
+  the most promising unexplored refinement; §11 records it as not checked.
 
 Partition × marker count — note that **the group answer is far more robust to a small panel
 than the population answer is**:
@@ -907,8 +922,9 @@ moves by more than 0.8 percentage points (the largest: Northern South Asia
 10.78% → 11.54%, South India/Sri Lanka 8.75% → 7.99%). There is no systematic drift toward the group with the lowest ALT
 frequencies, which was the failure I was looking for.
 
-**The real protection is still the refusal rule**, not this robustness: §7's scorer requires
-≥ 80% of panel sites to be either matched or legitimately absent, and refuses otherwise.
+**The real protection is still the refusal rule**, not this robustness: the scorer requires
+≥ 80% of panel sites to be either matched or legitimately absent and refuses otherwise
+(§6.6).
 This experiment says that if the refusal rule passes, the answer is safe.
 
 ### 5.7 Simulated admixture, and the "between or outside" rule
@@ -959,7 +975,8 @@ Poisson crossovers at 1 cM/Mb). This is the headline result of the section:
 Read this table as **two separate results**:
 
 1. **Cross-continental admixture is caught essentially every time** — 100% for every
-   continent-crossing F1 tested, and 81–97% even for a backcross (75%/25%). Crucially, the
+   continent-crossing F1 tested, and 54–97% even for a backcross (75%/25%) — the low end
+   being the two Europe×South-Asia backcrosses, CEU×GIH 57.6% and TSI×GIH 54.4%. Crucially, the
    *single-population* answer for such a genome is actively misleading: a CEU×YRI F1 is
    called **ASW** 99 times out of 99, and a CEU×CHB F1 is called **CLM** or **BEB**. The
    method does not fail gracefully on admixture; it confidently names a reference
@@ -986,8 +1003,8 @@ chosen from**. Holding the marker count fixed and varying the pool:
 
 | pool | accessible Mb | LD-pruned pool | n = 500 | n = 2,000 |
 |---|---|---|---|---|
-| chr22 | 35.1 | 2,605 | 56.9% / 79.5% | 64.2% / 86.3% |
-| chr21+22 | 55.1 | 5,065 | 60.2% / 81.0% | 71.5% / 90.9% |
+| chr22 | 23.4 | 2,605 | 56.9% / 79.5% | 64.2% / 86.3% |
+| chr21+22 | 49.7 | 5,065 | 60.2% / 81.0% | 71.5% / 90.9% |
 | chr20+21+22 | 96.5 | 9,409 | 64.3% / 83.3% | 75.8% / 92.9% |
 | all five | 270.4 | 22,724 | 67.5% / 85.7% | 78.2% / 94.0% |
 
@@ -1004,19 +1021,22 @@ markers per accessible Mb per 1,000 — concretely, 22,724 pruned markers from 2
 84 per Mb — a genome-wide pool would hold **≈ 173,000 LD-pruned markers**, about 7.6× this
 study's. Three things follow:
 
-- **The shipped panel size would not change.** Already at 20,000 markers the five
-  chromosomes are nearly exhausted (22,587–22,757 pruned per fold), so 20,000 markers
-  drawn from a 173,000-marker genome-wide pool would be a genuine *selection* rather than
-  "almost everything". Each marker would be more informative. Judging by the pool-depth
-  curve, a genome-wide 20,000-marker panel should beat this study's 84.9% — plausibly by
-  the 3–6 points the 8.7× pool-depth step bought at fixed n. **I did not measure this, and
-  it is the single biggest open question in the study.**
+- **The shipped panel size would not change, but every marker in it would be better.**
+  Already at 20,000 markers the five chromosomes are nearly exhausted (22,587–22,757 pruned
+  per fold), so the panel is currently "almost everything available" rather than a
+  selection. Drawn from a 173,000-marker genome-wide pool it would be a genuine top-12%
+  selection by informativeness. **The direction is certain; the magnitude is not.** The
+  measured 8.7× pool-depth step bought +14.0 points at a fixed 2,000 markers — but it
+  started from a 2,605-marker pool, where 2,000 markers is 77% of everything available, so
+  it measures escape from a severe shortage rather than the value of a deeper pool near
+  saturation. I will not turn it into a number for the genome-wide case. **This is the
+  single biggest open question in the study** (§11.1).
 - **The group numbers have little room to move.** `refined13` is at 97.6% and `superpop5` at
   99.1% on 13.1% of the genome. A genome-wide panel cannot improve those much; what it
   could do is make a *finer* partition viable — possibly the 18-group one, which is at
   95.9% here.
 - **The 26-population answer would still not be shippable.** CEU/GBR at F_ST 0.0003 is not
-  a marker-count problem (§2.3); Mathieson's and the 1000 Genomes authors' own statements
+  a marker-count problem (§2.4); Mathieson's and the 1000 Genomes authors' own statements
   say these pairs are not separable at any density with these sample sizes.
 
 ### 5.9 A population the reference lacks
@@ -1079,19 +1099,24 @@ read:
 
 | markers | pure Python, single-population | + top-6 mixture search | total | numpy equivalent |
 |---|---|---|---|---|
-| 500 | 0.018 s | 0.009 s | 0.027 s | 0.5 ms |
-| 2,000 | 0.014 s | 0.035 s | 0.049 s | 3.1 ms |
-| 5,000 | 0.035 s | 0.066 s | 0.101 s | 7.4 ms |
-| 20,000 | 0.166 s | 0.306 s | **0.472 s** | 32.7 ms |
+| 500 | 0.0051 s | 0.0070 s | 0.0121 s | 0.55 ms |
+| 2,000 | 0.0105 s | 0.0153 s | 0.0258 s | 1.30 ms |
+| 5,000 | 0.0222 s | 0.0325 s | 0.0547 s | 2.54 ms |
+| 20,000 | 0.0702 s | 0.0966 s | **0.1667 s** | 12.72 ms |
 
-At 20,000 markers the whole scoring step is **0.47 s in pure Python**, well inside the
-under-2 s budget, and 33 ms with numpy.
+At 20,000 markers the arithmetic is **0.17 s in pure Python**, a twelfth of the under-2 s
+budget, and 13 ms with numpy. Cost is close to linear in marker count, as it should be, and
+the mixture search is consistently ~1.4× the single-population pass.
 
 **End-to-end check on the real shipped artefact [measured].** `prototype_panel.py build`
 on the 225,600-marker pool produced the recommended 20,000-marker panel
-(`161,502` markers passing MAF, `22,724` after LD pruning, **3,918,179 bytes** of JSON),
+(`161,502` markers passing MAF, `22,724` after LD pruning, **3,918,179 bytes** of JSON —
+2,180 bytes more than the `3,915,999` in `results.json`, because `study.py` and
+`prototype_panel.py` serialise the same markers with slightly different key order),
 and `prototype_panel.py selftest` scored a synthetic genome against it in **0.575 s total**,
-including parsing the 3.9 MB panel. The output is the shape the tool would return:
+including parsing the 3.9 MB panel. The gap between 0.17 s of arithmetic and 0.58–0.81 s
+end-to-end is almost entirely the JSON parse — which is the measured argument for J10's
+SQLite recommendation. The output is the shape the tool would return:
 
 ```json
 {"group": "CEU+GBR", "group_confidence": 0.999,
@@ -1168,8 +1193,8 @@ reference data for it.** The mitigation is entirely in the wording (§8): the cl
 
 ### 6.2 Recent admixture that the rule misses
 
-The mixture rule catches **100%** of simulated cross-continental F1s and 81–97% of
-backcrosses (§5.7), but it has two measured holes.
+The mixture rule catches **100%** of simulated cross-continental F1s and 54–97% of
+backcrosses (§5.7), but it has three measured holes.
 
 - **Within-continent admixture is largely invisible**: a simulated CEU × TSI F1 is flagged
   49.5% of the time, GIH × PJL 47.9%, a CEU × TSI backcross 23.2%. A user with one British
@@ -1216,9 +1241,12 @@ CLM, MXL, PEL and PUR are not ancestral groups; they are four present-day admixe
 populations whose genomes are mixtures of European, Native American and (for CLM and PUR)
 West African ancestry in *different proportions*. Measured consequences:
 
-- They are the weakest group in every partition tested — 93.4% from the group posterior,
-  against ≥ 97% for every other group, and their most common error is being called
-  **IBS+TSI** (18 of 347), i.e. southern European. **[measured]**
+- In the shipped partition they are the **second** weakest group at **93.4%** from the group
+  posterior (Northern South Asia is marginally lower at 93.0%); in the 12-group and 10-group
+  partitions, where South Asia is one block, they are the weakest. Eleven of the thirteen
+  groups are at 97% or better, so this group and Northern South Asia are the only two below
+  97%. Their most common error is being called **IBS+TSI** — 18 of 347 — i.e. southern
+  European. **[measured]**
 - At the 26-population level they are near-unusable: MXL 60.9%, CLM 81.9%, PUR 88.5%. The
   distinction between them is a distinction in admixture *fraction*, so calling it is
   closer to estimating a percentage than to naming an ancestry — which is the thing this
@@ -1360,13 +1388,14 @@ output is always the accuracy of the file that shipped.
   `uint8` matrices for both haplotypes. **This does not fit the 5 GB free on this machine.**
   Two ways out, both cheap: (a) store dosage only (`h0+h1`, halves it to ~4.4 GB) since
   phased haplotypes are needed only for the admixture simulation, which can run on a few
-  chromosomes; or (b) LD-prune per chromosome during extraction, so only the ~290k pruned
-  markers are ever kept (≈ 1.5 GB as dosage) — at the cost of pruning on all 2,504 samples
-  rather than per fold, which then has to be redone per fold on the reduced set.
+  chromosomes; or (b) LD-prune per chromosome during extraction, so only the ≈ 173k pruned
+  markers are ever kept (173,000 × 2,504 bytes ≈ **0.43 GB** as dosage) — at the cost of
+  pruning on all 2,504 samples rather than per fold, which then has to be redone per fold on
+  the reduced set.
   **(b) is the right shape for a build script.**
 - **CPU**: extraction measured at ~4–8 min per chromosome under load on this machine
   (two full passes of `bcftools query` over each VCF) → **~2–3 hours** genome-wide.
-  Cross-validation on ~290k pruned markers: the LD pruning dominates and is ~1 min per
+  Cross-validation on ≈ 173k pruned markers: the LD pruning dominates and is ~1 min per
   chromosome per fold → another ~1–2 hours.
 - **Where it could run**: a developer machine with ~20 GB free, or any CI/cloud box. It must
   **not** run on the Fly app — the Dockerfile ships the data, it does not build it, and the
@@ -1615,31 +1644,38 @@ rules in §5.4; `snp2pop10` and `superpop5` are shown mapped, the rest from the 
 | `snp2pop10` | 10 | 98.8% | CLM+MXL+PEL+PUR 94.2% |
 | `superpop5` | 5 | 99.1% | AMR 94.2% |
 
-→ **Recommend `refined13`.** It is the finest partition where *every* group is right at
-least 93% of the time, and the 0.9-point cost over `refined12` buys a real north/south split
-of the Indian subcontinent. `refined14` looks free on the mapped metric and is not: a
-singleton group loses to multi-population groups under the posterior sum, and BEB falls to
-86.0%. `derived`'s 18 groups require splitting the American block and the fold-unstable
-CDX/KHV pair.
+→ **Recommend `refined13`.** It is the finest partition I measured where *every* group is
+right at least 93% of the time, and the 0.9-point cost over `refined12` buys a real
+north/south split of the Indian subcontinent. `refined14` looks free on the mapped metric
+and is not: a singleton group loses to multi-population groups under the posterior sum, and
+BEB falls to 86.0%. `derived`'s 18 groups split the American block three ways and drop the
+weakest group to 81.9%.
 
 **The judgement in this call is the 93% floor**, which is mine, not a measurement. If the
 coordinator wants a 95% floor, ship `refined12`; if 90%, `refined14` becomes arguable. What
 is *not* a judgement call is that 26 populations fails any such floor — ASW 34.4%, GBR
 45.1% (§5.2).
 
+**One option left open rather than decided**: `refined13` plus a CDX/KHV split (14 groups)
+scores **97.4%** mapped with every group still ≥ 93%, and the East Asian block was stable
+across all five folds. I did not score it from the group posterior, where two new singleton
+groups would be exposed to the penalty that cost BEB 8.2 points. If the coordinator wants
+the extra group, that is the one to measure next — it is a 10-minute re-run of `study.py`
+with one partition added (§11.22).
+
 **J3. Marker count, and therefore file size.**
 Options: 500 / 2,000 / 5,000 / 20,000 markers. Measured, for `refined13`:
 
 | markers | groups | 26-pop | JSON | gz | scoring time (pure Python) |
 |---|---|---|---|---|---|
-| 500 | 85.7% | 67.5% | 0.10 MB | 0.03 MB | 0.027 s |
-| 2,000 | 94.0% | 78.2% | 0.39 MB | 0.12 MB | 0.049 s |
-| 5,000 | 96.6% | 82.1% | 0.98 MB | 0.29 MB | 0.101 s |
-| 20,000 | 97.6% | 84.9% | 3.92 MB | 1.13 MB | 0.472 s |
+| 500 | 85.7% | 67.5% | 0.10 MB | 0.03 MB | 0.012 s |
+| 2,000 | 94.0% | 78.2% | 0.39 MB | 0.12 MB | 0.026 s |
+| 5,000 | 96.6% | 82.1% | 0.98 MB | 0.29 MB | 0.055 s |
+| 20,000 | 97.6% | 84.9% | 3.92 MB | 1.13 MB | 0.167 s |
 
 → **Recommend 20,000**, with **5,000 as the fallback** if the ~5 MB budget tightens. 20,000
-fits the budget (3.92 MB raw, 1.13 MB gzipped) and runs in 0.47 s, a quarter of the 2 s
-allowance. The step from 5,000 to 20,000 is only +1.0 point today — but §5.8 shows that
+fits the budget (3.92 MB raw, 1.13 MB gzipped) and scores in 0.17 s — 0.81 s end-to-end
+including the panel parse and the SQLite read, well under half the 2 s allowance. The step from 5,000 to 20,000 is only +1.0 point today — but §5.8 shows that
 accuracy is still limited by *pool depth*, so a genome-wide 20,000-marker panel (J9) has
 real headroom while a 5,000-marker one has much less. Below 2,000 markers nothing finer than
 the continent is defensible: at 500 markers the weakest group would be well under 80%.
@@ -1836,19 +1872,24 @@ Things a reader should not assume I verified.
     helper did read.
 
 **Engineering not done**
-19. **No benchmark inside the FastAPI process**, and no test against a real 4.87M-row
+20. **No benchmark inside the FastAPI process**, and no test against a real 4.87M-row
     `variants` table. The chunked `(chrom=? AND pos=?)` query **is** now confirmed
     index-served by `EXPLAIN QUERY PLAN` on a database with the real schema (§5.10), and
     the whole path measured at 0.81 s — but on a 13.5k-row table, not a 4.87M-row one.
     B-tree lookups should be ~2 levels deeper at that size, i.e. a small constant factor,
     but that is reasoning, not a measurement. Panel load time and resident memory inside
     the running app were not measured at all.
-20. **The group-posterior rule's bias against small groups was measured on one case only.**
+21. **The group-posterior rule's bias against small groups was measured on one case only.**
     BEB as a singleton group scores 86.0% from the group posterior but 94.2% when the
     26-population argmax is simply mapped to groups (§5.4). That is a 8.2-point gap caused
     purely by the scoring rule, and it is why `refined14` was rejected. Whether other
     singleton groups (FIN, JPT, GWD, MSL, LWK — all of which score ≥ 97%) are quietly
     paying a smaller version of the same penalty was **not** examined; a group-size prior
     would be the obvious thing to try and was not tried.
-21. No decision implemented anywhere. Nothing in `mcp_server/` was changed; the
+22. **The most promising extra split was not scored from the group posterior.** `refined13`
+    plus a CDX/KHV split (14 groups) reaches 97.4% mapped with every group ≥ 93%, and the
+    East Asian block was stable in all five folds — but under the group-posterior rule CDX
+    and KHV become singletons, and the one singleton I measured (BEB) lost 8.2 points. One
+    added partition in `study.py` and a ~10-minute re-run would settle it (§5.4, J2).
+23. No decision implemented anywhere. Nothing in `mcp_server/` was changed; the
     `finer_ancestry` section still returns `available: false` per D7.
