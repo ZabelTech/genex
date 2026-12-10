@@ -541,7 +541,10 @@ class Insight(BaseModel):
     #   - false positives: a protective or neutral finding that merely mentions "cancer"
     #     is `serious`;
     #   - false negatives: a condition phrased without a listed keyword or gene
-    #     ("neurodegenerative", "BRCA-related" with no gene field) stays `health`;
+    #     ("neurodegenerative", "haemochromatosis", "coronary artery disease") stays
+    #     `health`. Keywords match as case-insensitive SUBSTRINGS (claim-evidence D21),
+    #     so compounds ARE caught -- "lung adenocarcinoma", "glioma", "cystic fibrosis
+    #     carrier" -- with a short exception list for "tumour/tumor necrosis factor";
     #   - a SNPedia insight whose attached GWAS statement names a keyword trait is
     #     `serious` even when the SNPedia sentence is not about that trait (a pigmentation
     #     variant whose GWAS traits include a carcinoma). This is deliberate and
@@ -586,3 +589,13 @@ class DiscoverOut(Capped):
     # back; lens 'actionable' always points at clinical_variants(). Not the LIST_FIELD,
     # so capping never sheds it.
     next: list[str] = []
+
+    def cap(self, budget: int, offset: int = 0):
+        """Shed trailing insights like the base class, then drop `base_rate` if no
+        polygenic insight survived (claim-evidence D30). `base_rate` exists to be read
+        AGAINST the extreme percentiles on the page; left behind alone it is a statement
+        about scores the response no longer shows."""
+        out = super().cap(budget, offset)
+        if not any(i.kind == "polygenic_score" for i in self.insights):
+            self.base_rate = None
+        return out

@@ -2332,10 +2332,15 @@ class ClaimGradeTests(_World):
             self.assertTrue(basis.endswith("; capped at B: low penetrance"), basis)
 
     def test_the_cap_does_not_raise_a_lower_grade(self):
+        """claim-evidence D30: and the "capped at B" clause is appended ONLY when the cap
+        fired. A 2-star low-penetrance record that reads "capped at B" invites the reader
+        to think the claim was stronger than it was; the record is still marked low
+        penetrance, which is the part that matters."""
         for stars, grade in ((2, "B"), (1, "C")):
             g, basis = clinical._claim_grade(stars, "a status", 1)
             self.assertEqual(g, grade, stars)
-            self.assertIn("; capped at B: low penetrance", basis)
+            self.assertTrue(basis.endswith("; low penetrance"), basis)
+            self.assertNotIn("capped at B", basis)
 
     def test_a_zero_star_record_would_fail_loud(self):
         """0-star records are stored but never reported (min_stars is 1-4). If one ever
@@ -2360,10 +2365,10 @@ class ClaimGradeTests(_World):
 
     def test_the_hfe_low_penetrance_finding_is_capped_end_to_end(self):
         f = one(call(self.W), "HFE")
+        # 2 stars is already B, so nothing is capped: the clause says what is true.
         self.assertEqual((f.stars, f.low_penetrance, f.grade), (2, True, "B"))
         self.assertEqual(f.basis, "claim-level: ClinVar review status "
-                                  f"'{f.review_status}' (2 star(s)); "
-                                  "capped at B: low penetrance")
+                                  f"'{f.review_status}' (2 star(s)); low penetrance")
 
     def test_only_two_fields_were_added_and_nothing_was_reordered(self):
         """The rest of the response must be byte-identical to the pre-change output for

@@ -2824,26 +2824,61 @@ _SERIOUS_GENES = frozenset({
     "APP", "MAPT", "GRN", "C9orf72", "HTT", "SOD1", "PRNP", "KCNQ1", "KCNH2", "SCN5A",
     "MYH7", "MYBPC3", "RYR2", "PKP2", "DSP", "TTN", "LMNA", "FBN1"})
 _SERIOUS_RSIDS = frozenset({"rs429358"})        # APOE e4 marker
-_SERIOUS_KEYWORDS = ("cancer", "carcinoma", "tumor", "tumour", "lymphoma", "leukemia",
-                     "leukaemia", "melanoma", "Alzheimer", "dementia", "Parkinson",
-                     "Huntington", "amyotrophic", "frontotemporal", "prion",
-                     "Creutzfeldt", "sudden cardiac", "sudden death", "long QT",
-                     "Brugada", "cardiomyopathy", "arrhythmogenic", "aortic aneurysm",
-                     "Marfan", "schizophrenia", "bipolar", "suicide", "infertility",
-                     "stillbirth", "lethal", "fatal")
-# Eponyms that also appear with -ism or a possessive/plural-possessive.
-_SERIOUS_STEMS = frozenset({"Parkinson", "Alzheimer", "Huntington", "Creutzfeldt",
-                            "Marfan"})
-_KW_SUFFIX = "(?:s|es|'s|’s)?"
-_KW_STEM_SUFFIX = "(?:ism|s'|s|es|'s|’s)?"
-# One regex, compiled once at import. `cancerous` deliberately does not match (the
-# trailing \b fails inside a longer word) — a documented false negative.
-_SERIOUS_RE = re.compile(
-    r"\b(?:" + "|".join(
-        re.escape(k) + (_KW_STEM_SUFFIX if k in _SERIOUS_STEMS else _KW_SUFFIX)
-        for k in _SERIOUS_KEYWORDS) + r")\b", re.IGNORECASE)
+# D21. Matched as SUBSTRINGS, case-insensitively, not whole words: the conditions real
+# catalogs name are compounds ("lung adenocarcinoma", "cholangiocarcinoma",
+# "glioblastoma", "multiple myeloma", "neuroblastoma", "osteosarcoma", "mesothelioma",
+# "malignant neoplasm"), and whole-word matching let every one of them through as `light`.
+# A deck built from real polygenic scores showed two cancers while holding back the third.
+# Substring matching also makes the old plural/possessive suffix machinery unnecessary and
+# fixes the documented "cancerous" false negative.
+# D22 adds the severe recessive conditions a CARRIER finding names: `CFTR: Cystic fibrosis
+# carrier` and `HBB: Sickle cell trait carrier; 1 in 4 children affected if partner is a
+# carrier` both reached the default deck. Carrier status for a severe condition is
+# reproductive information with real consequences and belongs behind the same hold-back as
+# the condition itself.
+_SERIOUS_KEYWORDS = (
+    # cancer, including every compound form measured in the catalogs
+    "cancer", "carcinoma", "sarcoma", "tumor", "tumour", "lymphoma", "leukemia",
+    "leukaemia", "melanoma", "myeloma", "blastoma", "glioma", "mesotheli",
+    "meningioma", "neoplasm", "malignan", "metasta",
+    # neurodegeneration and other progressive neurological disease
+    "Alzheimer", "dementia", "Parkinson", "Huntington", "amyotrophic",
+    "motor neuron disease", "motor neurone disease", "frontotemporal", "prion",
+    "Creutzfeldt", "Lewy body", "multiple sclerosis", "muscular dystrophy",
+    "spinal muscular atrophy", "ataxia",
+    # cardiac and vascular
+    "sudden cardiac", "sudden death", "long QT", "Brugada", "cardiomyopathy",
+    "arrhythmogenic", "aortic aneurysm", "heart failure", "stroke", "Marfan",
+    # psychiatric and other high-stakes outcomes
+    "schizophrenia", "bipolar", "suicid", "infertility", "stillbirth",
+    "sudden infant death", "lethal", "fatal",
+    # D22: severe recessive conditions a carrier finding names
+    "cystic fibrosis", "sickle cell", "thalassemia", "thalassaemia", "Tay-Sachs",
+    "phenylketonuria", "Canavan", "Niemann-Pick", "Gaucher", "haemophilia",
+    "hemophilia", "Duchenne", "fragile X", "Huntington")
+# Measured false positives: these contain a keyword but are not a condition. Removed from
+# the text BEFORE matching, so "tumour necrosis factor levels" stays `health` while "lung
+# adenocarcinoma" becomes `serious`.
+_SERIOUS_EXCEPTIONS = ("anti-tumour necrosis factor", "anti-tumor necrosis factor",
+                       "tumour necrosis factor", "tumor necrosis factor")
+_SERIOUS_RE = re.compile("|".join(re.escape(k) for k in _SERIOUS_KEYWORDS),
+                         re.IGNORECASE)
+_SERIOUS_EXCEPTION_RE = re.compile("|".join(re.escape(k) for k in _SERIOUS_EXCEPTIONS),
+                                   re.IGNORECASE)
 # ALS only as the uppercase word: case-insensitively it collides with ordinary words.
 _SERIOUS_ALS_RE = re.compile(r"\bALS\b")
+# D26. Advice about a medicine in RENDERED text, from any source. An advisory verb within
+# four words of a DOSE word, either order. The dose word is what keeps this usable on free
+# text: "increased risk", "decreased function" and "increased drug clearance" are ordinary
+# genetics wording and must not be withheld, while "Reduce warfarin dose; stop if
+# bleeding" — printed verbatim from a SNPedia summary today — must be.
+_ADVICE_VERB = (r"(?:reduc|lower|rais|increas|decreas|adjust|chang|switch|stop|start|"
+                r"discontinu|avoid|halv|doubl|titrat|withhold|omit|tak)\w*")
+_DOSE_WORD = (r"(?:dose|doses|dosage|dosing|mg|microgram|milligram|prescription|tablet|"
+              r"tablets|capsule|capsules)")
+_MEDICINE_ADVICE_RE = re.compile(
+    rf"\b{_ADVICE_VERB}(?:\W+\w+){{0,4}}\W+{_DOSE_WORD}\b"
+    rf"|\b{_DOSE_WORD}\b(?:\W+\w+){{0,4}}\W+{_ADVICE_VERB}", re.IGNORECASE)
 _ACMG_GENES_CACHE = None        # ((path, mtime), frozenset of symbols); tests reset to None
 
 
@@ -2878,7 +2913,13 @@ def _gene_tokens(gene) -> list[str]:
 
 
 def _serious_keyword(text) -> bool:
-    return bool(text) and bool(_SERIOUS_RE.search(text) or _SERIOUS_ALS_RE.search(text))
+    """D21: substring match, with the measured false positives struck out of the text
+    first. The exception pass runs before the keyword pass, so a string that is ONLY a
+    false positive stays `health` while one that also names a real condition does not."""
+    if not text:
+        return False
+    stripped = _SERIOUS_EXCEPTION_RE.sub(" ", text)
+    return bool(_SERIOUS_RE.search(stripped) or _SERIOUS_ALS_RE.search(stripped))
 
 
 def _actionability(source, panel_id=None) -> str:
@@ -3122,14 +3163,20 @@ def _discover_population(population, lens):
                  f"{anc.confidence:g}); pass population= to override"], present,
                 anc.superpopulation if _ancestry_decisive(anc) else None)
     if lens == "polygenic_extremes":
-        note = ("population could not be inferred; percentiles and rarity use each "
-                "score's most-populated reference panel")
+        note = _FALLBACK_PANEL_NOTE
     elif not present:
         note = _MISSING_POP_FREQ_NOTE
     else:
         note = ("population could not be inferred (too few ancestry-informative "
                 "markers); genotype rarity is unavailable")
     return None, None, [note], present, None
+
+
+# D30: one sentence, used by `polygenic_extremes` and by the decks. `highlights` shows
+# polygenic insights too, and when ancestry could not be inferred it was showing
+# percentiles against each score's most-populated panel without saying so.
+_FALLBACK_PANEL_NOTE = ("population could not be inferred; percentiles and rarity use "
+                        "each score's most-populated reference panel")
 
 
 def _plus_genotype(row):
@@ -3235,8 +3282,12 @@ def _discover_evidence(rsids, genoset_findings):
 
 # ─── GWAS Catalog mirror (claim-evidence spec §1.3, §9) ─────────────────────
 _GWAS_MAX_STATEMENTS = 3
-_GWAS_ABSENT_NOTE = ("GWAS Catalog mirror not built (data/gwas.db); SNPedia insights "
-                     "carry no GWAS statement")
+def _gwas_absent_note() -> str:
+    """D30: names the path actually resolved, not a hand-typed `data/gwas.db`. With
+    $GWAS_DB set (tests, local runs) the old text sent the reader to a file that was
+    never consulted."""
+    return (f"GWAS Catalog mirror not built ({config.gwas_db_path()}); SNPedia insights "
+            "carry no GWAS statement")
 
 
 def _gwas_unreadable_note(cls_name) -> str:
@@ -3290,7 +3341,7 @@ def _gwas_for_rsids(rsids):
                     alias[r["alias"]] = r["rsid"]
             by_target = _gwas_select(gw, sorted(set(alias.values()))) if alias else {}
     except NotFound:
-        return {}, _GWAS_ABSENT_NOTE
+        return {}, _gwas_absent_note()
     except Exception as e:                      # noqa: BLE001 — optional, never fatal
         _log.exception("GWAS Catalog mirror unusable at %s", config.gwas_db_path())
         return {}, _gwas_unreadable_note(type(e).__name__)
@@ -3350,8 +3401,12 @@ def _lens_key(lens, c):
 
 
 def _withheld_note(n, min_evidence) -> str:
+    """D30: the suggested bar is the NEXT LOWER grade, not a hard-coded 'C'. At
+    min_evidence='A' the old text told the caller to pass 'C', skipping 'B'; at 'C' it
+    suggested 'C', which changes nothing. 'D' admits nothing below it, so no caller ever
+    reaches this with 'D' (every grade is A-D and a null grade is never filtered)."""
     return (f"{n} more candidates graded below {min_evidence} were withheld; "
-            "pass min_evidence='C' to include them")
+            f"pass min_evidence='{_LOWER_GRADE[min_evidence]}' to include them")
 
 
 def _shortfall(notes, shortfall, text):
@@ -3382,6 +3437,11 @@ class _LensResult:
     # The GWAS mirror note (spec §1.3), kept OUT of `notes` so `highlights` can emit it
     # once even though two of its sources look the mirror up.
     gwas_note: str | None = None
+    # D30: the IDS withheld below `min_evidence`, not just how many. `surprising` and
+    # `good_news` grade the SAME SNPedia candidates, so summing the per-source counts
+    # reported one rsID twice; the deck counts distinct ids instead. `None` means the
+    # source reports no ids and the deck must fall back to its count.
+    withheld_ids: list | None = None
 
 
 @dataclass
@@ -3461,6 +3521,8 @@ def _discover_genotype_lenses(lens, min_evidence, pop, has_pf, limit, offset):
     bar = _GRADE_ORDER[min_evidence]
     kept = [c for c in cands if c.evidence.grade is None or _GRADE_ORDER[c.evidence.grade] <= bar]
     withheld = len(cands) - len(kept)
+    kept_ids = {id(c) for c in kept}
+    withheld_ids = [c.id for c in cands if id(c) not in kept_ids]
     # One lead per clump (the lens's best, not the highest magnitude); genosets unclumped.
     geno = [c for c in kept if c.kind == "genotype"]
     _assign_clumps([c.finding for c in geno], blocks)
@@ -3505,7 +3567,8 @@ def _discover_genotype_lenses(lens, min_evidence, pop, has_pf, limit, offset):
                 "risks": "no carried genotype or genoset rated Bad with magnitude >= 1",
             }[lens]
             _shortfall(notes, shortfall, f"no candidates for lens '{lens}': {reason}")
-    return _LensResult(insights, total, withheld, notes, shortfall_notes=shortfall,
+    return _LensResult(insights, total, withheld, notes, withheld_ids=withheld_ids,
+                       shortfall_notes=shortfall,
                        gwas_note=gwas_note)
 
 
@@ -3604,7 +3667,9 @@ def _discover_prs(pop, min_evidence, limit, offset) -> _PrsResult:
     for n in (_PERF_MISSING_NOTE, _PERF_UNREADABLE_NOTE):
         if n in out.notes:   # grading happened without the validation signal
             notes.append(n)
-    return _PrsResult(insights, total, len(withheld), notes, shortfall_notes=shortfall,
+    return _PrsResult(insights, total, len(withheld), notes,
+                      withheld_ids=[f.score_id for f, _ in withheld],
+                      shortfall_notes=shortfall,
                       base_rate=base)
 
 
@@ -3618,20 +3683,27 @@ def _discover_prs(pop, min_evidence, limit, offset) -> _PrsResult:
 # genotype-titled sentence for these two would need new medicine wording and a second
 # inclusion path. The gap is made visible instead of hidden: the `discover` docstring says
 # which pharmacogenes it can speak for, and every response that evaluated this source
-# carries `_PGX_GAP_NOTE`, which names no result.
+# carries `_pgx_gap_note()`, which names no result.
 _PGX_LEVEL_RANK = {"A": 0, "A/B": 1, "B": 2}    # the qualifying CPIC levels, best first
 _PGX_MAX_DRUGS = 5
 _PGX_INDETERMINATE = "Indeterminate"
 _PGX_TITLE = "{gene}: {phenotype}"
 # D14 puts the prescriber clause in `why`, not only in `caveats`: a client that shows only
 # `title` and `why` must still show it.
-_PGX_WHY = ("{phenotype} for {gene}; CPIC has prescribing guidance (level {best}) for "
-            "{drugs}; raise it with a prescriber or pharmacist before or when one of "
-            "them is prescribed")
-_PGX_BASIS = ("CPIC level {best} for {n} gene-drug pair(s); grades the guideline, not "
-              "this genotype call")
-_PGX_PLACEHOLDERS = ("{gene}", "{phenotype}", "{best}", "{drugs}")
+# D24: the level is stated PER DRUG. The old template put the best level on every drug in
+# the list, so "guidance (level A) for amitriptyline, brivaracetam, citalopram ..." was
+# false for each level-B drug in it, and `basis` repeated the same claim.
+_PGX_WHY = ("{phenotype} for {gene}; CPIC has prescribing guidance at {levels}; raise it "
+            "with a prescriber or pharmacist before or when one of them is prescribed")
+_PGX_BASIS = ("CPIC guidance for {n} gene-drug pair(s) ({counts}); grades the guideline, "
+              "not this genotype call")
+_PGX_PLACEHOLDERS = ("{gene}", "{phenotype}", "{levels}", "{counts}", "{n}")
 _PGX_NOT_A_PRESCRIPTION = "this is not a prescribing instruction"
+# D23(b): said on the insight itself, not only in the response notes.
+_PGX_OTHER_GENE_RE = re.compile(r"; see the ([^;]*?) result in this response")
+_PGX_ASSUMED_CAVEAT = ("phenotype_from_assumed_reference: no site of this gene was "
+                       "measured in this upload; the result is read from the absence of "
+                       "variant rows, so it is not graded A and names no action")
 # D14, machine-checkable: none of these stems may occur in the FIXED TEMPLATE TEXT of
 # `title` and `why`. Phenotype and drug names are data, not wording (pgx_panel.json has
 # `Decreased Function`, `Increased Function`, `Possible Decreased Function`), so the
@@ -3640,14 +3712,98 @@ _PGX_NOT_A_PRESCRIPTION = "this is not a prescribing instruction"
 _PGX_FORBIDDEN_RE = re.compile(
     r"\b(?:change|adjust|dos(?:e|age|ing)|switch|avoid|stop|increas|decreas|reduc)\w*",
     re.IGNORECASE)
-_PGX_GAP_NOTE = ("two pharmacogenes with CPIC guidance, VKORC1 (warfarin) and CYP4F2, "
-                 "are not covered by discover; use pharmacogenomics(gene=...) for them")
+# D25: the gap note's count is READ FROM THE DATA, never typed. The old sentence said
+# "two pharmacogenes ... VKORC1 (warfarin) and CYP4F2", which is a hand-maintained claim
+# about a list that changes with the bundle and with `pgx.NOT_CALLABLE`.
+_PGX_GAP_FALLBACK = ("some genes with CPIC guidance are not covered by discover; use "
+                     "pharmacogenomics(gene=...) for them")
+
+
+def _pgx_gap_note() -> str:
+    """D17/D25. The genes with CPIC guidance that this server does not call at all, by
+    count and name, from `pgx.NOT_CALLABLE`. Emitted whenever the pharmacogenomics source
+    was evaluated, including when it raised, so the gap is never hidden by a failure —
+    which is why it must not depend on that call's result."""
+    try:
+        from . import pgx               # function-local: pgx imports .tools
+        names = sorted(pgx.NOT_CALLABLE)
+    except Exception:                   # noqa: BLE001 — a note must never fail a call
+        _log.exception("pharmacogenomics not-callable list unavailable")
+        return _PGX_GAP_FALLBACK
+    if not names:
+        return _PGX_GAP_FALLBACK
+    return (f"{len(names)} gene(s) with CPIC guidance are not called by this server at "
+            f"all ({', '.join(names)}); pharmacogenomics() says why for each")
 
 
 def _pgx_drug_list(drugs) -> str:
     shown = ", ".join(drugs[:_PGX_MAX_DRUGS])
     extra = len(drugs) - _PGX_MAX_DRUGS
     return f"{shown} and {extra} more" if extra > 0 else shown
+
+
+def _pgx_level_phrase(pairs) -> str:
+    """D24: the level PER DRUG, never the best level applied to all. "level A for
+    amitriptyline, brivaracetam, citalopram ... and 10 more" was false for every level-B
+    drug in that list. -> "A for x and y; B for z", capped like the old drug list, with
+    the best level first."""
+    by_level: dict = {}
+    for d in pairs:
+        by_level.setdefault(d.level, set()).add(d.drug)
+    parts = []
+    for level in sorted(by_level, key=lambda v: _PGX_LEVEL_RANK[v]):
+        parts.append(f"{level} for {_pgx_drug_list(sorted(by_level[level]))}")
+    return "; ".join(parts)
+
+
+def _pgx_level_counts(pairs) -> str:
+    """D24 for `basis`: the pair count AT EACH LEVEL, best level first."""
+    by_level: dict = {}
+    for d in pairs:
+        by_level.setdefault(d.level, set()).add(d.drug)
+    return ", ".join(f"{len(by_level[lv])} at level {lv}"
+                     for lv in sorted(by_level, key=lambda v: _PGX_LEVEL_RANK[v]))
+
+
+def _pgx_typical_phenotype(gd, pgx):
+    """D23(a). The gene's POPULATION-TYPICAL phenotype, from the bundle's own CPIC allele
+    frequencies: the phenotype of the diplotype made from the allele that is the most
+    frequent one in the largest number of CPIC population groups.
+    -> (phenotype, None) or (None, why it could not be determined).
+
+    This replaces `pgx._normal_phenotype`, which used the phenotype of the REFERENCE
+    allele pair. For CYP3A5 those are opposites: the reference `*1` pair is Normal
+    Metabolizer, but `*3` (No function) is the common allele — 0.924 in Europeans — so the
+    population-typical CYP3A5 result is Poor Metabolizer at 0.857 of Europeans
+    (specs/pharmacogenomics/research.md section on rs776746). The old rule therefore
+    called the ordinary result notable and the notable one ordinary: a genome with no call
+    at rs776746 was shown a grade-A "discuss with a clinician" card for `*3/*3`, while the
+    expresser that CPIC's tacrolimus guidance is actually about got nothing.
+
+    A tie between two alleles is NOT resolved: with no single typical allele the deck
+    cannot say which result differs from ordinary care, so no insight is emitted and the
+    gene is named in the gap note (D23(a), second clause)."""
+    votes: dict = {}
+    for pop in sorted({p for f in gd.freq.values() for p in f}):
+        best, best_f = None, -1.0
+        for allele in gd.alleles:
+            f = gd.freq.get(allele, {}).get(pop)
+            if f is not None and f > best_f:
+                best, best_f = allele, f
+        if best is not None:
+            votes[best] = votes.get(best, 0) + 1
+    if not votes:
+        return None, "the bundle carries no allele frequencies for it"
+    ranked = sorted(votes.items(), key=lambda kv: (-kv[1], kv[0]))
+    if len(ranked) > 1 and ranked[0][1] == ranked[1][1]:
+        return None, ("no allele is the most common one in most populations "
+                      f"({ranked[0][0]} and {ranked[1][0]} tie)")
+    allele = ranked[0][0]
+    phenotype = pgx._phenotype_of(gd, allele, allele)[2]
+    if not phenotype:
+        return None, (f"the bundle gives no phenotype for {allele}/{allele}, its "
+                      "population-typical pair")
+    return phenotype, None
 
 
 def _pgx_insight(g, bundle, pgx) -> Insight | None:
@@ -3658,15 +3814,16 @@ def _pgx_insight(g, bundle, pgx) -> Insight | None:
     #    excluded, as is the single-site fallback (phenotype null, drugs listed).
     if not g.phenotype or len(g.phenotype_candidates) > 1:
         return None
-    # 2. non-normal and not indeterminate. A gene with no comparator yields NO insight:
-    #    "differs from None" must never turn a normal result into an insight.
+    # 2. not indeterminate, and DIFFERENT FROM THE POPULATION-TYPICAL PHENOTYPE (D23(a)).
+    #    A gene whose typical phenotype cannot be determined yields NO insight:
+    #    "differs from None" must never turn an ordinary result into an insight.
     if g.phenotype == _PGX_INDETERMINATE:
         return None
     gd = bundle.genes.get(g.gene)       # .get: load_bundle moves malformed genes to
     if gd is None:                     # bundle.dropped, and PgxOut can carry genes
         return None                    # that are not in bundle.genes -> no KeyError
-    normal = pgx._normal_phenotype(gd)
-    if normal is None or g.phenotype == normal:
+    typical, _why = _pgx_typical_phenotype(gd, pgx)
+    if typical is None or g.phenotype == typical:
         return None
     # 3. at least one CPIC A, A/B or B pair that applies to this phenotype.
     #    `applies_to_scores` (DPYD's activity-score path) is ignored: once rule 2 holds,
@@ -3679,17 +3836,29 @@ def _pgx_insight(g, bundle, pgx) -> Insight | None:
     best = min((d.level for d in pairs), key=lambda v: _PGX_LEVEL_RANK[v])
     title = _PGX_TITLE.format(gene=g.gene, phenotype=g.phenotype)
     caveats = [f"call_confidence:{g.confidence}", _PGX_NOT_A_PRESCRIPTION]
-    caveats += [c for c in g.caveats if c not in caveats]
+    # D23(b). A phenotype resting ENTIRELY on assumed-reference sites is an inference from
+    # the absence of rows, not a measurement: it never carries grade A and never carries
+    # `discuss_with_clinician`, because a card that invites a conversation with a
+    # prescriber must rest on something the sequencing actually saw.
+    assumed_only = g.sites_measured == 0 and g.sites_assumed > 0
+    grade = "B" if (assumed_only or best != "A") else "A"
+    if assumed_only:
+        caveats.append(_PGX_ASSUMED_CAVEAT)
+    # D30: `pharmacogenomics()` says "see the ABCG2 result in this response", which is
+    # true there and false here — the deck shows at most one pharmacogene per round and
+    # may not show that gene at all. Point at the call that does have it.
+    caveats += [_PGX_OTHER_GENE_RE.sub(r"; \1 is reported by pharmacogenomics()", c)
+                for c in g.caveats if c not in caveats]
     return Insight(
         id=g.gene, kind="pharmacogene", source="cpic", title=title,
-        why=_PGX_WHY.format(phenotype=g.phenotype, gene=g.gene, best=best,
-                            drugs=_pgx_drug_list(sorted({d.drug for d in pairs}))),
+        why=_PGX_WHY.format(phenotype=g.phenotype, gene=g.gene,
+                            levels=_pgx_level_phrase(pairs)),
         gene=g.gene,
-        evidence=Evidence(grade="A" if best == "A" else "B",
-                          basis=_CLAIM_PREFIX + _PGX_BASIS.format(best=best,
-                                                                  n=len(pairs)),
+        evidence=Evidence(grade=grade,
+                          basis=_CLAIM_PREFIX + _PGX_BASIS.format(
+                              counts=_pgx_level_counts(pairs), n=len(pairs)),
                           pmids=[]),
-        actionability=_actionability("cpic"),
+        actionability="none" if assumed_only else _actionability("cpic"),
         sensitivity=_sensitivity("cpic", title=title, gene=g.gene),
         caveats=caveats, next=[f'pharmacogenomics(gene="{g.gene}")'])
 
@@ -3701,12 +3870,44 @@ def _discover_pgx(min_evidence) -> _LensResult:
     from . import pgx                   # function-local: pgx imports .tools
     out = pgx._pharmacogenomics(None)
     bundle = pgx.load_bundle()
-    cands = [i for i in (_pgx_insight(g, bundle, pgx) for g in out.genes)
-             if i is not None]
+    cands, undetermined, no_comparison = [], [], []
+    for g in out.genes:
+        insight = _pgx_insight(g, bundle, pgx)
+        if insight is not None:
+            cands.append(insight)
+            continue
+        # D25 (Rule 11): a gene that produced no insight must say which of the two
+        # reasons it was. "No candidates" on an upload where all eleven genes are
+        # undetermined reads as "nothing to discuss", and "could not be determined from
+        # this genome" is untrue of VKORC1, whose diplotype WAS called and which simply
+        # has no CPIC phenotype to compare.
+        if g.confidence == "not_determined":
+            undetermined.append(g.gene)
+            continue
+        gd = bundle.genes.get(g.gene)
+        if not g.phenotype or (gd is not None
+                               and _pgx_typical_phenotype(gd, pgx)[0] is None):
+            no_comparison.append(g.gene)
+    notes: list = []
+    if undetermined:
+        notes.append(
+            f"{len(undetermined)} pharmacogene(s) could not be determined from this "
+            f"genome and are not shown here ({', '.join(sorted(undetermined))}); "
+            "pharmacogenomics() shows which sites were read and which were not")
+    if no_comparison:
+        notes.append(
+            f"{len(no_comparison)} pharmacogene(s) were called but have no "
+            "population-typical phenotype in the reference bundle to compare against "
+            f"({', '.join(sorted(no_comparison))}), so discover cannot say whether the "
+            "result differs from ordinary care; pharmacogenomics(gene=...) reports them")
     bar = _GRADE_ORDER[min_evidence]
     kept = sorted((i for i in cands if _GRADE_ORDER[i.evidence.grade] <= bar),
                   key=lambda i: (_GRADE_ORDER[i.evidence.grade], i.id))
-    return _LensResult(kept, len(kept), len(cands) - len(kept), [])
+    kept_ids = {i.id for i in kept}
+    # total_matches is the count AFTER the min_evidence filter, as every other source
+    # reports it (`total = len(ordered)` / `len(eligible)` / `len(ranked)`).
+    return _LensResult(kept, len(kept), len(cands) - len(kept), notes,
+                       withheld_ids=[i.id for i in cands if i.id not in kept_ids])
 
 
 # ─── fun lens: curated traits panel (fun-traits spec) ────────────────────────
@@ -4570,6 +4771,8 @@ def _discover_fun(pop, gate_pop, min_evidence, limit, offset, only_ids=None,
     kept = [t for t in traits if _GRADE_ORDER[t["evidence"]["grade"]] <= bar]
     kept_models = [m for m in models if _GRADE_ORDER[m["evidence"]["grade"]] <= bar]
     withheld = len(traits) + len(models) - len(kept) - len(kept_models)
+    kept_ids = {e["id"] for e in kept} | {e["id"] for e in kept_models}
+    withheld_ids = [e["id"] for e in [*traits, *models] if e["id"] not in kept_ids]
     sites = [t["snp"] for t in kept] + [s for m in kept_models for s in m["sites"]]
     freqs = _fun_pop_freq(pop, [s["rsid"] for s in sites]) if sites else {}
     ctx = _FunCtx()
@@ -4700,7 +4903,8 @@ def _discover_fun(pop, gate_pop, min_evidence, limit, offset, only_ids=None,
     if total == 0 and not n_und and not withheld:
         _shortfall(notes, shortfall,
                    "no candidates for lens 'fun': the panel has no valid entries")
-    return _LensResult(insights, total, withheld, notes, shortfall_notes=shortfall)
+    return _LensResult(insights, total, withheld, notes, shortfall_notes=shortfall,
+                       withheld_ids=withheld_ids)
 
 
 # ─── lens 'highlights' (the default) and lens 'actionable' (spec §6, §7) ─────
@@ -4728,6 +4932,22 @@ class _DeckResult:
     population: str | None
     population_source: str | None
     base_rate: BaseRate | None = None
+
+
+def _deck_withheld(results) -> int:
+    """D30. DISTINCT ids withheld below the bar across the deck's sources. `surprising`
+    and `good_news` grade the same SNPedia candidate set, so the plain sum reported the
+    same rsID twice and the deck said more was held back than existed. A source that
+    reports no ids (none do today, but the field is optional) still contributes its
+    count."""
+    ids: set = set()
+    extra = 0
+    for r in results.values():
+        if r.withheld_ids is None:
+            extra += r.withheld_below_evidence
+        else:
+            ids |= set(r.withheld_ids)
+    return len(ids) + extra
 
 
 def _deck_withheld_note(w, min_evidence) -> str:
@@ -4773,6 +4993,14 @@ def _deck_sources(names, min_evidence, pop, has_pf, gate_pop, only_ids=None):
         except GenoscopeError as e:
             unavailable.append((name, e.message))
             continue
+        except Exception as e:          # noqa: BLE001 — D27
+            # A zero-byte or corrupt prs.db raises sqlite3.DatabaseError, not
+            # GenoscopeError, and the default call turned that into an opaque ToolError
+            # with no message the model could act on. The GWAS and pharmacogenomics
+            # readers already degrade here; every source now does.
+            _log.exception("discover source %s failed", name)
+            unavailable.append((name, f"unreadable ({type(e).__name__})"))
+            continue
         if r.unavailable is not None:
             unavailable.append(("fun", r.unavailable))
             continue
@@ -4792,7 +5020,11 @@ def _deck_notes(names, results, unavailable):
         r = results.get(name)
         if r is None:
             continue
-        notes += [n for n in r.notes if n not in r.shortfall_notes]
+        # D30: de-duplicated. `surprising` and `good_news` read the same tables, so a
+        # degrade note such as "citation tables unavailable" arrived twice in one
+        # response, reading as two separate problems.
+        notes += [n for n in r.notes
+                  if n not in r.shortfall_notes and n not in notes]
     return notes
 
 
@@ -4840,13 +5072,18 @@ def _discover_highlights(min_evidence, population, limit, offset) -> _DeckResult
     k = len(held - {i.id for i in interleaved})
     total = len(interleaved)
     page = interleaved[offset:offset + limit]
-    w = sum(r.withheld_below_evidence for r in results.values())
+    w = _deck_withheld(results)
     notes = list(pop_notes) + _deck_notes(_HIGHLIGHT_SOURCES, results, unavailable)
+    # D30: the deck shows polygenic insights too, so when ancestry could not be inferred
+    # it must say which reference panel the percentiles are against; only
+    # `polygenic_extremes` said so before.
+    if pop is None and any(i.kind == "polygenic_score" for i in page):
+        notes.append(_FALLBACK_PANEL_NOTE)
     gwas = next((results[n].gwas_note for n in _HIGHLIGHT_SOURCES
                  if n in results and results[n].gwas_note), None)
     if gwas:                      # once, though two sources look the mirror up
         notes.append(gwas)
-    notes.append(_PGX_GAP_NOTE)   # D17, always: the gap is named, never a result
+    notes.append(_pgx_gap_note())  # D17, always: the gap is named, never a result
     if k:
         notes.append(f"{k} serious item(s) held back from this deck; "
                      "discover(lens='risks') lists SNPedia risk findings and may not "
@@ -4891,9 +5128,9 @@ def _discover_actionable(min_evidence, population, limit, offset) -> _DeckResult
     insights = [t[-1] for t in items]
     total = len(insights)
     page = insights[offset:offset + limit]
-    w = sum(r.withheld_below_evidence for r in results.values())
+    w = _deck_withheld(results)
     notes = list(pop_notes) + _deck_notes(_ACTIONABLE_SOURCES, results, unavailable)
-    notes.append(_PGX_GAP_NOTE)
+    notes.append(_pgx_gap_note())
     if w and len(page) < limit:
         notes.append(_deck_withheld_note(w, min_evidence))
     if total == 0 and w == 0 and not unavailable:
@@ -4903,32 +5140,103 @@ def _discover_actionable(min_evidence, population, limit, offset) -> _DeckResult
     return _DeckResult(page, total, w, notes, [_CLINICAL_NEXT], pop, src)
 
 
+def _medicine_advice(ins) -> str | None:
+    """D26. The matched phrase when a RENDERED insight reads as advice about a medicine,
+    whatever produced it, else None. D14 is about what the person reads, not about which
+    template wrote it: a SNPedia summary saying "Reduce warfarin dose; stop if bleeding"
+    is medicine advice however faithfully it was copied, and it was being printed verbatim
+    in the same response that said VKORC1 is not covered.
+
+    Scoped deliberately: an advisory verb near a medicine or dose word. The CPIC template
+    check (`_PGX_FORBIDDEN_RE`) cannot be reused on free text, because "increased risk" and
+    "decreased function" are ordinary genetics wording that appears in most SNPedia
+    summaries; running it over every string would withhold almost the whole deck and teach
+    nobody anything."""
+    for text in (ins.title, ins.why, ins.outcome, ins.self_check,
+                 *(ins.caveats or [])):
+        if not text:
+            continue
+        m = _MEDICINE_ADVICE_RE.search(text)
+        if m:
+            return m.group(0)
+    return None
+
+
+def _withhold_medicine_advice(insights, notes) -> list:
+    """Drop the insights whose own rendered text reads as medicine advice and say so
+    (D26: withheld with a note, never silently reworded). The count and the source are
+    named; the offending phrase is not repeated, which would defeat the point."""
+    keep, dropped = [], []
+    for ins in insights:
+        phrase = _medicine_advice(ins)
+        if phrase is None:
+            keep.append(ins)
+        else:
+            dropped.append(ins)
+            _log.warning("withheld insight %s (%s): source text reads as medicine "
+                         "advice (%r)", ins.id, ins.source, phrase)
+    if dropped:
+        srcs = ", ".join(sorted({i.source for i in dropped}))
+        notes.append(
+            f"{len(dropped)} item(s) were withheld because the source text reads as "
+            f"advice about a medicine ({srcs}); this server never relays a prescribing "
+            "instruction, and never rewords one to get around that")
+    return keep
+
+
 def _discover(lens, min_evidence, population, limit, offset) -> DiscoverOut:
     """Blocking worker for `discover`; arguments are already validated/normalised."""
     if lens in ("highlights", "actionable"):
-        d = (_discover_highlights if lens == "highlights"
-             else _discover_actionable)(min_evidence, population, limit, offset)
+        try:
+            d = (_discover_highlights if lens == "highlights"
+                 else _discover_actionable)(min_evidence, population, limit, offset)
+        except GenoscopeError:
+            raise                    # already structured (no genome, for instance)
+        except Exception as e:       # noqa: BLE001 — D27: never an opaque ToolError
+            # The per-source catch in `_deck_sources` handles a source that cannot be
+            # read; this catches the deck's own prelude, which reads snpedia.db for
+            # population inference and so has no source to be degraded away.
+            _log.exception("discover deck %s failed", lens)
+            raise GenoscopeError(
+                f"a data file this deck reads is unreadable ({type(e).__name__}); "
+                f"lens {lens!r} cannot be built from it",
+                suggestion="rebuild or restore the catalog, or try "
+                           "discover(lens='fun')") from e
+        notes = list(d.notes)
+        insights = _withhold_medicine_advice(d.insights, notes)
+        base = d.base_rate if any(i.kind == "polygenic_score" for i in insights) else None
         return DiscoverOut(
             total_matches=d.total_matches, lens=lens, population=d.population,
             population_source=d.population_source, min_evidence=min_evidence,
-            withheld_below_evidence=d.withheld_below_evidence, insights=d.insights,
-            base_rate=d.base_rate, notes=d.notes, next=d.next)
+            withheld_below_evidence=d.withheld_below_evidence, insights=insights,
+            base_rate=base, notes=notes, next=d.next)
     pop, src, notes, has_pf, gate_pop = _discover_population(population, lens)
     base = None
-    if lens == "polygenic_extremes":
-        r = _discover_prs(pop, min_evidence, limit, offset)
-        base = r.base_rate
-    elif lens == "fun":
-        r = _discover_fun(pop, gate_pop, min_evidence, limit, offset)
-    else:
-        r = _discover_genotype_lenses(lens, min_evidence, pop, has_pf, limit, offset)
+    try:
+        if lens == "polygenic_extremes":
+            r = _discover_prs(pop, min_evidence, limit, offset)
+            base = r.base_rate
+        elif lens == "fun":
+            r = _discover_fun(pop, gate_pop, min_evidence, limit, offset)
+        else:
+            r = _discover_genotype_lenses(lens, min_evidence, pop, has_pf, limit, offset)
+    except GenoscopeError:
+        raise               # already structured: the lens has nothing else to show
+    except Exception as e:  # noqa: BLE001 — D27: never an opaque ToolError
+        _log.exception("discover lens %s failed", lens)
+        raise GenoscopeError(
+            f"a data file this lens reads is unreadable ({type(e).__name__}); "
+            f"lens {lens!r} cannot be built from it",
+            suggestion="rebuild or restore the catalog, or try another lens") from e
     lens_notes = list(r.notes)
     if r.gwas_note:                     # single lenses: after the lens's own notes
         lens_notes.append(r.gwas_note)
+    all_notes = notes + lens_notes
+    insights = _withhold_medicine_advice(r.insights, all_notes)
     return DiscoverOut(
         total_matches=r.total_matches, lens=lens, population=pop, population_source=src,
         min_evidence=min_evidence, withheld_below_evidence=r.withheld_below_evidence,
-        insights=r.insights, base_rate=base, notes=notes + lens_notes)
+        insights=insights, base_rate=base, notes=all_notes)
 
 
 @mcp.tool()

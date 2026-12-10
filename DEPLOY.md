@@ -129,6 +129,17 @@ EOF
 fly ssh console -C 'sh -lc "cd /data/data && gunzip -f gwas.db.gz"'
 ```
 
+**Rebuild `gene_lookup` after this release.** `build_gene_lookup.py` now records every
+dbSNP GENEINFO symbol for an rsID (joined with `/`), not just the first, so that a serious
+gene listed second — dbSNP writes `LOC100996442:100996442|BRCA1:672` — reaches
+`discover`'s hold-back rule. The already-seeded `data/snpedia.db` keeps the single-symbol
+values until the scan is re-run, so `discover` can still show a finding as `light` whose
+second gene is in the ACMG list. Re-run the dbSNP scan with the rest of the SNPedia build
+(`build_gene_lookup.py --dbsnp ref/dbsnp_GRCh37_chr.vcf.gz --snpedia data/snpedia.db`,
+about 15-20 minutes) and re-seed `snpedia.db`. Nothing else depends on the format: both
+the `gene=` filter and the displayed gene read the same column, and readers split it on
+non-alphanumerics.
+
 No `GWAS_DB` setting is needed in `fly.toml`, the `Dockerfile` or `entrypoint.sh`: none
 of them sets `CLINVAR_DB`, `SNPEDIA_DB` or the other catalog variables either. The
 default `data/gwas.db` resolves through the `/app/data -> /data/data` symlink and

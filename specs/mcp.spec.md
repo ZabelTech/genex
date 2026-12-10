@@ -226,7 +226,15 @@ approach fixes that. Covered by FP/FN unit tests.
 **sole** gene source. `build_gene_lookup.py` scans the dbSNP cache once
 (`bcftools -i 'ID=@list'` filtered to the 74,722 `genotype_attrs` rsIDs, ~15-20 min)
 and writes `gene_lookup(rsid, gene)` into `data/snpedia.db` from the authoritative
-`GENEINFO=SYMBOL:GENEID|…` field. `query_findings` resolves `gene` by a single JOIN
+`GENEINFO=SYMBOL:GENEID|…` field — **every symbol of that field, joined with `/`**
+(claim-evidence D30; de-duplicated, at most four). Keeping only the first hid a serious
+gene listed second: dbSNP writes `LOC100996442:100996442|BRCA1:672` for a variant in an
+overlapping locus, so `discover`'s `sensitivity` gene rule, which is what holds a BRCA1
+finding out of the default deck, never saw the symbol that mattered. Readers split the
+value on non-alphanumerics, so a composite is matched symbol by symbol and displays like
+the curated panel's `HERC2/OCA2`. Takes effect on the next
+`build_gene_lookup.py` run; the existing `snpedia.db` keeps single symbols until then.
+`query_findings` resolves `gene` by a single JOIN
 — **the same source for both the gene filter and the displayed gene**, so they
 can't diverge. `gene` is null where dbSNP assigns none (e.g. intergenic), and when
 the table isn't built a `gene=` filter returns a structured `not_found`. No
@@ -470,9 +478,13 @@ Implementation notes:
   unasked; it is a KEYWORD GUESS over the title, summary and GWAS traits plus two gene
   lists (ACMG SF v3.3 and a fixed list), so it misclassifies in three ways: false
   positives (a light item whose title happens to contain "cancer"), false negatives (a
-  serious item whose wording avoids every keyword — the list is whole-word, so
-  "cancerous" does not match), and a *change over time*: building `data/gwas.db` can flip
-  a SNPedia insight from `health` to `serious`, because a catalog trait keyword counts.
+  serious item whose wording avoids every keyword — "haemochromatosis" and "coronary
+  artery disease" are not in the list), and a *change over time*: building `data/gwas.db`
+  can flip a SNPedia insight from `health` to `serious`, because a catalog trait keyword
+  counts. Keywords match as case-insensitive SUBSTRINGS with a short exception list, so
+  compounds are caught ("lung adenocarcinoma", "glioma", "cystic fibrosis carrier") while
+  "tumour necrosis factor levels" is not; whole-word matching let every compound through
+  as light.
   An `Insight` from a SNPedia genotype may carry up to three **`evidence.associations`**
   (`GwasStatement`: EFO trait, `efo_id`, distinct `publications`, `best_p`, always grade
   **`B`**, `basis`, catalog `release`) — a SEPARATE statement beside the SNPedia claim

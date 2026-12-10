@@ -27,6 +27,7 @@ import argparse
 import csv
 import datetime
 import io
+import math
 import os
 import re
 import shutil
@@ -142,9 +143,34 @@ def _open_assoc(path):
     return fh, fh.close, None
 
 
+# D28. The cohort label is free text in the catalog: the same cohort is written `UKB`,
+# `UKBB`, `UK Biobank`, `UKBiobank`, `UK_Biobank`, `UKB-PPP`, and inside longer
+# `|`-separated lists such as `UKB;FinnGen`. Matching only the exact tokens `UKB` and
+# `UKBB` counted all the other spellings as independent cohorts, so rule R2 claimed a
+# replication it had not shown. Comparison is case-insensitive and separator-insensitive:
+# every non-alphanumeric character is stripped before the prefix test, so `UK_Biobank`,
+# `UK-Biobank` and `UK Biobank` all normalise to `UKBIOBANK`.
+# `[^A-Za-z0-9]` not `\W`: `_` is a word character, so `\W*` missed `UK_Biobank`.
+_UKB_RE = re.compile(r"^[^A-Za-z0-9]*UK[^A-Za-z0-9]*BIOBANK"
+                     r"|^[^A-Za-z0-9]*UKBB?\b", re.IGNORECASE)
+
+
+def _is_ukb_cohort(label: str) -> bool:
+    """True when one cohort label names UK Biobank, however it is spelled: `UKB`, `UKBB`,
+    `UK Biobank`, `UKBiobank`, `UK_Biobank`, `ukb`, and sub-cohorts of the same
+    participants (`UKB-PPP`, `UKBiobankWES`).
+
+    Deliberately NOT a match on the separator-stripped string: `UK Blood Donors` collapses
+    to `UKBLOODDONORS`, which starts with `UKB` while being a different cohort. The
+    separator has to survive the comparison for the word boundary to mean anything."""
+    return bool(_UKB_RE.search(label))
+
+
 def read_studies(path) -> dict:
-    """STUDY ACCESSION -> True when its `|`-separated COHORT names UK Biobank. A study
-    absent from this map counts as non-UKB (and is counted in the build report)."""
+    """STUDY ACCESSION -> True when any of its cohort labels names UK Biobank. A study
+    absent from this map counts as non-UKB (and is counted in the build report). Cohort
+    lists use `|` in the catalog's own column and `;` or `,` inside a label, so all three
+    are treated as separators."""
     out = {}
     with open(path, encoding="utf-8", errors="replace", newline="") as fh:
         idx, rows = _tsv_rows(fh, STUDY_COLS, os.path.basename(path))
@@ -153,8 +179,8 @@ def read_studies(path) -> dict:
             acc = row[acc_i].strip()
             if not acc:
                 continue
-            tokens = {t.strip().upper() for t in row[coh_i].split("|")}
-            out[acc] = bool(tokens & {"UKB", "UKBB"}) or out.get(acc, False)
+            labels = re.split(r"[|;,]", row[coh_i])
+            out[acc] = any(_is_ukb_cohort(t) for t in labels) or out.get(acc, False)
     return out
 
 
@@ -201,9 +227,21 @@ def scan_associations(assoc_path, studies, efo_map, counts) -> tuple:
             if not _RSID_ONLY.match(rsid):
                 counts["rows_not_single_rsid"] += 1
                 continue
+            # D28: an empty PUBMEDID is not a publication. Counting it as one let a pair
+            # with a single real report reach two "distinct PMIDs" and pass R2.
+            pmid = row[i_pmid].strip()
+            if not pmid:
+                counts["rows_no_pmid"] += 1
+                continue
             try:
                 mlog = float(row[i_mlog])
             except (TypeError, ValueError):
+                counts["rows_bad_pvalue"] += 1
+                continue
+            # D28: `inf` (and `nan`) are not significance values. `float("inf")` passes
+            # `> MLOG_CUTOFF` and would be stored as the pair's best, so the mirror would
+            # report a best p of whatever text that row carried.
+            if not math.isfinite(mlog):
                 counts["rows_bad_pvalue"] += 1
                 continue
             if not mlog > MLOG_CUTOFF:
@@ -214,7 +252,6 @@ def scan_associations(assoc_path, studies, efo_map, counts) -> tuple:
                 counts["rows_no_uri"] += 1
                 continue
             counts["rows_kept"] += 1
-            pmid = row[i_pmid].strip()
             acc = row[i_acc].strip()
             if acc and acc not in studies:
                 missing_studies.add(acc)
@@ -224,6 +261,19 @@ def scan_associations(assoc_path, studies, efo_map, counts) -> tuple:
             cur = row[i_cur].strip()
             if _DIGITS.match(cur) and f"rs{cur}" != rsid:
                 aliases.setdefault(f"rs{cur}", set()).add(rsid)
+            # D28, the composite-trait reading, stated once here and in the spec: a row
+            # whose MAPPED_TRAIT is a list ("body mass index, waist-hip ratio") carries
+            # one URI per trait, and this builder SPLITS it into one pair per trait,
+            # attributing the row's p-value and publication to EACH of them. That is the
+            # reading the GWAS Catalog's own data model implies (the association is
+            # reported against every mapped trait), and it is the one the statement's
+            # wording has to be true under: "reports this variant associated with
+            # {trait}" is a claim about that one trait, which the row does make. The
+            # alternative — treating the composite as a single trait named by the joined
+            # string — would invent a phenotype no study measured. The cost of this
+            # reading is that two pairs can rest on the same two publications; the
+            # statement never says the publications are independent of each other, only
+            # that they are distinct reports.
             for uri in uris:
                 eid = _efo_id(uri)
                 label = efo_map.get(uri)
@@ -355,6 +405,7 @@ def _remove(path):
 def _new_counts() -> dict:
     return {"rows_read": 0, "rows_kept": 0, "rows_not_single_rsid": 0,
             "rows_bad_pvalue": 0, "rows_above_threshold": 0, "rows_no_uri": 0,
+            "rows_no_pmid": 0,
             "pairs_before_r2": 0, "pairs": 0, "rsids": 0, "aliases": 0,
             "aliases_dropped": 0, "studies_missing_from_studies_file": 0}
 
@@ -406,7 +457,8 @@ def _report(c, release, release_source, out_path, log):
     log(f"rows read {c['rows_read']:,}; kept {c['rows_kept']:,} "
         f"(dropped: not a single rsID {c['rows_not_single_rsid']:,}, "
         f"p above 5e-8 {c['rows_above_threshold']:,}, "
-        f"unparsable PVALUE_MLOG {c['rows_bad_pvalue']:,}, "
+        f"unparsable or non-finite PVALUE_MLOG {c['rows_bad_pvalue']:,}, "
+        f"no PUBMEDID {c['rows_no_pmid']:,}, "
         f"no MAPPED_TRAIT_URI {c['rows_no_uri']:,})")
     log(f"pairs before R2 {c['pairs_before_r2']:,}; after R2 {c['pairs']:,} "
         f"over {c['rsids']:,} rsIDs (expected about {EXPECTED_PAIRS:,} / "

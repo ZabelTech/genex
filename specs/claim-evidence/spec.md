@@ -79,16 +79,52 @@ Behaviour:
    of 60,644 (R§3). The 38,794 R2 expectation of step 5 and the build report was
    measured with the strict `P-VALUE < 5e-8` test, so it matches `> 7.30103` and does not
    match `>= 7.30103`. Use `PVALUE_MLOG`, never `float(P-VALUE)` (R§2: `1E-5698`
-   underflows). A row with an empty or non-numeric `PVALUE_MLOG` is skipped and counted.
+   underflows). A row with an empty or non-numeric `PVALUE_MLOG` is skipped and counted,
+   and so is a row whose `PVALUE_MLOG` is non-finite (**D28**: `float("inf") > 7.30103` is
+   True, so an `inf` row was kept and became the pair's best, making the mirror report
+   that row's `P-VALUE` text as the strongest evidence for the claim). A row with an
+   **empty `PUBMEDID` is skipped and counted (D28)**: it is not a publication, and
+   counting the empty string as a distinct PMID let a pair with one real report pass
+   R2's "at least two publications".
 4. **Pairs.** A row with k `MAPPED_TRAIT_URI` values (comma separated) counts for each of
    the k terms. The key is `(rsid, efo_id)` with `efo_id` the bare id after the last `/`
    of the URI (e.g. `MONDO_0005148`). A row with no URI is skipped and counted.
+
+   **Composite mapped traits, the reading used and why (D28).** A row whose
+   `MAPPED_TRAIT` is a list ("body mass index, waist-hip ratio") carries one URI per
+   trait, and the builder SPLITS it into one pair per trait, attributing that row's
+   p-value and publication to each of them. That is the reading the catalog's own data
+   model implies -- the association is reported against every mapped trait -- and it is
+   the reading the statement's wording is true under: "reports this variant associated
+   with {trait}" is a claim about that one trait, which the row does make. The
+   alternative, treating the composite as a single trait named by the comma-joined
+   string, would invent a phenotype no study measured, and the trait label would be a
+   string absent from EFO. The cost of the reading used is that two pairs can rest on the
+   same two publications; the statement never says the two publications are independent
+   of each other, only that they are distinct reports. The trait label of a multi-URI row
+   always comes from the efo-map (step 6), never from the joined `MAPPED_TRAIT` text.
 5. **Rule R2 (D1).** A pair is stored only when it has at least two distinct `PUBMEDID`
    values passing step 3 **and** at least one of those PMIDs is "non-UKB": a PMID is
    non-UKB for a pair when none of **that PMID's supporting rows for that pair** has a
-   study with `UKB` or `UKBB` among the `|`-separated tokens of its `COHORT` (studies
-   joined by `STUDY ACCESSION`; a study missing from the studies file counts as non-UKB
-   and is counted in the build report). This is the **per-pair** reading, chosen
+   study whose `COHORT` names UK Biobank (studies joined by `STUDY ACCESSION`; a study
+   missing from the studies file counts as non-UKB and is counted in the build report).
+
+   **Cohort label matching, the documented list (D28).** `COHORT` is free text and the
+   same cohort is written many ways, so the column is split on `|`, `;` and `,` and each
+   label is tested case-insensitively against: `UKB`, `UKBB`, or `UK`-separator-`Biobank`
+   where the separator is any run of non-alphanumeric characters, including none
+   (`UKB`, `UKBB`, `ukb`, `UK Biobank`, `UKBiobank`, `UK_Biobank`, `UK-Biobank`). `UKB`
+   and `UKBB` match as whole words, so sub-cohorts of the same participants are matched
+   through a following non-alphanumeric character (`UKB-PPP`) or through the `Biobank`
+   spelling (`UKBiobankWES`). Matching only the exact tokens `UKB` and `UKBB`, as the
+   first implementation did, counted every other spelling as an independent cohort, so
+   R2 stored pairs whose two publications were the same 500,000 people -- the claim R2
+   exists to refuse. The comparison keeps separators rather than stripping them, because
+   the stripped form of `UK Blood Donors` is `UKBLOODDONORS`, which starts with `UKB`;
+   dropping a genuine replication is as wrong as inventing one. The documented
+   non-matches, pinned in a test beside the matches: `UK Blood Donors`,
+   `UK Household Longitudinal Study`, `UKBEC`, `FinnGen`, `23andMe`, `Biobank Japan`,
+   `deCODE`, `BioVU`, `Million Veteran Program`. This is the **per-pair** reading, chosen
    deliberately: D1 says "at least one of them does not list UK Biobank as a cohort", and
    a publication supports a pair through the rows reported for that pair. It is the
    reading consistent with research's `ukb_only` definition ("every supporting PMID has a
@@ -160,8 +196,10 @@ R§3's 38,794 by more than 5 percent, because the release changes about every tw
 `gwas_meta`. Indexed lookups only, no scan. Failure handling (never raises into
 `discover`):
 
-- file absent: note `"GWAS Catalog mirror not built (data/gwas.db); SNPedia insights
-  carry no GWAS statement"`;
+- file absent: note `"GWAS Catalog mirror not built ({path}); SNPedia insights
+  carry no GWAS statement"`, where `{path}` is `config.gwas_db_path()`, computed at call
+  time (**D30**: the path was hand-typed as `data/gwas.db`, so when `$GWAS_DB` pointed
+  elsewhere the note sent the reader to a file the server had never looked at);
 - file unreadable or lacking a table or the `release` key: note
   `"GWAS Catalog mirror unreadable (<exception class>); SNPedia insights carry no GWAS
   statement"`, the error is logged with `_log.exception`.
@@ -312,19 +350,43 @@ gene only (no summary).
    never given GWAS statements (section 9), so no GWAS trait can reach a panel item.
 4. **`serious`** when a keyword matches the title, the SNPedia finding summary (genotype
    insights only) or any attached GWAS statement `trait` (case-insensitive; matching
-   policy below): cancer, carcinoma, tumor, tumour, lymphoma, leukemia,
-   leukaemia, melanoma, Alzheimer, dementia, Parkinson, Huntington, amyotrophic,
-   frontotemporal, prion, Creutzfeldt, "sudden cardiac", "sudden death", "long QT",
-   Brugada, cardiomyopathy, arrhythmogenic, "aortic aneurysm", Marfan, schizophrenia,
-   bipolar, suicide, infertility, stillbirth, lethal, fatal; plus `ALS` matched
-   case-sensitively as the uppercase word only. Matching policy: each keyword is wrapped
-   `\b` ... `\b`; a single-word keyword additionally accepts an optional plural suffix
-   (`(?:s|es)?`) and a trailing possessive (`(?:'s|\u2019s)?`), and the stems `Parkinson`,
-   `Alzheimer`, `Huntington`, `Creutzfeldt`, `Marfan` also accept `ism`, `'s`, `s'`
-   (so `cancers`, `tumors`, `carcinomas`, `lymphomas`, `Parkinsonism` and `Alzheimer's`
-   match; `cancerous` does not and is a documented false negative). Multi-word keywords
-   match as written with the plural/possessive suffix on the last word. A polygenic score whose title or trait
-   matches is `serious`.
+   policy below). **Keyword list (D21/D22; pinned in a test, and no keyword is added or
+   removed without amending this list):** cancer, carcinoma, sarcoma, tumor, tumour,
+   lymphoma, leukemia, leukaemia, melanoma, myeloma, blastoma, glioma, mesotheli,
+   meningioma, neoplasm, malignan, metasta; Alzheimer, dementia, Parkinson, Huntington,
+   amyotrophic, "motor neuron disease", "motor neurone disease", frontotemporal, prion,
+   Creutzfeldt, "Lewy body", "multiple sclerosis", "muscular dystrophy", "spinal muscular
+   atrophy", ataxia; "sudden cardiac", "sudden death", "long QT", Brugada, cardiomyopathy,
+   arrhythmogenic, "aortic aneurysm", "heart failure", stroke, Marfan; schizophrenia,
+   bipolar, suicid, infertility, stillbirth, "sudden infant death", lethal, fatal;
+   "cystic fibrosis", "sickle cell", thalassemia, thalassaemia, Tay-Sachs,
+   phenylketonuria, Canavan, Niemann-Pick, Gaucher, haemophilia, hemophilia, Duchenne,
+   "fragile X"; plus `ALS` matched case-sensitively as the uppercase word only.
+
+   **Matching policy (D21).** Each keyword matches as a case-insensitive SUBSTRING, not
+   as a whole word. Whole-word matching let every compound through as `light`: a deck
+   built from real polygenic scores showed "lung adenocarcinoma" and "glioma" while
+   holding back only the third cancer, because neither string contains "cancer" as a
+   word. Substring matching also covers the plural, possessive and `ism` forms that
+   needed hand-written suffixes before (`cancers`, `Alzheimer's`, `Parkinsonism`), and
+   `cancerous` is no longer a false negative. Stems are deliberate: `mesotheli`,
+   `malignan`, `metasta`, `suicid` and `blastoma` each stand for a family of spellings.
+
+   **Exception list (D21).** Substring matching has measured false positives, so these
+   strings are removed from the text before the keywords are applied: "tumour necrosis
+   factor", "tumor necrosis factor", "anti-tumour necrosis factor", "anti-tumor necrosis
+   factor". Cytokine-level and anti-TNF-response traits are therefore `health`, while a
+   string that names an exception AND a real condition ("tumour necrosis factor levels
+   and glioma") is still `serious`. Both lists are pinned in a test against this section.
+
+   **Carrier findings (D22).** A carrier finding for a severe recessive condition is
+   `serious` through this rule, by the condition's own name: `CFTR: Cystic fibrosis
+   carrier` and `HBB: Sickle cell trait carrier; 1 in 4 children affected if partner is a
+   carrier` both reached the default deck before D22 with no held-back note. Carrier
+   status is reproductive information with real consequences; it sits behind the same
+   hold-back as the condition, reachable by lens and counted.
+
+   A polygenic score whose title or trait matches is `serious`.
 5. **`health`** otherwise.
 
 Keyword matching is a compiled regex built once at import. The ACMG list is read once
@@ -335,10 +397,12 @@ to non-serious).
 Known misclassifications (not fixed here; the docstring says only that `sensitivity` "can
 misclassify", the full list is in the `Insight.sensitivity` field comment and
 `specs/mcp.spec.md` section 8; section 8 below gives the docstring budget): keyword
-false positives (a protective "cancer" finding is `serious`), false negatives (no keyword
-or gene), and a SNPedia insight whose attached GWAS statement names a keyword trait is
-`serious` even though the SNPedia sentence does not (conservative; the item is merely
-held back from `highlights`).
+false positives (a protective "cancer" finding is `serious`, and a substring match
+inherits that -- "cancer-free survival" is `serious` too), false negatives (no keyword
+or gene; "haemochromatosis" and "coronary artery disease" are not in the list), and a
+SNPedia insight whose attached GWAS statement names a keyword trait is `serious` even
+though the SNPedia sentence does not (conservative; the item is merely held back from
+`highlights`). The direction of every one of these is to hold back more, not less.
 
 **GWAS trait counts toward `serious` (D15).** The keyword rule (rule 4) covers the trait
 of every GWAS statement attached to the insight, exactly as it covers the title and the
@@ -377,15 +441,46 @@ call (the existing worker; no new genome work) and builds at most one insight pe
    insight whose sentence cannot name one; no genotype-titled sentence is invented for
    them; VKORC1/warfarin is CPIC level A and appears only under
    `pharmacogenomics(gene=...)`; the response note below makes the gap visible);
-2. the phenotype is non-normal and not indeterminate: it differs from the bundle's normal
-   phenotype for that gene (`_normal_phenotype`, pgx.py:978) and is not the string
-   `Indeterminate` (several function pairs map to it in `pgx_panel.json`, e.g. CYP2C9
-   `n/a`, CYP3A5, NUDT15, TPMT, SLCO1B1, UGT1A1); an `Indeterminate` phenotype yields no
-   insight. When `_normal_phenotype(gd)` returns None for a gene whose phenotype is
-   determined (it can; pgx.py:978-986), there is no comparator and therefore **no insight**
-   (never "differs from None"; a normal result must not become an insight). A test pins
-   this. DPYD (activity-score lookup, normal comparator `2.0`: Normal Metabolizer) and
-   ABCG2 (`Normal Function`) do have comparators and can produce insights;
+2. the phenotype differs from the gene's POPULATION-TYPICAL phenotype and is not
+   indeterminate (D23). The phenotype must not be the string `Indeterminate` (several
+   function pairs map to it in `pgx_panel.json`, e.g. CYP2C9 `n/a`, CYP3A5, NUDT15, TPMT,
+   SLCO1B1, UGT1A1); an `Indeterminate` phenotype yields no insight.
+
+   **The comparator is the population-typical phenotype, not the reference-allele
+   phenotype (D23(a)).** `_pgx_typical_phenotype(gd)` reads the bundle's own CPIC allele
+   frequencies (`GeneData.freq`: allele -> {CPIC population group: fraction}), takes the
+   most frequent allele in each population group, takes the MODAL winner across groups,
+   and returns the phenotype of that allele paired with itself. No comparator, no
+   insight: the function returns `None` with a reason when the bundle carries no
+   frequencies for the gene, when the modal vote ties, or when the pair has no phenotype
+   (VKORC1, CYP4F2), and the gene is then named in a response note (below) rather than
+   silently dropped.
+
+   **Why the reference allele is the wrong comparator.** rs776746 is inverted on GRCh37:
+   the reference base C defines CYP3A5 `*3` (No function), so an all-reference genome is
+   `*3/*3`, Poor Metabolizer -- the ORDINARY result, 0.857 in Europeans
+   (`specs/pharmacogenomics/research.md`). Comparing against `_normal_phenotype` (the
+   phenotype of the reference-allele pair, `*1/*1` Normal Metabolizer) therefore inverted
+   the gene exactly: every genome with no call at that site got a grade-A "discuss with a
+   clinician" card for the commonest result, while the expresser -- the genome CPIC's
+   tacrolimus guidance is actually about -- got no insight at all. The typical-phenotype
+   rule agrees with `_normal_phenotype` for all ten other shipped genes, so CYP3A5 is the
+   only gene whose behaviour changes; a test asserts both halves of that against the
+   bundle.
+
+   **Deviation from D23(a)'s literal wording, recorded.** D23(a) asks that the comparison
+   be made on "the bundle's own recommendation TEXT" for the two phenotypes. The bundle
+   carries no recommendation text: the only per-phenotype signal in `pgx_panel.json` is
+   CPIC's strength label (Strong / Moderate / Optional / No Recommendation), and
+   `pgx.CLASSIFICATION_NOTE` already warns that a "Strong" recommendation "may well be to
+   use the standard dose". Firing only when the strength label differs was measured and
+   rejected: it silences CYP2C9, TPMT, NUDT15, DPYD, UGT1A1 and ABCG2 Poor/Decreased
+   Function -- the clinically loudest results in the panel -- leaving only CYP2C19 and
+   SLCO1B1. The population-typical phenotype is the strongest comparator the bundle can
+   actually determine, and it fixes the defect D23 was raised for.
+
+   DPYD (activity-score lookup, typical `2.0`: Normal Metabolizer) and ABCG2 (`Normal
+   Function`) have comparators and can produce insights.
 3. `g.drugs` contains at least one pair with `level` in {`A`, `A/B`, `B`} whose
    `applies_to_phenotypes` is null or includes the phenotype. For activity-score genes
    (DPYD), `_assign_drugs` (pgx.py:1247) populates `applies_to_scores` instead of
@@ -400,14 +495,26 @@ call (the existing worker; no new genome work) and builds at most one insight pe
 | `id` | gene symbol, e.g. `CYP2C19` |
 | `kind` / `source` | `pharmacogene` / `cpic` |
 | `title` | `"{gene}: {phenotype}"` |
-| `why` | `"{phenotype} for {gene}; CPIC has prescribing guidance (level {best}) for {drug list}; raise it with a prescriber or pharmacist before or when one of them is prescribed"` (drug list: up to 5 qualifying drugs alphabetical, then `and N more`). D14 requires the insight's own sentence to carry the prescriber clause, so it is in `why`, not only in `caveats`: a client that shows only `title` and `why` still shows it. |
+| `why` | `"{phenotype} for {gene}; CPIC has prescribing guidance at {levels}; raise it with a prescriber or pharmacist before or when one of them is prescribed"`. **`{levels}` states the level PER DRUG (D24)**: the qualifying levels best-first, each followed by its own drugs alphabetically -- `at A for clopidogrel, voriconazole; B for doxepin` -- with up to 5 drugs per level, then `and N more`. Flattening to the best level ("guidance (level A) for amitriptyline, brivaracetam, ... and 10 more") was false for every level-B drug in the list. D14 requires the insight's own sentence to carry the prescriber clause, so it is in `why`, not only in `caveats`: a client that shows only `title` and `why` still shows it. |
 | `gene` | the symbol |
-| `evidence.grade` | best qualifying level: `A` gives `A`; `A/B` or `B` gives `B` |
-| `evidence.basis` | `"claim-level: CPIC level {best} for {n} gene-drug pair(s); grades the guideline, not this genotype call"` |
+| `evidence.grade` | best qualifying level: `A` gives `A`; `A/B` or `B` gives `B`. **Capped at `B` when the phenotype rests entirely on assumed-reference sites** (`sites_measured == 0 and sites_assumed > 0`; D23(b)). |
+| `evidence.basis` | `"claim-level: CPIC guidance for {n} gene-drug pair(s) ({counts}); grades the guideline, not this genotype call"`, where `{counts}` names the count at each level best-first (`2 at level A, 1 at level B`) rather than repeating the best level (D24). |
 | `caveats` | `"call_confidence:{g.confidence}"`, plus the gene's own `g.caveats` verbatim (de-duplicated) |
 | `call`, `rarity`, `direction`, `magnitude` | `null` |
-| `actionability` / `sensitivity` | `discuss_with_clinician` / section 4.2 (gene in ACMG list gives `serious`, else `health`) |
+| `actionability` / `sensitivity` | `discuss_with_clinician`, or **`none` when the phenotype rests entirely on assumed-reference sites** (D23(b)) / section 4.2 (gene in ACMG list gives `serious`, else `health`) |
 | `next` | `["pharmacogenomics(gene=\"{gene}\")"]` |
+
+**Phenotype from assumed reference only (D23(b)).** When `g.sites_measured == 0` and
+`g.sites_assumed > 0`, the phenotype is read from the ABSENCE of variant rows, not from a
+measurement. Such an insight is capped at grade `B`, carries `actionability='none'` (so it
+can never reach `lens='actionable'`, whose whole promise is that there is something to
+do), and carries the caveat
+`"phenotype_from_assumed_reference: no site of this gene was measured in this upload; the
+result is read from the absence of variant rows, so it is not graded A and names no
+action"`. With the current bundle this state is not reachable end to end -- an
+all-reference call yields each gene's reference phenotype, which for every shipped gene is
+also its typical one, so rule 2 returns first -- and it is pinned at unit level because
+the comparator is read from CPIC frequency data that a future bundle can move.
 
 **Wording (D14).** The prescriber clause is in `why` (table above). The insight also
 carries one fixed caveat string, `"this is not a prescribing instruction"`, kept (the
@@ -426,6 +533,32 @@ independent of whether a phenotype contains `Decreas`. "About a medicine" is not
 (it is not machine-checkable); the token list is. `caveats` are exempt: the gene's own
 `g.caveats` are copied verbatim and the shipped disclaimer says "Never start, stop or
 change a medicine on this basis".
+
+**The medicine-wording check covers every source, not only this template (D26).** D14 is
+about what the person reads, not about which template produced it. A SNPedia summary
+reading "Reduce warfarin dose; stop if bleeding" was printed verbatim, in the same
+response that said VKORC1 is not covered. `_withhold_medicine_advice` therefore runs over
+every rendered insight at the single point where `DiscoverOut` is built -- both the deck
+path and the single-lens path, whatever the source -- and scans `title`, `why`, `outcome`,
+`self_check` and every `caveat`.
+
+The pattern is NOT the forbidden-token regex above, which would empty the deck: "increased
+risk", "decreased function" and "increased clearance" are in most SNPedia summaries and
+are statements about biology, not instructions. `_MEDICINE_ADVICE_RE` requires an advice
+VERB (reduc|lower|rais|increas|decreas|adjust|chang|switch|stop|start|discontinu|avoid|
+halv|doubl|titrat|withhold|omit|tak, each plus `\w*`) within four words of a DOSE word
+(dose|doses|dosage|dosing|mg|microgram|milligram|prescription|tablet(s)|capsule(s)), in
+either order. So "Reduce warfarin dose" matches and "increased risk of type 2 diabetes",
+"associated with increased drug clearance", "avoid alcohol" and "stop smoking" do not.
+
+An insight that matches is **withheld, never reworded** (rewording a prescribing
+instruction to get around the rule is the same act), logged at WARNING with its id, source
+and the matched phrase, and counted in one note: `"{n} item(s) were withheld because the
+source text reads as advice about a medicine ({sources}); this server never relays a
+prescribing instruction, and never rewords one to get around that"`. The note does not
+repeat the offending text. Tests assert that the CPIC templates of this section and every
+string in the shipped `traits_panel.json` pass the check, so the rule cannot silently
+remove a curated trait or the pharmacogene insight it was written for.
 
 Tests: (a) the constant template strings of `title` and `why`, with the four placeholders
 replaced by the empty string, match none of the stems; (b) a rendered insight for a gene
@@ -481,7 +614,24 @@ Algorithm (`_discover_highlights`):
    eligible item. When any source's own `total_matches` exceeds 25, the deck adds one note
    (step 8) saying so; nothing is silently undercounted.
 3. A source that raises `GenoscopeError` (including `NotFound` for a catalog) is skipped
-   and adds one note `"{source} source unavailable: {message}"`; the deck continues. The
+   and adds one note `"{source} source unavailable: {message}"`; the deck continues.
+   **Every other exception a source raises is caught here too, logged with its traceback,
+   and turned into the same note with the message `"unreadable ({ExceptionClass})"`
+   (D27)**: a zero-byte or corrupt `prs.db` raises `sqlite3.DatabaseError`, not
+   `GenoscopeError`, so catching only the latter made the DEFAULT `discover()` call -- the
+   one an assistant makes with no parameters -- come back as an opaque `ToolError` with
+   nothing a model could act on.
+
+   The deck's own PRELUDE (step 0: genome check, ACMG list, population inference) is
+   outside the per-source catch, because it reads `snpedia.db` for ancestry and has no
+   source to be degraded away; an unexpected exception there is re-raised as a
+   `GenoscopeError` reading `"a data file this deck reads is unreadable
+   ({ExceptionClass}); lens {lens!r} cannot be built from it"` with the suggestion to
+   rebuild the catalog or try `discover(lens='fun')`. A SINGLE lens is wrapped the same
+   way: it has nothing else to show, so it still fails, but with a structured message
+   rather than a `ToolError`. An already-structured `GenoscopeError` keeps its own message
+   and type (an ABSENT `prs.db` stays a documented `not_found`, never an "unreadable"
+   surprise). The
    genome is not a source failure (step 0). `_discover_fun` does not raise when the panel
    is unusable; it returns an empty result with the note "fun panel unavailable: ...; the
    other lenses are unaffected" (tools.py:4160). `_LensResult` gains `unavailable: str |
@@ -507,9 +657,18 @@ Algorithm (`_discover_highlights`):
    list (paging is stable and deterministic). An out-of-range `offset` returns an empty
    page and **no note** (the current code returns an empty slice silently; tools.py:3224,
    4282); `total_matches` still reports the full list length.
-7. `withheld_below_evidence` = the sum over sources of their own counts (excluding
-   dropped duplicates is not attempted). `base_rate` is the PRS base rate if any PRS
-   insight is on the returned page, else `null`.
+7. `withheld_below_evidence` = the number of DISTINCT withheld ids across the sources
+   (**D30**; see step 8's withheld note). `base_rate` is the PRS base rate if any PRS
+   insight is on the returned page, else `null` -- **and it is cleared again if `cap()`
+   sheds the last polygenic insight (D30)**: `base_rate` exists to be read against the
+   percentiles on the page, and left behind alone it is a statement about scores the
+   response no longer shows. `DiscoverOut.cap` therefore nulls it when no
+   `polygenic_score` insight survives shedding.
+
+   **Fallback-panel note (D30).** When ancestry could not be inferred and the returned
+   page carries a polygenic insight, the deck adds the same note `polygenic_extremes`
+   already added on its own: the reader has to know which reference panel a percentile is
+   against. The deck shows polygenic insights too and said nothing before.
 8. Notes and `next`. **Classification is structural, not substring matching on note
    text.** Each lens function returns notes through two channels on `_LensResult`: `notes`
    (the flat list as today, in today's order, so single-lens output is unchanged) and
@@ -536,15 +695,44 @@ Algorithm (`_discover_highlights`):
      not in it either; the note says only that it "may not include all of them".
    - Pharmacogene-gap note (D17), always, whenever `_discover_pgx` was evaluated in this
      call (`highlights` and `actionable`), including when it raised or produced no
-     insight: `"two pharmacogenes with CPIC guidance, VKORC1 (warfarin) and CYP4F2, are
-     not covered by discover; use pharmacogenomics(gene=...) for them"`. It names no
+     insight: `"{n} gene(s) with CPIC guidance are not called by this server at all
+     ({names}); pharmacogenomics() says why for each"`. **`{n}` and `{names}` are read
+     from `pgx.NOT_CALLABLE` at call time, not hand-typed (D25)**: the previous wording
+     said "two pharmacogenes ... VKORC1 (warfarin) and CYP4F2", which named the wrong two
+     genes -- those two ARE called, they merely have no CPIC phenotype -- and omitted the
+     eleven that genuinely are not called (CACNA1S, CFTR, CYP2B6, CYP2D6, G6PD, HLA-A,
+     HLA-B, IFNL3, MT-RNR1, NAT2, RYR1). A failure to read the list degrades to the fixed
+     sentence `"some genes with CPIC guidance are not covered by discover; use
+     pharmacogenomics(gene=...) for them"` and is logged, never raised. It names no
      result, phenotype or recommendation. Position: after the GWAS mirror note, before
      the held-back note. In `actionable` it follows the kept degrade notes and precedes
      the shortfall notes of section 7.
+   - **Pharmacogene degrade notes (D25, Rule 11).** `_discover_pgx` emits up to two
+     notes of its own, kept by the deck like any other degrade note and de-duplicated
+     with it:
+     - genes the GENOME could not determine (`g.confidence == 'not_determined'`):
+       `"{n} pharmacogene(s) could not be determined from this genome and are not shown
+       here ({names}); pharmacogenomics() shows which sites were read and which were
+       not"`. A non-whole-genome upload determines none of the eleven, and the deck used
+       to say only "no candidates", which reads as "nothing to discuss";
+     - genes that WERE called but have no comparator (no CPIC phenotype for the called
+       pair, or no determinable population-typical phenotype -- VKORC1 and CYP4F2):
+       `"{n} pharmacogene(s) were called but have no population-typical phenotype in the
+       reference bundle to compare against ({names}), so discover cannot say whether the
+       result differs from ordinary care; pharmacogenomics(gene=...) reports them"`.
+
+     The two reasons are never merged: the discriminator is `g.confidence`, because
+     telling a reader that VKORC1 "could not be determined from this genome" names the
+     wrong cause and sends them to re-upload.
    - Truncation note, when any source's own `total_matches` exceeds 25: `"{names}: more
      than 25 eligible items; the deck covers the top 25 of each source"` (`names` the
      affected sources, source order, comma separated).
-   - Deck withheld note, when `W > 0` (`W` is `withheld_below_evidence`): `"{W} more
+   - Deck withheld note, when `W > 0`. **`W` is the number of DISTINCT withheld ids
+     across the deck's sources, not the sum of their counts (D30)**: `surprising` and
+     `good_news` grade the same SNPedia candidates, so the plain sum counted one rsID
+     twice and the deck claimed more was held back than existed. Each source reports the
+     ids it withheld (`_LensResult.withheld_ids`); a source that reports no ids
+     contributes its count. Wording: `"{W} more
      candidate(s) graded below {min_evidence} were withheld; pass min_evidence='{lower}' to
      include them"`, with `{lower}` the next lower grade than `min_evidence` (`A` gives
      `'B'`, `B` gives `'C'`, `C` gives `'D'`). When `min_evidence` is already `'D'` nothing
@@ -688,6 +876,16 @@ test builds an insight with and without the mirror and asserts these fields are 
 Genosets and panel items get none. No ClinVar, no free-text matching. When the mirror is
 absent the field is `[]` and the note of section 1.3 is added.
 
+**Consequence of the three-statement limit, accepted (D31).** An rsID with more than
+three replicated traits keeps only the first three under that ordering, so a SERIOUS trait
+can go unattached -- and because the keyword rule of section 4.2 reads the attached
+statements, that insight can stay `health` and remain in the default deck where a fourth
+statement would have held it back. The limit stays as D15 set it: raising it costs
+response budget on every SNPedia insight for a rare case, and the hold-back does not
+depend on the statements alone (the title and the SNPedia summary are read too). The
+ordering is `publications` desc first, so the traits that are dropped are the least
+replicated ones.
+
 ## 10. `clinical_variants`: claim-level grade (D4)
 
 `ClinicalFinding` (clinical.py:570) gains `grade: str` and `basis: str`, filled in
@@ -706,7 +904,11 @@ classifications, so a "risk allele" test could never fire and is not specified: 
 fires on `low_penetrance` only.
 
 `basis` is `"claim-level: ClinVar review status '{review_status}' ({stars} star(s))"`,
-with `"; capped at B: low penetrance"` appended when the cap applied. No other field, gate, ordering, caveat or wording changes; existing
+with `"; capped at B: low penetrance"` appended **only when the cap actually fired** and
+`"; low penetrance"` appended otherwise (**D30**: the "capped at B" clause was appended
+whenever the record was low-penetrance, so a 2-star finding that was already B read as
+though its claim had been stronger than it was; the record is still marked low
+penetrance, which is the part that matters). No other field, gate, ordering, caveat or wording changes; existing
 `clinical_variants` tests must pass unmodified except for ones that compare the complete
 serialized finding, which gain the two keys. The tool docstring gets one sentence saying
 what `grade` is.

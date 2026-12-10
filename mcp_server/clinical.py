@@ -940,9 +940,14 @@ def _claim_grade(stars, review_status, low_penetrance) -> tuple:
     basis = (f"claim-level: ClinVar review status '{review_status}' "
              f"({stars} star(s))")
     if low_penetrance:
+        # D30: the clause is appended only when the cap ACTUALLY fired. A 2-star
+        # low-penetrance record reads "capped at B" while nothing was capped, which
+        # invites the reader to think the claim was stronger than it is.
         if grade == "A":
             grade = "B"
-        basis += "; capped at B: low penetrance"
+            basis += "; capped at B: low penetrance"
+        else:
+            basis += "; low penetrance"
     return grade, basis
 
 
