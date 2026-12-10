@@ -62,8 +62,9 @@ else.
    0.0%). **The tool cannot tell a user it has never seen their part of the world** — so it
    has to say so, every time, in text the client cannot drop.
 
-**Cost**: one 3.92 MB JSON (1.13 MB gzipped) or a small SQLite; **0.47 s** of pure-Python
-scoring at 20,000 markers, inside the under-2 s budget; no new dependencies. Licence is
+**Cost**: one 3.92 MB JSON (1.13 MB gzipped) or a small SQLite; **0.81 s** end-to-end at
+20,000 markers — measured against a database with genoscope's real `variants` schema, with
+the position join confirmed index-served — inside the under-2 s budget; no new dependencies. Licence is
 clean — 1000 Genomes genotypes are unrestricted with no embargo and only per-population
 frequencies would ship, not individual data (§9).
 
@@ -75,8 +76,9 @@ matrix, which is circular; it reproduced identically in only 1 of 5 leave-one-fo
 re-derivations, though the instability is confined to the recently-admixed African and
 American blocks (the European, South Asian and East Asian blocks were identical every time),
 and the independently published SNP2pop partition (PMID 32179800) agrees with mine almost
-completely (§2.5), which is the best available check. The SQLite read path was never run
-against a real `result.sqlite`. Twenty-one further gaps are listed in §11.
+completely (§2.5), which is the best available check. No real genome was scored — the brief
+forbids it — so the SQLite path is measured against the real schema but a synthetic genome.
+Twenty-one further gaps are listed in §11.
 
 ### 1.1 Why this is not the same answer as D7
 
@@ -1109,11 +1111,25 @@ falsely flagged as between-groups. **These confidences are inflated** — the se
 each marker independently, so the synthetic genome carries no LD (§11.4); the real
 calibration is §5.5's.
 
-The remaining cost is the SQLite read. The panel is scored by a position join against
-`variants(chrom, pos)`, which is indexed (`idx_variants_pos`, `webapp.py:243`), so 20,000
-indexed lookups — or one `WHERE chrom = ? AND pos BETWEEN ? AND ?` scan per chromosome with
-in-Python filtering, which is what `prototype_panel.py` does. **I was not able to run this
-against a real `result.sqlite` (§11), so the SQLite half of the budget is unverified.**
+**The SQLite read path was measured too [measured].** I built a database with the *real*
+`variants` schema and indexes copied from `webapp.py:229-244`, populated it with a synthetic
+genome drawn from reference frequencies — only non-reference rows stored, as the data model
+requires — and ran `prototype_panel.py score` against it:
+
+| check | result |
+|---|---|
+| 20,000-marker panel, 13,519 stored rows (67.6% of panel sites) | **0.809 s total**, including panel load |
+| `EXPLAIN QUERY PLAN` on the chunked `(chrom=? AND pos=?) OR …` query | `MULTI-INDEX OR` → `SEARCH variants USING INDEX idx_variants_pos` for every term |
+| panel sites with no row at all | scored as 0 ALT copies, as intended |
+| rows carrying a different ALT at a panel position | counted as unusable, **not** silently read as 0 |
+| 45% of stored rows mutated to a non-panel ALT | refused: `{"available": false, "reason": "only 69.6% of the 20000 panel markers are usable in this genome", "usable_fraction": 0.6958}` |
+
+So the whole runtime path — index-served position join, allele matching, refusal rule,
+tempering, group posterior and mixture search — runs in **0.81 s at 20,000 markers**, inside
+the under-2 s budget with room for the rest of `lineage()`. **The genome was synthetic**: no
+real `result.sqlite` was available or used (§11.4), so the row counts and the per-population
+no-call behaviour of a real short-read pipeline remain unverified, but the SQL, the schema
+and the index behaviour are now measured rather than assumed.
 
 **Panel file size [measured]**, one JSON record per marker (chrom, pos, ref, alt, and 26
 population frequencies rounded to 4 decimal places):
@@ -1755,10 +1771,14 @@ Things a reader should not assume I verified.
    or a liftover, neither attempted.
 4. **No real genome was scored.** The brief forbids it and no genome was available. The
    scorer was exercised only on synthetic ALT-count vectors drawn from reference
-   frequencies (`prototype_panel.py selftest`) — which, being drawn independently per
-   marker, carry no LD and therefore produce *more* confident posteriors than a real
-   genome would. **The SQL path in `read_genome()` has never run against a real
-   `result.sqlite`.** It must be tested against one before anything ships.
+   frequencies (`prototype_panel.py selftest`, and a synthetic `result.sqlite` built with
+   the real schema, §5.10) — which, being drawn independently per marker, carry no LD and
+   therefore produce *more* confident posteriors than a real genome would. The SQL path,
+   the index behaviour and the refusal rule **are** now measured against the real schema
+   (§5.10), but **never against a real `result.sqlite`**: the actual row count, the real
+   distribution of multi-allelic and indel rows at panel positions, and the per-population
+   no-call rate of the pipeline are all unverified. It must be run against one real genome
+   before anything ships.
 5. **No `callable_regions` interaction tested.** The missingness experiment forces random
    markers to 0 ALT copies; it does not model the real case where a coverage track exists
    and could distinguish "homozygous reference" from "not callable". With a track, a panel
@@ -1816,12 +1836,13 @@ Things a reader should not assume I verified.
     helper did read.
 
 **Engineering not done**
-19. No benchmark of the panel load time or memory inside the FastAPI process, and no test
-    of the 5,000/20,000-marker SQLite query against a real 4.87M-row `variants` table. The
-    index it needs **does** exist (`idx_variants_pos ON variants(chrom, pos)`,
-    `webapp.py:243`, and the same DDL in `specs/userbackend.spec.md:206`), so the
-    `read_genome()` chunked `(chrom=? AND pos=?)` query should be index-served — but that
-    was read from the DDL, not measured with `EXPLAIN QUERY PLAN`.
+19. **No benchmark inside the FastAPI process**, and no test against a real 4.87M-row
+    `variants` table. The chunked `(chrom=? AND pos=?)` query **is** now confirmed
+    index-served by `EXPLAIN QUERY PLAN` on a database with the real schema (§5.10), and
+    the whole path measured at 0.81 s — but on a 13.5k-row table, not a 4.87M-row one.
+    B-tree lookups should be ~2 levels deeper at that size, i.e. a small constant factor,
+    but that is reasoning, not a measurement. Panel load time and resident memory inside
+    the running app were not measured at all.
 20. **The group-posterior rule's bias against small groups was measured on one case only.**
     BEB as a singleton group scores 86.0% from the group posterior but 94.2% when the
     26-population argmax is simply mapped to groups (§5.4). That is a 8.2-point gap caused
