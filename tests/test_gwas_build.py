@@ -522,5 +522,139 @@ class CliTests(_Case):
         self.assertEqual(list(self.pairs()), [("rs1", "A")])
 
 
+# ─── D28 (review round): the ways a row can overstate the evidence ──────────
+class CohortLabelTests(_Case):
+    """D28. The cohort name is free text. Matching only the exact tokens `UKB` and
+    `UKBB` meant every other spelling of the same biobank counted as an independent
+    cohort, so R2 stored pairs whose two publications were the same 500,000 people —
+    exactly the claim R2 exists to refuse."""
+
+    SPELLINGS = ("UKB", "UKBB", "UK Biobank", "UKBiobank", "UK_Biobank", "UK-Biobank",
+                 "ukb", "ukbb", "uk biobank", "UKB-PPP", "UKBiobankWES")
+
+    def test_every_spelling_of_uk_biobank_is_the_same_cohort(self):
+        for label in self.SPELLINGS:
+            self.write([row("1", "rs1", 9.0, "1E-9", OBO + "A", "GCST_A"),
+                        row("2", "rs1", 8.0, "1E-8", OBO + "A", "GCST_B")],
+                       studies=(("GCST_A", "UKB"), ("GCST_B", label)))
+            with self.assertRaises(build_gwas.BuildError, msg=label):
+                self.build()
+
+    def test_a_spelling_inside_a_longer_list_is_still_found(self):
+        """The column mixes separators: `UKB;FinnGen` in one label, `UKB|FinnGen` across
+        two. A study that names UK Biobank among others is a UK Biobank study."""
+        for label in ("UKB;FinnGen", "FinnGen, UK Biobank", "AoU|UKBB"):
+            self.write([row("1", "rs1", 9.0, "1E-9", OBO + "A", "GCST_A"),
+                        row("2", "rs1", 8.0, "1E-8", OBO + "A", "GCST_B")],
+                       studies=(("GCST_A", "UKB"), ("GCST_B", label)))
+            with self.assertRaises(build_gwas.BuildError, msg=label):
+                self.build()
+
+    def test_a_different_cohort_that_merely_starts_with_uk_b_is_independent(self):
+        """The documented non-match, and the reason the comparison keeps separators:
+        collapsing them turns `UK Blood Donors` into `UKBLOODDONORS`, which starts with
+        `UKB`. Dropping a genuine replication is as wrong as inventing one."""
+        for label in ("UK Blood Donors", "UK Household Longitudinal Study", "UKBEC"):
+            self.assertFalse(build_gwas._is_ukb_cohort(label), label)
+            self.write([row("1", "rs1", 9.0, "1E-9", OBO + "A", "GCST_A"),
+                        row("2", "rs1", 8.0, "1E-8", OBO + "A", "GCST_B")],
+                       studies=(("GCST_A", "UKB"), ("GCST_B", label)))
+            self.assertEqual(self.build()["pairs"], 1, label)
+
+    def test_the_documented_list_is_pinned(self):
+        """D28 asks for the list to be documented; pinned here so a quiet edit to either
+        half shows up as a failing test rather than as a changed mirror."""
+        for label in self.SPELLINGS:
+            self.assertTrue(build_gwas._is_ukb_cohort(label), label)
+        for label in ("", "FinnGen", "23andMe", "Biobank Japan", "deCODE", "BioVU",
+                      "Million Veteran Program", "UK Blood Donors", "UKBEC"):
+            self.assertFalse(build_gwas._is_ukb_cohort(label), label)
+
+
+class RowRejectionTests(_Case):
+    def test_a_row_with_no_pubmedid_is_not_a_publication(self):
+        """D28. An empty PUBMEDID counted as a distinct PMID (the empty string), so one
+        real report plus one unattributed row passed "at least two publications"."""
+        self.write([row("1", "rs1", 9.0, "1E-9", OBO + "A", "GCST_A"),
+                    row("", "rs1", 8.0, "1E-8", OBO + "A", "GCST_B")],
+                   studies=(("GCST_A", "FinnGen"), ("GCST_B", "FinnGen")))
+        with self.assertRaises(build_gwas.BuildError):
+            self.build()
+        self.write([row("1", "rs1", 9.0, "1E-9", OBO + "A", "GCST_A"),
+                    row("  ", "rs1", 8.0, "1E-8", OBO + "A", "GCST_B"),
+                    row("2", "rs1", 8.5, "3E-9", OBO + "A", "GCST_B")],
+                   studies=(("GCST_A", "FinnGen"), ("GCST_B", "FinnGen")))
+        c = self.build()
+        self.assertEqual((c["pairs"], c["rows_no_pmid"]), (1, 1))
+        self.assertEqual(self.pairs()[("rs1", "A")]["n_pmids"], 2)
+
+    def test_an_infinite_pvalue_is_not_a_significance(self):
+        """D28. `float("inf") > MLOG_CUTOFF` is True, so a row carrying `inf` was kept
+        and became the pair's best, and the mirror reported its P-VALUE text as the
+        strongest evidence for the claim."""
+        for bad in ("inf", "-inf", "Infinity", "nan", "NaN"):
+            self.write([row("1", "rs1", bad, "0", OBO + "A", "GCST_A"),
+                        row("2", "rs1", 9.0, "1E-9", OBO + "A", "GCST_A"),
+                        row("3", "rs1", 8.0, "1E-8", OBO + "A", "GCST_A")],
+                       studies=(("GCST_A", "FinnGen"),))
+            c = self.build()
+            self.assertEqual(c["rows_bad_pvalue"], 1, bad)
+            p = self.pairs()[("rs1", "A")]
+            self.assertEqual((p["n_pmids"], p["best_p"]), (2, "1E-9"), bad)
+            self.assertAlmostEqual(p["best_mlog"], 9.0)
+
+    def test_the_report_names_both_new_rejection_counts(self):
+        self.write([row("1", "rs1", 9.0, "1E-9", OBO + "A", "GCST_A"),
+                    row("2", "rs1", 8.0, "1E-8", OBO + "A", "GCST_A"),
+                    row("", "rs2", 9.0, "1E-9", OBO + "A", "GCST_A"),
+                    row("3", "rs3", "inf", "0", OBO + "A", "GCST_A")],
+                   studies=(("GCST_A", "FinnGen"),))
+        self.build()
+        text = "\n".join(self.log)
+        self.assertIn("no PUBMEDID 1", text)
+        self.assertIn("unparsable or non-finite PVALUE_MLOG 1", text)
+
+
+class CompositeTraitTests(_Case):
+    """D28, the documented reading: a row whose MAPPED_TRAIT is a list carries one URI
+    per trait and becomes one pair per trait, with the row's p-value and publication
+    attributed to each. The statement's wording has to be true under that reading."""
+
+    def test_a_composite_row_becomes_one_pair_per_trait(self):
+        self.write([row("1", "rs1", 9.0, "1E-9", OBO + "A," + OBO + "B", "GCST_A",
+                        mapped="body mass index, waist-hip ratio"),
+                    row("2", "rs1", 8.0, "1E-8", OBO + "A," + OBO + "B", "GCST_A")],
+                   studies=(("GCST_A", "FinnGen"),),
+                   efo=((OBO + "A", "body mass index"),
+                        (OBO + "B", "waist-hip ratio")))
+        self.assertEqual(self.build()["pairs"], 2)
+        got = self.pairs()
+        self.assertEqual({k[1] for k in got}, {"A", "B"})
+        self.assertEqual(got[("rs1", "A")]["trait"], "body mass index")
+        self.assertEqual(got[("rs1", "B")]["trait"], "waist-hip ratio")
+
+    def test_the_joined_string_is_never_stored_as_a_trait(self):
+        """The alternative reading invents a phenotype no study measured. A row with
+        several URIs takes each label from the EFO map, never the comma-joined
+        MAPPED_TRAIT text."""
+        self.write([row("1", "rs1", 9.0, "1E-9", OBO + "A," + OBO + "B", "GCST_A",
+                        mapped="body mass index, waist-hip ratio"),
+                    row("2", "rs1", 8.0, "1E-8", OBO + "A," + OBO + "B", "GCST_A")],
+                   studies=(("GCST_A", "FinnGen"),))
+        self.build()
+        for traits in (p["trait"] for p in self.pairs().values()):
+            self.assertNotIn(",", traits)
+
+    def test_a_single_uri_row_still_uses_its_own_mapped_trait(self):
+        """The counterpart: with exactly one URI the row's own wording is unambiguous
+        and is preferred to the bare EFO id."""
+        self.write([row("1", "rs1", 9.0, "1E-9", OBO + "A", "GCST_A",
+                        mapped="type 2 diabetes"),
+                    row("2", "rs1", 8.0, "1E-8", OBO + "A", "GCST_A")],
+                   studies=(("GCST_A", "FinnGen"),))
+        self.build()
+        self.assertEqual(self.pairs()[("rs1", "A")]["trait"], "type 2 diabetes")
+
+
 if __name__ == "__main__":
     unittest.main()

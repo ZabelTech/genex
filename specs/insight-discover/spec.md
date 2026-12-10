@@ -402,6 +402,8 @@ include them"`) is emitted as well with `n = W - Wm` when `W - Wm > 0`, and not 
 every withheld trait is a mismatch one. Both follow the short-page condition above. The
 wording avoids claiming the population has no panel at all, since only some scores may lack it.
 
+**Amended by claim-evidence D30:** the grade named in both notes is the NEXT LOWER grade than `min_evidence` (`A` gives `'B'`, `B` gives `'C'`, `C` gives `'D'`), not a hard-coded `'C'`. At `min_evidence='A'` the hard-coded form skipped `'B'` entirely, and at `'C'` it suggested the bar the caller had already passed.
+
 **Grade as a sort key.** Grade maps to A=0, B=1, C=2, D=3, null=4 (ascending = best first).
 Null grades only occur in the degraded case, where every genotype/genoset is null, so the
 component is constant and ordering falls through to the next key. `withheld_below_evidence`

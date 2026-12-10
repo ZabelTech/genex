@@ -567,7 +567,16 @@ class ToolTests(unittest.TestCase):
 
     def test_gene_symbol_parser(self):
         import build_gene_lookup as b
-        self.assertEqual(b.gene_symbol("TAB2:23118|FOO:9"), "TAB2")
+        # claim-evidence D30: EVERY symbol is kept, joined with `/`. Keeping only the
+        # first hid a serious gene listed second (dbSNP writes
+        # `LOC100996442:100996442|BRCA1:672`), so `discover`'s sensitivity gene rule
+        # never saw the symbol that decides whether a finding is held back.
+        self.assertEqual(b.gene_symbol("TAB2:23118|FOO:9"), "TAB2/FOO")
+        self.assertEqual(b.gene_symbol("LOC100996442:100996442|BRCA1:672"),
+                         "LOC100996442/BRCA1")
+        self.assertEqual(b.gene_symbol("DUP:1|DUP:2"), "DUP")      # de-duplicated
+        self.assertEqual(b.gene_symbol("|".join(f"G{i}:{i}" for i in range(9))),
+                         "G0/G1/G2/G3")                            # capped at four
         self.assertIsNone(b.gene_symbol("."))
         self.assertIsNone(b.gene_symbol(""))
 

@@ -127,11 +127,70 @@ class SensitivityTests(unittest.TestCase):
                      "long QT syndrome", "an aortic aneurysm"):
             self.assertEqual(tools._sensitivity("snpedia", title=text), "serious", text)
 
-    def test_cancerous_is_a_documented_false_negative(self):
-        """Pinned deliberately: the keyword list is whole-word, so a longer word does not
-        match. Changing this silently would change which items the deck shows."""
-        self.assertEqual(tools._sensitivity("snpedia", title="cancerous tissue study"),
-                         "health")
+    def test_compound_condition_names_are_serious(self):
+        """D21. The whole-word match this replaces let every compound through as `light`:
+        a deck built from real polygenic scores showed "lung adenocarcinoma" and "glioma"
+        while holding back only the third cancer. These are the measured cases."""
+        for text in ("lung adenocarcinoma", "cholangiocarcinoma", "glioma",
+                     "glioblastoma multiforme", "multiple myeloma", "neuroblastoma",
+                     "osteosarcoma", "meningioma", "mesothelioma",
+                     "malignant neoplasm of the breast", "motor neuron disease",
+                     "Lewy body disease", "sudden infant death syndrome",
+                     "suicidal ideation", "heart failure", "stroke",
+                     "cystic fibrosis", "cancerous tissue study"):
+            self.assertEqual(tools._sensitivity("snpedia", title=text), "serious", text)
+
+    def test_the_measured_false_positives_stay_health(self):
+        """The other half of D21: substring matching needs an exception list, or the
+        cytokine-level traits that contain "tumour necrosis factor" would all be held
+        back as cancer findings. A string that names BOTH an exception and a real
+        condition is still serious."""
+        for text in ("tumour necrosis factor levels", "tumor necrosis factor levels",
+                     "anti-tumour necrosis factor response",
+                     "anti-tumor necrosis factor response"):
+            self.assertEqual(tools._sensitivity("snpedia", title=text), "health", text)
+        self.assertEqual(
+            tools._sensitivity("snpedia",
+                               title="tumour necrosis factor levels and glioma"),
+            "serious")
+
+    def test_the_keyword_and_exception_lists_are_pinned(self):
+        """D21 asks for both lists to be pinned so neither can drift silently: adding a
+        keyword changes what the default deck hides, and removing an exception changes
+        what it hides wrongly. Both numbers and both contents are asserted."""
+        self.assertEqual(len(set(tools._SERIOUS_KEYWORDS)),
+                         len(tools._SERIOUS_KEYWORDS) - 1)   # "Huntington" twice
+        self.assertEqual(sorted(set(tools._SERIOUS_KEYWORDS)), sorted({
+            "cancer", "carcinoma", "sarcoma", "tumor", "tumour", "lymphoma", "leukemia",
+            "leukaemia", "melanoma", "myeloma", "blastoma", "glioma", "mesotheli",
+            "meningioma", "neoplasm", "malignan", "metasta",
+            "Alzheimer", "dementia", "Parkinson", "Huntington", "amyotrophic",
+            "motor neuron disease", "motor neurone disease", "frontotemporal", "prion",
+            "Creutzfeldt", "Lewy body", "multiple sclerosis", "muscular dystrophy",
+            "spinal muscular atrophy", "ataxia",
+            "sudden cardiac", "sudden death", "long QT", "Brugada", "cardiomyopathy",
+            "arrhythmogenic", "aortic aneurysm", "heart failure", "stroke", "Marfan",
+            "schizophrenia", "bipolar", "suicid", "infertility", "stillbirth",
+            "sudden infant death", "lethal", "fatal",
+            "cystic fibrosis", "sickle cell", "thalassemia", "thalassaemia",
+            "Tay-Sachs", "phenylketonuria", "Canavan", "Niemann-Pick", "Gaucher",
+            "haemophilia", "hemophilia", "Duchenne", "fragile X"}))
+        self.assertEqual(sorted(tools._SERIOUS_EXCEPTIONS), sorted({
+            "anti-tumour necrosis factor", "anti-tumor necrosis factor",
+            "tumour necrosis factor", "tumor necrosis factor"}))
+
+    def test_a_carrier_finding_for_a_severe_recessive_condition_is_serious(self):
+        """D22, with the two titles the reviewer found in the default deck at slots 5
+        and 2 with no held-back note. Carrier status for a severe condition is
+        reproductive information with real consequences."""
+        for title in ("CFTR: Cystic fibrosis carrier",
+                      "HBB: Sickle cell trait carrier; 1 in 4 children affected if "
+                      "partner is a carrier",
+                      "HBB: Beta thalassaemia carrier",
+                      "SMN1: Spinal muscular atrophy carrier",
+                      "HEXA: Tay-Sachs disease carrier"):
+            self.assertEqual(tools._sensitivity("snpedia", title=title), "serious",
+                             title)
 
     def test_als_matches_only_as_the_uppercase_word(self):
         """Case-insensitively `ALS` collides with ordinary text; `als` in another language
@@ -363,11 +422,18 @@ class GwasStatementTests(unittest.TestCase):
         self.assertEqual([a.trait for a in self.insight(out, "rs101").evidence
                           .associations], ["type 2 diabetes mellitus"])
 
-    def test_an_absent_mirror_degrades_with_a_note(self):
-        with use(self.world("h")):
+    def test_an_absent_mirror_degrades_with_a_note_naming_the_real_path(self):
+        """D30: the note names the path that was actually looked at. It used to say
+        `data/gwas.db` whatever $GWAS_DB pointed at, which sends the reader to a file the
+        server never consulted."""
+        paths = self.world("h")
+        with use(paths):
             out = run(discover(lens="good_news", min_evidence="D", limit=25))
+            note = tools._gwas_absent_note()
         self.assertIsInstance(out, DiscoverOut)
-        self.assertIn(tools._GWAS_ABSENT_NOTE, out.notes)
+        self.assertIn(note, out.notes)
+        self.assertIn(paths["gwas"], note)
+        self.assertNotIn(os.path.join("data", "gwas.db"), note)
 
     def test_an_unreadable_mirror_degrades_with_the_exception_class(self):
         paths = self.world("i")
@@ -395,7 +461,7 @@ class GwasStatementTests(unittest.TestCase):
         with use(self.world("k", prs=_PRS_MINI)):
             for lens in ("fun", "polygenic_extremes"):
                 out = run(discover(lens=lens, min_evidence="D", limit=25))
-                self.assertNotIn(tools._GWAS_ABSENT_NOTE, out.notes, lens)
+                self.assertNotIn(tools._gwas_absent_note(), out.notes, lens)
 
     def test_a_keyword_gwas_trait_makes_a_snpedia_insight_serious(self):
         """D15, and the reason `sensitivity` is documented as mirror-dependent: rs107's
@@ -470,9 +536,9 @@ class PgxSourceTests(unittest.TestCase):
                                                             "cpic", "CYP2C19"))
         self.assertEqual(i.title, "CYP2C19: Poor Metabolizer")
         self.assertEqual(i.evidence.grade, "A")
-        self.assertEqual(i.evidence.basis, "claim-level: CPIC level A for 1 gene-drug "
-                                           "pair(s); grades the guideline, not this "
-                                           "genotype call")
+        self.assertEqual(i.evidence.basis,
+                         "claim-level: CPIC guidance for 1 gene-drug pair(s) (1 at "
+                         "level A); grades the guideline, not this genotype call")
 
     def test_several_candidate_phenotypes_produce_no_insight(self):
         """The pharmacogenomics tool's own conventional call reports one phenotype while
@@ -564,19 +630,20 @@ class PgxSourceTests(unittest.TestCase):
     def test_level_a_gives_grade_a_and_a_slash_b_or_b_give_grade_b(self):
         for level, grade in (("A", "A"), ("A/B", "B"), ("B", "B")):
             i = self.only(pgene("CYP2C19", "Poor Metabolizer", [pdrug("d", level)]))
-            self.assertEqual((i.evidence.grade, f"(level {level})" in i.why),
+            self.assertEqual((i.evidence.grade, f"at {level} for d" in i.why),
                              (grade, True), level)
 
     def test_the_best_level_wins_and_the_pair_count_is_the_qualifying_one(self):
         i = self.only(pgene("CYP2C19", "Poor Metabolizer",
                             [pdrug("b1", "B"), pdrug("a1", "A"), pdrug("c1", "C")]))
         self.assertEqual(i.evidence.grade, "A")
-        self.assertIn("CPIC level A for 2 gene-drug pair(s)", i.evidence.basis)
+        self.assertIn("CPIC guidance for 2 gene-drug pair(s) (1 at level A, 1 at "
+                      "level B)", i.evidence.basis)
 
     def test_the_drug_list_is_alphabetical_and_capped_at_five(self):
         drugs = [pdrug(n, "A") for n in ("g", "f", "e", "d", "c", "b", "a")]
         i = self.only(pgene("CYP2C19", "Poor Metabolizer", drugs))
-        self.assertIn("for a, b, c, d, e and 2 more;", i.why)
+        self.assertIn("at A for a, b, c, d, e and 2 more;", i.why)
 
     def test_ranking_is_grade_then_gene_and_min_evidence_withholds(self):
         genes = [pgene("TPMT", "Poor Metabolizer", [pdrug("x", "B")]),
@@ -883,12 +950,12 @@ class DeckNoteTests(unittest.TestCase):
         held back, then how to see more."""
         src = stub_result([stub_insight(f"a{i}", sensitivity="serious")
                            for i in range(26)], total=99, withheld=2,
-                          notes=["a degrade note"], gwas_note=tools._GWAS_ABSENT_NOTE)
+                          notes=["a degrade note"], gwas_note=tools._gwas_absent_note())
         with stub_sources(surprising=src,
                           fun=NotFound("panel gone", entity="panel")):
             out = self.deck(limit=25)
         order = ["fun source unavailable: panel gone", "a degrade note",
-                 tools._GWAS_ABSENT_NOTE, tools._PGX_GAP_NOTE]
+                 tools._gwas_absent_note(), tools._pgx_gap_note()]
         idx = [out.notes.index(n) for n in order]
         self.assertEqual(idx, sorted(idx), out.notes)
         rest = out.notes[idx[-1] + 1:]
@@ -898,7 +965,7 @@ class DeckNoteTests(unittest.TestCase):
         self.assertIn("were withheld", rest[2])
 
     def test_the_gwas_note_appears_once_though_two_sources_look_it_up(self):
-        note = tools._GWAS_ABSENT_NOTE
+        note = tools._gwas_absent_note()
         with stub_sources(surprising=stub_result([stub_insight("a")], gwas_note=note),
                           good_news=stub_result([stub_insight("b")], gwas_note=note)):
             out = self.deck()
@@ -910,13 +977,13 @@ class DeckNoteTests(unittest.TestCase):
         for lens in ("highlights", "actionable"):
             with stub_sources(pharmacogenomics=NotFound("bundle gone", entity="pgx")):
                 out = self.deck(lens)
-            self.assertEqual([n for n in out.notes if n == tools._PGX_GAP_NOTE],
-                             [tools._PGX_GAP_NOTE], lens)
+            self.assertEqual([n for n in out.notes if n == tools._pgx_gap_note()],
+                             [tools._pgx_gap_note()], lens)
             with stub_sources(pharmacogenomics=stub_result([])):
-                self.assertIn(tools._PGX_GAP_NOTE, self.deck(lens).notes, lens)
+                self.assertIn(tools._pgx_gap_note(), self.deck(lens).notes, lens)
         for lens in ("surprising", "good_news", "risks", "fun", "polygenic_extremes"):
-            self.assertNotIn(tools._PGX_GAP_NOTE, self.deck(lens).notes, lens)
-        self.assertNotRegex(tools._PGX_GAP_NOTE,
+            self.assertNotIn(tools._pgx_gap_note(), self.deck(lens).notes, lens)
+        self.assertNotRegex(tools._pgx_gap_note(),
                             r"Metabolizer|Function|dose|your|you")
 
 

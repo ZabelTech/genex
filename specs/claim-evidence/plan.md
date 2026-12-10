@@ -479,3 +479,70 @@ observable behaviour the spec defines:
    test whose "looks like a shortfall note" text did not in fact contain the words a
    substring classifier would match.
 
+## Deviations, review round (D21 to D31)
+
+All eleven decisions were implemented. Four deviations, one of them substantive:
+
+8. **D23(a) is implemented against the bundle's CPIC ALLELE FREQUENCIES, not against
+   "the bundle's own recommendation text" — the literal reading is impossible.** The
+   decision asks that the insight fire when "the bundle's own recommendation for that
+   phenotype differs from the recommendation for the gene's population-typical
+   phenotype", verified "against the bundled CPIC recommendation text". There is no
+   recommendation text in `mcp_server/pgx_panel.json`: I searched every string in the
+   bundle and the only per-phenotype signal is CPIC's STRENGTH label (Strong / Moderate /
+   Optional / No Recommendation), which `pgx.CLASSIFICATION_NOTE` already warns "may well
+   be to use the standard dose".
+
+   I measured what the nearest literal rule — fire only when the strength label differs
+   from the typical phenotype's — would do to the shipped bundle: it silences **CYP2C9
+   Poor Metabolizer, TPMT Poor Metabolizer, NUDT15 Poor Metabolizer, DPYD Poor
+   Metabolizer, UGT1A1 Poor Metabolizer and ABCG2 Poor/Decreased Function**, leaving only
+   CYP2C19 and SLCO1B1. That is a worse outcome than the defect D23 was raised for.
+
+   The implemented comparator is the gene's POPULATION-TYPICAL phenotype, read from the
+   bundle's own CPIC allele frequencies (`GeneData.freq`): the most frequent allele per
+   CPIC population group, the modal winner across groups, paired with itself. Measured
+   over all eleven genes it gives CYP3A5 Poor Metabolizer (matching the 0.857 European PM
+   in `specs/pharmacogenomics/research.md`) and agrees with the old `_normal_phenotype`
+   comparator for every other gene, so CYP3A5 is the only gene whose behaviour changes —
+   which is exactly the defect. A union-across-populations variant was also computed and
+   rejected: it makes CYP2C19 Poor Metabolizer typical (Oceanian `*2`) and UGT1A1 Poor
+   Metabolizer typical (African `*80`), gutting the feature. The spec records all of this
+   in section 5 rule 2.
+
+9. **D23(b) is not reachable end to end with the current bundle, and is pinned at unit
+   level.** An all-reference call yields each gene's reference phenotype, which for every
+   shipped gene — CYP3A5 included, once the comparator is fixed — is also its typical
+   one, so rule 2 returns before the grade is set. The guard is kept because D23 requires
+   it and because the comparator is read from CPIC frequency data a future bundle can
+   move; the test says so, in the same way round one pinned the unreachable
+   `_LOWER_GRADE['D']` state.
+
+10. **D25's second note was restructured after measurement.** The first implementation
+    emitted "N pharmacogene(s) could not be determined from this genome" for VKORC1 and
+    CYP4F2, which is untrue: they ARE called, they have no CPIC phenotype to compare.
+    `g.confidence == 'not_determined'` is the discriminator, and the two reasons now have
+    separate notes. The "no population-typical phenotype" case and the "no phenotype at
+    all" case share one note, because both mean the same thing to the reader.
+
+11. **D27 needed a third catch the decision does not mention.** Catching per source was
+    not enough: a corrupt `snpedia.db` fails in the deck's PRELUDE (`_discover_population`
+    reads `pop_freq` for ancestry), which has no source to be degraded away, so the
+    default call still raised `ToolError`. The deck branch and the single-lens branch are
+    both wrapped, turning an unexpected exception into a structured `GenoscopeError`;
+    `GenoscopeError` itself is re-raised unchanged so an absent `prs.db` stays a
+    documented `not_found`.
+
+Also recorded, not deviations:
+
+- Round one's deviation 5 (`_withheld_note` hard-coding `min_evidence='C'`) is **fixed**
+  here under D30; `specs/insight-discover/spec.md` and its frozen copy carry the
+  amendment.
+- **`build_gwas.py --download` still cannot be run** (`URLError [Errno 111] Connection
+  refused` to the GWAS Catalog host). The D28 changes alter which rows the real build
+  keeps, so the real pair and rsID counts have NOT been re-measured; see the
+  implementation report.
+- **`build_gene_lookup.py`'s output format changed** (every GENEINFO symbol, joined with
+  `/`). The already-seeded `data/snpedia.db` keeps single symbols until the dbSNP scan is
+  re-run, so the D30 fix does not take effect on the deployment until then. `DEPLOY.md`
+  says so.

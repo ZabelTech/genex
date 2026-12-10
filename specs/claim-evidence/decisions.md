@@ -94,3 +94,92 @@ escalations that change what the owner gets; the orchestrator settles them here.
   existing `_ENV_KEYS` in `tests/test_discover.py` covers four databases; the GWAS mirror
   adds another path, so the fixture helper is extended rather than left to leak the
   developer's own environment into a test run.
+
+## Review round (settled by the orchestrator after the independent diff review)
+
+- **D21. The serious hold-back must match on what conditions are actually called.**
+  Whole-word keyword matching lets compounds through, so "lung adenocarcinoma",
+  "cholangiocarcinoma", "glioma", "glioblastoma", "multiple myeloma", "neuroblastoma",
+  "osteosarcoma", "meningioma", "mesothelioma", "malignant neoplasm", "motor neuron
+  disease", "Lewy body disease", "sudden infant death syndrome", "suicidal ideation",
+  "heart failure", "stroke" and "cystic fibrosis" all read as light, and a deck built
+  from real polygenic scores showed two cancers while holding back only the third. Match
+  on stems or substrings so a compound containing a serious term is serious, keep an
+  explicit exception list for the measured false positives ("tumour/tumor necrosis
+  factor levels", "anti-tumour/anti-tumor necrosis factor response"), and pin the whole
+  keyword and exception lists in a test against the spec so neither can drift silently.
+- **D22. A carrier finding for a severe recessive condition is serious.** The reviewer
+  found `CFTR: Cystic fibrosis carrier` and `HBB: Sickle cell trait carrier; 1 in 4
+  children affected if partner is a carrier` in the default deck at slots 5 and 2, with
+  no held-back note. Carrier status for a severe condition is reproductive information
+  with real consequences; it belongs behind the same hold-back as the condition itself,
+  reachable by lens and counted.
+- **D23. The pharmacogenomics insight fires on the phenotype whose guidance differs from
+  standard care, not on "not normal".** The current rule inverts CYP3A5: a genome with
+  no call at rs776746 is read as `*3/*3`, labelled Poor Metabolizer, and shown as a
+  grade-A "discuss with a clinician" card built entirely from assumed-reference sites,
+  while the genome CPIC's tacrolimus guidance is actually about -- the expresser -- gets
+  no insight at all. Two changes, and the implementer verifies both against the bundled
+  CPIC recommendation text rather than against the phenotype's name:
+  (a) the insight fires when the bundle's own recommendation for that phenotype differs
+  from the recommendation for the gene's population-typical phenotype; where that cannot
+  be determined from the bundle, no insight is emitted and the gap is noted;
+  (b) a phenotype resting entirely on assumed-reference sites never carries grade A and
+  never carries `discuss_with_clinician`; it is reported at most as moderate confidence,
+  or not at all. Add a test per shipped gene that the insight fires for the phenotype
+  whose guidance differs, using the bundle as the oracle.
+- **D24. Per-drug CPIC levels are not flattened to the best one.** "CPIC has prescribing
+  guidance (level A) for amitriptyline, brivaracetam, citalopram ... and 10 more" is
+  false for the level-B drugs in that list, and the basis line repeats it. State the
+  level per drug, or name the count at each level; never apply the best level to all.
+  The spec's template is amended accordingly.
+- **D25. A pharmacogene that cannot be called says so (Rule 11).** An upload where all
+  eleven genes are undetermined currently returns "no candidates", which reads as
+  "nothing to discuss". Emit the same kind of note the fun panel already emits, naming
+  how many genes could not be determined and why, and do not let a withheld phenotype
+  disappear without a note. The hand-typed "two pharmacogenes" in the gap note is
+  replaced by the real count from `pgx.NOT_CALLABLE`.
+- **D26. The medicine-wording check covers every path to the user, not only the CPIC
+  template.** A SNPedia summary reading "Reduce warfarin dose; stop if bleeding" is
+  printed verbatim today, in the same response that says VKORC1 is not covered. Run the
+  forbidden-wording check over every rendered insight string whatever its source; an
+  insight that fails it is withheld with a note, never silently reworded. D14 is about
+  what the user reads, not about which template produced it.
+- **D27. An unreadable catalog degrades to a note, never to an opaque error.** A
+  zero-byte or corrupt `prs.db` makes the default `discover()` raise a `ToolError`
+  because only `GenoscopeError` is caught. Catch what SQLite actually raises, as the
+  GWAS and pharmacogenomics sources already do, and emit the source-unavailable note.
+- **D28. The GWAS build does not claim a replication it has not shown.** Treat as
+  defects: the UK Biobank check matching only the exact tokens `UKB` and `UKBB`, so
+  `UK Biobank`, `UKBiobank`, `UK_Biobank`, `UKB-PPP`, `UKB;FinnGen` and the rest count as
+  independent cohorts; an empty `PUBMEDID` counting as a publication; and an infinite
+  `PVALUE_MLOG` being accepted. Match cohort labels case- and separator-insensitively on
+  a documented list, reject rows with no publication id, and reject non-finite
+  significance values. For composite mapped traits ("body mass index, waist-hip ratio"),
+  state in the spec which reading the builder uses and why, and make the statement's
+  wording true under that reading.
+- **D29. The deck's own tests must exercise its real sources.** 44 non-equivalent
+  mutations survive all 1,108 tests, and the cause is structural: the deck tests stub
+  `_deck_run`, and the rest run at `min_evidence='D'`, so nothing checks what the deck
+  passes to its sources. A deck that ignores `min_evidence` entirely passes the suite
+  today -- and does show grade C and D items at the default bar. Add tests that drive
+  the real sources through the deck at the default bar, covering at least: the bar
+  reaching every source, the hold-back for each source, population reaching each source
+  and the response, source order, the withheld sum, the `genome_summary` hooks, and the
+  `next` entries. Then re-run the reviewer's surviving mutations and report which now
+  fail; any that still pass are listed with a reason.
+- **D30. The remaining smaller findings are fixed as named**: the low-penetrance clause
+  appended when no cap applied; the withheld count summed per source so it
+  double-counts; the duplicated degrade note; the missing fallback-panel note when
+  ancestry cannot be inferred; `base_rate` surviving after the last polygenic insight is
+  shed; gene caveats saying "see the ABCG2 result in this response" where it is not;
+  `_withheld_note` hard-coding `min_evidence='C'` whatever the bar; the hand-typed
+  `data/gwas.db` in the absent-mirror note when `GWAS_DB` overrides it; and
+  `gene_symbol` keeping only the first GENEINFO symbol, which can hide a serious gene
+  listed second.
+- **D31. Two findings are accepted as they are, with their reasons recorded.** The DPYD
+  compound-heterozygote result rests on an unphased trans assumption and already carries
+  that caveat, which is the honest treatment. The GWAS statement limit of three per
+  insight (D15) can leave a serious trait unattached when an rsID has more replicated
+  traits; raising the limit would cost response budget for a rare case, so it stays, and
+  the spec records the consequence.
