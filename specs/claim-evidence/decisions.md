@@ -1,0 +1,51 @@
+# Decisions: claim-evidence (binding; settled by the orchestrator, owner may veto)
+
+The owner asked for this batch to run without check-ins. Reviewers should raise only
+escalations that change what the owner gets; the orchestrator settles them here.
+
+- **D1 (J1). Replication rule R2.** A pair (rsID, mapped EFO trait) is replicated when
+  at least two distinct publications report it at p < 5e-8 and at least one of them does
+  not list UK Biobank as a cohort. Single-rsID rows only; use `PVALUE_MLOG`. Expected
+  about 38,794 pairs over 25,946 rsIDs (research §3); the build prints its counts.
+- **D2 (J2, J3). A GWAS hit is a separate statement, grade B, always.** It never changes
+  the grade or the wording of the SNPedia claim it sits beside. No grade A from GWAS.
+- **D3. `discover` never shows ClinVar-derived content**, under any lens or parameter,
+  and takes no `include_clinical` parameter. It does not consult `clinvar.db` at all (so
+  nothing about a pathogenic record, including in the gated genes, can leak through a
+  grade, a `sensitivity` value or a count). The `actionable` lens always carries one
+  fixed `next` entry, `clinical_variants()`, whether or not that tool would find
+  anything. This is stricter than plan decision 4 and replaces the ClinVar rows of
+  research §6–§8 for `discover`.
+- **D4. `clinical_variants` findings carry `grade`**: A for 3–4 stars, B for 2 stars,
+  C for 1 star, with `basis` starting `claim-level: ClinVar review status …`. A
+  low-penetrance or risk-allele record is capped at B. This is a field added to that
+  tool's finding model; its gates and wording are untouched.
+- **D5 (J4). No new evidence-level field**: the first word of `basis` carries it, one
+  fixed, tested prefix per source. `claim-level:` for curated panel entries,
+  CPIC-derived pharmacogenomics insights and GWAS statements; `paper-type proxy:` for
+  SNPedia and genoset insights; `score-level:` for polygenic insights (the grade is
+  about the score's published validation, not about a variant claim).
+- **D6 (J5). Lifestyle list in code**: panel ids `lactase_persistence`,
+  `alcohol_flush_aldh2`, `alcohol_flush_adh1b` are `lifestyle`; no new panel key.
+- **D7. `sensitivity` without ClinVar.** `serious` when the gene is on the ACMG list
+  (`mcp_server/acmg_sf.json`) or in the fixed list of research §7, when the rsID is
+  rs429358, or when a keyword of research §7 matches the title, summary or trait.
+  Curated panel and lineage items are `light` (checked after the gene and rsID rules,
+  before the keyword rule, so a pigmentation trait is not made `serious` by a
+  "carcinoma" GWAS trait). Everything else is `health`. A polygenic score for a keyword
+  condition is `serious`.
+- **D8 (J6). `highlights` default size 8**; other lenses keep 5.
+- **D9. `highlights` leaves `serious` items out and says how many**, with a `next`
+  pointing to `discover(lens='risks')`. Source order: fun, surprising, pharmacogenomics,
+  good_news, polygenic_extremes. Paging slices the interleaved list.
+- **D10 (J7). `genome_summary` offers `discover()` whenever any `highlights` source
+  works.**
+- **D11 (J8). Mirror holds replicated pairs only.**
+- **D12 (J9). Serious gene list = ACMG list + the fixed list of research §7.**
+- **D13. The default lens changes to `highlights`.** The fun-traits spec line saying fun
+  is never blended and the default stays `surprising` is superseded (the plan is newer);
+  add one line to that implemented spec noting it.
+- **D14. A pharmacogenomics insight never tells anyone to change a medicine.** Its
+  sentence names the gene, the phenotype and that CPIC has prescribing guidance for the
+  listed drugs, and says to raise it with a prescriber or pharmacist before or when one
+  of them is prescribed. Ambiguous or withheld phenotypes produce no insight.

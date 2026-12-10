@@ -96,6 +96,21 @@ Seed the **built** query DBs (`snpedia.db` with its `evidence_tier`/`retracted`
 columns + `snpedia_fts` index) — a pre-build copy silently runs degraded
 (spec §2).
 
+**ClinVar catalog (`clinical_variants`).** Build `data/clinvar.db` locally from public
+data (the ClinVar GRCh37 VCF, about 200 MB, and the GenCC export, both downloaded to a
+temporary directory), then seed it like `snpedia.db`. The file is public data and
+contains nothing about any person. Refresh by rebuilding and re-seeding; there are no
+automatic updates.
+
+```sh
+python build_clinvar.py --download --download-gencc     # writes data/clinvar.db
+gzip -k data/clinvar.db
+fly ssh sftp shell <<'EOF'
+put data/clinvar.db.gz                /data/data/
+EOF
+fly ssh console -C 'sh -lc "cd /data/data && gunzip -f clinvar.db.gz"'
+```
+
 **Resumability — `sftp put` is not resumable.** If the connection drops mid-file
 (most painful on the 26 GB dbSNP), `put` restarts that file from zero. Mitigate:
 

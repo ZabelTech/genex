@@ -11,6 +11,7 @@ from .app import mcp  # re-exported for webapp.py / __main__.py
 
 # Import for their decorator side-effects (registration onto `mcp`).
 from . import tools as _tools          # noqa: E402,F401
+from . import clinical as _clinical    # noqa: E402,F401
 from . import resources as _resources  # noqa: E402,F401
 from . import vocabulary as _vocabulary  # noqa: E402,F401
 from . import prompts as _prompts      # noqa: E402,F401
