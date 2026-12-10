@@ -325,6 +325,7 @@ caching/throttle/`httpx` scaffolding is still built so they drop in later.
 | 4 | `polygenic_scores` | `result.sqlite` × `data/prs.db` | none | ranked PGS Catalog risk factors over the genome ([[prs-scoring]]); topic filter validated against `genome://prs/topics` |
 | 5 | `discover` | `result.sqlite` × `snpedia.db` × `pubmed.sqlite` × `prs.db` | none | ranked, deterministic "insights" in one envelope across four lenses (insight-discover spec) |
 | 6 | `genome_summary` | `result.sqlite` × `snpedia.db` × `pubmed.sqlite` × `prs.db` | stored stats in `meta` | opening overview of the genome with `next` calls (summary-hooks spec) |
+| 7 | `clinical_variants` | `result.sqlite` × `data/clinvar.db` | none | local — ClinVar pathogenic / likely pathogenic variants carried, with ACMG SF v3.3 status (specs/clinical-variants) |
 
 Implementation notes:
 
@@ -431,6 +432,22 @@ Implementation notes:
   population-annotated SNPedia findings, `evidence_label` beside `evidence_tier`, and
   `Finding.content` for SNPedia/genoset findings as plain text (`_wikitext_to_text`: an
   allow-list keeps data-bearing templates as compact lines; unknown templates are dropped).
+- **clinical_variants** — returns **`ClinicalVariantsOut`** (`specs/clinical-variants/`;
+  `mcp_server/clinical.py`). Joins the genome to `data/clinvar.db` (built by
+  `build_clinvar.py` from the ClinVar GRCh37 VCF and the GenCC export; `$CLINVAR_DB`)
+  exactly on chrom, position, ref and alt, never by rsID; 0-star records are never read.
+  Each finding carries gene(s), condition(s), significance, stars and review status,
+  zygosity as called (hemizygous on non-PAR chrX in a genome inferred male), the `discover`
+  call-quality object, inheritance (GenCC, with the ACMG inheritance taking precedence for
+  ACMG genes), one `interpretation` token from a closed vocabulary with fixed text
+  ("carrier" only for a recessive-only gene), ACMG SF v3.3 status from the bundled
+  `mcp_server/acmg_sf.json`, caveats and `next`. Two gates hold findings back and count
+  them with the call that shows them: `min_stars` (default 2) and `include_sensitive`
+  (default false; BRCA1/2 and adult-onset neurodegeneration genes). No sensitive gene is
+  ever named, and a direct `gene=` query for one returns a fixed note and no count. Every
+  response states the ClinVar release, a research-grade statement and a fixed list of what
+  the tool cannot see. A missing catalog is a structured `not_found` with the build
+  command.
 
 ## 9. Resources (in scope)
 

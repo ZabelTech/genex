@@ -60,6 +60,12 @@ def prs_db_path() -> str:
     return os.environ.get("PRS_DB") or str(SCRIPT_DIR / "data" / "prs.db")
 
 
+def clinvar_db_path() -> str:
+    """The ClinVar P/LP catalog clinical_variants reads (built by build_clinvar.py).
+    $CLINVAR_DB, else data/clinvar.db. Optional (NotFound when absent)."""
+    return os.environ.get("CLINVAR_DB") or str(SCRIPT_DIR / "data" / "clinvar.db")
+
+
 def catalog_sig(path: str) -> str:
     """Signature of a built catalog file: "{size}:{mtime}". build_prs_precomputed stamps
     each precomputed row with this for the prs.db it scored against; the tool ignores rows
@@ -286,9 +292,9 @@ def usage_log_path() -> str | None:
 
 
 _RESOLVE = {"genome": genome_db_path, "snpedia": snpedia_db_path,
-            "pubmed": pubmed_db_path, "prs": prs_db_path}
+            "pubmed": pubmed_db_path, "prs": prs_db_path, "clinvar": clinvar_db_path}
 _ENV = {"genome": "GENOME_DB", "snpedia": "SNPEDIA_DB", "pubmed": "PUBMED_DB",
-        "prs": "PRS_DB"}
+        "prs": "PRS_DB", "clinvar": "CLINVAR_DB"}
 
 
 def connect_ro(label: str) -> sqlite3.Connection:
