@@ -879,3 +879,64 @@ future-section term removed, sizes printed).
 
 Not open, carried from D14: the machine for the genome-wide build is the owner's to name; it
 blocks nothing here.
+
+## Deviations
+
+Recorded by the implementing pass; each is the smallest adaptation that still satisfies the
+spec, and none changes a user-visible promise.
+
+1. **No venv was built (step 1).** The task named the interpreter
+   (`/tmp/claude-1000/s/470482332199/scratchpad/new/bin/python`, Python 3.12 with numpy 2.3.5,
+   scipy 1.16.3, pydantic 2.12.4, fastmcp/mcp installed), so step 1's `requirements.txt`
+   install was a no-op rather than a fresh environment.
+2. **`margins()` moved to module level in the promoted study.** In
+   `specs/finer-ancestry/study.py` it is nested inside `main()`; `dropout_cell()` and spec test
+   18(d) call it, so the promoted `finer_ancestry_study.py` defines it at module level. Body
+   unchanged.
+3. **`FINER_SECTION_MAX_CHARS` is 9,500, not the provisional 8,000** (spec section 9 amended,
+   D33). Measured worst case with the D30/D32/D36 qualifier: 8,824 characters. The lineage
+   worst case stays inside 50,000 (39,010 of 50,000 non-sheddable), so `max_response_chars` was
+   not touched.
+4. **Spec section 12 edit (2) dropped (D34).** The lineage worst-case assertion counts the
+   finer-ancestry section once, inside `base`, instead of reserving a separate future-section
+   term; `FUTURE_SECTION_CHARS` and `D7_REASON` are deleted from `tests/test_lineage.py`.
+5. **The per-VCF `*.md5` files do not exist.** Measured on both hosts on 2026-12-10: every
+   `*.vcf.gz.md5` and `*.tbi.md5` answers HTTP 404. `fetch_file` therefore logs the missing
+   digest loudly and verifies by minimum size plus a successful index/header read, rather than
+   failing every download; `published_md5` records the measurement.
+6. **The VCFs are fetched from the AWS mirror, not EBI.** EBI now serves the v5b genotype files;
+   the S3 mirror still serves the v5a files the study measured, so `VCF_DIR_URL` points at
+   `https://1000genomes.s3.amazonaws.com/release/20130502/`. The mask and panel come from EBI.
+7. **The strict mask is translated to the VCFs' chromosome names.** The published
+   `20140520.strict_mask.autosomes.bed` names chromosomes `chr1`...`chr22` while the phase 3
+   VCFs use bare `1`...`22`; passing the published BED straight to `bcftools -T` matched nothing
+   and yielded zero sites with no error (seen in the real smoke run). `mask_targets()` writes a
+   per-chromosome targets file with the VCF spelling and fails loudly for a chromosome the mask
+   does not cover.
+8. **`ld_regions_price2008_grch37.txt` was not produced (D10's time-box).** Table 1 of Price et
+   al. 2008 could not be obtained from the paper: the PMC article page serves a CAPTCHA to an
+   automated client, the publisher's full text answers 403, and Europe PMC reports the article
+   as not open access (`isOpenAccess: N`). Nothing was taken from a secondary copy. The spec
+   section 5 paragraph, `FINER_ANCESTRY_DATA.md` and caveat 5 record it; the build is run with
+   `--ld-regions none`, giving `ld_regions_excluded=none`, `ld_effect=unmeasured`.
+9. **`specs/mcp.spec.md` section 5's layout block was left alone** (it lists only the v1 modules,
+   so adding the four new files there would have been a change the spec text does not describe);
+   the new files are named in the data-files sentence, the §7.2 table and §14 instead.
+10. **`DROPOUT_REPS` is patched to 2 inside the hermetic end-to-end builder test only** (20 reps
+    on a fake world buys nothing); the shipped default stays 20.
+11. **The task's "no network" premise was wrong.** The 1000 Genomes hosts are reachable from
+    this machine, so verification 3's small real run was actually run (chromosomes 20, 21, 22):
+    see the implementer's report for the outcome. No genome, reference or catalog data was
+    otherwise available, so every test is hermetic as planned.
+12. **`dropout_rng()` extracted in the promoted study.** The per-fold generator was built
+    inline inside `dropout_cell`, where no test could reach the seed recipe (a mutation that
+    dropped the fold index from it survived the suite). It is now a three-line module-level
+    helper that `dropout_cell` calls and test 18(d) asserts on; the seed recipe is unchanged.
+13. **Two assertions are made on the study's source rather than on its output.** The
+    hermetic fake world is too small for the top-six margin and the all-pairs margin to
+    separate numerically, so test 18 pins D32's `flagged_by_shipped_rule` provenance by
+    asserting the `margins(..., topn=MIX_TOPN)` call and the field that reads it (the
+    end-to-end run still asserts the measurable property, shipped rate <= all-pairs rate).
+14. **Test-section headers name their spec test numbers.** Step 10's gap grep expects every
+    spec section 11 number to be findable in the test module; the classes carried behavioural
+    names only, so each got a one-line header naming the spec test(s) it lands.

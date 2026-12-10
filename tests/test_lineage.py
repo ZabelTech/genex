@@ -31,7 +31,7 @@ except ImportError:
     from tests import test_discover as td
 
 import build_lineage_data as B
-from mcp_server import config, lineage as L, tools
+from mcp_server import config, finer_ancestry, lineage as L, tools
 from mcp_server.schemas import ErrorOut
 from mcp_server.server import mcp
 from mcp_server.tools import discover, genome_summary, infer_ancestry
@@ -98,16 +98,22 @@ class _Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self._prev_env = {k: os.environ.get(k) for k in ("GENOME_DB", "SNPEDIA_DB",
+                                                          "FINER_ANCESTRY_DB",
                                                           "GENOSCOPE_MAX_RESPONSE_CHARS")}
         os.environ["SNPEDIA_DB"] = os.path.join(self.tmp, "absent-snpedia.db")
+        # no finer-ancestry panel here: these tests are about the other three sections, and
+        # a developer's installed panel must not change what they measure
+        os.environ["FINER_ANCESTRY_DB"] = os.path.join(self.tmp, "absent-finer.db")
         self._paths = (L._MT_PATH, L._Y_PATH, L._ARCHAIC_PATH)
         L._reset_caches()
+        finer_ancestry.clear_panel_cache()
         tools._REF_MISMATCH_LOGGED.clear()
         tools._PANEL_CACHE = None
 
     def tearDown(self):
         L._MT_PATH, L._Y_PATH, L._ARCHAIC_PATH = self._paths
         L._reset_caches()
+        finer_ancestry.clear_panel_cache()
         tools._PANEL_CACHE = None
         for k, v in self._prev_env.items():
             if v is None:
@@ -2224,7 +2230,8 @@ class ArchaicTests(_Base):
                     L._paternal_reason_no_y(chk1, True), L._paternal_reason_no_y(chk1, False),
                     L._paternal_reason_unsupported(st, walk),
                     L._paternal_reason_no_observed_call(st, 3),
-                    L.FINER_ANCESTRY_REASON, L.MT_UNVERIFIED_REFERENCE_CAVEAT]
+                    *finer_ancestry.FIXED_UNAVAILABLE_REASONS,
+                    L.MT_UNVERIFIED_REFERENCE_CAVEAT]
         for r in refusals:                       # D8: not a word about sex or gender
             self.assertIsNone(FORBIDDEN.search(r), r)
             self.assertNotIn("%", r)
@@ -2268,26 +2275,25 @@ class ArchaicTests(_Base):
 
 # ── tool level ────────────────────────────────────────────────────────────────────────
 class ToolTests(_Base):
-    # D27: the finer-ancestry stream's section, which merges after this work and must not
-    # have to shed archaic items from ordinary responses to fit.
-    FUTURE_SECTION_CHARS = 8_000
-
-    # D7's sentence as the spec words it, written out here: comparing the section's reason
-    # with the constant it is built from (the test that stood here) cannot fail (D23).
-    D7_REASON = ("Not built yet: small marker panels separate continents, not regions, so a "
-                 "finer estimate will be offered only if a held-out accuracy study supports "
-                 "the resolution it claims; infer_ancestry() gives the continental estimate.")
-
-    def test_finer_ancestry_is_reserved_with_the_d7_sentence(self):
-        """Why: the slot exists so a later stream fills it without a schema change, and D7's
-        one sentence is what the person is told instead of a regional guess."""
+    def test_finer_ancestry_without_a_panel_says_so_and_claims_nothing(self):
+        """Why: the panel is a separate download (D7/D14), so until it is installed the
+        section must say that plainly and leave every other field empty rather than offer a
+        regional guess."""
         self.genome([("chrM", 73, "A", "G", "1/1")])
         f = self.tool().finer_ancestry
         self.assertFalse(f.available)
-        self.assertEqual(f.reason, self.D7_REASON)
-        self.assertEqual(set(f.model_dump()), {"available", "reason", "caveats", "method",
-                                               "resolution", "nearest_populations",
-                                               "accuracy_note"})
+        self.assertEqual(f.reason, finer_ancestry.REASON_NOT_INSTALLED)
+        # the stream's fields are additive (specs/finer-ancestry/spec.md section 3): the
+        # section's own earlier names stay, and every new one is at its default here.
+        s4 = {"available", "reason", "caveats", "method", "resolution",
+              "nearest_populations", "accuracy_note"}
+        added = {"status", "status_reason", "group", "group_label", "confidence",
+                 "between_or_outside_reference_groups", "closest_mixture",
+                 "markers_in_panel", "markers_used", "markers_missed", "accuracy",
+                 "statements", "provenance"}
+        self.assertEqual(set(f.model_dump()), s4 | added)
+        for name in added:
+            self.assertIn(getattr(f, name), (None, [], {}), name)
 
     def test_one_section_raising_never_fails_the_tool(self):
         """Why: each section is independent; a bug in one must leave the others intact and
@@ -2515,8 +2521,11 @@ class ToolTests(_Base):
             it.status = longest_status
             it.caveats = it.caveats + [L._ARCH_CONTESTED, L._ARCH_DISAGREE, L._ARCH_NOT_INFORMATIVE]
             it.tags_disagree = True
+        # D34: the finer-ancestry section has arrived, so the worst case is its own measured
+        # worst case, not the 8,000-character reservation this test used to hold open.
+        finer = L.FinerAncestrySection(**finer_ancestry.worst_case_fields())
         out = L.LineageOut(maternal=maternal, paternal=paternal, archaic=archaic,
-                           finer_ancestry=real.finer_ancestry, population="EUR",
+                           finer_ancestry=finer, population="EUR",
                            population_source="caller", notes=["n" * 200] * 10,
                            next=["infer_ancestry()", "genome_summary()", "discover(lens='fun')"])
         item_max = max(len(i.model_dump_json()) for i in archaic.items) + 1
@@ -2527,18 +2536,26 @@ class ToolTests(_Base):
         print(f"\nworst-case lineage response: non-sheddable {base} chars of {budget} "
               f"(maternal {len(maternal.model_dump_json())}, paternal "
               f"{len(paternal.model_dump_json())}, archaic frame "
-              f"{len(fixed.archaic.model_dump_json())}, largest archaic item {item_max}); "
+              f"{len(fixed.archaic.model_dump_json())}, finer_ancestry "
+              f"{len(finer.model_dump_json())}, largest archaic item {item_max}); "
               f"room left {budget - base}")
         self.assertLessEqual(base, budget)
-        # D27: room for a future ~8,000-char section *and* archaic items beside it, so adding
-        # one neither errors the tool nor empties the archaic list
-        self.assertLessEqual(base + self.FUTURE_SECTION_CHARS + item_max, budget)
+        # D27/D34: the finer section is inside `base`, so this is the same guarantee as
+        # before - an ordinary response keeps at least one archaic item beside it
+        self.assertLessEqual(base + item_max, budget)
+        self.assertLessEqual(len(finer.model_dump_json()),
+                             finer_ancestry.FINER_SECTION_MAX_CHARS)
         # the full worst case is over budget by construction; shedding must return a result
         shed = L._enforce_budget(out, ["n" * 200] * 10)
         self.assertNotIsInstance(shed, ErrorOut)
         self.assertLessEqual(len(shed.model_dump_json()), budget)
         self.assertGreater(len(shed.archaic.items), 0)
         self.assertLessEqual(len(real.model_dump_json()), budget)
+        # D34: only archaic items are sheddable, so the finer section - whose sentences are
+        # mandatory (D2) - comes through untouched, and the dropped items are named
+        self.assertEqual(shed.finer_ancestry, finer)
+        self.assertEqual(shed.truncation,
+                         "archaic items dropped to fit the response size limit")
 
     def test_last_guard_trims_archaic_items_and_says_so(self):
         """Why: an over-budget result is never returned silently; the note is measured too."""

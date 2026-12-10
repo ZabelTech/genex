@@ -81,6 +81,13 @@ def clinvar_db_path() -> str:
     return os.environ.get("CLINVAR_DB") or str(SCRIPT_DIR / "data" / "clinvar.db")
 
 
+def finer_ancestry_db_path() -> str:
+    """The finer-ancestry reference panel lineage()'s finer_ancestry section reads (built by
+    build_finer_ancestry.py). $FINER_ANCESTRY_DB, else data/finer_ancestry.db. Optional
+    (section reports unavailable when absent)."""
+    return os.environ.get("FINER_ANCESTRY_DB") or str(SCRIPT_DIR / "data" / "finer_ancestry.db")
+
+
 def gwas_db_path() -> str:
     """The GWAS Catalog replicated-association mirror `discover` reads (built by
     build_gwas.py). $GWAS_DB, else data/gwas.db. Optional (NotFound when absent): without

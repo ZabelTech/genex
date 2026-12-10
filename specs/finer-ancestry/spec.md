@@ -285,6 +285,14 @@ file was not used), `overall_accuracy`, `overall_ci_lo`, `overall_ci_hi` (from
 `shipped_rule.overall`), `clustered_dropout` (JSON, the study's sixth edit, section 5 stage 3: `{"rule_floor": number|null,
 "schemes": {"contiguous_blocks": [...], "whole_chromosomes": [...], "random": [...]}}` with the
 per-fraction cells; `{}` or an empty `schemes` is refused by the writer, the key is required), `results_sha256`, `study_n_folds`, `main_n`.
+**D30/D32/D36 amendment, made in the implementing commit (D33):** `meta` also holds the five
+figures the admixture qualifier (7.2a element Q) is rendered from, all required keys, all read
+from `results.json` `admix_sim`'s `:backcross` cells' `flagged_by_shipped_rule`:
+`admix_xcont_backcross_min`, `admix_xcont_backcross_max` (over the cross-continental cells) and
+`admix_within_backcross_median`, `admix_within_backcross_min`, `admix_within_backcross_max`
+(over the same-continent cells), plus `admix_backcross_cells` (JSON, per cell its scope and
+flag rate, for the data doc and the builder's log). A panel missing any of the five is refused
+by the reader, like any other missing `meta` key, because the sentence is mandatory (D2).
 `clustered_dropout` is copied from `results.json`; `FinerProvenance` does not show it (6.3), the
 full value stays in `meta` and `FINER_ANCESTRY_DATA.md`.
 
@@ -328,6 +336,20 @@ intermediate, the downloads and the results):
 
 There is no `--partition` flag and no `select` subcommand (D23). The writer asserts
 `results.json`'s `ship_partition == "refined13"` and exits non-zero otherwise.
+
+**D36 amendment, made in the implementing commit (D33): which `admix_sim` cells the two
+scopes select.** One rule for both scopes, applied by the builder to the keys of
+`results.json`'s `admix_sim`: a cell counts when its key ends in `:backcross` (the
+one-grandparent case the sentence describes) and its two parent populations are different
+codes; the **cross-continental** scope takes the cells whose parents have different
+`super_pop`, the **same-continent** scope the cells whose parents share a `super_pop`. Nothing
+further is excluded: a pair inside one shipped group (for example `CEUxGBR`) is a
+same-continent cell like any other, because the sentence is about the check, not about the
+grouping. The builder refuses only for **data completeness** - an unknown parent code, a cell
+with no `flagged_by_shipped_rule`, a value that is not a fraction, or either scope having no
+cell at all - and **never gates on the value**: a low same-continent flag rate is reported,
+not treated as a build failure (D36). The figures are logged per cell at `write` so the owner
+sees both scopes.
 
 **Downloads (builder fetches; `build_clinvar.py --download` is the precedent).** `fetch` and
 `extract` use `urllib` (no new dependency), write to `name.part` and rename on success, and
@@ -571,6 +593,19 @@ Stages:
       small `--chroms` subset before the genome-wide build, to catch any leftover `NameError`). Nothing else in the study changes. No
       `refined14` or `refined14_ea` string remains in `finer_ancestry_study.py` (test 13).
 
+   8. **D32 amendment, made in the implementing commit (D33): the top-six `admix_sim` flag
+      rate.** In the admixture-simulation loop the study already computes the all-pairs margin
+      (`margins(G, f)`), whose flag rate it records as `flagged_by_rule`. The promoted study
+      also computes `margins(G, f, topn=MIX_TOPN)` on the same simulated genomes, keeps the
+      per-row top-six margin divided by that fold's marker count, and records per cell
+      `flagged_by_shipped_rule`: the share of the cell's rows whose top-six per-marker margin
+      exceeds `admix_threshold_per_marker` (the study's single threshold, calibrated on
+      `marg_pure / nmk` and applied unchanged; there is no second threshold). `flagged_by_rule`
+      is left as it is; the builder reads only the new field, so the qualifier the user is shown
+      describes the rule that ships (D5) and not the full 325-pair search. `MIX_TOPN` is
+      imported from `mcp_server.finer_ancestry` and used at the existing `marg_top6` call too,
+      so there is one definition of 6.
+
    Values taken from the output: `temper` = `calibration_tempered.T_mean` (the mean over
    folds of the temperature each fold fitted on the 26-population posterior; the scorer
    applies it to the 26-population log-likelihood before summing to groups, as the study
@@ -676,7 +711,19 @@ Rules:
   `meta` (except `build_date`).
 - **Atomic replace.** Write `data/finer_ancestry.db.tmp`, fsync, `os.replace`; on any
   failure the old file is untouched and the temp file removed.
-- **Long-range LD (D10).** The committed file is `ld_regions_price2008_grch37.txt` at the
+- **Long-range LD (D10). Outcome, recorded in the implementing commit (D33): the file was
+  NOT produced.** Table 1 of Price et al. 2008 could not be obtained from the paper itself on
+  2026-12-10: the PMC article page serves a CAPTCHA to an automated client, the publisher's
+  full-text page answers 403, and Europe PMC reports the article as not open access and serves
+  no full text (`isOpenAccess: N` for PMC2443852). Nothing was taken from a secondary copy,
+  because the region list is only usable with the source assembly stated in the paper, so
+  neither the table nor its assembly could be established and the no-padding rule below
+  applies. `ld_regions_price2008_grch37.txt` therefore does not exist in this repository,
+  `extract` without `--ld-regions` stops before any work (as specified), the genome-wide build
+  is run with `--ld-regions none`, and the panel records `ld_regions_excluded=none`,
+  `ld_effect=unmeasured` with `LD_REGIONS_REASON_NONE`; caveat 5 and
+  `FINER_ANCESTRY_DATA.md` say so. The rest of this paragraph is the unchanged contract for
+  the day the table is obtained. The committed file is `ld_regions_price2008_grch37.txt` at the
   repo root beside the builder (builder constant `DEFAULT_LD_REGIONS`). **Default (decided):
   `extract` and `all` use it when `--ld-regions` is not given and the file exists**; the
   no-exclusion build is therefore always an explicit choice, `--ld-regions none`, never an
@@ -911,7 +958,7 @@ genome (including the Americas group below the threshold).
 | `markers_in_panel`, `markers_used`, `markers_missed` | ints | ints | ints | ints | None, except the usable-floor cause: ints |
 | `accuracy`, `accuracy_note` | set | set (same figures as placed for the Americas group) | None | None | None |
 | `method`, `resolution` | set | set | set | set | None |
-| `statements` | 7.2a list for placed | 7.2a list for flagged-Americas (elements 1-7; the cannot-separate sentence applies, as `CLM+MXL+PEL+PUR` has four members) | 7.2a list for between or outside (elements 1, 2, 3, 7) | 7.2a list for not placed (elements 1, 2, 3) | `[]` |
+| `statements` | 7.2a list for placed (1, 2, 3, 4, Q, and 5/6 where they apply) | 7.2a list for flagged-Americas (elements 1-7, no Q; the cannot-separate sentence applies, as `CLM+MXL+PEL+PUR` has four members) | 7.2a list for between or outside (elements 1, 2, 3, 7; no Q) | 7.2a list for not placed (elements 1, 2, 3, Q) | `[]` |
 | `caveats` | 7.3 | 7.3 | 7.3 | 7.3 | `[]` |
 | `provenance` | set | set | set | set | None |
 
@@ -1031,17 +1078,18 @@ string, and the list order is fixed as follows (7.1 units first, then 7.2 units)
 | 2 | (b) | `B_REGIONS` + one space + the measured gap sentence, one element |
 | 3 | (c) general | the general sentence of 7.1(c), its own element |
 | 4 | (c) figure | the figure sentence of 7.1(c) (the same string as `accuracy_note`), its own element |
+| Q | admixture qualifier | **D30/D32/D36 amendment, made in the implementing commit (D33):** `ADMIX_QUALIFIER`, its own element, present exactly when `between_or_outside_reference_groups` is false, placed immediately after element 4 (or after element 3 when there is no figure sentence). It states what the between/outside check does and does not catch, with both measured scopes: one grandparent from a different continent, and one grandparent from a different reference population on the same continent. Its five integers are rendered from the `meta` keys `admix_xcont_backcross_min/max` and `admix_within_backcross_median/min/max` as "out of every hundred" (no `%`, no hand-typed digit) |
 | 5 | cannot separate | 7.2, its own element |
 | 6 | Americas | 7.2, its own element |
 | 7 | outcome sentence | the withheld-group sentence or the flagged-Americas sentence of 7.2 (the same string as `status_reason`), its own element |
 
 Which elements each outcome has, in this order with the others omitted: **placed**: 1, 2, 3, 4,
-then 5 when the group has more than one member, then 6 when the group is the Americas group.
-**Flagged-Americas**: 1, 2, 3, 4, 5, 6, 7 (7 is the flagged-Americas sentence). **Between or
-outside**: 1, 2, 3, 7 (7 is the withheld-group sentence). **Not placed**: 1, 2, 3. The largest
-list is therefore the flagged-Americas one, 7 elements; the 6.3 table row for `statements` and
-section 9's worst case follow from this table. Test 8c asserts the exact list and order per
-outcome.
+Q, then 5 when the group has more than one member, then 6 when the group is the Americas group.
+**Flagged-Americas**: 1, 2, 3, 4, 5, 6, 7 (7 is the flagged-Americas sentence; no Q, its flag is
+true). **Between or outside**: 1, 2, 3, 7 (7 is the withheld-group sentence; no Q). **Not
+placed**: 1, 2, 3, Q. The largest list is therefore the flagged-Americas one and the placed
+Americas one, 7 elements each; the 6.3 table row for `statements` and section 9's worst case
+follow from this table. Test 8c asserts the exact list and order per outcome.
 
 ### 7.3 Caveats (D11), in `caveats`
 
@@ -1142,7 +1190,12 @@ Test 11 serialises each outcome (`model_dump_json()`) and applies, in this order
    every digit run (what remains after step 1, so `1000 Genomes` is not scanned) must equal
    one of the digit runs of the formatted values the test itself substituted into the
    templates (counts, rendered accuracy strings, the rendered `min_usable_fraction`,
-   `n_chroms`).
+   `n_chroms`). **D30/D32 amendment, made in the implementing commit (D33):** that list also
+   holds the five integers of the admixture qualifier, rendered from the `meta` keys
+   `admix_xcont_backcross_min/max` and `admix_within_backcross_median/min/max`; the test
+   derives the allowed digit runs from the panel db it built (every stored number in each of
+   the four rendering forms the templates use), so a digit the panel never produced still
+   fails.
 
 ## 8. `infer_ancestry` is not re-pointed (D9)
 
@@ -1172,7 +1225,12 @@ single-cohort frequencies.
   and, separately, on the minimum of three warm calls (test 12), including a 200,000-interval
   `callable_regions` track read through `tools._build_callable_lookup` (6.1: one approach,
   no fallback).
-- Size: `FINER_SECTION_MAX_CHARS = 8000` [provisional]. The hand-assembled worst case is about
+- Size: `FINER_SECTION_MAX_CHARS = 9500`. **Measured in the implementing commit:** the
+  `worst_case_fields()` section serialises to **8,824** characters (7 statements, 20 caveats),
+  above the 8,000 the estimate below assumed, so the constant is set from the measurement with
+  headroom, as this paragraph directs, and no mandatory wording was trimmed (D2, D24). The
+  paragraph's estimate is kept as the reasoning it was. `FINER_SECTION_MAX_CHARS = 8000` was
+  [provisional]. The hand-assembled worst case is about
   7,400 characters compact: longest label, three longest descriptions, all 7 caveats, plus the 13
   caveat-8 all-groups accuracy lines (about 2,600 characters: the 13 real labels of the section 4
   table, each line about 125 characters of template and figures at maximal width), all 7
@@ -1261,6 +1319,13 @@ single-cohort frequencies.
      status (`ld_regions_excluded`, `ld_effect`, `ld_regions_reason`), and the clustered-dropout
      curve with `rule_floor` (and, when `rule_floor` is null, the sentence that the experiment
      did not support a value, D26). Every number in it is generated from the db, not typed.
+     **D30/D32/D36 amendment, made in the implementing commit (D33):** it also renders the
+     admixture-detection figures from the five `meta` keys, under both scope labels and
+     labelled as the shipped top-six rule on backcross simulations - the cross-continental
+     range from `admix_xcont_backcross_min/max`, the same-continent median, minimum and maximum
+     from `admix_within_backcross_median/min/max` - with the per-cell values beneath them. The
+     hand-written prose outside the markers explains that basis **in words only** and carries
+     none of those figures (test 17).
   Feasibility figures stay in `specs/finer-ancestry/research.md`, labelled as the study.
 - **Follow-up-arm figures carry the pool note (D25).** The follow-up arms (the
   `cdx_khv_split_followup` block and anything else run on the re-extracted marker pool) sit about
@@ -1381,7 +1446,13 @@ the behaviour it protects (Rule 8).
     the expected list of elements from 7.2a in that order (element 1 starts with `A_PREFIX` and
     ends with `A_SUFFIX`; element 2 starts with `B_REGIONS`; element 4 equals `accuracy_note`;
     element 7 equals `status_reason`); and its length is 7 for flagged-Americas, 4 for between
-    or outside, 3 for not placed.
+    or outside, 3 for not placed. **D30/D32 amendment, made in the implementing commit (D33):**
+    the admixture qualifier Q is an element of every list whose flag is false, inserted after
+    the figure sentence (or after the general sentence when there is no figure sentence), so the
+    measured lengths are 5 for placed (single-member group), 6 for a placed multi-member group,
+    7 for flagged-Americas (no Q: its flag is true), 4 for between or outside (no Q) and **4**,
+    not 3, for not placed (Q, no figure sentence). Q is absent exactly when
+    `between_or_outside_reference_groups` is true.
 9. Cannot-separate sentence: present with the right members for a multi-member group (the
    `{members}` string asserted exactly: verbatim descriptions in `populations.ord` order joined
    by `"; "`, e.g. the two `CHB+CHS` descriptions, each of which contains a comma), absent for
@@ -1408,8 +1479,12 @@ the behaviour it protects (Rule 8).
     injected "97.0%" outside the three rendered accuracy strings (figure sentence, caveat-8
     lines, hard-floor reason), and on an injected "this genome is not admixed" (D12: no
     template asserts the absence of admixture, so the walk over every outcome, including
-    placed, finds none of the D12 phrases of 7.4 step 2).
-12. Size and speed (flagged-Americas included in "every outcome"): section JSON at most `FINER_SECTION_MAX_CHARS` (8,000, provisional) in every outcome and on
+    placed, finds none of the D12 phrases of 7.4 step 2). **D30/D32 amendment, made in the
+    implementing commit (D33):** the walk also runs over the five rendered qualifier integers
+    (allowed, because the panel produced them) with two further positive controls: replacing
+    "out of every hundred" with `%` fails the walk, and replacing it with a digit run the panel
+    never produced ("out of 1234") fails it too.
+12. Size and speed (flagged-Americas included in "every outcome"): section JSON at most `FINER_SECTION_MAX_CHARS` (9,500; measured worst case 8,824, section 9) in every outcome and on
     the worst-case fixture, which is `worst_case_fields()` (section 9): the longest label, three longest
     descriptions, all 7 caveats, all 13 caveat-8 all-groups accuracy lines and all statements (so the
     ~7,400 estimate is checked against
@@ -1535,7 +1610,13 @@ the behaviour it protects (Rule 8).
     hex> -->`, the 64 characters are hex and the region contains the per-group table header
     (a state a hermetic test cannot compare to a db, since no db is committed). Any other first
     line fails. A second assertion: the hand-written prose outside the markers contains none
-    of `92.6`, `92.9`, `0.059`, and no `%`.
+    of `92.6`, `92.9`, `0.059`, and no `%`. **D30/D32 amendment, made in the implementing
+    commit (D33):** a third assertion on the generator - a rebuilt db carrying distinct
+    sentinels in `admix_xcont_backcross_min/max` and
+    `admix_within_backcross_median/min/max` makes `render_measured_figures` output contain all
+    five rendered values and both scope labels - and a fourth on the committed doc: its prose
+    outside the markers contains neither those five values nor a scope figure, because the
+    basis is explained there in words only (section 10).
 
 18. `shipped_rule` and the study file contract (hermetic, imports
     `finer_ancestry_study` as a module, no data). (a) `shipped_rule` on hand-built inputs
@@ -1623,13 +1704,17 @@ block implementation). There is no open spec question: D15's mechanism is settle
      `finer_ancestry.worst_case_fields()` (wrapped as a `FinerAncestrySection`), so `base`
      includes the real maximal finer section and the structural assertion
      `base <= budget` and the room assertion now measure it.
-  2. Tie `FUTURE_SECTION_CHARS` to the section's bound: add
-     `self.assertLessEqual(finer_ancestry.FINER_SECTION_MAX_CHARS, self.FUTURE_SECTION_CHARS)`.
-     If test 12 forces `FINER_SECTION_MAX_CHARS` above 8,000, `FUTURE_SECTION_CHARS` is raised
-     with it (the class constant is the single place) and the room assertion
-     `base + FUTURE_SECTION_CHARS + item_max <= budget` is re-checked; if it then fails, that is
-     the signal that the budget, not the finer wording, must be revisited (see below), never a
-     reason to trim mandatory wording (D2, D24).
+  2. **D34 amendment, made in the implementing commit (D33; the dated note of D29 closed the review loop, not this document).** Edit (2) is **dropped**: with the maximal finer section inside `base`,
+     an assertion against `FUTURE_SECTION_CHARS` would reserve the same characters twice (the
+     "future section" is this one), so the class constant `FUTURE_SECTION_CHARS` is deleted and
+     the room assertion becomes `base + item_max <= budget`, with a comment saying the reserved
+     section has arrived. Test 12 already bounds the section against
+     `FINER_SECTION_MAX_CHARS`, and the D15 test asserts that bound holds for the worst-case
+     section it builds. This is a correction, not a relaxation: the measured numbers of the
+     implementing commit are non-sheddable base **39,010** of 50,000 (maternal 9,456, paternal
+     18,264, archaic frame 218, finer_ancestry 8,824), largest archaic item 2,838, room left
+     10,990 — so `base + item_max = 41,848 <= 50,000` holds and `max_response_chars` stays at
+     50,000 (D28).
   3. After `_enforce_budget`, assert in addition that the returned finer section equals the
      input `worst_case_fields()` section (intact, not shed or trimmed) and that, if
      `len(shed.archaic.items) < len(archaic.items)`, the dropped items are named in the

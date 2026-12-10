@@ -111,6 +111,34 @@ EOF
 fly ssh console -C 'sh -lc "cd /data/data && gunzip -f clinvar.db.gz"'
 ```
 
+**Finer-ancestry reference panel (`lineage().finer_ancestry`).** Build
+`data/finer_ancestry.db` locally from public data (the 1000 Genomes phase 3 genotype VCFs,
+14.4 GiB downloaded to a directory outside the repo, plus the strict accessibility mask and
+the sample panel), then seed it like `clinvar.db`. The build needs `bcftools` and `tabix`
+on PATH, about 20 GB free, 4 GB of RAM and roughly 3-6 hours, so it is **not** run on Fly
+and not in the Dockerfile. The result holds reference allele frequencies and measured
+accuracy figures only — nothing about any person. The panel is optional: without it the
+`finer_ancestry` section of `lineage` says `available: false` with the reason that it is
+not installed, and every other section works exactly as before
+(`mcp_server/FINER_ANCESTRY_DATA.md`).
+
+```sh
+python build_finer_ancestry.py all --work /some/dir/outside/the/repo --ld-regions none
+gzip -k data/finer_ancestry.db
+fly ssh sftp shell <<'EOF'
+put data/finer_ancestry.db.gz         /data/data/
+EOF
+fly ssh console -C 'sh -lc "cd /data/data && gunzip -f finer_ancestry.db.gz"'
+fly machine restart <id>
+```
+
+`FINER_ANCESTRY_DB` needs no setting in `fly.toml`: the default `data/finer_ancestry.db`
+resolves through the `/app/data -> /data/data` symlink, as the other catalogs do. After
+seeding, check the section answers: the server logs one `genoscope.finer_ancestry` line per
+call with the outcome, the markers used and the elapsed milliseconds. If the panel's
+weakest group measures below the hard floor the section stays unavailable and says so with
+the measured figure — that is the panel being refused, not a deployment fault.
+
 **GWAS Catalog mirror (`discover`).** Build `data/gwas.db` locally from public data (the
 GWAS Catalog associations, studies and EFO-mapping files, downloaded to a temporary
 directory; the 756 MB associations member is streamed out of the zip, not extracted),
