@@ -12,7 +12,7 @@ disagree, **this spec wins** — it folds in the review fixes.
 |---|----------|-------------|
 | D1 | **FastMCP** (`mcp.server.fastmcp.FastMCP`), not the low-level `Server`. | Schemas are derived from Pydantic models / type hints, not hand-written JSON (see §6). |
 | D2 | **Mounted into the existing FastAPI/uvicorn webapp — same process.** | One uvicorn serves both the VCF webapp and the MCP endpoint; MCP tools share the web app's event loop (see §3, §12, §15). |
-| D3 | **Latest stable `mcp` (1.27.x).** | Coexists with the webapp's FastAPI/Starlette **only with a `starlette<0.47` guard** (see §4). |
+| D3 | **`mcp` 1.30+ on the 1.x line (`<2`).** | Coexists with the webapp's FastAPI/Starlette **only with a `starlette<0.47` guard** (see §4). |
 | D4 | **Degrade gracefully when a data source is absent.** | The `/opt/genoscope/*` DBs are not present in dev; every tool returns a structured `not_found`/empty result instead of crashing. No PRS distribution-drift machinery for v1 — percentile is simply `null` when the distribution is missing. |
 | D5 | **New code lives under `mcp/`** (per request) — ⚠ see §5 naming caveat. | |
 | D6 | Caching **never stores error payloads**; a per-host **async rate throttle** is added (the design doc had TTL caching only). | §11. |
@@ -73,7 +73,7 @@ not a medical device. (Full out-of-scope list: §17.)
 Added to `requirements.txt` (installed and verified in `.venv`):
 
 ```
-mcp==1.27.*
+mcp>=1.30,<2
 diskcache>=5.6
 httpx>=0.28          # also pulled transitively by mcp
 pyliftover>=0.4      # optional: only the query_variant/region build="GRCh38" path
@@ -83,7 +83,7 @@ pyliftover>=0.4      # optional: only the query_variant/region build="GRCh38" pa
 **Compatibility note (verified by dry-run).** A bare `pip install mcp` upgrades
 `starlette 0.46 → 1.2`, which violates `fastapi==0.115.*` (`starlette<0.47`) and
 would break the webapp. With the `fastapi==0.115.*` pin present in
-`requirements.txt`, `pip` keeps `starlette` at 0.46 and installs `mcp 1.27.2` +
+`requirements.txt`, `pip` keeps `starlette` at 0.46 and installs `mcp 1.30.0` +
 `sse-starlette 3.0.3` cleanly — **none of fastapi/starlette/pydantic/uvicorn/anyio
 change.** Always install via `pip install -r requirements.txt` (which carries the
 fastapi pin), never a bare `pip install mcp`.
