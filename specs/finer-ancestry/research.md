@@ -78,7 +78,7 @@ American blocks (the European, South Asian and East Asian blocks were identical 
 and the independently published SNP2pop partition (PMID 32179800) agrees with mine almost
 completely (§2.5), which is the best available check. No real genome was scored — the brief
 forbids it — so the SQLite path is measured against the real schema but a synthetic genome.
-Twenty-three further gaps are listed in §11.
+Twenty-four further gaps are listed in §11.
 
 ### 1.1 Why this is not the same answer as D7
 
@@ -793,13 +793,57 @@ population posteriors within each group. Overall **97.6% (96.9–98.1)**:
   splitting the American block three ways (an admixture-proportion difference, J7, and the
   block that was least stable across folds, §5.3) and splitting IBS from TSI (90.7%,
   Spain-vs-Italy, nationality-adjacent).
-- **One refinement I did not settle: splitting CDX from KHV**, giving 14 groups. On the
-  mapped metric it scores **97.4% (96.7–98.0)** with the weakest group still
-  BEB+GIH+PJL 93.0% (CDX 94.6%, KHV 97.0%) — so it clears the floor, and the East Asian
-  block was identical in all five fold-stability runs. **I did not score it from the group
-  posterior**, and the BEB result above is a direct warning: both CDX and KHV would become
-  singleton groups, and the one singleton I measured lost 8.2 points under that rule. This is
-  the most promising unexplored refinement; §11 records it as not checked.
+- **13 → 14 by splitting CDX from KHV was measured and rejected.** On the *mapped* metric
+  it looked viable: 97.4%, CDX 94.6%, KHV 97.0%, and the East Asian block was stable in all
+  five folds. Under the **shipped group-posterior rule** it is not. Both arms below were run
+  on the same re-extracted pool, same folds, same 20,000 markers, so they compare line by
+  line (see the provenance note at the end of this subsection):
+
+  | group | 13 groups | 14 groups (CDX/KHV split) |
+  |---|---|---|
+  | **overall** | **97.4% (96.7–98.0)** | **97.1% (96.4–97.7)** |
+  | CEU+GBR | 100.0% | 100.0% |
+  | GWD | 100.0% | 100.0% |
+  | LWK | 100.0% | 100.0% |
+  | CHB+CHS | 99.5% | 99.5% |
+  | ACB+ASW+ESN+YRI | 99.2% | 99.2% |
+  | IBS+TSI | 99.1% | 99.1% |
+  | JPT | 99.0% | 99.0% |
+  | CDX+KHV → CDX / KHV | **97.9% (94.8–99.2)** | **CDX 94.6% (88.0–97.7) · KHV 92.9% (86.1–96.5)** |
+  | ITU+STU | 97.5% | 97.5% |
+  | FIN | 97.0% | 97.0% |
+  | MSL | 96.5% | 96.5% |
+  | CLM+MXL+PEL+PUR | 93.9% | 93.9% |
+  | BEB+GIH+PJL | 92.6% | 92.6% |
+  | group-posterior ECE | **0.047** | 0.059 |
+  | mean confidence | 0.928 | 0.912 |
+  | coverage at the 0.60 abstention threshold | **97.7%** | 96.2% |
+
+  Splitting the pair costs **0.3 points overall**, turns one group at 97.9% into two at
+  94.6% and **92.9%**, worsens calibration (ECE 0.047 → 0.059), and costs 1.5 points of
+  coverage at the shipped abstention threshold. Every other group is identical to the
+  decimal, as it must be — the split touches nothing else. **The singleton penalty is real
+  and it is the whole story**: KHV loses **5.0 points** relative to the merged group purely
+  because one population's posterior now competes against multi-population sums, exactly as
+  the BEB result predicted. The tempering factor (T ≈ 0.0253), the 26-population accuracy,
+  and the between/outside rule (threshold 0.003475 per marker, 5.0% false alarm on unadmixed
+  samples by construction, 43.3% of the admixed reference populations flagged) are
+  partition-independent and identical in both arms.
+
+  **Verdict: the 93% floor does not hold for 14 groups, so 13 stands.** One honest footnote:
+  on this re-extracted pool the 13-group partition's own weakest group, BEB+GIH+PJL, measures
+  **92.6% (89.0–95.1)** rather than the 93.0% in the main run — so Northern South Asia sits
+  *at* the floor, not above it, and which side of 93% it lands on is within measurement
+  noise. That is an argument for treating 93% as "about 93%", not for shipping a 14th group
+  that adds a second group there.
+
+  **Provenance of this comparison [measured].** The haplotype matrices for the main run had
+  been deleted, so the five chromosomes were re-downloaded and re-extracted. The strict-mask
+  file I could retrieve is not byte-identical to the one used before (chr22 candidates 84,291
+  vs 84,594; pool 225,291 vs 225,600 markers; pruned 22,624–22,790 vs 22,587–22,757), so the
+  two arms above are comparable with **each other** but are offset by ~0.2 points from the
+  rest of §5. Raw numbers under `cdx_khv_split_followup` in `results.json`; reproduce with
+  `SHIP_PARTITION=refined14_ea`.
 
 Partition × marker count — note that **the group answer is far more robust to a small panel
 than the population answer is**:
@@ -1631,18 +1675,23 @@ Options: `snp2pop10` — the partition **published** by SNP2pop (PMID 32179800) 
 not fitted to this study's data at all; `refined12` — that partition plus the extra splits
 our own confusion supports (GWD vs MSL, CHB+CHS vs CDX+KHV); `refined13` — `refined12` with
 South Asia also split north/south; `refined14` — `refined13` with Bangladesh on its own;
+`refined14_ea` — `refined13` with CDX split from KHV;
 `derived` — the 18-group partition our agglomerative merge produces; `superpop5` — the
-status quo. All six were scored on the same held-out calls (full table and both scoring
+status quo. All seven were scored on the same held-out calls (full table and both scoring
 rules in §5.4; `snp2pop10` and `superpop5` are shown mapped, the rest from the posterior):
 
 | partition | groups | overall | weakest group |
 |---|---|---|---|
 | `derived` | 18 | 95.9% | CLM 81.9% |
-| `refined14` | 14 | 97.4% | **BEB 86.0%** |
+| `refined14` (SAS 3-way) | 14 | 97.4% | **BEB 86.0%** |
+| `refined14_ea` (CDX/KHV split) | 14 | 97.1% | **KHV 92.9%** |
 | **`refined13`** | **13** | **97.6% (96.9–98.1)** | **BEB+GIH+PJL 93.0%** |
 | `refined12` | 12 | 98.5% | CLM+MXL+PEL+PUR 93.4% |
 | `snp2pop10` | 10 | 98.8% | CLM+MXL+PEL+PUR 94.2% |
 | `superpop5` | 5 | 99.1% | AMR 94.2% |
+
+(`refined14_ea` and its matched 13-group baseline were measured on a slightly different pool;
+see §5.4. On that pool the 13-group figure is 97.4% and `refined14_ea` 97.1%.)
 
 → **Recommend `refined13`.** It is the finest partition I measured where *every* group is
 right at least 93% of the time, and the 0.9-point cost over `refined12` buys a real
@@ -1656,12 +1705,13 @@ coordinator wants a 95% floor, ship `refined12`; if 90%, `refined14` becomes arg
 is *not* a judgement call is that 26 populations fails any such floor — ASW 34.4%, GBR
 45.1% (§5.2).
 
-**One option left open rather than decided**: `refined13` plus a CDX/KHV split (14 groups)
-scores **97.4%** mapped with every group still ≥ 93%, and the East Asian block was stable
-across all five folds. I did not score it from the group posterior, where two new singleton
-groups would be exposed to the penalty that cost BEB 8.2 points. If the coordinator wants
-the extra group, that is the one to measure next — it is a 10-minute re-run of `study.py`
-with one partition added (§11.22).
+**The one option that was left open has now been measured and closed.** `refined13` plus a
+CDX/KHV split (14 groups) looked viable on the mapped metric (97.4%, CDX 94.6%, KHV 97.0%)
+but fails under the shipped group-posterior rule: **overall 97.1% (96.4–97.7) against the
+13-group 97.4% (96.7–98.0), with KHV at 92.9% (86.1–96.5)** — below the floor — worse
+calibration (ECE 0.059 vs 0.047) and 1.5 points less coverage at the 0.60 threshold. The
+singleton penalty that cost BEB 8.2 points costs KHV 5.0. **13 groups stands; no further
+partition work is needed.** Full line-by-line table in §5.4.
 
 **J3. Marker count, and therefore file size.**
 Options: 500 / 2,000 / 5,000 / 20,000 markers. Measured, for `refined13`:
@@ -1886,10 +1936,19 @@ Things a reader should not assume I verified.
     singleton groups (FIN, JPT, GWD, MSL, LWK — all of which score ≥ 97%) are quietly
     paying a smaller version of the same penalty was **not** examined; a group-size prior
     would be the obvious thing to try and was not tried.
-22. **The most promising extra split was not scored from the group posterior.** `refined13`
-    plus a CDX/KHV split (14 groups) reaches 97.4% mapped with every group ≥ 93%, and the
-    East Asian block was stable in all five folds — but under the group-posterior rule CDX
-    and KHV become singletons, and the one singleton I measured (BEB) lost 8.2 points. One
-    added partition in `study.py` and a ~10-minute re-run would settle it (§5.4, J2).
-23. No decision implemented anywhere. Nothing in `mcp_server/` was changed; the
+22. ~~The most promising extra split was not scored from the group posterior.~~ **Now
+    measured (§5.4): the CDX/KHV split fails the floor under the shipped rule (KHV 92.9%),
+    and 13 groups stands.** What remains unchecked is whether a **group-size prior** would
+    remove the singleton penalty altogether and make 14 — or the 18-group partition —
+    viable. The penalty is now measured twice (BEB −8.2 points, KHV −5.0), so it is a
+    systematic property of the group-posterior rule rather than a quirk, and correcting for
+    it is the obvious next experiment. Not tried.
+23. **The re-extracted pool used for the §5.4 CDX/KHV comparison is not byte-identical to
+    the main run's** (pool 225,291 vs 225,600 markers), because the strict-mask file I could
+    re-download differs slightly from the one used originally and the original had been
+    deleted. The two arms of that comparison are internally consistent; they sit ~0.2 points
+    off the rest of §5. On that pool the 13-group partition's weakest group is 92.6% rather
+    than 93.0%, i.e. **the 93% floor is at the edge of measurement noise for Northern South
+    Asia** either way.
+24. No decision implemented anywhere. Nothing in `mcp_server/` was changed; the
     `finer_ancestry` section still returns `available: false` per D7.

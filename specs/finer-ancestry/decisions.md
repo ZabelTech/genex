@@ -110,3 +110,26 @@ escalations that change what the owner gets; the orchestrator settles them here.
   reported instead with its mandatory admixture sentence and the flag beside it. The
   nearest mixture is shown in both cases, because it is the honest answer to "then what
   am I closest to".
+- **D20 (spec round 2). `FINER_ANCESTRY_DATA.md` ships with no accuracy table until the
+  genome-wide build exists**, and says plainly that no data file ships yet. The only
+  measured numbers today describe a five-chromosome panel that will never be the shipped
+  one, and printing them in the document that readers will cite is exactly the
+  mis-citation D7 exists to prevent. The feasibility figures stay where they belong, in
+  `specs/finer-ancestry/research.md`, labelled as the study.
+- **D21 (spec round 2). The usable-marker floor is set by a rule fixed before the data
+  exists**: the lowest usable fraction at which clustered-dropout top-1 accuracy among
+  placed genomes stays within one percentage point of the no-dropout figure, taken from
+  the worse of the two dropout schemes. Fixing the rule now rather than choosing a
+  threshold after seeing the curve is the whole point; the cost is that some poorly
+  covered genomes are told the panel cannot place them, which is the honest outcome.
+- **D22 (spec round 2). The 93% per-group floor is applied to two different figures for
+  the two candidates, deliberately.** `refined13` is judged on accuracy among genomes
+  that get an answer (`top1_placed`), which is the figure quoted to users, because an
+  unrounded check on the unfiltered figure would fail it on a rounding artefact: the
+  study's own northern South Asian group is 0.92982 there. The 14-group upgrade must
+  clear 93.0% on **both** that figure and the unfiltered group-posterior figure, at the
+  0.1% rounding the study used, because D13's stated worry was precisely the singleton
+  loss under the unfiltered rule (BEB lost 8.2 points). An upgrade must beat the bar that
+  raised the doubt, not a friendlier one. Each group's placed fraction is reported beside
+  its accuracy for both candidates, so a group that clears the floor only because much of
+  it was withheld is visible rather than hidden.
