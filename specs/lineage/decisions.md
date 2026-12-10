@@ -148,3 +148,16 @@ Taken by the orchestrator on the research's judgement calls (research.md §9).
   the backstop when shedding is not enough. A test asserts that an ordinary call on the
   shipped panel returns all 13 items, and that the worst case still fits the 50,000
   default with room for a future 8,000-character section.
+- **D28. The whole-genome-likeness test must not scan the whole genome.** Measured on the
+  real 486 MB genome on the deployment: `lineage()` takes 17.4 s warm, of which 14.6 s is
+  a single call to `tools._variant_stats` from `_y_check`, used only to decide whether the
+  upload looks like whole-genome data. The marker work it guards costs 0.09 s, and the
+  24,625 marker lookups together are about 0.2 s. `_variant_stats` is the same full-table
+  aggregate that made `genome_summary` take 45 s before precomputation, so every section
+  that needs the WGS-likeness flag is paying for a full scan of 85 million rows.
+  Use the precomputed statistics when they exist (as `genome_summary` does), and
+  otherwise a bounded probe that answers the question without aggregating the table --
+  the flag only needs to distinguish a whole-genome upload from a genotyping array, which
+  a cheap count or a sampled estimate settles. Compute it once per call and share it
+  between the sections rather than per section. Target: `lineage()` well under 2 s on a
+  genome with no precomputed statistics; report the measured warm and cold times.

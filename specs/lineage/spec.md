@@ -554,9 +554,10 @@ only 115 of 209 nodes with three markers.)
 
 ### Does the genome have a Y?
 
-Reuse the sex check's numbers, never recompute them. Obtain `sx` exactly as
-`_genome_summary` does (`_stored_stats(gn, meta.genome_summary_stats)` else
-`_variant_stats(gn)`, then `_fold_stats`), then `chk = _sex_check(sx, None)` (recorded value
+Reuse the sex check's numbers, never recompute them. Obtain `sx` from
+`_stored_stats(gn, meta.genome_summary_stats)` through `_fold_stats` when `genome_summary`
+has already stored the statistics, and otherwise from `_sex_inputs_bounded(gn)`
+(**D28**, below), then `chk = _sex_check(sx, None)` (recorded value
 deliberately not passed; it only affects the note). Reading `_sex_check`, `inferred ==
 "male"` already requires `y_calls >= Y_CALLS_MALE_MIN`, `"female"` requires `y_calls <` it,
 and `None`/`"undetermined"` carry no Y information of their own, so the gate **reduces to
@@ -564,6 +565,53 @@ and `None`/`"undetermined"` carry no Y information of their own, so the gate **r
 research 3.3 marks unverified). The spec states it that way and does not consult
 `chk.inferred`. A second gate follows the placement data read (below): the in-mask floor
 `Y_INMASK_CALLS_MIN`.
+
+**The gate must not read the whole genome to decide it (D28).** `_variant_stats` is one
+grouped scan over every row of `variants`, reading columns no index covers; measured on the
+deployment's real genome it was **14.6 s of a 17.4 s `lineage()` call**, and reproduced here
+at 14–17 s on a 10-million-row synthetic genome. It was being paid to answer two questions
+about two small contigs, while the 24,625 marker lookups it guards cost about 0.1 s. So when
+nothing is precomputed, `_sex_inputs_bounded(gn)` builds the same `sx` dict from bounded
+queries:
+
+- `y_calls`, `x_rows` and `x_n` are **exact**, from `count(*) … WHERE chrom IN (?,?)` with the
+  PAR blocks of `_PAR_GRCH37` excluded by range, which the `(chrom, pos)` index answers
+  without touching the table (chrY: 1 ms at 7,673 rows; chrX: 50 ms at 510,987).
+- the genotype shares (`x_het`, `x_homalt`, `x_hap`, `a_het`, `a_homalt`) come from at most
+  `SEX_SAMPLE_ROWS = 5,000` rows **per contig** (chrX non-PAR, and each of the 22 autosomes),
+  because `gt` is in no index and every row of it is a row read. Below that cap the counts are
+  **exact**, which covers every genotyping array and every test fixture; above it they are a
+  sample. That is sound here because `_sex_check` uses them only as a *share*: the X het share
+  over the autosomal het share, against thresholds 0.4 and 0.7. A male genome measures about
+  0.03 either way (sampled 0.027 against exact 0.032 on the synthetic genome), so the sampling
+  error is two orders of magnitude from any decision. `x_het_ratio` is reported as it is
+  computed: exact when the statistics were precomputed or the contig fits in the sample, a
+  sampled estimate otherwise. It is a heuristic hint, never a label, and no section decision
+  depends on it - the gate is `y_calls`, which stays exact.
+- `_looks_like_wgs`'s row-count fallback is bounded at `_WGS_MIN_VARIANTS` too
+  (`count(*) FROM (SELECT 1 FROM variants LIMIT 2,000,000)`): the predicate only asks whether
+  the count reaches the threshold, so the answer is identical and the work stops there. A
+  genome whose `meta.total_variants` is written by the uploader never runs it at all.
+- The flag is computed **once per call** and shared: `_lineage` builds one `_FunCtx`, every
+  section reads `ctx.looks_wgs(gn)`, and the underlying probe runs at most once (24,637
+  `looks_wgs` calls to one `_looks_like_wgs` in the profile). A test asserts that bound.
+
+Measured end to end on a 10-million-row, 787 MB synthetic WGS-like genome with no stored
+statistics (four consecutive `_lineage()` calls, page cache dropped for the file first):
+
+| | first call (cold) | warm |
+|---|---|---|
+| before | 23.09 s | 17.27 / 17.84 / 20.49 s |
+| after | **1.05 s** | **0.25 / 0.32 / 0.26 s** |
+
+Identical `y_calls` (7,290) and the same placement in both. Cold profile after the fix:
+`_sex_inputs_bounded` 0.33 s, `_looks_like_wgs` 0.69 s (only without `meta.total_variants`),
+the Y bundle load 0.21 s. A genome that *does* carry stored statistics instead pays
+`_stored_stats`'s own `row_count` check, one `count(*) FROM variants` (0.03 s warm, 1.9 s cold
+at 10 million rows) - that is `genome_summary`'s staleness guard, not this tool's, and it is
+left where it is. A test traces every SQL statement one whole call issues and fails on a
+`GROUP BY` over `variants`, on any statement that neither restricts by `chrom`/`pos`/`rsid`
+nor bounds with `LIMIT`, and on any `SUM` over rows without a `LIMIT`.
 
 The section is unavailable (D8: a property of the data, never of the person), after the
 precedence in "Result model" (a missing/invalid bundle outranks these two), with:
@@ -1251,7 +1299,14 @@ frequencies, PMID order - with D14's source and D25's title as the only permitte
 both named in the test (D19, D25); the no-aggregate and forbidden-word scans run over the
 shipped panel's serialised section and over every refusal and caveat string the module can
 produce, not only over fixtures (D23); the `genome_summary()` `next` entry is absent when the
-Y was detected (D23).
+Y was detected (D23). D28: `_sex_inputs_bounded` returns, field for field, the same `sx` the
+full-table aggregate returns on a fixture, and the same `_sex_check` verdict, while the
+aggregate itself is unreachable from the module and raises if anything on the path calls it;
+stored statistics are used where they exist (the sampled path raises if reached); the genotype
+sample stops at `SEX_SAMPLE_ROWS` on a contig holding more, keeps the het share it is sampling
+for, and leaves the row counts exact; one whole call issues no `GROUP BY` over `variants`, no
+statement that neither restricts by contig/position/rsid nor bounds with `LIMIT`, and no `SUM`
+over rows without a `LIMIT`; and the whole-genome flag is derived at most once per call.
 
 Tool level: finer ancestry always `available: false` with the D7 sentence and the same field
 set; each of the four section functions made to raise in turn leaves the other three
@@ -1331,6 +1386,15 @@ Review round two (D15-D27), the values and readings chosen where a decision left
 - D27: no section budget at all, rather than a smaller one. A section budget is a bound on the
   wrong thing - it decides what exists, not what fits - and the response budget already bounds
   the response.
+- D28: `SEX_SAMPLE_ROWS = 5,000` rows per contig, from measurement: 20,000 was 0.94 s of the
+  cold call and 5,000 is 0.33 s, while the het share a sample of 5,000 gives is accurate to
+  well under a percentage point against thresholds of 0.4 and 0.7. The exact autosomal
+  denominator the aggregate computed cannot be had cheaply at all - it is 82 million rows of a
+  column no index covers - so the choice is between a sampled share and no ratio; the sample
+  keeps the field informative and is exact for every upload small enough to fit in it.
+  `x_het_ratio` therefore changes from exact to estimated on large genomes with nothing
+  precomputed, and no new output field was added to mark that: the number is already
+  documented as an unvalidated heuristic hint, and no decision in the tool reads it.
 
 ## Open questions
 

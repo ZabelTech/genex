@@ -29,8 +29,9 @@ from .errors import GenoscopeError
 from .schemas import Capped, ErrorOut
 from .tools import (Y_CALLS_MALE_MIN, _determine_genotype, _fold_stats,
                     _FunCtx, _gt_alleles, _has_columns, _has_pop_freq, _has_table, _hint,
-                    _infer_ancestry, _load_panel, _looks_like_wgs, _low_confidence,
-                    _meta_values, _sex_check, _stored_stats, _variant_stats, tool_guard)
+                    _HAP, _HET, _infer_ancestry, _load_panel, _looks_like_wgs,
+                    _low_confidence, _meta_values, _PAR_GRCH37, _sex_check, _stored_stats,
+                    tool_guard)
 
 _log = logging.getLogger("genoscope.lineage")
 
@@ -79,6 +80,8 @@ NEXT_MAX = 3
 _SUPERPOPS = ("AFR", "AMR", "EAS", "EUR", "SAS")
 _MT_CHROMS = ("chrM", "M", "MT", "chrMT")
 _Y_CHROMS = ("chrY", "Y")
+_X_CHROMS = ("chrX", "X")
+SEX_SAMPLE_ROWS = 5_000    # D28: rows read per contig for the sex check's genotype shares
 _FORM_TOKEN = re.compile(r"^(\d+)(?:([ACGT])|(d)|\.(\d+)([ACGT])|\.(X)([ACGT]))(!{0,2})$")
 _PROFILE_TOKEN = re.compile(r"^(\d+)(?:[ACGT]|d|\.\d+[ACGT]+|\.X[ACGT])$")
 
@@ -861,12 +864,55 @@ _FORBIDDEN_SAFE_NOT_WGS = ("This does not look like whole-genome data, so a miss
                            "may reflect what was tested.")
 
 
+def _nonpar_sql(key):
+    """SQL excluding the GRCh37 pseudo-autosomal blocks of chrX or chrY, as `_variant_stats`
+    excludes them by subtracting its own PAR counts."""
+    return "".join(f" AND NOT (pos BETWEEN {lo} AND {hi})" for lo, hi in _PAR_GRCH37[key])
+
+
+def _contig_rows(gn, chroms, key=None):
+    """Rows on one contig (both spellings), exact, answered from the (chrom, pos) index."""
+    return gn.execute("SELECT count(*) FROM variants WHERE chrom IN (?,?)"
+                      + (_nonpar_sql(key) if key else ""), chroms).fetchone()[0]
+
+
+def _gt_counts(gn, chroms, key=None, limit=SEX_SAMPLE_ROWS):
+    """(het, hom-alt, haploid) over at most `limit` rows of one contig. Exact whenever the
+    contig holds no more than `limit` rows, which covers every genotyping array and every
+    test fixture; above that it is a sample, which is all the sex check needs because it
+    uses these counts as a *share* (D28)."""
+    r = gn.execute(f"SELECT SUM(gt IN {_HET}), SUM(gt IN ('1/1','1|1')), SUM({_HAP}) FROM "
+                   "(SELECT gt FROM variants WHERE chrom IN (?,?)"
+                   + (_nonpar_sql(key) if key else "") + " LIMIT ?)",
+                   (*chroms, limit)).fetchone()
+    return tuple(int(x or 0) for x in r)
+
+
+def _sex_inputs_bounded(gn):
+    """D28: the sex check's inputs without `_variant_stats`, whose one grouped scan over
+    every row cost 14.6 s of a 17.4 s `lineage()` call on a real 85-million-row genome -
+    to decide whether a genome has a Y and how heterozygous its X is. Both chrY and chrX
+    row counts are exact (an indexed count on two contigs); the genotype shares come from
+    a bounded sample per contig. The autosomal share is the denominator of a ratio whose
+    decision thresholds are 0.4 and 0.7, so it does not need 82 million rows to be read."""
+    x_het, x_homalt, x_hap = _gt_counts(gn, _X_CHROMS, "X")
+    a_het = a_homalt = 0
+    for c in range(1, 23):
+        het, homalt, _ = _gt_counts(gn, (str(c), f"chr{c}"))
+        a_het += het
+        a_homalt += homalt
+    return {"x_rows": _contig_rows(gn, _X_CHROMS), "x_n": _contig_rows(gn, _X_CHROMS, "X"),
+            "x_het": x_het, "x_homalt": x_homalt, "x_hap": x_hap,
+            "y_calls": _contig_rows(gn, _Y_CHROMS, "Y"), "a_het": a_het, "a_homalt": a_homalt}
+
+
 def _y_check(gn) -> YCheck:
     meta = _meta_values(gn)
     stats = _stored_stats(gn, meta.get("genome_summary_stats"))
-    if stats is None:
-        stats = _variant_stats(gn)
-    _, sx, _, _ = _fold_stats(stats)
+    if stats is not None:                      # precomputed: exact, and already paid for
+        _, sx, _, _ = _fold_stats(stats)
+    else:                                      # D28: never the full-table aggregate
+        sx = _sex_inputs_bounded(gn)
     chk = _sex_check(sx, None)
     return YCheck(y_detected=chk.y_calls >= Y_CALLS_MALE_MIN, y_calls=chk.y_calls,
                   y_calls_min=Y_CALLS_MALE_MIN, x_het_ratio=chk.x_het_ratio)

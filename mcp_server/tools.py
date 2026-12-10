@@ -4150,14 +4150,18 @@ def _read_panel() -> _Panel:
 
 def _looks_like_wgs(conn) -> bool:
     """Whole-genome-like upload: >= _WGS_MIN_VARIANTS rows (meta.total_variants when it
-    holds a valid non-negative integer, else count(*)) AND every autosome has a row."""
+    holds a valid non-negative integer, else a count bounded at that threshold) AND every
+    autosome has a row. The count stops at the threshold because the question is only
+    whether the row count reaches it, and counting all 85 million rows of a real genome to
+    answer it is a full table scan (D28)."""
     total = None
     if _has_table(conn, "meta"):
         r = conn.execute("SELECT value FROM meta WHERE key='total_variants'").fetchone()
         if r is not None and re.fullmatch(r"[0-9]+", str(r[0]).strip()):
             total = int(str(r[0]).strip())
     if total is None:
-        total = conn.execute("SELECT count(*) FROM variants").fetchone()[0]
+        total = conn.execute("SELECT count(*) FROM (SELECT 1 FROM variants LIMIT ?)",
+                             (_WGS_MIN_VARIANTS,)).fetchone()[0]
     if total < _WGS_MIN_VARIANTS:
         return False
     return all(conn.execute("SELECT 1 FROM variants WHERE chrom IN (?, ?) LIMIT 1",

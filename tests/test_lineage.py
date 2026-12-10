@@ -1579,6 +1579,76 @@ class PaternalTests(_Base):
         self.assertNotIn("inferred", p.y_check.model_dump())
         self.assert_no_forbidden_words(p)
 
+    # a genotyping-array-sized spread of X and autosome rows, enough for a real het ratio
+    SEX_ROWS = ([("X", 3_000_000 + i, "A", "G", "1/1") for i in range(400)]
+                + [("X", 4_000_000 + i, "A", "G", "0/1") for i in range(8)]
+                + [(str(c), 5_000 + i, "A", "G", "0/1") for c in range(1, 23)
+                   for i in range(60)]
+                + [(str(c), 9_000 + i, "A", "G", "1/1") for c in range(1, 23)
+                   for i in range(40)])
+
+    def test_sex_check_answers_without_the_full_table_aggregate(self):
+        """Why: D28 - `tools._variant_stats` is one grouped scan over every row of the
+        genome, and on the real 85-million-row genome it cost 14.6 s of a 17.4 s
+        `lineage()` call, to answer two questions about chrX and chrY whose own marker work
+        costs 0.1 s. With no precomputed statistics the section answers them from bounded
+        queries instead, and must get the same numbers the aggregate would have given."""
+        path = self.genome(self.MALE + _filler() + self.SEX_ROWS)
+        with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as gn:
+            gn.row_factory = sqlite3.Row
+            _, sx_full, _, _ = L._fold_stats(tools._variant_stats(gn))
+            sx_cheap = L._sex_inputs_bounded(gn)
+            for k, v in sx_full.items():          # every input the sex check reads
+                self.assertEqual(sx_cheap[k], v, k)
+            self.assertEqual(L._sex_check(sx_cheap, None), L._sex_check(sx_full, None))
+        # and the aggregate is not reachable from this module at all
+        self.assertFalse(hasattr(L, "_variant_stats"),
+                         "lineage must not hold a reference to the full-table aggregate")
+        with mock.patch.object(tools, "_variant_stats",
+                               side_effect=AssertionError("full-table aggregate called")):
+            p = self.paternal(self.MALE + _filler() + self.SEX_ROWS)
+        self.assertEqual(p.y_check.y_calls, 1006)      # 6 markers + 1,000 filler rows
+        self.assertIsNotNone(p.y_check.x_het_ratio)
+
+    def test_stored_statistics_are_used_when_they_exist(self):
+        """Why: D28 - the cheap path is for genomes with nothing precomputed; where
+        `genome_summary` has already stored the statistics they are exact and paid for, so
+        they are used and the sampled path is not."""
+        from mcp_server import tools
+        self.genome(self.MALE + _filler() + self.SEX_ROWS)
+        path = os.environ["GENOME_DB"]
+        with sqlite3.connect(path) as w:
+            w.row_factory = sqlite3.Row
+            stats = tools._variant_stats(w)
+            stats["stats_version"] = tools.STATS_VERSION
+            stats["row_count"] = w.execute("SELECT count(*) FROM variants").fetchone()[0]
+            w.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+            w.execute("INSERT OR REPLACE INTO meta VALUES ('genome_summary_stats', ?)",
+                      (json.dumps(stats),))
+        with mock.patch.object(L, "_sex_inputs_bounded",
+                               side_effect=AssertionError("sampled path used")):
+            p = self.tool().paternal          # the same db, meta and all
+        self.assertEqual(p.y_check.y_calls, 1006)
+
+    def test_sex_check_genotype_reads_are_bounded_per_contig(self):
+        """Why: D28 - "bounded" has to mean bounded: the genotype column is not in any index,
+        so every row the sample takes is a row read. The sample is capped per contig, which
+        is what keeps the cost flat as the genome grows; below the cap it is exact, which is
+        why every array-sized upload and every fixture here still gets exact counts."""
+        rows = [("X", 3_000_000 + i, "A", "G", "0/1" if i % 3 else "1/1")
+                for i in range(L.SEX_SAMPLE_ROWS + 500)]
+        path = self.genome(rows + self.MALE + _filler(), name="wide.db")
+        with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as gn:
+            gn.row_factory = sqlite3.Row
+            het, homalt, hap = L._gt_counts(gn, L._X_CHROMS, "X")
+            self.assertEqual(het + homalt + hap, L.SEX_SAMPLE_ROWS)   # capped, not 20,500
+            exact = L._gt_counts(gn, L._X_CHROMS, "X", limit=10 ** 9)
+            self.assertEqual(sum(exact), L.SEX_SAMPLE_ROWS + 500)
+            # the share is what the ratio needs, and the sample keeps it
+            self.assertAlmostEqual(het / L.SEX_SAMPLE_ROWS, exact[0] / sum(exact), places=2)
+            self.assertEqual(L._contig_rows(gn, L._X_CHROMS),      # counts stay exact
+                             L.SEX_SAMPLE_ROWS + 500)
+
     def test_undetermined_signal_with_enough_y_proceeds(self):
         """Why: the gate is the chrY count alone; an ambiguous X signal must not block it."""
         rows = self.MALE + _filler() + [("X", 3_000_000 + i, "A", "G", "0/1") for i in range(20)] \
@@ -2368,6 +2438,52 @@ class ToolTests(_Base):
         payload = payload.get("result", payload) if isinstance(payload, dict) else payload
         self.assertTrue(payload["error"])
         self.assertEqual(payload["error_type"], "response_too_large")
+
+    # SQL on `variants` that no `lineage()` call may issue (D28). Three rules, each one a
+    # shape the 14.6-second statement had: no GROUP BY (the aggregate's own shape); every
+    # statement restricted by chrom, pos or rsid, or bounded by LIMIT; and any SUM over
+    # rows - which has to read a column no index covers - bounded by LIMIT. An indexed
+    # count on one contig stays allowed: that is the cheap answer D28 asks for.
+    NO_GROUP_BY = re.compile(r"\bgroup\s+by\b")
+
+    def test_no_statement_in_a_call_aggregates_the_whole_variants_table(self):
+        """Why: D28 - a single full-table aggregate (`_variant_stats`, for the chrX/chrY
+        signal) was 14.6 s of a 17.4 s call on the real genome, and nothing in the result
+        said so: the cost is invisible until someone profiles it. This traces every SQL
+        statement a whole call issues and fails if any of them scans the table to the end,
+        so the cheap path cannot be undone by a later change somewhere else on it."""
+        self.genome(PaternalTests.MALE + _filler() + PaternalTests.SEX_ROWS)
+        seen = []
+        real = config.connect_ro
+
+        def traced(which, *a, **kw):
+            c = real(which, *a, **kw)
+            c.set_trace_callback(seen.append)
+            return c
+        with mock.patch.object(config, "connect_ro", traced):
+            out = run(L.lineage())
+        self.assertNotIsInstance(out, ErrorOut)
+        self.assertTrue(seen)
+        hits = [s for s in seen if "from variants" in " ".join(s.split()).lower()]
+        self.assertTrue(hits)
+        for s in hits:
+            one = " ".join(s.split()).lower()
+            if self.NO_GROUP_BY.search(one):
+                self.fail(f"grouped scan of variants: {one[:160]}")
+            self.assertTrue(" limit " in one or "chrom" in one or "rsid" in one
+                            or " pos " in one, one[:160])
+            if "sum(" in one:
+                self.assertIn(" limit ", one, f"unbounded SUM over variants: {one[:160]}")
+
+    def test_the_whole_genome_flag_is_computed_once_for_all_sections(self):
+        """Why: D28 - the flag is read by the maternal, paternal and archaic sections; it
+        must be decided once per call and shared, not re-derived per section, however cheap
+        each derivation has become."""
+        self.genome(PaternalTests.MALE + _filler() + PaternalTests.SEX_ROWS)
+        with mock.patch.object(L, "_looks_like_wgs", wraps=L._looks_like_wgs) as probe:
+            out = self.tool()
+        self.assertLessEqual(probe.call_count, 1, "the WGS flag was derived more than once")
+        self.assertTrue(out.maternal.available or out.maternal.reason)
 
     def test_registered_with_a_short_honest_description(self):
         """Why: models pick tools from the description; it must open with when to use it,
