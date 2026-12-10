@@ -175,9 +175,16 @@ class SensitivityTests(unittest.TestCase):
             "cystic fibrosis", "sickle cell", "thalassemia", "thalassaemia",
             "Tay-Sachs", "phenylketonuria", "Canavan", "Niemann-Pick", "Gaucher",
             "haemophilia", "hemophilia", "Duchenne", "fragile X"}))
-        self.assertEqual(sorted(tools._SERIOUS_EXCEPTIONS), sorted({
-            "anti-tumour necrosis factor", "anti-tumor necrosis factor",
-            "tumour necrosis factor", "tumor necrosis factor"}))
+        # The exception list moved to regex entries and grew under D33; it is pinned in
+        # `test_claim_evidence_review.SeriousExceptionTests.test_the_exception_list_is_pinned`,
+        # beside the measurement that produced it. Here only the invariant that matters
+        # to THIS test: every entry must still remove its own text before matching.
+        for pattern, text in ((r"tumou?r necrosis factor",
+                               "tumour necrosis factor levels"),
+                              (r"stroke (?:volume|index|work|rate|count)",
+                               "stroke volume")):
+            self.assertIn(pattern, tools._SERIOUS_EXCEPTIONS)
+            self.assertFalse(tools._serious_keyword(text), text)
 
     def test_a_carrier_finding_for_a_severe_recessive_condition_is_serious(self):
         """D22, with the two titles the reviewer found in the default deck at slots 5
@@ -1306,10 +1313,37 @@ class NoClinvarTests(unittest.TestCase):
         cls.tmp = tempfile.mkdtemp()
         cls.paths = build_world(os.path.join(cls.tmp, "w"), prs=_PRS_FULL,
                                 gwas=[_T2D])
+        # D36: a REAL ClinVar mirror, with a record in it. Without one the file guard
+        # below compares against a path that does not exist, so it could never fire and
+        # the test would prove nothing. The reviewer's own check was byte-identical output
+        # with and without a live catalog, which is the behaviour this pins.
+        cls.clinvar = os.path.join(cls.tmp, "clinvar.db")
+        c = sqlite3.connect(cls.clinvar)
+        c.executescript(
+            "CREATE TABLE variants (rsid TEXT, gene_symbol TEXT, clnsig TEXT,"
+            " condition TEXT, stars INTEGER);"
+            "INSERT INTO variants VALUES ('rs101','BRCA1','Pathogenic',"
+            "'Hereditary breast and ovarian cancer',3);")
+        c.commit()
+        c.close()
 
     @classmethod
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    @contextmanager
+    def live_clinvar(self):
+        """`use(paths)` sets the five discover sources; CLINVAR_DB is not one of them, so
+        it is set here and restored after."""
+        prev = os.environ.get("CLINVAR_DB")
+        os.environ["CLINVAR_DB"] = self.clinvar
+        try:
+            yield self.clinvar
+        finally:
+            if prev is None:
+                os.environ.pop("CLINVAR_DB", None)
+            else:
+                os.environ["CLINVAR_DB"] = prev
 
     def test_no_lens_opens_the_clinvar_mirror(self):
         real = config.connect_ro
@@ -1325,6 +1359,55 @@ class NoClinvarTests(unittest.TestCase):
                 self.assertIsInstance(out, DiscoverOut, lens)
         self.assertTrue(opened)
         self.assertNotIn("clinvar", opened)
+
+    def test_no_lens_opens_the_clinvar_FILE_by_any_route(self):
+        """D36. Guarding `config.connect_ro("clinvar")` guards one route. A mutation that
+        reached the file directly — `sqlite3.connect(config.clinvar_db_path())`, or any
+        other path to it — passed the whole suite. D3 is the strictest decision in this
+        stream, so its test watches the PATH as well as the helper: `sqlite3.connect` is
+        wrapped for the duration and every argument compared against the resolved
+        clinvar path. The code does not do this; the point is that it cannot start to."""
+        real_connect = sqlite3.connect
+        clinvar = os.path.realpath(config.clinvar_db_path())
+        touched = []
+
+        def guard(target, *a, **kw):
+            touched.append(str(target))
+            if os.path.realpath(str(target)) == clinvar:
+                raise AssertionError(f"discover opened the ClinVar file: {target}")
+            return real_connect(target, *a, **kw)
+        with use(self.paths), self.live_clinvar():
+            # resolved with CLINVAR_DB set, so it is a file that EXISTS and holds a
+            # record: the guard compares against the same file `discover` would resolve.
+            clinvar = os.path.realpath(config.clinvar_db_path())
+            self.assertTrue(os.path.exists(clinvar))
+            with mock.patch.object(sqlite3, "connect", guard):
+                for lens in self.LENSES:
+                    out = run(discover(lens=lens, min_evidence="D", limit=25))
+                    self.assertIsInstance(out, DiscoverOut, lens)
+                    for population in (None, "EAS"):
+                        for bar in ("A", "D"):
+                            self.assertIsInstance(
+                                run(discover(lens=lens, min_evidence=bar, limit=25,
+                                             population=population)),
+                                DiscoverOut, (lens, population, bar))
+        self.assertTrue(touched, "the guard must actually see the opens")
+        self.assertFalse([t for t in touched
+                          if os.path.realpath(t) == clinvar], touched)
+
+    def test_the_file_guard_itself_fires_when_something_does_open_it(self):
+        """A guard that cannot fail proves nothing: this is the same guard catching a
+        deliberate open of the same file."""
+        real_connect = sqlite3.connect
+        with use(self.paths), self.live_clinvar() as clinvar:
+
+            def guard(target, *a, **kw):
+                if os.path.realpath(str(target)) == os.path.realpath(clinvar):
+                    raise AssertionError("opened the ClinVar file")
+                return real_connect(target, *a, **kw)
+            with mock.patch.object(sqlite3, "connect", guard):
+                with self.assertRaises(AssertionError):
+                    sqlite3.connect(clinvar)
 
 
 class MissingGenomeTests(unittest.TestCase):

@@ -157,6 +157,30 @@ EOF
 fly ssh console -C 'sh -lc "cd /data/data && gunzip -f gwas.db.gz"'
 ```
 
+**Rebuild `gwas.db` after this release, and compare the counts.** `_is_ukb_cohort` now
+recognises six more spellings of the same cohort (`UKB_PPP`, `UKBB_EUR`, `UKB2`, `UK-BB`,
+`U.K. Biobank`, `the UK Biobank`), each of which previously counted as an independent
+cohort and so let rule R2 claim a replication it had not shown. A rebuild will therefore
+report FEWER replicated pairs than the seeded mirror holds. That is the fix working, not a
+regression: compare the new `pairs`, `rsids` and `rows_no_pmid` counts against the old
+build report, and expect the pair count to fall. The mirror degrades rather than breaks, so
+the old file keeps working until it is replaced.
+
+**Two checks that need the real catalogs** (they cannot be run on a machine with no data):
+
+- Run `discover` across all seven lenses against the real `snpedia.db` and `gwas.db`, and
+  grep the response text for the medicine filter's notes and for the serious hold-back
+  count. The filter and the serious-keyword exception list were measured over every trait
+  string reachable offline (4,249 of them), but the real GWAS Catalog and SNPedia trait
+  vocabularies are far larger: a false positive there would silently withhold a real
+  finding ("stroke volume" was one such, now excepted), and a false negative would show a
+  prescribing instruction.
+- Have a clinician read the pharmacogene comparator line for **CYP3A5**. The comparator is
+  the modal allele paired with itself, derived from the bundle's own CPIC frequencies; it
+  gives the right answer for every shipped gene, but it is not the population-typical
+  phenotype and a bundle refresh that moves one allele frequency can change which genomes
+  get a card.
+
 **Rebuild `gene_lookup` after this release.** `build_gene_lookup.py` now records every
 dbSNP GENEINFO symbol for an rsID (joined with `/`), not just the first, so that a serious
 gene listed second — dbSNP writes `LOC100996442:100996442|BRCA1:672` — reaches

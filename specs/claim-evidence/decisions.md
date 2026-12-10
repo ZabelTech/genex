@@ -183,3 +183,73 @@ escalations that change what the owner gets; the orchestrator settles them here.
   insight (D15) can leave a serious trait unattached when an rsID has more replicated
   traits; raising the limit would cost response budget for a rare case, so it stays, and
   the spec records the consequence.
+
+## Review round 2 (settled by the orchestrator after the mutation re-run)
+
+- **D32. The medicine-advice filter must catch advice that names no dose.** Measured on
+  the fixed code, every one of these is shown rather than withheld: "Avoid codeine",
+  "Stop taking simvastatin", "Do not take clopidogrel; use an alternative antiplatelet",
+  "Reduce warfarin by half", "higher dose of warfarin needed", "Half the usual dose is
+  recommended", "may require a higher dose". The filter requires a dose word near an
+  advice verb, so the plainest and most dangerous form -- an imperative naming a drug --
+  passes. Fix the rule, not the examples: an advice verb beside a **medicine name** is
+  advice whether or not a dose is mentioned, and a dose phrase is advice whether or not
+  it names a drug. The medicine list comes from the shipped CPIC bundle's own drug names
+  (it has them), not from a hand-typed list, so it cannot drift from the data; where a
+  string names no known drug and no dose, it passes as before. Pin the verb list, the
+  dose-phrase list and the derivation of the medicine list in tests, the way the serious
+  keywords are pinned (`_ADVICE_VERB` and `_DOSE_WORD` are currently unpinned, which is
+  why three mutations against them survive). Re-run the reviewer's seven strings as test
+  cases, and check that no shipped panel or CPIC string trips the stricter filter.
+- **D33. The substring match needs its false positives measured, not guessed.** Moving
+  from whole-word to substring matching fixed the compounds and introduced new errors:
+  "stroke volume" (a real cardiac GWAS trait), "heat stroke", "bipolar cell", "lethal
+  dose" and "prion protein levels" now read as serious, so light findings are hidden.
+  Extend the exception list with these and any others found by running the matcher over
+  every trait string available offline -- the shipped panel, the pgx bundle, the test
+  fixtures and the EFO labels in `specs/claim-evidence/research.md` -- and report the
+  full list of matches so the exceptions rest on a measurement. The real GWAS and
+  SNPedia vocabularies cannot be checked here; that goes on the deploy list.
+- **D34. The medicine filter runs before paging, not after.** Withholding after the page
+  is cut leaves a short page while `total_matches` still counts the withheld item. Filter,
+  then page, then count.
+- **D35. The comparator is documented as what it is.** `_pgx_typical_phenotype` is not
+  the population-typical phenotype: it is the phenotype of the modal allele paired with
+  itself, which is a different thing (for UGT1A1 in Europeans that homozygote is about
+  13% of people). It gives the right answer for every shipped gene because that
+  homozygote is CPIC's default comparator throughout, which is a fact about the bundle
+  rather than a property of the method. Rename it and rewrite its docstring to say so,
+  and record the DPYD fragility the reviewer found: the bundle carries no frequency for
+  the DPYD reference allele, so the vote falls to two normal-function alleles and happens
+  to be right. The pinning test that would catch a bundle refresh changing this stays.
+- **D36. The D3 gate test closes the direct-connection route.** `NoClinvarTests` guards
+  `config.connect_ro("clinvar")` only, so a mutation that opens the ClinVar file directly
+  with `sqlite3.connect(config.clinvar_db_path())` and prints a record count passes the
+  whole suite. The code does not do this, but D3 is the strictest decision in the stream
+  and its test should fail on any route to that file: assert on the path as well as the
+  helper, for every lens.
+- **D37. The deck fixtures must contain the cases the deck is judged on.** Three
+  mutations survive only because the real-source fixture world never produces a
+  pharmacogenomics card in `highlights`, so that slot, its evidence bar and its share of
+  the withheld count are unobservable; the deck-order test reads `Insight.source`, where
+  two different lenses share the value `snpedia`, so swapping them changes nothing it can
+  see; and nothing exercises the ancestry-gate population. Give the fixture world a
+  pharmacogene card, make the order test distinguish lenses rather than sources, and
+  exercise the gate population.
+- **D38. `_SERIOUS_GENES` is pinned like the keyword lists**, and a fixture row exists
+  that is serious by gene alone and one that is serious by `rs429358` alone, so removing
+  a gene or dropping the gene or rsID argument fails a test.
+- **D39. The GWAS fixtures cover the cases the rules describe**: a pair with ten or more
+  publications (so the grade cannot be raised unnoticed), tied publication counts (so
+  both tiebreaks are exercised), a statement asserted under lens `risks`, a pair with
+  three or more PMIDs (so an off-by-one count fails), a PMID whose rows are non-UK
+  Biobank then UK Biobank, a repeated study accession, a trailing-slash EFO id, and the
+  build report's rsID count. `_is_ukb_cohort` also still misses `UKB_PPP`, `UKBB_EUR`,
+  `UKB2`, `UK-BB`, `U.K. Biobank` and `the UK Biobank`: match those too, and keep
+  refusing the separator-stripped match that would swallow "UK Blood Donors".
+- **D40. The remaining small gaps are closed**: the `genome_summary` hook tested per
+  source rather than only all-present and all-absent (and not by patching the very
+  function under test); the truncation-note boundary at 25 items; the `actionable`
+  withheld note on a short page; `next == []` asserted on the old lenses; `base_rate`
+  dropped when the medicine filter removes the last polygenic item on a page; and the
+  genoset `basis` prefix.

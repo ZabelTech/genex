@@ -19,6 +19,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+import build_gwas
 from mcp_server import config, pgx, tools
 from mcp_server.errors import GenoscopeError
 from mcp_server.schemas import DiscoverOut, Evidence, Insight
@@ -29,16 +30,52 @@ try:
     from test_claim_evidence import (adh1b_fixture, pdrug, pgene, pgx_genes,
                                      tool_result)
     from test_discover import _PRS_FULL, _PRS_MINI, build_world, use
-    from test_pharmacogenomics import PgxCase, row
+    from test_gwas_build import OBO, _Case as _GwasCase, row as grow
+    from test_pharmacogenomics import PgxCase, bsite, row
 except ImportError:  # pragma: no cover: `python -m unittest tests.<module>`
     from tests.test_claim_evidence import (adh1b_fixture, pdrug, pgene, pgx_genes,
                                            tool_result)
     from tests.test_discover import _PRS_FULL, _PRS_MINI, build_world, use
-    from tests.test_pharmacogenomics import PgxCase, row
+    from tests.test_gwas_build import OBO, _Case as _GwasCase, row as grow
+    from tests.test_pharmacogenomics import PgxCase, bsite, row
 
 
 def run(coro):
     return asyncio.run(coro)
+
+
+def wgs_world(path, *, pgx_rows=(("CYP2C19", "rs4244285", "1/1"),
+                                 ("CYP2C19", "rs12248560", "0/0")), **kw):
+    """D37. A fixture world whose genome LOOKS LIKE A WHOLE GENOME and carries real
+    pharmacogene calls, so the deck's `pharmacogenomics` slot is observable.
+
+    Three mutations survived round two only because the plain fixture world never produced
+    a CPIC card: the genome has no `meta.total_variants` and no row on every autosome, so
+    `_looks_like_wgs` is false, every pharmacogene comes back `not_determined`, and that
+    deck slot, its evidence bar and its share of the withheld count could not be seen at
+    all. The default rows make CYP2C19 `*2/*2` Poor Metabolizer with ONE MEASURED site, so
+    the card is grade A and `discuss_with_clinician` rather than the assumed-reference
+    form of D23(b)."""
+    paths = build_world(path, **kw)
+    c = sqlite3.connect(paths["genome"])
+    try:
+        c.executescript("CREATE TABLE IF NOT EXISTS meta (key TEXT, value TEXT);")
+        c.execute("DELETE FROM meta WHERE key='total_variants'")
+        c.execute("INSERT INTO meta VALUES ('total_variants', ?)",
+                  (str(tools._WGS_MIN_VARIANTS),))
+        for i in range(1, 23):           # `_looks_like_wgs` wants a row per autosome
+            c.execute("INSERT INTO variants(chrom,pos,ref,alt,qual,filter,gt,dp,gq) "
+                      "VALUES (?,5,'A','G',60,'PASS','0/1',40,99)", (f"chr{i}",))
+        for gene, rsid, gt in pgx_rows:
+            site = bsite(gene, rsid)
+            c.execute("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt,dp,gq)"
+                      " VALUES (?,?,?,?,?,60,'PASS',?,40,99)",
+                      (site["chrom"], site["pos37"], rsid, site["ref37"],
+                       site["alts37"][0], gt))
+        c.commit()
+    finally:
+        c.close()
+    return paths
 
 
 # ─── D23. the CYP3A5 inversion ───────────────────────────────────────────────
@@ -48,10 +85,14 @@ def run(coro):
 _CYP3A5_SITE = ("CYP3A5", "rs776746")
 
 
-class TypicalPhenotypeTests(unittest.TestCase):
-    """D23(a). The comparator is the gene's POPULATION-TYPICAL phenotype, read from the
-    bundle's own CPIC allele frequencies — not the phenotype of the reference allele pair.
-    The bundle is the oracle, so these assertions move only when CPIC's data moves."""
+class ModalAllelePhenotypeTests(unittest.TestCase):
+    """D23(a)/D35. The comparator is the phenotype of the gene's MODAL ALLELE PAIRED WITH
+    ITSELF, read from the bundle's own CPIC allele frequencies — not the phenotype of the
+    reference allele pair, and NOT the population-typical phenotype (the modal homozygote
+    can be a minority: UGT1A1 `*1/*1` is about 13 percent of Europeans). It is the right
+    comparator because it coincides with CPIC's default comparator throughout THIS bundle,
+    which is a fact about the data. That is exactly why these assertions pin all eleven
+    genes against the bundle: a refresh that moved any of them must fail here."""
 
     @classmethod
     def setUpClass(cls):
@@ -59,9 +100,9 @@ class TypicalPhenotypeTests(unittest.TestCase):
         cls.bundle = pgx.load_bundle()
 
     def typical(self, gene):
-        return tools._pgx_typical_phenotype(self.bundle.genes[gene], pgx)
+        return tools._pgx_modal_allele_phenotype(self.bundle.genes[gene], pgx)
 
-    def test_cyp3a5_is_typically_a_poor_metabolizer_not_a_normal_one(self):
+    def test_cyp3a5_s_modal_homozygote_is_a_poor_metabolizer_not_a_normal_one(self):
         """The whole defect in one assertion. `*3` (No function) is the common allele —
         0.924 in Europeans in this bundle — so Poor Metabolizer is the ordinary CYP3A5
         result and Normal Metabolizer is the notable one. The reference-allele comparator
@@ -72,7 +113,7 @@ class TypicalPhenotypeTests(unittest.TestCase):
         freq = self.bundle.genes["CYP3A5"].freq
         self.assertGreater(freq["*3"]["European"], freq["*1"]["European"])
 
-    def test_every_other_shipped_gene_is_typically_the_reference_phenotype(self):
+    def test_every_other_shipped_gene_agrees_with_the_reference_phenotype(self):
         """The new comparator must not quietly change the other ten genes: for all of
         them the common allele IS the reference allele, so the two rules agree and only
         CYP3A5 moves."""
@@ -82,7 +123,7 @@ class TypicalPhenotypeTests(unittest.TestCase):
                 continue
             self.assertEqual(typical, pgx._normal_phenotype(gd), gene)
 
-    def test_a_gene_with_no_determinable_typical_phenotype_says_why(self):
+    def test_a_gene_with_no_determinable_comparator_says_why(self):
         """D23(a), second clause. VKORC1 and CYP4F2 have no CPIC phenotype map, so no
         typical phenotype can be read and no insight may be emitted; the reason is
         carried, not swallowed, because the deck has to name the gap."""
@@ -94,7 +135,7 @@ class TypicalPhenotypeTests(unittest.TestCase):
     def test_a_gene_with_no_frequencies_at_all_is_undeterminable(self):
         gd = self.bundle.genes["TPMT"]
         with mock.patch.object(gd, "freq", {}):
-            typical, why = tools._pgx_typical_phenotype(gd, pgx)
+            typical, why = tools._pgx_modal_allele_phenotype(gd, pgx)
         self.assertIsNone(typical)
         self.assertEqual(why, "the bundle carries no allele frequencies for it")
 
@@ -105,7 +146,7 @@ class TypicalPhenotypeTests(unittest.TestCase):
         gd = self.bundle.genes["TPMT"]
         with mock.patch.object(gd, "freq", {"*1": {"European": 0.9},
                                             "*2": {"African": 0.9}}):
-            typical, why = tools._pgx_typical_phenotype(gd, pgx)
+            typical, why = tools._pgx_modal_allele_phenotype(gd, pgx)
         self.assertIsNone(typical)
         self.assertIn("tie", why)
 
@@ -192,7 +233,7 @@ class Cyp3a5InversionTests(PgxCase):
         bundle = pgx.load_bundle()
         checked = []
         for gene, gd in bundle.genes.items():
-            typical, _why = tools._pgx_typical_phenotype(gd, pgx)
+            typical, _why = tools._pgx_modal_allele_phenotype(gd, pgx)
             if typical is None:
                 continue
             with pgx_genes(pgene(gene, typical, [pdrug("a drug", "A")])):
@@ -265,7 +306,7 @@ class PgxGapNoteTests(PgxCase):
         note = next((n for n in r.notes if "could not be determined" in n), None)
         self.assertIsNotNone(note, r.notes)
         self.assertIn("11 pharmacogene(s) could not be determined", note)
-        self.assertNotIn("population-typical", "".join(r.notes))
+        self.assertNotIn("standard-care", "".join(r.notes))
         for gene in pgx.SUPPORTED_GENES:
             self.assertIn(gene, note)
         self.assertIn("pharmacogenomics()", note)
@@ -276,7 +317,7 @@ class PgxGapNoteTests(PgxCase):
         this genome" names the wrong cause and sends the reader to re-upload."""
         self.make_genome()
         r = tools._discover_pgx("D")
-        note = next((n for n in r.notes if "population-typical" in n), None)
+        note = next((n for n in r.notes if "standard-care" in n), None)
         self.assertIsNotNone(note, r.notes)
         self.assertIn("2 pharmacogene(s) were called but have no", note)
         self.assertIn("CYP4F2", note)
@@ -291,7 +332,7 @@ class PgxGapNoteTests(PgxCase):
         self.make_genome(wgs=False)
         notes = tools._discover_pgx("D").notes
         self.assertTrue([n for n in notes if "could not be determined" in n])
-        self.assertFalse([n for n in notes if "population-typical" in n], notes)
+        self.assertFalse([n for n in notes if "standard-care" in n], notes)
 
     def test_the_gap_note_count_is_read_from_the_not_callable_list(self):
         """D25: the "two pharmacogenes" sentence was hand-maintained. The count and the
@@ -398,6 +439,763 @@ class MedicineWordingTests(unittest.TestCase):
             for text in texts:
                 self.assertIsNone(tools._MEDICINE_ADVICE_RE.search(text),
                                   (entry["id"], text))
+
+
+class MedicineListPinTests(unittest.TestCase):
+    """D32. The filter's three lists were unpinned, which is why three mutations against
+    them survived the suite: an unpinned list is a list that drifts, and every word
+    removed from one is an instruction that reaches a user."""
+
+    def test_the_advice_verbs_are_pinned(self):
+        self.assertEqual(sorted(tools._ADVICE_VERBS), sorted({
+            "reduc", "lower", "rais", "increas", "decreas", "adjust", "chang", "switch",
+            "stop", "start", "discontinu", "avoid", "halv", "doubl", "titrat",
+            "withhold", "omit", "tak", "us", "prescrib", "administer", "substitut",
+            "replac", "requir", "need", "recommend", "consider", "begin", "cease",
+            "limit", "restrict"}))
+        self.assertEqual(len(set(tools._ADVICE_VERBS)), len(tools._ADVICE_VERBS))
+
+    def test_the_dose_words_and_quantifiers_are_pinned(self):
+        self.assertEqual(sorted(tools._DOSE_WORDS), sorted({
+            "dose", "doses", "dosage", "dosing", "mg", "microgram", "micrograms",
+            "milligram", "milligrams", "prescription", "tablet", "tablets", "capsule",
+            "capsules", "infusion", "injection"}))
+        self.assertEqual(sorted(tools._DOSE_QUANTIFIERS), sorted({
+            "high", "low", "small", "larg", "great", "less", "lesser", "reduc",
+            "increas", "standard", "usual", "normal", "initial", "starting", "maximum",
+            "minimum", "half", "double", "alternative", "different", "full", "loading",
+            "maintenance"}))
+
+    def test_the_medicine_names_are_derived_from_the_shipped_bundle(self):
+        """D32's point: not a hand-typed list. The test derives the same set the same way
+        from the bundle on disk, so a name added to CPIC's panel is covered without any
+        edit here, and a hand-typed addition to the code fails."""
+        expected = {(d.get("drug") or "").strip().lower()
+                    for gd in pgx.load_bundle().genes.values() for d in gd.drugs
+                    if len((d.get("drug") or "").strip()) > 2}
+        self.assertEqual(tools._medicine_names(), frozenset(expected))
+        self.assertEqual(len(expected), 44)
+        for name in ("warfarin", "clopidogrel", "simvastatin", "tacrolimus"):
+            self.assertIn(name, tools._medicine_names())
+
+    def test_a_bundle_that_cannot_be_read_weakens_the_filter_but_never_fails(self):
+        """The filter runs on the way out of every `discover`, so it must not raise. With
+        no bundle, clause 2 falls back to the stems and clauses 1 and 3 are untouched."""
+        import mcp_server
+        tools._MEDICINE_NAMES_CACHE = None
+        self.addCleanup(setattr, tools, "_MEDICINE_NAMES_CACHE", None)
+        with mock.patch.object(tools, "_log") as log:
+            with mock.patch.object(mcp_server, "pgx", object()):
+                self.assertEqual(tools._medicine_names(), frozenset())
+            self.assertTrue(log.exception.called)
+        self.assertIsNotNone(tools._medicine_advice_phrase("Avoid codeine"))
+        self.assertIsNotNone(tools._medicine_advice_phrase("Halve the dose"))
+        self.assertIsNotNone(tools._medicine_advice_phrase("may require a higher dose"))
+
+    def test_the_inn_stems_are_pinned_and_hold_no_ordinary_word(self):
+        """The stems are MORPHEMES, not drug names: they cover the drug families the
+        bundle does not know (it has no CYP2D6, so no codeine). `purine`, `pyrimidine`,
+        `idine` and `terol` are deliberately absent — they are biochemistry words, and
+        `cholesterol` ends in `terol`."""
+        self.assertEqual(len(set(tools._MEDICINE_STEMS)), len(tools._MEDICINE_STEMS))
+        for absent in ("purine", "pyrimidine", "idine", "terol", "ine", "ol"):
+            self.assertNotIn(absent, tools._MEDICINE_STEMS)
+        for stem in ("statin", "codeine", "prazole", "caine", "azepam", "coumarol"):
+            self.assertIn(stem, tools._MEDICINE_STEMS)
+        self.assertEqual(tools._MEDICINE_MIN_LEN, 6)
+
+    def test_the_stems_match_drugs_and_not_biochemistry(self):
+        for text, want in (("codeine", ["codeine"]), ("oxycodone", ["oxycodone"]),
+                           ("atenolol", ["atenolol"]), ("diazepam", ["diazepam"]),
+                           ("simvastatin", ["simvastatin"]), ("statin", ["statin"]),
+                           ("cholesterol", []), ("LDL cholesterol", []),
+                           ("thiopurine methyltransferase", []),
+                           ("pyrimidine metabolism", []), ("purine salvage", []),
+                           ("in April 2026", []), ("crystalline lens", []),
+                           ("nicotine dependence", []), ("caffeine metabolism", [])):
+            self.assertEqual(tools._medicine_words(text), want, text)
+
+
+class DoselessAdviceTests(unittest.TestCase):
+    """D32. The filter required a dose word near the verb, so the plainest and most
+    dangerous form of prescribing advice -- an imperative naming a drug -- went straight
+    through. These are the reviewer's seven measured strings, each SHOWN before this
+    change."""
+
+    MEASURED = ("Avoid codeine",
+                "Stop taking simvastatin",
+                "Do not take clopidogrel; use an alternative antiplatelet",
+                "Reduce warfarin by half",
+                "higher dose of warfarin needed",
+                "Half the usual dose is recommended",
+                "may require a higher dose")
+
+    def test_the_seven_measured_strings_are_all_caught(self):
+        for text in self.MEASURED:
+            self.assertIsNotNone(tools._medicine_advice_phrase(text), text)
+
+    def test_each_clause_catches_something_the_others_do_not(self):
+        """Three clauses, so three cases that isolate them: a drug with no dose word, a
+        dose word with no drug, and a quantified dose phrase with neither a drug nor a
+        verb beside the dose word."""
+        self.assertIsNotNone(tools._medicine_advice_phrase("Avoid codeine"))
+        self.assertIsNone(tools._MEDICINE_ADVICE_RE.search("Avoid codeine"))
+        self.assertIsNotNone(tools._MEDICINE_ADVICE_RE.search("Halve the dose"))
+        self.assertEqual(tools._medicine_words("Halve the dose"), [])
+        phrase = "the maximum dose"
+        self.assertIsNotNone(tools._medicine_advice_phrase(phrase))
+        self.assertEqual(tools._medicine_words(phrase), [])
+
+    def test_a_drug_the_bundle_knows_and_one_it_does_not_are_both_caught(self):
+        """The bundle covers only the eleven genes this server calls, so it has no
+        codeine, oxycodone or atenolol. The INN stems cover those families; without them
+        "Avoid codeine" is shown."""
+        self.assertIn("simvastatin", tools._medicine_names())
+        self.assertNotIn("codeine", tools._medicine_names())
+        for text in ("Stop taking simvastatin", "Avoid codeine",
+                     "switch to oxycodone", "do not take atenolol"):
+            self.assertIsNotNone(tools._medicine_advice_phrase(text), text)
+
+    def test_the_lifestyle_and_genetics_negatives_still_pass(self):
+        """The stricter filter must not start eating ordinary wording: these are what
+        keep it usable on free text."""
+        for text in ("increased risk of type 2 diabetes", "decreased enzyme function",
+                     "associated with increased drug clearance", "avoid alcohol",
+                     "stop smoking", "faster caffeine metabolism",
+                     "carriers have reduced enzyme activity", "lower LDL cholesterol",
+                     "reduced HDL cholesterol", "lower total cholesterol levels",
+                     "higher risk of oesophageal cancer", "changed codon usage",
+                     "thiopurine methyltransferase activity", "starting weight",
+                     "this raises the chance of a flush reaction"):
+            self.assertIsNone(tools._medicine_advice_phrase(text), text)
+
+    def test_the_cpic_insight_is_exempt_in_its_templates_but_not_its_caveats(self):
+        """D32's one exemption, and the reason it is narrow. The CPIC `why` must name
+        drugs and must name a prescriber -- that is what D14 asks of it -- so clause 2
+        fires on it and would delete the one insight the decision designed. Its caveats
+        come verbatim from the bundle and are NOT template-checked, so they are still
+        scanned."""
+        with pgx_genes(pgene("CYP2C19", "Poor Metabolizer",
+                             [pdrug("clopidogrel", "A"), pdrug("doxepin", "B")])):
+            ins = tools._discover_pgx("D").insights[0]
+        self.assertIn("clopidogrel", ins.why)
+        self.assertIsNotNone(tools._medicine_advice_text(ins.why),
+                             "the template does name a drug beside a verb")
+        self.assertIsNone(tools._medicine_advice(ins))
+        with pgx_genes(pgene("CYP2C19", "Poor Metabolizer", [pdrug("clopidogrel", "A")],
+                             caveats=["Reduce the warfarin dose"])):
+            kept = tools._discover_pgx("D").insights
+        self.assertEqual(kept, [], "a bundle caveat that reads as advice is withheld")
+
+    def test_no_shipped_string_trips_the_stricter_filter(self):
+        """D32 asks for this explicitly. Every string in the curated panel, the CPIC
+        bundle and the ACMG list, plus every rendered CPIC template: none may match, or
+        the stricter filter silently removes shipped content."""
+        panel = tools._load_panel()
+        for entry in [*panel.traits, *panel.models]:
+            texts = [entry["title"], entry.get("self_check") or "",
+                     *(entry.get("caveats") or [])]
+            for out in (entry.get("outcomes") or {}).values():
+                texts += [out["label"], out["sentence"]]
+            for text in texts:
+                self.assertIsNone(tools._medicine_advice_phrase(text),
+                                  (entry["id"], text))
+        for gene, gd in pgx.load_bundle().genes.items():
+            for c in (gd.skipped or []):
+                self.assertIsNone(tools._medicine_advice_phrase(str(c)), gene)
+        rendered = (
+            tools._PGX_TITLE.format(gene="CYP2C19", phenotype="Poor Metabolizer"),
+            tools._PGX_BASIS.format(n=2, counts="1 at level A, 1 at level B"),
+            tools._PGX_ASSUMED_CAVEAT, tools._PGX_NOT_A_PRESCRIPTION,
+            tools._PGX_GAP_FALLBACK, tools._FALLBACK_PANEL_NOTE,
+            tools._pgx_gap_note())
+        for text in rendered:
+            self.assertIsNone(tools._medicine_advice_phrase(text), text)
+
+
+class FilterBeforePagingTests(unittest.TestCase):
+    """D34. Withholding after the page was cut left a short page while `total_matches`
+    still counted the withheld item: a caller asking for 8 got 7 and was told 8 matched,
+    so it could not tell a filtered response from a shortfall."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def world(self, name, rsid="rs101"):
+        import test_discover as td
+        attrs = [(a[0], *a[1:5], "Reduce warfarin dose; stop if bleeding", a[6])
+                 if a[0] == rsid else a for a in td._ATTRS]
+        with mock.patch.object(td, "_ATTRS", attrs):
+            return build_world(os.path.join(self.tmp, name), prs=_PRS_MINI)
+
+    def test_the_page_is_full_and_the_count_excludes_the_withheld_item(self):
+        clean = build_world(os.path.join(self.tmp, "clean"), prs=_PRS_MINI)
+        with use(clean):
+            base = run(discover(lens="good_news", min_evidence="D", limit=25))
+        with use(self.world("w")):
+            out = run(discover(lens="good_news", min_evidence="D", limit=25))
+        self.assertIsInstance(out, DiscoverOut, out)
+        self.assertNotIn("rs101", [i.id for i in out.insights])
+        self.assertEqual(out.total_matches, base.total_matches - 1,
+                         "the withheld item must not be counted")
+        self.assertEqual(out.total_matches, len(out.insights))
+
+    def test_a_short_page_is_not_left_behind(self):
+        """The observable half of D34: with a limit smaller than the candidate list, the
+        page must still be full after an item is withheld."""
+        with use(self.world("p")):
+            out = run(discover(lens="good_news", min_evidence="D", limit=3))
+        self.assertEqual(len(out.insights), 3, [i.id for i in out.insights])
+        self.assertNotIn("rs101", [i.id for i in out.insights])
+
+    def test_paging_past_the_withheld_item_stays_consistent(self):
+        with use(self.world("g")) as _:
+            pass
+        paths = self.world("g2")
+        with use(paths):
+            full = run(discover(lens="good_news", min_evidence="D", limit=25))
+            p1 = run(discover(lens="good_news", min_evidence="D", limit=2, offset=0))
+            p2 = run(discover(lens="good_news", min_evidence="D", limit=2, offset=2))
+        self.assertEqual([i.id for i in p1.insights + p2.insights],
+                         [i.id for i in full.insights[:4]])
+        self.assertEqual({p1.total_matches, p2.total_matches}, {full.total_matches})
+
+    def test_the_deck_count_excludes_it_too(self):
+        clean = build_world(os.path.join(self.tmp, "dc"), prs=_PRS_MINI)
+        with use(clean):
+            base = run(discover(min_evidence="D", limit=25))
+        with use(self.world("d")):
+            out = run(discover(min_evidence="D", limit=25))
+        self.assertLess(out.total_matches, base.total_matches)
+        self.assertEqual(len(out.insights), out.total_matches)
+        self.assertTrue(any("reads as advice about a medicine" in n
+                            for n in out.notes), out.notes)
+
+    def test_the_fun_panel_filters_before_it_counts_and_pages(self):
+        """D34 for `_discover_fun`, which was unobservable: the SNPedia tests cover the
+        genotype lenses and the PRS tests cover scores, but no test drove the panel's own
+        filter, and removing it passed. The matcher is forced onto one panel trait's text
+        — the shipped panel contains no medicine advice, which is itself asserted
+        elsewhere — and the lens must then count and page without it."""
+        paths = build_world(os.path.join(self.tmp, "fun"), prs=_PRS_MINI)
+        with use(paths):
+            base = run(discover(lens="fun", min_evidence="D", limit=25))
+        self.assertGreater(len(base.insights), 3, [i.id for i in base.insights])
+        victim = base.insights[1]
+        real = tools._medicine_advice_text
+
+        def only_the_victim(*texts):
+            return ("x" if any(t and victim.title in t for t in texts)
+                    else real(*texts))
+        with use(paths), mock.patch.object(tools, "_medicine_advice_text",
+                                           only_the_victim):
+            out = run(discover(lens="fun", min_evidence="D", limit=25))
+            page = run(discover(lens="fun", min_evidence="D", limit=2))
+        self.assertNotIn(victim.id, [i.id for i in out.insights])
+        self.assertEqual(out.total_matches, base.total_matches - 1,
+                         "the count must drop with the item")
+        self.assertEqual(out.total_matches, len(out.insights))
+        self.assertEqual(len(page.insights), 2, "and the short page must still fill")
+        self.assertNotIn(victim.id, [i.id for i in page.insights])
+        self.assertTrue(any("reads as advice about a medicine" in n
+                            for n in out.notes), out.notes)
+
+    def test_a_filtered_item_is_not_also_counted_below_the_evidence_bar(self):
+        """D34. The two hold-backs have separate notes and must have separate counts: an
+        item the medicine filter removes is not "withheld below the evidence bar", and
+        counting it in both makes the two notes disagree about the same card. Asserted on
+        the pharmacogene source, where the bar filter and the medicine filter sit next to
+        each other, and on the SNPedia source for the same reason."""
+        with pgx_genes(pgene("CYP2C19", "Poor Metabolizer", [pdrug("clopidogrel", "A")],
+                             caveats=["Reduce the warfarin dose"]),
+                       pgene("TPMT", "Poor Metabolizer", [pdrug("azathioprine", "B")])):
+            out = tools._discover_pgx("A")
+        self.assertEqual([i.id for i in out.insights], [],
+                         "CYP2C19 filtered, TPMT below the bar")
+        self.assertEqual((out.withheld_below_evidence, out.withheld_ids),
+                         (1, ["TPMT"]), "only the bar's own item is counted here")
+        self.assertTrue(any("reads as advice about a medicine" in n
+                            for n in out.notes), out.notes)
+        # the SNPedia source: the filtered candidate is in neither the count nor the ids
+        # (`withheld_ids` is internal to `_LensResult`, so the source is called directly)
+        with use(self.world("bar")):
+            res = tools._discover_genotype_lenses("good_news", "A", None, True, 25, 0)
+        self.assertNotIn("rs101", res.withheld_ids or [])
+        self.assertNotIn("rs101", [i.id for i in res.insights])
+        self.assertEqual(res.withheld_below_evidence, len(res.withheld_ids or []))
+
+    def test_the_note_appears_once_even_though_two_sources_read_the_table(self):
+        """`surprising` and `good_news` grade the same SNPedia candidates, so both
+        withhold the same rsID; the deck de-duplicates identical degrade notes."""
+        with use(self.world("n")):
+            out = run(discover(min_evidence="D", limit=25))
+        notes = [n for n in out.notes if "reads as advice about a medicine" in n]
+        self.assertEqual(len(notes), 1, out.notes)
+
+    def test_base_rate_goes_when_the_filter_removes_the_last_polygenic_item(self):
+        """D40. `base_rate` is read against the percentiles on the page; if the filter
+        leaves none, the statement is about scores the response no longer shows."""
+        real = tools._medicine_advice_text
+
+        def fake(*texts):
+            # The fixture's trait names are "A" and "B", so the filter is forced rather
+            # than fed a string: what is under test is what happens to `base_rate` when
+            # the filter empties the page, not which strings the filter matches.
+            return "x" if any(t for t in texts) else None
+        paths = build_world(os.path.join(self.tmp, "br"), prs=_PRS_FULL)
+        with use(paths):
+            before = run(discover(lens="polygenic_extremes", min_evidence="D",
+                                  limit=25))
+            self.assertIsNotNone(before.base_rate)
+            with mock.patch.object(tools, "_medicine_advice_text", fake):
+                after = run(discover(lens="polygenic_extremes", min_evidence="D",
+                                     limit=25))
+        self.assertEqual(after.insights, [])
+        self.assertIsNone(after.base_rate)
+        self.assertEqual(after.total_matches, 0)
+        self.assertEqual(tools._medicine_advice_text, real)
+
+    def test_base_rate_SURVIVES_an_empty_page_for_any_other_reason(self):
+        """D40, the other half, and the reason the rule sits next to the filter rather than
+        at the end of `_discover`: an empty page is not by itself a reason to drop the base
+        rate, which describes the evaluated set and not the page. A tightened bar and an
+        out-of-range `offset` both keep it (`test_discover.DiscoverPrsTests.
+        test_afr_on_eur_only_panel_is_all_mismatch_grade_c` asserts the bar case on the
+        real fixture); a first attempt that nulled `base_rate` whenever the page held no
+        polygenic item broke exactly that test."""
+        paths = build_world(os.path.join(self.tmp, "br2"), prs=_PRS_FULL)
+        with use(paths):
+            full = run(discover(lens="polygenic_extremes", min_evidence="D", limit=25))
+            paged = run(discover(lens="polygenic_extremes", min_evidence="D", limit=25,
+                                 offset=10_000))
+            strict = run(discover(lens="polygenic_extremes", min_evidence="A", limit=25))
+        self.assertIsNotNone(full.base_rate)
+        self.assertEqual(paged.insights, [])
+        self.assertEqual(paged.base_rate, full.base_rate, "paging keeps it")
+        if not strict.insights:
+            self.assertEqual(strict.base_rate, full.base_rate, "the bar keeps it")
+
+
+class ComparatorNamingTests(unittest.TestCase):
+    """D35. The comparator was documented as the population-typical phenotype. It is not:
+    it is the phenotype of the modal allele paired with itself, and the modal homozygote
+    can be a minority of people. The name and the docstring now say so."""
+
+    @classmethod
+    def setUpClass(cls):
+        pgx._BUNDLE_CACHE = None
+        cls.bundle = pgx.load_bundle()
+
+    def test_the_old_name_is_gone(self):
+        self.assertFalse(hasattr(tools, "_pgx_typical_phenotype"))
+        self.assertTrue(callable(tools._pgx_modal_allele_phenotype))
+
+    def test_the_docstring_does_not_claim_to_be_population_typical(self):
+        doc = tools._pgx_modal_allele_phenotype.__doc__ or ""
+        self.assertIn("NOT the population-typical phenotype", doc)
+        self.assertIn("modal", doc.lower())
+
+    def test_the_modal_homozygote_can_be_a_minority_of_people(self):
+        """The measured case from D35: UGT1A1 `*1` is 0.361 in Europeans, so `*1/*1` is
+        about 13 percent of them, and the comparator is still `*1/*1`'s phenotype. A
+        comparator that really were population-typical would need diplotype frequencies
+        the bundle does not carry."""
+        gd = self.bundle.genes["UGT1A1"]
+        eur = gd.freq["*1"]["European"]
+        self.assertLess(eur, 0.5)
+        self.assertLess(eur * eur, 0.2)
+        self.assertEqual(tools._pgx_modal_allele_phenotype(gd, pgx),
+                         ("Normal Metabolizer", None))
+
+    def test_the_dpyd_vote_does_not_reach_the_reference_allele(self):
+        """D35's second measured case. The bundle carries `Reference` as a key of
+        `gd.freq` with an EMPTY map, so the reference allele gets no votes at all; the
+        winner is `c.85T>C (*9A)` over `c.1627A>G (*5)`, and both are normal-function
+        alleles, so the answer is right by luck. A refresh that gave DPYD reference a
+        frequency, or made a reduced-function allele modal, moves the comparator -- and
+        `ModalAllelePhenotypeTests` is what fails when it does."""
+        gd = self.bundle.genes["DPYD"]
+        self.assertIn("Reference", gd.freq)
+        self.assertEqual(gd.freq["Reference"], {})
+        votes: dict = {}
+        for pop in sorted({p for f in gd.freq.values() for p in f}):
+            best, best_f = None, -1.0
+            for allele in gd.alleles:
+                f = gd.freq.get(allele, {}).get(pop)
+                if f is not None and f > best_f:
+                    best, best_f = allele, f
+            votes[best] = votes.get(best, 0) + 1
+        self.assertEqual(votes, {"c.85T>C (*9A)": 4, "c.1627A>G (*5)": 2})
+        self.assertNotIn("Reference", votes)
+        self.assertEqual(pgx._phenotype_of(gd, "c.85T>C (*9A)",
+                                           "c.85T>C (*9A)")[2], "Normal Metabolizer")
+        self.assertEqual(tools._pgx_modal_allele_phenotype(gd, pgx),
+                         ("Normal Metabolizer", None))
+
+
+class SeriousExceptionTests(unittest.TestCase):
+    """D33. Substring matching fixed the compounds and introduced its own errors: a light
+    finding read as `serious` is hidden from the default deck, so each of these was a real
+    trait the reader stopped seeing."""
+
+    MEASURED = ("stroke volume", "heat stroke", "bipolar cell", "lethal dose",
+                "prion protein levels")
+
+    def test_the_five_measured_false_positives_are_light_again(self):
+        for text in self.MEASURED:
+            self.assertEqual(tools._sensitivity("snpedia", title=text), "health", text)
+
+    def test_the_families_they_belong_to_are_covered_not_just_the_strings(self):
+        """D33 asks for the rule, not the examples: `stroke volume` is one of a family of
+        cardiac output measures, and enumerating them one at a time is how the list goes
+        stale."""
+        for text in ("stroke index", "stroke work", "stroke rate", "stroke count",
+                     "heatstroke", "sun stroke", "bipolar cells", "bipolar neuron",
+                     "median lethal dose", "prion protein concentration"):
+            self.assertEqual(tools._sensitivity("snpedia", title=text), "health", text)
+
+    def test_the_real_conditions_are_still_serious(self):
+        """The direction that matters: an exception must not swallow the condition it
+        sits beside."""
+        for text in ("ischaemic stroke", "haemorrhagic stroke", "stroke",
+                     "small vessel stroke", "bipolar disorder", "bipolar I disorder",
+                     "prion disease", "lethal skeletal dysplasia",
+                     "stroke volume and ischaemic stroke"):
+            self.assertEqual(tools._sensitivity("snpedia", title=text), "serious", text)
+
+    def test_a_prnp_variant_is_still_serious_through_the_gene_rule(self):
+        """The `prion protein` exception is safe because the gene rule runs first: PRNP is
+        in the fixed serious-gene list, so a PRNP finding is serious however its trait is
+        worded."""
+        self.assertIn("PRNP", tools._SERIOUS_GENES)
+        self.assertEqual(tools._sensitivity("snpedia", title="prion protein levels",
+                                            gene="PRNP"), "serious")
+
+    def test_the_exception_list_is_pinned(self):
+        self.assertEqual(sorted(tools._SERIOUS_EXCEPTIONS), sorted({
+            r"anti-tumou?r necrosis factor", r"tumou?r necrosis factor",
+            r"(?:heat|sun) ?stroke", r"stroke (?:volume|index|work|rate|count)",
+            r"bipolar (?:cell|neuron|interneuron)",
+            r"lethal dose", r"median lethal", r"prion protein"}))
+
+    def test_the_offline_corpus_has_no_other_false_positive(self):
+        """D33 asks that the list rest on a measurement. This is that measurement, kept as
+        a test so a new shipped string cannot introduce a false positive unnoticed: no
+        title, outcome label, sentence or self-check of the shipped panel, and no CPIC
+        phenotype name, may read as `serious` by keyword. (The panel's `caveats` and
+        `curator_note` DO contain keywords -- "oesophageal cancer", "melanoma" -- and are
+        deliberately not scanned: `_sensitivity` reads title and summary only, and panel
+        items are `light` by rule 3 regardless.)"""
+        panel = tools._load_panel()
+        for entry in [*panel.traits, *panel.models]:
+            texts = [entry["title"], entry.get("self_check") or ""]
+            for out in (entry.get("outcomes") or {}).values():
+                texts += [out["label"], out["sentence"]]
+            for text in texts:
+                self.assertFalse(tools._serious_keyword(text), (entry["id"], text))
+        for gd in pgx.load_bundle().genes.values():
+            for phenotype in (gd.phenotypes or {}).values():
+                self.assertFalse(tools._serious_keyword(phenotype or ""), phenotype)
+
+
+class SeriousGeneTests(unittest.TestCase):
+    """D38. `_SERIOUS_GENES` was unpinned, so removing a gene from it — the one edit that
+    puts a BRCA1 or an HTT finding into the default deck — failed no test. And nothing
+    exercised either rule end to end on a fixture: a candidate that is serious by GENE
+    alone, and one that is serious by RSID alone."""
+
+    def test_the_serious_gene_list_is_pinned(self):
+        self.assertEqual(sorted(tools._SERIOUS_GENES), sorted({
+            "BRCA1", "BRCA2", "PALB2", "MLH1", "MSH2", "MSH6", "PMS2", "EPCAM", "APC",
+            "MUTYH", "TP53", "PTEN", "CDH1", "STK11", "LRRK2", "GBA", "GBA1", "SNCA",
+            "PSEN1", "PSEN2", "APP", "MAPT", "GRN", "C9orf72", "HTT", "SOD1", "PRNP",
+            "KCNQ1", "KCNH2", "SCN5A", "MYH7", "MYBPC3", "RYR2", "PKP2", "DSP", "TTN",
+            "LMNA", "FBN1"}))
+        self.assertEqual(len(tools._SERIOUS_GENES), 38)
+        self.assertEqual(sorted(tools._SERIOUS_RSIDS), ["rs429358"])
+
+    def test_the_acmg_list_is_read_as_well_as_the_fixed_one(self):
+        """Rule 1 is two sets, and the fixed list is the SHORTER one: most of the serious
+        genes come from the bundled ACMG SF list, so a test that pins only the fixed list
+        would miss a change to the other half."""
+        acmg = tools._acmg_genes()
+        self.assertGreater(len(acmg), 50)
+        for gene in ("BRCA1", "TP53", "LMNA"):
+            self.assertIn(gene, acmg)
+        only_fixed = sorted(tools._SERIOUS_GENES - acmg)
+        only_acmg = sorted(acmg - tools._SERIOUS_GENES)
+        self.assertTrue(only_fixed, "the fixed list must add something")
+        self.assertTrue(only_acmg, "the ACMG list must add something")
+        # BOTH halves, or dropping either set from the union passes
+        for gene in only_fixed:
+            self.assertEqual(tools._sensitivity("snpedia", title="a light trait",
+                                                gene=gene), "serious",
+                             f"{gene} is serious only via the fixed list")
+        for gene in only_acmg:
+            self.assertEqual(tools._sensitivity("snpedia", title="a light trait",
+                                                gene=gene), "serious",
+                             f"{gene} is serious only via the ACMG list")
+
+    def test_a_finding_serious_by_gene_alone_leaves_the_default_deck(self):
+        """The fixture case D38 asks for: a title with no keyword in it at all, held back
+        purely because of its gene. Dropping the gene argument, or removing that gene from
+        either set, puts it back on the page."""
+        self.assertFalse(tools._serious_keyword("Muscle performance variant"))
+        for gene in ("BRCA1", "HTT", "PRNP"):
+            self.assertEqual(
+                tools._sensitivity("snpedia", title="Muscle performance variant",
+                                   gene=gene), "serious", gene)
+            self.assertEqual(
+                tools._sensitivity("snpedia", title="Muscle performance variant"),
+                "health", "without the gene it is not serious")
+
+    def test_a_finding_serious_by_rsid_alone_leaves_the_default_deck(self):
+        """The APOE e4 marker. Its SNPedia wording names no keyword and its gene field is
+        not in either set, so the rsID rule is the only thing holding it back."""
+        self.assertFalse(tools._serious_keyword("APOE variant"))
+        self.assertNotIn("APOE", tools._SERIOUS_GENES)
+        self.assertNotIn("APOE", tools._acmg_genes())
+        self.assertEqual(tools._sensitivity("snpedia", title="APOE variant",
+                                            gene="APOE", rsid="rs429358"), "serious")
+        self.assertEqual(tools._sensitivity("snpedia", title="APOE variant",
+                                            gene="APOE", rsid="rs7412"), "health")
+
+    def test_both_rules_beat_the_curated_panel_light_rule(self):
+        """Rule 3 makes every panel item `light`, and rules 1 and 2 run BEFORE it. A panel
+        item on a serious gene or on rs429358 must still be held back, or the panel
+        becomes a way round the hold-back."""
+        self.assertEqual(tools._sensitivity("curated_panel", title="eye colour",
+                                            gene="BRCA1"), "serious")
+        self.assertEqual(tools._sensitivity("curated_panel", title="eye colour",
+                                            rsid="rs429358"), "serious")
+        self.assertEqual(tools._sensitivity("curated_panel", title="eye colour",
+                                            gene="HERC2/OCA2"), "light")
+
+    def test_the_gene_rules_hold_back_a_real_fixture_item_in_the_deck(self):
+        """End to end on the real sources: the fixture's own rs1815739 (ACTN3, a light
+        muscle trait) is re-labelled onto a serious gene, and must leave the default deck
+        and be counted — with no keyword anywhere in its text."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        paths = wgs_world(os.path.join(d, "w"), prs=_PRS_MINI)
+        with use(paths):
+            before = run(discover(min_evidence="D", limit=25))
+        self.assertIn("rs1815739", [i.id for i in before.insights])
+        real = tools._gene_tokens
+        with mock.patch.object(tools, "_gene_tokens",
+                               lambda g: ["BRCA1"] if g == "ACTN3" else real(g)):
+            with use(paths):
+                after = run(discover(min_evidence="D", limit=25))
+        self.assertNotIn("rs1815739", [i.id for i in after.insights])
+        self.assertTrue(any("serious item(s) held back" in n for n in after.notes),
+                        after.notes)
+
+
+class GwasFixtureCoverageTests(unittest.TestCase):
+    """D39. The GWAS fixtures did not contain the cases the rules describe, so several
+    mutations against the statement were invisible: no pair had ten or more publications,
+    none had tied publication counts, none was asserted under `risks`, and every pair had
+    exactly two PMIDs so an off-by-one in the count could not show."""
+
+    # (rsid, efo_id, trait, n_pmids, best_mlog, best_p)
+    MANY = ("rs101", "EFO_0000270", "asthma", 14, 31.0, "1E-31")
+    # The EFO ids are chosen so the PRIMARY-KEY order the rows come out of the mirror in
+    # (gwas_assoc is WITHOUT ROWID on (rsid, efo_id), and the query has no ORDER BY)
+    # CONTRADICTS the sorted order. With ids that happened to agree, dropping either
+    # tiebreak left the list unchanged and the mutation survived.
+    TIE_A = ("rs101", "EFO_0000001", "a weaker trait", 5, 20.0, "1E-20")
+    TIE_B = ("rs101", "EFO_0004339", "body height", 5, 25.0, "1E-25")
+    TIE_C = ("rs101", "EFO_9999999", "a third trait", 5, 25.0, "1E-25")
+    THREE = ("rs101", "MONDO_0005148", "type 2 diabetes mellitus", 3, 44.15, "7E-45")
+    BAD = ("rs102", "EFO_0004193", "basal cell carcinoma", 9, 30.0, "1E-30")
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def world(self, name, **kw):
+        return build_world(os.path.join(self.tmp, name), **kw)
+
+    def statements(self, paths, rsid="rs101", lens="good_news"):
+        with use(paths):
+            out = run(discover(lens=lens, min_evidence="D", limit=25))
+        self.assertIsInstance(out, DiscoverOut, out)
+        ins = next((i for i in out.insights if i.id == rsid), None)
+        self.assertIsNotNone(ins, [i.id for i in out.insights])
+        return ins, ins.evidence.associations
+
+    def test_a_pair_with_fourteen_publications_is_still_grade_B(self):
+        """D39. Every fixture pair had a small publication count, so a mutation that
+        raised the statement's grade with the count — the most tempting change, since more
+        replication really is better evidence — changed nothing a test could see. The
+        statement's grade is FIXED at B by D2: it grades the catalog's claim, not this
+        person's genotype, and no amount of replication changes what it says about them."""
+        ins, got = self.statements(self.world("many", gwas=[self.MANY]))
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0].publications, 14)
+        self.assertEqual(got[0].grade, "B")
+        # the SNPedia claim's own grade is untouched by the catalog's replication count
+        self.assertEqual(ins.evidence.grade, "A")
+        bare, _ = self.statements(self.world("bare"))
+        self.assertEqual(bare.evidence.grade, ins.evidence.grade)
+        self.assertEqual(bare.evidence.basis, ins.evidence.basis)
+        self.assertEqual(bare.evidence.associations, [])
+        self.assertNotIn("14", ins.evidence.basis)
+
+    def test_both_tiebreaks_are_exercised(self):
+        """The order is `publications` desc, then `best_mlog` desc, then trait asc. With
+        every fixture pair having a distinct publication count only the first key was
+        tested; these three tie on publications, and two of them tie on p as well."""
+        _ins, got = self.statements(
+            self.world("tie", gwas=[self.TIE_A, self.TIE_B, self.TIE_C]))
+        self.assertEqual([g.publications for g in got], [5, 5, 5])
+        # All three tie on publications. TIE_B and TIE_C tie on p as well, so the trait
+        # name decides between them, and TIE_A's weaker p puts it last whatever its name.
+        # Dropping EITHER tiebreak changes this list.
+        self.assertEqual([g.trait for g in got],
+                         ["a third trait", "body height", "a weaker trait"])
+        self.assertEqual([g.best_p for g in got], ["1E-25", "1E-25", "1E-20"])
+        # why each key is load-bearing on exactly this fixture:
+        self.assertLess(self.TIE_A[4], self.TIE_B[4], "A loses on p")
+        self.assertEqual(self.TIE_B[4], self.TIE_C[4], "B and C tie on p")
+        self.assertLess(self.TIE_C[2], self.TIE_B[2], "C wins on trait name")
+        self.assertLess(self.TIE_A[2], self.TIE_B[2],
+                        "A's NAME sorts first, so dropping the p key moves it up")
+        self.assertLess(self.TIE_B[1], self.TIE_C[1],
+                        "B's efo_id sorts first, so dropping the name key moves it up")
+
+    def test_a_three_pmid_pair_reports_three(self):
+        """An off-by-one in the publication count passed before, because the only pairs in
+        the fixtures had counts a `+1` or `-1` could not be distinguished from."""
+        _ins, got = self.statements(self.world("three", gwas=[self.THREE]))
+        self.assertEqual(got[0].publications, 3)
+        self.assertIn("in 3 distinct publications", got[0].basis)
+        self.assertNotIn("in 2 distinct publications", got[0].basis)
+        self.assertNotIn("in 4 distinct publications", got[0].basis)
+
+    def test_a_statement_is_attached_under_the_risks_lens_too(self):
+        """D39. Every statement assertion ran under `good_news` or `surprising`. `risks`
+        selects by repute, a different code path to the same insight builder, and nothing
+        checked that a statement arrives there."""
+        paths = self.world("risks", gwas=[self.BAD])
+        ins, got = self.statements(paths, rsid="rs102", lens="risks")
+        self.assertEqual(ins.direction, "bad")
+        self.assertEqual([g.trait for g in got], ["basal cell carcinoma"])
+        self.assertEqual(got[0].publications, 9)
+        self.assertTrue(got[0].basis.startswith("claim-level: GWAS Catalog"),
+                        got[0].basis)
+
+    def test_a_statement_under_risks_can_make_the_item_serious(self):
+        """And the consequence: `_sensitivity` reads the attached trait, so a carcinoma
+        statement moves the item to `serious` — which `risks` shows (that is the lens's
+        purpose) while every deck source would hold it back. Only `surprising` and
+        `good_news` are deck sources, so this is asserted on the sensitivity itself and on
+        the lens that would carry it, not on a deck note."""
+        bare = self.world("bare")
+        with_stmt = self.world("withstmt", gwas=[self.BAD])
+        with use(bare):
+            before = run(discover(lens="risks", min_evidence="D", limit=25))
+        with use(with_stmt):
+            after = run(discover(lens="risks", min_evidence="D", limit=25))
+        b = next(i for i in before.insights if i.id == "rs102")
+        a = next(i for i in after.insights if i.id == "rs102")
+        self.assertEqual(b.sensitivity, "health", "no statement, no keyword")
+        self.assertEqual(a.sensitivity, "serious", "the carcinoma statement decides it")
+        self.assertTrue(a.evidence.associations)
+        # and a deck source carrying it would hold it back
+        with use(with_stmt):
+            res = tools._discover_genotype_lenses("surprising", "D", None, True, 25, 0)
+        held = [i for i in res.insights if i.id == "rs102"]
+        if held:
+            self.assertEqual(held[0].sensitivity, "serious")
+
+
+class GwasBuildCoverageTests(_GwasCase):
+    """D39 for the builder: the cases the R2 rule describes but no fixture contained."""
+
+    def test_a_pmid_whose_rows_go_non_ukb_then_ukb_is_ukb_for_that_pair(self):
+        """The AND-accumulation in `scan_associations`, which no fixture exercised in this
+        ORDER. A PMID stays non-UKB only while EVERY one of its rows for the pair is
+        non-UKB, so a later UK Biobank row must take the flag away again — an `or` would
+        keep it and store the pair."""
+        self.write([grow("1", "rs1", 9.0, "1E-9", OBO + "A", "GCST_OTHER"),
+                    grow("1", "rs1", 8.5, "3E-9", OBO + "A", "GCST_UKB"),
+                    grow("2", "rs1", 8.0, "1E-8", OBO + "A", "GCST_UKB")],
+                   studies=(("GCST_UKB", "UK Biobank"), ("GCST_OTHER", "FinnGen")))
+        with self.assertRaises(build_gwas.BuildError):
+            self.build()
+        # and the other order, which must behave identically
+        self.write([grow("1", "rs1", 9.0, "1E-9", OBO + "A", "GCST_UKB"),
+                    grow("1", "rs1", 8.5, "3E-9", OBO + "A", "GCST_OTHER"),
+                    grow("2", "rs1", 8.0, "1E-8", OBO + "A", "GCST_UKB")],
+                   studies=(("GCST_UKB", "UK Biobank"), ("GCST_OTHER", "FinnGen")))
+        with self.assertRaises(build_gwas.BuildError):
+            self.build()
+
+    def test_a_study_accession_repeated_across_rows_is_read_once_per_row(self):
+        """A repeated accession is the normal case in the real file (one study reports many
+        variants); the fixtures only ever used an accession once per pair."""
+        self.write([grow("1", "rs1", 9.0, "1E-9", OBO + "A", "GCST_A"),
+                    grow("2", "rs1", 8.0, "1E-8", OBO + "A", "GCST_A"),
+                    grow("1", "rs2", 9.0, "1E-9", OBO + "A", "GCST_A"),
+                    grow("2", "rs2", 8.0, "1E-8", OBO + "A", "GCST_A")],
+                   studies=(("GCST_A", "FinnGen"),))
+        c = self.build()
+        self.assertEqual(c["pairs"], 2)
+        self.assertEqual(sorted(k[0] for k in self.pairs()), ["rs1", "rs2"])
+
+    def test_a_trailing_slash_efo_uri_still_yields_its_id(self):
+        """`_efo_id` takes the text after the last `/`; a trailing slash makes that the
+        empty string, and the pair key would be `(rsid, "")`."""
+        self.write([grow("1", "rs1", 9.0, "1E-9", OBO + "MONDO_1/", "GCST_A"),
+                    grow("2", "rs1", 8.0, "1E-8", OBO + "MONDO_1/", "GCST_A")],
+                   studies=(("GCST_A", "FinnGen"),))
+        self.build()
+        self.assertEqual(list(self.pairs()), [("rs1", "MONDO_1")])
+
+    def test_the_build_report_states_the_rsid_count(self):
+        """The report's rsID count had no test, so a mutation that printed the pair count
+        twice passed."""
+        self.write([grow("1", "rs1", 9.0, "1E-9", OBO + "A", "GCST_A"),
+                    grow("2", "rs1", 8.0, "1E-8", OBO + "A", "GCST_A"),
+                    grow("1", "rs1", 9.0, "1E-9", OBO + "B", "GCST_A"),
+                    grow("2", "rs1", 8.0, "1E-8", OBO + "B", "GCST_A"),
+                    grow("1", "rs2", 9.0, "1E-9", OBO + "A", "GCST_A"),
+                    grow("2", "rs2", 8.0, "1E-8", OBO + "A", "GCST_A")],
+                   studies=(("GCST_A", "FinnGen"),))
+        c = self.build()
+        self.assertEqual((c["pairs"], c["rsids"]), (3, 2))
+        text = "\n".join(self.log)
+        self.assertIn("after R2 3", text)
+        self.assertIn("over 2 rsIDs", text)
+        self.assertEqual(self.meta()["rsids"], "2")
+
+    def test_the_new_cohort_spellings_are_all_the_same_cohort(self):
+        """D39 names six spellings that still counted as independent cohorts: `UKB_PPP`
+        and `UKBB_EUR` (underscore is a word character, so `\\b` never fired), `UKB2`
+        (a digit, same reason), `UK-BB`, `U.K. Biobank` and `the UK Biobank`."""
+        for label in ("UKB_PPP", "UKBB_EUR", "UKB2", "UK-BB", "U.K. Biobank",
+                      "the UK Biobank", "UKBiobankWES", "UKB-PPP"):
+            self.assertTrue(build_gwas._is_ukb_cohort(label), label)
+            self.write([grow("1", "rs1", 9.0, "1E-9", OBO + "A", "GCST_A"),
+                        grow("2", "rs1", 8.0, "1E-8", OBO + "A", "GCST_B")],
+                       studies=(("GCST_A", "UKB"), ("GCST_B", label)))
+            with self.assertRaises(build_gwas.BuildError, msg=label):
+                self.build()
+
+    def test_the_separator_stripped_match_is_still_refused(self):
+        """The reason the pattern keeps separators: these are different cohorts whose
+        stripped form starts with `UKB`, and dropping a genuine replication is as wrong as
+        inventing one. `UKBEC` and `UKBS` are refused because the letter after `UKB` is
+        not `B`."""
+        for label in ("UK Blood Donors", "UKBEC", "UKBS", "UK Blood Service",
+                      "UK Household Longitudinal Study", "UKTwins"):
+            self.assertFalse(build_gwas._is_ukb_cohort(label), label)
+            self.write([grow("1", "rs1", 9.0, "1E-9", OBO + "A", "GCST_A"),
+                        grow("2", "rs1", 8.0, "1E-8", OBO + "A", "GCST_B")],
+                       studies=(("GCST_A", "UKB"), ("GCST_B", label)))
+            self.assertEqual(self.build()["pairs"], 1, label)
 
 
 class MedicineWordingEndToEndTests(unittest.TestCase):
@@ -607,7 +1405,10 @@ class RealSourceDeckTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp()
-        cls.paths = build_world(os.path.join(cls.tmp, "w"), prs=_PRS_FULL)
+        # D37: whole-genome-like and carrying pharmacogene calls, so the deck's CPIC slot
+        # exists at all. The plain world produced no CPIC card, which is why three
+        # mutations against that slot survived round two.
+        cls.paths = wgs_world(os.path.join(cls.tmp, "w"), prs=_PRS_FULL)
 
     @classmethod
     def tearDownClass(cls):
@@ -645,11 +1446,33 @@ class RealSourceDeckTests(unittest.TestCase):
                 seen.add(i.source)
         self.assertGreaterEqual(len(seen), 3, seen)
 
-    def test_raising_the_bar_never_adds_an_item(self):
-        ids = {bar: {i.id for i in self.deck(min_evidence=bar, limit=25).insights}
-               for bar in ("A", "B", "C", "D")}
-        for tighter, looser in (("A", "B"), ("B", "C"), ("C", "D")):
-            self.assertTrue(ids[tighter] <= ids[looser], (tighter, looser))
+    def test_raising_the_bar_never_adds_an_item_to_a_source(self):
+        """Per SOURCE, not on the paged deck: the deck's page is a fixed 25-item
+        round-robin, so a looser bar can push an item that was on the page off it. That is
+        paging, not a bar violation — asserting it on the deck made this test fail for the
+        wrong reason once the fixture had enough candidates to fill the page."""
+        with use(self.paths):
+            for lens in ("surprising", "good_news", "risks", "fun",
+                         "polygenic_extremes"):
+                ids = {}
+                for bar in ("A", "B", "C", "D"):
+                    out = run(discover(lens=lens, min_evidence=bar, limit=25))
+                    self.assertIsInstance(out, DiscoverOut, (lens, bar))
+                    ids[bar] = {i.id for i in out.insights}
+                for tighter, looser in (("A", "B"), ("B", "C"), ("C", "D")):
+                    self.assertTrue(ids[tighter] <= ids[looser],
+                                    (lens, tighter, looser,
+                                     ids[tighter] - ids[looser]))
+
+    def test_raising_the_bar_never_grows_the_decks_count(self):
+        """The deck-level invariant that IS true: `total_matches` cannot rise as the bar
+        tightens, and nothing below the bar is ever on the page."""
+        last = None
+        for bar in ("D", "C", "B", "A"):
+            out = self.deck(min_evidence=bar, limit=25)
+            if last is not None:
+                self.assertLessEqual(out.total_matches, last, bar)
+            last = out.total_matches
 
     def test_the_withheld_count_and_note_are_real_at_the_default_bar(self):
         out = self.deck(limit=25)
@@ -706,16 +1529,20 @@ class RealSourceDeckTests(unittest.TestCase):
     def test_the_population_reaches_each_source_and_the_response(self):
         out = self.deck(population="EUR", limit=25)
         self.assertEqual((out.population, out.population_source), ("EUR", "caller"))
-        # Per SOURCE, not in aggregate: polygenic insights get their population from
-        # the genome's own precomputed ancestry, so they report EUR even when the deck
-        # passes no population to its sources at all. Only the rsID-keyed sources prove
-        # the argument arrived.
-        for source in ("snpedia", "curated_panel"):
-            rar = [i for i in out.insights
-                   if i.source == source and i.rarity is not None]
-            self.assertTrue(rar, f"no {source} item carries rarity")
-            for i in rar:
-                self.assertEqual(i.rarity.population, "EUR", i.id)
+        # Per SOURCE, not in aggregate: polygenic insights get their population from the
+        # genome's own precomputed ancestry, so they report EUR even when the deck passes
+        # no population to its sources at all. The SNPedia source is the one that proves
+        # the argument arrived, because its rarity comes from the `pop_freq` lookup the
+        # population selects. (The fixture's panel traits have no `pop_freq` rows, so
+        # `curated_panel` carries no rarity here; `test_the_ancestry_gate_population_...`
+        # covers what the panel source does with a population.)
+        rar = [i for i in out.insights if i.source == "snpedia" and i.rarity is not None]
+        self.assertTrue(rar, "no snpedia item carries rarity")
+        for i in rar:
+            self.assertEqual(i.rarity.population, "EUR", i.id)
+        for i in out.insights:
+            if i.rarity is not None:
+                self.assertEqual(i.rarity.population, "EUR", (i.id, i.source))
         prs = [i for i in out.insights if i.kind == "polygenic_score"]
         self.assertTrue(prs)
         for i in prs:
@@ -726,18 +1553,169 @@ class RealSourceDeckTests(unittest.TestCase):
         self.assertEqual((out.population, out.population_source), ("EUR", "inferred"))
         self.assertTrue(any("population inferred as EUR" in n for n in out.notes))
 
-    def test_the_source_order_is_the_fixed_deck_order(self):
-        """The first appearance of each source must follow `_HIGHLIGHT_SOURCES`; a deck
-        that sorted by grade or magnitude across sources would reorder them."""
-        out = self.deck(min_evidence="D", limit=25)
-        order, first = [], {}
-        for i in out.insights:
-            if i.source not in first:
-                first[i.source] = len(order)
-                order.append(i.source)
-        expected = {"curated_panel": 0, "snpedia": 1, "cpic": 2, "pgs_catalog": 4}
-        ranked = sorted(order, key=lambda s: expected[s])
-        self.assertEqual(order, ranked, order)
+    def test_the_source_order_distinguishes_the_LENSES_not_just_the_sources(self):
+        """D37. The old version of this read `Insight.source`, where `surprising` and
+        `good_news` both say `snpedia`, so swapping those two deck sources changed nothing
+        it could see. This asks each lens what its own first item is, then checks the
+        deck's first round is exactly those five in `_HIGHLIGHT_SOURCES` order — which
+        tells the two SNPedia lenses apart, because they rank the same candidates
+        differently (`surprising` leads with rs101, `good_news` with rs1815739)."""
+        firsts = {}
+        with use(self.paths):
+            for lens, source in (("fun", "fun"), ("surprising", "surprising"),
+                                 ("good_news", "good_news"),
+                                 ("polygenic_extremes", "polygenic_extremes")):
+                out = run(discover(lens=lens, min_evidence="D", limit=25))
+                self.assertIsInstance(out, DiscoverOut, lens)
+                self.assertTrue(out.insights, lens)
+                firsts[source] = [i.id for i in out.insights]
+            firsts["pharmacogenomics"] = [i.id for i in
+                                          tools._discover_pgx("D").insights]
+        self.assertTrue(firsts["pharmacogenomics"], "D37: the CPIC slot must exist")
+        self.assertEqual(firsts["surprising"][0], "rs101")
+        self.assertEqual(firsts["good_news"][0], "rs1815739")
+        self.assertNotEqual(firsts["surprising"][0], firsts["good_news"][0],
+                            "the two SNPedia lenses must be distinguishable")
+        deck = [i.id for i in self.deck(min_evidence="D", limit=25).insights]
+        # The source order is PINNED here, not read back out of `_HIGHLIGHT_SOURCES`:
+        # deriving it from the tuple under test made this assertion self-consistent under
+        # a mutation that reordered the tuple, which is exactly the change it must catch.
+        order = ("fun", "surprising", "pharmacogenomics", "good_news",
+                 "polygenic_extremes")
+        self.assertEqual(tools._HIGHLIGHT_SOURCES, order)
+        # the deck de-duplicates, so each source contributes its first id not already in
+        # an earlier slot of the same round
+        expected, taken = [], set()
+        for name in order:
+            nxt = next((i for i in firsts[name] if i not in taken), None)
+            if nxt is not None:
+                expected.append(nxt)
+                taken.add(nxt)
+        self.assertEqual(deck[:len(expected)], expected, deck[:6])
+        self.assertEqual(expected[:4], ["rs17822931", "rs101", "CYP2C19",
+                                        "rs1815739"])
+
+    def test_the_pharmacogene_slot_is_in_the_deck_and_obeys_the_bar(self):
+        """D37. The slot, its evidence bar and its hold-back are all unobservable without
+        a CPIC card in the fixture."""
+        out = self.deck(min_evidence="B", limit=25)
+        cpic = [i for i in out.insights if i.source == "cpic"]
+        self.assertEqual([i.id for i in cpic], ["CYP2C19"], [i.id for i in out.insights])
+        self.assertEqual((cpic[0].evidence.grade, cpic[0].actionability),
+                         ("A", "discuss_with_clinician"))
+        self.assertEqual(cpic[0].kind, "pharmacogene")
+        # it survives the strictest bar, and the deck's own position for it is third
+        strict = self.deck(min_evidence="A", limit=25)
+        self.assertIn("CYP2C19", [i.id for i in strict.insights])
+
+    def test_the_pharmacogene_card_is_held_back_when_it_is_serious(self):
+        """The hold-back reaching the CPIC source specifically: patch `_sensitivity` for
+        `cpic` alone, and the card must leave the deck and be counted."""
+        real = tools._sensitivity
+        with mock.patch.object(
+                tools, "_sensitivity",
+                lambda src, *a, **kw: "serious" if src == "cpic"
+                else real(src, *a, **kw)):
+            out = self.deck(min_evidence="B", limit=25)
+        self.assertFalse([i for i in out.insights if i.source == "cpic"],
+                         [i.id for i in out.insights])
+        self.assertTrue(any("serious item(s) held back" in n for n in out.notes),
+                        out.notes)
+        self.assertEqual(out.next, ["discover(lens='risks')"])
+
+    def test_the_pharmacogene_source_contributes_to_the_withheld_count(self):
+        """D37's third mutation. Measured first: **no gene-phenotype pair in the shipped
+        bundle yields a grade-B card** — all 27 that produce an insight are grade A,
+        because every qualifying drug set contains a level-A pair. So with real data this
+        source can never contribute to `withheld_below_evidence` at any bar, and a
+        fixture cannot reach the state however it is built. The stub is the only route,
+        and the measurement is pinned here so that a bundle refresh which introduces a
+        B-only pair turns this into a reachable case rather than passing quietly."""
+        bundle = pgx.load_bundle()
+        grades = []
+        for gene, gd in bundle.genes.items():
+            typical, _why = tools._pgx_modal_allele_phenotype(gd, pgx)
+            if typical is None:
+                continue
+            drugs = [pgx.PgxDrug(**{k: v for k, v in d.items()
+                                    if k in pgx.PgxDrug.model_fields})
+                     for d in gd.drugs]
+            for ph in sorted({p for p in (gd.phenotypes or {}).values()
+                              if p and p != typical and p != tools._PGX_INDETERMINATE}):
+                with pgx_genes(pgene(gene, ph, drugs)):
+                    got = tools._discover_pgx("D").insights
+                if got:
+                    grades.append((got[0].evidence.grade, gene, ph))
+        self.assertEqual(len(grades), 27)
+        self.assertEqual({g for g, _, _ in grades}, {"A"},
+                         [x for x in grades if x[0] != "A"])
+        # the state itself, through the only route that reaches it
+        with pgx_genes(pgene("CYP2C19", "Poor Metabolizer", [pdrug("clopidogrel", "A")]),
+                       pgene("TPMT", "Poor Metabolizer", [pdrug("azathioprine", "B")])):
+            strict = tools._discover_pgx("A")
+        self.assertEqual([i.id for i in strict.insights], ["CYP2C19"])
+        self.assertEqual((strict.withheld_below_evidence, strict.withheld_ids),
+                         (1, ["TPMT"]))
+
+    def test_the_ancestry_gate_population_reaches_the_fun_source(self):
+        """D37. Nothing exercised `gate_pop`, the population an ancestry gate may rely on:
+        it is the caller's value, or an inferred one only when `_ancestry_decisive`. The
+        fun panel is the only consumer (`_determine_model`), so it is where the gate shows.
+        A deck that passed the DISPLAY population instead would not be caught by the
+        population tests, which assert on the display value."""
+        seen = []
+        real = tools._discover_fun
+
+        def spy(pop, gate_pop, *a, **kw):
+            seen.append((pop, gate_pop))
+            return real(pop, gate_pop, *a, **kw)
+        with mock.patch.object(tools, "_discover_fun", spy):
+            self.deck(population="AFR", limit=25)
+            self.deck(limit=25)
+        self.assertEqual(seen[0], ("AFR", "AFR"), "a caller value opens the gate")
+        display, gate = seen[1]
+        self.assertEqual(display, "EUR", "inferred and reported")
+        # In THIS fixture the inference is decisive (20 concordant markers), so the gate
+        # opens on the inferred value too. Both branches of `_discover_population` are
+        # therefore exercised; which one applies is asserted against the gate rule itself
+        # rather than assumed.
+        with use(self.paths):
+            anc = tools._infer_ancestry()
+        self.assertTrue(tools._ancestry_decisive(anc))
+        self.assertEqual(gate, "EUR")
+        self.assertEqual(gate, display)
+
+    def test_an_indecisive_inference_closes_the_gate(self):
+        """The other branch, and the one that matters: an inferred population that is not
+        decisive must reach the DISPLAY but not the gate, or an ancestry-gated model would
+        resolve on a guess."""
+        seen = []
+        real = tools._discover_fun
+
+        def spy(pop, gate_pop, *a, **kw):
+            seen.append((pop, gate_pop))
+            return real(pop, gate_pop, *a, **kw)
+        with use(self.paths):
+            anc = tools._infer_ancestry()
+        weak = anc.model_copy(update={"confidence": 0.5})
+        with mock.patch.object(tools, "_infer_ancestry", return_value=weak), \
+                mock.patch.object(tools, "_discover_fun", spy):
+            out = self.deck(limit=25)
+        self.assertEqual(out.population, "EUR")
+        self.assertEqual(out.population_source, "inferred")
+        self.assertEqual(seen[0], ("EUR", None))
+
+    def test_the_gate_population_changes_what_the_fun_source_determines(self):
+        """The gate is not just plumbing: with it open, an ancestry-gated model resolves,
+        and the two calls must differ somewhere observable."""
+        with use(self.paths):
+            gated = run(discover(lens="fun", min_evidence="D", limit=25,
+                                 population="AFR"))
+            ungated = run(discover(lens="fun", min_evidence="D", limit=25))
+        self.assertIsInstance(gated, DiscoverOut)
+        self.assertIsInstance(ungated, DiscoverOut)
+        self.assertNotEqual([i.id for i in gated.insights],
+                            [i.id for i in ungated.insights])
 
     def test_no_item_appears_twice_in_the_real_deck(self):
         """Five deck sources read overlapping catalogs — `surprising` and `good_news` are
@@ -812,6 +1790,145 @@ class RealSourceDeckTests(unittest.TestCase):
         finally:
             tools._PANEL_PATH = panel
             tools._PANEL_CACHE = None
+
+    def test_the_hook_is_offered_per_SOURCE_not_only_all_or_nothing(self):
+        """D40. The two hook tests were all-sources-present and all-sources-absent, so
+        every per-source clause in `_any_highlights_source` and in the lens offers was
+        untested: dropping the panel clause, or the PRS clause, or swapping one source's
+        test for another's, passed. Each source is switched off on a REAL fixture world —
+        `_any_highlights_source` is never patched, because patching the function under
+        test is what let these clauses go unchecked in the first place."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        panel_path, cache = tools._PANEL_PATH, tools._PANEL_CACHE
+        self.addCleanup(lambda: (setattr(tools, "_PANEL_PATH", panel_path),
+                                 setattr(tools, "_PANEL_CACHE", None)))
+
+        def hook(name, *, panel=True, pgx_ok=True, **kw):
+            paths = build_world(os.path.join(d, name), **kw)
+            tools._PANEL_PATH = (panel_path if panel
+                                 else os.path.join(d, "no-panel.json"))
+            tools._PANEL_CACHE = None
+            with use(paths), mock.patch.object(tools, "_pgx_bundle_loads",
+                                               return_value=pgx_ok):
+                return run(genome_summary()).next
+
+        # SNPedia alone
+        got = hook("snp", prs=None, panel=False, pgx_ok=False)
+        self.assertEqual(got, ["discover()", "discover(lens='good_news')"])
+        # the panel alone — the only source the `fun` offer may rest on
+        got = hook("pan", prs=None, snpedia=False, pgx_ok=False)
+        self.assertEqual(got, ["discover()", "discover(lens='fun')"])
+        # polygenic scores alone
+        got = hook("prs", prs=_PRS_FULL, snpedia=False, panel=False, pgx_ok=False)
+        self.assertEqual(got, ["discover()",
+                               "discover(lens='polygenic_extremes')"])
+        # the CPIC bundle alone: it opens the deck but has no lens of its own
+        got = hook("pgx", prs=None, snpedia=False, panel=False, pgx_ok=True)
+        self.assertEqual(got, ["discover()"])
+        # and nothing at all
+        got = hook("none", prs=None, snpedia=False, panel=False, pgx_ok=False)
+        self.assertEqual(got, [])
+
+    def test_the_hook_list_is_capped_at_three_in_the_documented_order(self):
+        """With every source working there are four offers and `next` holds three, so the
+        last one is dropped — and which one that is depends on the order being the one
+        `_genome_summary` writes. Reordering the clauses changes the response."""
+        with use(self.paths):
+            summary = run(genome_summary())
+            got = summary.next
+        # all four clauses fire in this world — asserted, so the cap is not vacuous
+        self.assertIsNotNone(summary.annotation.snpedia)
+        self.assertGreater(summary.annotation.polygenic_scores_evaluated, 0)
+        self.assertTrue(tools._load_panel().traits)
+        self.assertEqual(got, ["discover()", "discover(lens='fun')",
+                               "discover(lens='good_news')"])
+        self.assertEqual(len(got), 3)
+        self.assertNotIn("discover(lens='polygenic_extremes')", got,
+                         "the fourth offer is the one the cap drops")
+        with use(self.paths):
+            for call in got:
+                lens = (call.split("'")[1] if "'" in call else "highlights")
+                out = run(discover(lens=lens))
+                self.assertIsInstance(out, DiscoverOut, call)
+                self.assertTrue(out.insights, call)
+
+    def test_the_truncation_note_boundary_is_exactly_the_source_limit(self):
+        """D40. `_DECK_SOURCE_LIMIT` items is NOT truncated; one more is. The fixture
+        never reached the limit, so `>=` in place of `>` passed."""
+        n = tools._DECK_SOURCE_LIMIT
+        self.assertEqual(n, 25)
+        for count, expect in ((n - 1, False), (n, False), (n + 1, True)):
+            res = tools._LensResult(
+                insights=[], total_matches=count, withheld_below_evidence=0,
+                notes=[], shortfall_notes=[], unavailable=[], gwas_note=None,
+                withheld_ids=[])
+            with mock.patch.object(tools, "_deck_sources",
+                                   return_value=({"fun": res}, [])):
+                out = self.deck(min_evidence="D", limit=25)
+            note = [x for x in out.notes if "more than" in x]
+            self.assertEqual(bool(note), expect, (count, out.notes))
+            if expect:
+                self.assertIn(f"more than {n} eligible", note[0])
+
+    def test_the_old_lenses_offer_nothing_next(self):
+        """D40. `next` is `[]` on every lens but the two decks — the per-insight `next`
+        carries the follow-ups there. A lens that grew a page-level offer would be a
+        change to the response shape and nothing asserted its absence."""
+        with use(self.paths):
+            for lens in ("surprising", "good_news", "risks", "fun",
+                         "polygenic_extremes"):
+                out = run(discover(lens=lens, min_evidence="D", limit=25))
+                self.assertIsInstance(out, DiscoverOut, lens)
+                self.assertEqual(out.next, [], lens)
+            for lens in ("highlights", "actionable"):
+                out = run(discover(lens=lens, min_evidence="D", limit=25))
+                self.assertIsInstance(out.next, list, lens)
+
+    def test_a_genoset_carries_an_evidence_basis_prefix_of_its_own(self):
+        """D40. The fixture's `gs1` is a genoset, graded by a different branch to a single
+        rsID, and no test asserted which of D5's three prefixes it gets. Measured: the
+        proxy one, because a genoset is graded from the papers its SNPedia page cites and
+        has no claim-level grade of its own. The loop then holds every item on the page to
+        the same contract — a grade with no stated basis is the thing D5 forbids."""
+        with use(self.paths):
+            out = run(discover(lens="good_news", min_evidence="D", limit=25))
+        gs = next((i for i in out.insights if i.id == "gs1"), None)
+        self.assertIsNotNone(gs, [i.id for i in out.insights])
+        self.assertEqual(gs.kind, "genoset")
+        self.assertTrue(gs.evidence.basis.startswith("paper-type proxy: "),
+                        gs.evidence.basis)
+        with use(self.paths):
+            pages = [run(discover(lens=lens, min_evidence="D", limit=25))
+                     for lens in ("good_news", "surprising", "risks", "fun",
+                                  "polygenic_extremes")]
+            pages.append(run(discover(min_evidence="D", limit=25)))
+        seen = set()
+        for page in pages:
+            for i in page.insights:
+                prefix = next((p for p in ("claim-level: ", "paper-type proxy: ",
+                                           "score-level: ")
+                               if i.evidence.basis.startswith(p)), None)
+                self.assertIsNotNone(prefix, (i.id, i.evidence.basis))
+                seen.add(prefix)
+        self.assertEqual(seen, {"claim-level: ", "paper-type proxy: ",
+                                "score-level: "}, "all three must be reachable")
+
+    def test_the_actionable_withheld_note_appears_on_a_short_page(self):
+        """D40. The note is written only when the page is SHORT (`len(page) < limit`),
+        because a full page's withheld items are already implied by `total_matches`. Both
+        sides were untested: measured here, three items are shown and one is withheld at
+        the top bar, so limit 5 gets the note and limit 1 — a full page of the same
+        response — must not."""
+        with use(self.paths):
+            short = run(discover(lens="actionable", min_evidence="A", limit=5))
+            full = run(discover(lens="actionable", min_evidence="A", limit=1))
+        self.assertEqual((len(short.insights), short.withheld_below_evidence), (3, 1))
+        self.assertEqual((len(full.insights), full.withheld_below_evidence), (1, 1))
+        note = "1 more candidate(s) graded below A were withheld"
+        self.assertTrue(any(n.startswith(note) for n in short.notes), short.notes)
+        self.assertFalse([n for n in full.notes if n.startswith(note)], full.notes)
+        self.assertEqual(full.total_matches, short.total_matches)
 
     def test_paging_the_real_deck_is_stable(self):
         full = self.deck(min_evidence="D", limit=25)

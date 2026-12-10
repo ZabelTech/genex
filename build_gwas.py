@@ -143,26 +143,33 @@ def _open_assoc(path):
     return fh, fh.close, None
 
 
-# D28. The cohort label is free text in the catalog: the same cohort is written `UKB`,
-# `UKBB`, `UK Biobank`, `UKBiobank`, `UK_Biobank`, `UKB-PPP`, and inside longer
-# `|`-separated lists such as `UKB;FinnGen`. Matching only the exact tokens `UKB` and
-# `UKBB` counted all the other spellings as independent cohorts, so rule R2 claimed a
-# replication it had not shown. Comparison is case-insensitive and separator-insensitive:
-# every non-alphanumeric character is stripped before the prefix test, so `UK_Biobank`,
-# `UK-Biobank` and `UK Biobank` all normalise to `UKBIOBANK`.
-# `[^A-Za-z0-9]` not `\W`: `_` is a word character, so `\W*` missed `UK_Biobank`.
-_UKB_RE = re.compile(r"^[^A-Za-z0-9]*UK[^A-Za-z0-9]*BIOBANK"
-                     r"|^[^A-Za-z0-9]*UKBB?\b", re.IGNORECASE)
+# D28/D39. The cohort label is free text in the catalog, and the same cohort is written
+# `UKB`, `UKBB`, `UKB2`, `UK-BB`, `UKB_PPP`, `UKBB_EUR`, `UK Biobank`, `UKBiobank`,
+# `UK_Biobank`, `U.K. Biobank`, `the UK Biobank`, and inside longer lists such as
+# `UKB;FinnGen`. Matching only the exact tokens `UKB` and `UKBB` counted every other
+# spelling as an independent cohort, so rule R2 claimed a replication it had not shown.
+#
+# The pattern lets a run of non-alphanumeric characters sit between ANY two letters of the
+# name, and ends the abbreviation on a NON-LETTER rather than on `\b`, which is what
+# `UKB_PPP` (underscore is a word character, so no boundary) and `UKB2` need. It is a
+# `search`, not a `match`, so `the UK Biobank` is found too.
+#
+# Deliberately NOT a match on the separator-stripped string: `UK Blood Donors` collapses to
+# `UKBLOODDONORS`, which starts with `UKB` while being an entirely different cohort, and
+# dropping a genuine replication is as wrong as inventing one. The separator has to survive
+# the comparison for the boundary to mean anything. `UKBEC` and `UKBS` are refused the same
+# way: the letter after `UKB` is not `B`, so the abbreviation branch does not end there.
+_SEP = r"[^A-Za-z0-9]*"
+_UKB_RE = re.compile(
+    rf"\bU{_SEP}K{_SEP}B{_SEP}B?(?![A-Za-z])"      # UKB, UKBB, UK-BB, UKB_PPP, UKB2
+    rf"|\bU{_SEP}K{_SEP}BIOBANK",                  # UK Biobank, U.K. Biobank, UKBiobank
+    re.IGNORECASE)
 
 
 def _is_ukb_cohort(label: str) -> bool:
-    """True when one cohort label names UK Biobank, however it is spelled: `UKB`, `UKBB`,
-    `UK Biobank`, `UKBiobank`, `UK_Biobank`, `ukb`, and sub-cohorts of the same
-    participants (`UKB-PPP`, `UKBiobankWES`).
-
-    Deliberately NOT a match on the separator-stripped string: `UK Blood Donors` collapses
-    to `UKBLOODDONORS`, which starts with `UKB` while being a different cohort. The
-    separator has to survive the comparison for the word boundary to mean anything."""
+    """True when one cohort label names UK Biobank, however it is spelled, including
+    sub-cohorts of the same participants (`UKB-PPP`, `UKBiobankWES`, `UKBB_EUR`). See the
+    comment above for the spellings covered and the ones deliberately refused."""
     return bool(_UKB_RE.search(label))
 
 

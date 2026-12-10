@@ -505,7 +505,14 @@ Implementation notes:
   variant, and VKORC1/warfarin is a level A pair), so the phenotype is always null; both
   decks name that gap in a note and point at `pharmacogenomics(gene=...)`. `discover`
   never opens `clinvar.db` under any lens or parameter (D3), and has no
-  `include_clinical` parameter.
+  `include_clinical` parameter. **No source's text may read as advice about a medicine**
+  (D14/D26/D32): an advice verb beside a dose word OR beside a medicine name, or a dose
+  quantifier beside a dose word, withholds the item -- it is never reworded -- and the
+  count is stated in a note. Medicine names come from the shipped CPIC bundle's own drug
+  names plus a list of INN stems (`codeine` is in no bundle). The check runs inside each
+  source BEFORE it counts and pages (D34), so `total_matches` and the page agree; when it
+  removes the last polygenic item from a `polygenic_extremes` page, `base_rate` goes with
+  it (a tightened `min_evidence` does not drop it -- that case keeps the base rate).
 
 - **genome_summary** — returns **`GenomeSummaryOut`** (no parameters): stored-row counts and
   kinds (`total` is rows, not carried variants; SNV/indel, het/hom, `hom_ref_rows`, Ti/Tv,
