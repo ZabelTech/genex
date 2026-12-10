@@ -229,6 +229,31 @@ _BUILD_HINT = ("build it with `python build_clinvar.py --download --download-gen
 _UNSPECIFIED = frozenset({"not_provided", "not_specified", "not provided",
                           "not specified"})
 _CONDITION_NOT_SPECIFIED = "condition not specified"
+# D26. ClinVar condition names sometimes name a gene other than the record's own, so a
+# gate-closed response printed `BRCA2` (on LINC00373, NALF1, TMEM132E) and `APP` (on a
+# legitimate 2-star SPG11 record) unasked. The gate keys on the record's genes, so the
+# finding is kept and only the name that names the gene is withheld, with its condition
+# ids: `MedGen:CN377758` resolves straight back to "BRCA2-related cancer predisposition".
+_SENSITIVE_WORD_RE = re.compile(
+    r"\b(" + "|".join(sorted(SENSITIVE_GENES, key=len, reverse=True)) + r")\b",
+    re.IGNORECASE)
+_CONDITION_WITHHELD = ("condition name withheld: it names a gene that is shown only with "
+                       "include_sensitive=True")
+
+
+def names_sensitive_gene(text: str | None) -> bool:
+    """True when `text` names a sensitive gene as a whole word (D26). Case-insensitive,
+    but never inside a longer symbol: "NOTBRCA2X" is not a match, "BRCA2-related" is."""
+    return bool(text) and _SENSITIVE_WORD_RE.search(text) is not None
+
+
+def withheld(name: str | None, gate_closed: bool) -> str | None:
+    """A ClinVar condition name as it may be shown (D26). Used at every point where a
+    condition name reaches the output: the conditions list and the inheritance list."""
+    return _CONDITION_WITHHELD if gate_closed and names_sensitive_gene(name) else name
+
+
+
 _REQUIRED_COLUMNS = {
     "meta": ("key", "value"),
     "variants": ("id", "chrom", "pos", "ref", "alt", "variation_id", "allele_id", "rsid",
@@ -693,7 +718,9 @@ class _F:
     gt: str | None
     zygosity: str
     gt_caveats: list
-    call: CallQuality
+    dp: int | None            # raw genome columns; CallQuality is built after the gate
+    gq: int | None
+    filter: str | None
     primary: dict
     cids: list
     also_ids: list
@@ -701,6 +728,7 @@ class _F:
     genes: list = field(default_factory=list)        # [(symbol, gene_id)]
     conditions: list = field(default_factory=list)   # [(name, mondo, medgen)]
     cclass: str = "A"
+    call: CallQuality | None = None   # D27: only for findings that survive the gate
     sensitive: bool = False
     partners: dict = field(default_factory=dict)     # symbol -> [partner _F]
 
@@ -775,13 +803,24 @@ def _matches(gn):
             loc=loc, chrom=row["chrom"], pos=row["pos"], ref=row["ref"], alt=row["alt"],
             rsid=row["c_rsid"] or g_rsid, g_rsid=g_rsid, gt=row["gt"], zygosity=zyg,
             gt_caveats=gcav,
-            call=CallQuality(dp=row["dp"], gq=row["gq"], filter=row["filter"],
-                             low_confidence=_low_confidence(row["dp"], row["gq"],
-                                                            row["filter"])),
+            dp=_as_count(row["dp"]), gq=_as_count(row["gq"]), filter=row["filter"],
             primary=row, cids=[x[0]["cid"] for x in recs],
             also_ids=sorted(x[0]["variation_id"] for x in recs[1:]),
             stars=row["stars"]))
     return out, {loc: cids for loc, cids in nocall.items() if loc not in groups}
+
+
+def _as_count(v):
+    """A dp/gq value from the genome row, or None when it is not a count (D27). A
+    malformed value must not raise where a well-formed row answers."""
+    return v if type(v) is int else None
+
+
+def _fill_call(f: _F) -> None:
+    """D27: CallQuality is built only for findings that survive the sensitive gate, so no
+    row behind the gate can decide whether the tool answers or errors."""
+    f.call = CallQuality(dp=f.dp, gq=f.gq, filter=f.filter,
+                         low_confidence=_low_confidence(f.dp, f.gq, f.filter))
 
 
 def _gene_rows(gn, cids):
@@ -844,6 +883,27 @@ def _partners(found, pairable):
                 f.partners[sym] = ps
 
 
+def _condition(name, mondo, medgen, gate_closed) -> ClinicalCondition:
+    """D24 placeholder naming, then D26 withholding. A withheld name drops its condition
+    ids with it: MONDO:0700269 / MedGen:CN377758 name the gene the gate hides."""
+    if gate_closed and names_sensitive_gene(name):
+        return ClinicalCondition(name=_CONDITION_WITHHELD, mondo=None, medgen=None)
+    return ClinicalCondition(
+        name=_CONDITION_NOT_SPECIFIED if name in _UNSPECIFIED else name,
+        mondo=mondo, medgen=medgen)
+
+
+def _inheritance(inh, gate_closed) -> list:
+    """The inheritance list with condition names withheld (D26); withholding can make two
+    entries equal, so they are deduplicated again, in order."""
+    out = []
+    for e in inh:
+        e = {**e, "condition": withheld(e["condition"], gate_closed)}
+        if e not in out:
+            out.append(e)
+    return [InheritanceEntry(**e) for e in out]
+
+
 def _sort_key(f: ClinicalFinding):
     return (not f.acmg_reportable, -f.stars,
             0 if f.zygosity in _D_CLASS else 1,
@@ -860,7 +920,7 @@ def _finding_next(f: _F) -> list[str]:
     return [f"query_variant(chrom='{f.chrom}', pos={f.pos})"]
 
 
-def _render(f: _F, M, G, inh, conflicts, acmg, min_stars) -> ClinicalFinding:
+def _render(f: _F, M, G, inh, conflicts, acmg, min_stars, gate_closed) -> ClinicalFinding:
     p = f.primary
     cons = set((p["consequence"] or "").split(",")) - {""}
     partners = list({id(g): g for ps in f.partners.values() for g in ps}.values())
@@ -914,9 +974,8 @@ def _render(f: _F, M, G, inh, conflicts, acmg, min_stars) -> ClinicalFinding:
     return ClinicalFinding(
         id=f"clinvar:{vid}", chrom=f.chrom, pos=f.pos, ref=f.ref, alt=f.alt, rsid=f.rsid,
         genes=genes,
-        conditions=[ClinicalCondition(
-            name=_CONDITION_NOT_SPECIFIED if name in _UNSPECIFIED else name,
-            mondo=mondo, medgen=medgen) for name, mondo, medgen in f.conditions],
+        conditions=[_condition(name, mondo, medgen, gate_closed)
+                    for name, mondo, medgen in f.conditions],
         significance=SIGNIFICANCE[p["sig_class"]], low_penetrance=bool(p["low_penetrance"]),
         other_terms=[t for t in (p["other_terms"] or "").split("|") if t],
         stars=f.stars, review_status=p["review_status"],
@@ -926,7 +985,7 @@ def _render(f: _F, M, G, inh, conflicts, acmg, min_stars) -> ClinicalFinding:
         clinvar=ClinVarRef(variation_id=vid, allele_id=p["allele_id"],
                            url=f"https://www.ncbi.nlm.nih.gov/clinvar/variation/{vid}/",
                            also_variation_ids=f.also_ids),
-        inheritance=[InheritanceEntry(**e) for e in inh],
+        inheritance=_inheritance(inh, gate_closed),
         interpretation=token, interpretation_text=INTERPRETATION_TEXT[token],
         acmg_reportable=any(g.acmg_rule_met is True for g in genes),
         same_gene_partners=sorted({g.primary["variation_id"] for g in partners}),
@@ -986,6 +1045,8 @@ def _clinical_variants(min_stars=2, gene=None, acmg_only=False, include_sensitiv
             f.cclass = chrom_class(f.chrom, f.pos)
         # D19: with the gate closed, hidden sensitive findings take no further part.
         visible = [f for f in found if not (gate_closed and f.sensitive)]
+        for f in visible:
+            _fill_call(f)           # D27: never for a finding behind the gate
         sex = None
         if any(f.cclass == "X" for f in visible):
             try:
@@ -1023,7 +1084,7 @@ def _clinical_variants(min_stars=2, gene=None, acmg_only=False, include_sensitiv
     for f in shown:
         M, G, inh, conflicts = compute_modes(
             [s for s, _ in f.genes], [(n, m) for n, m, _ in f.conditions], gencc, acmg)
-        findings.append(_render(f, M, G, inh, conflicts, acmg, min_stars))
+        findings.append(_render(f, M, G, inh, conflicts, acmg, min_stars, gate_closed))
     findings.sort(key=_sort_key)
     total = len(findings)
     page = findings[offset:offset + limit]

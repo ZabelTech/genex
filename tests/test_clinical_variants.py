@@ -1390,6 +1390,8 @@ class MainWorldTests(_World):
 REVIEW_STATUS_PLAIN_1 = "a single submitter, using published criteria"
 D18_SENTENCE = ("Findings in genes that carry a second opt-in are neither shown nor counted "
                 "in a filtered query; {call} shows them.")
+D26_PHRASE = ("condition name withheld: it names a gene that is shown only with "
+              "include_sensitive=True")
 D21_NOTE = ("The ClinVar condition for this variant is recessive, while the ACMG entry for "
             "this gene is for a dominant condition, so ACMG reportability is not determined "
             "here.")
@@ -1880,12 +1882,16 @@ class ReviewFixTests(_World):
                    ("chr12", 40700000, None, "G", "A", "0/1"),
                    ("chr1", 155205000, None, "G", "A", "0/1"),
                    ("chr13", 32900000, None, "C", "T", "./.")]
-    VISIBLE = [rec(17, 41300000, 9001, "G", "A", gene="LOC126862571:126862571"),
+    VISIBLE = [rec(13, 88876130, 3778958, "AAAT", "A", gene="LINC00373:106480429",
+                   stars=1, cond="BRCA2-related_cancer_predisposition",
+                   disdb="MONDO:MONDO:0700269,MedGen:CN377758"),
+               rec(17, 41300000, 9001, "G", "A", gene="LOC126862571:126862571"),
                rec(21, 33100000, 9002, "G", "A", gene="SOD1-DT:105372790", stars=1),
                rec(1, 155300000, 9003, "G", "A", gene="LOC106627981:106627981", stars=3),
                rec(5, 112175000, 9004, "C", "T", gene="APC:324", mc="SO:0001587|nonsense"),
                rec(6, 26093141, 9005, "G", "A", gene="HFE:3077", stars=1, **_dz("0021001"))]
-    VISIBLE_ROWS = [("chr17", 41300000, None, "G", "A", "0/1"),
+    VISIBLE_ROWS = [("chr13", 88876130, None, "AAAT", "A", "0/1"),
+                    ("chr17", 41300000, None, "G", "A", "0/1"),
                     ("chr21", 33100000, None, "G", "A", "0/1"),
                     ("chr1", 155300000, None, "G", "A", "1/1"),
                     ("chr5", 112175000, None, "C", "T", "0/1"),
@@ -1912,7 +1918,8 @@ class ReviewFixTests(_World):
         with_hidden, without = self._d18_worlds()
         filters = [{"gene": "LOC126862571"}, {"gene": "loc126862571"},
                    {"gene": "SOD1-DT"}, {"gene": "LOC106627981"}, {"acmg_only": True},
-                   {"gene": "LOC126862571", "acmg_only": True}, {"gene": "APC"}]
+                   {"gene": "LOC126862571", "acmg_only": True}, {"gene": "APC"},
+                   {"gene": "LINC00373"}]      # D26: a withheld condition name
         paging = [{}, {"limit": 1}, {"limit": 1, "offset": 1}, {"offset": 5}]
         for f, stars, pg in itertools.product(filters, (1, 2, 3, 4), paging):
             kw = dict(f, min_stars=stars, **pg)
@@ -2117,6 +2124,174 @@ class ReviewFixTests(_World):
             with mock.patch.object(clinical, target,
                                    side_effect=sqlite3.DatabaseError("malformed")):
                 assert_unknown(call(self.W), target)
+
+
+class SensitiveConditionNameTests(_World):
+    """D26: the gate keys on the record's own genes, so a condition name that names a
+    sensitive gene used to print it unasked."""
+
+    # modelled on the real records named in the review (release 2026-12-08):
+    # VCV 3778958 LINC00373, 3778949 / 3778959 NALF1, 3778953 TMEM132E all carry
+    # "BRCA2-related cancer predisposition" at 1 star; VCV 1112 is a legitimate 2-star
+    # SPG11 record one of whose eight conditions is "Cerebral amyloid angiopathy,
+    # APP-related".
+    BRCA2_COND = dict(cond="BRCA2-related_cancer_predisposition",
+                      disdb="MONDO:MONDO:0700269,MedGen:CN377758")
+    RECORDS = [
+        rec(13, 88876130, 3778958, "AAAT", "A", gene="LINC00373:106480429", stars=1,
+            **BRCA2_COND),
+        rec(13, 108121479, 3778949, "ACT", "A", gene="NALF1:84657", stars=1, **BRCA2_COND),
+        rec(17, 32930563, 3778953, "C", "CTT", gene="TMEM132E:124842", stars=1,
+            **BRCA2_COND),
+        rec(15, 44949427, 1112, "CAT", "C", gene="SPG11:80208",
+            cond="Hereditary_spastic_paraplegia_11|Cerebral_amyloid_angiopathy,_APP-related"
+                 "|SPG11-related_disorder",
+            disdb="MONDO:MONDO:0011445,MedGen:C1858479|MONDO:MONDO:0011583,"
+                  "MedGen:C2751536|."),
+        rec(2, 500000, 3778960, "G", "A", gene="NOTAGENE:1", stars=1,
+            cond="NOTBRCA2X_syndrome|FUSION_of_vertebrae", disdb=".|."),
+    ]
+    ROWS = [("chr13", 88876130, None, "AAAT", "A", "0/1"),
+            ("chr13", 108121479, None, "ACT", "A", "0/1"),
+            ("chr17", 32930563, None, "C", "CTT", "0/1"),
+            ("chr15", 44949427, None, "CAT", "C", "0/1"),
+            ("chr2", 500000, None, "G", "A", "0/1")]
+    GENCC = [_ar("SPG11", "MONDO:0011445")]
+
+    _w = None
+
+    def w(self):
+        if SensitiveConditionNameTests._w is None:
+            SensitiveConditionNameTests._w = self.world(self.ROWS, self.RECORDS,
+                                                        self.GENCC, "d26")
+        return SensitiveConditionNameTests._w
+
+    def test_whole_word_matching_only(self):
+        """Why: D26 withholds a name that names the gene, not every name that happens to
+        contain the letters; withholding "NOTBRCA2X" would hide an unrelated condition,
+        and missing "brca2-related" would print the gene."""
+        for text in ("BRCA2-related cancer predisposition", "brca2-related cancer",
+                     "Cerebral amyloid angiopathy, APP-related", "GBA1-related disorder",
+                     "Gaucher disease (GBA)", "SOD1-related disorder",
+                     "Breast cancer, BRCA1"):
+            self.assertTrue(clinical.names_sensitive_gene(text), text)
+        for text in ("NOTBRCA2X syndrome", "FUSION of vertebrae", "GBA12-related",
+                     "Familial cancer of breast", "APPENDICITIS", "XGRN", "", None):
+            self.assertFalse(clinical.names_sensitive_gene(text), text)
+
+    def test_each_record_kind_withholds_only_the_offending_name(self):
+        """Why: the repro. With the gate closed these five records printed BRCA2 and APP
+        unasked; the finding, its gene, its other conditions and its reading must stay."""
+        out = call(self.w(), min_stars=1, limit=25)
+        self.assertEqual(len(out.findings), 5)
+        self.assertEqual(out.held_back.sensitive_genes, 0)
+        for sym in ("LINC00373", "NALF1", "TMEM132E"):
+            f = one(out, sym)
+            self.assertEqual([c.model_dump() for c in f.conditions],
+                             [{"name": D26_PHRASE, "mondo": None, "medgen": None}], sym)
+            self.assertEqual(f.genes[0].symbol, sym)
+            self.assertEqual(f.interpretation, "inheritance_not_determined", sym)
+        spg11 = one(out, "SPG11")        # a legitimate 2-star finding, kept in full
+        self.assertEqual([c.name for c in spg11.conditions],
+                         ["Hereditary spastic paraplegia 11", D26_PHRASE,
+                          "SPG11-related disorder"])
+        self.assertEqual(spg11.conditions[0].medgen, "MedGen:C1858479")
+        self.assertEqual(spg11.interpretation, "carrier")
+        # the inheritance list is the second place a condition name reaches the output
+        self.assertIn(D26_PHRASE, [e.condition for e in spg11.inheritance])
+        self.assertIn("Hereditary spastic paraplegia 11",
+                      [e.condition for e in spg11.inheritance])
+        self.assertEqual([c.name for c in one(out, "NOTAGENE").conditions],
+                         ["NOTBRCA2X syndrome", "FUSION of vertebrae"])
+        self.assertIsNone(_SENS_RE.search(out.model_dump_json()))
+
+    def test_nothing_is_withheld_with_the_gate_open(self):
+        """Why: the opt-in is what the withholding waits for; once given, the person sees
+        the real names and ids."""
+        out = call(self.w(), min_stars=1, limit=25, include_sensitive=True)
+        names = [c.name for f in out.findings for c in f.conditions]
+        self.assertNotIn(D26_PHRASE, names)
+        self.assertIn("BRCA2-related cancer predisposition", names)
+        self.assertIn("Cerebral amyloid angiopathy, APP-related", names)
+        f = one(out, "LINC00373")
+        self.assertEqual((f.conditions[0].mondo, f.conditions[0].medgen),
+                         ("MONDO:0700269", "MedGen:CN377758"))
+        spg11 = one(out, "SPG11")
+        self.assertEqual([c.name for c in spg11.conditions][1],
+                         "Cerebral amyloid angiopathy, APP-related")
+        self.assertIn("Cerebral amyloid angiopathy, APP-related",
+                      [e.condition for e in spg11.inheritance])
+        self.assertNotIn(D26_PHRASE, [e.condition for e in spg11.inheritance])
+
+    def test_withholding_keeps_the_pair_identical(self):
+        """Why: D18/D26 together. The replacement depends only on the record, so a world
+        with a hidden BRCA1 finding must still answer a filtered query byte for byte as
+        the world without one."""
+        hidden = rec(17, 41245000, 55102, "C", "T", gene="BRCA1:672", **_dz("0011450"))
+        row = ("chr17", 41245000, None, "C", "T", "0/1")
+        a = self.world(self.ROWS + [row], self.RECORDS + [hidden], self.GENCC, "d26a")
+        b = self.world(self.ROWS, self.RECORDS + [hidden], self.GENCC, "d26b")
+        for kw in ({"gene": "LINC00373", "min_stars": 1}, {"gene": "SPG11"},
+                   {"acmg_only": True}, {"gene": "NALF1", "min_stars": 1, "limit": 1}):
+            x, y = call(a, **kw), call(b, **kw)
+            self.assertEqual(x.model_dump_json(), y.model_dump_json(), kw)
+            self.assertIsNone(_SENS_RE.search(x.model_dump_json()), kw)
+        self.assertEqual(call(a, min_stars=1).held_back.sensitive_genes, 1)
+
+    def test_malformed_hidden_row_does_not_change_the_error_path(self):
+        """Why: D27. A BRCA1 row with dp 12.5 or 'abc' made clinical_variants(gene='HFE')
+        raise where the pair without it answered: the presence of a hidden finding must
+        not be visible through an error either."""
+        hfe = rec(6, 26093141, 9, "G", "A", gene="HFE:3077", **_dz("0021001"))
+        hfe_row = ("chr6", 26093141, None, "G", "A", "1/1", 30, 50)
+        brca = rec(17, 41245000, 55102, "C", "T", gene="BRCA1:672", **_dz("0011450"))
+        recs = [hfe, brca]
+        gencc = self.GENCC + [_ar("HFE", "MONDO:0021001")]
+        clean = self.world([hfe_row], recs, gencc, "d27_none")
+        for i, dp in enumerate((12.5, "abc")):
+            bad = self.world([hfe_row, ("chr17", 41245000, None, "C", "T", "0/1", dp, 50)],
+                             recs, gencc, f"d27_{i}")
+            for kw in ({"gene": "HFE"}, {"acmg_only": True}, {}):
+                out = call(bad, **kw)
+                self.assertIsInstance(out, clinical.ClinicalVariantsOut, (dp, kw))
+                if kw:
+                    self.assertEqual(out.model_dump_json(),
+                                     call(clean, **kw).model_dump_json(), (dp, kw))
+            opened = call(bad, include_sensitive=True)
+            f = next(x for x in opened.findings if x.clinvar.variation_id == 55102)
+            self.assertIsNone(f.call.dp, dp)          # coerced to unknown, not an error
+            self.assertEqual(f.call.gq, 50)
+            self.assertFalse(f.call.low_confidence)
+        # the same coercion on a visible row, and through the registered tool
+        w = self.world([("chr6", 26093141, None, "G", "A", "1/1", "abc", None)], recs,
+                       gencc, "d27_vis")
+        with use(w):
+            structured = run(mcp.call_tool("clinical_variants", {"gene": "HFE"}))[1]
+        self.assertEqual(structured["result"]["findings"][0]["call"],
+                         {"dp": None, "gq": None, "filter": "PASS",
+                          "low_confidence": False})
+
+    def test_no_call_quality_is_built_for_a_row_behind_the_gate(self):
+        """Why: D27's other half. Coercion fixes today's malformed values, but any future
+        field that a row can break must not be read at all for a hidden finding, so no
+        row behind the gate can decide whether the tool answers."""
+        hfe = rec(6, 26093141, 9, "G", "A", gene="HFE:3077", **_dz("0021001"))
+        brca = rec(17, 41245000, 55102, "C", "T", gene="BRCA1:672", **_dz("0011450"))
+        w = self.world([("chr6", 26093141, None, "G", "A", "1/1"),
+                        ("chr17", 41245000, None, "C", "T", "0/1")], [hfe, brca],
+                       [_ar("HFE", "MONDO:0021001")], "d27_spy")
+        built, real = [], clinical.CallQuality
+
+        def spy(**kw):
+            built.append(kw)
+            return real(**kw)
+        with mock.patch.object(clinical, "CallQuality", spy):
+            out = call(w)
+            self.assertEqual(out.held_back.sensitive_genes, 1)
+            self.assertEqual(len(built), 1)        # the HFE finding only
+            built.clear()
+            call(w, include_sensitive=True)
+            self.assertEqual(len(built), 2)
 
 
 class GenccRealTitleTests(_Tmp):

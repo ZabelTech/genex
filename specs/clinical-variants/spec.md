@@ -544,7 +544,9 @@ one held-back bucket:
    not a new gene. The response never names the genes or conditions hidden; a test
    scans the serialised response for every symbol in the set when the gate is closed and
    hidden findings exist and finds none (the caller's own `gene=` argument echoed in the
-   `filters` object is the only permitted mention).
+   `filters` object is the only permitted mention). The scan holds for a response with
+   no hidden finding too, because a *visible* finding's condition name can name a
+   sensitive gene (D26).
 3. **Stars gate (D1).** Findings with `stars < min_stars` are removed and counted in
    `held_back.below_min_stars`, with the exact call that shows them (see item 4).
 4. `held_back` also carries `below_min_stars_call` and `sensitive_genes_call`, present
@@ -753,6 +755,33 @@ Usage logging comes with `tool_guard`. No genome data is logged by the tool beyo
 - **Unknown build.** `meta.schema_version` must be `1` and the required columns present;
   a `sqlite3.DatabaseError` while reading the catalog becomes the same "unreadable or
   from an unknown build" error.
+- **D26, a condition name that names a sensitive gene.** The gate keys on the record's
+  own genes, so a condition name could print a sensitive gene the person never opted in
+  to (in release 2026-12-08: "BRCA2-related cancer predisposition" on LINC00373, NALF1
+  and TMEM132E at 1 star, and "Cerebral amyloid angiopathy, APP-related" on a legitimate
+  2-star SPG11 record, which a default call therefore printed). With
+  `include_sensitive=False`, any condition name containing a sensitive gene symbol as a
+  whole word (case-insensitive; never inside a longer symbol, so `NOTBRCA2X` and `GBA12`
+  do not match while `BRCA2-related` and `Gaucher disease (GBA)` do) is replaced by:
+  "condition name withheld: it names a gene that is shown only with
+  include_sensitive=True". The finding, its gene, its other conditions and its
+  interpretation are unchanged, and the hidden count stays as it was (no finding is held
+  back by this rule). The withheld name loses its `mondo` and `medgen` too, because
+  `MONDO:0700269` / `MedGen:CN377758` resolve straight back to the name. This applies at
+  every point where a condition name reaches the output: `findings[].conditions[].name`
+  and `findings[].inheritance[].condition` (notes, `next` and the truncation text are
+  built only from fixed texts and the caller's own arguments, and a test scans the whole
+  serialised response). With the gate open nothing is withheld. The whole finding is not
+  hidden, and no phenotype id or variation id is excluded in the builder: both would
+  hide legitimate findings in other genes (SPG11 here, and GPSM2, PMS2 and STK11 for the
+  same phenotype id). Two 1-star records that name only the phenotype and no symbol
+  (VCV 3779443 on no gene and VCV 3779448 on TMEM132E, both with a
+  breast-ovarian-cancer phenotype id) are accepted as 1-star noise: they are below the
+  default star level, and no release-specific exclusion list is pinned.
+- **D27, call quality and the error path.** `CallQuality` is built only for findings that
+  survive the sensitive gate, and a `dp`/`gq` value that is not an integer is read as
+  unknown. A malformed row behind the gate (for example `dp = 12.5` or `'abc'`) therefore
+  cannot make the tool raise where the same call without that row answers.
 - **D25, caveat sentences** (pinned as literals, in output order):
   - `low_confidence_call`: "The call has weak support (low read depth, low genotype
     quality or a failed filter); confirm it before anything else."
