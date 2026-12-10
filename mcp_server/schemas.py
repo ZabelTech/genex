@@ -475,18 +475,42 @@ class Rarity(BaseModel):
     phrase: str                      # deterministic rarity phrase
 
 
+class GwasStatement(BaseModel):
+    """One replicated GWAS Catalog association for an rsID a SNPedia insight is about
+    (claim-evidence spec §1-§2). It is a SEPARATE statement beside the insight's own
+    grade: `grade` is always "B" and says nothing about the SNPedia summary it sits
+    next to. The mirror stores only pairs with >= 2 distinct publications at p < 5e-8,
+    at least one of them not a UK-Biobank-only report; "distinct publications" counts
+    reports, not independent samples (consortium re-analyses share cohorts). The
+    reported risk allele and the direction of effect are deliberately not used, so this
+    never says which of the person's alleles raises anything."""
+    trait: str                  # EFO/MONDO label from the mirror
+    efo_id: str                 # bare ontology id, e.g. MONDO_0005148
+    publications: int           # distinct PMIDs at p < 5e-8 (>= 2)
+    best_p: str                 # the P-VALUE text of the most significant row, e.g. "7E-45"
+    grade: str                  # always "B" — a replicated association, never A
+    basis: str                  # begins "claim-level: GWAS Catalog ..."
+    release: str                # YYYY-MM-DD of the catalog release the mirror was built from
+
+
 class Evidence(BaseModel):
     grade: str | None                # "A".."D"; null only when tier data is unavailable
     basis: str                       # exactly what the grade rests on
     pmids: list[str] = []            # non-retracted cited PMIDs present in the local corpus;
                                      # lens "fun": curated PMIDs kept whether or not in the corpus,
                                      # only corpus-marked-retracted ones removed
+    # Replicated GWAS Catalog associations for this insight's rsID (SNPedia genotype
+    # insights only; empty for genosets, curated panel entries, polygenic scores,
+    # pharmacogene insights, and whenever data/gwas.db is not built). Each is its own
+    # claim-level statement and never changes `grade`, `basis`, `why` or the ranking.
+    associations: list[GwasStatement] = []
 
 
 class Insight(BaseModel):
-    id: str                          # rsid | gsNNN | PGS score id
+    id: str                          # rsid | gsNNN | PGS score id | gene symbol
     kind: str                        # "genotype" | "genoset" | "polygenic_score" | "trait"
-    source: str                      # "snpedia" | "pgs_catalog" | "curated_panel"
+                                     # | "pharmacogene"
+    source: str                      # "snpedia" | "pgs_catalog" | "curated_panel" | "cpic"
     title: str
     why: str                         # deterministic one-liner: why this surfaced
     gene: str | None = None
@@ -497,6 +521,35 @@ class Insight(BaseModel):
     raw_score: float | None = None   # PRS
     rarity: Rarity | None = None
     evidence: Evidence
+    # Whether a source this server reads defines something to do about the item
+    # (claim-evidence spec §4.1). Required, so no construction site can forget it.
+    #   "discuss_with_clinician" — a pharmacogene insight: CPIC has prescribing guidance
+    #     for a listed drug. It is a reason to raise the gene with a prescriber or
+    #     pharmacist, never an instruction to change a medicine.
+    #   "lifestyle" — one of the three curated panel entries whose outcome is about a
+    #     daily choice (lactase persistence, the two alcohol-flush variants).
+    #   "none" — NO SOURCE-BACKED ACTION, which is not the same as "nothing can be done":
+    #     SNPedia, the PGS Catalog and the GWAS Catalog carry no action data at all, so a
+    #     real lifestyle lever (say an HFE or MTHFR claim) also reads as "none" here.
+    actionability: str
+    # How heavy the item is, so a caller can keep a light deck light (spec §4.2). One of
+    # "light" (a curated panel or lineage item), "health" (the default), "serious" (an
+    # ACMG SF or other high-stakes gene, rs429358, or a keyword in the title, the SNPedia
+    # summary or an attached GWAS trait). Required.
+    #
+    # It is a gene-list-and-keyword guess and MISCLASSIFIES in three known ways:
+    #   - false positives: a protective or neutral finding that merely mentions "cancer"
+    #     is `serious`;
+    #   - false negatives: a condition phrased without a listed keyword or gene
+    #     ("neurodegenerative", "BRCA-related" with no gene field) stays `health`;
+    #   - a SNPedia insight whose attached GWAS statement names a keyword trait is
+    #     `serious` even when the SNPedia sentence is not about that trait (a pigmentation
+    #     variant whose GWAS traits include a carcinoma). This is deliberate and
+    #     conservative: the item is only held back from the `highlights` deck, and the
+    #     count of held-back items is reported.
+    # Because the GWAS trait text exists only once data/gwas.db is built, the same insight
+    # can be `health` without the mirror and `serious` with it.
+    sensitivity: str
     call: CallQuality | None = None  # null for genoset and PRS (not assessed)
     caveats: list[str] = []
     clump_size: int = 1
@@ -528,3 +581,8 @@ class DiscoverOut(Capped):
     insights: list[Insight]
     base_rate: BaseRate | None = None
     notes: list[str] = []            # degradations and shortfall explanations (Rule 11)
+    # Follow-up calls for the response as a whole (not the per-insight `next`):
+    # lens 'highlights' points at discover(lens='risks') when serious items were held
+    # back; lens 'actionable' always points at clinical_variants(). Not the LIST_FIELD,
+    # so capping never sheds it.
+    next: list[str] = []

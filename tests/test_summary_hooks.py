@@ -506,8 +506,12 @@ class DegradationTests(unittest.TestCase):
         self.assertIn("ancestry inference is not available: no ancestry frequency table "
                       "on this server", out.notes)
         # The fun lens needs only the curated panel and the genome, so it is still
-        # offered without SNPedia; the SNPedia lenses are not.
-        self.assertEqual(out.next, ["discover(lens='fun')",
+        # offered without SNPedia; the SNPedia lenses are not. And `discover()` itself is
+        # offered because the DEFAULT lens is a blend: the panel, the polygenic scores or
+        # the CPIC bundle working is enough for it to return something (D10). Before
+        # claim-evidence it was gated on SNPedia alone, which would now hide a working
+        # deck behind one absent source.
+        self.assertEqual(out.next, ["discover()", "discover(lens='fun')",
                                     "discover(lens='polygenic_extremes')"])
         with use(paths):
             for s in out.next:
@@ -831,6 +835,7 @@ class _LitCase(unittest.TestCase):
         os.environ.update({"GENOME_DB": self.paths["genome"],
                            "SNPEDIA_DB": self.paths["snpedia"],
                            "PUBMED_DB": self.paths["pubmed"], "PRS_DB": self.paths["prs"],
+                           "GWAS_DB": self.paths["gwas"],
                            "FULLTEXT_MANIFEST": self.paths["manifest"]})
 
     def fts(self):
@@ -924,8 +929,10 @@ class NextHookTests(_LitCase):
 
     def test_infer_ancestry_gating_is_per_string(self):
         out = run(infer_ancestry())
+        # the rarity hook names the lens that still foregrounds rarity: the default
+        # lens is now `highlights`, which does not (claim-evidence spec §11)
         self.assertEqual(out.next, ["query_findings(population='EUR')",
-                                    "discover(population='EUR')",
+                                    "discover(lens='surprising', population='EUR')",
                                     "polygenic_scores(population='EUR')"])
         with closing(sqlite3.connect(self.paths["snpedia"])) as c:
             attrs = c.execute("SELECT * FROM genotype_attrs").fetchall()
@@ -956,7 +963,7 @@ class NextHookTests(_LitCase):
             try:
                 self.assertEqual(run(infer_ancestry()).next,
                                  ["query_findings(population='EUR')",
-                                  "discover(population='EUR')"], sig)
+                                  "discover(lens='surprising', population='EUR')"], sig)
             finally:
                 with closing(sqlite3.connect(self.paths["genome"])) as c:
                     if sig == "missing table":

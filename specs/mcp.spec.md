@@ -182,6 +182,7 @@ field is `null` and a `notes` line says so ([[api-upgrades]]).
 | `pubmed_db` | `PUBMED_DB` | `data/pubmed.sqlite` | metadata + abstracts — backs the local `search_literature` (§8) |
 | `prs` | `PRS_DB` | `data/prs.db` (built by `build_prs_models.py` + `build_prs_distributions.py`) | PGS Catalog weights + topics + 1000G reference distributions — backs `polygenic_scores` ([[prs-scoring]]) |
 | `prs_performance` | `PRS_PERF_DB` | `data/prs_performance.db` (built by `build_prs_performance.py` from the PGS Catalog bulk metadata CSVs) | one row per published evaluation (ancestry, sample size, headline metric, external-or-not); optional, read-only — backs `RiskFactor.validation` and the validation part of the polygenic grade |
+| `gwas` | `GWAS_DB` | `data/gwas.db` (built by `build_gwas.py` from the GWAS Catalog associations + studies + EFO map) | replicated (rsID, EFO) pairs only — rule R2: ≥2 distinct PMIDs at p<5e-8 with ≥1 not UK Biobank; optional, read-only — backs `Evidence.associations` on `discover`'s SNPedia genotype insights ([[claim-evidence]]). **`clinvar.db` is deliberately NOT a `discover` source** (claim-evidence D3): ClinVar-derived content reaches the person only through `clinical_variants` |
 | `reports` | `REPORTS_DIR` | absent | out of scope (§17) |
 
 Connections: `?mode=ro` URI, `check_same_thread=False`, `row_factory=sqlite3.Row`,
@@ -327,7 +328,7 @@ caching/throttle/`httpx` scaffolding is still built so they drop in later.
 | 2 | `query_findings` | `result.sqlite` × `snpedia.db` | none | live match + attribute extract (§7.2); also the by-id SNPedia page retrieval (was `search_snpedia`) |
 | 3 | `search_literature` | `data/pubmed.sqlite` | none | local — our downloaded PubMed metadata |
 | 4 | `polygenic_scores` | `result.sqlite` × `data/prs.db` | none | ranked PGS Catalog risk factors over the genome ([[prs-scoring]]); topic filter validated against `genome://prs/topics` |
-| 5 | `discover` | `result.sqlite` × `snpedia.db` × `pubmed.sqlite` × `prs.db` | none | ranked, deterministic "insights" in one envelope across four lenses (insight-discover spec) |
+| 5 | `discover` | `result.sqlite` × `snpedia.db` × `pubmed.sqlite` × `prs.db` × `gwas.db` × `pgx_panel.json` (never `clinvar.db`) | none | ranked, deterministic "insights" in one envelope across seven lenses (insight-discover spec; [[claim-evidence]]) |
 | 6 | `genome_summary` | `result.sqlite` × `snpedia.db` × `pubmed.sqlite` × `prs.db` | stored stats in `meta` | opening overview of the genome with `next` calls (summary-hooks spec) |
 | 7 | `list_vocabulary` | `data/prs.db` / `data/pubmed.sqlite` | none | the polygenic topics and MeSH descriptors the resources `genome://prs/topics` / `genome://mesh` expose, searchable and paged, for clients that cannot read resources ([[api-upgrades]]) |
 | 8 | `clinical_variants` | `result.sqlite` × `data/clinvar.db` | none | local — ClinVar pathogenic / likely pathogenic variants carried, with ACMG SF v3.3 status (specs/clinical-variants) |
@@ -435,9 +436,10 @@ Implementation notes:
   (total/stable).
 
 - **discover** — returns **`DiscoverOut`** (`insights: list[Insight]`, ranked by the
-  server; `lens` ∈ `surprising` | `good_news` | `risks` | `polygenic_extremes` | `fun`;
-  default 5, max 25, paged by `limit`/`offset`). One shared **`Insight`** envelope for
-  SNPedia genotypes, genosets and PGS scores: `title`, `why`, ancestry **`rarity`**
+  server; `lens` ∈ `highlights` (**default**) | `actionable` | `surprising` | `good_news`
+  | `risks` | `polygenic_extremes` | `fun`; default `limit` 8 for `highlights`, 5
+  otherwise, max 25, paged by `limit`/`offset`). One shared **`Insight`** envelope for
+  SNPedia genotypes, genosets, PGS scores and pharmacogenes: `title`, `why`, ancestry **`rarity`**
   (HapMap `pop_freq`, population inferred when omitted), **`evidence`** (an A-D grade
   that is a **publication-type proxy**, with an exact `basis` string and the non-retracted
   in-corpus `pmids`), **`call`** quality (`dp`/`gq`/`filter`, `low_confidence`), `caveats`,
@@ -457,13 +459,51 @@ Implementation notes:
   `polygenic_extremes`, which fails loud. Built on `_carried_genotypes` (extracted from
   `_query_findings`); local data only.
 
+  **Claim-evidence ([[claim-evidence]]).** `evidence.basis` now begins with the evidence
+  LEVEL instead of carrying a separate field: `claim-level: ` (the grade is the claim's
+  own — curated panel, CPIC, a GWAS statement), `paper-type proxy: ` (the A-D proxy built
+  from cited publication types — SNPedia genotypes and genosets) or `score-level: ` (PGS
+  Catalog score metadata). Every `Insight` also carries two required fields.
+  **`actionability`** ∈ `none` | `lifestyle` | `discuss_with_clinician`: `none` means
+  *this server reads no source that defines an action*, not that nothing can be done.
+  **`sensitivity`** ∈ `light` | `health` | `serious` drives what the default deck shows
+  unasked; it is a KEYWORD GUESS over the title, summary and GWAS traits plus two gene
+  lists (ACMG SF v3.3 and a fixed list), so it misclassifies in three ways: false
+  positives (a light item whose title happens to contain "cancer"), false negatives (a
+  serious item whose wording avoids every keyword — the list is whole-word, so
+  "cancerous" does not match), and a *change over time*: building `data/gwas.db` can flip
+  a SNPedia insight from `health` to `serious`, because a catalog trait keyword counts.
+  An `Insight` from a SNPedia genotype may carry up to three **`evidence.associations`**
+  (`GwasStatement`: EFO trait, `efo_id`, distinct `publications`, `best_p`, always grade
+  **`B`**, `basis`, catalog `release`) — a SEPARATE statement beside the SNPedia claim
+  that never changes its grade, `basis` or `why`, and says nothing about which allele the
+  person carries. Two new lenses: **`highlights`** (the default) round-robins at most 25
+  items each from `fun`, `surprising`, `pharmacogenomics`, `good_news` and
+  `polygenic_extremes`, holds back every `serious` item, counts the distinct ids held
+  back that are not otherwise in the deck, and offers `discover(lens='risks')`;
+  **`actionable`** keeps only items with a source-backed action (pharmacogenes, and the
+  three lifestyle panel entries `lactase_persistence`, `alcohol_flush_aldh2`,
+  `alcohol_flush_adh1b`), does NOT hold back `serious` items, and always offers
+  `clinical_variants()`. The **pharmacogenomics source** (`cpic`, `kind='pharmacogene'`)
+  emits one insight per gene with a determined, non-normal, non-`Indeterminate` phenotype
+  that has a CPIC level A or B pair, and never advises changing a medicine. **VKORC1 and
+  CYP4F2 give no insight**: the shipped `pgx_panel.json` has no CPIC phenotype map for
+  either (they are single-variant genes whose CPIC guidance is written against the
+  variant, and VKORC1/warfarin is a level A pair), so the phenotype is always null; both
+  decks name that gap in a note and point at `pharmacogenomics(gene=...)`. `discover`
+  never opens `clinvar.db` under any lens or parameter (D3), and has no
+  `include_clinical` parameter.
+
 - **genome_summary** — returns **`GenomeSummaryOut`** (no parameters): stored-row counts and
   kinds (`total` is rows, not carried variants; SNV/indel, het/hom, `hom_ref_rows`, Ti/Tv,
   rows not matched to dbSNP), an *inferred* **`sex_check`** beside the recorded sex (bands
   `X_RATIO_MALE_MAX`/`X_RATIO_FEMALE_MIN`/`Y_CALLS_MALE_MIN`, a heuristic never used
   elsewhere), call-quality means, a `coverage` section, annotation counts (SNPedia,
   polygenic scores, articles, ancestry), degradation `notes` and `next` (in order, capped
-  at three: `discover()` with SNPedia data, `discover(lens='fun')` when the traits panel
+  at three: `discover()` when ANY source of the default deck works — SNPedia, the traits
+  panel, at least one evaluated polygenic score, or a loadable CPIC bundle
+  ([[claim-evidence]] D10: the default lens is a blend, so gating it on SNPedia alone
+  would hide a working deck), `discover(lens='fun')` when the traits panel
   loads, `discover(lens='good_news')` with SNPedia data, then
   `discover(lens='polygenic_extremes')` when scores were evaluated). The variant
   statistics are precomputed per genome by `build_genome_summary.py` (run by `webapp.py`
@@ -521,7 +561,11 @@ Implementation notes:
   call-quality object, inheritance (GenCC, with the ACMG inheritance taking precedence for
   ACMG genes), one `interpretation` token from a closed vocabulary with fixed text
   ("carrier" only for a recessive-only gene), ACMG SF v3.3 status from the bundled
-  `mcp_server/acmg_sf.json`, caveats and `next`. Two gates hold findings back and count
+  `mcp_server/acmg_sf.json`, caveats and `next`. Each finding also carries a claim-level
+  **`grade`** and **`basis`** ([[claim-evidence]] D4) taken from ClinVar's own review
+  status — A for 3-4 stars, B for 2, C for 1, capped at B when the record is
+  `low_penetrance` — independent of `discover`'s publication-type proxy grades, and
+  quoting the finding's own `review_status` so the two cannot drift apart. Two gates hold findings back and count
   them with the call that shows them: `min_stars` (default 2) and `include_sensitive`
   (default false; BRCA1/2 and adult-onset neurodegeneration genes). No sensitive gene is
   ever named, and a direct `gene=` query for one returns a fixed note and no count. Every

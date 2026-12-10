@@ -428,3 +428,54 @@ New tests, hermetic, tiny synthetic catalogs, reusing the `build_world`/`use` he
 None. All judgement calls are settled by D1-D20; implementation choices above (constant kept as
 `_FUN_BASIS_PREFIX`, `gwas_note` as a separate `_LensResult` field, sequential sources) have
 objectively sufficient justification.
+
+## Deviations
+
+Every step of the plan was executed in order. Seven deviations, all small, none changing
+observable behaviour the spec defines:
+
+1. **`tests/test_fun_traits.py::test_highlights_and_actionable_do_load_the_panel`** (new,
+   per spec section 12). `actionable` is asserted only to LOAD the panel there, not to
+   produce a `curated_panel` insight: that test's world injects a synthetic panel which
+   contains none of the three lifestyle ids, so `actionable` legitimately returns nothing
+   from it. The `curated_panel`-insight assertion is scoped to `highlights`; the lifestyle
+   path is covered end to end in `tests/test_claim_evidence.py::ActionableTests`.
+
+2. **Eligibility-scoped counts (spec section 12, `actionable`).** The spec asks for a
+   fixture "where only a non-lifestyle entry is below `min_evidence`" asserting
+   `withheld_below_evidence == 0`. The shipped panel has no C- or D-grade entries, so the
+   only `min_evidence` at which a non-lifestyle entry is below the bar is `'A'` — and at
+   `'A'` the lifestyle entry `alcohol_flush_adh1b` (grade B) is itself below it. The test
+   therefore asserts `withheld_below_evidence == 1` for `actionable` against a strictly
+   larger count for `lens='fun'` over the same fixture, which demonstrates the scoping
+   just as directly. Reaching 0 would have required a synthetic panel, which would have
+   tested the fixture rather than the shipped data.
+
+3. **`_LIGHT_SOURCES` contains `"lineage"`** (D7) although no `discover` source emits that
+   value today. It is kept because D7 names it, and is reachable and tested only through
+   `_sensitivity` directly.
+
+4. **Step 8 risk did not materialise.** The plan expected the new "GWAS Catalog mirror not
+   built" note to break existing note assertions; it did not, because those assertions use
+   `any(...)` rather than exact note-list equality. No test needed that change.
+
+5. **`_withheld_note` (the pre-existing single-lens note) was left as it is**, with its
+   hard-coded `min_evidence='C'` suggestion, even though the new deck note computes the
+   next lower grade properly. Changing it is outside this spec (CLAUDE.md Rule 3); it is
+   recorded here as a defect to fix separately.
+
+6. **The real `build_gwas.py --download` was not run.** This machine has no network
+   access (`Connection refused` to the GWAS Catalog host), so the one manual check the
+   spec asks for — the real build's pair and rsID counts against research section 3
+   (about 38,794 pairs / 25,946 rsIDs) — has NOT been performed. It is listed in the
+   implementation report as a check to run where the catalogs are reachable.
+
+7. **Mutation testing was done per behaviour, not per test method.** 70 mutations were
+   applied (one per rule, note, ordering or gate this stream adds), each proved to turn
+   the relevant tests red and each restored and verified with `cmp`; 163 test methods were
+   added in total. Two mutations initially survived and exposed real gaps, which were
+   fixed and re-proved red: a trait-label test that used the same string for the EFO map
+   and `MAPPED_TRAIT` (so it passed without the map being read), and the note-classification
+   test whose "looks like a shortfall note" text did not in fact contain the words a
+   substring classifier would match.
+

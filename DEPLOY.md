@@ -111,6 +111,30 @@ EOF
 fly ssh console -C 'sh -lc "cd /data/data && gunzip -f clinvar.db.gz"'
 ```
 
+**GWAS Catalog mirror (`discover`).** Build `data/gwas.db` locally from public data (the
+GWAS Catalog associations, studies and EFO-mapping files, downloaded to a temporary
+directory; the 756 MB associations member is streamed out of the zip, not extracted),
+then seed it like `clinvar.db`. The result is about 9 MB and holds only replicated
+(rsID, trait) pairs — no weights, no genomes, nothing about any person. Refresh by
+rebuilding and re-seeding; the catalog releases roughly every two weeks and there are no
+automatic updates. The mirror is optional: without it `discover` works exactly as before
+and says so in a note, so a stale or missing file degrades rather than breaks.
+
+```sh
+python build_gwas.py --download         # writes data/gwas.db
+gzip -k data/gwas.db
+fly ssh sftp shell <<'EOF'
+put data/gwas.db.gz                   /data/data/
+EOF
+fly ssh console -C 'sh -lc "cd /data/data && gunzip -f gwas.db.gz"'
+```
+
+No `GWAS_DB` setting is needed in `fly.toml`, the `Dockerfile` or `entrypoint.sh`: none
+of them sets `CLINVAR_DB`, `SNPEDIA_DB` or the other catalog variables either. The
+default `data/gwas.db` resolves through the `/app/data -> /data/data` symlink and
+`entrypoint.sh` already re-chowns `/data/data`. `GWAS_DB` is an override for tests and
+local runs only.
+
 **Resumability — `sftp put` is not resumable.** If the connection drops mid-file
 (most painful on the 26 GB dbSNP), `put` restarts that file from zero. Mitigate:
 

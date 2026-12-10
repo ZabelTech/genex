@@ -591,6 +591,13 @@ class ClinicalFinding(BaseModel):
     inheritance: list[InheritanceEntry] = []
     interpretation: str
     interpretation_text: str
+    # Claim-level evidence grade (claim-evidence spec §10, D4): what ClinVar's own
+    # reviewers said about THIS variant's classification, not a paper-type proxy.
+    # A for 3-4 stars, B for 2, C for 1; capped at B when `low_penetrance` is set,
+    # because a low-penetrance record is a weaker claim about the carrier whatever the
+    # review status. Independent of `discover`'s grades.
+    grade: str
+    basis: str
     acmg_reportable: bool
     same_gene_partners: list[int] = []
     caveats: list[str] = []
@@ -920,6 +927,25 @@ def _finding_next(f: _F) -> list[str]:
     return [f"query_variant(chrom='{f.chrom}', pos={f.pos})"]
 
 
+_STAR_GRADE = {4: "A", 3: "A", 2: "B", 1: "C"}
+
+
+def _claim_grade(stars, review_status, low_penetrance) -> tuple:
+    """-> (grade, basis) for one finding (claim-evidence spec §10). `significance` can
+    only be Pathogenic / Likely pathogenic / Pathogenic-Likely pathogenic here
+    (build_clinvar.py `_KEEP_TERMS` drops risk-allele classifications), so the cap can
+    only ever fire on `low_penetrance`. A 0-star row would raise, loudly: the tool never
+    reports one."""
+    grade = _STAR_GRADE[stars]
+    basis = (f"claim-level: ClinVar review status '{review_status}' "
+             f"({stars} star(s))")
+    if low_penetrance:
+        if grade == "A":
+            grade = "B"
+        basis += "; capped at B: low penetrance"
+    return grade, basis
+
+
 def _render(f: _F, M, G, inh, conflicts, acmg, min_stars, gate_closed) -> ClinicalFinding:
     p = f.primary
     cons = set((p["consequence"] or "").split(",")) - {""}
@@ -970,6 +996,7 @@ def _render(f: _F, M, G, inh, conflicts, acmg, min_stars, gate_closed) -> Clinic
     caveats = caveats_for(tokens)
     texts = [" ".join(notes) if t == "acmg_rule_note" else CAVEAT_TEXT[t] for t in caveats]
     token = interpret(f.cclass, f.zygosity, M, G, bool(f.partners), p["low_penetrance"])
+    grade, grade_basis = _claim_grade(f.stars, p["review_status"], p["low_penetrance"])
     vid = p["variation_id"]
     return ClinicalFinding(
         id=f"clinvar:{vid}", chrom=f.chrom, pos=f.pos, ref=f.ref, alt=f.alt, rsid=f.rsid,
@@ -987,6 +1014,7 @@ def _render(f: _F, M, G, inh, conflicts, acmg, min_stars, gate_closed) -> Clinic
                            also_variation_ids=f.also_ids),
         inheritance=_inheritance(inh, gate_closed),
         interpretation=token, interpretation_text=INTERPRETATION_TEXT[token],
+        grade=grade, basis=grade_basis,
         acmg_reportable=any(g.acmg_rule_met is True for g in genes),
         same_gene_partners=sorted({g.primary["variation_id"] for g in partners}),
         caveats=caveats, caveat_text=texts, next=_finding_next(f))
@@ -1164,7 +1192,8 @@ async def clinical_variants(min_stars: int = 2, gene: str | None = None,
     pathogenic / likely pathogenic variants found in the genome (matched by position and
     alleles), each with gene, condition, ClinVar stars and review status, zygosity, call
     quality, inheritance, an `interpretation` token with fixed text, ACMG SF v3.3 status
-    (`acmg_rule_met`), caveats and `next` calls. Every response gives the ClinVar
+    (`acmg_rule_met`), caveats and `next` calls. Each finding's `grade`/`basis` rest on
+    ClinVar's review status, not on discover's grades. Every response gives the ClinVar
     release, a research-grade `statement` and what the tool `cannot_see`.
     `min_stars` (1-4, default 2) holds back single-submitter records and reports how many,
     with the call that shows them. `include_sensitive` (default false) holds back genes
