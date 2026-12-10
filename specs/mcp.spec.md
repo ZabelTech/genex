@@ -325,6 +325,7 @@ caching/throttle/`httpx` scaffolding is still built so they drop in later.
 | 4 | `polygenic_scores` | `result.sqlite` × `data/prs.db` | none | ranked PGS Catalog risk factors over the genome ([[prs-scoring]]); topic filter validated against `genome://prs/topics` |
 | 5 | `discover` | `result.sqlite` × `snpedia.db` × `pubmed.sqlite` × `prs.db` | none | ranked, deterministic "insights" in one envelope across four lenses (insight-discover spec) |
 | 6 | `genome_summary` | `result.sqlite` × `snpedia.db` × `pubmed.sqlite` × `prs.db` | stored stats in `meta` | opening overview of the genome with `next` calls (summary-hooks spec) |
+| 7 | `pharmacogenomics` | `result.sqlite` × `mcp_server/pgx_panel.json` | none | CPIC star-allele diplotypes, phenotypes and drug links for 11 genes ([[pharmacogenomics]], `specs/pharmacogenomics/spec.md`) |
 
 Implementation notes:
 
@@ -425,6 +426,37 @@ Implementation notes:
   after the PRS precompute; stored as `meta.genome_summary_stats`, stamped with
   `STATS_VERSION` and the row count) and fall back to the same live scan with a note;
   run the script once per existing genome at deploy.
+- **pharmacogenomics** — `pharmacogenomics(gene=None)` (module `mcp_server/pgx.py`)
+  returns **`PgxOut`** (`genes`, `not_callable`, `bundle`, `genome`, `disclaimer`,
+  `notes`, `next`; capped on `genes`, the truncation note names the omitted genes and
+  the `pharmacogenomics(gene=...)` calls that fetch them). Diplotype genes CYP2C19,
+  CYP2C9, TPMT, NUDT15, SLCO1B1, CYP3A5, UGT1A1 return every diplotype consistent with
+  the unphased calls, scored by PharmCAT's own rule (dense reference row, CYP2C19 `*1`
+  densely scored as `fixCyp2c19` makes it, wobble cells not counted against the GRCh38
+  reference base, best arrangement per site) and ordered by it. The `phenotype` is the one
+  all candidates share, or else the phenotype of the single top-scoring candidate, flagged
+  `conventional_call` - the call a standard pharmacogenomic tool reports from unphased data
+  - at `moderate` confidence, keeping `phenotype_range`, `phenotype_candidates`, the
+  alternatives with their CPIC `frequency_note`, and an `ambiguity` note; `phenotype` is
+  null when the top score is tied (drugs then listed per candidate phenotype) or when a
+  normal result would rest on a defining site that could not be read;
+  DPYD returns an activity score from the two lowest-activity variants (no diplotype);
+  SLCO1B1 falls back to rs4149056 when no star call survives; VKORC1, ABCG2, CYP4F2 are
+  single-site reports. CYP2D6, G6PD, HLA-A/B and other copy-number/HLA genes are listed
+  under `not_callable`. A site with no row is assumed reference only on a WGS-like
+  genome (labelled, counted per gene) or where the `callable_regions` track says so; a
+  gene with an unread defining site is never called normal. The bundle
+  (`mcp_server/pgx_panel.json`, built by `build_pgx_data.py` from the CPIC API and
+  PharmCAT's positions VCF, lifted to GRCh37 and reference-checked; see
+  `mcp_server/PGX_DATA.md`) stores the GRCh37 base per site, so the inverted sites
+  (CYP3A5 rs776746, CYP2C19 rs3758581, DPYD rs1801265) need no special case. Drugs
+  carry CPIC level (A, A/B, B), guideline URL and CPIC's one-word classification, which a
+  fixed note explains as CPIC's strength of recommendation for that phenotype (often to use
+  the standard dose) rather than a direction to change anything;
+  guideline prose stays deferred (§17.A `lookup_pharmgkb`). Every response carries the
+  disclaimer: research-grade sequencing, not a clinical pharmacogenomic test; never
+  start, stop or change a medicine on this basis without a clinician or pharmacist; a
+  normal result does not rule out variants the panel does not cover.
 - **Result hooks on the other tools** — `next` (at most three follow-up call strings,
   built in the tool's blocking worker; a failing prerequisite check omits the string and
   logs a warning on `genoscope.tools`, never failing the tool), `rarity_phrase` on

@@ -13,6 +13,7 @@ from .app import mcp  # re-exported for webapp.py / __main__.py
 from . import tools as _tools          # noqa: E402,F401
 from . import resources as _resources  # noqa: E402,F401
 from . import prompts as _prompts      # noqa: E402,F401
+from . import pgx as _pgx              # noqa: E402,F401
 
 
 def main() -> None:

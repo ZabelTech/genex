@@ -1,5 +1,7 @@
 # Spec: Pharmacogenomics star-allele (diplotype) calling
 
+Superseded by specs/pharmacogenomics/spec.md
+
 Status: **proposed — v2 design sketch.** Source: `improvements.spec.md` B
 ("highest clinical value-per-effort"). New build step + a new tool. Relates to the
 §17 deferral below.
