@@ -70,3 +70,13 @@ escalations that change what the owner gets; the orchestrator settles them here.
   cannot speak for, and when `pharmacogenomics` insights are in play the response
   carries a note that two genes with CPIC guidance, one of them VKORC1 for warfarin,
   are reachable only through `pharmacogenomics(gene=...)`. That note names no result.
+- **D18 (spec escalation). The replication rule reads UK Biobank per pair**, as the spec
+  has it: a publication counts as the non-UK-Biobank support for a variant-trait pair
+  unless that pair's own rows come from a UK Biobank study. This matches the research's
+  own `ukb_only` definition, and the alternative (a publication with any UK Biobank study
+  anywhere in the catalog never counting) would discard replications the paper genuinely
+  provides from other cohorts. The research's count of 38,794 replicated pairs may have
+  been measured under the stricter reading and the measuring script is gone, so the build
+  prints its own count, warns when it differs from 38,794 by more than 5%, and the final
+  summary records both numbers. A difference is then visible rather than quietly
+  absorbed; it is not by itself a reason to change the rule.
