@@ -108,6 +108,15 @@ genome has a Y, a curated panel of well-documented Neanderthal-derived variants 
 person carries, and, if a redistributable reference exists, a finer-than-continental
 ancestry estimate.
 
+**S4b finer-ancestry (added after the S4 research, wave 2).** The research found no
+small published panel that resolves below continents. This stream derives
+per-population frequencies from the open 1000 Genomes phase 3 genotypes, builds a
+nearest-reference-population estimate, and measures it on held-out reference
+samples. It ships (filling the `finer_ancestry` section of `lineage()`) only at the
+resolution the accuracy study supports; otherwise it is reported as not shipped,
+with the numbers. Research: general-purpose, opus, high. Implementation:
+implementer, opus, high.
+
 **S5 traits-v2.** Second research and verification round for single-SNP traits, plus
 a multi-SNP model type in the panel (ABO, MC1R, and any other that verifies).
 
