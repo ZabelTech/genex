@@ -215,3 +215,35 @@ escalations that change what the owner gets; the orchestrator settles them here.
   file instead carries a machine-checkable provenance line saying whether an accuracy
   table is present and which build produced it; the test asserts the line and the region
   agree, in either state.
+- **D32 (plan open question 1). The D30 qualifier quotes the shipped rule's own measured
+  range, and says what the range covers.** Take option A2: add the study edit that
+  recomputes the admixture simulation with the top-six search the tool actually uses, so
+  the number is the shipped rule's own and the hedge "at most" can be dropped. Quoting a
+  figure from a different, more generous search and then weakening it with "at most" is a
+  worse kind of honesty than measuring the thing that ships.
+  The sentence must also carry its scope, because the restriction behind 54-97% is
+  load-bearing: that range is for recent mixing between continents, and mixing within a
+  continent is detected far less often (the study's all-cell span reaches down to about
+  1%). A user told only "often but not always detected" would reasonably assume the
+  within-continent case is covered too. So the sentence states the measured
+  cross-continental range **and** says plainly that mixing within a continent frequently
+  goes undetected. A test asserts both halves are present whenever the flag is false.
+- **D33 (plan open question 2). The spec is amended in the implementing commit**, marked
+  as the D30/D32 amendment. D29 closed the spec *review loop*; it did not freeze the
+  document against decisions made after it. A spec that contradicts the tests that ship
+  is worse than a spec with a dated amendment in it.
+- **D34 (plan open question, size assertion). The double-counted future-section term goes
+  away, with the measurement printed.** The lineage worst-case assertion reserves room
+  for a future section; that future section is this one, and once it is inside the base
+  measurement the extra reservation counts the same 8,000 characters twice. Replace the
+  assertion with base (finer section included) plus the largest sheddable archaic item
+  against the budget, and update the lineage test with a comment saying the reserved
+  section arrived. This is a correction, not a relaxation: the implementer prints the
+  real measured sizes in the plan report, and if the corrected assertion still fails, it
+  stops and reports rather than touching `max_response_chars`, which stays at 50,000
+  (D28).
+- **D35. Two more plan rounds at most.** This spec has had seven review rounds and the
+  plan three. The remaining items are detail, and the implementer is instructed to treat
+  unresolved plan nits as work items with the decisions above as the tie-breaker. If the
+  plan is not approved after two further rounds, it ships as it stands and the residue
+  goes to the implementer in writing.
