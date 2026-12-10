@@ -168,7 +168,10 @@ chosen run's `result.sqlite`). Full-text papers, if a future tool needs them,
 likewise stay where the pipeline wrote them: `uploads/<job_id>/fulltext/` (+
 `manifest.sqlite`). `data/prs.db` (PGS weights + topics + 1000G reference
 distributions) backs the local `polygenic_scores` tool ([[prs-scoring]]); a score with
-no built distribution returns percentile `null`.
+no built distribution returns percentile `null`. `data/prs_performance.db` (PGS Catalog
+published evaluations per score, built by `build_prs_performance.py`; a separate file so
+prs.db and its `catalog_sig` stay untouched) fills `RiskFactor.validation`; absent, the
+field is `null` and a `notes` line says so ([[api-upgrades]]).
 
 ### 7.2 Local sources mapped to session files
 
@@ -178,6 +181,7 @@ no built distribution returns percentile `null`.
 | `snpedia_db` | `SNPEDIA_DB` | `data/snpedia.db` (from `snpedia_mirror.sql.gz`) | schema is `snpedia_pages/variants/genotypes/references`, **not** the doc's `snps(content,…)` — `query_findings` adapts |
 | `pubmed_db` | `PUBMED_DB` | `data/pubmed.sqlite` | metadata + abstracts — backs the local `search_literature` (§8) |
 | `prs` | `PRS_DB` | `data/prs.db` (built by `build_prs_models.py` + `build_prs_distributions.py`) | PGS Catalog weights + topics + 1000G reference distributions — backs `polygenic_scores` ([[prs-scoring]]) |
+| `prs_performance` | `PRS_PERF_DB` | `data/prs_performance.db` (built by `build_prs_performance.py` from the PGS Catalog bulk metadata CSVs) | one row per published evaluation (ancestry, sample size, headline metric, external-or-not); optional, read-only — backs `RiskFactor.validation` and the validation part of the polygenic grade |
 | `reports` | `REPORTS_DIR` | absent | out of scope (§17) |
 
 Connections: `?mode=ro` URI, `check_same_thread=False`, `row_factory=sqlite3.Row`,
@@ -325,9 +329,40 @@ caching/throttle/`httpx` scaffolding is still built so they drop in later.
 | 4 | `polygenic_scores` | `result.sqlite` × `data/prs.db` | none | ranked PGS Catalog risk factors over the genome ([[prs-scoring]]); topic filter validated against `genome://prs/topics` |
 | 5 | `discover` | `result.sqlite` × `snpedia.db` × `pubmed.sqlite` × `prs.db` | none | ranked, deterministic "insights" in one envelope across four lenses (insight-discover spec) |
 | 6 | `genome_summary` | `result.sqlite` × `snpedia.db` × `pubmed.sqlite` × `prs.db` | stored stats in `meta` | opening overview of the genome with `next` calls (summary-hooks spec) |
+| 7 | `list_vocabulary` | `data/prs.db` / `data/pubmed.sqlite` | none | the polygenic topics and MeSH descriptors the resources `genome://prs/topics` / `genome://mesh` expose, searchable and paged, for clients that cannot read resources ([[api-upgrades]]) |
 
 Implementation notes:
 
+- **list_vocabulary** (`mcp_server/vocabulary.py`) — `list_vocabulary(kind, contains=None,
+  limit=50, offset=0)`; `kind` is `prs_topics` or `mesh` (anything else is a structured
+  error naming both). Returns `VocabularyOut` (`Capped`, list field `entries`):
+  `kind`, `total_matches` (after `contains`, before paging), `entries` (`name` plus, per
+  kind, `score_count`/`traits` or `ui`/`n`/`major_n`; other fields null), `notes`,
+  `next`. Same entries and order as the resources; `contains` is a case-insensitive
+  substring (topics also match their trait labels); `limit` clamps to 1..200, `offset`
+  to >= 0; paging runs on the full filtered list, then the response cap applies.
+  `next` holds the paging call (when more remain; `contains`/`limit` only when set /
+  non-default) and, for `prs_topics`, `polygenic_scores(topics=['<first topic>'])`. A
+  missing database file is the usual `not_found` error; a missing table is an empty
+  result with the resources' note.
+- **polygenic_scores additions** ([[api-upgrades]]) — `best_per_trait` (default false)
+  keeps one score per trait key (the key and tie-break `discover`'s `polygenic_extremes`
+  lens uses, one shared helper): the best grade, then highest coverage, then lowest
+  `score_id`; collapse happens before `order_by` and paging, `total_matches` counts
+  collapsed results, and kept scores carry `other_scores_for_trait` (K). `PrsOut` gains
+  `notes`. `RiskFactor.validation` (`PrsValidation`: `evaluations`,
+  `external_evaluations`, `ancestries`, `matches_population`, one `headline` evaluation
+  with the Catalog's metric label verbatim, `note`) comes from `prs_performance.db`.
+  With performance data present and the person's superpopulation known, a score with
+  no evaluation in it gets caveat `not_evaluated_in_population`, and a score with no
+  evaluation at all `no_published_evaluation`; each caps the grade at C. Metric values
+  never set a grade. `discover(lens='polygenic_extremes')` grades the same way and
+  repeats the "performance data not built" note when the file is absent.
+- **query_findings `call`** — each `snpedia` finding carries `call`
+  (`CallQuality`: `dp`, `gq`, `filter`, `low_confidence`) from the matched genome row,
+  with the same thresholds as `discover` (`dp` < 10, `gq` < 20, or a non-PASS filter);
+  `dp`/`gq` are null on a genome without those columns. `pmid` and `genoset` findings
+  have `call` null.
 - **query_variant** — returns **`VariantsOut`** (a `total_matches` + `variants`
   list, PASS-first; usually one). `(chrom,pos)`/rsID can match several rows at
   multiallelic sites, so all are returned. On an **rsID miss**, fall back to the
@@ -536,6 +571,7 @@ Env vars (with dev-friendly handling when unset/absent — D4), defaulting to th
 | `GENOME_DB` | the run's `uploads/<job_id>/result.sqlite` (no default copy) |
 | `SNPEDIA_DB` | `data/snpedia.db` |
 | `PUBMED_DB` | `data/pubmed.sqlite` |
+| `PRS_PERF_DB` | `data/prs_performance.db` (optional; absent -> `validation` null) |
 | `FULLTEXT_MANIFEST` | the genome run's sibling `fulltext/manifest.sqlite` (search_literature full-text restriction — §8) |
 | `LIFTOVER_CHAIN` | `ref/hg38ToHg19.over.chain.gz` (only read for a `build="GRCh38"` query — §8) |
 | `CACHE_DIR` | under the user's home, **not** `/tmp` (§16) |

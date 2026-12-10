@@ -6,3 +6,7 @@ import os
 # imports modules top-level and skips this, so CI sets the same env on the test step.
 # setdefault so test_usage can still override per-test and a developer can force it on.
 os.environ.setdefault("GENOSCOPE_USAGE_LOG", "off")
+
+# Keep a real data/prs_performance.db (PGS Catalog evaluations) from changing PRS caveats and
+# grades in unrelated tests; tests that need performance data point this at their own fixture.
+os.environ.setdefault("PRS_PERF_DB", "/nonexistent-prs-perf/prs_performance.db")
