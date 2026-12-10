@@ -1,0 +1,1386 @@
+{
+  "verified": "2026-12-10",
+  "build": "GRCh37",
+  "strand": "+",
+  "notes": "Independent verification of specs/traits-v2/panel.candidate.json (5 models, 2 single-SNP traits). Each entry has verdict keep | keep_corrected | hold | drop, reasons, changes, ship_conditions and checks. For keep_corrected the 'entry' object is the full corrected entry in the candidate's structure and is verified as written here, subject to its ship_conditions; 'hold' entries must not ship and carry no entry. Keys added by the verifier inside rules (input_alleles, outcome_if_ancestry, joint_reference_guard) are part of the correction. Policies named in no_call_behaviour: all_required (any no-call or unexpected allele -> not determined) and monotone (the outcome stands if the unread sites cannot change it). Details and sources: verification.md.",
+  "entries": [
+    {
+      "id": "abo_blood_group",
+      "kind": "model",
+      "verdict": "keep_corrected",
+      "reasons": [
+        "Sites confirmed: rs8176719 chr9:136132908 T>TC (Ensembl -/C at 136132909-136132908; flanks AAGGGG T|A CCACG, unique placement; the GRCh37 reference is the O allele, the KpnI-site sequence GGTACC); rs8176746 136131322 G>T (c.796C>A, Leu266Met); rs8176747 136131315 C>G (c.803G>C, Gly268Ala); rs41302905 136131316 C>T (c.802G>A, Gly268Arg). Codons checked by reverse-complementing the reference (gene-strand c.796-804 = CTG GGG GGG); VEP gives no protein change on GRCh37 because the reference transcript is non-coding.",
+        "The 27-row table matches the stated formula in every row, and b != b2 is handled by the pre-check.",
+        "BROKEN ASSUMPTION: 'B markers never sit on a deleted chromosome' is false in African ancestry. In the high-coverage 1000 Genomes panel (2022, 30x, unrelated samples) 43 of 1,372 African-ancestry chromosomes carry c.261delG together with both B markers (ESN 5.7%, YRI 4.6%, MSL 3.4%, ACB 2.6%, GWD 2.1%, ASW 1.6%, LWK 1.0%); 0 of 2,780 EUR/EAS/AMR chromosomes and 2 of 1,028 SAS chromosomes do. The low-coverage phase 3 call set shows the same. Effect of the candidate rule on the 686 African-ancestry samples: 34 indeterminate (5.0%) and 8 (1.2%) called B although their phased haplotypes are A plus a B-like O allele. The candidate listed AFR as an established population.",
+        "With the ancestry gate, the rule's call equals the phased-haplotype call in every EUR (525), EAS (512) and AMR (353) sample, and the predicted group frequencies are plausible (EUR A 42%, O 42%, B 10%, AB 6%).",
+        "Outcome sentences did not say that this is not a blood test, and the O sentence claimed that an O change was seen although an O call is the absence of variant rows.",
+        "Evidence basis over-stated: Wang 2021 is an in-sample regression on three other SNPs, not a validation; no published validation of this exact rule exists."
+      ],
+      "changes": [
+        "Ancestry gate added as a pre-check; row (f=1, b=1, b2=1, o2=0) carries outcome_if_ancestry {AFR, unknown: indeterminate}.",
+        "populations ['AFR','AMR','EAS','EUR','SAS'] -> ['EAS','EUR']; populations_note rewritten.",
+        "All four blood-group sentences rewritten and given the line 'This is a prediction, not a blood test: never use it for transfusion or any medical decision.'; title now says 'not a blood test'.",
+        "Evidence basis rewritten; PMIDs 34202464 removed, 14979340, 27207383 and 15752153 added.",
+        "Caveats rewritten (missed insertion, weak A typed as O, African ancestry, O.02 trace A activity).",
+        "Pre-check on cis-AB corrected (cis-AB03/06/07 are not caught); overlapping multi-base rows added to the not-determined rule.",
+        "no_call_behaviour set to the all_required policy; machine-readable input_alleles added."
+      ],
+      "ship_conditions": [
+        "The engine matches the insertion row exactly (chr9:136132908 REF T ALT TC); a fixture proves that an A/O genome has a 0/1 row there and that the same genome without the row is reported as assumed O with the caveat.",
+        "ABO is reported only when the upload demonstrably contains small-indel calls (for example at least one anchored indel row on chromosome 9); a whole-genome-sized SNV-only upload would otherwise turn every group A user into O.",
+        "The ancestry gate is implemented (AFR or unknown ancestry: pattern 1,1,1,0 -> indeterminate). If the engine cannot condition on ancestry, do not ship ABO.",
+        "Any row that overlaps one of the four positions without being the exact expected REF/ALT makes the trait not determined; this includes rows that start upstream.",
+        "The outcome sentence is shown unabridged (with the not-a-blood-test line) and the assumed-reference caveat is shown whenever the result rests on missing rows.",
+        "Fixtures cover all 27 table rows, b != b2, a third allele at each SNV site and the gate."
+      ],
+      "checks": {
+        "coords": "confirmed",
+        "ref_base": "confirmed",
+        "indel_representation": "confirmed",
+        "direction": "confirmed",
+        "rule_table": "corrected",
+        "citations": "corrected",
+        "grade": "A kept (mechanism); accuracy evidence is indirect",
+        "wording": "corrected"
+      },
+      "entry": {
+        "id": "abo_blood_group",
+        "title": "ABO blood group (predicted, not a blood test)",
+        "category": "blood_group",
+        "gene": "ABO",
+        "sites": [
+          {
+            "rsid": "rs8176719",
+            "chrom": "9",
+            "pos": 136132908,
+            "ref": "T",
+            "alt": "TC",
+            "strand": "+",
+            "role": "Marker of the common O deletion c.261delG. GRCh37 REF T is the deleted (O) sequence (plus-strand GGTACC); ALT TC restores the base (plus-strand GGTCACC) = a non-deleted chromosome (A, B or O.02). Count f = copies of TC.",
+            "type": "insertion",
+            "literature": "ABO c.261delG on the minus strand; Ensembl GRCh37 allele_string -/C between 136132908 and 136132909; left-aligned VCF row POS 136132908 REF T ALT TC (the inserted C sits between T and A, so the representation is unique). The 1000 Genomes phase 3 VCF and the 2022 high-coverage 1000 Genomes VCF (GRCh38 chr9:133257521 T>TC) both write it this way."
+          },
+          {
+            "rsid": "rs8176746",
+            "chrom": "9",
+            "pos": 136131322,
+            "ref": "G",
+            "alt": "T",
+            "strand": "+",
+            "role": "B marker c.796C>A, Leu266Met. Plus T = Met266 (B). Count b.",
+            "literature": "VEP: ABO minus strand, Ctg/Atg, L266M for plus T; dbSNP ALT A,C,T (only T is a B marker; any other ALT = indeterminate)."
+          },
+          {
+            "rsid": "rs8176747",
+            "chrom": "9",
+            "pos": 136131315,
+            "ref": "C",
+            "alt": "G",
+            "strand": "+",
+            "role": "B marker c.803G>C, Gly268Ala. Plus G = Ala268 (B). Count b2; must equal b.",
+            "palindromic": true,
+            "literature": "VEP: gGg/gCg, G268A for plus G. Palindromic C/G: strand from the amino acid, not the letters."
+          },
+          {
+            "rsid": "rs41302905",
+            "chrom": "9",
+            "pos": 136131316,
+            "ref": "C",
+            "alt": "T",
+            "strand": "+",
+            "role": "O.02 (old names O2, O03) marker c.802G>A, Gly268Arg; a non-deleted but inactive allele. Count o2.",
+            "literature": "VEP: Ggg/Agg, G268R for plus T. Adjacent to rs8176747 (136131315)."
+          }
+        ],
+        "rule": {
+          "type": "count_table",
+          "inputs": "f = copies of TC at rs8176719; b = copies of T at rs8176746; b2 = copies of G at rs8176747; o2 = copies of T at rs41302905.",
+          "assumptions": [
+            "O.02 (802A) alleles do not carry c.261delG (Grunnet 1994), so each sits on a non-deleted chromosome.",
+            "B markers (796A/803C) sit on a non-deleted chromosome. This holds in European, East Asian and admixed American reference samples (0 of 2,780 chromosomes in the high-coverage 1000 Genomes panel) but NOT in African-ancestry samples, where 3.1% of chromosomes (43 of 1,372) carry the deletion together with both B markers, and 0.2% of South Asian chromosomes do (2 of 1,028). Hence the ancestry gate below.",
+            "A = a non-deleted chromosome with neither B marker nor 802A, so a = f - b - o2."
+          ],
+          "pre_checks": [
+            "If b != b2 -> indeterminate (catches cis-AB01 = A102 + 803C only, cis-AB02 = B backbone without 796A, cis-AB04/05 and other hybrids; Chun 2019 Table 1). cis-AB03, 06 and 07 carry both B markers and are NOT caught; they are very rare.",
+            "If b + o2 > f -> indeterminate (a B-like or O.02 marker on a deleted chromosome, or a missed insertion call).",
+            "Ancestry gate: if the resolved ancestry is AFR or unknown and (f, b, b2, o2) = (1, 1, 1, 0) -> indeterminate. In African-ancestry genomes this pattern is either B/O or A plus a B-like O allele, and unphased data cannot tell them apart (8 of 686 unrelated African-ancestry samples in the high-coverage 1000 Genomes panel are A by phased haplotypes but would be called B).",
+            "Any site with an unexpected ALT, a no-call, conflicting rows, or any multi-base or merged row that overlaps a site position without being the exact expected REF/ALT (for example an MNV covering 136131315-136131316, or a longer row that starts upstream of a site) -> not determined."
+          ],
+          "table": [
+            {
+              "f_rs8176719_TC": 0,
+              "b_rs8176746_T": 0,
+              "b2_rs8176747_G": 0,
+              "o2_rs41302905_T": 0,
+              "alleles": "OO",
+              "outcome": "O"
+            },
+            {
+              "f_rs8176719_TC": 0,
+              "b_rs8176746_T": 0,
+              "b2_rs8176747_G": 0,
+              "o2_rs41302905_T": 1,
+              "outcome": "indeterminate",
+              "why": "more B or O.02 markers than non-deleted chromosomes"
+            },
+            {
+              "f_rs8176719_TC": 0,
+              "b_rs8176746_T": 0,
+              "b2_rs8176747_G": 0,
+              "o2_rs41302905_T": 2,
+              "outcome": "indeterminate",
+              "why": "more B or O.02 markers than non-deleted chromosomes"
+            },
+            {
+              "f_rs8176719_TC": 0,
+              "b_rs8176746_T": 1,
+              "b2_rs8176747_G": 1,
+              "o2_rs41302905_T": 0,
+              "outcome": "indeterminate",
+              "why": "more B or O.02 markers than non-deleted chromosomes"
+            },
+            {
+              "f_rs8176719_TC": 0,
+              "b_rs8176746_T": 1,
+              "b2_rs8176747_G": 1,
+              "o2_rs41302905_T": 1,
+              "outcome": "indeterminate",
+              "why": "more B or O.02 markers than non-deleted chromosomes"
+            },
+            {
+              "f_rs8176719_TC": 0,
+              "b_rs8176746_T": 1,
+              "b2_rs8176747_G": 1,
+              "o2_rs41302905_T": 2,
+              "outcome": "indeterminate",
+              "why": "more B or O.02 markers than non-deleted chromosomes"
+            },
+            {
+              "f_rs8176719_TC": 0,
+              "b_rs8176746_T": 2,
+              "b2_rs8176747_G": 2,
+              "o2_rs41302905_T": 0,
+              "outcome": "indeterminate",
+              "why": "more B or O.02 markers than non-deleted chromosomes"
+            },
+            {
+              "f_rs8176719_TC": 0,
+              "b_rs8176746_T": 2,
+              "b2_rs8176747_G": 2,
+              "o2_rs41302905_T": 1,
+              "outcome": "indeterminate",
+              "why": "more B or O.02 markers than non-deleted chromosomes"
+            },
+            {
+              "f_rs8176719_TC": 0,
+              "b_rs8176746_T": 2,
+              "b2_rs8176747_G": 2,
+              "o2_rs41302905_T": 2,
+              "outcome": "indeterminate",
+              "why": "more B or O.02 markers than non-deleted chromosomes"
+            },
+            {
+              "f_rs8176719_TC": 1,
+              "b_rs8176746_T": 0,
+              "b2_rs8176747_G": 0,
+              "o2_rs41302905_T": 0,
+              "alleles": "AO",
+              "outcome": "A"
+            },
+            {
+              "f_rs8176719_TC": 1,
+              "b_rs8176746_T": 0,
+              "b2_rs8176747_G": 0,
+              "o2_rs41302905_T": 1,
+              "alleles": "OO",
+              "outcome": "O"
+            },
+            {
+              "f_rs8176719_TC": 1,
+              "b_rs8176746_T": 0,
+              "b2_rs8176747_G": 0,
+              "o2_rs41302905_T": 2,
+              "outcome": "indeterminate",
+              "why": "more B or O.02 markers than non-deleted chromosomes"
+            },
+            {
+              "f_rs8176719_TC": 1,
+              "b_rs8176746_T": 1,
+              "b2_rs8176747_G": 1,
+              "o2_rs41302905_T": 0,
+              "alleles": "BO",
+              "outcome": "B",
+              "outcome_if_ancestry": {
+                "AFR": "indeterminate",
+                "unknown": "indeterminate"
+              },
+              "why": "B/O in most people; in African ancestry also A plus a B-like O allele (see ancestry gate)"
+            },
+            {
+              "f_rs8176719_TC": 1,
+              "b_rs8176746_T": 1,
+              "b2_rs8176747_G": 1,
+              "o2_rs41302905_T": 1,
+              "outcome": "indeterminate",
+              "why": "more B or O.02 markers than non-deleted chromosomes"
+            },
+            {
+              "f_rs8176719_TC": 1,
+              "b_rs8176746_T": 1,
+              "b2_rs8176747_G": 1,
+              "o2_rs41302905_T": 2,
+              "outcome": "indeterminate",
+              "why": "more B or O.02 markers than non-deleted chromosomes"
+            },
+            {
+              "f_rs8176719_TC": 1,
+              "b_rs8176746_T": 2,
+              "b2_rs8176747_G": 2,
+              "o2_rs41302905_T": 0,
+              "outcome": "indeterminate",
+              "why": "more B or O.02 markers than non-deleted chromosomes"
+            },
+            {
+              "f_rs8176719_TC": 1,
+              "b_rs8176746_T": 2,
+              "b2_rs8176747_G": 2,
+              "o2_rs41302905_T": 1,
+              "outcome": "indeterminate",
+              "why": "more B or O.02 markers than non-deleted chromosomes"
+            },
+            {
+              "f_rs8176719_TC": 1,
+              "b_rs8176746_T": 2,
+              "b2_rs8176747_G": 2,
+              "o2_rs41302905_T": 2,
+              "outcome": "indeterminate",
+              "why": "more B or O.02 markers than non-deleted chromosomes"
+            },
+            {
+              "f_rs8176719_TC": 2,
+              "b_rs8176746_T": 0,
+              "b2_rs8176747_G": 0,
+              "o2_rs41302905_T": 0,
+              "alleles": "AA",
+              "outcome": "A"
+            },
+            {
+              "f_rs8176719_TC": 2,
+              "b_rs8176746_T": 0,
+              "b2_rs8176747_G": 0,
+              "o2_rs41302905_T": 1,
+              "alleles": "AO",
+              "outcome": "A"
+            },
+            {
+              "f_rs8176719_TC": 2,
+              "b_rs8176746_T": 0,
+              "b2_rs8176747_G": 0,
+              "o2_rs41302905_T": 2,
+              "alleles": "OO",
+              "outcome": "O"
+            },
+            {
+              "f_rs8176719_TC": 2,
+              "b_rs8176746_T": 1,
+              "b2_rs8176747_G": 1,
+              "o2_rs41302905_T": 0,
+              "alleles": "AB",
+              "outcome": "AB"
+            },
+            {
+              "f_rs8176719_TC": 2,
+              "b_rs8176746_T": 1,
+              "b2_rs8176747_G": 1,
+              "o2_rs41302905_T": 1,
+              "alleles": "BO",
+              "outcome": "B"
+            },
+            {
+              "f_rs8176719_TC": 2,
+              "b_rs8176746_T": 1,
+              "b2_rs8176747_G": 1,
+              "o2_rs41302905_T": 2,
+              "outcome": "indeterminate",
+              "why": "more B or O.02 markers than non-deleted chromosomes"
+            },
+            {
+              "f_rs8176719_TC": 2,
+              "b_rs8176746_T": 2,
+              "b2_rs8176747_G": 2,
+              "o2_rs41302905_T": 0,
+              "alleles": "BB",
+              "outcome": "B"
+            },
+            {
+              "f_rs8176719_TC": 2,
+              "b_rs8176746_T": 2,
+              "b2_rs8176747_G": 2,
+              "o2_rs41302905_T": 1,
+              "outcome": "indeterminate",
+              "why": "more B or O.02 markers than non-deleted chromosomes"
+            },
+            {
+              "f_rs8176719_TC": 2,
+              "b_rs8176746_T": 2,
+              "b2_rs8176747_G": 2,
+              "o2_rs41302905_T": 2,
+              "outcome": "indeterminate",
+              "why": "more B or O.02 markers than non-deleted chromosomes"
+            }
+          ],
+          "no_phasing_needed": "Yes for European and East Asian ancestry, under the stated assumptions: each marker class identifies its own chromosome type, so counts alone fix the pair of alleles. No for African ancestry (see ancestry gate).",
+          "input_alleles": {
+            "f_rs8176719_TC": {
+              "rsid": "rs8176719",
+              "counts": "alt",
+              "allele": "TC"
+            },
+            "b_rs8176746_T": {
+              "rsid": "rs8176746",
+              "counts": "alt",
+              "allele": "T"
+            },
+            "b2_rs8176747_G": {
+              "rsid": "rs8176747",
+              "counts": "alt",
+              "allele": "G"
+            },
+            "o2_rs41302905_T": {
+              "rsid": "rs41302905",
+              "counts": "alt",
+              "allele": "T"
+            }
+          }
+        },
+        "outcomes": {
+          "O": {
+            "label": "Blood group O (predicted)",
+            "sentence": "No working A or B version of the ABO gene was found in your genome, which predicts blood group O. This is a prediction, not a blood test: never use it for transfusion or any medical decision."
+          },
+          "A": {
+            "label": "Blood group A (predicted)",
+            "sentence": "Your genome shows at least one A-type ABO copy and no B-type copy, which predicts blood group A. This is a prediction, not a blood test: never use it for transfusion or any medical decision."
+          },
+          "B": {
+            "label": "Blood group B (predicted)",
+            "sentence": "Your genome shows at least one B-type ABO copy and no A-type copy, which predicts blood group B. This is a prediction, not a blood test: never use it for transfusion or any medical decision."
+          },
+          "AB": {
+            "label": "Blood group AB (predicted)",
+            "sentence": "Your genome shows one A-type and one B-type ABO copy, which predicts blood group AB. This is a prediction, not a blood test: never use it for transfusion or any medical decision."
+          },
+          "indeterminate": {
+            "label": "Blood group not predictable",
+            "sentence": "Your ABO variants do not fit one clear pattern, which happens with rarer versions of the gene, so no blood group is predicted here; only a blood test can tell your group."
+          }
+        },
+        "self_check": "Do you know your blood group from a donor card, pregnancy record or hospital record, and does it match?",
+        "evidence": {
+          "grade": "A",
+          "basis": "Textbook functional mechanism: the A and B transferases differ by four amino acids and the common O allele carries a single-base deletion (Yamamoto 1990); the non-deletional O.02 allele is defined by c.802A (Grunnet 1994, 300 serotyped Danish donors). No published validation of exactly this four-site unphased rule was found. Nearest evidence against laboratory typing: sequence-specific PCR genotyping agreed with the A/B/AB/O phenotype in 1,132 of 1,134 Japanese (99.8%; one miss was an O allele without the nt 261 deletion; Mizuno 2004); sequencing of ABO exons 6 and 7 agreed in 451 of 453 Germans (99.6%; both misses were weak-A alleles typed as O; Lang 2016); whole-genome typing with a similar decision tree agreed in 98% of 90 and 100% of 200 genomes (Lane 2018). cis-AB allele structure from Chun 2019.",
+          "pmids": [
+            "2333095",
+            "7801614",
+            "14979340",
+            "27207383",
+            "29780001",
+            "30430772",
+            "15752153"
+          ]
+        },
+        "populations": [
+          "EAS",
+          "EUR"
+        ],
+        "populations_note": "Listed where a genotype-versus-serology study was retrieved: Danish (Grunnet 1994), German (Lang 2016), US/UK (Lane 2018), Japanese (Mizuno 2004). Not listed: AFR, because a B-like O allele (deletion plus both B markers) is common there (1.0-5.7% of chromosomes per African population in the high-coverage 1000 Genomes panel) and breaks the rule's main assumption; AMR and SAS, because no serology comparison was retrieved (the same panel shows 0 of 706 and 2 of 1,028 such chromosomes). cis-AB is commonest in Korea (0.035%).",
+        "caveats": [
+          "Predicted from DNA, not measured: never use it for transfusion, transplant, pregnancy care or any other medical decision; only a laboratory blood test counts.",
+          "A result of group O means that no A or B version was seen. If the sequencing missed the one-letter insertion that marks A and B copies, a person of group A would wrongly be shown as O.",
+          "Weak subgroups (A3, Ax, Bw and others) are predicted as plain A or B, and a few rare A versions that barely work type as O in the laboratory; A2 is reported as A.",
+          "Rare versions (cis-AB, hybrid versions, O versions without the usual deletion) give a wrong or undetermined result; in gene-based typing studies about 1 person in 200 to 600 disagreed with the laboratory blood group.",
+          "In people with African ancestry a B-like O version of the gene is common, so the prediction is less reliable: more people get no result, and a single B-type copy is not reported as group B because it cannot be told apart from group A.",
+          "The rarer O version (O.02) can leave a trace of A activity and unusual antibody results in the laboratory.",
+          "Rh (positive/negative) is not predicted."
+        ],
+        "no_call_behaviour": "Policy all_required: any of the four sites with a no-call, an unexpected allele, conflicting rows or an overlapping multi-base row -> trait not determined (never default to O). No row at a site: with a callable_regions track the track decides; without it, assume reference only on WGS-like uploads AND only if the upload demonstrably contains small-indel calls (see ship conditions), and label it (decision D1). No row at all four sites = assumed O/O, shown with the assumed-reference caveat; O/O is common (34-61% by superpopulation in 1000 Genomes phase 3), so the D10 guard does not block it.",
+        "curator_note": "Verifier corrections: (1) the rule's main assumption fails in African ancestry; ancestry gate added and AFR removed from populations; (2) outcome sentences now carry the not-a-blood-test line and no longer claim that an O change was seen (an O result is the absence of rows); (3) evidence basis rewritten: Wang 2021 (PMID 34202464) fits a different 3-SNP regression in-sample and is not a validation of this rule, so it was removed; Mizuno 2004 and Lang 2016 added. Engine change needed: today _classify_site_row ignores anchored indel rows, so a model site must match the exact indel REF/ALT (T>TC at 136132908). The GRCh37 (and GRCh38) reference is the O allele, so a person of group A or B MUST have a TC row. Lane 2018 participant 20 (homozygous c.261delG with heterozygous B changes, serologically O) is a published example of the B-like O allele. rs782782485 (c.804dupG, an O allele per Mobegi 2025) is near-absent in gnomAD and not included. O.02 phenotype caveat: Seltsam 2005 (15752153), Wagner 2005 (16078922), Yazer 2008 (19856716). 1000 Genomes phase 3 also lists a 5.8 kb deletion spanning all four sites (chr9:136127790-136133624, 17 of 1,322 African-ancestry and 3 of 694 admixed American chromosomes); carriers show the other chromosome's alleles as homozygous at the four sites, which gives the right group if the deleted copy makes no enzyme (not checked against serology)."
+      }
+    },
+    {
+      "id": "red_hair_mc1r",
+      "kind": "model",
+      "verdict": "keep_corrected",
+      "reasons": [
+        "Six sites confirmed (Ensembl GRCh37, UCSC hg19, VEP on the plus-strand MC1R transcript: D84E, R142H, R151C, Y152*, R160W, D294H); all six are 'Strong-R' in Morgan 2018 Table 2.",
+        "Penetrance figures confirmed in a table: Morgan 2018 Supplementary Table 2 gives red/total counts per pair (D294H/D294H 143/161, R151C/D294H 1435/1863, R142H/R142H 17/22, R151C/R151C 2973/4034, R151C/R160W 3540/6529, D84E/R151C 514/981, R160W/D294H 768/1528, R160W/R160W 975/2813, D84E/D84E 11/59); every percentage in the research matches.",
+        "Trans assumption supported: 0 of 5,008 phase 3 haplotypes carry two of the six alleles, and Zorina-Lichtenwalter 2019 reports the same for UK Biobank. The quoted penetrance is for unphased pairs in any case.",
+        "Rule enumerated: R = 0, 1, >= 2 (up to 12) all land on an outcome; third alleles and no-calls go to not determined under the monotone policy.",
+        "Wording: 'Red hair possible or likely' replaced; one-variant sentence said 'tan poorly'. The claim that R with any weak allele gives 1-8% was wrong for I155T (11-23%)."
+      ],
+      "changes": [
+        "two_R label -> 'Two red-hair variants'; sentence now gives the pooled figure (a little over half; 11,382/20,278 = 56%) with the 20-90% range.",
+        "one_R sentence: 'uncommon' -> 'rare with a single variant'; 'tan poorly' -> 'tan less easily'.",
+        "Caveats: untested alleles now name I155T and rs3212379; single-variant figure (0.6%, any variant) added; phase caveat reworded.",
+        "Basis rewritten; PMID 30657907 added.",
+        "weak_alleles_not_counted corrected for I155T; machine-readable input_alleles added; no_call_behaviour named 'monotone'."
+      ],
+      "ship_conditions": [
+        "Fixtures: one heterozygous site (one_R), one homozygous site (two_R), two different heterozygous sites (two_R), no rows (no_R, assumed reference).",
+        "The shipped panel must not also carry a single-SNP red-hair entry at any of the six sites."
+      ],
+      "checks": {
+        "coords": "confirmed",
+        "ref_base": "confirmed",
+        "direction": "confirmed",
+        "rule_table": "confirmed",
+        "citations": "confirmed",
+        "grade": "A confirmed",
+        "wording": "corrected"
+      },
+      "entry": {
+        "id": "red_hair_mc1r",
+        "title": "Red hair (MC1R)",
+        "category": "appearance",
+        "gene": "MC1R",
+        "sites": [
+          {
+            "rsid": "rs1805006",
+            "chrom": "16",
+            "pos": 89985918,
+            "ref": "C",
+            "alt": "A",
+            "strand": "+",
+            "role": "Strong 'R' red-hair allele D84E (c.252C>A); plus ALT = variant amino acid (MC1R is on the plus strand). Counts toward R."
+          },
+          {
+            "rsid": "rs11547464",
+            "chrom": "16",
+            "pos": 89986091,
+            "ref": "G",
+            "alt": "A",
+            "strand": "+",
+            "role": "Strong 'R' red-hair allele R142H (c.425G>A); plus ALT = variant amino acid (MC1R is on the plus strand). Counts toward R."
+          },
+          {
+            "rsid": "rs1805007",
+            "chrom": "16",
+            "pos": 89986117,
+            "ref": "C",
+            "alt": "T",
+            "strand": "+",
+            "role": "Strong 'R' red-hair allele R151C (c.451C>T); plus ALT = variant amino acid (MC1R is on the plus strand). Counts toward R."
+          },
+          {
+            "rsid": "rs201326893",
+            "chrom": "16",
+            "pos": 89986122,
+            "ref": "C",
+            "alt": "A",
+            "strand": "+",
+            "role": "Strong 'R' red-hair allele Y152* (c.456C>A), stop; plus ALT = variant amino acid (MC1R is on the plus strand). Counts toward R."
+          },
+          {
+            "rsid": "rs1805008",
+            "chrom": "16",
+            "pos": 89986144,
+            "ref": "C",
+            "alt": "T",
+            "strand": "+",
+            "role": "Strong 'R' red-hair allele R160W (c.478C>T); plus ALT = variant amino acid (MC1R is on the plus strand). Counts toward R."
+          },
+          {
+            "rsid": "rs1805009",
+            "chrom": "16",
+            "pos": 89986546,
+            "ref": "G",
+            "alt": "C",
+            "strand": "+",
+            "role": "Strong 'R' red-hair allele D294H (c.880G>C); plus ALT = variant amino acid (MC1R is on the plus strand). Counts toward R.",
+            "palindromic": true
+          }
+        ],
+        "rule": {
+          "type": "allele_count",
+          "inputs": "R = total copies of the ALT allele summed over the six sites (each site 0, 1 or 2).",
+          "table": [
+            {
+              "R": 0,
+              "outcome": "no_R"
+            },
+            {
+              "R": 1,
+              "outcome": "one_R"
+            },
+            {
+              "R": ">=2",
+              "outcome": "two_R"
+            }
+          ],
+          "phasing_assumption": "Two R alleles at different sites are counted as a compound heterozygote. Support: strong MC1R variants 'are never found to co-occur on the same haplotype' in UK Biobank (Zorina-Lichtenwalter 2019, abstract), and no 1000 Genomes phase 3 haplotype carries two of the six (0 of 5,008; all 11 double carriers are in trans). The UK Biobank penetrance figures quoted in the outcome are themselves for unphased pairs, so the sentence holds whatever the phase.",
+          "weak_alleles_not_counted": "V60L rs1805005, V92M rs2228479 and R163Q rs885479 ('r'): in UK Biobank a strong variant paired with one of these gave red hair in 1-8% of carriers in every pair with more than 200 people (Morgan 2018 Supplementary Table 2: R151C/V92M 182/7135 = 3%, R151C/R163Q 80/3485 = 2%, R151C/V60L 695/8915 = 8%, R160W/V92M 77/6021 = 1%), so they are not counted. I155T rs1110400 is classed weak-r by Morgan 2018 and is not counted either, but it is not negligible: with a strong variant 11-23% had red hair (R151C/I155T 187/815, D294H/I155T 40/201, R160W/I155T 96/707, D84E/I155T 13/114), against 3% of I155T homozygotes (2/66). It is named in the caveats.",
+          "input_alleles": {
+            "R": {
+              "sum_of": [
+                {
+                  "rsid": "rs1805006",
+                  "counts": "alt",
+                  "allele": "A"
+                },
+                {
+                  "rsid": "rs11547464",
+                  "counts": "alt",
+                  "allele": "A"
+                },
+                {
+                  "rsid": "rs1805007",
+                  "counts": "alt",
+                  "allele": "T"
+                },
+                {
+                  "rsid": "rs201326893",
+                  "counts": "alt",
+                  "allele": "A"
+                },
+                {
+                  "rsid": "rs1805008",
+                  "counts": "alt",
+                  "allele": "T"
+                },
+                {
+                  "rsid": "rs1805009",
+                  "counts": "alt",
+                  "allele": "C"
+                }
+              ]
+            }
+          }
+        },
+        "outcomes": {
+          "no_R": {
+            "label": "No strong red-hair variant",
+            "sentence": "You carry none of the six strong MC1R red-hair variants tested, so natural red hair is unlikely, though rarer MC1R changes can still cause it."
+          },
+          "one_R": {
+            "label": "One red-hair variant (carrier)",
+            "sentence": "You carry one strong MC1R red-hair variant: red hair is rare with a single variant, but carriers more often freckle, tan less easily or have reddish tints in a beard."
+          },
+          "two_R": {
+            "label": "Two red-hair variants",
+            "sentence": "You carry two strong MC1R red-hair variants; in a large UK study a little over half of people with such a pair had red hair, from about 20% to 90% depending on the pair."
+          }
+        },
+        "self_check": "Is your natural hair red, auburn or strawberry blond, or your beard reddish, and do you freckle and burn rather than tan?",
+        "evidence": {
+          "grade": "A",
+          "basis": "Functional and textbook: variants discovered in people with red hair and poor tanning (Valverde 1995); recessive inheritance of red hair with R151C, R160W, D294H and R142H in 11 kindreds (Flanagan 2000); strong 'R' alleles (D84E, R151C, R160W, D294H) OR 63.3 for red hair in 2,331 twins and relatives (Duffy 2004); loss of receptor function and dominant-negative effects in vitro (Beaumont 2007); genotype-specific penetrance in UK Biobank, where all six are classed Strong-R and 11,382 of 20,278 people (56%) with any pair of them had red hair (Morgan 2018, Table 2 and Supplementary Table 2); strong variants never share a haplotype (Zorina-Lichtenwalter 2019). One-variant claims: more freckles (OR 3 for one variant of any kind, 11 for two; Bastiaens 2001), intermediate tanning (Healy 2000), heterozygote effects on beard colour, skin type and freckling (Flanagan 2000). Y152* rests on Morgan 2018 alone (a stop codon).",
+          "pmids": [
+            "7581459",
+            "11030758",
+            "14709592",
+            "17616515",
+            "30531825",
+            "30657907",
+            "11487574",
+            "10744096"
+          ]
+        },
+        "populations": [
+          "EUR"
+        ],
+        "caveats": [
+          "Penetrance varies by pair: in UK Biobank R151C/R151C 74%, R151C/D294H 77%, D294H/D294H 89%, R151C/R160W 54%, R160W/D294H 50%, R160W/R160W 35% and D84E/D84E 19% had red hair (56% over all pairs of the six variants).",
+          "Two variants at different positions are counted as sitting on different copies of the gene; in large studies strong variants have not been found together on one copy.",
+          "Not tested: I155T (a weaker variant that still gave red hair in 11-23% of carriers who also had a strong variant), a variant just upstream of the gene (rs3212379), the frameshift variants N29insA and 537insC and several rare changes. A 'none' or 'one variant' result can therefore miss a red-hair genotype.",
+          "Red hair with a single variant is rare: of UK Biobank participants with exactly one MC1R variant of any kind, 0.6% had red hair.",
+          "Other genes (for example ASIP, HERC2/OCA2) change whether two variants give red, blond or light-brown hair."
+        ],
+        "no_call_behaviour": "Policy monotone: a site with a no-call or an unexpected allele -> not determined if the remaining sites give no_R or one_R (a missed R could change the result); if the called sites already give R >= 2, two_R stands. No row at a site: decision D1 (reference = no R allele; reference is the common allele at all six, so D10 never blocks).",
+        "curator_note": "Category stays 'appearance'. Never frame as skin-cancer risk (MC1R is a melanoma risk gene; panel text must stay on hair, freckles and tanning). Verifier read Morgan 2018 Supplementary Table 2 (counts red/total per genotype pair; the table is an image in the supplement PDF) and confirmed every figure the researcher read from Fig. 2; pooled figure 11,382/20,278 computed by the verifier from the 21 cells for the six variants. The single-variant figure (989 of 167,931 = 0.6%) is Supplementary Table 5 and counts any one MC1R variant, strong or weak; no table with a strong-variant-only single-carrier figure was found, so the outcome sentence says 'rare' without a number. Duffy 2004's '67.1 and 10.8%' stays unused (ambiguous in the abstract; full text not retrievable). Untested Strong-R alleles in Morgan 2018 Table 2 (rs3212379, I182Hfs, R213W, S83P, T95M, R306H) sum to MAF 0.013 against 0.234 for the six (UK10K), about 1 strong allele in 20; I155T adds MAF 0.009. Coordinates: Ensembl GRCh37, UCSC hg19 and VEP (MC1R plus strand; D84E, R142H, R151C, Y152*, R160W, D294H) agree."
+      }
+    },
+    {
+      "id": "lactase_persistence_multi",
+      "kind": "model",
+      "verdict": "keep_corrected",
+      "reasons": [
+        "Five sites confirmed (Ensembl GRCh37, UCSC hg19): rs4988235 136608646 G>A, rs41525747 136608643 G>C, rs41380347 136608651 A>C, rs869051967 136608745 A>C, rs145946881 136608746 C>G. Position arithmetic and complement of the literature allele check out for each; allele names to rsIDs confirmed in the Jones 2013 and Liebert 2017 abstracts.",
+        "Dominant any-allele rule is right; no phasing issue.",
+        "Citation over-stated: in Tishkoff 2007's full text only -14010*C is significantly associated; for -13915*G and -13907*G 'these associations are not significant in the subpopulations or in the meta-analysis'. Their support is in-vitro function plus Ranciaro 2014 (abstract), Imtiaz 2007 (-13915) and Jones 2013.",
+        "AFR should not be an established population: the variants 'do not account for all of the phenotypic variation' and about 20% of phenotypic variation was explained (Tishkoff 2007), so 'none of the five' is a weak predictor of non-persistence there.",
+        "The ancestry-dependent no-call rule adds a branch for an event that almost never happens (a stored row with a missing genotype at a near-monomorphic site).",
+        "Judgement call for the owner: listing only EUR means an East African user with a -14010*C result sees 'persistent' with the outside-established-ancestry caveat although the allele was established in East Africans. The alternative, ['AFR','EUR'], removes that oddity but shows 'non-persistent' to African-ancestry users without the ancestry caveat, which is the worse error."
+      ],
+      "changes": [
+        "populations ['AFR','EUR'] -> ['EUR']; populations_note rewritten.",
+        "Basis rewritten to say what Tishkoff 2007 does and does not show.",
+        "no_call_behaviour -> monotone policy, no ancestry branch.",
+        "Outcome sentences reworded to keep 'lactase non-persistent' / 'lactase persistent' (decision D12).",
+        "African / Middle Eastern caveat strengthened."
+      ],
+      "ship_conditions": [
+        "Retire the shipped single-SNP lactase_persistence entry in the same change.",
+        "Fixtures: persistence allele at each of the five sites alone, two alleles, none."
+      ],
+      "checks": {
+        "coords": "confirmed",
+        "ref_base": "confirmed",
+        "direction": "confirmed",
+        "rule_table": "confirmed",
+        "citations": "corrected",
+        "grade": "A kept for the model; -14009*G rests on one cohort plus function",
+        "wording": "corrected"
+      },
+      "entry": {
+        "id": "lactase_persistence_multi",
+        "title": "Lactose tolerance (five persistence variants)",
+        "category": "taste_food",
+        "gene": "LCT (MCM6 enhancer)",
+        "sites": [
+          {
+            "rsid": "rs4988235",
+            "chrom": "2",
+            "pos": 136608646,
+            "ref": "G",
+            "alt": "A",
+            "strand": "+",
+            "role": "Persistence allele -13910*T (European, South Asian); literature names it on the LCT (minus) strand, plus ALT = persistence."
+          },
+          {
+            "rsid": "rs41525747",
+            "chrom": "2",
+            "pos": 136608643,
+            "ref": "G",
+            "alt": "C",
+            "strand": "+",
+            "role": "Persistence allele -13907*G (East Africa); literature names it on the LCT (minus) strand, plus ALT = persistence.",
+            "palindromic": true
+          },
+          {
+            "rsid": "rs41380347",
+            "chrom": "2",
+            "pos": 136608651,
+            "ref": "A",
+            "alt": "C",
+            "strand": "+",
+            "role": "Persistence allele -13915*G (Arabian peninsula, East Africa); literature names it on the LCT (minus) strand, plus ALT = persistence."
+          },
+          {
+            "rsid": "rs869051967",
+            "chrom": "2",
+            "pos": 136608745,
+            "ref": "A",
+            "alt": "C",
+            "strand": "+",
+            "role": "Persistence allele -14009*G (Ethiopia); literature names it on the LCT (minus) strand, plus ALT = persistence."
+          },
+          {
+            "rsid": "rs145946881",
+            "chrom": "2",
+            "pos": 136608746,
+            "ref": "C",
+            "alt": "G",
+            "strand": "+",
+            "role": "Persistence allele -14010*C (East and southern Africa); literature names it on the LCT (minus) strand, plus ALT = persistence.",
+            "palindromic": true
+          }
+        ],
+        "rule": {
+          "type": "any_allele",
+          "inputs": "n = total copies of the ALT (persistence) allele over the five sites.",
+          "table": [
+            {
+              "n": 0,
+              "outcome": "non_persistent"
+            },
+            {
+              "n": 1,
+              "outcome": "persistent"
+            },
+            {
+              "n": ">=2",
+              "outcome": "persistent"
+            }
+          ],
+          "phasing": "Not needed: one persistence allele is enough (dominant), so cis/trans does not matter.",
+          "replaces": "Supersedes the shipped single-SNP lactase_persistence entry (rs4988235); the two must not both be shown.",
+          "input_alleles": {
+            "n": {
+              "sum_of": [
+                {
+                  "rsid": "rs4988235",
+                  "counts": "alt",
+                  "allele": "A"
+                },
+                {
+                  "rsid": "rs41525747",
+                  "counts": "alt",
+                  "allele": "C"
+                },
+                {
+                  "rsid": "rs41380347",
+                  "counts": "alt",
+                  "allele": "C"
+                },
+                {
+                  "rsid": "rs869051967",
+                  "counts": "alt",
+                  "allele": "C"
+                },
+                {
+                  "rsid": "rs145946881",
+                  "counts": "alt",
+                  "allele": "G"
+                }
+              ]
+            }
+          }
+        },
+        "outcomes": {
+          "non_persistent": {
+            "label": "Lactase likely switches off",
+            "sentence": "You carry none of the five tested lactase-persistence variants, which suggests you are lactase non-persistent: the enzyme probably declines after childhood, as in most adults worldwide."
+          },
+          "persistent": {
+            "label": "Likely digests milk as an adult",
+            "sentence": "You carry a lactase-persistence variant; one copy is normally enough to stay lactase persistent, with the enzyme switched on into adulthood."
+          }
+        },
+        "self_check": "Can you drink a large glass of fresh milk on an empty stomach without bloating, cramps or wind in the following hours?",
+        "evidence": {
+          "grade": "A",
+          "basis": "Functional and replicated. -13910*T: complete association with biochemically verified persistence (Enattah 2002). -14010*C: significantly associated with lactose-tolerance-test results in Kenyans and Tanzanians (470 East Africans) and raises LCT promoter activity in vitro (Tishkoff 2007). -13915*G and -13907*G: raise promoter activity in vitro, but their associations were not significant in Tishkoff 2007 (small numbers); association reported in 513 eastern Africans (Ranciaro 2014, same research group, abstract) and -13915*G correlated with intestinal lactase activity in 25 Saudi biopsies (Imtiaz 2007). -14009*G: association plus in-vitro function in one tolerance-tested Ethiopian cohort of over 350 (Jones 2013), the thinnest of the five. All five listed as independent functional variants in a world-wide survey (Liebert 2017).",
+          "pmids": [
+            "11788828",
+            "17159977",
+            "24630847",
+            "23993196",
+            "17911653",
+            "29063188"
+          ]
+        },
+        "populations": [
+          "EUR"
+        ],
+        "populations_note": "Only EUR is listed because only there does a result of 'none of the variants' reliably mean non-persistent. In East Africa the tested variants explained about 20% of the variation in lactose-tolerance results and many people without them still digested lactose (Tishkoff 2007), and the evidence is from East African pastoralist and Arabian groups, not from African ancestry in general. A persistence allele found in a person of any ancestry is still reported; users outside EUR get the outside_established_ancestry caveat.",
+        "caveats": [
+          "Near-deterministic for the lactase enzyme in people of European ancestry; how much milk causes symptoms still varies.",
+          "Lactase non-persistence is not the same as lactose intolerance; many non-persistent adults handle small amounts of milk, yoghurt or cheese.",
+          "In people of African or Middle Eastern ancestry a result of 'none of the five variants' is much less certain: in East African studies many adults who digested lactose carried none of them, and further variants (for example -12962G and -956T) are not tested.",
+          "The Arabian -13915*G variant works together with a second change 10 kb away (Enattah 2008); it is counted alone here."
+        ],
+        "no_call_behaviour": "Policy monotone: if any site has a persistence allele, 'persistent' stands whatever the other sites show; otherwise a no-call or unexpected allele at any of the five sites -> not determined. No ancestry-dependent branch. Missing rows: decision D1; the reference is the non-persistence allele at all five sites, so a missing row means 'no persistence allele here'.",
+        "curator_note": "Verifier corrections: populations AFR removed (see populations_note); Tishkoff 2007 basis corrected from the full text (only -14010*C was significantly associated there); the ancestry-dependent no-call rule replaced by the monotone policy; outcome sentences now contain 'lactase non-persistent' / 'lactase persistent' as decision D12 requires for the shipped entry. Coordinates: Ensembl GRCh37 and UCSC hg19 agree on all five. Strand: each site's plus position follows from 136608646 + (|offset| - 13910) and the plus REF is the complement of the literature's ancestral minus-strand allele; rs41525747 and rs145946881 are palindromic C/G and were set this way, not from the letters. rsID-to-allele names confirmed in Jones 2013 and Liebert 2017 abstracts. Reference frequencies of the four African/Arabian alleles in 1000 Genomes are tiny, so they cannot be sanity-checked by frequency. Enattah 2008 (18179885) is cited in a caveat but not in pmids. Supersedes the shipped single-SNP lactase_persistence entry; the two must not both be shown."
+      }
+    },
+    {
+      "id": "bitter_taste_tas2r38_diplotype",
+      "kind": "model",
+      "verdict": "keep_corrected",
+      "reasons": [
+        "Three sites and amino acids confirmed (VEP, minus-strand gene): rs713598 C>G = A49P, rs1726866 G>A = A262V with the REFERENCE as Ala, rs10246939 T>C = I296V with the reference as Ile; reference haplotype AAI.",
+        "Table regenerated independently from the six haplotypes and the Boxer 2015 frequencies: 0 differences; on 2,504 phased 1000 Genomes samples the candidate table agreed with the phased diplotype in 2,500 (the other 4 carry AVV).",
+        "Gain over the shipped single SNP is real but uneven: 4.6% of EUR, 17.7% of AFR, 2.5% of SAS, 3.7% of AMR and 0% of EAS samples move from 'non-taster' to 'in between'. The 'in between' label rests on Boxer 2015 (15-24 people per diplotype) and Campbell 2012 (abstract).",
+        "PVI diplotypes without PAV were labelled intermediate with no data behind them.",
+        "A genome with no rows at all three sites would be reported as AAI/AAI (in between), a diplotype that is rare outside Africa; the per-site D10 guard does not catch this."
+      ],
+      "changes": [
+        "AVI/PVI, PVI/PVI and PAI/PVI rows -> 'unusual'; 'unusual' label and sentence reworded so they are true for these rows.",
+        "'intermediate' sentence names the versions and says the evidence is from few people; caveat added.",
+        "joint_reference_guard added; no_call_behaviour -> all_required (the fallback-to-single policy is dropped).",
+        "Machine-readable input_alleles added, flagging that ala262 counts the REFERENCE allele.",
+        "Basis rewritten."
+      ],
+      "ship_conditions": [
+        "Optional, low priority: adopt only if the model engine exists for other models; then retire the shipped bitter_taste_ptc.",
+        "Fixtures for PAV/PAV (no row at rs1726866), AVI/AVI (hom-alt row at rs1726866 only), PAV/AVI and AAV/AVI; the joint reference guard is tested."
+      ],
+      "checks": {
+        "coords": "confirmed",
+        "ref_base": "confirmed",
+        "direction": "confirmed",
+        "rule_table": "corrected",
+        "citations": "confirmed",
+        "grade": "A for PAV/AVI; the intermediate outcome is B-level",
+        "wording": "corrected"
+      },
+      "entry": {
+        "id": "bitter_taste_tas2r38_diplotype",
+        "title": "Bitter taste (PTC/PROP), full TAS2R38 haplotype",
+        "category": "taste_food",
+        "gene": "TAS2R38",
+        "sites": [
+          {
+            "rsid": "rs713598",
+            "chrom": "7",
+            "pos": 141673345,
+            "ref": "C",
+            "alt": "G",
+            "strand": "+",
+            "role": "A49P. Plus G = Pro49. p49 = copies of G.",
+            "palindromic": true
+          },
+          {
+            "rsid": "rs1726866",
+            "chrom": "7",
+            "pos": 141672705,
+            "ref": "G",
+            "alt": "A",
+            "strand": "+",
+            "role": "A262V. Plus REF G = Ala262, ALT A = Val262. ala262 = copies of G (the REFERENCE allele)."
+          },
+          {
+            "rsid": "rs10246939",
+            "chrom": "7",
+            "pos": 141672604,
+            "ref": "T",
+            "alt": "C",
+            "strand": "+",
+            "role": "I296V. Plus REF T = Ile296, ALT C = Val296. val296 = copies of C."
+          }
+        ],
+        "rule": {
+          "type": "count_table",
+          "inputs": "(p49, ala262, val296) as defined per site; haplotypes coded (Pro49, Ala262, Val296): PAV=(1,1,1), AVI=(0,0,0), AAV=(0,1,1), AAI=(0,1,0), PAI=(1,1,0), PVI=(1,0,0). The GRCh37 reference haplotype is AAI.",
+          "resolution": "Each count triple is matched to the pair of known haplotypes that sums to it; where two pairs fit, the more frequent pair (Boxer 2015 frequencies PAV 42.3%, AVI 53.1%, AAV 2.5%, AAI 1.2%, PAI 0.8%, PVI 0.1%) is taken. Two ambiguities change the outcome: (1,1,1) PAV/AVI vs AAV/PVI (prior odds about 1,800:1) and (1,2,1) PAV/AAI vs AAV/PAI (about 25:1). Triples that fit no pair -> unusual. Verifier: PVI diplotypes without PAV (AVI/PVI, PVI/PVI, PAI/PVI) moved from intermediate to unusual because no taste data exist for them.",
+          "table": [
+            {
+              "p49": 0,
+              "ala262": 0,
+              "val296": 0,
+              "diplotype": "AVI/AVI",
+              "outcome": "non_taster"
+            },
+            {
+              "p49": 0,
+              "ala262": 0,
+              "val296": 1,
+              "diplotype": null,
+              "outcome": "unusual"
+            },
+            {
+              "p49": 0,
+              "ala262": 0,
+              "val296": 2,
+              "diplotype": null,
+              "outcome": "unusual"
+            },
+            {
+              "p49": 0,
+              "ala262": 1,
+              "val296": 0,
+              "diplotype": "AVI/AAI",
+              "outcome": "intermediate"
+            },
+            {
+              "p49": 0,
+              "ala262": 1,
+              "val296": 1,
+              "diplotype": "AVI/AAV",
+              "outcome": "intermediate"
+            },
+            {
+              "p49": 0,
+              "ala262": 1,
+              "val296": 2,
+              "diplotype": null,
+              "outcome": "unusual"
+            },
+            {
+              "p49": 0,
+              "ala262": 2,
+              "val296": 0,
+              "diplotype": "AAI/AAI",
+              "outcome": "intermediate"
+            },
+            {
+              "p49": 0,
+              "ala262": 2,
+              "val296": 1,
+              "diplotype": "AAV/AAI",
+              "outcome": "intermediate"
+            },
+            {
+              "p49": 0,
+              "ala262": 2,
+              "val296": 2,
+              "diplotype": "AAV/AAV",
+              "outcome": "intermediate"
+            },
+            {
+              "p49": 1,
+              "ala262": 0,
+              "val296": 0,
+              "diplotype": "AVI/PVI",
+              "outcome": "unusual",
+              "why": "PVI without a PAV copy: no phenotype data (one or two carriers in Boxer 2015)"
+            },
+            {
+              "p49": 1,
+              "ala262": 0,
+              "val296": 1,
+              "diplotype": null,
+              "outcome": "unusual"
+            },
+            {
+              "p49": 1,
+              "ala262": 0,
+              "val296": 2,
+              "diplotype": null,
+              "outcome": "unusual"
+            },
+            {
+              "p49": 1,
+              "ala262": 1,
+              "val296": 0,
+              "diplotype": "AVI/PAI",
+              "outcome": "intermediate",
+              "alternatives": [
+                "AAI/PVI"
+              ],
+              "alternatives_same_outcome": true
+            },
+            {
+              "p49": 1,
+              "ala262": 1,
+              "val296": 1,
+              "diplotype": "PAV/AVI",
+              "outcome": "taster",
+              "alternatives": [
+                "AAV/PVI"
+              ],
+              "alternatives_same_outcome": false
+            },
+            {
+              "p49": 1,
+              "ala262": 1,
+              "val296": 2,
+              "diplotype": null,
+              "outcome": "unusual"
+            },
+            {
+              "p49": 1,
+              "ala262": 2,
+              "val296": 0,
+              "diplotype": "AAI/PAI",
+              "outcome": "intermediate"
+            },
+            {
+              "p49": 1,
+              "ala262": 2,
+              "val296": 1,
+              "diplotype": "PAV/AAI",
+              "outcome": "taster",
+              "alternatives": [
+                "AAV/PAI"
+              ],
+              "alternatives_same_outcome": false
+            },
+            {
+              "p49": 1,
+              "ala262": 2,
+              "val296": 2,
+              "diplotype": "PAV/AAV",
+              "outcome": "taster"
+            },
+            {
+              "p49": 2,
+              "ala262": 0,
+              "val296": 0,
+              "diplotype": "PVI/PVI",
+              "outcome": "unusual",
+              "why": "PVI without a PAV copy: no phenotype data (one or two carriers in Boxer 2015)"
+            },
+            {
+              "p49": 2,
+              "ala262": 0,
+              "val296": 1,
+              "diplotype": null,
+              "outcome": "unusual"
+            },
+            {
+              "p49": 2,
+              "ala262": 0,
+              "val296": 2,
+              "diplotype": null,
+              "outcome": "unusual"
+            },
+            {
+              "p49": 2,
+              "ala262": 1,
+              "val296": 0,
+              "diplotype": "PAI/PVI",
+              "outcome": "unusual",
+              "why": "PVI without a PAV copy: no phenotype data (one or two carriers in Boxer 2015)"
+            },
+            {
+              "p49": 2,
+              "ala262": 1,
+              "val296": 1,
+              "diplotype": "PAV/PVI",
+              "outcome": "taster"
+            },
+            {
+              "p49": 2,
+              "ala262": 1,
+              "val296": 2,
+              "diplotype": null,
+              "outcome": "unusual"
+            },
+            {
+              "p49": 2,
+              "ala262": 2,
+              "val296": 0,
+              "diplotype": "PAI/PAI",
+              "outcome": "intermediate"
+            },
+            {
+              "p49": 2,
+              "ala262": 2,
+              "val296": 1,
+              "diplotype": "PAV/PAI",
+              "outcome": "taster"
+            },
+            {
+              "p49": 2,
+              "ala262": 2,
+              "val296": 2,
+              "diplotype": "PAV/PAV",
+              "outcome": "strong_taster"
+            }
+          ],
+          "input_alleles": {
+            "p49": {
+              "rsid": "rs713598",
+              "counts": "alt",
+              "allele": "G"
+            },
+            "ala262": {
+              "rsid": "rs1726866",
+              "counts": "ref",
+              "allele": "G",
+              "note": "REFERENCE allele: ala262 = 2 - (copies of ALT A)"
+            },
+            "val296": {
+              "rsid": "rs10246939",
+              "counts": "alt",
+              "allele": "C"
+            }
+          },
+          "joint_reference_guard": "If none of the three sites has a variant row and no callable_regions track confirms them, the trait is not determined: the all-reference diplotype AAI/AAI is rare outside Africa (AAI 0.1% of European and 19% of African chromosomes in 1000 Genomes), so three missing rows more likely mean a gap in coverage."
+        },
+        "outcomes": {
+          "strong_taster": {
+            "label": "Probably a strong taster",
+            "sentence": "You carry two taster (PAV) versions of TAS2R38, so PTC/PROP probably tastes strongly bitter and raw broccoli or grapefruit may seem more bitter to you."
+          },
+          "taster": {
+            "label": "Probably a taster",
+            "sentence": "You carry one taster (PAV) version of TAS2R38; one copy is usually enough to taste PTC/PROP as bitter."
+          },
+          "non_taster": {
+            "label": "Probably a non-taster",
+            "sentence": "You carry two non-taster (AVI) versions of TAS2R38, so PTC/PROP test strips probably taste of little or nothing to you."
+          },
+          "intermediate": {
+            "label": "Probably in between",
+            "sentence": "You carry a less common TAS2R38 version (AAV, AAI or PAI) and no taster (PAV) copy; in the few people studied, these versions usually tasted PTC/PROP between tasters and non-tasters."
+          },
+          "unusual": {
+            "label": "Rare TAS2R38 combination",
+            "sentence": "Your three TAS2R38 sites form a rare combination whose effect on bitter taste is not established, so no prediction is made."
+          }
+        },
+        "self_check": "Do raw broccoli, Brussels sprouts or grapefruit taste noticeably bitter to you, or did a PTC/PROP strip taste horribly bitter?",
+        "evidence": {
+          "grade": "A",
+          "basis": "Five haplotypes from three coding SNPs explain the bimodal PTC phenotype (Kim 2003); the haplotypes encode functionally distinct receptors in vitro (Bufe 2005). The 'intermediate' outcome is weaker (grade B on its own): AAV/AVI, AAI/AVI and PAI/AVI carriers (24, 15 and 15 people genotyped) were more sensitive than AVI/AVI, and AAV/AVI less sensitive than PAV/AVI (Boxer 2015); intermediate-sensitivity haplotypes are frequent in Africa (Campbell 2012, abstract). Diplotypes made of two rare haplotypes are extrapolated.",
+          "pmids": [
+            "12595690",
+            "15723792",
+            "26405625",
+            "22130969"
+          ]
+        },
+        "populations": [
+          "EUR"
+        ],
+        "caveats": [
+          "The 'in between' result rests on small studies (15 to 24 people per combination).",
+          "The PAV/AVI call assumes the most common arrangement of the three sites; a rare alternative arrangement cannot be excluded from unphased data.",
+          "Rare additional TAS2R38 variants, common in some African populations, are not tested.",
+          "Tongue anatomy and other genes also affect bitterness."
+        ],
+        "no_call_behaviour": "Policy all_required: a no-call or unexpected allele at any of the three sites -> not determined. Missing rows: decision D1 per site, plus the joint_reference_guard. Note that the reference at rs1726866 is Ala262 (the PAV/AAV/AAI allele), so a missing row there means Ala/Ala; a fixture must cover PAV/PAV (rows at rs713598 and rs10246939, none at rs1726866) and AVI/AVI (a hom-alt row at rs1726866 only).",
+        "curator_note": "Optional, low priority: adopt only if the model engine is built for other models; replaces the shipped bitter_taste_ptc if adopted. Verifier regenerated the candidate's 27-row table independently (0 differences) and ran the candidate table on the 2,504 phased 1000 Genomes samples: it agreed with the phased diplotype in 2,500; the other 4 carry AVV, a haplotype outside the six (AVI/AVV and two PAV/AVV fall in 'unusual'; one PAI/AVV is called taster through the ambiguous 1,1,1 row). Share of people whose result changes against the shipped single SNP: EUR 4.6%, AFR 17.7%, SAS 2.5%, AMR 3.7%, EAS 0%. Coordinates: Ensembl GRCh37 and UCSC hg19 agree; VEP confirms A49P (plus G = Pro), A262V (plus REF G = Ala) and I296V (plus REF T = Ile) on the minus-strand gene; the GRCh37 reference haplotype is AAI. LD rs713598-rs1726866 r2 0.83 CEU, 0.39 YRI, 1.0 CHB (Ensembl, rechecked). After that test the three PVI-without-PAV rows were moved to 'unusual' (PVI is 3 of 5,008 chromosomes in 1000 Genomes)."
+      }
+    },
+    {
+      "id": "secretor_status_fut2_multi",
+      "kind": "model",
+      "verdict": "keep_corrected",
+      "reasons": [
+        "Both sites confirmed: rs601338 chr19:49206674 G>A (W154* = literature W143X), rs1047781 chr19:49206631 A>T (I140F = literature Ile129Phe, A385T); 1000 Genomes T at rs1047781: EAS 0.44, EUR 0, AFR 0.",
+        "Nine genotype combinations enumerated: all land on an outcome; the two alleles never share a haplotype in 1000 Genomes (0 of 5,008).",
+        "Gain is confined to East Asian ancestry (19% are T/T and are labelled 'Secretor (likely)' today) but there it corrects a known wrong answer.",
+        "Kudo 1996 and Henry 1996 abstracts support the 'weak or non-secretor' label; the outcome makes no norovirus claim for the weak allele.",
+        "The ancestry-dependent no-call rule is unnecessary."
+      ],
+      "changes": [
+        "Table rewritten as nine explicit rows (was six rows plus an 'any/any with condition' row).",
+        "no_call_behaviour -> all_required.",
+        "Phasing note now cites the 43-bp distance and the 1000 Genomes check; two shipped caveats restored (protection not absolute; hygiene).",
+        "non_secretor sentence aligned with the shipped wording; machine-readable input_alleles added."
+      ],
+      "ship_conditions": [
+        "Optional: adopt only if the model engine exists; then retire the shipped secretor_status_fut2.",
+        "Accept that the self-check question fits only the non_secretor outcome."
+      ],
+      "checks": {
+        "coords": "confirmed",
+        "ref_base": "confirmed",
+        "direction": "confirmed",
+        "rule_table": "confirmed",
+        "citations": "confirmed (abstracts)",
+        "grade": "A for secretor status",
+        "wording": "confirmed"
+      },
+      "entry": {
+        "id": "secretor_status_fut2_multi",
+        "title": "Secretor status (FUT2, European and East Asian variants)",
+        "category": "immunity",
+        "gene": "FUT2",
+        "sites": [
+          {
+            "rsid": "rs601338",
+            "chrom": "19",
+            "pos": 49206674,
+            "ref": "G",
+            "alt": "A",
+            "strand": "+",
+            "role": "Null allele W154* (literature W143X, 428G>A). null = copies of A."
+          },
+          {
+            "rsid": "rs1047781",
+            "chrom": "19",
+            "pos": 49206631,
+            "ref": "A",
+            "alt": "T",
+            "strand": "+",
+            "role": "Weak allele I140F (literature A385T, Ile129Phe; Se^w / sej). weak = copies of T."
+          }
+        ],
+        "rule": {
+          "type": "count_table",
+          "inputs": "null = copies of A at rs601338; weak = copies of T at rs1047781.",
+          "table": [
+            {
+              "null": 0,
+              "weak": 0,
+              "outcome": "secretor"
+            },
+            {
+              "null": 0,
+              "weak": 1,
+              "outcome": "secretor"
+            },
+            {
+              "null": 0,
+              "weak": 2,
+              "outcome": "weak_or_non_secretor"
+            },
+            {
+              "null": 1,
+              "weak": 0,
+              "outcome": "secretor"
+            },
+            {
+              "null": 1,
+              "weak": 1,
+              "outcome": "weak_or_non_secretor"
+            },
+            {
+              "null": 1,
+              "weak": 2,
+              "outcome": "indeterminate"
+            },
+            {
+              "null": 2,
+              "weak": 0,
+              "outcome": "non_secretor"
+            },
+            {
+              "null": 2,
+              "weak": 1,
+              "outcome": "indeterminate"
+            },
+            {
+              "null": 2,
+              "weak": 2,
+              "outcome": "indeterminate"
+            }
+          ],
+          "phasing_assumption": "null=1, weak=1 is counted as one allele on each chromosome. The two sites are 43 bp apart and the alleles arose on different haplotypes: no 1000 Genomes phase 3 haplotype carries both (0 of 5,008; 1,611 carry the null allele, 452 the weak allele). If they were ever in cis the person would be a normal secretor and the rule would under-call secretor status.",
+          "input_alleles": {
+            "null": {
+              "rsid": "rs601338",
+              "counts": "alt",
+              "allele": "A"
+            },
+            "weak": {
+              "rsid": "rs1047781",
+              "counts": "alt",
+              "allele": "T"
+            }
+          }
+        },
+        "outcomes": {
+          "secretor": {
+            "label": "Secretor (likely)",
+            "sentence": "You have at least one working copy of FUT2, so you most likely secrete your blood-group sugars into saliva and gut mucus, as most people do."
+          },
+          "weak_or_non_secretor": {
+            "label": "Weak or non-secretor",
+            "sentence": "Your FUT2 copies include the weak East Asian version and no fully working copy, so you probably secrete little or none of your blood-group sugars into saliva."
+          },
+          "non_secretor": {
+            "label": "Non-secretor",
+            "sentence": "You carry two copies of the FUT2 stop variant, so you do not secrete blood-group sugars into saliva and gut mucus; non-secretors resist the most common norovirus strains much better than others."
+          },
+          "indeterminate": {
+            "label": "Secretor status unclear",
+            "sentence": "Your FUT2 variants do not fit the common patterns, so your secretor status cannot be predicted."
+          }
+        },
+        "self_check": "When a stomach bug sweeps through your household or office, are you often the one who doesn't catch it?",
+        "evidence": {
+          "grade": "A",
+          "basis": "Null allele: textbook nonsense mutation with norovirus challenge and outbreak data (as shipped: Lindesmith 2003, Thorven 2005). Weak allele: in 226 Japanese, all 45 sej/sej homozygotes had a Le(a+b-) or Le(a-b-) non-secretor phenotype and all 181 others carried a working allele (Kudo 1996); weak but detectable enzyme activity in vitro and the partial-secretor phenotype in Polynesians (Henry 1996); recent spread in East Asia (Ferrer-Admetlla 2009).",
+          "pmids": [
+            "12692541",
+            "16306606",
+            "8621666",
+            "8981090",
+            "19487333"
+          ]
+        },
+        "populations": [
+          "EAS",
+          "EUR"
+        ],
+        "caveats": [
+          "The norovirus protection claim rests on the European stop variant; it has not been shown for people whose status comes from the East Asian weak variant, and protection is strong but not absolute.",
+          "Being a non-secretor is no reason to relax hygiene around stomach bugs.",
+          "The FUT2-pseudogene fusion allele found in some East Asians is a structural change and is not tested.",
+          "Some sequencing reads at rs601338 also match a nearby pseudogene; the call deserves a quality check."
+        ],
+        "no_call_behaviour": "Policy all_required: a no-call or unexpected allele at either site -> not determined. No ancestry-dependent branch. Missing rows: decision D1 (reference = working allele at both sites).",
+        "curator_note": "Optional: adopt only if the model engine is built for other models; replaces the shipped secretor_status_fut2 if adopted. Gain: 19% of East Asians (T/T at rs1047781; 1000 Genomes EAS T = 0.44) are labelled 'Secretor (likely)' by the shipped single SNP; nothing changes for other ancestries. Kudo 1996 calls sej/sej 'nonsecretor' while Henry 1996 calls the same allele 'partial secretor'; the label 'weak or non-secretor' covers both. The self-check is the shipped one and fits only the non_secretor outcome; this is the main weakness. Table rewritten as nine explicit rows (the candidate used an 'any/any + condition' row). Ensembl GRCh37 and UCSC hg19 agree on both sites; VEP: FUT2 plus strand, rs1047781 T = Phe140 on ENST00000391876 (Ile129Phe in literature numbering), rs601338 A = stop (W154* = literature W143X)."
+      }
+    },
+    {
+      "id": "photic_sneeze",
+      "kind": "single",
+      "verdict": "keep_corrected",
+      "reasons": [
+        "Site confirmed: rs10427255 chr2:146125523 C>T, intergenic; C/T is not palindromic.",
+        "Direction resolved. Eriksson 2010 full text: alleles major/minor T/C, MAF 0.46, OR 1.32 per minor allele; sneezers 27.6% (TT), 32.1% (TC), 40.1% (CC). Risk allele = plus C = GRCh37 reference.",
+        "Wang 2019's Table 1 labels the 0.44 allele 'T', but its letters are swapped against 1000 Genomes Chinese frequencies at all nine informative SNPs in the table, including this one (CHB/CHS C = 0.46). The model counted minor alleles, so the risk allele in the Chinese cohort is C too. The reported 'paradox' is a labelling artefact. This is the verifier's inference, not a statement in the paper.",
+        "Replication criterion met at the locus (two independent genome-wide significant cohorts). The effect is modest (28% against 40%); labels softened accordingly."
+      ],
+      "changes": [
+        "'DO NOT SHIP' note replaced by the resolution.",
+        "Labels -> 'Somewhat more likely / About average chance / Somewhat less likely'; sentences reworded ('version', 'said they do it').",
+        "populations ['EAS','EUR'] -> ['EUR'] until the Chinese direction is confirmed from a second source; caveat added.",
+        "Basis rewritten with the genotype percentages and the labelling problem."
+      ],
+      "ship_conditions": [
+        "Product owner accepts a modest effect (judgement call J7).",
+        "The reference allele is the risk allele: a fixture must cover the no-row case (assumed C/C, 'somewhat more likely', with the assumed-reference caveat)."
+      ],
+      "checks": {
+        "coords": "confirmed",
+        "ref_base": "confirmed",
+        "direction": "confirmed for EUR; inferred for EAS",
+        "citations": "confirmed",
+        "grade": "B, borderline on effect size",
+        "wording": "corrected"
+      },
+      "entry": {
+        "id": "photic_sneeze",
+        "title": "Sneezing in bright light (photic sneeze)",
+        "category": "senses",
+        "gene": "intergenic, 2q22.3 (near ZEB2)",
+        "snp": {
+          "rsid": "rs10427255",
+          "chrom": "2",
+          "pos": 146125523,
+          "ref": "C",
+          "alt": "T",
+          "strand": "+"
+        },
+        "outcomes": {
+          "hom_ref": {
+            "label": "Somewhat more likely to sun-sneeze",
+            "sentence": "You carry two copies of the version linked to sneezing in bright light; in one large survey about 40% of people with this genotype said they do it, against 28% of those with no copy."
+          },
+          "het": {
+            "label": "About average chance of sun-sneezing",
+            "sentence": "You carry one copy of the version linked to sneezing when stepping into bright light; about 32% of people with this genotype said they do it in one large survey."
+          },
+          "hom_alt": {
+            "label": "Somewhat less likely to sun-sneeze",
+            "sentence": "You carry no copy of the version linked to sneezing in bright light; about 28% of people with this genotype still said they do it in one large survey."
+          }
+        },
+        "self_check": "Do you tend to sneeze when you step out into bright sunlight?",
+        "evidence": {
+          "grade": "B",
+          "basis": "Genome-wide significant in 5,390 23andMe customers (C allele OR 1.32; sneezers 27.6% of T/T, 32.1% of T/C, 40.1% of C/C; Eriksson 2010) and again in an independent Chinese cohort of 3,417 (OR 1.68 per copy of the allele at frequency 0.44, P = 5.5e-20; Wang 2019), with supporting evidence at the same locus in 11,409 Japanese (Sasayama 2018, abstract). Wang 2019 prints the 0.44 allele as T, but its Table 1 swaps the allele letters for all nine informative SNPs against 1000 Genomes Chinese frequencies, so the risk allele there is C as well (verifier's inference). Modest effect, mechanism unknown.",
+          "pmids": [
+            "20585627",
+            "30899065",
+            "29559738"
+          ]
+        },
+        "populations": [
+          "EUR"
+        ],
+        "caveats": [
+          "Shifts the odds only: most people with any genotype do not sun-sneeze.",
+          "Based on self-reported surveys.",
+          "Intergenic marker; the gene it acts through is unknown.",
+          "Seen at the same marker in a Chinese study, but that paper's allele labels are inconsistent, so the direction outside European ancestry is inferred rather than read directly."
+        ],
+        "curator_note": "Direction resolved by the verifier. Eriksson 2010 Table 1 lists rs10427255 alleles major/minor T/C, MAF 0.46, OR 1.32 per minor allele, and Table 10 gives sneezers TT 446 (27.6%), TC 849 (32.1%), CC 453 (40.1%): risk = plus C = GRCh37 REF (C/T is not palindromic; 1000G EUR C = 0.495). Wang 2019 Table 1 prints 'RA C 0.56, MA T 0.44' and its text says the minor allele T raises risk, but 1000 Genomes CHB/CHS have C = 0.46 and T = 0.54, and the same letter swap appears at all nine other-than-50/50 SNPs in that table (for example rs6448862: Wang C 0.67 / T 0.33, CHB C 0.26 / T 0.74). The regression coded the number of minor alleles, so the risk allele in Wang 2019 is the 0.44 allele = C; the paper's 'paradox' of a switched risk allele is a labelling artefact. The GWAS Catalog copied 'rs10427255-T' from the paper. EAS is left out of populations until someone confirms with the authors or with Sasayama 2018's full text (not retrievable here). The reference allele is the risk allele, so a missing row read as reference yields 'somewhat more likely'; C/C is about 25% of Europeans, so the D10 guard does not block it. The same SNP is a GWAS hit for smoking initiation and 'externalizing behaviour' with tiny effects; the panel text must not mention these. Round 1 excluded this trait as single-cohort; what changed is Wang 2019."
+      }
+    },
+    {
+      "id": "galaxolide_musk_or4d6",
+      "kind": "single",
+      "verdict": "hold",
+      "reasons": [
+        "Data are right: rs1453542 chr11:59224885 G>C, OR4D6 S151T for plus C (VEP); Li 2022 full text confirms discovery P < 3.03e-25 (n = 1,000), validation P < 1.02e-5 (n = 364), 13.27% and 7.54% of variance, and 'With few exceptions, participants homozygous for the OR4D6 variant are unable to smell Galaxolide'.",
+        "Held on inclusion grounds, not for an error. (1) The causal receptor is unresolved: no receptor in the block responded to Galaxolide in Li 2022, and Yoshikawa 2022 and Emter 2024 attribute the effect to OR5A2 P172L, so rs1453542 is a marker whose link to the causal variant is not established across ancestries. (2) The validation cohort is not genome-wide significant on its own. (3) In Europeans the SNP is nearly the same test as the shipped violet-scent SNP rs6591536 (r2 0.90 CEU, 0.88 GBR, 0.63 CHB, 0.59 JPT; Ensembl, rechecked). (4) The self-check does not work: people cannot tell which musk a detergent contains, and Galaxolide-anosmic people still smell other musks.",
+        "One candidate caveat is wrong: 'poor Galaxolide smellers are mostly good beta-ionone smellers' is an inference from linkage; Li 2022 found the two perceptions uncorrelated (rho = -0.01)."
+      ],
+      "changes": [],
+      "ship_conditions": [],
+      "checks": {
+        "coords": "confirmed",
+        "ref_base": "confirmed",
+        "direction": "confirmed",
+        "citations": "confirmed (Li 2022 full text; Yoshikawa and Emter abstracts)",
+        "grade": "B at most",
+        "wording": "one caveat wrong",
+        "inclusion": "fail"
+      },
+      "if_revisited": [
+        "Prefer the OR5A2 P172L variant itself if its rsID, coordinates and a second genotyped cohort can be verified.",
+        "Remove the beta-ionone caveat sentence quoted above.",
+        "Find a self-check a person can answer, or accept that there is none."
+      ],
+      "entry": null
+    }
+  ]
+}

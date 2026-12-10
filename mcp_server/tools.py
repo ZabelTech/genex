@@ -2728,17 +2728,30 @@ def _pmid_sort(pmid) -> int:
     return int(pmid) if str(pmid).isdigit() else 10 ** 18
 
 
+def _ancestry_decisive(anc) -> bool:
+    """True when an inferred superpopulation is sure enough to open an ancestry gate
+    (traits-v2 D14). The naive-Bayes posterior is overstated (LD-correlated markers), so
+    the gate demands the model's own claimed error to be at most 1%: the top posterior at
+    least 0.99 and no more than 0.01 of it on AFR (the population the ABO gate guards)."""
+    post = anc.posteriors or {}
+    return bool(anc.superpopulation and anc.confidence >= _ANCESTRY_DECISIVE_MIN
+                and post.get("AFR", 0.0) <= _ANCESTRY_DECISIVE_MAX_AFR)
+
+
 def _discover_population(population, lens):
-    """-> (population, source, notes, pop_freq_present). Caller value wins; else infer
-    the superpopulation; when neither resolves, population is None (rarity is never
-    invented). Missing snpedia.db / pop_freq degrade, they do not raise."""
+    """-> (population, source, notes, pop_freq_present, gate_population). Caller value
+    wins; else infer the superpopulation; when neither resolves, population is None
+    (rarity is never invented). `gate_population` is what an ancestry gate may rely on:
+    the caller's value, or the inferred one only when `_ancestry_decisive`, else None.
+    Missing snpedia.db / pop_freq degrade, they do not raise."""
     try:
         with closing(config.connect_ro("snpedia")) as sn:
             present = _has_table(sn, "pop_freq")
     except NotFound:
         present = False
     if population:
-        return population, "caller", ([] if present else [_MISSING_POP_FREQ_NOTE]), present
+        return (population, "caller", ([] if present else [_MISSING_POP_FREQ_NOTE]),
+                present, population)
     try:
         anc = _infer_ancestry()
     except GenoscopeError:
@@ -2746,7 +2759,8 @@ def _discover_population(population, lens):
     if anc is not None and anc.superpopulation:
         return (anc.superpopulation, "inferred",
                 [f"population inferred as {anc.superpopulation} (confidence "
-                 f"{anc.confidence:g}); pass population= to override"], present)
+                 f"{anc.confidence:g}); pass population= to override"], present,
+                anc.superpopulation if _ancestry_decisive(anc) else None)
     if lens == "polygenic_extremes":
         note = ("population could not be inferred; percentiles and rarity use each "
                 "score's most-populated reference panel")
@@ -2755,7 +2769,7 @@ def _discover_population(population, lens):
     else:
         note = ("population could not be inferred (too few ancestry-informative "
                 "markers); genotype rarity is unavailable")
-    return None, None, [note], present
+    return None, None, [note], present, None
 
 
 def _plus_genotype(row):
@@ -3107,7 +3121,7 @@ _REF_MISMATCH_LOGGED = set()    # trait ids already logged for ref_mismatch (per
 _WGS_MIN_VARIANTS = 2_000_000   # "looks like a whole genome": total variant rows at least this
 _ASSUMED_REF_MIN_FREQ = 0.02    # below this (ref;ref) frequency a missing row is not read as reference
 _FUN_CATEGORIES = ("taste_food", "senses", "sleep", "sport", "appearance", "metabolism",
-                   "immunity")
+                   "immunity", "blood_group")
 _FUN_POPS = ("AFR", "AMR", "EAS", "EUR", "SAS")
 _FUN_CLASSES = ("hom_ref", "het", "hom_alt")
 _FUN_TRAIT_KEYS = {"id", "title", "category", "gene", "snp", "outcomes", "self_check",
@@ -3125,10 +3139,47 @@ _FUN_UNDETERMINED_ORDER = ("no_call", "unexpected_allele", "ref_mismatch",
                            "implausible_reference")
 _FUN_CATEGORY_PHRASE = {"taste_food": "taste and food", "senses": "senses",
                         "sleep": "sleep", "sport": "sport", "appearance": "appearance",
-                        "metabolism": "metabolism", "immunity": "immunity"}
+                        "metabolism": "metabolism", "immunity": "immunity",
+                        "blood_group": "blood group"}
 _FUN_BASIS_PREFIX = ("curated panel entry, claim-level grade (not the paper-type proxy "
                      "the other lenses use): ")
 _PLACEHOLDER_ALTS = {".", "<NON_REF>", "<*>"}
+# multi-site models (traits-v2 spec)
+_INDEL_EVIDENCE_MIN = 10_000    # indel rows a genome must store before indel sites are read
+_MODEL_OVERLAP_WINDOW = 1000    # rows starting this far upstream of a site are still looked at
+_FUN_MODEL_UNDETERMINED_ORDER = _FUN_UNDETERMINED_ORDER + ("no_indel_evidence",
+                                                           "all_sites_assumed")
+_FUN_MODEL_KEYS = {"id", "title", "category", "gene", "sites", "counters", "rule",
+                   "pre_checks", "outcomes", "self_check", "evidence", "populations",
+                   "caveats", "curator_note"}
+_FUN_MODEL_REQUIRED = ("id", "title", "category", "sites", "counters", "rule", "outcomes",
+                       "self_check", "evidence", "populations", "caveats")
+_FUN_MODEL_SITE_KEYS = ("rsid", "chrom", "pos", "ref", "alt", "strand", "role")
+_FUN_RULE_KEYS = {"lookup": {"type", "counters", "rows", "default"},
+                  "thresholds": {"type", "counter", "bands"},
+                  "any_allele": {"type", "counter", "present", "absent"}}
+_FUN_ROW_KEYS = {"when", "outcome", "outcome_if_ancestry", "note"}
+_FUN_MODEL_OUTCOME_KEYS = {"label", "sentence", "indeterminate"}
+_FUN_MAX_POS = 2 ** 31          # site positions must stay far below SQLite's integer range
+_ANCESTRY_DECISIVE_MIN = 0.99   # see `_ancestry_decisive`
+_ANCESTRY_DECISIVE_MAX_AFR = 0.01
+_FUN_COUNTER_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,15}")
+_FUN_OUTCOME_KEY = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,30}")
+_FUN_MODEL_REASON_TEXT = {
+    "no_call": "a site has a missing or incomplete genotype call",
+    "unexpected_allele": ("a site has an unexpected allele or a row that does not exactly "
+                          "match the expected variant"),
+    "conflicting_rows": "a site has conflicting rows",
+    "ref_mismatch": "the reference base in this genome disagrees with the panel",
+    "no_coverage": "the coverage track does not confirm a site",
+    "not_wgs": ("this upload does not look like a whole genome, so a missing variant row "
+                "cannot be read as reference"),
+    "implausible_reference": ("a site has no variant row but the reference genotype is rare "
+                              "in this ancestry, so a missed call is more likely"),
+    "no_indel_evidence": "this upload does not show small-insertion/deletion calls",
+    "all_sites_assumed": ("no site is called or confirmed by a coverage track, so a coverage "
+                          "gap is more likely than a true all-reference result"),
+}
 
 
 @dataclass
@@ -3136,12 +3187,39 @@ class _Panel:
     traits: list      # validated trait dicts in file order, each with `file_index`
     skipped: list     # [(id_or_#index, reason)]
     fatal: str | None
+    models: list = field(default_factory=list)   # validated model dicts, `file_index` after traits
 
 
 def _nonblank(s, maxlen=None) -> bool:
     """String rule: non-empty after strip, length measured on the stripped string."""
     return (isinstance(s, str) and bool(s.strip())
             and (maxlen is None or len(s.strip()) <= maxlen))
+
+
+def _validate_common_tail(entry):
+    """Checks shared by traits and models, in order -> first failing token | None."""
+    sc = entry["self_check"]
+    if not (_nonblank(sc, 160) and sc.strip().endswith("?")):
+        return "bad_self_check"
+    ev = entry["evidence"] if isinstance(entry["evidence"], dict) else {}
+    if ev.get("grade") not in ("A", "B") or not isinstance(ev.get("grade"), str):
+        return "bad_grade"
+    if not _nonblank(ev.get("basis")):
+        return "bad_basis"
+    pm = ev.get("pmids")
+    if not (isinstance(pm, list) and pm and len(set(map(str, pm))) == len(pm)
+            and all(isinstance(p, str) and re.fullmatch(r"[0-9]+", p) for p in pm)):
+        return "bad_pmids"
+    pops = entry["populations"]
+    if not (isinstance(pops, list) and pops and len(set(map(str, pops))) == len(pops)
+            and all(isinstance(p, str) and p in _FUN_POPS for p in pops)):
+        return "bad_populations"
+    cv = entry["caveats"]
+    if not (isinstance(cv, list) and cv and all(_nonblank(c) for c in cv)):
+        return "bad_caveats"
+    if "curator_note" in entry and not _nonblank(entry["curator_note"]):
+        return "bad_curator_note"
+    return None
 
 
 def _validate_trait(entry, file_index):
@@ -3171,7 +3249,7 @@ def _validate_trait(entry, file_index):
         return None, "bad_snp.rsid"
     if not (isinstance(snp.get("chrom"), str) and snp["chrom"] in _FUN_CHROMS):
         return None, "bad_snp.chrom"
-    if not (type(snp.get("pos")) is int and snp["pos"] > 0):
+    if not (type(snp.get("pos")) is int and 0 < snp["pos"] < _FUN_MAX_POS):
         return None, "bad_snp.pos"
     if not (isinstance(snp.get("ref"), str) and snp["ref"] in ("A", "C", "G", "T")):
         return None, "bad_snp.ref"
@@ -3187,27 +3265,209 @@ def _validate_trait(entry, file_index):
                 and _nonblank(o.get("sentence"), 220)
                 and o["sentence"].strip().endswith(".")):
             return None, f"bad_outcomes.{cls}"
-    sc = entry["self_check"]
-    if not (_nonblank(sc, 160) and sc.strip().endswith("?")):
-        return None, "bad_self_check"
-    ev = entry["evidence"] if isinstance(entry["evidence"], dict) else {}
-    if ev.get("grade") not in ("A", "B") or not isinstance(ev.get("grade"), str):
-        return None, "bad_grade"
-    if not _nonblank(ev.get("basis")):
-        return None, "bad_basis"
-    pm = ev.get("pmids")
-    if not (isinstance(pm, list) and pm and len(set(map(str, pm))) == len(pm)
-            and all(isinstance(p, str) and re.fullmatch(r"[0-9]+", p) for p in pm)):
-        return None, "bad_pmids"
-    pops = entry["populations"]
-    if not (isinstance(pops, list) and pops and len(set(map(str, pops))) == len(pops)
-            and all(isinstance(p, str) and p in _FUN_POPS for p in pops)):
-        return None, "bad_populations"
-    cv = entry["caveats"]
-    if not (isinstance(cv, list) and cv and all(_nonblank(c) for c in cv)):
-        return None, "bad_caveats"
-    if "curator_note" in entry and not _nonblank(entry["curator_note"]):
-        return None, "bad_curator_note"
+    reason = _validate_common_tail(entry)
+    if reason:
+        return None, reason
+    return {**entry, "file_index": file_index}, None
+
+
+def _is_int(v) -> bool:
+    return type(v) is int
+
+
+def _validate_model_site(site) -> str | None:
+    """-> token | None for one model site (keys already checked for unknowns)."""
+    if not (isinstance(site.get("rsid"), str) and _FUN_RSID.fullmatch(site["rsid"])):
+        return "bad_site.rsid"
+    if not (isinstance(site.get("chrom"), str) and site["chrom"] in _FUN_CHROMS):
+        return "bad_site.chrom"
+    if not (_is_int(site.get("pos")) and 0 < site["pos"] < _FUN_MAX_POS):
+        return "bad_site.pos"
+    ref, alt = site.get("ref"), site.get("alt")
+    bases = lambda a: (isinstance(a, str) and 1 <= len(a) <= 50 and set(a) <= set("ACGT"))
+    if not bases(ref):
+        return "bad_site.ref"
+    if not bases(alt) or alt == ref:
+        return "bad_site.alt"
+    if len(ref) > 1 or len(alt) > 1:                  # indel site: anchored, unequal length
+        if ref[0] != alt[0] or len(ref) == len(alt):
+            return "bad_site.alt"
+    if site.get("strand") != "+":
+        return "bad_site.strand"
+    if "role" in site and not _nonblank(site["role"]):
+        return "bad_site.role"
+    return None
+
+
+def _validate_model_counters(counters, rsids) -> str | None:
+    if not (isinstance(counters, list) and counters):
+        return "bad_counters"
+    names, covered = set(), set()
+    for c in counters:
+        if not (isinstance(c, dict) and isinstance(c.get("name"), str)
+                and _FUN_COUNTER_NAME.fullmatch(c["name"]) and c["name"] not in names
+                and isinstance(c.get("terms"), list) and c["terms"]):
+            return "bad_counters"
+        names.add(c["name"])
+        in_counter = set()
+        for t in c["terms"]:
+            if not (isinstance(t, dict) and isinstance(t.get("site"), str)
+                    and t["site"] in rsids and t["site"] not in in_counter
+                    and t.get("allele") in ("alt", "ref")):
+                return "bad_counters"
+            in_counter.add(t["site"])
+        covered |= in_counter
+    return None if covered == rsids else "bad_counters"
+
+
+def _validate_model_rule(rule, model) -> str | None:
+    """Rule structure and outcome references; first failing token wins."""
+    counters = {c["name"]: 2 * len(c["terms"]) for c in model["counters"]}
+    outcomes = model["outcomes"] if isinstance(model["outcomes"], dict) else {}
+    rtype = rule.get("type") if isinstance(rule, dict) else None
+    if not isinstance(rtype, str) or rtype not in _FUN_RULE_KEYS:
+        return "bad_rule.type"
+    refs = []       # well-typed outcome references, checked against `outcomes` below
+    if rtype == "lookup":
+        names = rule.get("counters")
+        if not (isinstance(names, list) and names and len(set(map(str, names))) == len(names)
+                and all(isinstance(n, str) and n in counters for n in names)):
+            return "bad_rule.counters"
+        rows = rule.get("rows")
+        if not isinstance(rows, list):
+            return "bad_rule.rows"
+        seen = set()
+        for r in rows:
+            if not isinstance(r, dict):
+                return "bad_rule.rows"
+            when = r.get("when")
+            if not (isinstance(when, list) and len(when) == len(names)
+                    and all(_is_int(v) and 0 <= v <= counters[n]
+                            for v, n in zip(when, names))
+                    and tuple(when) not in seen):
+                return "bad_rule.rows"
+            seen.add(tuple(when))
+            if not isinstance(r.get("outcome"), str):
+                return "bad_rule.rows"
+            refs.append(r["outcome"])
+            if "note" in r and not _nonblank(r["note"]):
+                return "bad_rule.rows"
+            if "outcome_if_ancestry" in r:
+                oa = r["outcome_if_ancestry"]
+                if not (isinstance(oa, dict) and oa
+                        and all(k in _FUN_POPS or k == "unknown" for k in oa)
+                        and all(isinstance(v, str) for v in oa.values())):
+                    return "bad_rule.rows"
+                refs += list(oa.values())
+        if not isinstance(rule.get("default"), str):
+            return "bad_rule.default"
+        refs.append(rule["default"])
+    else:
+        if not (isinstance(rule.get("counter"), str) and rule["counter"] in counters):
+            return "bad_rule.counter"
+        if rtype == "thresholds":
+            bands = rule.get("bands")
+            if not (isinstance(bands, list) and bands
+                    and all(isinstance(b, dict) and _is_int(b.get("min"))
+                            and isinstance(b.get("outcome"), str) for b in bands)):
+                return "bad_rule.bands"
+            mins = [b["min"] for b in bands]
+            if (mins[0] != 0 or any(a >= b for a, b in zip(mins, mins[1:]))
+                    or mins[-1] > counters[rule["counter"]]):
+                return "bad_rule.bands"
+            refs += [b["outcome"] for b in bands]
+        else:
+            for k in ("present", "absent"):
+                if not isinstance(rule.get(k), str):
+                    return "bad_rule.outcome"
+                refs.append(rule[k])
+    if any(r not in outcomes for r in refs):
+        return "bad_rule.outcome"
+    if set(outcomes) - set(refs):
+        return "bad_rule.unused_outcome"
+    return None
+
+
+def _validate_model(entry, file_index):
+    """-> (model dict | None, reason | None); same contract as `_validate_trait`."""
+    if not isinstance(entry, dict):
+        return None, "not_object"
+    nested = [(entry.get("evidence"), set(_FUN_EVIDENCE_KEYS))]
+    for s in (entry.get("sites") if isinstance(entry.get("sites"), list) else []):
+        nested.append((s, set(_FUN_MODEL_SITE_KEYS)))
+    for c in (entry.get("counters") if isinstance(entry.get("counters"), list) else []):
+        nested.append((c, {"name", "terms"}))
+        for t in (c.get("terms") if isinstance(c, dict) and isinstance(c.get("terms"), list)
+                  else []):
+            nested.append((t, {"site", "allele"}))
+    rule = entry.get("rule")
+    if isinstance(rule, dict):
+        rt = rule.get("type")
+        nested.append((rule, _FUN_RULE_KEYS.get(rt, set().union(*_FUN_RULE_KEYS.values()))
+                       if isinstance(rt, str) else set().union(*_FUN_RULE_KEYS.values())))
+        for r in (rule.get("rows") if isinstance(rule.get("rows"), list) else []):
+            nested.append((r, _FUN_ROW_KEYS))
+        for b in (rule.get("bands") if isinstance(rule.get("bands"), list) else []):
+            nested.append((b, {"min", "outcome"}))
+    for p in (entry.get("pre_checks") if isinstance(entry.get("pre_checks"), list) else []):
+        nested.append((p, {"type"}))
+    outs = entry.get("outcomes")
+    if isinstance(outs, dict):
+        nested += [(o, _FUN_MODEL_OUTCOME_KEYS) for o in outs.values()]
+    if (set(entry) - _FUN_MODEL_KEYS
+            or any(isinstance(o, dict) and set(o) - keys for o, keys in nested)):
+        return None, "unknown_key"
+    if any(k not in entry for k in _FUN_MODEL_REQUIRED):
+        return None, "missing_key"
+    if not (isinstance(entry["id"], str) and _FUN_ID.fullmatch(entry["id"])):
+        return None, "bad_id"
+    if not _nonblank(entry["title"], 80):
+        return None, "bad_title"
+    if not isinstance(entry["category"], str) or entry["category"] not in _FUN_CATEGORIES:
+        return None, "bad_category"
+    if "gene" in entry and not _nonblank(entry["gene"]):
+        return None, "bad_gene"
+    sites = entry["sites"]
+    if not (isinstance(sites, list) and 2 <= len(sites) <= 8
+            and all(isinstance(s, dict) for s in sites)
+            and (lambda ids: len(set(ids)) == len(ids))(
+                [s["rsid"] for s in sites if isinstance(s.get("rsid"), str)])):
+        return None, "bad_sites"
+    for s in sites:
+        for k in _FUN_MODEL_SITE_KEYS[:-1]:
+            if k not in s:
+                return None, f"bad_site.{k}"
+        reason = _validate_model_site(s)
+        if reason:
+            return None, reason
+    spans = [(s["chrom"], s["pos"], s["pos"] + len(s["ref"]) - 1) for s in sites]
+    if any(a[0] == b[0] and a[1] <= b[2] and b[1] <= a[2]
+           for i, a in enumerate(spans) for b in spans[i + 1:]):
+        return None, "overlapping_sites"
+    reason = _validate_model_counters(entry["counters"], {s["rsid"] for s in sites})
+    if reason:
+        return None, reason
+    reason = _validate_model_rule(rule, entry)
+    if reason:
+        return None, reason
+    if "pre_checks" in entry:
+        pc = entry["pre_checks"]
+        if not (isinstance(pc, list)
+                and all(isinstance(p, dict) and p.get("type") == "not_all_assumed"
+                        for p in pc)):
+            return None, "bad_pre_checks"
+    outcomes = entry["outcomes"]
+    for k, o in outcomes.items():
+        if not (_FUN_OUTCOME_KEY.fullmatch(k) and isinstance(o, dict)
+                and _nonblank(o.get("label"), 40) and _nonblank(o.get("sentence"), 220)
+                and o["sentence"].strip().endswith(".")
+                and ("indeterminate" not in o or o["indeterminate"] is True)):
+            return None, f"bad_outcomes.{k}"
+    if all(o.get("indeterminate") for o in outcomes.values()):
+        return None, "bad_outcomes"
+    reason = _validate_common_tail(entry)
+    if reason:
+        return None, reason
     return {**entry, "file_index": file_index}, None
 
 
@@ -3241,13 +3501,17 @@ def _read_panel() -> _Panel:
     if not isinstance(data, dict) or not isinstance(data.get("traits"), list):
         return fatal("traits_panel.json has the wrong shape (expected an object with a "
                      "traits list)")
-    if type(data.get("schema_version")) is not int or data["schema_version"] != 1:
-        return fatal("unsupported schema_version (expected 1)")
+    if type(data.get("schema_version")) is not int or data["schema_version"] != 2:
+        return fatal("unsupported schema_version (expected 2)")
     if data.get("build") != "GRCh37":
         return fatal("unsupported build (expected GRCh37)")
-    if not data["traits"]:
+    raw_models = data.get("models", [])
+    if not isinstance(raw_models, list):
+        return fatal("traits_panel.json has the wrong shape (expected an object with a "
+                     "traits list)")
+    if not data["traits"] and not raw_models:
         return fatal("traits_panel.json has no traits")
-    traits, skipped = [], []
+    traits, models, skipped = [], [], []
     seen_id, seen_rsid, seen_site = set(), set(), set()
     for i, entry in enumerate(data["traits"]):
         t, reason = _validate_trait(entry, i)
@@ -3266,7 +3530,24 @@ def _read_panel() -> _Panel:
         seen_id.add(t["id"]); seen_rsid.add(t["snp"]["rsid"])
         seen_site.add((t["snp"]["chrom"], t["snp"]["pos"]))
         traits.append(t)
-    return _Panel(traits, skipped, None)
+    for i, entry in enumerate(raw_models):
+        m, reason = _validate_model(entry, len(data["traits"]) + i)
+        if m is not None:       # a duplicating model is skipped whole and adds nothing
+            sites = [(s["chrom"], s["pos"]) for s in m["sites"]]
+            if m["id"] in seen_id:
+                m, reason = None, "duplicate_id"
+            elif any(s["rsid"] in seen_rsid for s in m["sites"]):
+                m, reason = None, "duplicate_rsid"
+            elif any(s in seen_site for s in sites):
+                m, reason = None, "duplicate_site"
+        if m is None:
+            mid = entry.get("id") if isinstance(entry, dict) else None
+            skipped.append((mid if _nonblank(mid) else f"#m{i}", reason))
+            continue
+        seen_id.add(m["id"]); seen_rsid.update(s["rsid"] for s in m["sites"])
+        seen_site.update(sites)
+        models.append(m)
+    return _Panel(traits, skipped, None, models)
 
 
 def _looks_like_wgs(conn) -> bool:
@@ -3323,11 +3604,22 @@ def _site_rows(gn, snp):
 class _FunCtx:
     ref_freq: dict = field(default_factory=dict)   # rsid -> freq of the (ref;ref) genotype
     _wgs: bool | None = None
+    _indel_ok: bool | None = None
 
     def looks_wgs(self, gn) -> bool:
         if self._wgs is None:
             self._wgs = _looks_like_wgs(gn)
         return self._wgs
+
+    def indel_evidence(self, gn) -> bool:
+        """The genome stores at least _INDEL_EVIDENCE_MIN small-indel rows (bounded count)."""
+        if self._indel_ok is None:
+            n = gn.execute("SELECT count(*) FROM (SELECT 1 FROM variants WHERE "
+                           "length(ref) <> length(alt) AND alt <> '' AND "
+                           "alt NOT GLOB '*[^ACGTacgt]*' LIMIT ?)",
+                           (_INDEL_EVIDENCE_MIN,)).fetchone()[0]
+            self._indel_ok = n >= _INDEL_EVIDENCE_MIN
+        return self._indel_ok
 
 
 @dataclass
@@ -3361,21 +3653,36 @@ def _determine_genotype(gn, trait, ctx) -> _Geno:
     if "unexpected_allele" in kinds:
         return _Geno(reason="unexpected_allele")
     matching = [r for r, k in zip(rows, kinds) if k == "match"]
-    allowed = {snp["ref"], snp["alt"]}
     if matching:                                          # case 1
-        pairs = [(r, _gt_alleles(r["gt"], r["ref"], r["alt"])) for r in matching]
-        if any(a is None or len(a) != 2 for _, a in pairs):
-            return _Geno(reason="no_call")
-        pairs = [(r, tuple(sorted(x.upper() for x in a))) for r, a in pairs]
-        if any(x not in allowed for _, p in pairs for x in p):
-            return _Geno(reason="unexpected_allele")
-        nonref = [(r, p) for r, p in pairs if p != (snp["ref"], snp["ref"])]
-        use = nonref or pairs      # 0/0 split siblings never conflict with a non-ref row
-        if len({p for _, p in use}) > 1:
-            return _Geno(reason="conflicting_rows")
-        row, pair = use[0]         # rows are ordered weakest evidence first
+        res = _reduce_matching_rows(matching, snp["ref"], snp["alt"])
+        if isinstance(res, str):
+            return _Geno(reason=res)
+        row, pair = res
         return _Geno(cls=_class_of(pair, snp), call_row=row, stored_chrom=row["chrom"],
                      genotype=f"({pair[0]};{pair[1]})")
+    return _missing_row_geno(gn, snp, ctx)
+
+
+def _reduce_matching_rows(matching, ref, alt):
+    """Matching rows of one site -> (row, sorted allele pair) | reason token."""
+    allowed = {ref, alt}
+    pairs = [(r, _gt_alleles(r["gt"], r["ref"], r["alt"])) for r in matching]
+    if any(a is None or len(a) != 2 for _, a in pairs):
+        return "no_call"
+    pairs = [(r, tuple(sorted(x.upper() for x in a))) for r, a in pairs]
+    if any(x not in allowed for _, p in pairs for x in p):
+        return "unexpected_allele"
+    nonref = [(r, p) for r, p in pairs if p != (ref, ref)]
+    use = nonref or pairs      # 0/0 split siblings never conflict with a non-ref row
+    if len({p for _, p in use}) > 1:
+        return "conflicting_rows"
+    return use[0]              # rows are ordered weakest evidence first
+
+
+def _missing_row_geno(gn, snp, ctx) -> _Geno:
+    """A site with no usable row: the coverage track decides, else not WGS-like, else a
+    rare reference genotype is implausible, else assumed reference. Shared by traits and
+    models (an indel site has no ref_freq entry, so it has no plausibility guard)."""
     ref_gt = f"({snp['ref']};{snp['ref']})"
     c = snp["chrom"]
     if _has_table(gn, "callable_regions"):                # case 2: the track decides
@@ -3393,6 +3700,142 @@ def _determine_genotype(gn, trait, ctx) -> _Geno:
     if f is not None and f < _ASSUMED_REF_MIN_FREQ:
         return _Geno(reason="implausible_reference")
     return _Geno(cls="hom_ref", assumed=True, genotype=ref_gt)
+
+
+@dataclass
+class _SiteRes:
+    kind: str                     # called | confirmed | assumed | unread | ref_mismatch
+    copies: int = 0               # alt copies (0 for confirmed / assumed)
+    reason: str | None = None     # unread reason token
+    call_row: object = None
+    stored_chrom: str | None = None
+
+
+@dataclass
+class _ModelEval:
+    outcome_key: str | None = None    # set for a determinate or an indeterminate outcome
+    reason: str | None = None         # set for a non-determination
+    sites: list = field(default_factory=list)         # _SiteRes per model site, in order
+    forced_unread: list = field(default_factory=list)  # unread rsids the outcome ignores
+    call_rows: list = field(default_factory=list)
+    assumed: list = field(default_factory=list)
+    confirmed: list = field(default_factory=list)
+
+
+def _classify_model_row(row, site) -> str:
+    """-> 'match' | 'ref_mismatch' | 'unexpected_allele' for a row overlapping `site`
+    (spec "Site determination"): only the exact expected REF/ALT is a match."""
+    R = (row["ref"] or "").upper()
+    A = (row["alt"] or "").upper()
+    if "," in A:
+        return "unexpected_allele"
+    if row["pos"] == site["pos"] and R == site["ref"]:
+        return "match" if A == site["alt"] or A in _PLACEHOLDER_ALTS else "unexpected_allele"
+    if (row["pos"] == site["pos"] and len(R) == 1 and R in "ACGT"
+            and len(site["ref"]) == 1):
+        return "ref_mismatch"
+    return "unexpected_allele"
+
+
+def _model_site_rows(gn, site):
+    """Rows whose span overlaps the site's span, weakest evidence first."""
+    c, W = site["chrom"], _MODEL_OVERLAP_WINDOW
+    end = site["pos"] + len(site["ref"]) - 1
+    dpgq = _has_columns(gn, "variants", "dp", "gq")
+    order = "gq IS NULL, gq, dp IS NULL, dp, rowid" if dpgq else "rowid"
+    rows = gn.execute(
+        "SELECT rsid, chrom, pos, ref, alt, gt, filter" + (", dp, gq" if dpgq else "")
+        + " FROM variants WHERE chrom IN (?, ?) AND pos BETWEEN ? AND ? ORDER BY " + order,
+        (c, f"chr{c}", site["pos"] - W, end)).fetchall()
+    return [r for r in rows if r["pos"] + max(len(r["ref"] or ""), 1) - 1 >= site["pos"]]
+
+
+def _determine_model_site(gn, site, ctx) -> _SiteRes:
+    rows = _model_site_rows(gn, site)
+    if not rows:
+        g = _missing_row_geno(gn, site, ctx)
+        if g.cls is None:
+            return _SiteRes("unread", reason=g.reason)
+        return _SiteRes("confirmed" if g.confirmed else "assumed", stored_chrom=g.stored_chrom)
+    kinds = [_classify_model_row(r, site) for r in rows]
+    if "ref_mismatch" in kinds:
+        return _SiteRes("ref_mismatch", reason="ref_mismatch")
+    if "unexpected_allele" in kinds:
+        return _SiteRes("unread", reason="unexpected_allele")
+    res = _reduce_matching_rows([r for r, k in zip(rows, kinds) if k == "match"],
+                                site["ref"], site["alt"])
+    if isinstance(res, str):
+        return _SiteRes("unread", reason=res)
+    row, pair = res
+    return _SiteRes("called", copies=pair.count(site["alt"]), call_row=row,
+                    stored_chrom=row["chrom"])
+
+
+def _counter_values(model, copies) -> dict:
+    """name -> summed allele count; `copies` maps rsid -> alt copies (0..2)."""
+    return {c["name"]: sum(copies[t["site"]] if t["allele"] == "alt"
+                           else 2 - copies[t["site"]] for t in c["terms"])
+            for c in model["counters"]}
+
+
+def _apply_rule(model, counters, pop) -> str:
+    """Counter values -> outcome key (rule, then the ancestry gate for lookup rows)."""
+    rule = model["rule"]
+    if rule["type"] == "lookup":
+        key = [counters[n] for n in rule["counters"]]
+        row = next((r for r in rule["rows"] if r["when"] == key), None)
+        if row is None:
+            return rule["default"]
+        return row.get("outcome_if_ancestry", {}).get(pop or "unknown", row["outcome"])
+    v = counters[rule["counter"]]
+    if rule["type"] == "thresholds":
+        return [b for b in rule["bands"] if b["min"] <= v][-1]["outcome"]
+    return rule["present"] if v >= 1 else rule["absent"]
+
+
+def _resolve_unread(model, copies, unread, pop) -> str | None:
+    """Outcome key if every 0/1/2 completion of the unread sites gives the same one."""
+    combos = [()]
+    for _ in unread:
+        combos = [c + (v,) for c in combos for v in range(3)]
+    outs = {_apply_rule(model, _counter_values(model, {**copies, **dict(zip(unread, c))}),
+                        pop) for c in combos}
+    return next(iter(outs)) if len(outs) == 1 else None
+
+
+def _determine_model(gn, model, ctx, pop) -> _ModelEval:
+    """`pop` is the gate population (see `_discover_population`), not the display one."""
+    sites = model["sites"]
+    if any(len(s["ref"]) > 1 or len(s["alt"]) > 1 for s in sites):       # 1: indel evidence
+        if not (ctx.looks_wgs(gn) and ctx.indel_evidence(gn)):
+            return _ModelEval(reason="no_indel_evidence")
+    res = [_determine_model_site(gn, s, ctx) for s in sites]             # 2: sites
+    ev = _ModelEval(sites=res)
+    bad = next((s for s, r in zip(sites, res) if r.kind == "ref_mismatch"), None)
+    if bad is not None:                                                  # 3: hard stop
+        if model["id"] not in _REF_MISMATCH_LOGGED:
+            _REF_MISMATCH_LOGGED.add(model["id"])
+            _panel_log.error("panel model %s: genome REF disagrees with panel ref %s at "
+                             "%s:%s; model not determined", model["id"], bad["ref"],
+                             bad["chrom"], bad["pos"])
+        ev.reason = "ref_mismatch"
+        return ev
+    ev.assumed = [s["rsid"] for s, r in zip(sites, res) if r.kind == "assumed"]
+    ev.confirmed = [s["rsid"] for s, r in zip(sites, res) if r.kind == "confirmed"]
+    ev.call_rows = [r.call_row for r in res if r.kind == "called"]
+    if (any(p["type"] == "not_all_assumed" for p in model.get("pre_checks", []))
+            and ev.assumed and not ev.call_rows and not ev.confirmed):   # 4: pre-check
+        ev.reason = "all_sites_assumed"
+        return ev
+    copies = {s["rsid"]: r.copies for s, r in zip(sites, res) if r.kind != "unread"}
+    unread = [s["rsid"] for s, r in zip(sites, res) if r.kind == "unread"]
+    key = _resolve_unread(model, copies, unread, pop)                    # 5: monotone rule
+    if key is None:
+        reasons = {r.reason for r in res if r.kind == "unread"}
+        ev.reason = next((t for t in _FUN_UNDETERMINED_ORDER if t in reasons), "no_call")
+        return ev
+    ev.outcome_key, ev.forced_unread = key, unread
+    return ev
 
 
 def _fun_pop_freq(pop, rsids):
@@ -3429,7 +3872,76 @@ def _fun_corpus(pmids):
     return found, ({str(r["pmid"]) for r in rows if r["retracted"]} if has_ret else set()), True
 
 
-def _discover_fun(pop, min_evidence, limit, offset) -> _LensResult:
+def _model_insight(model, ev, pop, in_corpus, retracted):
+    """-> (sort key, Insight, assumed flag) for one evaluated model (spec "Insight fields")."""
+    evid = model["evidence"]
+    det = ev.outcome_key is not None
+    outcome = model["outcomes"][ev.outcome_key] if det else None
+    indeterminate = bool(outcome and outcome.get("indeterminate"))
+    caveats = list(model["caveats"])
+    call, outside = None, False
+    if det:
+        cqs = []
+        for r in ev.call_rows:
+            keys = r.keys()
+            dp = r["dp"] if "dp" in keys else None
+            gq = r["gq"] if "gq" in keys else None
+            cqs.append(CallQuality(dp=dp, gq=gq, filter=r["filter"],
+                                   low_confidence=_low_confidence(dp, gq, r["filter"])))
+        if cqs:     # weakest: a low-confidence row first, then the lowest gq (no gq = weakest)
+            call = min(cqs, key=lambda c: (not c.low_confidence,
+                                           -1 if c.gq is None else c.gq))
+            if call.low_confidence:
+                caveats.append("low_confidence_call")
+        if ev.assumed:
+            caveats.append("assumed_reference_no_coverage_track")
+            caveats.append("assumed_reference_sites: " + ", ".join(ev.assumed))
+        if ev.confirmed:
+            caveats.append("confirmed_reference_by_coverage")
+        if ev.forced_unread:
+            caveats.append("unread_sites_do_not_change_outcome: "
+                           + ", ".join(ev.forced_unread))
+        unknown_anc = pop is None
+        outside = unknown_anc or pop not in model["populations"]
+        if outside:
+            caveats.append("ancestry_unknown" if unknown_anc
+                           else "outside_established_ancestry")
+    pmids = [p for p in evid["pmids"] if p not in retracted]
+    if len(pmids) < len(evid["pmids"]):
+        caveats.append("curated_citation_retracted")
+    nxt = []
+    if det:
+        called = [(s, r) for s, r in zip(model["sites"], ev.sites) if r.kind == "called"]
+        nxt = [f"query_variant(chrom={r.stored_chrom!r}, pos={s['pos']})"
+               for s, r in called[:3]]
+        lit = next((p for p in pmids if p in in_corpus), None)
+        if lit:
+            nxt.append(f"search_literature(pmid={lit!r})")
+        if indeterminate:
+            caveats.append("indeterminate_result")
+    else:
+        caveats.append(f"not_determined_{ev.reason}")
+    low = bool(call and call.low_confidence)
+    ins = Insight(
+        id=model["id"], kind="trait", source="curated_panel",
+        title=f"{model['title']}: " + (outcome["label"] if det else "not determined"),
+        why=(f"A curated {_FUN_CATEGORY_PHRASE[model['category']]} prediction from "
+             f"{len(model['sites'])} DNA sites that you can check against your own "
+             f"experience (curated evidence grade {evid['grade']})."),
+        gene=model.get("gene"), genotype=None, rarity=None,
+        evidence=Evidence(grade=evid["grade"], basis=_FUN_BASIS_PREFIX + evid["basis"],
+                          pmids=pmids),
+        call=call, caveats=caveats, clump_size=1, next=nxt,
+        outcome=(outcome["sentence"] if det
+                 else f"Not determined: {_FUN_MODEL_REASON_TEXT[ev.reason]}."),
+        self_check=model["self_check"] if det and not indeterminate else None,
+        category=model["category"])
+    key = (not det or indeterminate, low, outside, _GRADE_ORDER[evid["grade"]],
+           model["file_index"])
+    return key, ins, bool(det and ev.assumed)
+
+
+def _discover_fun(pop, gate_pop, min_evidence, limit, offset) -> _LensResult:
     panel = _load_panel()
     if panel.fatal:
         return _LensResult([], 0, 0, [f"fun panel unavailable: {panel.fatal}; the other "
@@ -3441,16 +3953,19 @@ def _discover_fun(pop, min_evidence, limit, offset) -> _LensResult:
                      + "); the rest are shown")
     bar = _GRADE_ORDER[min_evidence]
     kept = [t for t in panel.traits if _GRADE_ORDER[t["evidence"]["grade"]] <= bar]
-    withheld = len(panel.traits) - len(kept)
-    freqs = _fun_pop_freq(pop, [t["snp"]["rsid"] for t in kept]) if kept else {}
+    kept_models = [m for m in panel.models if _GRADE_ORDER[m["evidence"]["grade"]] <= bar]
+    withheld = len(panel.traits) + len(panel.models) - len(kept) - len(kept_models)
+    sites = [t["snp"] for t in kept] + [s for m in kept_models for s in m["sites"]]
+    freqs = _fun_pop_freq(pop, [s["rsid"] for s in sites]) if sites else {}
     ctx = _FunCtx()
-    for t in kept:
-        sn = t["snp"]
+    for sn in sites:
+        if len(sn["ref"]) > 1 or len(sn["alt"]) > 1:    # no single-base label for an indel
+            continue
         f = freqs.get(sn["rsid"], {}).get(f"{sn['ref']};{sn['ref']}")
         if f is not None:
             ctx.ref_freq[sn["rsid"]] = f
-    eligible, undetermined = [], {}
-    if kept:
+    eligible, undetermined, evals = [], {}, []
+    if kept or kept_models:
         with closing(config.connect_ro("genome")) as gn:
             for t in kept:
                 g = _determine_genotype(gn, t, ctx)
@@ -3458,6 +3973,11 @@ def _discover_fun(pop, min_evidence, limit, offset) -> _LensResult:
                     undetermined[g.reason] = undetermined.get(g.reason, 0) + 1
                 else:
                     eligible.append((t, g))
+            evals = [(m, _determine_model(gn, m, ctx, gate_pop)) for m in kept_models]
+    model_und = {}
+    for _, e in evals:
+        if e.outcome_key is None:
+            model_und[e.reason] = model_und.get(e.reason, 0) + 1
     n_und = sum(undetermined.values())
     if n_und:
         parts = ", ".join(f"{r}: {undetermined[r]}" for r in _FUN_UNDETERMINED_ORDER
@@ -3475,7 +3995,14 @@ def _discover_fun(pop, min_evidence, limit, offset) -> _LensResult:
                      "determined because the genome has no variant row at the site but "
                      f"the reference genotype is rare in {pop} ancestry, so a missed call "
                      "is more likely than a true reference genotype")
-    all_pmids = {p for t, _ in eligible for p in t["evidence"]["pmids"]}
+    if model_und:
+        parts = ", ".join(f"{r}: {model_und[r]}" for r in _FUN_MODEL_UNDETERMINED_ORDER
+                          if model_und.get(r))
+        notes.append(f"{sum(model_und.values())} model(s) were not determined from this "
+                     "genome and are listed after every result with a determinate outcome "
+                     f"({parts})")
+    all_pmids = ({p for t, _ in eligible for p in t["evidence"]["pmids"]}
+                 | {p for m, _ in evals for p in m["evidence"]["pmids"]})
     in_corpus, retracted, _avail = (_fun_corpus(all_pmids) if all_pmids
                                     else (set(), set(), False))
     ranked = []
@@ -3532,12 +4059,14 @@ def _discover_fun(pop, min_evidence, limit, offset) -> _LensResult:
                               pmids=pmids),
             call=call, caveats=caveats, clump_size=1, next=nxt,
             outcome=out["sentence"], self_check=t["self_check"], category=t["category"])
-        ranked.append(((bool(call and call.low_confidence), outside,
-                        _GRADE_ORDER[ev["grade"]], t["file_index"]), ins, g))
+        ranked.append(((False, bool(call and call.low_confidence), outside,
+                        _GRADE_ORDER[ev["grade"]], t["file_index"]), ins, g.assumed))
+    for m, e in evals:
+        ranked.append(_model_insight(m, e, pop, in_corpus, retracted))
     ranked.sort(key=lambda x: x[0])
     total = len(ranked)
     insights = [i for _, i, _ in ranked[offset:offset + limit]]
-    n_assumed = sum(1 for _, _, g in ranked if g.assumed)
+    n_assumed = sum(1 for _, _, assumed in ranked if assumed)
     if n_assumed:
         notes.append(f"{n_assumed} result(s) assume a homozygous-reference genotype "
                      "because the genome has no variant at the site and no coverage track "
@@ -3552,13 +4081,13 @@ def _discover_fun(pop, min_evidence, limit, offset) -> _LensResult:
 
 def _discover(lens, min_evidence, population, limit, offset) -> DiscoverOut:
     """Blocking worker for `discover`; arguments are already validated/normalised."""
-    pop, src, notes, has_pf = _discover_population(population, lens)
+    pop, src, notes, has_pf, gate_pop = _discover_population(population, lens)
     base = None
     if lens == "polygenic_extremes":
         r = _discover_prs(pop, min_evidence, limit, offset)
         base = r.base_rate
     elif lens == "fun":
-        r = _discover_fun(pop, min_evidence, limit, offset)
+        r = _discover_fun(pop, gate_pop, min_evidence, limit, offset)
     else:
         r = _discover_genotype_lenses(lens, min_evidence, pop, has_pf, limit, offset)
     return DiscoverOut(
