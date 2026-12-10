@@ -30,7 +30,8 @@ from unittest import mock
 
 import build_clinvar
 from mcp_server import clinical, config
-from mcp_server.clinical import (CANNOT_SEE, CAVEAT_TEXT, INTERPRETATION_TEXT, RULE_NOTES,
+from mcp_server.clinical import (CANNOT_SEE, CAVEAT_TEXT, INTERPRETATION_TEXT,
+                                 ClinicalFinding, RULE_NOTES,
                                  SENSITIVE_GENES, acmg_rule_met, caveats_for, chrom_class,
                                  clinical_variants, held_back_call, interpret, is_common,
                                  page_call, parse_gt)
@@ -2306,3 +2307,88 @@ class GenccRealTitleTests(_Tmp):
         build_clinvar.build_catalog(vcf, tsv, out, log=lambda *a: None)
         self.assertEqual(catalog_rows(out, "SELECT gene, moi FROM gencc ORDER BY gene"),
                          [("RECA", "DG"), ("RECY", "YL")])
+
+
+class ClaimGradeTests(_World):
+    """claim-evidence spec section 10 / D4. The finding's own grade comes from ClinVar's
+    review status, not from how many papers cite it: a `discover` grade is a proxy built
+    from paper types, and reusing it here would understate an expert-panel claim and
+    overstate a single-submitter one."""
+
+    def test_the_star_to_grade_table(self):
+        for stars, grade in ((4, "A"), (3, "A"), (2, "B"), (1, "C")):
+            g, basis = clinical._claim_grade(stars, "a status", 0)
+            self.assertEqual(g, grade, stars)
+            self.assertEqual(basis, "claim-level: ClinVar review status 'a status' "
+                                    f"({stars} star(s))")
+
+    def test_low_penetrance_caps_at_b_and_says_so(self):
+        """A low-penetrance record says the variant often does not cause the condition;
+        that is a weaker claim about THIS person whatever the review status, so an
+        expert-panel record is capped rather than reported at A."""
+        for stars in (3, 4):
+            g, basis = clinical._claim_grade(stars, "a status", 1)
+            self.assertEqual(g, "B", stars)
+            self.assertTrue(basis.endswith("; capped at B: low penetrance"), basis)
+
+    def test_the_cap_does_not_raise_a_lower_grade(self):
+        for stars, grade in ((2, "B"), (1, "C")):
+            g, basis = clinical._claim_grade(stars, "a status", 1)
+            self.assertEqual(g, grade, stars)
+            self.assertIn("; capped at B: low penetrance", basis)
+
+    def test_a_zero_star_record_would_fail_loud(self):
+        """0-star records are stored but never reported (min_stars is 1-4). If one ever
+        reached `_render`, a silent default grade would be a guess about an unreviewed
+        claim."""
+        with self.assertRaises(KeyError):
+            clinical._claim_grade(0, "no_assertion_criteria_provided", 0)
+
+    def test_the_grade_reaches_the_tool_output(self):
+        out = call(self.W, min_stars=1, limit=25)
+        got = {f.id: (f.stars, f.grade, f.basis, f.review_status, f.low_penetrance)
+               for f in out.findings}
+        self.assertTrue(got)
+        for fid, (stars, grade, basis, status, low) in got.items():
+            table = {4: "A", 3: "A", 2: "B", 1: "C"}[stars]
+            self.assertEqual(grade, "B" if (low and table == "A") else table, fid)
+            # the status quoted is the finding's OWN `review_status`, so the two can
+            # never drift apart in the response the person reads
+            self.assertTrue(basis.startswith(f"claim-level: ClinVar review status "
+                                             f"'{status}' ({stars} star(s))"), fid)
+        self.assertEqual({v[1] for v in got.values()}, {"A", "B", "C"})
+
+    def test_the_hfe_low_penetrance_finding_is_capped_end_to_end(self):
+        f = one(call(self.W), "HFE")
+        self.assertEqual((f.stars, f.low_penetrance, f.grade), (2, True, "B"))
+        self.assertEqual(f.basis, "claim-level: ClinVar review status "
+                                  f"'{f.review_status}' (2 star(s)); "
+                                  "capped at B: low penetrance")
+
+    def test_only_two_fields_were_added_and_nothing_was_reordered(self):
+        """The rest of the response must be byte-identical to the pre-change output for
+        the same fixture: this stream adds evidence wording, it does not re-rank or
+        re-word clinical findings. The field list below is the pre-change one with
+        `grade` and `basis` inserted; `_sort_key` reads neither."""
+        self.assertEqual(tuple(ClinicalFinding.model_fields), (
+            "id", "chrom", "pos", "ref", "alt", "rsid", "genes", "conditions",
+            "significance", "low_penetrance", "other_terms", "stars", "review_status",
+            "review_status_plain", "molecular_consequence", "zygosity", "gt", "call",
+            "clinvar", "inheritance", "interpretation", "interpretation_text",
+            "grade", "basis", "acmg_reportable", "same_gene_partners", "caveats",
+            "caveat_text", "next"))
+        out = call(self.W, min_stars=1, limit=25)
+        order = [f.id for f in out.findings]
+        with mock.patch.object(clinical, "_claim_grade",
+                               return_value=("A", "claim-level: x")):
+            flat = call(self.W, min_stars=1, limit=25)
+        self.assertEqual([f.id for f in flat.findings], order)
+        self.assertEqual(
+            [f.model_dump(exclude={"grade", "basis"}) for f in flat.findings],
+            [f.model_dump(exclude={"grade", "basis"}) for f in out.findings])
+
+    def test_the_docstring_says_the_grade_is_not_discovers(self):
+        d = " ".join(clinical_variants.__doc__.split())
+        self.assertIn("Each finding's `grade`/`basis` rest on ClinVar's review status, "
+                      "not on discover's grades.", d)
+        self.assertLess(len(d), 1500)

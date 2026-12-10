@@ -26,7 +26,8 @@ from .schemas import (AncestryOut, AncestrySummary, AnnotationSummary, Article, 
                       CallQuality, CallQualityStats, Capped, CoverageSummary, DiscoverOut,
                       ErrorOut, Evidence, Finding, FindingsOut, FrequencyBands,
                       FrequencyOut, FrequencyPopulation, FrequencySummary,
-                      GenomeSummaryOut, Insight, LiteratureOut, PrsHeadline, PrsOut,
+                      GenomeSummaryOut, GwasStatement, Insight, LiteratureOut,
+                      PrsHeadline, PrsOut,
                       PrsValidation, Rarity, RiskFactor, SexCheck, SnpediaCounts,
                       SummarySubject, VariantCounts, VariantOut, VariantsOut)
 
@@ -2043,7 +2044,9 @@ def _infer_ancestry_hooked() -> AncestryOut:
         has_gt = _has_genotype_attrs()
         if has_gt:
             out.next.append(f"query_findings(population={pop!r})")
-            out.next.append(f"discover(population={pop!r})")
+            # the ancestry hooks exist to show RARITY, which the new default lens no
+            # longer foregrounds, so they name the lens that does (claim-evidence §11)
+            out.next.append(f"discover(lens='surprising', population={pop!r})")
         if _has_precomputed_prs():
             out.next.append(f"polygenic_scores(population={pop!r})")
     return out
@@ -2680,6 +2683,29 @@ def _frequency_summary(stats, state, anc, notes) -> FrequencySummary | None:
         return None
 
 
+def _pgx_bundle_loads() -> bool:
+    """Whether the pharmacogenomics bundle parses, without calling any gene (D10). A
+    cheap check: `load_bundle` caches on (path, mtime)."""
+    try:
+        from . import pgx                   # function-local: pgx imports .tools
+        pgx.load_bundle()
+        return True
+    except GenoscopeError:
+        return False
+    except Exception:                       # noqa: BLE001 — an optional hint
+        _log.exception("pharmacogenomics bundle check failed")
+        return False
+
+
+def _any_highlights_source(annotation) -> bool:
+    """`discover()` is offered when ANY source of the default deck works (D10), not only
+    SNPedia: the deck is a blend, so one working source already makes it useful."""
+    return bool(annotation.snpedia is not None
+                or _load_panel().traits
+                or (annotation.polygenic_scores_evaluated or 0) > 0
+                or _pgx_bundle_loads())
+
+
 def _genome_summary() -> GenomeSummaryOut:
     notes: list[str] = []
     with closing(config.connect_ro("genome")) as gn:       # NotFound -> standard ErrorOut
@@ -2716,7 +2742,7 @@ def _genome_summary() -> GenomeSummaryOut:
     annotation = _annotation(notes)
     frequency = _frequency_summary(stats, fstate, annotation.ancestry, notes)
     nxt = []
-    if annotation.snpedia is not None:
+    if _any_highlights_source(annotation):
         nxt.append("discover()")
     if _load_panel().traits:    # the fun lens needs only the panel and the genome
         nxt.append("discover(lens='fun')")
@@ -2754,7 +2780,8 @@ _DISCOVER_RARE_FREQ = 0.05
 _DISCOVER_MIN_MAGNITUDE = 1.0
 _DISCOVER_TAIL_PERCENT = 5.0
 _DISCOVER_LIMIT_MAX = 25
-_DISCOVER_LENSES = ("surprising", "good_news", "risks", "polygenic_extremes", "fun")
+_DISCOVER_LENSES = ("surprising", "good_news", "risks", "polygenic_extremes", "fun",
+                    "highlights", "actionable")
 _GRADE_ORDER = {"A": 0, "B": 1, "C": 2, "D": 3}   # ascending = best first; null -> 4
 _GRADE_NULL = 4
 _TIER_LABEL = {4: "a meta-analysis, systematic review or guideline",
@@ -2767,6 +2794,121 @@ _MISSING_POP_FREQ_NOTE = ("population frequency table (pop_freq) is not built; "
                           "genotype rarity is unavailable")
 _ARTIFACT_SENTENCE = (" A value beyond every reference individual can also indicate a "
                       "scoring artifact.")
+
+# ── evidence.basis prefixes (claim-evidence spec §3) ─────────────────────────
+# The first word of `basis` carries the evidence LEVEL; there is no separate field (D5).
+# One fixed prefix per source, and no insight from any lens carries another.
+_CLAIM_PREFIX = "claim-level: "     # curated panel, CPIC pharmacogenomics, GWAS statement
+_PROXY_PREFIX = "paper-type proxy: "   # SNPedia genotype / genoset (incl. the degraded path)
+_SCORE_PREFIX = "score-level: "     # polygenic score (the score's published validation)
+_BASIS_PREFIXES = (_CLAIM_PREFIX, _PROXY_PREFIX, _SCORE_PREFIX)
+
+# ── actionability (spec §4.1) ────────────────────────────────────────────────
+_ACTIONABILITIES = ("none", "lifestyle", "discuss_with_clinician")
+# Matched on the PANEL ENTRY id (traits_panel.json `id`), not on Insight.id: two of the
+# three are single-SNP traits whose insight id is the rsID (rs671, rs1229984). A code-side
+# list, because a new JSON key would have to loosen the strict panel key check (D6).
+_LIFESTYLE_PANEL_IDS = frozenset({"lactase_persistence", "alcohol_flush_aldh2",
+                                  "alcohol_flush_adh1b"})
+
+# ── sensitivity (spec §4.2; D7, D12, D15) ───────────────────────────────────
+_SENSITIVITIES = ("light", "health", "serious")
+# Sources whose own classification is trusted over the keyword guess, so an item of theirs
+# is never made `serious` by a keyword in its title (rule 3). `lineage` is in D7's list;
+# no `discover` source emits it yet, so only `_sensitivity` itself can be asked about it.
+_LIGHT_SOURCES = frozenset({"curated_panel", "lineage"})
+# D12: serious genes = the bundled ACMG SF list + this fixed list (research §7).
+_SERIOUS_GENES = frozenset({
+    "BRCA1", "BRCA2", "PALB2", "MLH1", "MSH2", "MSH6", "PMS2", "EPCAM", "APC", "MUTYH",
+    "TP53", "PTEN", "CDH1", "STK11", "LRRK2", "GBA", "GBA1", "SNCA", "PSEN1", "PSEN2",
+    "APP", "MAPT", "GRN", "C9orf72", "HTT", "SOD1", "PRNP", "KCNQ1", "KCNH2", "SCN5A",
+    "MYH7", "MYBPC3", "RYR2", "PKP2", "DSP", "TTN", "LMNA", "FBN1"})
+_SERIOUS_RSIDS = frozenset({"rs429358"})        # APOE e4 marker
+_SERIOUS_KEYWORDS = ("cancer", "carcinoma", "tumor", "tumour", "lymphoma", "leukemia",
+                     "leukaemia", "melanoma", "Alzheimer", "dementia", "Parkinson",
+                     "Huntington", "amyotrophic", "frontotemporal", "prion",
+                     "Creutzfeldt", "sudden cardiac", "sudden death", "long QT",
+                     "Brugada", "cardiomyopathy", "arrhythmogenic", "aortic aneurysm",
+                     "Marfan", "schizophrenia", "bipolar", "suicide", "infertility",
+                     "stillbirth", "lethal", "fatal")
+# Eponyms that also appear with -ism or a possessive/plural-possessive.
+_SERIOUS_STEMS = frozenset({"Parkinson", "Alzheimer", "Huntington", "Creutzfeldt",
+                            "Marfan"})
+_KW_SUFFIX = "(?:s|es|'s|’s)?"
+_KW_STEM_SUFFIX = "(?:ism|s'|s|es|'s|’s)?"
+# One regex, compiled once at import. `cancerous` deliberately does not match (the
+# trailing \b fails inside a longer word) — a documented false negative.
+_SERIOUS_RE = re.compile(
+    r"\b(?:" + "|".join(
+        re.escape(k) + (_KW_STEM_SUFFIX if k in _SERIOUS_STEMS else _KW_SUFFIX)
+        for k in _SERIOUS_KEYWORDS) + r")\b", re.IGNORECASE)
+# ALS only as the uppercase word: case-insensitively it collides with ordinary words.
+_SERIOUS_ALS_RE = re.compile(r"\bALS\b")
+_ACMG_GENES_CACHE = None        # ((path, mtime), frozenset of symbols); tests reset to None
+
+
+def _acmg_genes() -> frozenset:
+    """The bundled ACMG SF gene symbols (spec §4.2). Unlike `clinical._load_acmg`, which
+    degrades to None so `clinical_variants` can still report findings without ACMG status,
+    a missing or unparsable list is a loud `GenoscopeError` here: `sensitivity` must never
+    quietly decide that an ACMG gene is not serious. Cached by (path, mtime)."""
+    global _ACMG_GENES_CACHE
+    from . import clinical           # function-local: clinical imports .tools
+    path = clinical.ACMG_PATH
+    try:
+        key = (path, os.path.getmtime(path))
+    except OSError:
+        key = (path, None)
+    if _ACMG_GENES_CACHE is not None and _ACMG_GENES_CACHE[0] == key:
+        return _ACMG_GENES_CACHE[1]
+    acmg, problem = clinical._read_acmg(path)
+    if acmg is None:
+        raise GenoscopeError(
+            f"the ACMG SF gene list at {path} could not be loaded ({problem}), so "
+            "`discover` cannot tell which findings are serious",
+            suggestion="restore mcp_server/acmg_sf.json")
+    _ACMG_GENES_CACHE = (key, frozenset(acmg.genes))
+    return _ACMG_GENES_CACHE[1]
+
+
+def _gene_tokens(gene) -> list[str]:
+    """Gene symbols inside a panel-style gene string: `LCT (MCM6 enhancer)` -> LCT, MCM6,
+    enhancer; `HERC2/OCA2` -> HERC2, OCA2. Compared case-sensitively against the sets."""
+    return [t for t in re.split(r"[^A-Za-z0-9]+", gene or "") if t]
+
+
+def _serious_keyword(text) -> bool:
+    return bool(text) and bool(_SERIOUS_RE.search(text) or _SERIOUS_ALS_RE.search(text))
+
+
+def _actionability(source, panel_id=None) -> str:
+    """Whether a source this server reads defines something to do (spec §4.1). `panel_id`
+    is the traits_panel.json entry id, not `Insight.id`."""
+    if source == "cpic":
+        return "discuss_with_clinician"
+    if source == "curated_panel" and panel_id in _LIFESTYLE_PANEL_IDS:
+        return "lifestyle"
+    return "none"
+
+
+def _sensitivity(source, title=None, gene=None, rsid=None, summary=None,
+                 gwas_traits=()) -> str:
+    """How heavy an insight is (spec §4.2). First matching rule wins: (1) an ACMG SF or
+    other high-stakes gene token, (2) rs429358, (3) a curated-panel (or lineage) item is
+    `light` — its own classification beats the keyword guess, (4) a keyword in the title,
+    the SNPedia summary or any ATTACHED GWAS TRAIT (D15), (5) `health`.
+
+    Rule 3 sits between 2 and 4 on purpose: a pigmentation panel trait must not be made
+    `serious` by the word "carcinoma", while the same title on a SNPedia insight must be."""
+    if set(_gene_tokens(gene)) & (_acmg_genes() | _SERIOUS_GENES):
+        return "serious"
+    if rsid in _SERIOUS_RSIDS:
+        return "serious"
+    if source in _LIGHT_SOURCES:
+        return "light"
+    if any(_serious_keyword(t) for t in (title, summary, *gwas_traits)):
+        return "serious"
+    return "health"
 
 
 def _dec(x) -> Decimal:
@@ -3091,6 +3233,81 @@ def _discover_evidence(rsids, genoset_findings):
             notes)
 
 
+# ─── GWAS Catalog mirror (claim-evidence spec §1.3, §9) ─────────────────────
+_GWAS_MAX_STATEMENTS = 3
+_GWAS_ABSENT_NOTE = ("GWAS Catalog mirror not built (data/gwas.db); SNPedia insights "
+                     "carry no GWAS statement")
+
+
+def _gwas_unreadable_note(cls_name) -> str:
+    return (f"GWAS Catalog mirror unreadable ({cls_name}); SNPedia insights carry no "
+            "GWAS statement")
+
+
+def _gwas_basis(trait, publications, best_p, release) -> str:
+    """Spec §2, verbatim. "Distinct publications" is deliberate: counting PMIDs measures
+    distinct reports, not independent samples (consortium re-analyses share cohorts)."""
+    return (f"{_CLAIM_PREFIX}GWAS Catalog (release {release}) reports this variant "
+            f"associated with {trait} at p < 5e-8 in {publications} distinct "
+            f"publications (best p {best_p}); this grades that association, not the "
+            "SNPedia summary above; the reported allele and direction are not used")
+
+
+def _gwas_select(gw, rsids) -> dict:
+    """Indexed `rsid IN (...)` lookups on gwas_assoc, chunked. -> rsid -> [sqlite3.Row]."""
+    out: dict = {}
+    for i in range(0, len(rsids), 900):
+        ch = rsids[i:i + 900]
+        ph = ",".join("?" * len(ch))
+        for r in gw.execute("SELECT rsid,efo_id,trait,n_pmids,best_mlog,best_p FROM "
+                            f"gwas_assoc WHERE rsid IN ({ph})", ch):
+            out.setdefault(r["rsid"], []).append(r)
+    return out
+
+
+def _gwas_for_rsids(rsids):
+    """-> ({rsid -> [GwasStatement]}, note | None) for the replicated associations of
+    `rsids`. NEVER raises into `discover`: an absent or broken mirror only costs the
+    statements and says so in a note (spec §1.3). A direct rsID hit always wins over an
+    alias (the mirror's alias table can carry a merged dbSNP id)."""
+    want = sorted({r for r in rsids if r})
+    if not want:
+        return {}, None
+    try:
+        with closing(config.connect_ro("gwas")) as gw:
+            rel = gw.execute("SELECT value FROM gwas_meta WHERE key='release'").fetchone()
+            if rel is None:
+                raise KeyError("release")
+            release = rel[0]
+            rows = _gwas_select(gw, want)
+            missing = [r for r in want if r not in rows]
+            alias = {}
+            for i in range(0, len(missing), 900):
+                ch = missing[i:i + 900]
+                ph = ",".join("?" * len(ch))
+                for r in gw.execute("SELECT alias,rsid FROM gwas_rsid_alias WHERE "
+                                    f"alias IN ({ph})", ch):
+                    alias[r["alias"]] = r["rsid"]
+            by_target = _gwas_select(gw, sorted(set(alias.values()))) if alias else {}
+    except NotFound:
+        return {}, _GWAS_ABSENT_NOTE
+    except Exception as e:                      # noqa: BLE001 — optional, never fatal
+        _log.exception("GWAS Catalog mirror unusable at %s", config.gwas_db_path())
+        return {}, _gwas_unreadable_note(type(e).__name__)
+    for a, target in alias.items():
+        if by_target.get(target):
+            rows[a] = by_target[target]
+    out = {}
+    for rsid, rs in rows.items():
+        rs.sort(key=lambda r: (-r["n_pmids"], -r["best_mlog"], r["trait"]))
+        out[rsid] = [GwasStatement(
+            trait=r["trait"], efo_id=r["efo_id"], publications=r["n_pmids"],
+            best_p=r["best_p"], grade="B",
+            basis=_gwas_basis(r["trait"], r["n_pmids"], r["best_p"], release),
+            release=release) for r in rs[:_GWAS_MAX_STATEMENTS]]
+    return out, None
+
+
 @dataclass
 class _Cand:
     """One genotype/genoset candidate on its way from grading to the envelope."""
@@ -3107,6 +3324,10 @@ class _Cand:
     caveats: list = field(default_factory=list)
     call: CallQuality | None = None
     clump_size: int = 1
+    # The SNPedia blurb (genotype) or the genoset summary: `_sensitivity` reads it, and it
+    # is not recoverable from the finished Insight (there it is folded into `title`).
+    summary: str | None = None
+    associations: list = field(default_factory=list)   # GwasStatement; genotypes only
 
     @property
     def low_conf(self) -> bool:
@@ -3133,12 +3354,34 @@ def _withheld_note(n, min_evidence) -> str:
             "pass min_evidence='C' to include them")
 
 
+def _shortfall(notes, shortfall, text):
+    """Append a SHORTFALL note (one about this lens's own page: how many were withheld,
+    or that it found nothing) to both lists. `highlights` and `actionable` drop exactly
+    these, because each is computed against the source's own limit=25 list rather than
+    the deck's page, and replace them with their own counts (spec §6 step 8)."""
+    notes.append(text)
+    shortfall.append(text)
+
+
 @dataclass
 class _LensResult:
     insights: list
     total_matches: int
     withheld_below_evidence: int
     notes: list
+    # The subset of `notes` appended through `_shortfall`: a lens's own "withheld ...
+    # pass min_evidence=" / "no candidates for lens X" / panel-has-no-valid-entries
+    # notes. `highlights` and `actionable` DROP these (they are computed against the
+    # source's own limit=25 list, not the deck's page) and keep everything else, which is
+    # a degradation note. Classification is structural, never a substring match on text.
+    shortfall_notes: list = field(default_factory=list)
+    # Set by `_discover_fun` when the panel itself is unusable: the deck then reports one
+    # "fun source unavailable" note instead of the lens's own wording, and suppresses its
+    # empty-deck note (spec §6 step 3).
+    unavailable: str | None = None
+    # The GWAS mirror note (spec §1.3), kept OUT of `notes` so `highlights` can emit it
+    # once even though two of its sources look the mirror up.
+    gwas_note: str | None = None
 
 
 @dataclass
@@ -3162,10 +3405,19 @@ def _cand_insight(c, lens, pop) -> Insight:
         caveats.append(f"correlated_with_{c.clump_size - 1}_other_findings")
     why = _why(lens, kind=c.kind, magnitude=c.magnitude or 0.0, pop=pop,
                rarity_phrase=c.rarity.phrase if c.rarity else None)
+    # A fresh Evidence: the degraded path shares ONE object across every rsID, so the
+    # prefix and the statements must never be written onto `c.evidence` itself.
+    evidence = Evidence(grade=c.evidence.grade,
+                        basis=_PROXY_PREFIX + c.evidence.basis,
+                        pmids=c.evidence.pmids, associations=c.associations)
     return Insight(
         id=c.id, kind=c.kind, source="snpedia", title=c.title, why=why, gene=c.gene,
         genotype=c.genotype, direction=_direction(c.repute), magnitude=c.magnitude,
-        rarity=c.rarity, evidence=c.evidence, call=c.call, caveats=caveats,
+        rarity=c.rarity, evidence=evidence, call=c.call, caveats=caveats,
+        actionability=_actionability("snpedia"),
+        sensitivity=_sensitivity("snpedia", title=c.title, gene=c.gene, rsid=c.id,
+                                 summary=c.summary,
+                                 gwas_traits=[a.trait for a in c.associations]),
         clump_size=c.clump_size, next=_drill_next(c, c.evidence.pmids, pop))
 
 
@@ -3193,11 +3445,13 @@ def _discover_genotype_lenses(lens, min_evidence, pop, has_pf, limit, offset):
                                                            f.summary),
             evidence=None, magnitude=f.magnitude, repute=f.repute, gene=f.gene,
             genotype=f.genotype, finding=f, rarity=rarity, caveats=caveats,
+            summary=f.summary,
             call=CallQuality(dp=dp, gq=gq, filter=filt, low_confidence=low)))
     gs_by_id = {g.id: g for g in genosets}
     for g in genosets:
         cands.append(_Cand(kind="genoset", id=g.id, title=_genoset_title(g.summary, g.id),
-                           evidence=None, magnitude=g.magnitude, repute=g.repute))
+                           evidence=None, magnitude=g.magnitude, repute=g.repute,
+                           summary=g.summary))
     ev_rs, ev_gs, notes = _discover_evidence(
         sorted({c.id for c in cands if c.kind == "genotype"}),
         [gs_by_id[c.id] for c in cands if c.kind == "genoset"])
@@ -3221,9 +3475,22 @@ def _discover_genotype_lenses(lens, min_evidence, pop, has_pf, limit, offset):
     ordered = sorted(leads + [c for c in kept if c.kind == "genoset"],
                      key=lambda c: _lens_key(lens, c))
     total = len(ordered)
-    insights = [_cand_insight(c, lens, pop) for c in ordered[offset:offset + limit]]
+    page = ordered[offset:offset + limit]
+    # GWAS statements for the page's SNPedia genotypes (spec §1.3, §9). `highlights`
+    # calls this with limit=25/offset=0, so its page IS the top 25 its `sensitivity`
+    # filter runs over. The statements are read before the insights are built, because
+    # `_sensitivity` looks at the trait text (D15).
+    gwas_note = None
+    geno_ids = [c.id for c in page if c.kind == "genotype"]
+    if geno_ids:
+        stmts, gwas_note = _gwas_for_rsids(geno_ids)
+        for c in page:
+            if c.kind == "genotype":
+                c.associations = stmts.get(c.id, [])
+    insights = [_cand_insight(c, lens, pop) for c in page]
+    shortfall = []
     if withheld > 0 and len(insights) < limit:
-        notes.append(_withheld_note(withheld, min_evidence))
+        _shortfall(notes, shortfall, _withheld_note(withheld, min_evidence))
     if total == 0:
         if not has_pf and lens == "surprising":
             pass                       # the missing-table note already states the cause
@@ -3237,8 +3504,9 @@ def _discover_genotype_lenses(lens, min_evidence, pop, has_pf, limit, offset):
                              "magnitude >= 1",
                 "risks": "no carried genotype or genoset rated Bad with magnitude >= 1",
             }[lens]
-            notes.append(f"no candidates for lens '{lens}': {reason}")
-    return _LensResult(insights, total, withheld, notes)
+            _shortfall(notes, shortfall, f"no candidates for lens '{lens}': {reason}")
+    return _LensResult(insights, total, withheld, notes, shortfall_notes=shortfall,
+                       gwas_note=gwas_note)
 
 
 def _discover_prs(pop, min_evidence, limit, offset) -> _PrsResult:
@@ -3306,26 +3574,139 @@ def _discover_prs(pop, min_evidence, limit, offset) -> _PrsResult:
             rarity=Rarity(population=f.reference_population, genotype_freq=None,
                           phrase=_prs_rarity_phrase(p, f.reference_population)),
             evidence=Evidence(grade=grade[f.score_id],
-                              basis=_prs_basis(f.coverage, f.caveats, f.ancestry_flag,
-                                               f.validation, _pop_known(pop)),
+                              basis=_SCORE_PREFIX + _prs_basis(
+                                  f.coverage, f.caveats, f.ancestry_flag,
+                                  f.validation, _pop_known(pop)),
                               pmids=[]),
+            actionability=_actionability("pgs_catalog"),
+            sensitivity=_sensitivity("pgs_catalog",
+                                     title=_prs_title(f.trait_reported, f.trait_efo,
+                                                      f.score_id),
+                                     summary=f.trait_reported),
             caveats=caveats, next=nxt))
+    shortfall = []
     if withheld and len(insights) < limit:
         wm = sum(1 for f, _ in withheld if f.ancestry_flag)
         if wm:
-            notes.append(
-                f"{wm} of the {len(withheld)} in-tail traits graded below "
-                f"{min_evidence} have a reference population mismatch (the genome's "
-                f"population ({pop}) has no reference panel for those scores); "
-                "pass min_evidence='C' to include them")
+            # also a shortfall note (it names its own withheld count and a hardcoded
+            # 'C'), so the deck replaces it with its own rather than printing both
+            _shortfall(notes, shortfall,
+                       f"{wm} of the {len(withheld)} in-tail traits graded below "
+                       f"{min_evidence} have a reference population mismatch (the "
+                       f"genome's population ({pop}) has no reference panel for those "
+                       "scores); pass min_evidence='C' to include them")
         if len(withheld) - wm > 0:
-            notes.append(_withheld_note(len(withheld) - wm, min_evidence))
+            _shortfall(notes, shortfall,
+                       _withheld_note(len(withheld) - wm, min_evidence))
     if total == 0 and not withheld:
-        notes.append("no candidates for lens 'polygenic_extremes': no trait in a tail")
+        _shortfall(notes, shortfall,
+                   "no candidates for lens 'polygenic_extremes': no trait in a tail")
     for n in (_PERF_MISSING_NOTE, _PERF_UNREADABLE_NOTE):
         if n in out.notes:   # grading happened without the validation signal
             notes.append(n)
-    return _PrsResult(insights, total, len(withheld), notes, base)
+    return _PrsResult(insights, total, len(withheld), notes, shortfall_notes=shortfall,
+                      base_rate=base)
+
+
+# ─── pharmacogenomics as a discover source (claim-evidence spec §5; D14, D17) ─
+# Not a user-selectable lens: it feeds `highlights` and `actionable`.
+#
+# D17, the gap this source cannot close: VKORC1 and CYP4F2 have an empty `phenotypes` map
+# in `pgx_panel.json`, so `PgxGene.phenotype` is always null for them and rule 1 below
+# excludes them. VKORC1/warfarin is CPIC level A, so this is a real omission — but D14
+# requires the insight's own sentence to name the phenotype, and inventing a
+# genotype-titled sentence for these two would need new medicine wording and a second
+# inclusion path. The gap is made visible instead of hidden: the `discover` docstring says
+# which pharmacogenes it can speak for, and every response that evaluated this source
+# carries `_PGX_GAP_NOTE`, which names no result.
+_PGX_LEVEL_RANK = {"A": 0, "A/B": 1, "B": 2}    # the qualifying CPIC levels, best first
+_PGX_MAX_DRUGS = 5
+_PGX_INDETERMINATE = "Indeterminate"
+_PGX_TITLE = "{gene}: {phenotype}"
+# D14 puts the prescriber clause in `why`, not only in `caveats`: a client that shows only
+# `title` and `why` must still show it.
+_PGX_WHY = ("{phenotype} for {gene}; CPIC has prescribing guidance (level {best}) for "
+            "{drugs}; raise it with a prescriber or pharmacist before or when one of "
+            "them is prescribed")
+_PGX_BASIS = ("CPIC level {best} for {n} gene-drug pair(s); grades the guideline, not "
+              "this genotype call")
+_PGX_PLACEHOLDERS = ("{gene}", "{phenotype}", "{best}", "{drugs}")
+_PGX_NOT_A_PRESCRIPTION = "this is not a prescribing instruction"
+# D14, machine-checkable: none of these stems may occur in the FIXED TEMPLATE TEXT of
+# `title` and `why`. Phenotype and drug names are data, not wording (pgx_panel.json has
+# `Decreased Function`, `Increased Function`, `Possible Decreased Function`), so the
+# substituted values are removed before matching. "About a medicine" is not machine-
+# checkable and is not tested; the token list is.
+_PGX_FORBIDDEN_RE = re.compile(
+    r"\b(?:change|adjust|dos(?:e|age|ing)|switch|avoid|stop|increas|decreas|reduc)\w*",
+    re.IGNORECASE)
+_PGX_GAP_NOTE = ("two pharmacogenes with CPIC guidance, VKORC1 (warfarin) and CYP4F2, "
+                 "are not covered by discover; use pharmacogenomics(gene=...) for them")
+
+
+def _pgx_drug_list(drugs) -> str:
+    shown = ", ".join(drugs[:_PGX_MAX_DRUGS])
+    extra = len(drugs) - _PGX_MAX_DRUGS
+    return f"{shown} and {extra} more" if extra > 0 else shown
+
+
+def _pgx_insight(g, bundle, pgx) -> Insight | None:
+    """One `PgxGene` -> at most one insight (spec §5 inclusion rules), or None."""
+    # 1. the phenotype is determined. `g.ambiguity` is NOT tested: it is also set when
+    #    several diplotypes fit but all give the same phenotype, which is determined.
+    #    Several candidate phenotypes (the conventional call) or a withheld phenotype are
+    #    excluded, as is the single-site fallback (phenotype null, drugs listed).
+    if not g.phenotype or len(g.phenotype_candidates) > 1:
+        return None
+    # 2. non-normal and not indeterminate. A gene with no comparator yields NO insight:
+    #    "differs from None" must never turn a normal result into an insight.
+    if g.phenotype == _PGX_INDETERMINATE:
+        return None
+    gd = bundle.genes.get(g.gene)       # .get: load_bundle moves malformed genes to
+    if gd is None:                     # bundle.dropped, and PgxOut can carry genes
+        return None                    # that are not in bundle.genes -> no KeyError
+    normal = pgx._normal_phenotype(gd)
+    if normal is None or g.phenotype == normal:
+        return None
+    # 3. at least one CPIC A, A/B or B pair that applies to this phenotype.
+    #    `applies_to_scores` (DPYD's activity-score path) is ignored: once rule 2 holds,
+    #    any listed qualifying pair counts.
+    pairs = [d for d in g.drugs if d.level in _PGX_LEVEL_RANK
+             and (d.applies_to_phenotypes is None
+                  or g.phenotype in d.applies_to_phenotypes)]
+    if not pairs:
+        return None
+    best = min((d.level for d in pairs), key=lambda v: _PGX_LEVEL_RANK[v])
+    title = _PGX_TITLE.format(gene=g.gene, phenotype=g.phenotype)
+    caveats = [f"call_confidence:{g.confidence}", _PGX_NOT_A_PRESCRIPTION]
+    caveats += [c for c in g.caveats if c not in caveats]
+    return Insight(
+        id=g.gene, kind="pharmacogene", source="cpic", title=title,
+        why=_PGX_WHY.format(phenotype=g.phenotype, gene=g.gene, best=best,
+                            drugs=_pgx_drug_list(sorted({d.drug for d in pairs}))),
+        gene=g.gene,
+        evidence=Evidence(grade="A" if best == "A" else "B",
+                          basis=_CLAIM_PREFIX + _PGX_BASIS.format(best=best,
+                                                                  n=len(pairs)),
+                          pmids=[]),
+        actionability=_actionability("cpic"),
+        sensitivity=_sensitivity("cpic", title=title, gene=g.gene),
+        caveats=caveats, next=[f'pharmacogenomics(gene="{g.gene}")'])
+
+
+def _discover_pgx(min_evidence) -> _LensResult:
+    """At most one insight per gene, from ONE `pharmacogenomics()` evaluation (no new
+    genome work). A `GenoscopeError` (bundle unavailable, genome error) propagates: the
+    deck turns it into one "source unavailable" note, never a partial insight."""
+    from . import pgx                   # function-local: pgx imports .tools
+    out = pgx._pharmacogenomics(None)
+    bundle = pgx.load_bundle()
+    cands = [i for i in (_pgx_insight(g, bundle, pgx) for g in out.genes)
+             if i is not None]
+    bar = _GRADE_ORDER[min_evidence]
+    kept = sorted((i for i in cands if _GRADE_ORDER[i.evidence.grade] <= bar),
+                  key=lambda i: (_GRADE_ORDER[i.evidence.grade], i.id))
+    return _LensResult(kept, len(kept), len(cands) - len(kept), [])
 
 
 # ─── fun lens: curated traits panel (fun-traits spec) ────────────────────────
@@ -3355,8 +3736,11 @@ _FUN_CATEGORY_PHRASE = {"taste_food": "taste and food", "senses": "senses",
                         "sleep": "sleep", "sport": "sport", "appearance": "appearance",
                         "metabolism": "metabolism", "immunity": "immunity",
                         "blood_group": "blood group"}
-_FUN_BASIS_PREFIX = ("curated panel entry, claim-level grade (not the paper-type proxy "
-                     "the other lenses use): ")
+# claim-evidence spec §3: the curated panel's grade is claim-level, so it carries the one
+# shared `claim-level: ` prefix. The old wording ("not the paper-type proxy the other
+# lenses use") is gone: CPIC and GWAS statements are claim-level too, so `fun` is no
+# longer the exception, and the prefix would have said "claim-level" twice.
+_FUN_BASIS_PREFIX = _CLAIM_PREFIX
 _PLACEHOLDER_ALTS = {".", "<NON_REF>", "<*>"}
 # multi-site models (traits-v2 spec)
 _INDEL_EVIDENCE_MIN = 10_000    # indel rows a genome must store before indel sites are read
@@ -4145,6 +4529,9 @@ def _model_insight(model, ev, pop, in_corpus, retracted):
         gene=model.get("gene"), genotype=None, rarity=None,
         evidence=Evidence(grade=evid["grade"], basis=_FUN_BASIS_PREFIX + evid["basis"],
                           pmids=pmids),
+        actionability=_actionability("curated_panel", model["id"]),
+        sensitivity=_sensitivity("curated_panel", title=model["title"],
+                                 gene=model.get("gene"), rsid=model["id"]),
         call=call, caveats=caveats, clump_size=1, next=nxt,
         outcome=(outcome["sentence"] if det
                  else f"Not determined: {_FUN_MODEL_REASON_TEXT[ev.reason]}."),
@@ -4155,20 +4542,34 @@ def _model_insight(model, ev, pop, in_corpus, retracted):
     return key, ins, bool(det and ev.assumed)
 
 
-def _discover_fun(pop, gate_pop, min_evidence, limit, offset) -> _LensResult:
+def _is_undetermined(ins) -> bool:
+    """A panel insight the genome could not resolve, by its structured caveat token (not
+    by note text). `highlights` and `actionable` leave these out (spec §4.1)."""
+    return any(c.startswith("not_determined_") for c in ins.caveats)
+
+
+def _discover_fun(pop, gate_pop, min_evidence, limit, offset, only_ids=None,
+                  held_back_wording=False) -> _LensResult:
+    """`only_ids` restricts the panel to those entry ids BEFORE grading and genotype
+    determination, so `actionable`'s counts and undetermined notes are scoped to the
+    entries that lens can ever show (spec §7). `held_back_wording` swaps the
+    model-undetermined note for the one the decks need, where those insights are not
+    shown at all (spec §4.1)."""
     panel = _load_panel()
     if panel.fatal:
         return _LensResult([], 0, 0, [f"fun panel unavailable: {panel.fatal}; the other "
-                                      "lenses are unaffected"])
+                                      "lenses are unaffected"], unavailable=panel.fatal)
     notes = []
     if panel.skipped:
         notes.append(f"{len(panel.skipped)} panel entries were skipped as malformed ("
                      + ", ".join(f"{i}: {r}" for i, r in panel.skipped)
                      + "); the rest are shown")
+    traits = [t for t in panel.traits if only_ids is None or t["id"] in only_ids]
+    models = [m for m in panel.models if only_ids is None or m["id"] in only_ids]
     bar = _GRADE_ORDER[min_evidence]
-    kept = [t for t in panel.traits if _GRADE_ORDER[t["evidence"]["grade"]] <= bar]
-    kept_models = [m for m in panel.models if _GRADE_ORDER[m["evidence"]["grade"]] <= bar]
-    withheld = len(panel.traits) + len(panel.models) - len(kept) - len(kept_models)
+    kept = [t for t in traits if _GRADE_ORDER[t["evidence"]["grade"]] <= bar]
+    kept_models = [m for m in models if _GRADE_ORDER[m["evidence"]["grade"]] <= bar]
+    withheld = len(traits) + len(models) - len(kept) - len(kept_models)
     sites = [t["snp"] for t in kept] + [s for m in kept_models for s in m["sites"]]
     freqs = _fun_pop_freq(pop, [s["rsid"] for s in sites]) if sites else {}
     ctx = _FunCtx()
@@ -4212,9 +4613,12 @@ def _discover_fun(pop, gate_pop, min_evidence, limit, offset) -> _LensResult:
     if model_und:
         parts = ", ".join(f"{r}: {model_und[r]}" for r in _FUN_MODEL_UNDETERMINED_ORDER
                           if model_und.get(r))
-        notes.append(f"{sum(model_und.values())} model(s) were not determined from this "
-                     "genome and are listed after every result with a determinate outcome "
-                     f"({parts})")
+        n_mu = sum(model_und.values())
+        notes.append(
+            f"{n_mu} model(s) were not determined from this genome and are not shown "
+            f"here; discover(lens='fun') lists them ({parts})" if held_back_wording else
+            f"{n_mu} model(s) were not determined from this genome and are listed after "
+            f"every result with a determinate outcome ({parts})")
     all_pmids = ({p for t, _ in eligible for p in t["evidence"]["pmids"]}
                  | {p for m, _ in evals for p in m["evidence"]["pmids"]})
     in_corpus, retracted, _avail = (_fun_corpus(all_pmids) if all_pmids
@@ -4271,6 +4675,9 @@ def _discover_fun(pop, gate_pop, min_evidence, limit, offset) -> _LensResult:
             gene=t.get("gene"), genotype=g.genotype, rarity=rarity,
             evidence=Evidence(grade=ev["grade"], basis=_FUN_BASIS_PREFIX + ev["basis"],
                               pmids=pmids),
+            actionability=_actionability("curated_panel", t["id"]),
+            sensitivity=_sensitivity("curated_panel", title=t["title"],
+                                     gene=t.get("gene"), rsid=snp["rsid"]),
             call=call, caveats=caveats, clump_size=1, next=nxt,
             outcome=out["sentence"], self_check=t["self_check"], category=t["category"])
         ranked.append(((False, bool(call and call.low_confidence), outside,
@@ -4285,16 +4692,227 @@ def _discover_fun(pop, gate_pop, min_evidence, limit, offset) -> _LensResult:
         notes.append(f"{n_assumed} result(s) assume a homozygous-reference genotype "
                      "because the genome has no variant at the site and no coverage track "
                      "to confirm it (caveat assumed_reference_no_coverage_track)")
+    shortfall = []
     if withheld and len(insights) < limit:
-        notes.append(f"{withheld} more candidates graded below {min_evidence} were "
-                     "withheld; pass min_evidence='B' to include them")
+        _shortfall(notes, shortfall,
+                   f"{withheld} more candidates graded below {min_evidence} were "
+                   "withheld; pass min_evidence='B' to include them")
     if total == 0 and not n_und and not withheld:
-        notes.append("no candidates for lens 'fun': the panel has no valid entries")
-    return _LensResult(insights, total, withheld, notes)
+        _shortfall(notes, shortfall,
+                   "no candidates for lens 'fun': the panel has no valid entries")
+    return _LensResult(insights, total, withheld, notes, shortfall_notes=shortfall)
+
+
+# ─── lens 'highlights' (the default) and lens 'actionable' (spec §6, §7) ─────
+_HIGHLIGHT_SOURCES = ("fun", "surprising", "pharmacogenomics", "good_news",
+                      "polygenic_extremes")        # D9: the fixed deck order
+_ACTIONABLE_SOURCES = ("pharmacogenomics", "fun")
+_DECK_SOURCE_LIMIT = 25     # each source is cut here BEFORE the deck is built (§6 step 2)
+_HIGHLIGHTS_LIMIT = 8       # D8; every other lens keeps 5
+_LENS_LIMIT = 5
+_LOWER_GRADE = {"A": "B", "B": "C", "C": "D"}
+_ACTIONABLE_VALUES = ("discuss_with_clinician", "lifestyle")
+_RISKS_NEXT = "discover(lens='risks')"
+_CLINICAL_NEXT = "clinical_variants()"
+
+
+@dataclass
+class _DeckResult:
+    """What `highlights`/`actionable` hand back: they resolve the population themselves
+    (once, before the sources run), so they return it with the rest."""
+    insights: list
+    total_matches: int
+    withheld_below_evidence: int
+    notes: list
+    next: list
+    population: str | None
+    population_source: str | None
+    base_rate: BaseRate | None = None
+
+
+def _deck_withheld_note(w, min_evidence) -> str:
+    return (f"{w} more candidate(s) graded below {min_evidence} were withheld; pass "
+            f"min_evidence='{_LOWER_GRADE[min_evidence]}' to include them")
+
+
+def _deck_prelude(population):
+    """Spec §6 step 0 and the ACMG load. Both must fail the WHOLE call: each source opens
+    the genome itself and `_discover_population` swallows genome errors, so without the
+    up-front check a missing genome would return five "source unavailable" notes and an
+    empty, non-error deck; and `_sensitivity` is called inside every source, so a broken
+    acmg_sf.json would do the same. -> what `_discover_population` returns."""
+    with closing(config.connect_ro("genome")):
+        pass
+    _acmg_genes()
+    return _discover_population(population, "surprising")
+
+
+def _deck_run(name, min_evidence, pop, has_pf, gate_pop, only_ids):
+    if name == "fun":
+        return _discover_fun(pop, gate_pop, min_evidence,
+                             10 ** 9 if only_ids else _DECK_SOURCE_LIMIT, 0,
+                             only_ids=only_ids, held_back_wording=True)
+    if name == "pharmacogenomics":
+        return _discover_pgx(min_evidence)
+    if name == "polygenic_extremes":
+        return _discover_prs(pop, min_evidence, _DECK_SOURCE_LIMIT, 0)
+    return _discover_genotype_lenses(name, min_evidence, pop, has_pf,
+                                     _DECK_SOURCE_LIMIT, 0)
+
+
+def _deck_sources(names, min_evidence, pop, has_pf, gate_pop, only_ids=None):
+    """Run each source in the fixed order. -> (results by name, [(name, message)]).
+    A `GenoscopeError` — or the fun panel's own unusable result, which does not raise —
+    makes that source unavailable and the deck carries on (spec §6 step 3). Undetermined
+    panel insights are dropped here: they are reported through the degrade note instead
+    (spec §4.1)."""
+    results, unavailable = {}, []
+    for name in names:
+        try:
+            r = _deck_run(name, min_evidence, pop, has_pf, gate_pop, only_ids)
+        except GenoscopeError as e:
+            unavailable.append((name, e.message))
+            continue
+        if r.unavailable is not None:
+            unavailable.append(("fun", r.unavailable))
+            continue
+        r.insights = [i for i in r.insights if not _is_undetermined(i)]
+        results[name] = r
+    return results, unavailable
+
+
+def _deck_notes(names, results, unavailable):
+    """The shared head of both decks' note list: one note per unavailable source, then
+    the KEPT degrade notes. A source's own shortfall notes are dropped — each is computed
+    against that source's 25-item list, not the deck's page, so the deck replaces them
+    with its own counts. The split is structural (`shortfall_notes`), never a substring
+    match on note text."""
+    notes = [f"{name} source unavailable: {msg}" for name, msg in unavailable]
+    for name in names:
+        r = results.get(name)
+        if r is None:
+            continue
+        notes += [n for n in r.notes if n not in r.shortfall_notes]
+    return notes
+
+
+def _round_robin(lists):
+    """One item per source per round, in the fixed source order, each source keeping its
+    own order; no scores are compared across sources. When a source's next item has an id
+    already taken (the same rsID can be both `surprising` and `good_news`), it advances to
+    its following item WITHIN THE SAME ROUND, so a duplicate costs the deck no slot."""
+    pos = [0] * len(lists)
+    taken, out = set(), []
+    while True:
+        progressed = False
+        for k, lst in enumerate(lists):
+            while pos[k] < len(lst):
+                item = lst[pos[k]]
+                pos[k] += 1
+                if item.id in taken:
+                    continue
+                taken.add(item.id)
+                out.append(item)
+                progressed = True
+                break
+        if not progressed:
+            return out
+
+
+def _discover_highlights(min_evidence, population, limit, offset) -> _DeckResult:
+    """The default lens (D13): a short, varied, LIGHT deck. Items whose `sensitivity` is
+    `serious` are held back and counted, so nothing about a heavy condition arrives
+    unasked, and the count plus a `next` say where to ask for them (D9)."""
+    pop, src, pop_notes, has_pf, gate_pop = _deck_prelude(population)
+    results, unavailable = _deck_sources(_HIGHLIGHT_SOURCES, min_evidence, pop, has_pf,
+                                         gate_pop)
+    held: set = set()
+    for r in results.values():
+        keep = []
+        for i in r.insights:
+            (held.add(i.id) if i.sensitivity == "serious" else keep.append(i))
+        r.insights = keep
+    interleaved = _round_robin([results[n].insights for n in _HIGHLIGHT_SOURCES
+                                if n in results])
+    # `k` counts an id only when NO insight still in the deck carries it: a `serious`
+    # SNPedia insight for rs671 removed while the `light` panel twin is shown counts
+    # zero, so the deck never says an item was held back while showing it.
+    k = len(held - {i.id for i in interleaved})
+    total = len(interleaved)
+    page = interleaved[offset:offset + limit]
+    w = sum(r.withheld_below_evidence for r in results.values())
+    notes = list(pop_notes) + _deck_notes(_HIGHLIGHT_SOURCES, results, unavailable)
+    gwas = next((results[n].gwas_note for n in _HIGHLIGHT_SOURCES
+                 if n in results and results[n].gwas_note), None)
+    if gwas:                      # once, though two sources look the mirror up
+        notes.append(gwas)
+    notes.append(_PGX_GAP_NOTE)   # D17, always: the gap is named, never a result
+    if k:
+        notes.append(f"{k} serious item(s) held back from this deck; "
+                     "discover(lens='risks') lists SNPedia risk findings and may not "
+                     "include all of them")
+    truncated = [n for n in _HIGHLIGHT_SOURCES
+                 if n in results and results[n].total_matches > _DECK_SOURCE_LIMIT]
+    if truncated:
+        notes.append(f"{', '.join(truncated)}: more than {_DECK_SOURCE_LIMIT} eligible "
+                     f"items; the deck covers the top {_DECK_SOURCE_LIMIT} of each source")
+    if w:
+        notes.append(_deck_withheld_note(w, min_evidence))
+    if total == 0 and k == 0 and w == 0 and not unavailable:
+        notes.append("no candidates in any highlights source")
+    prs = results.get("polygenic_extremes")
+    base = (prs.base_rate if prs is not None
+            and any(i.kind == "polygenic_score" for i in page) else None)
+    return _DeckResult(page, total, w, notes, [_RISKS_NEXT] if k else [], pop, src,
+                       base_rate=base)
+
+
+def _discover_actionable(min_evidence, population, limit, offset) -> _DeckResult:
+    """Only insights a source this server reads defines an action for. `serious` items are
+    NOT held back (D16): a caller that asks for actionable items by name has asked for
+    exactly these, and hiding an item meant for a conversation with a clinician defeats
+    the lens. Each one carries its own `sensitivity`."""
+    pop, src, pop_notes, has_pf, gate_pop = _deck_prelude(population)
+    # The panel is cut to the lifestyle ids BEFORE grading and genotype determination, so
+    # the other 18 entries are neither counted below min_evidence nor reported as
+    # undetermined for a lens that could never show them (spec §7).
+    results, unavailable = _deck_sources(_ACTIONABLE_SOURCES, min_evidence, pop, has_pf,
+                                         gate_pop, only_ids=_LIFESTYLE_PANEL_IDS)
+    items = []
+    for si, name in enumerate(_ACTIONABLE_SOURCES):
+        r = results.get(name)
+        if r is None:
+            continue
+        for j, i in enumerate(r.insights):
+            if i.actionability in _ACTIONABLE_VALUES:
+                items.append((_ACTIONABLE_VALUES.index(i.actionability),
+                              _GRADE_ORDER[i.evidence.grade], si, j, i))
+    items.sort(key=lambda t: t[:4])
+    insights = [t[-1] for t in items]
+    total = len(insights)
+    page = insights[offset:offset + limit]
+    w = sum(r.withheld_below_evidence for r in results.values())
+    notes = list(pop_notes) + _deck_notes(_ACTIONABLE_SOURCES, results, unavailable)
+    notes.append(_PGX_GAP_NOTE)
+    if w and len(page) < limit:
+        notes.append(_deck_withheld_note(w, min_evidence))
+    if total == 0 and w == 0 and not unavailable:
+        notes.append("no candidates for lens 'actionable'")
+    # D3: one fixed entry, unconditional. `discover` never asks clinvar.db whether that
+    # tool would find anything.
+    return _DeckResult(page, total, w, notes, [_CLINICAL_NEXT], pop, src)
 
 
 def _discover(lens, min_evidence, population, limit, offset) -> DiscoverOut:
     """Blocking worker for `discover`; arguments are already validated/normalised."""
+    if lens in ("highlights", "actionable"):
+        d = (_discover_highlights if lens == "highlights"
+             else _discover_actionable)(min_evidence, population, limit, offset)
+        return DiscoverOut(
+            total_matches=d.total_matches, lens=lens, population=d.population,
+            population_source=d.population_source, min_evidence=min_evidence,
+            withheld_below_evidence=d.withheld_below_evidence, insights=d.insights,
+            base_rate=d.base_rate, notes=d.notes, next=d.next)
     pop, src, notes, has_pf, gate_pop = _discover_population(population, lens)
     base = None
     if lens == "polygenic_extremes":
@@ -4304,36 +4922,40 @@ def _discover(lens, min_evidence, population, limit, offset) -> DiscoverOut:
         r = _discover_fun(pop, gate_pop, min_evidence, limit, offset)
     else:
         r = _discover_genotype_lenses(lens, min_evidence, pop, has_pf, limit, offset)
+    lens_notes = list(r.notes)
+    if r.gwas_note:                     # single lenses: after the lens's own notes
+        lens_notes.append(r.gwas_note)
     return DiscoverOut(
         total_matches=r.total_matches, lens=lens, population=pop, population_source=src,
         min_evidence=min_evidence, withheld_below_evidence=r.withheld_below_evidence,
-        insights=r.insights, base_rate=base, notes=notes + r.notes)
+        insights=r.insights, base_rate=base, notes=notes + lens_notes)
 
 
 @mcp.tool()
 @tool_guard
-async def discover(lens: str = "surprising", min_evidence: str = "B",
-                   population: str | None = None, limit: int = 5,
+async def discover(lens: str = "highlights", min_evidence: str = "B",
+                   population: str | None = None, limit: int | None = None,
                    offset: int = 0) -> DiscoverOut | ErrorOut:
     """Use when the user asks what is interesting, surprising, good or notable about
-    their genome and you don't know what to look up. Returns a short, ranked list of
-    insights (title, why, ancestry rarity, evidence grade, call quality, caveats, `next`
+    their genome and you don't know what to look up. Returns a short, varied deck of
+    insights (title, why, evidence grade, actionability, sensitivity, `next`
     drill-down calls). Examples: discover(); discover(lens='good_news');
     discover(lens='polygenic_extremes', min_evidence='C').
-    `lens`: surprising (default; rare genotypes), good_news, risks, polygenic_extremes,
-    fun (curated checkable traits such as lactose or earwax type; each has a
-    self_check question).
-    `min_evidence` (default 'B') keeps grade A-D at or above it; withheld counts are
-    reported. `population` (EUR/EAS/AFR/SAS/AMR) is inferred when omitted. `limit`
-    (default 5, max 25) + `offset` page the list; local data only.
-    Rules: the evidence grade is a PROXY from cited paper types (polygenic_extremes:
-    B-D from coverage, caveats and reference-panel match; what it rests on is in each
-    `evidence.basis`), not a claim-level grade, except lens 'fun', whose grade is
-    curated and claim-level. Read polygenic extremes against
-    `base_rate`: some extremes are expected by chance. Items with `low_confidence_call`
-    or `clump_size`>1 are not independent strong facts. Informational, not medical
-    advice. Follow `next` to drill down. Rank order is computed by the server; do not
-    re-rank."""
+    `lens`: highlights (default; mixed light deck, serious items held back and
+    counted), actionable (items with a source-backed action), surprising, good_news,
+    risks, polygenic_extremes, fun (curated checkable traits such as lactose or
+    earwax type; each has a self_check question). `min_evidence` (default 'B') keeps
+    grade A-D at or above it. `population` is inferred when omitted. `limit` (default
+    8 highlights, else 5; max 25) + `offset` page; local data only.
+    Rules: `evidence.basis` starts claim-level: (grade is the claim's own),
+    paper-type proxy: (a PROXY from cited paper types) or score-level:. Read
+    polygenic extremes against `base_rate`. Items with `low_confidence_call` or
+    `clump_size`>1 are not independent strong facts. `actionability` none means no
+    source-backed action, not that nothing can be done. `sensitivity` is a keyword
+    guess: it can misclassify, and can change once the GWAS mirror is built.
+    VKORC1 and CYP4F2 give no pharmacogene insight; use pharmacogenomics(gene=...).
+    Informational, not medical advice. Follow `next`. Rank order is computed by the
+    server; do not re-rank."""
     lens_n = (lens or "").strip().lower()
     if lens_n not in _DISCOVER_LENSES:
         raise GenoscopeError(f"invalid lens {lens!r}; choose one of "
@@ -4348,6 +4970,8 @@ async def discover(lens: str = "surprising", min_evidence: str = "B",
         if pop not in _SUPERPOPS:
             raise GenoscopeError(f"invalid population {population!r}; choose one of "
                                  f"{list(_SUPERPOPS)}")
+    if limit is None:
+        limit = _HIGHLIGHTS_LIMIT if lens_n == "highlights" else _LENS_LIMIT
     limit = max(1, min(int(limit), _DISCOVER_LIMIT_MAX))
     offset = max(0, int(offset))
     return await asyncio.to_thread(_discover, lens_n, ev, pop, limit, offset)

@@ -45,6 +45,7 @@ answer is the reference genotype, which a variants-only genome does not contain 
 - Anything medical: disease risk, drug response, carrier status. Traits with clinical
   stakes are out of the panel (inclusion rule 2).
 - Making `fun` the default lens or a default first page (decided: `fun` is a lens only; no fun insights are blended into other lenses and the default stays `surprising`).
+  - Superseded by specs/claim-evidence/spec.md: `highlights` (now the default) blends `fun` items.
 - Rewriting `INSTRUCTIONS`, prompts or older tool descriptions.
 - Automated verification of panel coordinates and alleles at run time. Strand,
   coordinate and direction-of-effect verification is a curation step (independent

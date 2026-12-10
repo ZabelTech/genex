@@ -617,7 +617,8 @@ class FunCase(unittest.TestCase):
             s.commit(); s.close()
         prev = {k: os.environ.get(k) for k in td._ENV_KEYS}
         os.environ.update({"GENOME_DB": paths["genome"], "SNPEDIA_DB": paths["snpedia"],
-                           "PUBMED_DB": paths["pubmed"], "PRS_DB": paths["prs"]})
+                           "PUBMED_DB": paths["pubmed"], "PRS_DB": paths["prs"],
+                           "GWAS_DB": paths["gwas"]})
 
         def restore():
             for k, v in prev.items():
@@ -672,8 +673,10 @@ class LensFieldTests(FunCase):
         self.assertEqual((i.outcome, i.self_check, i.category),
                          ("You carry one copy.", "Do you notice this?", "taste_food"))
         self.assertEqual(i.evidence.grade, "A")
-        self.assertEqual(i.evidence.basis, "curated panel entry, claim-level grade (not the "
-                         "paper-type proxy the other lenses use): replicated GWAS")
+        # claim-evidence spec §3: the panel's curated grade is claim-level, and says so
+        # with the one shared prefix. The old wording ("not the paper-type proxy the other
+        # lenses use") is false now that CPIC and GWAS statements are claim-level too.
+        self.assertEqual(i.evidence.basis, "claim-level: replicated GWAS")
         self.assertEqual(i.evidence.pmids, ["1001", "1002"])
         self.assertEqual(i.call.dp, 40)
         self.assertFalse(i.call.low_confidence)
@@ -712,7 +715,12 @@ class LensFieldTests(FunCase):
         self.assertFalse(self.by_id(out, "rs9000003").call.low_confidence)
 
     def test_other_lenses_do_not_see_the_panel(self):
-        """Why: fun traits must never leak into the other lenses (decision D3)."""
+        """Why: fun traits must never leak into the four SNPedia/PRS lenses (fun-traits
+        D3). That decision's wider claim — that `fun` is never blended into anything — is
+        superseded by claim-evidence D13/§7: `highlights` and `actionable` deliberately
+        read the panel, so they are asserted separately below. The four old lenses must
+        still not touch it, because a curated trait there would be ranked by a rule
+        (rarity, repute, percentile) that says nothing about it."""
         self.world(rows=[G1])
         with_panel_out = {}
         for lens in ("surprising", "good_news", "risks", "polygenic_extremes"):
@@ -726,6 +734,29 @@ class LensFieldTests(FunCase):
         for lens, js in with_panel_out.items():
             self.assertEqual(run(discover(lens=lens, limit=25)).model_dump_json(), js)
         self.assertIsNone(tools._PANEL_CACHE, "other lenses must not load the panel")
+
+    def test_highlights_and_actionable_do_load_the_panel(self):
+        """The other side of the rule above (claim-evidence §7, D13): the two new lenses
+        are built on the panel, so a missing panel must change their output — if it did
+        not, they would be silently dropping the `fun` source."""
+        self.world(rows=[G1])
+        for lens in ("highlights", "actionable"):
+            tools._PANEL_CACHE = None
+            o = run(discover(lens=lens, limit=25))
+            self.assertIsNotNone(tools._PANEL_CACHE, lens)
+            with_panel = o.model_dump_json()
+            if lens == "highlights":    # `actionable` keeps only the three lifestyle
+                self.assertTrue(      # ids, which this synthetic panel does not have
+                    any(i.source == "curated_panel" for i in o.insights), lens)
+            tools._PANEL_PATH = os.path.join(tempfile.gettempdir(), "no-panel.json")
+            tools._PANEL_CACHE = None
+            without = run(discover(lens=lens, limit=25))
+            self.assertNotEqual(without.model_dump_json(), with_panel, lens)
+            self.assertIn(f"fun source unavailable: {tools._load_panel().fatal}",
+                          without.notes)
+            tools._PANEL_PATH = tools.os.path.join(
+                tools.os.path.dirname(tools.__file__), "traits_panel.json")
+            tools._PANEL_CACHE = None
 
 
 class LensRarityTests(FunCase):
@@ -1103,7 +1134,13 @@ class DocstringTests(unittest.TestCase):
         tool = next(t for t in run(mcp.list_tools()) if t.name == "discover")
         d = " ".join(tool.description.split())
         self.assertIn("fun (curated checkable traits", d)
-        self.assertIn("except lens 'fun'", d)
+        # The old pin, "except lens 'fun'", stated a rule that is now FALSE: CPIC
+        # pharmacogenomics, GWAS statements and ClinVar are claim-level too, so `fun` is
+        # no longer the one exception to "the grade is a proxy". The same rule is pinned
+        # by its replacement, the three `evidence.basis` prefixes, each of which must
+        # appear so a caller can tell the three kinds of grade apart (claim-evidence §3).
+        for prefix in ("claim-level:", "paper-type proxy:", "score-level:"):
+            self.assertIn(prefix, d)
         self.assertLess(len(d), 1500)
 
 

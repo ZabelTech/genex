@@ -1,9 +1,9 @@
 """Hermetic tests for the `discover` tool + insight envelope (insight-discover spec).
 
 Self-contained: builds its own fixture DBs in a temp dir and points the server at them
-via GENOME_DB / SNPEDIA_DB / PUBMED_DB / PRS_DB. Every class sets ALL FOUR variables
-explicitly (an intentionally absent source points at a nonexistent path: config falls
-back to data/*.db when a variable is unset) and restores them afterwards. Never imports
+via GENOME_DB / SNPEDIA_DB / PUBMED_DB / PRS_DB / GWAS_DB. Every class sets ALL FIVE
+variables explicitly (an intentionally absent source points at a nonexistent path: config
+falls back to data/*.db when a variable is unset) and restores them afterwards. Never imports
 from test_tools (the two run modes `unittest discover -s tests` and
 `python -m unittest tests.test_discover` resolve that import differently).
 """
@@ -31,7 +31,7 @@ from mcp_server.schemas import (DiscoverOut, ErrorOut, Evidence, Finding, Findin
 from mcp_server.tools import (discover, polygenic_scores, query_findings,
                               search_literature)
 
-_ENV_KEYS = ("GENOME_DB", "SNPEDIA_DB", "PUBMED_DB", "PRS_DB")
+_ENV_KEYS = ("GENOME_DB", "SNPEDIA_DB", "PUBMED_DB", "PRS_DB", "GWAS_DB")
 
 
 def run(coro):
@@ -54,10 +54,11 @@ def budget(n):
 
 @contextmanager
 def use(paths):
-    """Point all four data sources at `paths` (a dict from build_world), restoring after."""
+    """Point all five data sources at `paths` (a dict from build_world), restoring after."""
     prev = {k: os.environ.get(k) for k in _ENV_KEYS}
     os.environ.update({"GENOME_DB": paths["genome"], "SNPEDIA_DB": paths["snpedia"],
-                       "PUBMED_DB": paths["pubmed"], "PRS_DB": paths["prs"]})
+                       "PUBMED_DB": paths["pubmed"], "PRS_DB": paths["prs"],
+                       "GWAS_DB": paths["gwas"]})
     try:
         yield
     finally:
@@ -349,14 +350,40 @@ def _build_prs(path, specs):
     c.commit(); c.close()
 
 
+def build_gwas_mirror(path, pairs, *, release="2026-12-08", aliases=(), meta=True):
+    """A tiny data/gwas.db in the shape build_gwas.py writes (claim-evidence spec §1.2).
+    `pairs`: (rsid, efo_id, trait, n_pmids, best_mlog, best_p). `aliases`: (alias, rsid).
+    `meta=False` leaves gwas_meta without the `release` key, the 'unreadable' case."""
+    c = sqlite3.connect(path)
+    c.executescript("""
+        CREATE TABLE gwas_assoc(rsid TEXT NOT NULL, efo_id TEXT NOT NULL, trait TEXT
+            NOT NULL, n_pmids INTEGER NOT NULL, best_mlog REAL NOT NULL,
+            best_p TEXT NOT NULL, PRIMARY KEY (rsid, efo_id)) WITHOUT ROWID;
+        CREATE TABLE gwas_rsid_alias(alias TEXT PRIMARY KEY, rsid TEXT NOT NULL)
+            WITHOUT ROWID;
+        CREATE TABLE gwas_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    """)
+    c.executemany("INSERT INTO gwas_assoc VALUES (?,?,?,?,?,?)", pairs)
+    c.executemany("INSERT INTO gwas_rsid_alias VALUES (?,?)", aliases)
+    if meta:
+        c.execute("INSERT INTO gwas_meta VALUES ('release',?)", (release,))
+    c.commit(); c.close()
+
+
 def build_world(d, *, pop_freq=True, citation_tables=True, pubmed="full", snpedia=True,
-                dpgq=True, prs=None, precompute=True, huge_genoset=False, n_markers=20):
-    """Build fixture DBs under `d`; returns the four paths. `pubmed`: 'full' | 'no_tier'
+                dpgq=True, prs=None, precompute=True, huge_genoset=False, n_markers=20,
+                gwas=None, gwas_kwargs=None):
+    """Build fixture DBs under `d`; returns the five paths. `pubmed`: 'full' | 'no_tier'
     (no evidence_tier/retracted columns) | 'no_retracted' | 'absent'. `prs`: a spec list
-    or None (prs.db absent)."""
+    or None (prs.db absent). `gwas`: a list of pair tuples for build_gwas_mirror, or None
+    (gwas.db absent — the default, so no test depends on a mirror it did not ask for, and
+    none can silently read the repo's own data/gwas.db)."""
     os.makedirs(d, exist_ok=True)
-    paths = {k: os.path.join(d, f"{k}.db") for k in ("genome", "snpedia", "pubmed", "prs")}
+    paths = {k: os.path.join(d, f"{k}.db")
+             for k in ("genome", "snpedia", "pubmed", "prs", "gwas")}
     _build_genome(paths["genome"], dpgq=dpgq)
+    if gwas is not None:
+        build_gwas_mirror(paths["gwas"], gwas, **(gwas_kwargs or {}))
     if snpedia:
         _build_snpedia(paths["snpedia"], pop_freq, citation_tables, huge_genoset, n_markers)
     if pubmed != "absent":
@@ -380,7 +407,8 @@ class _WorldCase(unittest.TestCase):
         cls._prev = {k: os.environ.get(k) for k in _ENV_KEYS}
         os.environ.update({"GENOME_DB": cls.paths["genome"],
                            "SNPEDIA_DB": cls.paths["snpedia"],
-                           "PUBMED_DB": cls.paths["pubmed"], "PRS_DB": cls.paths["prs"]})
+                           "PUBMED_DB": cls.paths["pubmed"], "PRS_DB": cls.paths["prs"],
+                           "GWAS_DB": cls.paths["gwas"]})
 
     @classmethod
     def tearDownClass(cls):
@@ -632,8 +660,12 @@ class PureHelperTests(unittest.TestCase):
 class DiscoverGenotypeTests(_WorldCase):
     def test_surprising_ranks_by_rarity_not_magnitude(self):
         """A rare, well-supported genotype beats a common high-magnitude one; the common
-        one (rs102, mag 4, freq 0.40) is not 'surprising' at all."""
-        out = run(discover())
+        one (rs102, mag 4, freq 0.40) is not 'surprising' at all.
+
+        `lens='surprising'` is now explicit: this is about that lens's rarity ordering,
+        not about whatever the default deck happens to mix (the default is `highlights`).
+        """
+        out = run(discover(lens="surprising"))
         self.assertIsInstance(out, DiscoverOut)
         self.assertEqual((out.population, out.population_source), ("EUR", "inferred"))
         self.assertTrue(any("inferred as EUR" in n and "confidence" in n for n in out.notes))
@@ -651,33 +683,40 @@ class DiscoverGenotypeTests(_WorldCase):
 
     def test_rs103_weak_evidence_withheld_by_default_and_explained(self):
         """rs103 is rare (0.04) but cites only a review (grade C): withheld at the default
-        min_evidence=B, counted, and the short page says why (never silently empty)."""
-        out = run(discover())
+        min_evidence=B, counted, and the short page says why (never silently empty).
+
+        Lens pinned: the withheld count and note are this lens's own (the `highlights`
+        deck computes its own count over five sources)."""
+        out = run(discover(lens="surprising"))
         self.assertNotIn("rs103", self.ids(out))
         self.assertEqual(out.withheld_below_evidence, 1)
         self.assertIn("1 more candidates graded below B were withheld; "
                       "pass min_evidence='C' to include them", out.notes)
-        out_c = run(discover(min_evidence="C", limit=25))
+        out_c = run(discover(lens="surprising", min_evidence="C", limit=25))
         self.assertIn("rs103", self.ids(out_c))
         self.assertEqual(out_c.withheld_below_evidence, 0)
         self.assertFalse(any("were withheld" in n for n in out_c.notes))
         self.assertEqual(self.by_id(out_c, "rs103").evidence.grade, "C")
 
     def test_full_page_does_not_add_withheld_note(self):
-        out = run(discover(limit=1))
+        """Lens pinned: a single lens suppresses its own withheld note on a full page."""
+        out = run(discover(lens="surprising", limit=1))
         self.assertEqual(len(out.insights), 1)
         self.assertEqual(out.withheld_below_evidence, 1)
         self.assertFalse(any("were withheld" in n for n in out.notes))
 
     def test_short_page_note_also_at_offset(self):
-        out = run(discover(offset=3, limit=5))       # 1 of 4 left, page short
+        """Lens pinned: this lens's own paging and shortfall note."""
+        out = run(discover(lens="surprising", offset=3, limit=5))  # 1 of 4 left
         self.assertEqual(self.ids(out), ["rs106"])
         self.assertTrue(any("were withheld" in n for n in out.notes))
 
     def test_zero_freq_label_is_not_rare_and_gets_caveat(self):
         """rs104's genotype label is stored with freq 0.0 (HapMap sparsity looks the same
-        as true absence): rarity null + caveat, no ZeroDivisionError, not 'surprising'."""
-        sur = run(discover(min_evidence="D", limit=25))
+        as true absence): rarity null + caveat, no ZeroDivisionError, not 'surprising'.
+
+        Lens pinned: the point is that rs104 fails the `surprising` rarity gate."""
+        sur = run(discover(lens="surprising", min_evidence="D", limit=25))
         self.assertNotIn("rs104", self.ids(sur))
         good = run(discover(lens="good_news", limit=25))
         i = self.by_id(good, "rs104")
@@ -693,8 +732,10 @@ class DiscoverGenotypeTests(_WorldCase):
 
     def test_position_matched_row_with_different_genome_rsid_gets_rarity(self):
         """ACTN3: SNPedia rs1815739, genome rs1857733425. Rarity is read from the matched
-        genome row, not via an rsID lookup (_user_plus_genotypes would miss it)."""
-        out = run(discover())
+        genome row, not via an rsID lookup (_user_plus_genotypes would miss it).
+
+        Lens pinned: rarity is what makes an item `surprising`."""
+        out = run(discover(lens="surprising"))
         i = self.by_id(out, "rs1815739")
         self.assertEqual(i.rarity.genotype_freq, 0.03)
         self.assertEqual(i.title, "ACTN3 (C;T): ACTN3 R577X heterozygote")
@@ -702,8 +743,10 @@ class DiscoverGenotypeTests(_WorldCase):
 
     def test_call_confidence(self):
         """rs106 (rarest, freq 0.01) has dp=4: flagged and sorted AFTER confident ones;
-        rs107 has unknown dp/gq: not flagged, nulls stay visible."""
-        out = run(discover())
+        rs107 has unknown dp/gq: not flagged, nulls stay visible.
+
+        Lens pinned: the ordering assertion ("low-confidence last") is this lens's."""
+        out = run(discover(lens="surprising"))
         self.assertEqual(self.ids(out)[-1], "rs106")
         lo = self.by_id(out, "rs106")
         self.assertTrue(lo.call.low_confidence)
@@ -714,29 +757,34 @@ class DiscoverGenotypeTests(_WorldCase):
         self.assertNotIn("low_confidence_call", unk.caveats)
 
     def test_evidence_grades_and_basis_exact(self):
+        # Every SNPedia basis carries the `paper-type proxy: ` prefix (claim-evidence
+        # spec §3): the grade is a proxy from cited paper types, and a reader must be able
+        # to tell it from a claim-level grade without reading the rest of the sentence.
         out = run(discover(lens="good_news", min_evidence="D", limit=25))
         e = lambda i: self.by_id(out, i).evidence
+        px = "paper-type proxy: "
         self.assertEqual((e("rs101").grade, e("rs101").basis),
-                         ("A", "cites 6 papers; 5 in local corpus, best is a meta-analysis, "
-                               "systematic review or guideline (tier 4)"))
+                         ("A", px + "cites 6 papers; 5 in local corpus, best is a "
+                               "meta-analysis, systematic review or guideline (tier 4)"))
         self.assertEqual(e("rs101").pmids, ["999", "1001", "1003", "1004", "1002"])
         self.assertEqual((e("rs104").grade, e("rs104").basis),
-                         ("B", "cites 1 paper; 1 in local corpus, best is a controlled or "
-                               "comparative study (tier 3)"))
-        # rs203 (C) is absorbed into rs201's clump in the output; grade it directly
+                         ("B", px + "cites 1 paper; 1 in local corpus, best is a controlled "
+                               "or comparative study (tier 3)"))
+        # rs203 (C) is absorbed into rs201's clump in the output; grade it directly.
+        # _discover_evidence is below the prefix, which is added at insight construction.
         ev_rs, _ev_gs, _notes = tools._discover_evidence(["rs203"], [])
         self.assertEqual(ev_rs["rs203"].grade, "C")
         self.assertEqual((e("rs108").grade, e("rs108").basis),
-                         ("C", "cites 1 paper; 1 in local corpus, best is an untyped "
+                         ("C", px + "cites 1 paper; 1 in local corpus, best is an untyped "
                                "paper (tier 1)"))        # NULL tier -> 1, no TypeError
         self.assertEqual(e("rs108").pmids, ["1010"])
         self.assertEqual((e("rs109").grade, e("rs109").basis, e("rs109").pmids),
-                         ("D", "cites 2 papers; 2 in local corpus (2 retracted, excluded), "
-                               "none usable", []))
+                         ("D", px + "cites 2 papers; 2 in local corpus (2 retracted, "
+                               "excluded), none usable", []))
         self.assertEqual((e("rs110").grade, e("rs110").basis),
-                         ("D", "cites 1 paper; none in local corpus"))
+                         ("D", px + "cites 1 paper; none in local corpus"))
         self.assertEqual((e("rs111").grade, e("rs111").basis),
-                         ("D", "cites no papers"))
+                         ("D", px + "cites no papers"))
 
     def test_good_news_includes_genosets_and_only_good(self):
         out = run(discover(lens="good_news", min_evidence="D", limit=25))
@@ -818,7 +866,8 @@ class DiscoverGenotypeTests(_WorldCase):
         self.assertFalse(any("no candidates for lens" in n for n in beyond.notes))
 
     def test_out_of_range_page_still_reports_withheld(self):
-        out = run(discover(offset=50))
+        """Lens pinned: a single lens's own withheld note survives an empty page."""
+        out = run(discover(lens="surprising", offset=50))
         self.assertEqual(out.insights, [])
         self.assertGreater(out.withheld_below_evidence, 0)
         self.assertTrue(any("were withheld" in n for n in out.notes))
@@ -834,7 +883,9 @@ class DiscoverGenotypeTests(_WorldCase):
     def test_validation_errors_list_valid_values(self):
         e = run(discover(lens="nope"))
         self.assertIsInstance(e, ErrorOut)
-        for lens in ("surprising", "good_news", "risks", "polygenic_extremes"):
+        # all seven, so a caller is never told to pick from a stale list
+        for lens in ("surprising", "good_news", "risks", "polygenic_extremes", "fun",
+                     "highlights", "actionable"):
             self.assertIn(lens, e.message)
         e = run(discover(min_evidence="Z"))
         self.assertIsInstance(e, ErrorOut)
@@ -845,14 +896,14 @@ class DiscoverGenotypeTests(_WorldCase):
             self.assertIn(p, e.message)
 
     def test_case_insensitive_args_are_normalised(self):
-        out = run(discover(min_evidence="b", population="eur"))
+        out = run(discover(lens="Surprising", min_evidence="b", population="eur"))
         self.assertEqual((out.min_evidence, out.population, out.population_source),
                          ("B", "EUR", "caller"))
         self.assertEqual(out.lens, "surprising")
         self.assertEqual(run(discover(lens=" Good_News ")).lens, "good_news")
 
     def test_limit_clamped_to_one(self):
-        self.assertEqual(len(run(discover(limit=0)).insights), 1)
+        self.assertEqual(len(run(discover(lens="surprising", limit=0)).insights), 1)
 
     def test_envelope_has_no_content_and_next_style(self):
         self.assertNotIn("content", Insight.model_fields)
@@ -888,8 +939,10 @@ class DiscoverGenotypeTests(_WorldCase):
         self.assertGreater(n, 10)
 
     def test_drilldown_rarity_matches_insight(self):
-        """query_findings(population=...) reproduces the insight's rarity frequency."""
-        out = run(discover())
+        """query_findings(population=...) reproduces the insight's rarity frequency.
+
+        Lens pinned: the rarity that is being reproduced is the `surprising` one."""
+        out = run(discover(lens="surprising"))
         i = self.by_id(out, "rs101")
         res = _exec_next(i.next[0])
         f = res.findings[0]
@@ -899,12 +952,24 @@ class DiscoverGenotypeTests(_WorldCase):
     def test_caller_population_other_than_eur_has_no_rows(self):
         """Rarity is per population: with AFR requested nothing in the fixture has an AFR
         row, so surprising is empty and says why (not an invented frequency)."""
-        out = run(discover(population="AFR"))
+        out = run(discover(lens="surprising", population="AFR"))
         self.assertEqual((out.population, out.population_source), ("AFR", "caller"))
         self.assertEqual(out.insights, [])
         self.assertTrue(any("no candidates for lens 'surprising'" in n for n in out.notes))
         self.assertTrue(all("population=" not in s or "'AFR'" in s
                             for i in out.insights for s in i.next))
+
+    def test_highlights_still_fills_from_other_sources_for_that_population(self):
+        """The rewritten half of the test above (claim-evidence spec §12): a population
+        with no rarity rows empties `surprising`, but the DEFAULT deck must not go empty
+        with it — it still fills from the panel and good_news, and says nothing about
+        "no candidates"."""
+        out = run(discover(population="AFR", limit=25))
+        self.assertEqual(out.lens, "highlights")
+        self.assertTrue(out.insights)
+        self.assertEqual({i.source for i in out.insights} & {"curated_panel", "snpedia"},
+                         {"curated_panel", "snpedia"})
+        self.assertFalse(any("no candidates" in n for n in out.notes))
 
 
 def _exec_next(s):
@@ -997,7 +1062,7 @@ class DiscoverDegradationTests(unittest.TestCase):
         """No pop_freq and no caller population: rarity null everywhere, surprising returns
         0 with a note that rarity is unavailable (never an invented frequency)."""
         with use(self.world("a", pop_freq=False)):
-            out = run(discover())
+            out = run(discover(lens="surprising"))
             self.assertEqual((out.population, out.population_source), (None, None))
             self.assertEqual(out.insights, [])
             self.assertIn("population frequency table (pop_freq) is not built; genotype "
@@ -1010,7 +1075,7 @@ class DiscoverDegradationTests(unittest.TestCase):
         """Verification 15: caller population is kept, rarity null, surprising returns 0
         with the missing-table note and NOT the 'frequency below 5%' text."""
         with use(self.world("b", pop_freq=False)):
-            out = run(discover(population="EUR"))
+            out = run(discover(lens="surprising", population="EUR"))
             self.assertEqual((out.population, out.population_source), ("EUR", "caller"))
             self.assertEqual(out.insights, [])
             note = ("population frequency table (pop_freq) is not built; genotype rarity "
@@ -1027,7 +1092,7 @@ class DiscoverDegradationTests(unittest.TestCase):
     def test_too_few_markers_means_no_population(self):
         """Only 19 usable markers -> inference returns None -> population None."""
         with use(self.world("c", n_markers=19)):
-            out = run(discover())
+            out = run(discover(lens="surprising"))
             self.assertEqual((out.population, out.population_source), (None, None))
             self.assertEqual(out.insights, [])
             self.assertTrue(any("could not be inferred" in n for n in out.notes))
@@ -1042,10 +1107,12 @@ class DiscoverDegradationTests(unittest.TestCase):
             out = run(discover(lens="good_news", limit=25))
             self.assertIsInstance(out, DiscoverOut)
             ev = "evidence tiers unavailable (pubmed.sqlite / evidence_tier not built)"
+            # the degraded path carries the prefix too, so the §3 closed set holds for
+            # EVERY insight of every lens (claim-evidence spec §3); the NOTE is unprefixed
             self.assertTrue(out.insights)
             for i in out.insights:
                 self.assertEqual((i.evidence.grade, i.evidence.basis, i.evidence.pmids),
-                                 (None, ev, []))
+                                 (None, "paper-type proxy: " + ev, []))
                 self.assertFalse(any(s.startswith("search_literature") for s in i.next))
             self.assertEqual(out.withheld_below_evidence, 0)
             self.assertTrue(any(ev in n and "not applied" in n for n in out.notes))
@@ -1075,8 +1142,8 @@ class DiscoverDegradationTests(unittest.TestCase):
             self.assertIsInstance(out, DiscoverOut)
             self.assertTrue(out.insights)
             self.assertIn("gs1", [i.id for i in out.insights])
-            basis = ("citation tables unavailable (snpedia_references / snpedia_pages "
-                     "not built)")
+            basis = ("paper-type proxy: citation tables unavailable "
+                     "(snpedia_references / snpedia_pages not built)")
             for i in out.insights:
                 self.assertEqual((i.evidence.grade, i.evidence.basis, i.evidence.pmids),
                                  (None, basis, []))
@@ -1085,13 +1152,23 @@ class DiscoverDegradationTests(unittest.TestCase):
 
     def test_genome_without_dp_gq(self):
         """No dp/gq columns: call.dp/gq null, low_confidence False, and query_findings
-        (sharing the _has_columns-guarded column list in _carried_genotypes) still works."""
-        with use(self.world("h", dpgq=False)):
-            out = run(discover())
+        (sharing the _has_columns-guarded column list in _carried_genotypes) still works.
+
+        Rewritten for the new default (claim-evidence spec §12): the default deck mixes
+        sources, and a polygenic or pharmacogene insight has no `call` at all. So the
+        assertion is split: items WITH a call must show the nulls, and the no-call kinds
+        must keep `call is None` rather than acquiring a fabricated one."""
+        with use(self.world("h", dpgq=False, prs=_PRS_MINI)):
+            out = run(discover(limit=25))
             self.assertTrue(out.insights)
-            for i in out.insights:
+            with_call = [i for i in out.insights if i.call is not None]
+            self.assertTrue(with_call)
+            for i in with_call:
                 self.assertEqual((i.call.dp, i.call.gq, i.call.low_confidence),
                                  (None, None, False))
+            for i in out.insights:
+                if i.kind in ("polygenic_score", "pharmacogene", "genoset"):
+                    self.assertIsNone(i.call, i.id)
             qf = run(query_findings(rsid="rs101"))
             self.assertEqual([f.id for f in qf.findings], ["rs101"])
 
@@ -1232,8 +1309,10 @@ class DiscoverPrsTests(_WorldCase):
         i = self.by_id(out, "PGS020")
         self.assertIn("palindromic", i.caveats)
         self.assertEqual(i.evidence.grade, "B")
-        self.assertEqual(i.evidence.basis, "published PGS Catalog score; coverage 1.00; "
-                                           "no validation metric stored")
+        # `score-level: ` (claim-evidence spec §3): a polygenic grade is about the
+        # score's published validation, not about any variant claim
+        self.assertEqual(i.evidence.basis, "score-level: published PGS Catalog score; "
+                                           "coverage 1.00; no validation metric stored")
 
     def test_outside_reference_range_flag_both_ends_without_changing_rank(self):
         out = run(discover(lens="polygenic_extremes", limit=25))
@@ -1286,9 +1365,9 @@ class DiscoverPrsTests(_WorldCase):
         self.assertEqual(i.evidence.grade, "C")
         self.assertIn("reference_population_mismatch", i.caveats)
         self.assertEqual(i.evidence.basis,
-                         "published PGS Catalog score; coverage 1.00; no validation metric "
-                         "stored; reference population mismatch (genome population differs "
-                         "from the reference panel used)")
+                         "score-level: published PGS Catalog score; coverage 1.00; no "
+                         "validation metric stored; reference population mismatch (genome "
+                         "population differs from the reference panel used)")
 
     def test_no_generic_note_with_n_equal_to_w_for_prs(self):
         """For this lens only _discover_prs emits withheld notes: with all 9 withheld the

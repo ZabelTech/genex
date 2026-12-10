@@ -917,13 +917,15 @@ class PerfMissingTests(_PerfWorld):
         by = {i.id: i for i in out.insights}
         self.assertEqual(by["PGS001"].evidence.grade, "B")
         self.assertEqual(by["PGS002"].evidence.grade, "C")
+        # the `score-level: ` prefix of claim-evidence spec §3 sits in front of the
+        # unchanged _prs_basis text
         self.assertEqual(by["PGS001"].evidence.basis,
-                         "published PGS Catalog score; coverage 1.00; PGS Catalog "
-                         "evaluations: 1 (0 by another publication) in EUR")
+                         "score-level: published PGS Catalog score; coverage 1.00; PGS "
+                         "Catalog evaluations: 1 (0 by another publication) in EUR")
         self.assertEqual(by["PGS002"].evidence.basis,
-                         "published PGS Catalog score; coverage 1.00; PGS Catalog "
-                         "evaluations: 1 (0 by another publication) in AFR; no published "
-                         "evaluation in the person's ancestry (EUR)")
+                         "score-level: published PGS Catalog score; coverage 1.00; PGS "
+                         "Catalog evaluations: 1 (0 by another publication) in AFR; no "
+                         "published evaluation in the person's ancestry (EUR)")
         self.assertNotIn("not built", " ".join(out.notes))
 
     def test_genome_summary_unaffected_by_performance_file(self):
