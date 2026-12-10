@@ -1,4 +1,4 @@
-# Spec: `lineage()` tool (maternal line, paternal line, archaic heritage, finer-ancestry slot)
+# Spec: `lineage()` tool (maternal line, paternal line, archaic heritage, finer ancestry)
 
 Status: **proposed.** Stream S4 of the insight surface v2 (`specs/plans/insight-surface-v2.plan.md`).
 Additive: one new MCP tool in its own module, three bundled data files plus one
@@ -29,8 +29,9 @@ things their genome says about deep ancestry: their maternal line (mitochondrial
 haplogroup, for example "H1"), their paternal line (Y-chromosome haplogroup, worded as
 "R-P312 or one of its sub-branches", only when the data has a Y), and which of a small
 verified set of archaic-human (Neanderthal/Denisovan) alleles they carry, zero, one or
-two copies each. Ancestry beyond the five continental groups is a reserved, empty slot
-that a later stream fills without changing the schema. Every section is independent: it
+two copies each. Ancestry beyond the five continental groups is the fourth section, filled
+by S4b (`specs/finer-ancestry/spec.md`): the closest of 13 merged 1000 Genomes reference
+groups, or no answer when the evidence does not support one. Every section is independent: it
 either has a result or says `available: false` with a plain reason, and one section
 failing never fails the tool. Everything is computed locally from bundled data; the
 output says what was measured, what was assumed and what could not be determined.
@@ -119,8 +120,8 @@ lineage(population: str | None = None) -> LineageOut | ErrorOut
 ### Result model (`mcp_server/lineage.py`, Pydantic, `LineageOut(Capped)`)
 
 `LIST_FIELD = None`; sizes are bounded by constants and load-time checks (see "Response size
-bound" below), and the module enforces the budget itself. Field names are fixed here so
-the finer-ancestry section can be filled later without a schema change.
+bound" below), and the module enforces the budget itself. Field names are fixed here; S4b
+added the finer-ancestry section's own fields additively, leaving these unchanged.
 
 ```
 LineageOut(Capped):
@@ -161,6 +162,10 @@ reason (this list is exhaustive; every other detail field is null/empty):
   whenever unavailable.
 - `archaic`: `panel_version` and `population_used` when the panel loaded (including when
   every item was skipped); `items` stays empty when unavailable.
+- `finer_ancestry`, for the usable-marker-floor cause only: `markers_in_panel`,
+  `markers_used` and `markers_missed` (the three counts are the explanation; S4b's
+  `specs/finer-ancestry/spec.md` section 6.2). Every other unavailable cause leaves all of
+  its detail fields null/empty.
 - When a section fails before the sex check completes (exception, or an exception inside the
   sex-check helpers), `paternal.y_check` is null; the reason is the generic
   "could not be computed" text. When a section function raises after the sex check, the
@@ -247,7 +252,8 @@ sentence naming the list and "showing N of M".
   items up to `ARCHAIC_SECTION_MAX_CHARS` is gone with it. That bound decided *what existed*
   rather than *what fitted*: because the shipped panel's worst case sums to 18,364 characters
   of 20,000, any later section added to `lineage()` would have had to push the bound down —
-  to about 12,500 for the finer-ancestry stream's 8,000 characters — and that would have
+  to about 12,500 for the finer-ancestry stream's 8,000 characters (measured at 8,824 once
+  it was built, D34) — and that would have
   deleted 5 of the 13 items from **every** response, for everyone, not from a rare worst
   case. Size is now decided where it is actually known, at response time: the archaic items
   are the one sheddable part of the response (see below). Schema maxima (title 80,
@@ -257,7 +263,8 @@ sentence naming the list and "showing N of M".
   bundled panel file, which the maintainer controls, and the shed loop below costs one
   serialisation per dropped item.
 - Tool level: `notes` at most 10 lines of at most 200 chars, `next` at most 3, finer ancestry
-  fixed text; 3,000 chars.
+  bounded by its own `FINER_SECTION_MAX_CHARS` (S4b, measured worst case 8,824); 3,000 chars
+  plus that section.
 
 As a last guard, after assembling the result `lineage` serialises it; if it exceeds
 `config.max_response_chars` it drops archaic items from the end, adds a `notes` line naming
@@ -932,14 +939,15 @@ them is the orchestrator's panel decision (D6), not the loader's.
   sentence that these are specific alleles on single haplotypes and say nothing about the
   proportion of a genome that is archaic.
 
-## Section 4: finer ancestry (reserved)
+## Section 4: finer ancestry
 
-Always `available: false`, `reason` (one sentence, D7): "Not built yet: small marker panels
-separate continents, not regions, so a finer estimate will be offered only if a held-out
-accuracy study supports the resolution it claims; infer_ancestry() gives the continental
-estimate." All detail fields null/empty. The function that builds it takes the genome
-connection and the context so a later stream replaces its body only; the model and field
-names stay.
+Filled by S4b: see `specs/finer-ancestry/spec.md`, which owns the rule, the fields, the
+wording and the accuracy figures. Here only the hook is fixed: `_section_finer_ancestry(gn,
+ctx)` takes the genome connection and the tool context, passes the two genome facts the
+section needs (`looks_wgs`, `has_track`) to `finer_ancestry.compute()`, and turns the
+returned fields into `FinerAncestrySection`. It reads its panel path only through
+`config.finer_ancestry_db_path()`, and with no panel installed the section is
+`available: false` with that reason, all detail fields null/empty (D7/D14).
 
 ## Tool-level behaviour
 
@@ -1253,8 +1261,10 @@ shipped panel's serialised section and over every refusal and caveat string the 
 produce, not only over fixtures (D23); the `genome_summary()` `next` entry is absent when the
 Y was detected (D23).
 
-Tool level: finer ancestry always `available: false` with the D7 sentence and the same field
-set; each of the four section functions made to raise in turn leaves the other three
+Tool level: with no panel installed finer ancestry is `available: false` with the
+not-installed reason and every detail field null/empty, and installing a panel changes
+nothing else in the response (S4b's own tests cover the section's behaviour); each of the
+four section functions made to raise in turn leaves the other three
 intact and the tool returns `LineageOut`; no genome -> `ErrorOut`; `next` entries follow the stated conditions (`infer_ancestry()` absent when the caller gave a population or `_has_pop_freq()` is false; `discover(lens='fun')` absent when the panel has no traits) and are real
 tools (the existing steering-text test also covers the docstring); response is under
 `config.max_response_chars` for a concrete worst case built from the bounds in "Response size

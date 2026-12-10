@@ -1,5 +1,7 @@
 """`lineage()` tool (specs/lineage/spec.md): maternal line (mtDNA haplogroup), paternal line
-(Y haplogroup), archaic-human alleles, and a reserved finer-ancestry slot.
+(Y haplogroup), archaic-human alleles, and the finer-ancestry placement among merged
+1000 Genomes reference groups (specs/finer-ancestry/spec.md; the rule and the wording are
+in finer_ancestry.py).
 
 Everything is computed locally from bundled data (`lineage_mt.json`, `lineage_y.json`,
 `archaic_panel.json`); nothing is downloaded at run time. Each section either has a result
@@ -24,8 +26,10 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from . import config
+from . import finer_ancestry
 from .app import mcp
 from .errors import GenoscopeError
+from .finer_ancestry import FinerAccuracy, FinerProvenance
 from .schemas import Capped, ErrorOut
 from .tools import (Y_CALLS_MALE_MIN, _determine_genotype, _fold_stats,
                     _FunCtx, _gt_alleles, _has_columns, _has_pop_freq, _has_table, _hint,
@@ -81,12 +85,6 @@ _MT_CHROMS = ("chrM", "M", "MT", "chrMT")
 _Y_CHROMS = ("chrY", "Y")
 _FORM_TOKEN = re.compile(r"^(\d+)(?:([ACGT])|(d)|\.(\d+)([ACGT])|\.(X)([ACGT]))(!{0,2})$")
 _PROFILE_TOKEN = re.compile(r"^(\d+)(?:[ACGT]|d|\.\d+[ACGT]+|\.X[ACGT])$")
-
-FINER_ANCESTRY_REASON = (
-    "Not built yet: small marker panels separate continents, not regions, so a finer "
-    "estimate will be offered only if a held-out accuracy study supports the resolution it "
-    "claims; infer_ancestry() gives the continental estimate.")
-
 
 # ── result models ─────────────────────────────────────────────────────────────────────
 class _Section(BaseModel):
@@ -238,6 +236,24 @@ class FinerAncestrySection(_Section):
     resolution: str | None = None
     nearest_populations: list[NearestPopulation] = Field(default_factory=list)
     accuracy_note: str | None = None
+    # Added by the finer-ancestry stream (specs/finer-ancestry/spec.md section 3); all
+    # additive, so the field names and meanings above are unchanged.
+    status: Literal["placed", "between_or_outside_reference", "not_placed"] | None = None
+    status_reason: str | None = None
+    group: str | None = None
+    group_label: str | None = None
+    confidence: float | None = None
+    between_or_outside_reference_groups: bool | None = Field(
+        default=None,
+        description="false means the between/outside rule did not fire; it does not mean "
+                    "the genome is unadmixed, and the rule misses some recent admixture")
+    closest_mixture: list[str] | None = None
+    markers_in_panel: int | None = None
+    markers_used: int | None = None
+    markers_missed: int | None = None
+    accuracy: FinerAccuracy | None = None
+    statements: list[str] = Field(default_factory=list)
+    provenance: FinerProvenance | None = None
 
 
 class LineageOut(Capped):
@@ -1434,10 +1450,16 @@ def _section_archaic(gn, ctx) -> ArchaicSection:
     return sec
 
 
-# ── finer ancestry (reserved) ─────────────────────────────────────────────────────────
+# ── finer ancestry ────────────────────────────────────────────────────────────────────
 def _section_finer_ancestry(gn, ctx) -> FinerAncestrySection:
-    """Reserved for a later stream, which replaces this body only (D7)."""
-    return FinerAncestrySection(reason=FINER_ANCESTRY_REASON)
+    """Places the genome among the merged reference groups of the finer-ancestry panel, or
+    says why it cannot (specs/finer-ancestry/spec.md).
+
+    The rule, every number and every sentence live in `finer_ancestry`, which reads them
+    from the panel db; this body only passes the two facts about the genome that the
+    section needs and turns the returned fields into the response model."""
+    return FinerAncestrySection(**finer_ancestry.compute(
+        gn, looks_wgs=ctx.looks_wgs(gn), has_track=ctx.has_track))
 
 
 # ── tool ──────────────────────────────────────────────────────────────────────────────
@@ -1592,7 +1614,9 @@ async def lineage(population: str | None = None) -> LineageOut | ErrorOut:
     - `archaic`: zero, one or two copies of specific verified archaic-origin alleles, each
       with its sentence, frequency in the population used, evidence and caveats. These are
       specific alleles, not a percentage of archaic ancestry; never add them up.
-    - `finer_ancestry`: reserved, not built yet.
+    - `finer_ancestry`: the closest of 13 merged 1000 Genomes groups with its measured
+      accuracy and nearest populations, a flag for one between or outside them, and no
+      answer when the evidence is weak; needs the panel.
     A haplogroup describes one line of descent, not the person's ancestry as a whole.
     `population` (AFR, AMR, EAS, EUR or SAS) sets the population for archaic frequencies;
     by default the inferred superpopulation from infer_ancestry() is used. Not medical
