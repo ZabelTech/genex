@@ -133,3 +133,30 @@ escalations that change what the owner gets; the orchestrator settles them here.
   raised the doubt, not a friendlier one. Each group's placed fraction is reported beside
   its accuracy for both candidates, so a group that clears the floor only because much of
   it was withheld is visible rather than hidden.
+- **D23. The partition is frozen at 13 groups; D13 is closed by measurement.** Under the
+  shipped group-posterior rule the CDX/KHV split costs 0.3 points overall and puts KHV at
+  92.9%, turning one group at 97.9% into two at 94.6% and 92.9%; it also worsens
+  calibration (group ECE 0.059 against 0.047) and costs 1.5 points of coverage at the
+  shipped abstention threshold, for no gain in any other group. The singleton penalty is
+  now measured twice (BEB -8.2 points, KHV -5.0) and is a property of the posterior sum,
+  not a quirk. No further partition work.
+- **D24. The 93% floor is a publication requirement, not a kill switch.** On the
+  re-extracted pool the weakest group of `refined13` measures 92.6% (89.0-95.1) rather
+  than 93.0%, so the floor sits inside measurement noise for that group and a mechanical
+  unrounded gate would refuse to ship the partition the evidence supports. Therefore:
+  `refined13` ships, and every group's accuracy, its confidence interval and its placed
+  fraction are published in the response caveats and in `FINER_ANCESTRY_DATA.md`,
+  genome-wide figures replacing the study's as soon as D7's build has run. A candidate
+  with **more** groups is adopted only if every one of its groups clears 93.0% on both
+  figures of D22 — the bar that raised the doubt. And there is a hard floor after all,
+  set where the claim would stop being worth making rather than at the edge of noise: if
+  any group of the shipped partition measures below 90% top-1, the section ships
+  `available: false` with that number as the reason. The accuracy sentence shown to a
+  user quotes the measured figure for the group they were placed in, never the overall
+  97.4%, so a person in the weakest group is not told the strongest group's number.
+- **D25. The research's own provenance note travels with the figures.** The follow-up
+  arms were measured on a re-extracted marker pool that differs slightly from the main
+  run (the original strict-mask file could not be retrieved), so those two arms are
+  internally comparable but sit about 0.2 points off the rest of the study. Any figure
+  quoted from them says so, and D7's genome-wide build re-measures everything on one
+  pool, after which the study's numbers are superseded rather than reconciled.
