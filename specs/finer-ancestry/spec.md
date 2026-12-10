@@ -1,7 +1,8 @@
 # Spec: Finer ancestry (`lineage().finer_ancestry`, stream S4b)
 
-Status: **draft (revision 5).** Inputs: `brief.md`, `decisions.md` (D1-D25, binding; D23 closes
-D13 and supersedes D18 and the 14-group half of D22; D24 replaces the 93% kill switch),
+Status: **draft (revision 7).** Inputs: `brief.md`, `decisions.md` (D1-D27, binding; D23 closes
+D13 and supersedes D18 and the 14-group half of D22; D24 replaces the 93% kill switch; D26 and
+D27 are applied in section 5 stage 3 and section 12),
 `research.md`, `results.json`, `prototype_panel.py`, `study.py`, `literature-addendum.md` in
 this directory. Plan: `specs/plans/insight-surface-v2.plan.md` (S4b). Conventions:
 `CLAUDE.md` (Rules 2, 3, 7, 8, 10, 11 drive most choices below).
@@ -98,7 +99,7 @@ markers_in_panel: int | None
 markers_used: int | None
 markers_missed: int | None
 accuracy: FinerAccuracy | None       # placed and flagged-Americas, section 6.3
-statements: list[str]                # mandatory sentences, in order, user-visible
+statements: list[str]                # mandatory sentences, elements and order fixed by 7.2a, user-visible
 provenance: FinerProvenance | None
 ```
 
@@ -134,12 +135,36 @@ plus the new fields on the model, the import, and:
   installed -> unavailable with `REASON_NOT_INSTALLED`; `set(f.model_dump())` equals the S4
   set plus the new field names above; every new field is at its default". It no longer
   references `L.FINER_ANCESTRY_REASON`.
-- `_Base.setUp`: sets `FINER_ANCESTRY_DB` to a path that does not exist (hermetic: a
-  developer's real `data/finer_ancestry.db` must not change any S4 result). This keeps
-  `test_..._whole_tool` (`assertFalse(out.finer_ancestry.available)`) valid.
+- `test_no_aggregate_or_forbidden_word_in_the_shipped_panel_or_refusals`: its `refusals`
+  list also contains `L.FINER_ANCESTRY_REASON`, so deleting the constant breaks it. That entry
+  is replaced by `finer_ancestry.REASON_NOT_INSTALLED` and every other fixed finer-ancestry
+  reason text that must pass the same scan (`REASON_NO_GAP_TEST` and the other fixed
+  unavailable reasons of 6.2 rule 1), each scanned with `FORBIDDEN.search(r)` is None and
+  `"%"` not in `r`. `HARD_FLOOR_REASON` is a template that renders a `%` (6.2 rule 1), so it
+  is **excluded** from that list (it is covered by test 11, which allows `%` inside it and
+  scans the rest). This test also asserts `len(out.archaic.items) == 13`, which D15 may break
+  (see below).
+- `_Base.setUp` / `tearDown`: `setUp` adds `FINER_ANCESTRY_DB` to the keys it saves in
+  `self._prev_env` (alongside `GENOME_DB`, `SNPEDIA_DB`, `GENOSCOPE_MAX_RESPONSE_CHARS`) and
+  sets it to a path that does not exist (hermetic: a developer's real
+  `data/finer_ancestry.db` must not change any S4 result); `tearDown` restores it by the
+  same loop. This keeps `test_..._whole_tool` (`assertFalse(out.finer_ancestry.available)`)
+  valid.
 - The worst-case size test (the one passing `finer_ancestry=real.finer_ancestry`): replaced
   by a maximal `FinerAncestrySection` built by `finer_ancestry.worst_case_fields()` (longest
   label, three longest descriptions, every caveat including the 13 all-groups accuracy lines, every statement); see D15 (section 12).
+- **Pending the D15 open question (section 12): S4 tests that a lowered
+  `ARCHAIC_SECTION_MAX_CHARS` breaks.** `ARCHAIC_SECTION_MAX_CHARS` bounds the running sum of
+  `_archaic_worst_case(item)` at panel load in `_load_archaic`, not the actual response, so
+  lowering it to about 12,589 permanently size-skips shipped items (measured, section 12).
+  If the owner chooses that mechanism, these S4 tests change: `test_no_aggregate_or_forbidden_word_in_the_shipped_panel_or_refusals`
+  (`assertEqual(len(out.archaic.items), 13)`), `test_shipped_archaic_panel_loads_every_verified_item`
+  (`p.size_skipped == []` and `p.items` equal to `SHIPPED_IDS`), and any other test that
+  loads the shipped panel and expects all 13 items (for example
+  `test_shipped_panel_matches_the_verified_record_field_by_field`, to be checked by the
+  implementer); S4 spec D12 ("all 13 verified items are shown") changes with them.
+  `test_worst_case_response_fits_the_budget` and the over-budget tests keep passing but their
+  printed figures change. If the owner chooses a different mechanism these entries are moot.
 - `test_one_section_raising_never_fails_the_tool` needs no change.
 
 **If S4 is not yet merged when this stream is implemented.** Implement and test everything
@@ -159,7 +184,7 @@ Tables (all written in one transaction; strings are plain text, no blobs):
 | table | columns | notes |
 |---|---|---|
 | `meta` | `key TEXT PRIMARY KEY, value TEXT` | see below |
-| `populations` | `ord INTEGER PRIMARY KEY, pop TEXT, superpop TEXT, n_samples INTEGER, description TEXT` | `description` is the 1000 Genomes project's own sampling description, verbatim (research 8.1.2, 9.3) |
+| `populations` | `ord INTEGER PRIMARY KEY, pop TEXT, superpop TEXT, n_samples INTEGER, description TEXT` | `description` is the 1000 Genomes project's own sampling description, verbatim (research 8.1.2, 9.3), written from the reviewed constant table `POPULATION_DESCRIPTIONS` of `mcp_server/finer_ancestry.py` (below); the sample `.panel` file that `fetch` downloads has no descriptions column, so nothing is parsed from it for this |
 | `groups` | `group_id TEXT PRIMARY KEY, label TEXT, members TEXT` | `group_id` is `"+".join(sorted(members))`; `members` is JSON; `label` is the "from-phrase" below |
 | `group_accuracy` | `group_id TEXT PRIMARY KEY, n INTEGER, top1_all REAL, ci_all_lo REAL, ci_all_hi REAL, n_placed INTEGER, n_flagged INTEGER, n_flagged_reported INTEGER, n_not_placed INTEGER, n_correct_placed INTEGER, top1_placed REAL, ci_placed_lo REAL, ci_placed_hi REAL` | `n`, `top1_all`, `ci_all_*` from `results.json` `confusion_groups_posterior.per_group[group_id]` (`n`, `top1`, `ci`); the `*_placed` / `n_flagged` / `n_flagged_reported` / `n_not_placed` columns from `results.json` `shipped_rule.per_group[group_id]` (stage 3 below). `n_flagged_reported` (D19: flagged genomes of the Americas group that were answered) is a subset of `n_placed`, can be nonzero for any true group (it counts flagged samples that were answered *as* the Americas group, whatever their true group; D19 keys on the predicted group), and is not part of `n_placed + n_flagged + n_not_placed == n` (it is already inside `n_placed`). |
 | `reference_gap_test` | `population TEXT, n INTEGER, nearest_called TEXT, nearest_called_n INTEGER, flagged_n INTEGER, median_posterior REAL` | one row, the population named by the builder constant `GAP_POPULATION = "JPT"` (D2), from `results.json` `leave_one_pop_out["JPT"]`: `n`; `nearest_called` = the population with the largest count in `nearest_calls` (ties broken by population code), `nearest_called_n` = that **single population's** count (101 for CHB, not the group's 104); `flagged_n = round(flagged_by_rule * n)`; `median_posterior` (**a single-population posterior**: study.py `leave_one_pop_out[p].median_posterior` is the median over held-out samples of the maximum tempered posterior over the 25 remaining *populations*, not a group posterior; and `flagged_by_rule` is from the study's full all-pairs mixture-margin search, not the top-six search that ships, so `flagged_n` is an upper bound on what the shipped rule would flag; the study is deliberately left unchanged for this) |
@@ -174,6 +199,25 @@ were given an answer". They are **never** taken from `candidate_partitions[...].
 or `confusion_groups`, which are the mapped rule (26-population argmax mapped to a group) and
 differ (for the five-chromosome run: FIN 0.9798 vs 0.970, Americas 0.9424 vs 0.934, overall
 0.97644 vs 0.97564).
+
+**Where the label table and the descriptions live (decided).** `GROUP_LABELS` (the 13-row table
+below, `group_id -> label`) and `POPULATION_DESCRIPTIONS` (the 26 population codes -> verbatim
+1000 Genomes sampling description) are plain-string module constants in
+`mcp_server/finer_ancestry.py`, which is pure Python and imports neither numpy nor the builder.
+`build_finer_ancestry.py` imports them from there to write `groups` and `populations`; the
+runtime reads the db for output but uses the constants for `worst_case_fields()` (section 9),
+which therefore needs no db and no builder import. The **source of the descriptions is a
+reviewed constant table, not a download**: the implementer transcribes the 26 descriptions
+once from the project's `README_populations.md` (and `phase3/20131219.populations.tsv`,
+research 9.3) into `POPULATION_DESCRIPTIONS`, with those two URLs cited in a comment above the
+table and in `FINER_ANCESTRY_DATA.md`. `fetch` therefore downloads only the VCFs, strict
+mask and sample panel file, and `meta.source_urls` stays those three URLs (the descriptions
+source is cited in the doc, not fetched). A constant table keeps the build deterministic and
+offline-checkable, and keeps the descriptions available to the runtime without a db. Guards:
+the writer refuses (non-zero, naming the code) a panel whose sample-panel file has a
+population code missing from `POPULATION_DESCRIPTIONS`, and a test (14b) pins that the table
+has exactly the 26 phase 3 codes, every value non-empty, and that every `GROUP_LABELS` key
+and member is in the table.
 
 **`groups.label`: the "from-phrase".** The text that follows "the 1000 Genomes reference
 samples from" in sentence 7.1(a); it contains no bare demonym outside a parenthetical that
@@ -228,8 +272,9 @@ file was not used), `overall_accuracy`, `overall_ci_lo`, `overall_ci_hi` (from
 `confusion_groups_posterior.overall`, `.overall_ci`), `overall_n_placed`, `overall_n_flagged`,
 `overall_n_flagged_reported`, `overall_n_not_placed`, `overall_n_correct_placed`,
 `overall_top1_placed`, `overall_ci_placed_lo`, `overall_ci_placed_hi` (from
-`shipped_rule.overall`), `clustered_dropout` (JSON, the study's sixth edit, section 5 stage 3;
-`{}` is not allowed, the key is required), `results_sha256`, `study_n_folds`, `main_n`.
+`shipped_rule.overall`), `clustered_dropout` (JSON, the study's sixth edit, section 5 stage 3: `{"rule_floor": number|null,
+"schemes": {"contiguous_blocks": [...], "whole_chromosomes": [...], "random": [...]}}` with the
+per-fraction cells; `{}` or an empty `schemes` is refused by the writer, the key is required), `results_sha256`, `study_n_folds`, `main_n`.
 `clustered_dropout` is copied from `results.json`; `FinerProvenance` does not show it (6.3), the
 full value stays in `meta` and `FINER_ANCESTRY_DATA.md`.
 
@@ -267,8 +312,9 @@ intermediate, the downloads and the results):
 | `extract` | `--work`, `--chroms`, `--ld-regions FILE`, `--keep-vcf` | stage 1 per chromosome; downloads a chromosome's VCF itself if absent (the same code as `fetch`), deletes it after success unless `--keep-vcf` |
 | `build` | `--work`, `--markers N` (default `DEFAULT_MARKERS`), `--sample-panel PATH` (default `{work}/dl/<panel>`) | stage 2 |
 | `measure` | `--work`, `--markers`, `--sample-panel` | stage 3 for `refined13` (the only partition, D23); writes `{work}/results.json` directly |
-| `write` | `--work`, `--markers`, `--sample-panel`, `--ld-regions`, `--allow-partial`, `--out` (default `config.finer_ancestry_db_path()`) | stage 4; reads `{work}/results.json` |
+| `write` | `--work`, `--markers`, `--sample-panel`, `--allow-partial`, `--out` (default `config.finer_ancestry_db_path()`) | stage 4; reads `{work}/results.json` and every `done.<c>.json`. It has **no** `--ld-regions` flag: exclusion is applied only in `extract`, so `write` derives `ld_regions_excluded` from what `extract` recorded (see "Long-range LD") |
 | `all` | all of the above | `fetch`, `extract`, `build`, `measure`, `write`, in order, stopping at the first failure |
+| `table` | `--db PATH` (default `config.finer_ancestry_db_path()`), `--doc PATH` (default `mcp_server/FINER_ANCESTRY_DATA.md`) | the data-doc generator (section 10); not part of `all`; rewrites the generated region of the doc from the db |
 
 There is no `--partition` flag and no `select` subcommand (D23). The writer asserts
 `results.json`'s `ship_partition == "refined13"` and exits non-zero otherwise.
@@ -333,12 +379,12 @@ Stages:
    pruning is not idempotent, so a second pass would change the pool; there is exactly one
    pruning of the all-sample pool, in `extract`. `build` is the **only** code path that
    selects the shipped markers and computes the shipped frequencies; the `markers` table is
-   written from its output. It writes `{WORK}/shipped_panel.json` (markers, frequencies and
-   the pooled marker count `n_pool_all_samples`), which `write` reads; `results.json` is
+   written from its output. It writes `{WORK}/shipped_panel.json` (markers and frequencies),
+   which `write` reads; `results.json` is
    produced later by `measure` and is not touched by `build`.
 3. `measure`: run `finer_ancestry_study.py` (promoted from
    `specs/finer-ancestry/study.py`) on the same extracted data and write `results.json`.
-   The study's own logic is unchanged **except** these six edits, all required:
+   The study's own logic is unchanged **except** these seven edits, all required:
    1. Parameterised: chromosomes (`CHROMS`), work directory, `SHIP_PARTITION` (fixed at
       `refined13`), and `MAIN_N`. **`--markers` drives `MAIN_N`** (the study's
       default is 5000, not 20000) and the builder sets `MARKER_COUNTS` to the same single
@@ -391,7 +437,7 @@ Stages:
       true_groups, admix_threshold, group_threshold)` in `finer_ancestry_study.py` (inputs:
       the tempered group posteriors per held-out sample, already-divided per-marker top-six
       margins, the true group per sample, the two thresholds; output: the per-group and
-      `overall` dicts above), called by the study's main flow; test 18 exercises it and a
+      `overall` dicts above), called by the study's main flow (and by the clustered-dropout cells with their recomputed margins); test 18 exercises it and a
       parity case (test 18(c)) feeds the same hand-built samples to `classify` through both
       paths and asserts identical outcomes.
    4. The input matrices are the pre-pruned pool, so `meta.n_pool_markers` /
@@ -415,8 +461,20 @@ Stages:
       `extract` format.
    6. **Clustered-dropout experiment (D16).** New top-level `results.json` block
       `clustered_dropout`, run on the shipped partition's held-out folds with the same
-      shipped rule. For each dropout fraction `f` in `DROPOUT_FRACTIONS = (0.05, 0.10, 0.20,
-      0.30)` of the selected markers (study-local constant), two schemes with `SEED`-derived
+      shipped rule. **How a dropout cell is classified (matches the runtime, which divides by markers actually
+      scored, 6.1).** For each repetition the removed markers are dropped from every held-out
+      sample's data and the cell **recomputes**, on the remaining markers only, the 26-population
+      likelihoods, the tempered posteriors (tempering unchanged: `calibration_tempered.T_mean`),
+      the group posteriors and the top-six mixture margin (`topn = MIX_TOPN`), and divides that
+      margin by **the number of markers remaining** (`n_markers_scored` at runtime), not by
+      the no-dropout mean `nmk` that stage 3 edit 3 uses for the full panel. The recomputed
+      `(group_posteriors, margin_per_marker)` are then fed to `shipped_rule` with the unchanged
+      `admix_threshold_per_marker` and `GROUP_THRESHOLD`. Dividing by `nmk` instead would
+      understate the per-marker margin by the dropped share (30% at f = 0.30) and change the flag
+      rate, `top1_placed` and therefore `rule_floor`; test 18(d) pins the divisor.
+      For each dropout fraction `f` in `DROPOUT_FRACTIONS = (0.05, 0.10, 0.15,
+      0.20, 0.25, 0.30)` (D26: the measured grid of usable fractions is 1.00, 0.95, 0.90, 0.85, 0.80,
+      0.75, 0.70, where 1.00 is the no-dropout baseline) of the selected markers (study-local constant), two schemes with `SEED`-derived
       draws, 20 repetitions per cell: `contiguous_blocks` (the selected markers sorted by
       `(chrom, pos)` and a random contiguous run of `round(f * n)` markers is removed, so
       the loss is regional) and `whole_chromosomes` (random whole chromosomes are removed
@@ -441,19 +499,39 @@ Stages:
       `meta.clustered_dropout.rule_floor` (informational; the study only emits the curve) with a
       pure function `rule_floor(clustered_dropout, baseline_top1_placed)` in the builder, defined
       as follows. (a) The compared statistic is the per-cell mean `top1_placed` over the 20
-      repetitions; a cell qualifies when `baseline - mean <= 0.01` (one percentage point,
-      compared on unrounded values, exactly 0.01 qualifies). (b) The candidates are `1 - f` for
-      each nominal `f` in `DROPOUT_FRACTIONS` (0.95, 0.90, 0.80, 0.70), for both schemes
+      repetitions; a cell qualifies when `baseline - mean <= FLOOR_TOLERANCE + EPS` (`FLOOR_TOLERANCE = 0.01`, a module-level
+      constant of the builder: one percentage point, compared on unrounded values; the `EPS = 1e-9`
+      guard makes a drop of exactly 0.01 qualify despite binary floating point, e.g. 0.97 - 0.96). (b) The candidates are `1 - f` for
+      each nominal `f` in `DROPOUT_FRACTIONS` (0.95, 0.90, 0.85, 0.80, 0.75, 0.70; no interpolation between them, D26), for both schemes
       including `whole_chromosomes` (nominal, not realised, fraction, so the candidate set is
       the same for both; the realised fraction is recorded but not used); a candidate qualifies
       only if it qualifies in **both** schemes (the worse scheme decides). (c) If no candidate
-      qualifies, `rule_floor` is `null` and the data doc states "above 0.95"; if all qualify,
-      `rule_floor` is 0.70 (the lowest measured; the data doc states "at or below 0.70"). (d)
-      For a non-monotone curve, `rule_floor` is the lowest candidate such that it and every
-      higher measured candidate qualify (scan from 0.95 downward and stop at the first failure).
-      A hermetic test on a hand-built curve covers (a)-(d) (test 13, builder).
+      qualifies, `rule_floor` is `null`, `MIN_USABLE_FRACTION` stays at its provisional 0.80, the data doc says the experiment did
+      not support a value (D26), and caveat 6 says so (7.3, text (i)); if all
+      qualify, `rule_floor` is 0.70 (the lowest measured; the data doc states "at or below
+      0.70"). (d) `rule_floor` is the lowest measured candidate that qualifies, whatever the
+      curve does at other points (D26 says lowest measured point, not a scan from above).
+      Both dropout schemes are reported under the shipped calling rule, and the existing
+      random-dropout `missingness` block is kept as it is (D26). A hermetic test on a hand-built curve covers (a)-(d) (test 13, builder).
       The builder still records the curve itself; it does not change `MIN_USABLE_FRACTION` itself, which stays a reviewed
       one-line change.
+
+   7. **Single partition (D23, D27).** The promoted study is run by `measure`, so it is in the
+      shipped path and carries no second candidate. (a) `CANDIDATES` is reduced to the one entry
+      `refined13` (the thirteen groups of section 4); `snp2pop10`, `refined12`, `refined14_ea`,
+      `refined14`, `superpop5` and `derived` are deleted, and `res["candidate_partitions"]` therefore
+      holds `refined13` only (test 15 keeps reading `candidate_partitions.refined13`).
+      (b) `SHIP_PARTITION` is the module constant `"refined13"`; the `SHIP_PARTITION` environment
+      variable, its `derived` default and the `CANDIDATES[SHIP]` lookup by name are removed, and
+      `res["ship_partition"]` is written as that constant. (c) The data-derived partition block
+      (`derive()`, `merge_log`, `cuts`, `chosen_cut`, `GROUP_BAR`, and the `chosen_groups` it
+      produced) is **removed**: the shipped partition is fixed, so nothing is derived, and
+      `results.json` has no `merge_log`, `cuts`, `group_bar` or `chosen_cut` key; `chosen_groups`
+      is assigned directly from `CANDIDATES["refined13"]`, and `confusion_groups` /
+      `confusion_groups_posterior` are computed on it as before. (d) `partition_marker_curve` is
+      **removed** (it exists to compare candidates and has one left); `results.json` has no such
+      key. Nothing else in the study changes. No `refined14` or `refined14_ea` string remains in
+      `finer_ancestry_study.py` (test 13).
 
    Values taken from the output: `temper` = `calibration_tempered.T_mean` (the mean over
    folds of the temperature each fold fitted on the 26-population posterior; the scorer
@@ -487,6 +565,7 @@ Rules:
   module-level assignment to an UPPER_CASE name, and that (name, value) pair must be in
   the allow-list `GROUP_THRESHOLD = 0.60`, `MIN_USABLE_FRACTION = 0.80`, `MAF_MIN = 0.05`,
   `AF_PREFILTER = 0.02`, `HARD_GROUP_FLOOR = 0.90` (6.2 rule 1),
+  `FLOOR_TOLERANCE = 0.01` (stage 3 edit 6; the name does not match rule (iii)'s regex),
   `R2_MAX = 0.1`, `SMOOTH = 1.0`, `EPS = 1e-9`; (ii) integer literals are **not** restricted
   by (i): an integer literal anywhere is allowed unless rule (iii) applies to it, and the
   integer constants (`MIX_TOPN = 6`, `LD_WIN = 100`, `LD_STEP = 50`, `SPACING_BP = 1000`,
@@ -548,7 +627,8 @@ Rules:
   the check is a sufficient, conservative condition. `flagged_n` comes from the full-pair
   search, so the quoted count is an upper bound on the shipped top-six flag count, and "never
   flagged" (`flagged_n == 0`) remains true for the shipped rule. Whatever `nearest_called` and `flagged_n` the genome-wide rebuild measures are
-  written and quoted as measured, including a non-zero `flagged_n`.
+  written and quoted as measured, including a non-zero `flagged_n`, which 7.1(b) renders as
+  "at most {flagged_n} times" because it is an upper bound on the shipped rule's count.
 - **Genome-wide gate (D7).** Without `--allow-partial`, the CLI refuses to write unless all
   22 autosomes are present. With `--allow-partial` it writes, and the reader emits the
   five-chromosome caveat (section 7.3, caveat 1). The library function `write_panel_db()`
@@ -570,7 +650,17 @@ Rules:
   heuristic) and the fallback applies. The builder exits non-zero if the file lacks
   `# assembly:` or it is not exactly `GRCh37`, or a region has a chromosome outside 1-22 or
   start >= end. Markers inside a region are dropped in `extract` before LD pruning
-  (`drop_ld_regions(markers, regions)`, a pure function). Fallback (no file, or the primary
+  (`drop_ld_regions(markers, regions)`, a pure function). **`write` takes no
+  `--ld-regions` flag and derives the setting from `extract`:** every `done.<c>.json` records
+  the sha256 of the regions file used (or `none`). `write` reads them for all chromosomes it
+  writes: if all record the same sha256 (not `none`) it stores `ld_regions_excluded=price2008`,
+  `ld_effect=not_applicable`, `ld_regions_reason=""`; if all record `none` it stores
+  `ld_regions_excluded=none`, `ld_effect=unmeasured` and `ld_regions_reason` =
+  the builder constant `LD_REGIONS_REASON_NONE` ("no long-range-LD region list from the
+  primary table (Price et al. 2008) was supplied to the build"), never an argument and never
+  empty; if the chromosomes disagree (some `none`, some a hash, or two different hashes) `write`
+  exits non-zero naming the chromosomes, so a panel can never be labelled differently from how
+  it was built. Fallback (no file, or the primary
   table could not be obtained): the build runs without exclusion, stores
   `ld_regions_excluded=none` with `ld_regions_reason`, and `FINER_ANCESTRY_DATA.md` and
   caveat 5 say so. D10 also asks that the fallback ship "with the measured effect of not
@@ -596,7 +686,11 @@ cached in process (rebuilt file invalidates, as `catalog_sig` is documented to d
 `score(dos, panel)` is moved from `prototype_panel.py` into this module with the same output
 keys, **except that it returns unrounded values**: it returns the group alongside the flag (`group`, `group_confidence`,
 `group_posteriors`, `nearest_populations`, `between_or_outside_reference_groups`,
-`mixture_margin_per_marker`, `closest_two_population_mixture`). Withholding the group is not
+`mixture_margin_per_marker`, `closest_two_population_mixture`; `nearest_populations` entries
+are `{population, score}`). The prototype's `group_label`, `confident` and `markers` keys are
+**dropped** from `score`: the label is read from `groups.label` by the output layer, `confident`
+is the `classify` outcome (`group_posteriors` against `group_threshold`), and the marker counts
+come from `read_genome`. Withholding the group is not
 `score`'s job: the outcome layer `decide(scored, meta)` applies the 6.2 order on top of it.
 One extension: an entry of `dos` may be `None` (a missed marker); it contributes nothing to
 the likelihoods or the margin, and the margin is divided by the number of markers scored.
@@ -613,7 +707,8 @@ rounding is dropped from the moved function). Rounding (`DISPLAY_PLACES = 3`,
 is sorted on the unrounded posterior, ties by `populations.ord`. The study classifies
 unrounded values, so a group posterior of 0.5996 is not placed at runtime or in the study.
 Test 14 compares `score` to the prototype's recorded (rounded) outputs after applying the
-same rounding to `score`'s output.
+same rounding to `score`'s output, with the tie rule stated in test 14 (the prototype sorts
+`nearest_populations` on the rounded score, `score` on the unrounded one).
 
 Marker reading: `read_genome` exists only in `specs/finer-ancestry/prototype_panel.py` (line
 332), not in `mcp_server/`; it is **moved from the prototype into `finer_ancestry.py`
@@ -652,7 +747,10 @@ bound variables at or below 900. Per marker:
 
 1. **Unavailable** (`available: false`, `reason` set, no other claim, research 8.2 last
    bullet). Causes, each with its own reason text: the db is missing or unreadable;
-   a `meta` key is missing; `schema_version` unknown; any group has a null `top1_placed` or
+   a `meta` key is missing; `schema_version` unknown; **no `reference_gap_test` row, or a row
+   whose `population` or `nearest_called` has no `populations.description`** (7.1(b) cannot be
+   rendered; reason `REASON_NO_GAP_TEST` = "the finer-ancestry reference panel is incomplete: its
+   reference-gap test is missing or names a population with no description."); any group has a null `top1_placed` or
    `n_placed == 0` in `group_accuracy` (corrupt db); **the hard floor (D24)**: the lowest
    `group_accuracy.top1_placed` over all groups of the partition, compared unrounded and
    strictly (`top1_placed < HARD_GROUP_FLOOR`, `HARD_GROUP_FLOOR = 0.90`, a constant of
@@ -752,7 +850,7 @@ genome (including the Americas group below the threshold).
 | `markers_in_panel`, `markers_used`, `markers_missed` | ints | ints | ints | ints | None, except the usable-floor cause: ints |
 | `accuracy`, `accuracy_note` | set | set (same figures as placed for the Americas group) | None | None | None |
 | `method`, `resolution` | set | set | set | set | None |
-| `statements` | 7.1 and 7.2 | 7.1 (flagged-Americas clause, with the figure part of (c)) and 7.2 (Americas and flagged-Americas sentences; the cannot-separate sentence applies, as `CLM+MXL+PEL+PUR` has four members) | 7.1 and 7.2 (withheld-group sentence) | 7.1 | `[]` |
+| `statements` | 7.2a list for placed | 7.2a list for flagged-Americas (elements 1-7; the cannot-separate sentence applies, as `CLM+MXL+PEL+PUR` has four members) | 7.2a list for between or outside (elements 1, 2, 3, 7) | 7.2a list for not placed (elements 1, 2, 3) | `[]` |
 | `caveats` | 7.3 | 7.3 | 7.3 | 7.3 | `[]` |
 | `provenance` | set | set | set | set | None |
 
@@ -805,7 +903,10 @@ strings: the 7.1(c) figure sentence, the 13 caveat-8 group lines (7.3), and the 
   where `{gap_description}` and `{called_description}` are the verbatim
   `populations.description` of `population` and `nearest_called`, and `{flag_clause}` is "was
   never flagged as between or outside the reference groups" when `flagged_n == 0`, else
-  "was flagged as between or outside the reference groups {flagged_n} times". If the table
+  "was flagged as between or outside the reference groups at most {flagged_n} times"
+  (`flagged_n` comes from the study's all-pairs margin search, not the shipped top-six rule,
+  so a non-zero count is an upper bound on what the shipped rule flags and the sentence says
+  "at most"; the study is not edited to measure the top-six count, Rule 2) If the table
   has no row the reader returns `available: false` (the sentence is a condition of shipping,
   D2). The writer's guard (section 5) keeps the sentence true for any rebuild.
 - **(c) Where the accuracy applies.** General part, always: "The accuracy figures apply to
@@ -845,6 +946,29 @@ strings: the 7.1(c) figure sentence, the 13 caveat-8 group lines (7.3), and the 
   describes the closest reference samples, not a single source." It never says a group is
   not reported.
 
+### 7.2a The `statements` list: elements and order (exact)
+
+`statements` is a list of strings; each element is one of the units below, rendered as one
+string, and the list order is fixed as follows (7.1 units first, then 7.2 units):
+
+| # | element | text |
+|---|---|---|
+| 1 | (a) | `A_PREFIX` + the outcome clause + `A_SUFFIX`, one element |
+| 2 | (b) | `B_REGIONS` + one space + the measured gap sentence, one element |
+| 3 | (c) general | the general sentence of 7.1(c), its own element |
+| 4 | (c) figure | the figure sentence of 7.1(c) (the same string as `accuracy_note`), its own element |
+| 5 | cannot separate | 7.2, its own element |
+| 6 | Americas | 7.2, its own element |
+| 7 | outcome sentence | the withheld-group sentence or the flagged-Americas sentence of 7.2 (the same string as `status_reason`), its own element |
+
+Which elements each outcome has, in this order with the others omitted: **placed**: 1, 2, 3, 4,
+then 5 when the group has more than one member, then 6 when the group is the Americas group.
+**Flagged-Americas**: 1, 2, 3, 4, 5, 6, 7 (7 is the flagged-Americas sentence). **Between or
+outside**: 1, 2, 3, 7 (7 is the withheld-group sentence). **Not placed**: 1, 2, 3. The largest
+list is therefore the flagged-Americas one, 7 elements; the 6.3 table row for `statements` and
+section 9's worst case follow from this table. Test 8c asserts the exact list and order per
+outcome.
+
 ### 7.3 Caveats (D11), in `caveats`
 
 Conditional where stated; the others are present on every `available: true` response.
@@ -868,6 +992,22 @@ Conditional where stated; the others are present on every `available: true` resp
    (which would give "80.0%", and `%` is forbidden outside the figure sentence): it is
    rendered as a plain decimal fraction, `f"{x:.2f}"` ("0.80"), so the sentence reads "at
    least 0.80 of the panel's markers".
+   **Caveat 6 has two texts, chosen by `meta.clustered_dropout` (D26).** (i) When
+   `meta.clustered_dropout.rule_floor` is null on a db that carries a measured curve (the
+   block has a non-empty `schemes` entry; the CLI writer requires one, so every built db does),
+   caveat 6 is: "A genome is scored only if at least {min_usable_fraction} of the panel's markers
+   could be read. That floor stays at its provisional setting: it was first set from a
+   random-dropout curve, and the clustered-dropout experiment (missing markers concentrated in
+   one region) was run but did not support a different value, so a genome with a poorly covered
+   region may be scored on less evidence than the accuracy figures assume." (D26: "the caveat
+   says the experiment did not support a value".) It must not say the experiment was never
+   run. (ii) In every other state (`rule_floor` a number, whether or not the constant has yet
+   been moved to it, or a hand-built db whose `clustered_dropout` has no measured `schemes`),
+   caveat 6 is the text at the head of this item: "never measured when it was set" stays true
+   because it describes when the floor was set. Rewording (ii) once the measurement has set the
+   floor is part of the follow-up one-line commit (edit 6) together with its test; it is not
+   specified here. Both texts render `{min_usable_fraction}` by the same `f"{x:.2f}"` rule and
+   contain no other digit or `%`.
 7. Conditional: only when the genome has no `callable_regions` track. "This genome has no
    coverage information, so a marker with no stored variant was read as matching the
    reference; a poorly covered region would be misread."
@@ -887,12 +1027,23 @@ Conditional where stated; the others are present on every `available: true` resp
 
 Test 11 serialises each outcome (`model_dump_json()`) and applies, in this order:
 
-1. **Strip exempt text** (exact-string removal): the literal `1000 Genomes` (it appears
-   in every outcome clause, `B_REGIONS`, the Americas sentence and `method`, and its digits
-   are not a measured value); every `populations.description` from the
-   db (these are the project's own sampling descriptions and legitimately contain
-   "Finnish", "British", "Japanese", "Toscani" and so on); every `groups.label`; `A_SUFFIX`;
-   and the three rendered accuracy strings (the 7.1(c) figure sentence, the 13 caveat-8 group lines, the hard-floor `reason`). Nothing else is exempt: not the (b) region list,
+1. **Strip exempt text** (exact-string removal, applied to each string value found by walking
+   `model_dump()`, not to the JSON text, so JSON escaping cannot break a match). The exempt strings
+   nest (`1000 Genomes` occurs inside the hard-floor reason and `B_REGIONS`; every label inside
+   the caveat-8 lines, the hard-floor reason and the flagged-Americas sentences; a description
+   can occur inside a label), so the removal order is fixed: (1) the rendered accuracy strings (the 7.1(c) figure sentence,
+   the 13 caveat-8 group lines, the hard-floor `reason`), longest first; (2) **every
+   `groups.label` and every `populations.description` from the db as one set, longest string
+   first** (the descriptions are the project's own sampling descriptions, which legitimately
+   contain "Finnish", "British", "Japanese", "Toscani" and so on). They must be one set, not
+   two classes, because real labels are substrings of real descriptions (label "Finland" inside
+   "Finnish in Finland"; label "Tokyo" inside "Japanese in Tokyo, Japan"): removing labels
+   first would leave "Finnish in " / "Japanese in , Japan", the description would no longer
+   match, and the forbidden-word step would fail on correct output. The 7.1(b) gap sentence
+   quotes the JPT description in every available response, so this would hit every outcome on
+   a real db. Longest-first removal strips "Japanese in Tokyo, Japan" whole before "Tokyo" is
+   tried; (3) `A_SUFFIX`; (4) the literal `1000 Genomes` (it appears in every outcome clause, `B_REGIONS`, the Americas
+   sentence and `method`; its digits are not a measured value). Nothing else is exempt: not the (b) region list,
    not any other template. (So "Japanese", "Han Chinese" and the like may appear only inside
    those exact strings.)
 2. **Forbidden words** (case-insensitive, whole word, applied to what remains): the
@@ -908,7 +1059,8 @@ Test 11 serialises each outcome (`model_dump_json()`) and applies, in this order
 3. **Numbers**, checkable in two parts. (i) Structured: walk `model_dump()`; a float may
    appear only at keys `score`, `confidence` and inside `accuracy` / `provenance`; an int
    only at keys named `markers_*`, `n_*`, `*_n` or inside `provenance`; any other numeric
-   value fails. `build_date` and URLs (which contain `20130502`) are strings in
+   value fails. Booleans are not numbers here: `isinstance(v, bool)` is tested first and a bool
+   (e.g. `between_or_outside_reference_groups`) is skipped, since Python treats `bool` as `int`. `build_date` and URLs (which contain `20130502`) are strings in
    `provenance` and are not scanned for digits. (ii) Text: in `statements`, `caveats`, `reason`,
    `status_reason`, `accuracy_note`, `method` and `resolution` (after step 1's stripping),
    every digit run (what remains after step 1, so `1000 Genomes` is not scanned) must equal
@@ -946,8 +1098,8 @@ single-cohort frequencies.
 - Size: `FINER_SECTION_MAX_CHARS = 8000` [provisional]. The hand-assembled worst case is about
   7,400 characters compact: longest label, three longest descriptions, all 7 caveats, plus the 13
   caveat-8 all-groups accuracy lines (about 2,600 characters: the 13 real labels of the section 4
-  table, each line about 125 characters of template and figures at maximal width), all 6
-  statements including a 4-member cannot-separate sentence and the Americas sentence,
+  table, each line about 125 characters of template and figures at maximal width), all 7
+  statements of the flagged-Americas list (7.2a), including a 4-member cannot-separate sentence, the Americas sentence and the flagged-Americas sentence (the last duplicates `status_reason`; this adds roughly 300 characters [estimated] to the earlier worst-case figure, which is provisional and is measured by test 12),
   `accuracy_note` duplicating the figure sentence (now without the overall clause), `accuracy`
   (the placed group only), and the summary `provenance` of 6.3 with three source URLs (no
   partition candidates, D23). That is the earlier estimate of about 5,400 less about 600 for the
@@ -956,12 +1108,15 @@ single-cohort frequencies.
   12 and, if it exceeds 8,000, sets the constant from the measured number (rounded up with
   headroom) and recomputes the D15 reduction from it, rather than trimming mandatory wording or
   the all-groups publication (D24). `worst_case_fields()` builds that worst case: the **full
-  13-group section 4 label table** (not the 6-group test fixture), longest label, three longest
+  13-group section 4 label table** and the 26 descriptions, both read from the constants
+  `GROUP_LABELS` and `POPULATION_DESCRIPTIONS` of `mcp_server/finer_ancestry.py` (section 4; it
+  needs no db and never imports the numpy-using builder), not the 6-group test fixture, longest label, three longest
   descriptions, every caveat including all 13 caveat-8 lines with maximal-width figures, every
   statement. The build-time test (12) computes the real worst case from the model and fails if
   it exceeds the constant; the serialised `FinerAncestrySection` is at most that in every outcome
   (`len(section.model_dump_json()) <= FINER_SECTION_MAX_CHARS`). The section is not list-shaped,
-  so `cap()` does not shed. How it fits inside `lineage()`'s own response bound is settled by D15
+  so `cap()` does not shed. The null-`rule_floor` variant of caveat 6 (7.3 text (i)) is about 70
+  characters longer than text (ii); `worst_case_fields()` uses the longer. How it fits inside `lineage()`'s own response bound is the pending D15 open question
   (section 12).
 - Logging: at most one `genoscope.finer_ancestry` info line per call: outcome, markers
   used/missed, elapsed ms. Never genotype values or the genome path.
@@ -984,9 +1139,25 @@ single-cohort frequencies.
   strict mask, population descriptions), what the db holds, how it is built and where it
   must run (not on Fly; about 20 GB free, 14.4 GiB download, about 3-6 hours), the long-range-LD
   status (and `unmeasured` effect if applicable), and the per-group accuracy table
-  **generated** from the db by a small script (D24: **every** group's `top1_placed`, its
+  **generated** from the db (D24: **every** group's `top1_placed`, its
   95% confidence interval and its placed fraction, plus the "if every genome were given an
-  answer" column and the flagged-but-answered count `n_flagged_reported`), not typed; the
+  answer" column and the flagged-but-answered count `n_flagged_reported`), not typed. **The
+  generator** is the pure function `render_measured_figures(db_path) -> str` in
+  `build_finer_ancestry.py` (reads `group_accuracy`, `groups` and `meta` read-only; returns
+  markdown) and its CLI wrapper, the builder subcommand `table` (section 5). Its output is the
+  doc's **generated region**, delimited by the lines `<!-- measured-figures:begin -->` and
+  `<!-- measured-figures:end -->`; `table` replaces exactly that region in `--doc` (and fails
+  if either marker line is absent) and touches nothing else. The region holds: the per-group
+  table above, the overall figures, the long-range-LD status (`ld_regions_excluded`,
+  `ld_effect`, `ld_regions_reason`), and the clustered-dropout curve with `rule_floor` (and,
+  when `rule_floor` is null, the sentence that the experiment did not support a value, D26).
+  The doc file is committed; the owner (or implementer) runs `python build_finer_ancestry.py
+  table` once after the genome-wide `all` build and commits the result with the db-independent
+  prose. **Refusal (D20):** `render_measured_figures` raises, and `table` exits non-zero
+  writing nothing, for a db whose `meta.chroms` lists fewer than 22 autosomes (a
+  `--allow-partial` db), so no five-chromosome figure can reach the doc. Before the genome-wide
+  build the committed region contains only the sentence that no data file ships and no
+  figure (test 17); the
   partition (`refined13`, and the D23 outcome of the CDX/KHV split with the D25 note); the
   clustered-dropout measurement (D16); the long-range-LD
   effect as `unmeasured` when applicable (D17); and the measured callable-track scan time (6.1).
@@ -1045,8 +1216,9 @@ with arbitrary sentinels use `write_panel_db()` directly. Genomes are built
 with the same in-test sqlite construction as `tests/test_pharmacogenomics.py`. Each test names
 the behaviour it protects (Rule 8).
 
-1. Missing, unreadable, wrong-schema db, a missing `meta` key, a genome with no `variants`
-   table: `available: false` with a reason naming the cause; the 6.3 table's unavailable
+1. Missing, unreadable, wrong-schema db, a missing `meta` key, a db with no `reference_gap_test`
+   row (or one naming a population with no description: `REASON_NO_GAP_TEST`), a genome with no
+   `variants` table: `available: false` with a reason naming the cause; the 6.3 table's unavailable
    column holds field by field; `lineage`-side fields untouched.
 1a. Hard floor (D24), on dbs built with `write_panel_db()` and sentinel `top1_placed` for the
     weakest group: just below (0.8999, and 0.89996), exactly at (0.90) and above (0.9001): the
@@ -1094,9 +1266,22 @@ the behaviour it protects (Rule 8).
    verbatim), the (b) measured sentence and the general (c) sentence are in `statements`
    (not only `caveats`). The (b) measured sentence is built from the db: with sentinel
    `nearest_called`, `nearest_called_n`, `n`, and a non-zero `flagged_n`, those sentinels
-   (and the "was flagged ... times" clause) appear, and with `flagged_n = 0` the "never
+   (and the "was flagged ... at most ... times" clause) appear, and with `flagged_n = 0` the "never
    flagged" clause appears; the region list is a constant and is not read from the db. A db
    without `reference_gap_test` returns unavailable.
+8b. Caveat 6 follows D26: for dbs whose `meta.clustered_dropout.rule_floor` is 0.85 and 0.70 (with
+    `min_usable_fraction` 0.80 and a non-empty `schemes` in both) caveat 6 is byte-identical and
+    states that clustered dropout was never measured when the floor was set; for a db with a
+    non-empty `schemes` and `rule_floor` null it is the other text, contains "was run" and "did
+    not support", does not contain "never measured", and differs from the first; a hand-built db
+    with `rule_floor` null and no `schemes` gets the first text. `worst_case_fields()` uses the
+    longer of the two.
+8c. `statements` list and order (7.2a): for each of placed (single-member group, and the Americas
+    group), flagged-Americas, between or outside, and not placed, `statements` equals exactly
+    the expected list of elements from 7.2a in that order (element 1 starts with `A_PREFIX` and
+    ends with `A_SUFFIX`; element 2 starts with `B_REGIONS`; element 4 equals `accuracy_note`;
+    element 7 equals `status_reason`); and its length is 7 for flagged-Americas, 4 for between
+    or outside, 3 for not placed.
 9. Cannot-separate sentence: present with the right members for a multi-member group,
    absent for a singleton. Americas sentence present for `CLM+MXL+PEL+PUR` only (placed or flagged-Americas); the
    flagged-Americas sentence only in the flagged-Americas outcome, and the withheld-group
@@ -1107,12 +1292,18 @@ the behaviour it protects (Rule 8).
     `temper = 0.0253` fails) and a positive control that the regex of rule (iii) matches the
     name `MARGIN_PLACES` (the reason it is `MIXTURE_PLACES`) and matches none of the named
     constants of section 5 (`HARD_GROUP_FLOOR`, `GROUP_THRESHOLD`, `MIN_USABLE_FRACTION`,
-    `MAF_MIN`, `AF_PREFILTER`, `R2_MAX`, `SMOOTH`, `EPS`, `MIX_TOPN`, `LD_WIN`, `LD_STEP`,
+    `MAF_MIN`, `AF_PREFILTER`, `R2_MAX`, `SMOOTH`, `EPS`, `FLOOR_TOLERANCE`, `MIX_TOPN`, `LD_WIN`, `LD_STEP`,
     `SPACING_BP`, `SEED`, `DEFAULT_MARKERS`, `MAX_AUTOSOME`, `MAX_BIND_VARS`,
     `FINER_SECTION_MAX_CHARS`, `FETCH_RETRIES`, `*_MIN_BYTES`, `DISPLAY_PLACES`,
     `MIXTURE_PLACES`, `FRACTION_PLACES`, `FIGURE_SCALE`, `TOP_N_POPULATIONS`, `PERCENT`).
-11. Forbidden content walk (section 7.4, steps 1-3) over every outcome, with positive
-    controls: the walk fails on an injected "Finnish" outside the exempt strings and on an
+11. Forbidden content walk (section 7.4, steps 1-3) over every outcome. It runs at least once
+    on a db whose `groups.label` values are the real 13 section 4 labels and whose
+    `populations.description` values are the real verbatim 1000 Genomes descriptions (the
+    constant table of section 5 "Population descriptions"; for example "Finnish in Finland",
+    "Japanese in Tokyo, Japan", "Han Chinese in Beijing, China"), not only on short synthetic
+    ones, which hide label-inside-description nesting; it also has a unit case on the strip
+    function with label "Tokyo" and description "Japanese in Tokyo, Japan" that fails if labels
+    are removed first. Positive controls: the walk fails on an injected "Finnish" outside the exempt strings and on an
     injected "97.0%" outside the three rendered accuracy strings (figure sentence, caveat-8
     lines, hard-floor reason).
 12. Size and speed (flagged-Americas included in "every outcome"): section JSON at most `FINER_SECTION_MAX_CHARS` (8,000, provisional) in every outcome and on
@@ -1137,17 +1328,28 @@ the behaviour it protects (Rule 8).
     accepts one exactly equal (the guard compares `median_posterior` with `group_threshold`
     unrounded, not any `shipped_rule` group figure), and the rendered (b) sentence contains
     neither the word "confidence" nor the `median_posterior` sentinel in any rendering (it is
-    never presented as a group confidence), and quotes `flagged_n` exactly as stored; stores
+    never presented as a group confidence), and quotes `flagged_n` exactly as stored, in the "at most {flagged_n} times" form when non-zero; stores
     `results_sha256`; the five-chromosome caveat appears exactly when `chroms` has fewer than 22;
     refuses a `results.json` in which any group has `n_placed == 0`, naming the group; **does not
     refuse** a `results.json` with a group at 0.85 `top1_placed` (or 0.5): the db is written (D24;
     the reader's refusal is test 1a); `meta.clustered_dropout` is stored and a `results.json`
-    without `clustered_dropout` is refused; `rule_floor` on hand-built curves: all four fractions
-    within 0.01 gives 0.70; none gives `null`; a non-monotone curve (0.95 ok, 0.90 fails, 0.80 ok,
-    0.70 ok) gives 0.95; the worse scheme decides (one scheme fails at 0.80 only gives 0.90); a
-    drop of exactly 0.01 qualifies. Static assertion: the builder has no
+    without `clustered_dropout` is refused; `rule_floor` on hand-built curves on the six-point grid (usable fractions
+    0.95, 0.90, 0.85, 0.80, 0.75, 0.70), baseline `top1_placed` 0.970, a cell "ok" at 0.965 and
+    "fail" at 0.940; every case gives a value for every point in both schemes
+    (`contiguous_blocks` = A, `whole_chromosomes` = W): (1) A and W ok at all six: 0.70; (2) A and W
+    fail at all six: `null`; (3) non-monotone, A and W both ok, fail, ok, ok, fail, fail at
+    0.95 ... 0.70: 0.80 (the lowest qualifying measured point, not a scan from 0.95); (3b) A and W
+    both ok, fail, ok, ok, ok, ok: 0.70; (4) A and W ok only at 0.95 and 0.85, fail at 0.90, 0.80,
+    0.75, 0.70: 0.85 (no interpolation); (5) the worse scheme decides: A ok at all six, W ok at
+    all but fail at 0.80: 0.70; and W fail at 0.70 only: 0.75; (6) a drop of exactly 0.01
+    (baseline 0.97, A and W mean 0.96 at all six) qualifies: 0.70, while a mean of 0.9599 at
+    0.70 only gives 0.75. Static assertion: the builder has no
     `GROUP_FLOOR`, no `select` subcommand, no `--partition` flag and no `partition_choice` or
-    `partition_measurements` key in `meta`.
+    `partition_measurements` key in `meta`, and neither `build_finer_ancestry.py` nor
+    `finer_ancestry_study.py` contains the string `refined14` (so no `refined14_ea` or `refined14`
+    candidate), `GROUP_BAR`, `merge_log` or `partition_marker_curve`; the study's
+    `CANDIDATES` has exactly one key, `refined13`, and `SHIP_PARTITION` is the constant
+    `"refined13"` with no `os.environ` read.
 13b. Builder CLI, hermetic (no network, no bcftools; downloads and bcftools calls are
     injectable): `fetch` with a stubbed downloader writes `name.part` then renames, a md5
     mismatch exits non-zero naming the file and leaves no `.part`; `extract` resume: with
@@ -1161,8 +1363,26 @@ the behaviour it protects (Rule 8).
     `tests/data/finer_ancestry_parity.json`, a frozen fixture holding the panel, several
     dosage vectors (pure, admixed, abstaining) and the prototype's outputs for them,
     recorded once from `prototype_panel.py` with its sha256 noted in the fixture. The
-    group is compared on `score` (which, like the prototype, returns it even when flagged);
-    the 6.2 outcome layer is tested separately by tests 3-6.
+    group is compared on `score` (which, like the prototype, returns it even when flagged).
+    **`nearest_populations`:** the prototype sorts on the ROUNDED score (stable, ties in
+    population index order) while `score` sorts on the unrounded posterior (ties by
+    `populations.ord`), so for a pure dosage vector the second and third entries both round to
+    0.000 and can differ in identity. The fixture therefore also records the prototype's
+    rounded score for every population. The test (i) rounds `score`'s top three and asserts
+    their score list equals the prototype's top-three score list, always; (ii) asserts
+    population identity at a position only when that position's rounded score occurs exactly
+    once among all populations' rounded scores in the fixture (otherwise it is a rounding tie
+    and only the score is compared); (iii) asserts that the fixture contains at least one pure
+    vector with such a tie, so the tie branch is exercised, and that `score`'s own order is
+    non-increasing in the unrounded posterior.
+    The 6.2 outcome layer is tested separately by tests 3-6.
+14b. Constant tables (section 4): `POPULATION_DESCRIPTIONS` has exactly the 26 phase 3 population
+    codes, every description non-empty and free of newlines; `GROUP_LABELS` has exactly the 13
+    section 4 rows and every group member is a key of `POPULATION_DESCRIPTIONS`;
+    `mcp_server/finer_ancestry.py` imports neither numpy nor `build_finer_ancestry` (checked on
+    its `ast` imports); a db built from a fixture panel has `populations.description` and
+    `groups.label` equal to the constants for its codes; the writer refuses a sample-panel file
+    with a population code absent from the table, naming it.
 15. Accuracy sources: a synthetic `results.json` carries different sentinel
     values under `candidate_partitions.refined13.per_group`, `confusion_groups`,
     `confusion_groups_posterior` and `shipped_rule`. After the build, `group_accuracy.
@@ -1178,10 +1398,26 @@ the behaviour it protects (Rule 8).
     outside (inclusive-boundary cases); a regions file with no `# assembly:` header, or one
     that is not `GRCh37`, makes the CLI exit non-zero; with a valid file the db has
     `ld_regions_excluded=price2008`, `ld_effect=not_applicable` and caveat 5 is absent;
-    without the flag it is `none` with `ld_regions_reason` and `ld_effect=unmeasured`, caveat 5 is
+    when `extract` ran without the flag (and `write` therefore finds `none` in every
+    `done.<c>.json`) it is `none` with `ld_regions_reason` equal to the non-empty constant
+    `LD_REGIONS_REASON_NONE` and `ld_effect=unmeasured`, caveat 5 is
     present and contains "the effect of not excluding them was not measured", and
     `provenance.ld_effect == "unmeasured"` and `provenance.ld_regions_reason` is non-empty in
-    the output (and `FINER_ANCESTRY_DATA.md`, generated from the db, states it).
+    the output, and `render_measured_figures` on that db states it in the generated region.
+    Tie between `extract` and `write` (also test 13): `extract --ld-regions F` then `write` (which
+    has no such flag) gives `price2008` / `not_applicable`; `extract` without the flag then
+    `write` gives `none` / `unmeasured`; `done.<c>.json` files that disagree (one `none`, the
+    rest a hash, or two different hashes) make `write` exit non-zero naming the chromosomes and
+    write no db; `write --ld-regions F` is rejected by argparse (no such flag).
+    Doc generator, hermetic (`write_panel_db()` with `chroms` set to 1-22 in `meta`, no
+    network): the rendered table holds every group's `top1_placed`, interval, placed fraction,
+    `top1_all` and `n_flagged_reported` sentinels and the `rule_floor` / dropout curve from
+    `meta`; `table --doc` on a temp copy of the doc replaces only the text between the marker
+    lines (bytes outside are unchanged) and exits non-zero when a marker is missing; a db whose
+    `chroms` has fewer than 22 autosomes makes `render_measured_figures` raise and `table` exit
+    non-zero with the temp doc unchanged; and the committed `FINER_ANCESTRY_DATA.md` has both
+    marker lines and, between them, no `%` character and no digit run other than inside
+    the sentence stating no data file ships (D20) until the genome-wide build has been run.
 
 18. `shipped_rule` and the study file contract (hermetic, imports
     `finer_ancestry_study` as a module, no data). (a) `shipped_rule` on hand-built inputs
@@ -1206,7 +1442,11 @@ the behaviour it protects (Rule 8).
     columns ignored). (c) Parity: hand-built samples (pure, flagged-Americas at/below the
     threshold, flagged other, not placed, exactly at each threshold) go through `classify`
     directly, through `shipped_rule`, and through `decide` on a matching `scored` dict; the
-    three agree on outcome and group for every sample.
+    three agree on outcome and group for every sample. (d) Dropout recompute: on a hand-built
+    held-out sample, the clustered-dropout cell function removes a known marker subset, and the
+    per-marker margin it passes to `shipped_rule` equals the top-six margin recomputed on the
+    remaining markers divided by their count (not by the full-panel `nmk`); with `f = 0` it
+    reproduces the no-dropout `shipped_rule.overall` exactly.
 
 19. All-groups accuracy publication (D24). For every `available: true` outcome (placed,
     flagged-Americas, flagged with group withheld, not placed), `caveats` ends with exactly one
@@ -1220,8 +1460,9 @@ the behaviour it protects (Rule 8).
 
 ## 12. Decisions settling earlier open questions, and what remains open
 
-One item is pending and it is not a spec question: an owner-pending operational answer (the
-build machine, which does not block implementation). No `OPEN QUESTION:` entries remain.
+Two items are pending: an owner-pending operational answer (the build machine, which does not
+block implementation), and one `OPEN QUESTION:` (the D15 mechanism, below), which blocks only the
+`ARCHAIC_SECTION_MAX_CHARS` edit and the D15 test, not the rest of the stream.
 
 - **Owner-pending operational answer (not an open spec question): which machine runs the
   genome-wide build?** (D7, D14.) It needs a machine
@@ -1232,18 +1473,54 @@ build machine, which does not block implementation). No `OPEN QUESTION:` entries
   unanswered; D14 settles that the stream does not wait for it, so nothing in this spec
   depends on the answer. Implementation does not wait for it: until the build has run the section
   ships `available: false` with its reason.
-- **D15 (was OPEN QUESTION 3): the archaic section's bound gives.** The section's mandatory
-  wording and the all-groups publication (D24) are not negotiable and `config.max_response_chars`
-  is not changed. This stream lowers `ARCHAIC_SECTION_MAX_CHARS` (20,000, S4 D12) by enough that
-  `lineage()`'s worst case with all four sections present stays under the 50,000 default. On the
-  accounting of S4's 49,411 plus this section's `FINER_SECTION_MAX_CHARS` (provisionally 8,000,
-  section 9), the reduction is at least 49,411 + 8,000 - 50,000 = 7,411, so
-  `ARCHAIC_SECTION_MAX_CHARS` becomes at most 12,589 (about 12,500) [provisional]; the
-  implementer computes the exact value from the final constant, and the figure is larger than
-  the earlier 6,000 because the section now carries 13 accuracy lines. A test asserts the
-  worst-case total is under the default and fails if any section's bound grows. The archaic
-  section already sheds list items with a note, so the cost falls on a rare worst case. This
-  stream owns that constant change and merges after the lineage stream.
+- **D15 (binding decision, mechanism PENDING an owner answer).** D15 says the archaic section's
+  bound gives, not the global cap: the finer-ancestry wording is not negotiable, `config.max_response_chars`
+  is not changed, and `lineage()`'s worst case with all four sections present must stay under
+  the 50,000 default. On S4's accounting (49,411 chars: maternal 9,231, paternal 18,093,
+  archaic 19,495, rest tool level) plus this section's `FINER_SECTION_MAX_CHARS` (provisionally
+  8,000, section 9) the total is 57,411, so 7,411 characters must come out. D15 proposed
+  lowering `ARCHAIC_SECTION_MAX_CHARS` (20,000, S4 D12) to at most 12,589, on the premise that
+  the cost "falls on a rare worst case". **That premise is false** against the S4 code
+  (`/home/robert/genex-wt/lineage/mcp_server/lineage.py`): the bound is applied at panel load in
+  `_load_archaic` to the running sum of `_archaic_worst_case(item)` (an item is size-skipped when
+  `used + size > ARCHAIC_SECTION_MAX_CHARS`), not to the actual response. Measured on the shipped
+  `archaic_panel.json`: 13 items, worst-case sum 18,364; at a bound of 12,589 only 8 of the 13
+  are admitted, so **every** `lineage()` call, not a rare one, would permanently lose 5 archaic
+  items, each reported with a "not shown" note. It also breaks S4 tests
+  (`test_no_aggregate_or_forbidden_word_in_the_shipped_panel_or_refusals` and
+  `test_shipped_archaic_panel_loads_every_verified_item`, listed in section 3) and S4 D12 ("all
+  13 verified items are shown"). The mechanism is therefore **not** asserted harmless and is not
+  implemented until the owner answers the open question below. This stream still owns the
+  constant change if the lowering is chosen, and merges after the lineage stream.
+  **The D15 test (concrete, whichever mechanism is chosen).** One test in `tests/test_lineage.py`
+  (the modified `test_worst_case_response_fits_the_budget`, so it uses S4's own maximal
+  builders): (1) pins by literal value the four bounds, so growing any one fails it:
+  `MATERNAL_WORST_CHARS = 9_231` and `PATERNAL_WORST_CHARS = 18_093` (the measured
+  `len(model_dump_json())` of the maximal maternal and paternal sections the test builds,
+  asserted `<=` the pinned literals), `ARCHAIC_SECTION_MAX_CHARS == <the value chosen under the
+  open question>`, and `finer_ancestry.FINER_SECTION_MAX_CHARS == 8_000` (or the measured value
+  section 9 sets); (2) asserts `MATERNAL_WORST_CHARS + PATERNAL_WORST_CHARS +
+  ARCHAIC_SECTION_MAX_CHARS + FINER_SECTION_MAX_CHARS + TOOL_LEVEL_CHARS <= 50_000`, with
+  `TOOL_LEVEL_CHARS = 3_000` (S4's tool-level allowance: 10 notes of 200, 3 `next`, fixed text),
+  and that 50,000 equals `config.max_response_chars()` with `GENOSCOPE_MAX_RESPONSE_CHARS`
+  unset; (3) builds the actual worst-case `LineageOut` with `finer_ancestry.worst_case_fields()`
+  as the finer section and asserts its serialised length is `<= config.max_response_chars()`.
+  Changing any pinned literal requires editing the test, which is the point.
+  **OPEN QUESTION: how is the 7,411-character overrun removed (D15's mechanism)?** Options:
+  (A) lower `ARCHAIC_SECTION_MAX_CHARS` to about 12,589 as D15 wrote: simplest, but permanently
+  hides 5 of 13 archaic items on every call and changes S4 D12 and the three S4 tests above;
+  (B) change `_load_archaic` admission to charge the section's real serialised size (or a
+  tighter per-item bound) rather than the worst case of every item, so the shipped 13 items are
+  all admitted and the limit only bites for panels that are actually large (touches S4 logic,
+  and the true size of the shipped 13 would need measuring; may not free 7,411 on its own);
+  (C) raise `config.max_response_chars` default above 50,000: one constant, but it touches
+  every tool and D15 ruled it out; (D) shrink another S4 bound (the Y path allowance is 10,600
+  chars, `Y_PATH_MAX_CHARS`) or this section's size by dropping the 13 caveat-8 lines from
+  `caveats` (rejected by D24); (E) accept that the all-four-sections worst case is not
+  reachable (the maternal, paternal and archaic maxima cannot all occur at once) and have the
+  test pin only the reachable combined maximum, which needs a measured argument. The decision is
+  a product and scope tradeoff (what the archaic section loses versus what the global limit
+  costs) and is the owner's; no option is chosen here.
 - **D16 (was OPEN QUESTION 2): the 0.80 usable-marker floor ships as provisional.** Caveat 6
   says plainly that it rests on a random-dropout curve and that clustered dropout was never
   measured. A clustered-dropout experiment is added to the study and run in the genome-wide
@@ -1289,3 +1566,14 @@ build machine, which does not block implementation). No `OPEN QUESTION:` entries
   writes the db. An upgrade candidate with more groups is not in scope (D23).
 - **D25: follow-up-arm figures carry the pool note** wherever quoted, and the genome-wide build
   supersedes them rather than reconciling them (section 10).
+- **D26: the usable-fraction floor is chosen from the measured grid** (1.00, 0.95, 0.90, 0.85,
+  0.80, 0.75, 0.70), the lowest measured point within one percentage point of the no-dropout
+  `top1_placed` under the worse of the two schemes, no interpolation; if none qualifies the
+  floor stays 0.80 and `FINER_ANCESTRY_DATA.md` says the experiment did not support a value
+  (section 5 stage 3 edit 6). When `rule_floor` is null on a db with a measured curve, caveat 6 says the experiment
+  was run and did not support a value (7.3 text (i)), as D26 requires, and the data doc says the
+  same; when a value is found, caveat 6 is reworded by the follow-up commit that sets the floor.
+- **D27: the partition is single in shipped code.** One partition, thirteen label rows, no
+  `refined14_ea` candidate, no `select` subcommand, no union-of-partitions handling (see D23 and
+  the static assertion in test 13). D22's two-figure rule survives only as the written bar a
+  future candidate must clear.

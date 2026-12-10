@@ -176,3 +176,14 @@ escalations that change what the owner gets; the orchestrator settles them here.
   Re-opening the question later means a new measurement and a new decision, which is
   cheaper than carrying a mechanism nobody uses. D22's two-figure rule survives only as
   the written bar that any future candidate must clear.
+- **D28. D15 is corrected: the archaic bound is not lowered.** The measurement behind
+  D15 was wrong about where the cost falls. The lineage code enforces
+  `ARCHAIC_SECTION_MAX_CHARS` at panel load against worst-case item sizes (shipped sum
+  18,364), so lowering it to about 12,500 would have dropped 5 of the 13 archaic items
+  from **every** call, not from a rare worst case. Instead the lineage stream changes
+  archaic shedding to happen at response time: all 13 items are admitted, and items are
+  dropped from the end only when the real response would exceed the budget, with the
+  existing note saying so and D22's `response_too_large` error as the backstop. The
+  global `max_response_chars` default stays at 50,000 and D24's per-group publication in
+  the response stays. This is recorded as lineage D27 and is the lineage stream's work,
+  because it is a change to lineage code; this stream only relies on it.
