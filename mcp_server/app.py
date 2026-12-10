@@ -43,7 +43,8 @@ INSTRUCTIONS = (
     "the PMIDs results carry; the literature mirror is a subset of PubMed, so say "
     "when it has nothing. Keyword search uses formal biomedical terms: retry a lay term "
     "with the clinical name ('heart attack' -> 'myocardial infarction'). Polygenic "
-    "topics come only from genome://prs/topics."
+    "topics come only from genome://prs/topics. Further tools: pharmacogenomics, "
+    "clinical_variants (only when asked), lineage, list_vocabulary."
 )
 
 def _subject_line() -> str:

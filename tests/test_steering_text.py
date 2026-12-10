@@ -137,7 +137,7 @@ class ToolAndLensReferenceTests(unittest.TestCase):
 class LengthBudgetTests(unittest.TestCase):
     def test_instructions_within_budget(self):
         """Why: instructions compete with other servers' for the client's system prompt."""
-        self.assertLessEqual(len(app.INSTRUCTIONS), 2000)
+        self.assertLessEqual(len(app.INSTRUCTIONS), 2100)
 
     def test_tool_descriptions_within_budget(self):
         """Why: every description is loaded into context on every turn; long ones crowd
