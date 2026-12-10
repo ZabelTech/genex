@@ -90,7 +90,7 @@ def _entry3(**ov):
 
 
 def _panel_obj(traits=None, **top):
-    p = {"schema_version": 1, "panel_version": "t", "build": "GRCh37",
+    p = {"schema_version": 2, "panel_version": "t", "build": "GRCh37",
          "inclusion_rules": "x", "traits": [_entry(), _entry2(), _entry3()]
          if traits is None else traits}
     p.update(top)
@@ -220,9 +220,9 @@ class LoaderTests(unittest.TestCase):
             ("{not json", "traits_panel.json is not valid JSON"),
             ("[]", shape),
             (json.dumps({"schema_version": 1, "build": "GRCh37", "traits": {}}), shape),
-            (_panel_obj(schema_version=2), "unsupported schema_version (expected 1)"),
-            (_panel_obj(schema_version="1"), "unsupported schema_version (expected 1)"),
-            (_panel_obj(schema_version=True), "unsupported schema_version (expected 1)"),
+            (_panel_obj(schema_version=1), "unsupported schema_version (expected 2)"),
+            (_panel_obj(schema_version="2"), "unsupported schema_version (expected 2)"),
+            (_panel_obj(schema_version=True), "unsupported schema_version (expected 2)"),
             (_panel_obj(build="GRCh38"), "unsupported build (expected GRCh37)"),
             (_panel_obj(traits=[]), "traits_panel.json has no traits"),
         ]
@@ -296,22 +296,24 @@ class ShippedPanelTests(unittest.TestCase):
             self.assertNotIn("(see rule)", fh.read())
 
     def _lactase(self):
-        hits = [t for t in self.panel.traits if t["snp"]["rsid"] == "rs4988235"]
-        self.assertEqual(len(hits), 1, "rs4988235 must be in the shipped panel")
-        return hits[0]
+        model = next((m for m in self.panel.models if m["id"] == "lactase_persistence"), None)
+        self.assertIsNotNone(model, "lactase_persistence must be a shipped model")
+        hits = [s for s in model["sites"] if s["rsid"] == "rs4988235"]
+        self.assertEqual(len(hits), 1, "rs4988235 must be in the shipped lactase model")
+        return model, hits[0]
 
     def test_rs4988235_literals(self):
         """Why: literature names these alleles on the opposite strand; a hard-coded
         spot check catches an accidental edit that would invert lactase persistence."""
-        t = self._lactase()
-        self.assertEqual({k: t["snp"][k] for k in ("chrom", "pos", "ref", "alt", "strand")},
+        model, site = self._lactase()
+        self.assertEqual({k: site[k] for k in ("chrom", "pos", "ref", "alt", "strand")},
                          {"chrom": "2", "pos": 136608646, "ref": "G", "alt": "A",
                           "strand": "+"})
-        self.assertEqual(t["populations"], ["EUR"])
-        s = " ".join(t["outcomes"]["hom_ref"]["sentence"].lower().split())
+        self.assertEqual(model["populations"], ["EUR"])
+        s = " ".join(model["outcomes"]["non_persistent"]["sentence"].lower().split())
+        self.assertIn("non-persistent", s)
         for bad in ("none of the known", "no known", "any known", "known lactase"):
             self.assertNotIn(bad, s)
-        self.assertTrue("rs4988235" in s or "this variant" in s)
 
     def test_exclusions_file_lists_deferred_traits(self):
         """Why: deferred and rejected candidates must be recorded where maintainers look."""
@@ -1038,7 +1040,7 @@ class LensDegradationTests(FunCase):
         out = self.fun()
         self.assertEqual((out.total_matches, out.insights), (0, []))
         self.assertEqual(out.notes[-1], "fun panel unavailable: unsupported schema_version "
-                                        "(expected 1); the other lenses are unaffected")
+                                        "(expected 2); the other lenses are unaffected")
         self.assertIsInstance(run(discover(lens="good_news")), DiscoverOut)
         self.assertGreater(run(discover(lens="good_news")).total_matches, 0)
 
@@ -1060,18 +1062,17 @@ class ShippedLensTests(FunCase):
         the opposite strand; an inverted entry would tell lactase-persistent users the
         opposite. Expectations are hard-coded, not read from the panel file."""
         tools._PANEL_CACHE = None
-        real = next((t for t in tools._load_panel().traits
-                     if t["snp"]["rsid"] == "rs4988235"), None)
+        real = next((m for m in tools._load_panel().models
+                     if m["id"] == "lactase_persistence"), None)
         tools._PANEL_CACHE = None
-        self.assertIsNotNone(real, "rs4988235 must be in the shipped panel")
-        self.assertEqual((real["snp"]["chrom"], real["snp"]["pos"], real["snp"]["ref"],
-                          real["snp"]["alt"]), ("2", 136608646, "G", "A"))
-        panel = _panel_obj([{k: v for k, v in real.items() if k != "file_index"}])
-        for gt, geno, persistent in [("0/0", "(G;G)", False), ("0/1", "(A;G)", True),
-                                     ("1/1", "(A;A)", True)]:
-            self.world(panel, rows=[("2", 136608646, "G", "A", gt)])
-            i = self.fun().insights[0]
-            self.assertEqual(i.genotype, geno)
+        self.assertIsNotNone(real, "lactase_persistence must be a shipped model")
+        site = next(s for s in real["sites"] if s["rsid"] == "rs4988235")
+        self.assertEqual((site["chrom"], site["pos"], site["ref"], site["alt"]),
+                         ("2", 136608646, "G", "A"))
+        panel = _panel_obj([], models=[{k: v for k, v in real.items() if k != "file_index"}])
+        for gt, persistent in [(None, False), ("0/1", True), ("1/1", True)]:
+            self.world(panel, rows=[("2", 136608646, "G", "A", gt)] if gt else [], wgs=True)
+            i = next(i for i in self.fun().insights if i.id == "lactase_persistence")
             text = f"{i.title} {i.outcome}".lower()
             if persistent:
                 self.assertIn("persistent", text.replace("non-persistent", ""))
@@ -1080,18 +1081,21 @@ class ShippedLensTests(FunCase):
                 self.assertIn("non-persistent", text)
 
     def test_shipped_panel_limit_25_is_not_error_out(self):
-        """Why: 18 long insights must fit the response cap at the maximum page size."""
+        """Why: 21 long insights must fit the response cap at the maximum page size."""
         tools._PANEL_CACHE = None
         shipped = tools._load_panel()
         tools._PANEL_CACHE = None
-        self.world(_panel_obj(copy.deepcopy(
-            [{k: v for k, v in t.items() if k != "file_index"} for t in shipped.traits])),
-            wgs=True)
+        self.world(_panel_obj(
+            copy.deepcopy([{k: v for k, v in t.items() if k != "file_index"}
+                           for t in shipped.traits]),
+            models=copy.deepcopy([{k: v for k, v in m.items() if k != "file_index"}
+                                  for m in shipped.models])), wgs=True)
         out = self.fun(limit=25)
         self.assertFalse(out.truncated)
         self.assertEqual(out.total_matches + out.withheld_below_evidence
                          + sum(int(n.split(" ", 1)[0]) for n in out.notes
-                               if "could not be determined" in n), len(shipped.traits))
+                               if "could not be determined" in n),
+                         len(shipped.traits) + len(shipped.models))
 
 
 class DocstringTests(unittest.TestCase):
