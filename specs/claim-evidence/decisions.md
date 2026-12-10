@@ -80,3 +80,17 @@ escalations that change what the owner gets; the orchestrator settles them here.
   prints its own count, warns when it differs from 38,794 by more than 5%, and the final
   summary records both numbers. A difference is then visible rather than quietly
   absorbed; it is not by itself a reason to change the rule.
+- **D19. The plan names the interpreter that actually works here.** There is no `python`
+  on PATH on this machine and the system `python3` has neither `pydantic` nor `mcp`
+  installed; every test command in the spec and plan must use
+  `/tmp/claude-1000/s/470482332199/scratchpad/new/bin/python`, with
+  `GENOSCOPE_USAGE_LOG=off` for the unittest run and `GENOSCOPE_REQUIRE_AUTH=0` for
+  `tests/test_upload.py`, each under `timeout`. Any verification step that needs a real
+  genome, SNPedia, PRS or ClinVar database cannot run in this worktree (`data/` is absent
+  and gitignored): such steps are written as hermetic-fixture steps, and anything that
+  genuinely needs real data is handed to the orchestrator as a deploy-time check instead
+  of being pretended to in the plan.
+- **D20. New test fixtures set every environment variable the new code reads.** The
+  existing `_ENV_KEYS` in `tests/test_discover.py` covers four databases; the GWAS mirror
+  adds another path, so the fixture helper is extended rather than left to leak the
+  developer's own environment into a test run.

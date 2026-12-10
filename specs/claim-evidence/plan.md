@@ -1,0 +1,402 @@
+# Plan: claim-level evidence, actionability, sensitivity, `highlights` and `actionable`
+
+Implements `specs/claim-evidence/spec.md` (cited "§n") under `decisions.md` D1-D18. Repo
+CLAUDE.md is the generic behavioural rulebook (surgical changes, tests encode intent, fail
+loud); it sets no build commands. Test runner is stdlib `unittest` (tests import
+`from test_tools ...`, so every run uses `-s tests`). Every command below uses the venv
+interpreter from Step 0 (`$PY`), never bare `python`.
+
+## Approach
+
+Layer the change bottom-up so each step leaves the suite green: (1) data plumbing that nothing
+reads yet (config, `build_gwas.py`, schema fields with a temporary default-free construction
+fixed in the same step), (2) pure functions (prefix, `_actionability`, `_sensitivity`) wired
+into every existing `Insight(...)` construction site, (3) the GWAS reader and statement
+attachment, (4) the pgx source, (5) the two new lenses plus the default flip, (6) the
+independent `clinical_variants` grade and `genome_summary` hooks, (7) docs and the real build.
+
+Strategy choices:
+- Everything stays in `mcp_server/tools.py` next to the existing lens code (Rule 10: the
+  codebase already keeps all lenses there). `pgx.py`/`clinical.py` import from `.tools`, so
+  `tools.py` reaches them only with function-local imports (§5).
+- `_LensResult` is extended with `shortfall_notes`, `unavailable`, and a separate
+  `gwas_note` (kept out of `notes` so `highlights` can emit it once, §6 step 8). Single-lens
+  output keeps the same `notes` order, with the GWAS note appended at the end of the lens's
+  own notes.
+- Sensitivity and actionability are computed where each `Insight` is built (4 sites:
+  `_cand_insight`, the PRS block in `_discover_prs`, `_model_insight`, the trait block in
+  `_discover_fun`), because `_sensitivity` needs data (SNPedia summary, GWAS traits) that is
+  not on the finished `Insight`.
+- Rejected: a ClinVar-aware `serious` (forbidden by D3); sequential-vs-threaded source
+  evaluation (spec says sequential); a generic registry of lens sources (single use, Rule 2).
+  `highlights` is a plain function calling the five source functions in fixed order.
+
+## Steps
+
+### Step 0. Environment
+The host has no `python` on PATH and `/usr/bin/python3` lacks `pydantic` and `mcp`. Create a
+venv outside the tracked tree (Python 3.12 as in `.github/workflows/tests.yml`; if 3.12 is not
+installed use the newest available 3.x and say so in the summary):
+`python3.12 -m venv /home/robert/genex-wt/insight-discover/.venv && .venv/bin/python -m pip
+install -r requirements.txt`; `PY=/home/robert/genex-wt/insight-discover/.venv/bin/python`.
+Ensure `.venv` is not committed (check `.gitignore`; add nothing to tracked files if it is
+already ignored, otherwise use `.git/info/exclude`). Check: `$PY -c "import pydantic,
+mcp.server.fastmcp"` succeeds and `$PY -m unittest discover -s tests` runs to a baseline
+result, recorded before any change.
+
+### Step 1. Config, schemas, existing sites (suite green)
+Files: `mcp_server/config.py`, `mcp_server/schemas.py`, `mcp_server/tools.py`, plus the
+shared test fixtures (item 6).
+1. `config.py`: add `gwas_db_path()` (after `clinvar_db_path`, line ~78): `$GWAS_DB` else
+   `data/gwas.db`; add `"gwas": gwas_db_path` to `_RESOLVE` and `"gwas": "GWAS_DB"` to `_ENV`
+   (lines ~309-312).
+2. `schemas.py`: add `GwasStatement` (before `Evidence`, line 478); `Evidence.associations:
+   list[GwasStatement] = []`; `Insight.actionability` and `Insight.sensitivity` as required
+   `str`; extend `kind`/`source` comments (`pharmacogene`, `cpic`); `DiscoverOut.next:
+   list[str] = []`. Field comments carry the content moved out of the docstring (§8:
+   misclassification caveats, GWAS fields, none-means-no-source-backed-action, D15 mirror-build
+   consequence, VKORC1/CYP4F2).
+3. `tools.py`: add pure helpers `_actionability(...)` and `_sensitivity(...)` with the
+   module-level compiled keyword regex (§4.2 plural/possessive/stem policy, `ALS`
+   case-sensitive), the fixed gene set, gene tokeniser (`re.split(r"[^A-Za-z0-9]+")`), and a
+   lazily cached ACMG gene set read from `clinical.ACMG_PATH` (`acmg_sf.json`, `genes[].gene`)
+   via function-local `from . import clinical`, exposed as a separate cached loader helper
+   (e.g. `_acmg_genes()`) that Step 5 calls up front; missing or unparsable file raises
+   `GenoscopeError` (do not reuse `_load_acmg()`, which returns None silently). Rule order:
+   gene (1), rs429358 (2), panel `light` (3), keyword over title/SNPedia summary/GWAS traits (4),
+   `health` (5).
+4. Wire into every `Insight(` site: `_cand_insight` (3165; pass `c.finding.summary` and GWAS
+   traits, step 3), PRS block (3300; keyword on title + `trait_reported`), `_model_insight`
+   (4139), trait block (4265). `_cand_insight` also builds genoset insights and genoset
+   `_Cand`s have `finding=None` (tools.py ~3197-3199), so the summary passed to `_sensitivity`
+   is `c.finding.summary` for genotype candidates and the genoset's own summary for genoset
+   candidates (§4.2: genoset summary and title; `_genoset_title` at tools.py:2824 returns the
+   summary, so the title suffices, otherwise carry it from `gs_by_id`). Never dereference
+   `c.finding` without a None check. Lifestyle list `{"lactase_persistence", "alcohol_flush_aldh2",
+   "alcohol_flush_adh1b"}` is matched on the panel entry id (`t['id']` / `model['id']`) inside
+   `_discover_fun`, not on `Insight.id` (§4.1).
+5. Basis prefixes (§3): replace `_FUN_BASIS_PREFIX` with the literal `"claim-level: "` (keep a
+   constant named `_FUN_BASIS_PREFIX = "claim-level: "` so `test_traits_v2.py:807` keeps working);
+   `_cand_insight`: `"paper-type proxy: " + evidence.basis` at insight construction (do not
+   change `_snpedia_basis` or `_evidence_for`, whose output other tests pin; the degraded
+   `_discover_evidence` basis gets the prefix by the same construction-time prepend);
+   PRS: `"score-level: " + _prs_basis(...)`.
+6. Test hermeticity for the mirror: every fixture that sets `GENOME_DB`, `SNPEDIA_DB`,
+   `PUBMED_DB`, `PRS_DB` (`tests/test_discover.py:34` `_ENV_KEYS`, `use()` at :56, class setUp at
+   :380; same pattern in `test_fun_traits.py`, `test_traits_v2.py`, `test_summary_hooks.py`)
+   gains `GWAS_DB`: added to the saved/restored key tuple and defaulted to a nonexistent path
+   in a per-test temp dir; tests that need a mirror point it at a synthetic db. Without this
+   `config.gwas_db_path()` falls back to the repo's `data/gwas.db`, and the Step 9 real build
+   would silently change every existing discover test (associations, D15 `sensitivity` flips,
+   missing mirror note). Add a guard test that, with the fixtures active, `gwas_db_path()` is
+   not under the repo `data/`.
+Check: `$PY -m unittest discover -s tests` fails only where tests pin the old prefix or
+construct `Insight` without the new fields; update those in Step 8 (listed there) or here as
+needed so the suite is green at the end of this step. Add the first unit tests for helpers
+(Step 7 list).
+
+### Step 2. `build_gwas.py` (independent of the server)
+File: new `/home/robert/genex-wt/insight-discover/build_gwas.py`, modelled on
+`build_clinvar.py` (BuildError/UsageError, `main(argv) -> int` returning 0/1/2, `download()`
+helper, temp output in the output dir + `os.replace`, workdir handling).
+- Args: `--assoc --studies --efo-map [--release] [--out] [--download] [--workdir]`; with
+  `--download`, resolve `releases/latest/` once to the dated directory (final URL after
+  redirect, else directory listing) and download all three files from it; release date per §1.2
+  step 9 order (flag, release_dir, zip_member with warning, else fail).
+- Streaming zip member read via `zipfile.ZipFile.open` + `csv.reader(delimiter="\t",
+  quoting=csv.QUOTE_NONE)` (wrap `io.TextIOWrapper`); accept a plain TSV too.
+- Required-column lookup by name for all three files; wrong field count aborts with line
+  number; row filter `^rs\d+$` and `float(PVALUE_MLOG) > 7.30103`; k-URI explode; efo id = text
+  after last `/`; per-pair PMID -> `ukb` flag (per-pair reading: a PMID is non-UKB for a pair
+  when none of that PMID's rows for that pair has a UKB/UKBB study; unknown study = non-UKB,
+  counted); R2 rule; trait label from efo-map then fallback; best row for `best_mlog`/`best_p`;
+  alias table with conflict drop; `gwas_meta` keys per §1.2; build report counts to stdout and
+  `gwas_meta`; abort on zero pairs; warn (not abort) beyond 5% of 38,794 (D18).
+- Memory: accumulate per pair a small dict `{pmid: ukb_only_bool}` plus best row only (about
+  hundreds of thousands of rows after the filter); never hold the full file.
+Check: `tests/test_gwas_build.py` (Step 7); run once on the real download in Step 9.
+
+### Step 3. GWAS reader and statement attachment
+File: `mcp_server/tools.py`.
+- `_gwas_for_rsids(rsids) -> (dict, note | None)` (§1.3): one `config.connect_ro("gwas")`;
+  chunked (900) `IN` lookups on `gwas_assoc`, then on `gwas_rsid_alias` for rsIDs with no
+  direct hit (direct match wins); read `release` from `gwas_meta`; build `GwasStatement` with
+  the exact §2 `basis`, top 3 ordered by publications desc, best_mlog desc, trait asc. `NotFound`
+  -> absent note; any other exception (`sqlite3.Error`, missing table/key) -> `_log.exception`
+  + unreadable note with the exception class name. Never raises.
+- `_discover_genotype_lenses`: after clump/paging select the returned page's SNPedia genotype
+  candidates, call `_gwas_for_rsids` once for them (only when there is at least one), set
+  `evidence.associations` on a copy of the Evidence (do not mutate the shared `ev_rs` object),
+  feed the traits to `_sensitivity`, return the note as `_LensResult.gwas_note`. Grade, basis,
+  `why`, `title`, ordering never read the statements (test asserts).
+Check: unit tests with a tiny synthetic gwas.db; absent and garbage file give notes.
+
+### Step 4. Pharmacogenomics source
+File: `mcp_server/tools.py` (function-local `from . import pgx`).
+- `_discover_pgx(min_evidence) -> _LensResult` per §5: call `pgx._pharmacogenomics(None)`
+  once; per gene apply inclusion rules (phenotype non-null and `len(phenotype_candidates) <= 1`;
+  not `Indeterminate`; differs from `pgx._normal_phenotype(bundle.genes[g.gene])` and a None
+  comparator yields no insight; qualifying drugs level in A, A/B, B with
+  `applies_to_phenotypes` null or containing the phenotype; `applies_to_scores` ignored).
+  `_normal_phenotype` takes `GeneData`, so obtain the bundle once from `pgx.load_bundle()`
+  (cached by `_BUNDLE_CACHE` keyed on path and mtime, pgx.py:107/405-424) and look each gene
+  up with `bundle.genes.get(g.gene)`, never `bundle.genes[g.gene]`: `load_bundle()` moves
+  malformed genes into `bundle.dropped`, and `PgxOut` can carry genes not in `bundle.genes`.
+  A missing `GeneData` means no comparator, hence no insight (same as the None-comparator
+  rule of §5 rule 2); it must not raise `KeyError` out of the source.
+  PGx inclusion matrix (every §12 PGx case gets a test, each producing an insight or none as
+  stated): normal phenotype (none); ambiguous phenotype with several candidates (the
+  pharmacogenomics module's D18 conventional call, not this feature's D18: `phenotype`
+  non-null, `len(phenotype_candidates) > 1`, as set at pgx.py:1174-1225): none (spec §5 rule 1
+  and §12, D14; the `len(phenotype_candidates) <= 1` rule must not be loosened); `Indeterminate` (none, e.g. CYP2C9 `n/a`);
+  withheld phenotype (none); SLCO1B1 single-site fallback (`fallback` set, phenotype null,
+  drugs listed: none); VKORC1 and CYP4F2 (never); agreed-phenotype case (several diplotypes,
+  one phenotype, `ambiguity` non-null: insight); DPYD and ABCG2 with a comparator, DPYD pair
+  with `applies_to_scores` set qualifies regardless of score; a gene whose `_normal_phenotype`
+  is None with a determined phenotype (none; pins that a determined phenotype with `_normal_phenotype(gd)` returning None never becomes an insight); a gene in `PgxOut`
+  but absent from `bundle.genes` or in `bundle.dropped` (none, no `KeyError`); only C/D pairs
+  (none); a drug whose `applies_to_phenotypes` excludes the phenotype (no pair); A gives
+  grade A, A/B and B give grade B; `caveats` carry call confidence.
+- Fixed templates for `title`, `why`, `basis`, caveats (including
+  `"this is not a prescribing instruction"` and `call_confidence:`), `next`; grade A -> A,
+  A/B or B -> B; sort (grade, gene); `min_evidence` filtering with `withheld_below_evidence`;
+  `actionability = discuss_with_clinician`; sensitivity via Step 1 helper with the gene.
+- Template strings held as module constants so the forbidden-token test can strip placeholders
+  (test (a)-(e) of §5).
+Check: `tests/test_claim_evidence.py` PGx cases using a synthetic bundle via
+`pgx.PANEL_PATH` or by patching `pgx._pharmacogenomics` to return built `PgxOut`s (follow the
+patterns in `tests/test_pharmacogenomics.py`).
+
+### Step 5. Lenses `highlights` and `actionable`, default flip
+File: `mcp_server/tools.py`.
+- `_LensResult` gets `shortfall_notes: list = field(default_factory=list)`,
+  `unavailable: str | None = None`, `gwas_note: str | None = None`; `_PrsResult` subclass
+  default ordering stays valid (dataclass defaults after non-defaults; `base_rate` also has a
+  default, keep field order consistent). Introduce one helper `_shortfall(notes, shortfall,
+  text)` used at each existing shortfall site (`_withheld_note` appends in
+  `_discover_genotype_lenses` and `_discover_prs`, the "no candidates" notes, fun withheld and
+  panel-has-no-valid-entries) so those texts are in both `notes` and `shortfall_notes`. The
+  polygenic reference-mismatch withheld note in `_discover_prs` (tools.py ~3311-3318, '{wm} of
+  the {n} in-tail traits graded below {min_evidence} have a reference population mismatch ...;
+  pass min_evidence='C' to include them') is not produced by `_withheld_note`; route it through
+  `_shortfall` too (spec §6 step 8 'withheld ... pass min_evidence=...' class), so `highlights`
+  never prints it verbatim next to the deck's own withheld note (it is computed against the
+  source's limit=25 list with a hardcoded 'C'). Single-lens `polygenic_extremes` output keeps
+  the text unchanged.
+- `_discover_fun`: set `unavailable` (and keep its existing note text for `lens='fun'`); add
+  optional parameters to restrict to lifestyle ids before grading (`only_ids`) and an
+  `undetermined_variant` flag giving the highlights/actionable wording of §4.1; return
+  undetermined model insights flagged so the deck can drop them (identify by a
+  `not_determined_*` caveat token, not text).
+- ACMG load failure must fail the call (§4.2). `_sensitivity` raises `GenoscopeError` lazily
+  and every source calls it, so a per-source `except GenoscopeError` would turn a broken
+  `mcp_server/acmg_sf.json` into five 'source unavailable' notes and an empty deck. Therefore
+  `_discover_highlights` and `_discover_actionable` each load the cached ACMG gene set once,
+  up front, right after the genome check and OUTSIDE every per-source try/except (call the
+  cached loader helper from Step 1 item 3; its result is reused by `_sensitivity`), so the
+  error propagates and the call returns `ErrorOut`. Single lenses already propagate it.
+- `_discover_highlights` per §6: genome check (`closing(config.connect_ro('genome'))`) first,
+  then the ACMG load above; `_discover_population(population, 'surprising')` once (it
+  branches on `lens` for its could-not-infer note; spec §6 step 1 says same inference as
+  `surprising`), passing its `has_pf` result on to `_discover_genotype_lenses` and its
+  `gate_pop` result to `_discover_fun`; sources in order fun, surprising, pgx, good_news, polygenic_extremes at
+  `limit=25, offset=0`, one `_discover_prs` call; per-source `GenoscopeError` -> note
+  `"{source} source unavailable: {message}"`; drop undetermined panel insights; remove
+  `serious`; round-robin with in-round advance on duplicate ids; `k` computed after
+  interleave over distinct removed ids not present in the interleaved list; slice; notes in
+  the §6 step 8 order (population, unavailable, kept degrade, GWAS once, pgx-gap, held-back,
+  truncation, withheld, empty-deck); when the fun `_LensResult.unavailable` is set (spec §6
+  step 3): emit one `"fun source unavailable: {message}"` note, DROP the lens's own "fun panel
+  unavailable: ...; the other lenses are unaffected" note (tools.py:4161) and suppress the
+  empty-deck / "no candidates for lens" note; `next = ["discover(lens='risks')"]` iff `k > 0`;
+  `base_rate` only if a PRS insight is on the page.
+- `_discover_actionable` per §7: genome check; ACMG load (outside per-source handling);
+  `_discover_population(population, 'surprising')` once, `has_pf` / `gate_pop` passed on as for
+  highlights; when fun `unavailable` is set, emit one `"fun source unavailable: {message}"`
+  note, DROP the lens's own "fun panel unavailable" note and suppress the empty-deck /
+  "no candidates for lens 'actionable'" note (spec §6 step 3); fun filtered to the three lifestyle ids before
+  grading, read unpaged; pgx; bands `discuss_with_clinician` then `lifestyle`, grade then source
+  order; no serious hold-back (D16); degrade notes + pgx-gap note + the two shortfall notes;
+  `next = ["clinical_variants()"]` always.
+- `_discover`: dispatch the two new lenses; pass `next` into `DiscoverOut`; attach
+  `gwas_note` to `notes` for single lenses. `discover()`: default `lens="highlights"`,
+  `limit: int | None = None` resolved to 8 or 5 then clamped; `_DISCOVER_LENSES` gains the two
+  values (error message lists all seven); replace the docstring with the §8 text and measure
+  `len(" ".join(d.split())) < 1500` (`test_tool_descriptions_within_budget`).
+- Nothing in `discover` references `clinvar`; no `include_clinical` param (D3).
+Check: new tests in `tests/test_claim_evidence.py` (Step 7).
+
+### Step 6. `clinical_variants` grade and `genome_summary` hooks
+Files: `mcp_server/clinical.py`, `mcp_server/tools.py`.
+- `ClinicalFinding` gains `grade: str` and `basis: str`; fill in `_render` (line ~923) from
+  `f.stars` and `p["low_penetrance"]` per §10; add one docstring sentence on the tool. Budget: the normalised
+  `clinical_variants` docstring is already 1377 characters and
+  `tests/test_steering_text.py::test_tool_descriptions_within_budget` caps every tool except
+  `query_findings` at 1500, leaving about 120 characters; the sentence must be at most 100
+  characters, e.g. "Each finding has grade and basis, independent of discover's grades." Measure
+  with `len(" ".join(d.split()))` and run that test. No other
+  field, ordering or wording change.
+- `_genome_summary` (tools.py ~2735): `discover()` is offered when any of: SNPedia present;
+  `_load_panel().traits` non-empty; polygenic scores evaluated > 0; `pgx.load_bundle()` succeeds
+  (function-local import, `try/except Exception` -> not working, with `_log.exception`
+  only for non-GenoscopeError). Keep position first and `nxt[:3]`.
+- `_infer_ancestry_hooked`: `discover(lens='surprising', population=...)` (line ~2046).
+
+### Step 7. Tests
+See Testing below.
+
+### Step 8. Update existing tests (each change justified, none weakened)
+Per §12 "Existing tests": `tests/test_discover.py` tests that call `discover()` and assert
+`surprising` behaviour (rows ~630-711, 816-821, 844-849, 887-905, 993-1030, 1083-1093) pass
+`lens='surprising'`; `test_caller_population_other_than_eur_has_no_rows` and
+`test_genome_without_dp_gq` rewritten per §12; `_DISCOVER_LENSES`/validation test gains two
+values; tests pinning `basis` text gain prefixes (`test_fun_traits.py:675`,
+`test_traits_v2.py:807`, SNPedia and PRS basis assertions); `test_fun_traits.py`
+`test_other_lenses_do_not_see_the_panel` and `test_description_mentions_fun_and_stays_short`
+per §12 (the `< 1500` limits unchanged); `tests/test_summary_hooks.py` (~925, ~956, ~1036,
+and `test_snpedia_db_absent`) per §11; clinical tests that compare whole serialized findings
+gain `grade`/`basis`. Find the exact set by running the suite after Steps 1, 5, 6 and fixing
+only genuine pin-changes; any other failure is a bug to fix in code.
+Expected pin change, not a bug: single-lens SNPedia calls (`surprising`, `good_news`, `risks`)
+now carry the §1.3 'mirror not built' note whenever a SNPedia genotype rsID is on the page
+(fixtures default `GWAS_DB` to a nonexistent path), so existing note-list assertions on those
+lenses are updated to include it (or to filter it) with a stated reason. New tests with a
+synthetic mirror cover the present case.
+
+### Step 9. Docs and the real build
+- `specs/mcp.spec.md` §8 (and the data-source row 5): lenses, default, limit defaults, new
+  fields, prefixes, GWAS statement, pgx source, actionable, highlights algorithm summary,
+  `clinical_variants` grade/basis, `genome_summary` hook rule, full misclassification and
+  VKORC1/CYP4F2 text, D15 consequence; `gwas.db` added, `clinvar.db` explicitly not.
+- `specs/implemented/fun-traits.spec.md` line 47: append the one-line supersession note.
+- `DEPLOY.md`: GWAS Catalog mirror paragraph after line ~99 (ClinVar paragraph), per §13; no
+  `fly.toml`/`Dockerfile`/`entrypoint.sh` change.
+- Real build: this worktree has no `data/` (gitignored, absent). Use a scratch directory
+  outside the tracked tree and write there explicitly:
+  `W=/tmp/claude-1000/s/470482332199/scratchpad/gwas-build; mkdir -p $W; $PY build_gwas.py
+  --download --workdir $W/dl --out $W/gwas.db` (about 756 MB stream; needs network, never
+  bare `python`). Record pairs, rsIDs, release date, release source and which UKB reading was
+  used against 38,794/25,946 in the final summary/PR (D18). Never commit the db. After the
+  build re-run the full suite with `GWAS_DB=$W/gwas.db` exported to prove it stays green with a
+  real mirror reachable (Step 1 item 6 hermeticity: fixtures must override it). If the
+  download is impossible (no network), say so in the summary (Rule 11); the synthetic
+  `tests/test_gwas_build.py` still covers the script.
+- Stale-text record for stream S8 (spec non-goals; do NOT edit these files): list in the final
+  summary/PR that these texts go stale: (a) `mcp_server/prompts.py:136`
+  `discover(population='<their superpopulation>')`, (b) the 'rare in their ancestry' wording at
+  `mcp_server/app.py:18-19`, (c) the old `surprising (default ...)` docstring text (replaced
+  in `discover()` by Step 5, but any copy elsewhere, e.g. prompts or specs, is S8's).
+
+## Testing
+
+Commands (from the repo root):
+(`$PY` = the Step 0 venv interpreter.) The two commands CI runs
+(`.github/workflows/tests.yml`):
+- `$PY -m unittest discover -s tests -v`
+- `$PY tests/test_upload.py`
+For fast iteration use `-s tests -p "test_x.py"` (e.g. `$PY -m unittest discover -s tests -p
+"test_claim_evidence.py"`); the dotted `tests.test_x` form is not used because tests import
+`from test_tools ...`.
+
+New tests, hermetic, tiny synthetic catalogs, reusing the `build_world`/`use` helpers in
+`tests/test_discover.py` (import from there or `test_tools`):
+- `tests/test_gwas_build.py`: every bullet of §12 "build_gwas.py": R2 matrix, exact `5E-8`
+  excluded and `4.9E-8` kept, `1E-5698` via `PVALUE_MLOG`, multi-SNP/chr:pos/` x ` rows dropped,
+  two-URI rows, trait fallbacks, aliases, bad header / short row / zero pairs fail loud with no
+  output and an existing db unchanged, `--release` rules and release-source precedence, and a
+  fixture that separates the per-pair from the all-studies UKB reading.
+- `tests/test_claim_evidence.py` also covers every §12 `discover` bullet; the ones easy to
+  miss are listed explicitly here:
+  (a) `discover()` with no arguments equals `lens='highlights'`; default limit 8 for
+  highlights and 5 for every other lens; explicit limit clamps to 1..25.
+  (b) an undetermined `lactase_persistence` model is absent from `highlights` and
+  `actionable`; the lens-specific '... are not shown here; discover(lens='fun') lists them
+  (...)' note is present there; `lens='fun'` keeps the original 'listed after every result'
+  text.
+  (c) `actionable` with nothing eligible emits the "no candidates for lens 'actionable'" note;
+  an out-of-range `offset` emits neither that note nor the withheld note.
+  (d) the pharmacogene-gap note is present when the pgx source raised and when it returned
+  no insight, and sits after the GWAS note and before the held-back note.
+  (e) the degraded SNPedia path (grade null: citation tables or tiers unavailable) carries
+  the `paper-type proxy: ` prefix.
+  (f) a polygenic score whose title or `trait_reported` matches a keyword is `serious`.
+  (g) a truncated source (>25 eligible) gives the truncation note and `total_matches` and `k`
+  computed over the top 25.
+  (h) the PGx inclusion matrix of Step 4, including the None-comparator negative and the
+  dropped/absent-gene no-`KeyError` case.
+  (i) ACMG failure: with `clinical.ACMG_PATH` patched to a missing file and to a garbage
+  file (cached gene set reset between cases), `highlights`, `actionable` and one single lens
+  each return `ErrorOut` via `mcp.call_tool`, not a deck with 'source unavailable' notes.
+  Further coverage in the same file: sensitivity rules and order (including the panel-vs-SNPedia
+  same-title case that fails if rule 3 moves after rule 4), tokenisation, plural/possessive,
+  `ALS`; actionability ids incl. rsID-keyed alcohol-flush insights; basis prefixes for every
+  lens (closed set); GWAS statement present/absent/unreadable/alias, grade/basis/why unchanged
+  with vs without mirror, D15 flip (`health` -> `serious` once the mirror exists); PGx inclusion
+  matrix and D14 wording tests (a)-(e) incl. negative control; `highlights` (round-robin with
+  stubs per source, duplicate advance in-round, serious hold-back and `k` rules incl. the `rs671`
+  panel/SNPedia fixture, paging page 2 == items 9-16 of a `limit=25` call, notes classification
+  by `shortfall_notes`, a withheld polygenic reference-mismatch trait yields only the deck's own
+  withheld note, exact held-back / withheld / truncation / empty-deck texts, GWAS note
+  once, pgx-gap note once and absent in other lenses, `_discover_prs` called once via a patch
+  counter, out-of-range offset, failing source becomes a note, `fun` panel `unavailable` asserting exactly one "fun source unavailable" note and the original "fun panel unavailable" note absent);
+  `actionable` (also a `fun` panel `unavailable` case asserting the same note rules and no "no candidates for lens 'actionable'" note; min_evidence='A' case, eligibility-scoped counts, band order, serious PGx item
+  via a patched serious-gene set, fixed `next`, resolves via `mcp.call_tool`); genome missing
+  -> error for both lenses; `discover` never opens clinvar (patch `config.connect_ro` to fail on
+  `"clinvar"`, run every lens) and has no `include_clinical`; `len(out.model_dump_json()) <=
+  budget` for a full page with 3 statements per insight; every `next` string parses and
+  resolves through `mcp.call_tool`; `discover` description `< 1500` after whitespace collapse.
+- Genoset coverage: a keyword-bearing genoset on a `good_news` and a `risks` page raises no
+  error and gets `sensitivity=serious`; genotype candidates unchanged.
+- Hermeticity: the fixture-default `GWAS_DB` test from Step 1 item 6.
+- `tests/test_clinical_variants.py`: grade table, `low_penetrance` cap, other fields and order
+  identical to pre-change output for the same fixture.
+- Rule 8: tests that must be able to fail (e.g. the "k counts zero when the panel twin is
+  shown" and the D14 negative control) are written first against a deliberately wrong stub.
+
+## Verification
+
+1. Full suite green, no skips introduced.
+2. End-to-end through `mcp.call_tool`, in the synthetic world of `tests/test_discover.py`
+   (`build_world`/`use`, with `GWAS_DB` pointing at a synthetic mirror): `discover()` returns 8
+   mixed items with a held-back note when applicable; `discover(lens='actionable')`;
+   `discover(lens='surprising')` shows `associations` on SNPedia items; `clinical_variants()`
+   findings show `grade`/`basis`; `genome_summary()` `next` starts with `discover()`. A live
+   check against real databases (env vars `GENOME_DB`, `SNPEDIA_DB`, `PUBMED_DB`, `PRS_DB`,
+   `GWAS_DB`) is NOT possible from this checkout: there is no `data/` and no genome, SNPedia or
+   PRS database here, and none is assumed elsewhere on the host. Unless the user supplies those
+   paths, the live check is not run and the final summary must say so (Rule 11).
+3. With `GWAS_DB` pointed at a nonexistent path (synthetic world), confirm `discover` works and
+   carries the mirror-absent note.
+4. Real `build_gwas.py --download` counts (Step 9, scratch `--out`) recorded vs 38,794 pairs /
+   25,946 rsIDs (warn beyond 5%); this needs only network, not a genome.
+5. Grep `discover` code paths for `clinvar` (none).
+
+## Risks
+
+- **Large `tools.py` edits touch four Insight sites and many pinned tests.** Mitigate with the
+  Step 1 green checkpoint and by running the suite after each step.
+- **Docstring budget** (1500 normalised chars, three tests). The spec text is 1450; measure
+  and trim by the §8 priority list if a word changes.
+- **`_LensResult` dataclass field order** (non-default after default raises at import); add new
+  fields last with defaults and verify `_PrsResult` still constructs positionally
+  (`_PrsResult(insights, total, withheld, notes, base)` at line ~3333 passes `base` fifth,
+  so new defaulted fields must go after `base_rate` in the subclass or be keyword-only;
+  safest: pass `base_rate=` by keyword at that call).
+- **Real build memory/time** (756 MB stream): pair table holds only filtered rows; run once
+  and observe peak memory. Release-directory resolution mechanism is unverified; fall back to
+  `--release` + local files if `latest/` listing format differs, and record which path was used.
+- **UKB reading uncertainty (D18)**: the count may differ from 38,794; reported, not forced.
+- **Sensitivity depends on the mirror (D15)**: documented in docs and field comments.
+- **pgx `load_bundle` cost/caching** when called from `discover` and `genome_summary`: verify
+  it is cached; if not, call once per `discover` and use a cheap path-exists/parse check for the
+  summary hook.
+- **Circular imports**: `pgx`/`clinical` import `.tools`; all uses from `tools.py` are
+  function-local.
+- **Cap interaction**: more bytes per insight; `Capped.cap` already sheds trailing list items,
+  and tests assert the budget on a full page.
+
+## Open questions
+
+None. All judgement calls are settled by D1-D18; implementation choices above (constant kept as
+`_FUN_BASIS_PREFIX`, `gwas_note` as a separate `_LensResult` field, sequential sources) have
+objectively sufficient justification.
