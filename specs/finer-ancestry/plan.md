@@ -1,7 +1,7 @@
 # Plan: Finer ancestry (`lineage().finer_ancestry`, stream S4b)
 
 Implements `specs/finer-ancestry/spec.md` (revision 8) exactly, with `decisions.md` D1-D35
-binding (the plan relies on D32-D34). Section numbers ("spec 6.2", "stage 3 edit 6") refer to that spec. Conventions:
+binding (the plan relies on D32-D34 and D36). Section numbers ("spec 6.2", "stage 3 edit 6") refer to that spec. Conventions:
 repo `CLAUDE.md` (Rules 2, 3, 7, 8, 10, 11).
 
 ## 0. Facts re-derived at plan time (D29)
@@ -189,7 +189,7 @@ Contents of this step:
 - Constants: `SHIP_PARTITION = "refined13"`, `GAP_POPULATION = "JPT"`, `GROUP_THRESHOLD`,
   `MIN_USABLE_FRACTION` (imported from `mcp_server.finer_ancestry` so there is one definition),
   `MAF_MIN = 0.05`, `AF_PREFILTER = 0.02`, `R2_MAX = 0.1`, `SMOOTH = 1.0`, `FLOOR_TOLERANCE = 0.01`,
-  `EPS = 1e-9`, `WITHIN_CONTINENT_CEILING = 0.5` (name deliberately avoids test 10 rule (iii)'s regex: no `admix`, `flagged`, `margin`, ...; the literal 0.5 is also the already-exempt one), `LD_WIN = 100`, `LD_STEP = 50`, `SPACING_BP = 1000`, `SEED = 20130502`,
+  `EPS = 1e-9`, `LD_WIN = 100`, `LD_STEP = 50`, `SPACING_BP = 1000`, `SEED = 20130502`,
   `DEFAULT_MARKERS = 20000`, `MAX_AUTOSOME = 22`, `FETCH_RETRIES = 1`, the `*_MIN_BYTES`
   sanity sizes, `DEFAULT_LD_REGIONS = <repo root>/ld_regions_price2008_grch37.txt`,
   `LD_REGIONS_REASON_NONE` text of spec section 5.
@@ -226,30 +226,31 @@ Contents of this step:
   those `admix_sim` keys that (i) end in `:backcross` and (ii) whose two parent populations
   (the key's text before `:` split on `x`) have different `superpop` in the `populations` input
   (the same `(pop, superpop, n_samples)` rows the writer gets). F1 cells, same-group and
-  same-continent backcross cells are excluded: in the five-chromosome `results.json` the
+  same-continent backcross cells are excluded from this pair: in the five-chromosome `results.json` the
   selection is the six cross-continental backcross cells (CEUxCHB, CEUxYRI, YRIxCHB, CEUxGIH,
   TSIxGIH, IBSxYRI). D12's 54-97% was measured with the all-pairs search on those same cells and
   is **not** quoted anywhere; the shipped numbers come from the top-six re-measurement. Min/max
-  over all 24 cells would reach down to about 1%, which is wrong for this claim (the
-  within-continent half is worded, not numbered, see step 4). The five-chromosome `results.json`
-  has no `flagged_by_shipped_rule` field, so the writer refuses it; tests use fixtures that carry
-  the field. The values are stored unrounded; nothing is hard-coded.
-  `validate_results` refuses (naming the problem, no db) when `admix_sim` is absent, when a selected cell lacks `flagged_by_shipped_rule`, when the
-  selected set is empty, when a parent code is missing from `populations`, or when a selected
-  `flagged_by_shipped_rule` is outside [0, 1].
-  **Within-continent guard (D30/D32 second half of the qualifier).** The fixed sentence "mixing
-  within a continent frequently goes undetected" is shown on every unflagged response, so it is
-  checked against the results that ship, as the 7.1(b) gap-sentence guard is. `validate_results`
-  also considers the `admix_sim` keys that end in `:backcross` and whose two parents share a
-  `superpop`; it refuses (no db) when there is no such cell, when any such cell lacks
-  `flagged_by_shipped_rule`, or when the **median** of those cells' `flagged_by_shipped_rule`
-  (standard median, mean of the two middle values for an even count) is not strictly below
-  `WITHIN_CONTINENT_CEILING` (one half); the refusal names every same-superpop cell with its
-  value. A single high cell does not refuse: the research cells run from 0.011 (CEUxGBR) to 0.525
-  (FINxTSI) with median about 0.26, so an all-cells criterion would refuse the real build; the
-  median keeps "frequently goes undetected" honest (more than half of such cells are flagged
-  less than half the time). These cells never move `admix_xcont_backcross_min`/`_max`
-  (selection above is unchanged).
+  over all 24 cells would reach down to about 1%, which is wrong for the cross-continental claim
+  (the same-continent cells get their own three keys, next paragraph). The five-chromosome
+  `results.json` has no `flagged_by_shipped_rule` field, so the writer refuses it; tests use
+  fixtures that carry the field. The values are stored unrounded; nothing is hard-coded.
+  **Same-continent figures (D36).** `meta.admix_within_backcross_median`,
+  `meta.admix_within_backcross_min` and `meta.admix_within_backcross_max` are the median
+  (standard median, mean of the two middle values for an even count), minimum and maximum
+  `flagged_by_shipped_rule` over exactly those `admix_sim` keys that end in `:backcross` and whose
+  two parent populations have the **same** `superpop` and are different populations (same-group
+  and same-population cells are not simulated pairs of interest and are excluded exactly as in
+  the cross-continental selection's complement; the rule is written once as a shared helper that
+  takes a predicate on the two superpops). They are rendered by the same code path as the
+  cross-continental range. **There is no gate on their values**: no ceiling, no median test, no
+  `WITHIN_CONTINENT_CEILING` (D36: a build refusal belongs on a claim that would overstate the
+  tool, not on a caveat that understates it; a borderline cell such as FINxTSI at 0.525 does not
+  withhold the feature). The builder logs every same-continent cell with its value, and
+  `render_measured_figures` / `FINER_ANCESTRY_DATA.md` show the per-cell figures.
+  `validate_results` refuses (naming the problem, no db) only on **missing or malformed data**:
+  when `admix_sim` is absent, when a selected cell (either selection) lacks
+  `flagged_by_shipped_rule`, when either selected set is empty, when a parent code is missing from
+  `populations`, or when a selected `flagged_by_shipped_rule` is outside [0, 1].
 - `rule_floor(clustered_dropout, baseline_top1_placed)`: pure, per spec stage 3 edit 6
   (a)-(d): candidates `1 - f` for the six nominal fractions. The builder's top level is
   numpy-free and `finer_ancestry_study.DROPOUT_FRACTIONS` is only importable lazily, so the
@@ -271,7 +272,8 @@ Contents of this step:
   `<!-- measured-figures:results_sha256=<64 hex> -->`, then the per-group table (every group's
   `top1_placed`, 95% CI, placed fraction, `top1_all`, `n_flagged_reported`), overall figures, the
   D30 range (`meta.admix_xcont_backcross_min` / `_max`, labelled as measured with the shipped
-  top-six rule on cross-continental backcrosses), LD
+  top-six rule on cross-continental backcrosses), the D36 same-continent median and range and
+  the per-cell same-continent figures, LD
   status, the clustered-dropout curve with `rule_floor` (or the sentence that the experiment
   did not support a value, D26). `table --doc` replaces exactly the text between the
   `<!-- measured-figures:begin -->` / `<!-- measured-figures:end -->` lines and fails if either
@@ -286,12 +288,12 @@ Contents of this step:
 **Two fixtures, kept apart.** The 6-group step-2 fixture panel (FIN, JPT, CHB+CHS, GWD, MSL,
 CLM+MXL+PEL+PUR; no CEU, YRI, GIH, TSI, IBS) is used only for `write_panel_db` and reader tests.
 Its synthetic `results.json` carries `admix_sim` cells that make `results_to_db_inputs` produce
-both `admix_xcont_backcross_*` keys (the reader requires them): `FINxGWD:backcross`
+the `admix_xcont_backcross_*` and `admix_within_backcross_*` keys (the reader requires all five): `FINxGWD:backcross`
 (cross-continental) and `CHBxJPT:backcross` (same superpop), each with `flagged_by_shipped_rule`.
 The test-13 `validate_results` cases (group list equals all 13 `GROUP_LABELS` keys, the 22-autosome
-gate, the within-continent guard, "does not refuse a group at 0.85") and the D30-range cases (six
+gate, "does not refuse a group at 0.85") and the D30-range cases (six
 cross-continental cells CEUxCHB, CEUxYRI, YRIxCHB, CEUxGIH, TSIxGIH, IBSxYRI plus same-superpop
-cells) use a **second synthetic `results.json` and a `populations` list covering all 26 codes in
+cells with a spread of values, including one above 0.5) use a **second synthetic `results.json` and a `populations` list covering all 26 codes in
 the 13 `refined13` groups**, plain data, no db and no `write_panel_db`.
 
 **Test additions in this step.** The `write_panel_db`-dependent fixture helper in
@@ -306,16 +308,16 @@ last column of the step-5 map says):
 
 - 13 (pure/builder-library clauses only): writer determinism and atomic replace;
   `validate_results` refusals (including "does not refuse a group at 0.85" and the
-  `allow_partial` gate called directly), plus the within-continent guard: passes on the
-  fixture; a single 0.6 sentinel among otherwise low same-superpop backcross cells **passes**;
-  a majority of same-superpop cells at 0.6 (median not below one half) refuses, naming the cells;
-  refuses when no same-superpop backcross cell exists or one lacks the field; `rule_floor` cases 1-6 and 3b on the six-point grid and
+  `allow_partial` gate called directly), plus the D36 same-continent figures: median, min and max of
+  the same-superpop cells are stored; a high sentinel (0.6, majority at 0.6) does **not** refuse;
+  refuses only on no same-superpop cell or one lacking the field; `rule_floor` cases 1-6 and 3b on the six-point grid and
   the mismatched-fraction-set refusal; the D30-range cases of `results_to_db_inputs` (selection
   rule, the six cross-continental cells, and the `validate_results` refusals for absent
   `admix_sim`, empty selection, unknown parent code, out-of-range `flagged_by_shipped_rule` in a
   selected cell, a selected cell lacking `flagged_by_shipped_rule` (the five-chromosome research
   `results.json` shape), and a low sentinel in a same-superpop backcross cell that must not move
-  `admix_xcont_backcross_min`). Not here:
+  `admix_xcont_backcross_min`, and a low sentinel in a cross-continental cell that must not move the
+  `admix_within_*` keys). Not here:
   the "(b) sentence" and five-chromosome caveat (step 4, need the reader), the static part (step
   7), 13b (step 8).
 - 14b: the `write_panel_db` `ValueError` clauses. The sample-panel-file refusal is step 8.
@@ -369,31 +371,30 @@ Files: `mcp_server/finer_ancestry.py` (extends step 2); `mcp_server/lineage.py` 
   detected, with the measured range, and a test asserts it whenever the flag is false. The spec
   (6.3 "silence" paragraph, 7.2a, 7.4) predates D30, so the plan adds one `statements` unit, the
   **qualifier Q**, and records the spec changes as an amendment forced by D30 (list below).
-  - **Text (template constant `ADMIX_QUALIFIER`, D32).** "The check for a genome that sits
+  - **Text (template constant `ADMIX_QUALIFIER`, D32, D36).** "The check for a genome that sits
     between reference groups does not catch every recently mixed genome: in simulated genomes with
     one grandparent from a different continent, that check flagged {lo} to {hi} out of every
-    hundred, and mixing within a continent frequently goes undetected." with `{lo}`/`{hi}` from
-    the two `meta` keys of step 3, rendered `f"{round(PERCENT * x)}"` (integers, **no `%`
-    character**; D30's "measured range" is satisfied by the numbers). No "at most": the figures
-    are the shipped top-six rule's own (D32). The sentence carries its scope: the range is for
-    recent mixing between continents, and the within-continent half is stated in words, with no
-    number, so a reader is not left assuming the range covers it. **The template contains no
-    digit**: "hundred" is spelled out, so the only digit runs in Q are the two rendered integers
-    and the 7.4 step 3(ii) amendment below (which adds exactly those two integers to the allowed
-    runs) is sufficient; no literal `100` is added to any allowed list. Using `out of every
-    hundred` rather than `%` means the three-place `%` allowance of spec 7 and 7.4 steps 1(1) and 2 stays
+    hundred, and in simulated genomes with one grandparent from the same continent it flagged a
+    median of {wmed} out of every hundred, ranging from {wlo} to {whi}." with the five values from
+    the `meta` keys of step 3 (`admix_xcont_backcross_min`/`_max`, `admix_within_backcross_median`/
+    `_min`/`_max`), rendered `f"{round(PERCENT * x)}"` (integers, **no `%` character**). No
+    "at most" and no qualitative word such as "frequently": every number comes from the build and
+    none is typed by hand, so the sentence stays true whichever way the genome-wide measurement
+    moves (D36). The sentence carries its scope: the first range is for recent mixing between
+    continents and the second for mixing within one. **The template contains no digit**: "hundred"
+    is spelled out, so the only digit runs in Q are the five rendered integers and the 7.4
+    step 3(ii) amendment below (which adds exactly those five integers to the allowed runs) is
+    sufficient; no literal `100` is added to any allowed list. Using `out of every hundred`
+    rather than `%` means the three-place `%` allowance of spec 7 and 7.4 steps 1(1) and 2 stays
     exactly as written and no `%` rule is loosened. It contains none of the 7.4 forbidden words or
     phrases ("not admixed", "reliably", "no mixture", "percent", ...); a test asserts this.
   - **Basis (D32, option A2).** The study's `admix_sim` uses the all-pairs search
     (`margins(G, f)`, `topn=None`), more generous than the shipped top-six search. Rather than
     quote that figure and weaken it with "at most", step 7 adds an eighth study edit that scores
     the same simulated genomes with the top-six search and the shipped threshold, and the
-    qualifier quotes that. The within-continent clause is justified by the study's all-cell span
-    (down to about 1%); the `validate_results` guard (step 3) refuses to write a db unless the median of the
-    within-continent backcross cells' `flagged_by_shipped_rule` is below one half. The small
-    real run (step 8) records those cells but is **report-only** for this: a one-chromosome,
-    2,000-marker run is too noisy to block completion. The shipped guarantee is the guard on the
-    genome-wide results.
+    qualifier quotes that. The same-continent figures come from the same top-six re-measurement
+    (D36), selected by the complementary rule of step 3, and gate nothing. The small real run
+    (step 8) records those cells and the three figures, report-only.
   - **Exact position and resulting lists.** Q is inserted immediately after element 4 (the figure
     sentence) when element 4 exists, else immediately after element 3, and before the cannot-
     separate and Americas elements. It is absent whenever the flag is true. Numbering of 7.2a
@@ -403,12 +404,12 @@ Files: `mcp_server/finer_ancestry.py` (extends step 2); `mcp_server/lineage.py` 
     flagged-Americas (flag true): 1, 2, 3, 4, 5, 6, 7 (7, no Q); between or outside (flag true):
     1, 2, 3, 7 (4, no Q).
   - **Every place the spec is amended (same commit as step 4; step 9 edits the spec file):**
-    spec section 4 `meta` required keys (the two new keys); section 5 `results_to_db_inputs` /
+    spec section 4 `meta` required keys (the five new keys); section 5 `results_to_db_inputs` /
     "Rules" (selection rule and refusals); section 6.3 "silence" paragraph (replaced: the field
     is still documented as "does not mean unadmixed", and now a qualifier sentence accompanies the
     false case) and the `statements` row; section 7 "Accuracy rendering" paragraph (adds the
     integer-out-of-100 form used only by Q; `%` allowance unchanged); 7.2a table and outcome
-    lists (Q and the lengths above); 7.4 step 3(ii) (the substituted-value list gains the two
+    lists (Q and the lengths above); 7.4 step 3(ii) (the substituted-value list gains the five
     rendered integers of Q and nothing else, the template having no digit; step 1(1) exempt list and step 2 `%` clause are **not** changed);
     section 9 worst case (the longest list becomes the larger of placed-Americas-with-Q and
     flagged-Americas); section 11 test 8c lengths (5, 6, 7, 7, 4, 4), test 11 (walk covers Q; a
@@ -419,9 +420,9 @@ Files: `mcp_server/finer_ancestry.py` (extends step 2); `mcp_server/lineage.py` 
     lists), and a new test D30 below. Test 8c asserts the exact list per outcome.
   - **D30 test.** For every outcome with the flag false (placed single, placed multi,
     placed-Americas, not placed) `statements` contains `ADMIX_QUALIFIER` rendered with the db's
-    two meta values at its exact position, and the test asserts **both halves** (D32) separately:
-    the rendered cross-continental range integers, and the within-continent clause ("within a
-    continent" and "undetected") in the same rendered statement; for flagged-Americas and between-or-outside it does
+    five meta values at its exact position, and the test asserts **both halves** (D32, D36) separately:
+    the rendered cross-continental range integers, and the rendered same-continent median and range
+    integers (distinct sentinels, so a swapped pair fails), in the same rendered statement; for flagged-Americas and between-or-outside it does
     not. Changing the sentinel `meta` values in a rebuilt db changes the rendered integers.
 - `worst_case_fields()` takes the **maximum serialised length over both candidates**: the
   placed-Americas section with Q (and the placed-Americas caveats) and the flagged-Americas
@@ -695,11 +696,10 @@ complete with no exception and `results.json` has the expected keys (`shipped_ru
 `clustered_dropout`, `meta.main_n`, `admix_sim[*].flagged_by_shipped_rule`, and none of the
 removed keys). Research measured overall group top-1 of 0.863 on chr22 with 2,000 markers
 (`pool_depth.chr22_n2000`), so several groups will be below `HARD_GROUP_FLOOR`: `write` may
-legitimately refuse (a group with `n_placed == 0`, the JPT gap guard, the within-continent
-guard) and `compute` may return `available: false` with `HARD_FLOOR_REASON`. Such a refusal by a
+legitimately refuse (a group with `n_placed == 0`, the JPT gap guard) and `compute` may return `available: false` with `HARD_FLOOR_REASON`. Such a refusal by a
 named data guard is an expected, recorded outcome, not a failure; record which guard fired.
-**Report-only:** the within-continent `:backcross` cells' `flagged_by_shipped_rule` and their
-median are recorded, never gating. Only if a db was written: call `compute` on a local genome,
+**Report-only (D36):** the same-continent `:backcross` cells' `flagged_by_shipped_rule` and their
+median, min and max are recorded and logged, never gating. Only if a db was written: call `compute` on a local genome,
 check under 2 s, and confirm `table` refuses the partial db. Otherwise report the timing check and
 the `table` refusal as **not exercised** (Rule 11), not as passed.
 
@@ -713,19 +713,19 @@ with a dated note that D29 closed the review loop, not the document; including t
 10 amendment list: the generated measured-figures region renders the D32 range from the two
 `meta` keys labelled as the shipped top-six rule on cross-continental backcrosses, and the prose
 outside the markers explains the basis in words only; test 17's doc-generator part gains a
-sentinel assertion that a rebuilt db with distinct `admix_xcont_backcross_min/max` sentinels
-makes `render_measured_figures` output contain both rendered values and the scope label, and
+sentinel assertion that a rebuilt db with distinct `admix_xcont_backcross_min/max` and
+`admix_within_backcross_median/min/max` sentinels makes `render_measured_figures` output contain
+all five rendered values and both scope labels, and
 that the committed doc's prose outside the markers contains neither; and spec section 5
-"Rules" gains the within-continent guard of step 3: at least one same-superpop `:backcross` cell,
-each carrying `flagged_by_shipped_rule`, and the median of those values below one half, else
-refuse; plus the long-range-LD paragraph if step 3 changed it).
+"Rules" gains the D36 same-continent selection (three keys, data-completeness refusals only,
+explicitly **no** value gate); plus the long-range-LD paragraph if step 3 changed it).
 
 - `FINER_ANCESTRY_DATA.md` in the style of `mcp_server/PGX_DATA.md`: sources and URLs, release,
   licence and attribution (research section 9), what the db holds, how and where it is built
   (not on Fly, about 20 GB free, 14.4 GiB, 3-6 hours), the 13 groups with the D23 outcome in
-  words and **no number**, the D30 basis explained **in words only** (the range is measured on
-  cross-continental backcross simulations scored with the shipped top-six rule, and that mixing
-  within a continent frequently goes undetected; no
+  words and **no number**, the D30 basis explained **in words only** (the figures are measured on
+  cross-continental and same-continent backcross simulations scored with the shipped top-six rule;
+  no
   figure, no `%`, no digit run for it outside the markers; the numbers live only in the generated
   region), the D12 reading of `between_or_outside_reference_groups: false`,
   the callable-track scan time (**"not measured"** unless a real genome with a
@@ -761,7 +761,7 @@ refuse; plus the long-range-LD paragraph if step 3 changed it).
   (test 10).
 - `git status` shows no `data/finer_ancestry.db` and nothing under `specs/finer-ancestry/`
   modified except `plan.md` and `spec.md` (the stage 3 edit 8, D30/D32/D34 and within-continent
-  guard amendments of steps 8-9, and the long-range-LD paragraph if touched); `study.py`,
+  amendments of steps 8-9, and the long-range-LD paragraph if touched); `study.py`,
   `prototype_panel.py` and `results.json` stay byte-identical.
 
 ## 3. Testing
@@ -824,10 +824,10 @@ python build_finer_ancestry.py --help
   the qualifier avoids `%` so the `%` allowance is untouched. The range is selected only from
   cross-continental backcross cells (a same-continent cell at 1.1% must not set the low end,
   tested with a low sentinel) and is measured with the shipped top-six rule (D32 study edit 8), so
-  no "at most" hedge; the sentence also says within-continent mixing frequently goes undetected,
-  which `validate_results` checks against the shipping results (median of the same-superpop
-  backcross cells below one half, else no db; an all-cells rule would refuse the research data,
-  where FINxTSI is 0.525).
+  no "at most" hedge; the sentence also quotes the same-continent median and range from the same
+  measurement (D36), with no qualitative word and **no build gate**: a refusal belongs on a claim
+  that would overstate the tool, and a more favourable measurement should produce a more accurate
+  sentence, not a refused build (FINxTSI at 0.525 is not a reason to withhold the feature).
   If `results.json` lacks the cells or the `flagged_by_shipped_rule` field the writer refuses.
 - **No verified descriptions without network.** Step 2 stops rather than guessing.
 - **No environment on this machine.** Step 1 builds a venv from `requirements.txt`; failure there
@@ -855,7 +855,7 @@ python build_finer_ancestry.py --help
 ## 6. Open questions
 
 None open. Resolved by decisions: D32 (qualifier sourced from a top-six re-measurement, option A2,
-with the within-continent half), D33 (spec amended in the implementing commit), D34 (double-counted
+with the within-continent half, now quoted as measured numbers and ungated, D36), D33 (spec amended in the implementing commit), D34 (double-counted
 future-section term removed, sizes printed).
 
 Not open, carried from D14: the machine for the genome-wide build is the owner's to name; it

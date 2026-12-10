@@ -1,10 +1,9 @@
 # Plan: claim-level evidence, actionability, sensitivity, `highlights` and `actionable`
 
-Implements `specs/claim-evidence/spec.md` (cited "§n") under `decisions.md` D1-D18. Repo
+Implements `specs/claim-evidence/spec.md` (cited "§n") under `decisions.md` D1-D20. Repo
 CLAUDE.md is the generic behavioural rulebook (surgical changes, tests encode intent, fail
 loud); it sets no build commands. Test runner is stdlib `unittest` (tests import
-`from test_tools ...`, so every run uses `-s tests`). Every command below uses the venv
-interpreter from Step 0 (`$PY`), never bare `python`.
+`from test_tools ...`, so every run uses `-s tests`). Every command below uses the interpreter from Step 0 (`$PY`), never bare `python` (D19).
 
 ## Approach
 
@@ -33,16 +32,14 @@ Strategy choices:
 
 ## Steps
 
-### Step 0. Environment
-The host has no `python` on PATH and `/usr/bin/python3` lacks `pydantic` and `mcp`. Create a
-venv outside the tracked tree (Python 3.12 as in `.github/workflows/tests.yml`; if 3.12 is not
-installed use the newest available 3.x and say so in the summary):
-`python3.12 -m venv /home/robert/genex-wt/insight-discover/.venv && .venv/bin/python -m pip
-install -r requirements.txt`; `PY=/home/robert/genex-wt/insight-discover/.venv/bin/python`.
-Ensure `.venv` is not committed (check `.gitignore`; add nothing to tracked files if it is
-already ignored, otherwise use `.git/info/exclude`). Check: `$PY -c "import pydantic,
-mcp.server.fastmcp"` succeeds and `$PY -m unittest discover -s tests` runs to a baseline
-result, recorded before any change.
+### Step 0. Environment (D19)
+There is no `python` on PATH and `/usr/bin/python3` lacks `pydantic` and `mcp`. Do not create
+a venv. Use the interpreter that works here:
+`PY=/tmp/claude-1000/s/470482332199/scratchpad/new/bin/python`.
+Check: `$PY -c "import pydantic, mcp.server.fastmcp"` succeeds, and
+`GENOSCOPE_USAGE_LOG=off timeout 900 $PY -m unittest discover -s tests` runs to a baseline
+result, recorded before any change. If the import fails, stop and report; do not install
+into the system Python.
 
 ### Step 1. Config, schemas, existing sites (suite green)
 Files: `mcp_server/config.py`, `mcp_server/schemas.py`, `mcp_server/tools.py`, plus the
@@ -77,20 +74,29 @@ shared test fixtures (item 6).
    `_discover_fun`, not on `Insight.id` (§4.1).
 5. Basis prefixes (§3): replace `_FUN_BASIS_PREFIX` with the literal `"claim-level: "` (keep a
    constant named `_FUN_BASIS_PREFIX = "claim-level: "` so `test_traits_v2.py:807` keeps working);
-   `_cand_insight`: `"paper-type proxy: " + evidence.basis` at insight construction (do not
-   change `_snpedia_basis` or `_evidence_for`, whose output other tests pin; the degraded
-   `_discover_evidence` basis gets the prefix by the same construction-time prepend);
+   `_cand_insight`: prefix `"paper-type proxy: "` onto the basis at insight construction by
+   building a NEW Evidence, `c.evidence.model_copy(update={"basis": "paper-type proxy: " +
+   c.evidence.basis})`, and never mutating `c.evidence`. `_discover_evidence` returns ONE
+   shared `deg` Evidence for every rsID and genoset on the degraded path (tools.py:3086-3088)
+   and `ev_rs[c.id]` is assigned by reference (tools.py:3205), so an in-place assignment would
+   stack the prefix once per insight. Do not change `_snpedia_basis` or `_evidence_for`, whose
+   output other tests pin; the degraded basis gets the prefix by the same copy-and-prefix.
+   Test (Step 7 (e)): on the degraded path, two insights on the same page each have `basis ==
+   'paper-type proxy: ' + <degraded text>` (prefix exactly once, not `startswith`);
    PRS: `"score-level: " + _prs_basis(...)`.
 6. Test hermeticity for the mirror: every fixture that sets `GENOME_DB`, `SNPEDIA_DB`,
    `PUBMED_DB`, `PRS_DB` (`tests/test_discover.py:34` `_ENV_KEYS`, `use()` at :56, class setUp at
    :380; same pattern in `test_fun_traits.py`, `test_traits_v2.py`, `test_summary_hooks.py`)
    gains `GWAS_DB`: added to the saved/restored key tuple and defaulted to a nonexistent path
-   in a per-test temp dir; tests that need a mirror point it at a synthetic db. Without this
+   in a per-test temp dir; tests that need a mirror point it at a synthetic db. Per D20 the
+   helper is extended so every environment variable the new code reads is set (the four
+   existing keys plus `GWAS_DB`; any further variable a new code path reads is added the same
+   way), never left to the developer's own environment. Without this
    `config.gwas_db_path()` falls back to the repo's `data/gwas.db`, and the Step 9 real build
    would silently change every existing discover test (associations, D15 `sensitivity` flips,
    missing mirror note). Add a guard test that, with the fixtures active, `gwas_db_path()` is
    not under the repo `data/`.
-Check: `$PY -m unittest discover -s tests` fails only where tests pin the old prefix or
+Check: `GENOSCOPE_USAGE_LOG=off timeout 900 $PY -m unittest discover -s tests` fails only where tests pin the old prefix or
 construct `Insight` without the new fields; update those in Step 8 (listed there) or here as
 needed so the suite is green at the end of this step. Add the first unit tests for helpers
 (Step 7 list).
@@ -129,7 +135,18 @@ File: `mcp_server/tools.py`.
   `evidence.associations` on a copy of the Evidence (do not mutate the shared `ev_rs` object),
   feed the traits to `_sensitivity`, return the note as `_LensResult.gwas_note`. Grade, basis,
   `why`, `title`, ordering never read the statements (test asserts).
-Check: unit tests with a tiny synthetic gwas.db; absent and garbage file give notes.
+- Plumbing that must land in this step (so the step constructs and its check can pass):
+  add `gwas_note: str | None = None` to `_LensResult` (tools.py:3137, currently four fields)
+  as the first defaulted field, and in the same edit change the `_PrsResult(...)` call at
+  tools.py:3328 to pass `base_rate=base` by keyword (the Risks section's fix; positional
+  `base` would otherwise land in the new field). In `_discover`, for single lenses append
+  `gwas_note` to the end of that lens's `notes`. (Step 5 later adds `shortfall_notes` and
+  `unavailable` after it, and the highlights/actionable use of `gwas_note`.)
+- Step 8 pin updates for the 'mirror not built' note on single-lens `surprising`, `good_news`
+  and `risks` assertions are made at the end of this step (not deferred), each with its stated
+  reason, so the suite is green at this boundary.
+Check: unit tests with a tiny synthetic gwas.db; absent and garbage file give notes;
+`GENOSCOPE_USAGE_LOG=off timeout 900 $PY -m unittest discover -s tests` green.
 
 ### Step 4. Pharmacogenomics source
 File: `mcp_server/tools.py` (function-local `from . import pgx`).
@@ -169,10 +186,11 @@ patterns in `tests/test_pharmacogenomics.py`).
 
 ### Step 5. Lenses `highlights` and `actionable`, default flip
 File: `mcp_server/tools.py`.
-- `_LensResult` gets `shortfall_notes: list = field(default_factory=list)`,
-  `unavailable: str | None = None`, `gwas_note: str | None = None`; `_PrsResult` subclass
-  default ordering stays valid (dataclass defaults after non-defaults; `base_rate` also has a
-  default, keep field order consistent). Introduce one helper `_shortfall(notes, shortfall,
+- `_LensResult` gets `shortfall_notes: list = field(default_factory=list)` and
+  `unavailable: str | None = None` (`gwas_note` and the `_PrsResult(..., base_rate=base)`
+  keyword fix already landed in Step 3); `_PrsResult` subclass default ordering stays valid
+  (dataclass defaults after non-defaults; `base_rate` also has a default, keep field order
+  consistent). Introduce one helper `_shortfall(notes, shortfall,
   text)` used at each existing shortfall site (`_withheld_note` appends in
   `_discover_genotype_lenses` and `_discover_prs`, the "no candidates" notes, fun withheld and
   panel-has-no-valid-entries) so those texts are in both `notes` and `shortfall_notes`. The
@@ -218,13 +236,14 @@ File: `mcp_server/tools.py`.
   grading, read unpaged; pgx; bands `discuss_with_clinician` then `lifestyle`, grade then source
   order; no serious hold-back (D16); degrade notes + pgx-gap note + the two shortfall notes;
   `next = ["clinical_variants()"]` always.
-- `_discover`: dispatch the two new lenses; pass `next` into `DiscoverOut`; attach
-  `gwas_note` to `notes` for single lenses. `discover()`: default `lens="highlights"`,
+- `_discover`: dispatch the two new lenses; pass `next` into `DiscoverOut` (the single-lens
+  `gwas_note` attach is already done in Step 3). `discover()`: default `lens="highlights"`,
   `limit: int | None = None` resolved to 8 or 5 then clamped; `_DISCOVER_LENSES` gains the two
   values (error message lists all seven); replace the docstring with the §8 text and measure
   `len(" ".join(d.split())) < 1500` (`test_tool_descriptions_within_budget`).
 - Nothing in `discover` references `clinvar`; no `include_clinical` param (D3).
-Check: new tests in `tests/test_claim_evidence.py` (Step 7).
+Check: new tests in `tests/test_claim_evidence.py` (Step 7);
+`GENOSCOPE_USAGE_LOG=off timeout 900 $PY -m unittest discover -s tests` green.
 
 ### Step 6. `clinical_variants` grade and `genome_summary` hooks
 Files: `mcp_server/clinical.py`, `mcp_server/tools.py`.
@@ -255,9 +274,9 @@ values; tests pinning `basis` text gain prefixes (`test_fun_traits.py:675`,
 `test_other_lenses_do_not_see_the_panel` and `test_description_mentions_fun_and_stays_short`
 per §12 (the `< 1500` limits unchanged); `tests/test_summary_hooks.py` (~925, ~956, ~1036,
 and `test_snpedia_db_absent`) per §11; clinical tests that compare whole serialized findings
-gain `grade`/`basis`. Find the exact set by running the suite after Steps 1, 5, 6 and fixing
+gain `grade`/`basis`. Find the exact set by running `GENOSCOPE_USAGE_LOG=off timeout 900 $PY -m unittest discover -s tests` after Steps 1, 3, 5, 6 and fixing
 only genuine pin-changes; any other failure is a bug to fix in code.
-Expected pin change, not a bug: single-lens SNPedia calls (`surprising`, `good_news`, `risks`)
+Expected pin change, not a bug (made at the end of Step 3, see there): single-lens SNPedia calls (`surprising`, `good_news`, `risks`)
 now carry the §1.3 'mirror not built' note whenever a SNPedia genotype rsID is on the page
 (fixtures default `GWAS_DB` to a nonexistent path), so existing note-list assertions on those
 lenses are updated to include it (or to filter it) with a stated reason. New tests with a
@@ -271,13 +290,14 @@ synthetic mirror cover the present case.
 - `specs/implemented/fun-traits.spec.md` line 47: append the one-line supersession note.
 - `DEPLOY.md`: GWAS Catalog mirror paragraph after line ~99 (ClinVar paragraph), per §13; no
   `fly.toml`/`Dockerfile`/`entrypoint.sh` change.
-- Real build: this worktree has no `data/` (gitignored, absent). Use a scratch directory
+- Real build (D19: `data/` is absent and gitignored here, so nothing needing a real genome,
+  SNPedia, PRS or ClinVar database runs in this worktree; this step needs only network): Use a scratch directory
   outside the tracked tree and write there explicitly:
   `W=/tmp/claude-1000/s/470482332199/scratchpad/gwas-build; mkdir -p $W; $PY build_gwas.py
   --download --workdir $W/dl --out $W/gwas.db` (about 756 MB stream; needs network, never
   bare `python`). Record pairs, rsIDs, release date, release source and which UKB reading was
   used against 38,794/25,946 in the final summary/PR (D18). Never commit the db. After the
-  build re-run the full suite with `GWAS_DB=$W/gwas.db` exported to prove it stays green with a
+  build re-run the full suite as `GWAS_DB=$W/gwas.db GENOSCOPE_USAGE_LOG=off timeout 900 $PY -m unittest discover -s tests` (GWAS_DB exported) to prove it stays green with a
   real mirror reachable (Step 1 item 6 hermeticity: fixtures must override it). If the
   download is impossible (no network), say so in the summary (Rule 11); the synthetic
   `tests/test_gwas_build.py` still covers the script.
@@ -285,18 +305,22 @@ synthetic mirror cover the present case.
   summary/PR that these texts go stale: (a) `mcp_server/prompts.py:136`
   `discover(population='<their superpopulation>')`, (b) the 'rare in their ancestry' wording at
   `mcp_server/app.py:18-19`, (c) the old `surprising (default ...)` docstring text (replaced
-  in `discover()` by Step 5, but any copy elsewhere, e.g. prompts or specs, is S8's).
+  in `discover()` by Step 5, but any copy elsewhere, e.g. prompts or specs, is S8's), (d) the `surprise` prompt at
+  `mcp_server/prompts.py:56-62` ('Call discover() for genotypes that are rare in their
+  ancestry ... mostly from discover()'), which the spec names explicitly and which changes
+  meaning once the default is `highlights`, (e) `skills/genoscope/recipes.md:17`
+  ('`discover()` (lens `surprising`)'), (f) `mcp_server/prompts.py:41` (genome_overview calls
+  `discover()` beside `discover(lens='fun')`, now overlapping).
 
 ## Testing
 
-Commands (from the repo root):
-(`$PY` = the Step 0 venv interpreter.) The two commands CI runs
-(`.github/workflows/tests.yml`):
-- `$PY -m unittest discover -s tests -v`
-- `$PY tests/test_upload.py`
-For fast iteration use `-s tests -p "test_x.py"` (e.g. `$PY -m unittest discover -s tests -p
-"test_claim_evidence.py"`); the dotted `tests.test_x` form is not used because tests import
-`from test_tools ...`.
+Commands (from the repo root; `$PY` per Step 0, D19). The two commands CI runs
+(`.github/workflows/tests.yml`), with the environment this host needs:
+- `GENOSCOPE_USAGE_LOG=off timeout 900 $PY -m unittest discover -s tests -v`
+- `GENOSCOPE_REQUIRE_AUTH=0 timeout 300 $PY tests/test_upload.py`
+For fast iteration use `-s tests -p "test_x.py"` (e.g. `GENOSCOPE_USAGE_LOG=off timeout 300
+$PY -m unittest discover -s tests -p "test_claim_evidence.py"`); the dotted `tests.test_x`
+form is not used because tests import `from test_tools ...`.
 
 New tests, hermetic, tiny synthetic catalogs, reusing the `build_world`/`use` helpers in
 `tests/test_discover.py` (import from there or `test_tools`):
@@ -318,7 +342,9 @@ New tests, hermetic, tiny synthetic catalogs, reusing the `build_world`/`use` he
   (d) the pharmacogene-gap note is present when the pgx source raised and when it returned
   no insight, and sits after the GWAS note and before the held-back note.
   (e) the degraded SNPedia path (grade null: citation tables or tiers unavailable) carries
-  the `paper-type proxy: ` prefix.
+  the `paper-type proxy: ` prefix exactly once: for two insights on the same page `basis ==
+  'paper-type proxy: ' + <degraded text>` (catches in-place mutation of the shared `deg`
+  Evidence, which `startswith` would not).
   (f) a polygenic score whose title or `trait_reported` matches a keyword is `serious`.
   (g) a truncated source (>25 eligible) gives the truncation note and `total_matches` and `k`
   computed over the top 25.
@@ -360,7 +386,9 @@ New tests, hermetic, tiny synthetic catalogs, reusing the `build_world`/`use` he
    (`build_world`/`use`, with `GWAS_DB` pointing at a synthetic mirror): `discover()` returns 8
    mixed items with a held-back note when applicable; `discover(lens='actionable')`;
    `discover(lens='surprising')` shows `associations` on SNPedia items; `clinical_variants()`
-   findings show `grade`/`basis`; `genome_summary()` `next` starts with `discover()`. A live
+   findings show `grade`/`basis`; `genome_summary()` `next` starts with `discover()`. Per D19 any
+   check needing real data is written as a hermetic-fixture step; what genuinely needs it is
+   handed to the orchestrator as a deploy-time check. A live
    check against real databases (env vars `GENOME_DB`, `SNPEDIA_DB`, `PUBMED_DB`, `PRS_DB`,
    `GWAS_DB`) is NOT possible from this checkout: there is no `data/` and no genome, SNPedia or
    PRS database here, and none is assumed elsewhere on the host. Unless the user supplies those
@@ -397,6 +425,6 @@ New tests, hermetic, tiny synthetic catalogs, reusing the `build_world`/`use` he
 
 ## Open questions
 
-None. All judgement calls are settled by D1-D18; implementation choices above (constant kept as
+None. All judgement calls are settled by D1-D20; implementation choices above (constant kept as
 `_FUN_BASIS_PREFIX`, `gwas_note` as a separate `_LensResult` field, sequential sources) have
 objectively sufficient justification.
