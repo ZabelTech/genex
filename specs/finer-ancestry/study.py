@@ -370,6 +370,17 @@ def main():
                       ["BEB", "GIH", "PJL"], ["ITU", "STU"],
                       ["CDX", "KHV"], ["CHB", "CHS"], ["JPT"], ["CEU", "GBR"],
                       ["IBS", "TSI"], ["FIN"], ["CLM", "MXL", "PEL", "PUR"]],
+        # refined14_ea = refined13 with CDX split from KHV. The East Asian block
+        # was identical in all five fold-stability runs, and both score >=94%
+        # when mapped from the 26-pop call -- but both become SINGLETON groups,
+        # and the one singleton measured so far (BEB in refined14) lost 8.2
+        # points under the group-posterior sum. This partition exists to settle
+        # that question under the shipped calling rule.
+        "refined14_ea": [["ACB", "ASW", "ESN", "YRI"], ["GWD"], ["MSL"], ["LWK"],
+                         ["BEB", "GIH", "PJL"], ["ITU", "STU"],
+                         ["CDX"], ["KHV"], ["CHB", "CHS"], ["JPT"],
+                         ["CEU", "GBR"], ["IBS", "TSI"], ["FIN"],
+                         ["CLM", "MXL", "PEL", "PUR"]],
         # refined14 = refined12 with South Asia split three ways (Bengali /
         # north-west / south), the one extra split our confusion supports at
         # >92% per group and that the fold-stability check never breaks.

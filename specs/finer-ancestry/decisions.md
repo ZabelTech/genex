@@ -69,3 +69,44 @@ escalations that change what the owner gets; the orchestrator settles them here.
   stands unless it comes back at or above the 93% per-group floor under the shipped
   rule, and the spec must read the final partition and its table out of `results.json`
   rather than hard-coding either variant.
+- **D14 (spec open question 1). The build location is the owner's to name; the stream
+  does not wait for it.** The pattern is a one-off build on a machine the owner names,
+  seeded onto the Fly volume like `clinvar.db`, because 1000 Genomes phase 3 (release
+  20130502) is frozen and a scheduled 14.4 GiB rebuild buys nothing. Until that build has
+  run the section ships `available: false` with its reason, as D7 already says, so the
+  implementation is not blocked by the answer. The question is with the owner.
+- **D15 (spec open question 3). The archaic section's bound gives, not the global cap.**
+  The finer-ancestry section's mandatory wording (D2) is not negotiable and a change to
+  `max_response_chars` would touch every tool, so `ARCHAIC_SECTION_MAX_CHARS` (lineage
+  D12) comes down by enough that `lineage()`'s worst case with all four sections present
+  stays under the 50,000 default, with a test that asserts exactly that and fails if any
+  section's bound grows. The archaic section already sheds list items with a note, so the
+  cost falls on a rare worst case rather than on ordinary calls. This stream owns that
+  constant change; it merges after the lineage stream.
+- **D16 (spec open question 2). The 0.80 usable-marker floor ships as provisional**, with
+  its caveat saying plainly that it rests on a random-dropout curve and that clustered
+  dropout was never measured. The clustered-dropout experiment is added to the study and
+  run as part of D7's genome-wide build, which re-measures everything anyway; the floor is
+  then set from that measurement. A stricter guess (0.90) is not better evidence, and
+  withholding the feature over a threshold that only matters for poorly covered genomes
+  would be out of proportion.
+- **D17 (spec open question 4). The no-exclusion fallback ships with the long-range-LD
+  effect recorded as `unmeasured`**, in provenance, in the caveats and in
+  `FINER_ANCESTRY_DATA.md`. The measurement is only possible when the Price et al. region
+  table can be obtained, which is exactly the case where the fallback does not apply.
+- **D18 (spec open question 5). Both partitions are measured in the genome-wide build**
+  (`refined13` and the 14-group CDX/KHV variant), and the shipped partition is whichever
+  clears the 93% per-group floor with more groups, decided mechanically by the builder
+  from its own measurements and recorded in provenance. One to two extra hours on a four
+  to six hour build is cheap, and D13 already says the measurement decides rather than
+  anyone's preference.
+- **D19. The between/outside-reference flag withholds the group, except for the Americas
+  group.** Withholding everywhere would leave 65.6% of ASW-like and 39.8% of
+  Americas-group genomes with no answer at all, which D5 and J7 rejected; reporting a
+  group regardless would reproduce the measured harm (a simulated European x West-African
+  F1 called ASW 99 times out of 99). So: when the flag fires, the group, its confidence
+  and the top-three list are withheld and the response says why, in the wording of the
+  research's refusal text; when the withheld group would be the Americas group, it is
+  reported instead with its mandatory admixture sentence and the flag beside it. The
+  nearest mixture is shown in both cases, because it is the honest answer to "then what
+  am I closest to".
