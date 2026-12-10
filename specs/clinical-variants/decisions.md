@@ -106,3 +106,22 @@ The owner can veto any of them later; D7 in particular is a product choice.
   others).
 - **D25. Fixed safety texts are pinned by tests as literals** copied from the spec,
   not compared with the module's own constants.
+- **D26. A condition name that names a sensitive gene is withheld, not the finding.**
+  Six 1-star records and one 2-star record in the real catalog carry a condition name
+  that names a sensitive gene while the record's own gene is something else (for
+  example "BRCA2-related cancer predisposition" on LINC00373 / NALF1 / TMEM132E, and
+  "Cerebral amyloid angiopathy, APP-related" on a legitimate 2-star SPG11 record), so
+  a gate-closed response printed `BRCA2` and `APP` unasked. With the gate closed, any
+  condition name containing a sensitive gene symbol as a whole word is replaced by one
+  fixed phrase saying the condition name is withheld because it names a gene that
+  needs the second opt-in; the finding itself stays visible with its other conditions,
+  its gene and its interpretation. Hiding the whole finding was rejected because it
+  would hide legitimate findings in other genes (SPG11 here, and GPSM2, PMS2 and
+  STK11 for the same phenotype id), and hiding by phenotype id was rejected for the
+  same reason. Records whose conditions name only the phenotype and no symbol (two
+  1-star records with a breast-ovarian-cancer phenotype id on TMEM132E and on no
+  gene) are accepted as 1-star noise: they are below the default star level, and no
+  release-specific exclusion list is pinned in the builder.
+- **D27. Call quality is built only for findings that survive the gate**, and
+  out-of-range `dp`/`gq` values are coerced rather than raising, so no error path can
+  depend on a hidden row.

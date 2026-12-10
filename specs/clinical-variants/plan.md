@@ -543,3 +543,16 @@ Recorded by the implementer. None changes behaviour the spec or decisions requir
 18. **Tests.** The `_oracle` helper is replaced by a hand-written table of 39 cases, plus
     a totality check and a carrier check. Caveat sentences and rule notes are now written
     out as literals in the spec amendments, and the tests pin them (D25).
+
+### Second review (D26, D27)
+
+19. **D26.** A condition name is withheld at the two points where one reaches the output:
+    `findings[].conditions[]` (which also drops `mondo` and `medgen`) and
+    `findings[].inheritance[].condition`. The second path was found by the response-wide
+    scan in the new test, not by reading the code. Withholding can make two inheritance
+    entries equal, so they are deduplicated again. Notes, `next` and the truncation text
+    carry no condition name, so nothing was added there.
+20. **D27.** `_F` holds the raw `dp`/`gq`/`filter`; `_fill_call` builds `CallQuality`
+    after the sensitive gate. `_as_count` reads a non-integer `dp`/`gq` as unknown.
+    Of the two halves, only coercion is observable end to end today, so the
+    "survivors only" half has its own test, which counts `CallQuality` constructions.
