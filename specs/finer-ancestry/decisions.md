@@ -187,3 +187,31 @@ escalations that change what the owner gets; the orchestrator settles them here.
   global `max_response_chars` default stays at 50,000 and D24's per-group publication in
   the response stays. This is recorded as lineage D27 and is the lineage stream's work,
   because it is a change to lineage code; this stream only relies on it.
+- **D29. The spec stops pinning another stream's in-flight code, and the spec stage ends
+  here.** Three review rounds failed for the same structural reason: the spec quoted
+  sizes and constants from the lineage worktree while that worktree was being rewritten
+  by the lineage stream (`ARCHAIC_SECTION_MAX_CHARS` no longer exists there, and the
+  worst-case accounting has moved), so each round corrected facts that changed again
+  before the next. No further spec round. The rule from here: this spec names no constant
+  and no size from code outside its own stream, and every size fact is re-derived at plan
+  time against merged `integration` with the lineage stream already in it. The plan stage
+  therefore starts only after the lineage stream merges. The residual review items below
+  (D30, D31) and the reviewer's smaller points — the `derive()` removal versus the
+  study's leave-one-fold-out block, the `{members}` join format and order, the committed
+  path and default for the long-range-LD region file, the cold-call performance
+  measurement, and what to record when no real genome with a coverage track is available
+  (record it as not measured, never as measured) — are carried into the plan as explicit
+  work items rather than settled by another spec round.
+- **D30. The "not flagged" case carries its own qualifier.** D12 weakened the admixture
+  claim to 54-97% detection, and a response that reports
+  `between_or_outside_reference_groups: false` with no qualifier silently promises the
+  strong version. A placed, unflagged response must say, in user-visible text, that
+  recent mixed ancestry is often but not always detected, with the measured range; a test
+  asserts the sentence is present whenever the flag is false.
+- **D31. The data document's "no numbers yet" state is checked by an explicit marker, not
+  by the absence of digits.** A test that forbids `%` and digits in a region of
+  `FINER_ANCESTRY_DATA.md` becomes a false failure the moment the owner runs the
+  genome-wide build and commits the generated table, which is the intended end state. The
+  file instead carries a machine-checkable provenance line saying whether an accuracy
+  table is present and which build produced it; the test asserts the line and the region
+  agree, in either state.
