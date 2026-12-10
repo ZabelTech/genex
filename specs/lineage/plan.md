@@ -680,7 +680,42 @@ Recorded by the implementer. Each is the smallest adaptation that keeps the spec
     - `x_het_ratio` is now a sampled estimate on large genomes with nothing precomputed, where
       it used to be exact. No new output field was added to say so (the number is documented
       as a heuristic hint and no decision reads it); the spec states exactly when it is exact
-      and when it is sampled. Flagged as the judgement call in this step.
+      and when it is sampled. Flagged as the judgement call in this step. (Decided as D29 and
+      fixed in step 23: the response now carries `x_het_ratio_basis`.)
     - Not changed: `_stored_stats`'s `row_count` staleness check still runs one
-      `count(*) FROM variants` (0.03 s warm, 1.9 s cold at 10 million rows) on genomes that
+      `count(*) FROM variants` (0.03 s warm, 2.0 s cold at 10 million rows) on genomes that
       *do* have stored statistics. It belongs to `genome_summary`'s contract, not this tool's.
+      (Decided as D30 and fixed in step 23.)
+23. **D29 and D30 (the two judgement calls handed back after D28).**
+    - **D29** adds `y_check.x_het_ratio_basis` (`"exact"` / `"sampled"` / null when there is
+      no ratio). "Exact" is only claimed where it is true: the precomputed path, or a bounded
+      path in which no contig reached the cap - so `_gt_counts` now also returns the number of
+      rows it read, which is how the caller knows. The field costs 30 characters of the
+      worst case (30,530 -> 30,560 non-sheddable, 19,440 still free) and is charged in it.
+    - **D30** replaces the staleness check's `count(*) FROM variants` with
+      `tools._row_count_matches`: `meta.total_variants` (free), then `max(rowid)` (one b-tree
+      seek: measured **0.011 s cold** against **2.020 s cold** for the count on the same
+      10-million-row genome, plan `SEARCH variants` against `SCAN variants USING COVERING
+      INDEX idx_rsid`), then a count bounded at `stored + 1` for a table whose ids have gaps.
+      Whole-call effect on the precomputed path, which is what the deployment backfill will
+      create: cold 1.14-1.69 s -> **0.61 s**, warm 0.12-0.17 s -> **0.08-0.10 s**.
+    - **D30's suggested form was measured and not taken.**
+      `count(*) FROM (SELECT 1 FROM variants LIMIT stored + 1)` is bounded by the statistics'
+      own claim, which on a *fresh* genome is the whole table, and it is slower per row than
+      the optimised full count (0.047 s for 2,000,000 rows against 0.029 s for all
+      10,000,000). It is kept as the fallback for gapped tables, where it is genuinely
+      bounded, and the cheap facts decide the common case.
+    - **One narrowing of the contract, named rather than buried**: a stored row count equal to
+      `max(rowid)` is accepted without counting, so statistics stored before a deletion that
+      left the greatest rowid in place are still accepted. An exact row count cannot be
+      bounded on SQLite, so no bounded check can see that state; nothing in this codebase
+      deletes a variant row, and an in-place `UPDATE` was invisible to the full count too.
+      `test_the_one_stale_state_the_bounded_check_cannot_see` states it and also shows that
+      deleting the greatest rowid, adding a row, changing the count either way, a mismatching
+      `meta.total_variants` and a version bump are all still detected.
+    - The SQL guard now runs over both paths (D30's request): the genome with nothing
+      precomputed and a genome carrying real stored statistics, plus a fourth rule (no
+      unbounded `count(*) FROM variants`) and an allowance for `max(rowid)`, which reads one
+      b-tree entry rather than the table.
+    - `_row_count_matches` lives in `tools.py`, so `genome_summary` and `clinical` - the other
+      two callers of `_stored_stats` - get the same bounded check.

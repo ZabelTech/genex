@@ -189,7 +189,8 @@ genotype rows), `low_confidence_rows_used`.
 `PaternalSection` adds: `haplogroup` (tree node name), `label` (exactly
 `"<haplogroup> or one of its sub-branches"`), `path: list[YStep]`, `conflicting_markers:
 list[{marker, haplogroup, position}]`, `conflicting_markers_total: int`, `confidence`, `y_check: {y_detected: bool,
-y_calls, y_calls_min, x_het_ratio}` (`y_detected = y_calls >= y_calls_min`; no raw
+y_calls, y_calls_min, x_het_ratio, x_het_ratio_basis}` (`y_detected = y_calls >=
+y_calls_min`; `x_het_ratio_basis` is `"exact"` or `"sampled"`, D29; no raw
 `SexCheck.inferred` value is emitted anywhere in the section, D8), `stats: {markers_in_bundle,
 derived, ancestral, no_call, assumed_reference, heterozygous_sites_ignored, no_call_rows,
 low_confidence_rows, nonhet_calls_in_mask}`, `support: {result_called, result_assumed,
@@ -586,8 +587,14 @@ queries:
   0.03 either way (sampled 0.027 against exact 0.032 on the synthetic genome), so the sampling
   error is two orders of magnitude from any decision. `x_het_ratio` is reported as it is
   computed: exact when the statistics were precomputed or the contig fits in the sample, a
-  sampled estimate otherwise. It is a heuristic hint, never a label, and no section decision
-  depends on it - the gate is `y_calls`, which stays exact.
+  sampled estimate otherwise, **and `y_check.x_het_ratio_basis` says which** - `"exact"` or
+  `"sampled"`, null when there is no ratio (D29). A figure that changes meaning depending on
+  whether the `genome_summary` backfill has run, with nothing in the response saying so, is
+  the drift this round removes; the field costs 30 characters of the worst case and is charged
+  in it. "Exact" is claimed only when it is true: the precomputed path, or a bounded path in
+  which no contig reached the cap (`_gt_counts` returns the rows it read, so the caller knows).
+  The ratio remains a heuristic hint, never a label, and no section decision depends on it -
+  the gate is `y_calls`, which is exact in every case.
 - `_looks_like_wgs`'s row-count fallback is bounded at `_WGS_MIN_VARIANTS` too
   (`count(*) FROM (SELECT 1 FROM variants LIMIT 2,000,000)`): the predicate only asks whether
   the count reaches the threshold, so the answer is identical and the work stops there. A
@@ -606,12 +613,56 @@ statistics (four consecutive `_lineage()` calls, page cache dropped for the file
 
 Identical `y_calls` (7,290) and the same placement in both. Cold profile after the fix:
 `_sex_inputs_bounded` 0.33 s, `_looks_like_wgs` 0.69 s (only without `meta.total_variants`),
-the Y bundle load 0.21 s. A genome that *does* carry stored statistics instead pays
-`_stored_stats`'s own `row_count` check, one `count(*) FROM variants` (0.03 s warm, 1.9 s cold
-at 10 million rows) - that is `genome_summary`'s staleness guard, not this tool's, and it is
-left where it is. A test traces every SQL statement one whole call issues and fails on a
-`GROUP BY` over `variants`, on any statement that neither restricts by `chrom`/`pos`/`rsid`
-nor bounds with `LIMIT`, and on any `SUM` over rows without a `LIMIT`.
+the Y bundle load 0.21 s.
+
+**The precomputed path is bounded too (D30).** `_stored_stats` validated the stored statistics
+with `count(*) FROM variants`, an index scan over every row, so the *fast* path carried a
+full-table count: the deployment has no stored statistics today, which means the backfill
+would have **introduced** the cost this round removed. `tools._row_count_matches(gn, stored)`
+answers the same question - does `variants` still hold the rows the statistics were computed
+from - from bounded facts, in this order:
+
+1. `meta.total_variants`, the count the uploader writes in the same transaction as the rows:
+   free, and it catches a genome reloaded under the old statistics;
+2. `max(rowid)`, one b-tree seek. Rows are inserted in one sequential pass and nothing in this
+   codebase deletes a variant row, so `max(rowid) == count(*)` on every genome it writes:
+   equal to the stored count means unchanged, below it proves rows are missing whatever the
+   ids look like;
+3. otherwise - ids with gaps, or rows added - a count bounded at `stored + 1`, which decides
+   exactly as the full count did, at a cost bounded by the statistics' own claim.
+
+Measured on the same 10-million-row genome, with real stored statistics present - the state
+the deploy backfill creates - as four consecutive `_lineage()` calls after dropping the page
+cache for the file:
+
+| | first call (cold) | warm |
+|---|---|---|
+| before (full `count(*)`) | 1.14 / 1.69 s | 0.12 / 0.17 / 0.14 s |
+| after (bounded) | **0.61 s** | **0.08 / 0.10 / 0.08 s** |
+
+The statement itself: `count(*) FROM variants` 2.020 s cold / 0.0285 s warm, plan `SCAN
+variants USING COVERING INDEX idx_rsid`; `max(rowid) FROM variants` 0.011 s cold / 0.00002 s
+warm, plan `SEARCH variants`. Both return 9,999,988. Same `y_calls` (7,290), same ratio
+(0.032), same `x_het_ratio_basis` (`exact`) before and after.
+
+**The one narrowing, stated**: a row count equal to the greatest rowid is accepted without
+counting, so statistics stored *before* a deletion that left the greatest rowid in place are
+still accepted. Distinguishing that from a dense, fresh table needs the real count, and the
+real count cannot be had without reading every row - which is the cost being removed; D30's
+suggested form (`count(*) FROM (SELECT 1 FROM variants LIMIT stored + 1)`) closes it but is
+**not** cheaper on a fresh genome, where `stored + 1` is the whole table: measured 0.047 s for
+2,000,000 of 10,000,000 rows against 0.029 s for the optimised full `count(*)`, so it is
+slower per row, not faster. Deleting a row *including* the greatest rowid is still detected,
+as is any added row, any changed count, and any version mismatch; an in-place `UPDATE` of a
+row was invisible to the full count too. A test is named for the narrowing so it is read
+rather than discovered.
+
+A test traces every SQL statement one whole call issues and fails on a
+`GROUP BY` over `variants`, on an unbounded `count(*) FROM variants`, on any statement that
+neither restricts by `chrom`/`pos`/`rsid` nor bounds with `LIMIT`, and on any `SUM` over rows
+without a `LIMIT`; `max(rowid)` is allowed by name, because it reads one b-tree entry rather
+than the table. Since D30 that trace runs over **both** paths: a genome with nothing
+precomputed and one carrying real stored statistics, the path the backfill will create.
 
 The section is unavailable (D8: a property of the data, never of the person), after the
 precedence in "Result model" (a missing/invalid bundle outranks these two), with:
@@ -629,7 +680,8 @@ precedence in "Result model" (a missing/invalid bundle outranks these two), with
 The reason, caveats and notes of the whole paternal section, and the entire serialized
 section, **never** contain the words male, female, man, woman, sex or gender (case
 insensitive, as whole words). `y_check` carries
-`y_detected`, `y_calls`, `y_calls_min` and `x_het_ratio` only; the raw `SexCheck.inferred`
+`y_detected`, `y_calls`, `y_calls_min`, `x_het_ratio` and `x_het_ratio_basis` only; the
+raw `SexCheck.inferred`
 is not emitted. A test serialises the whole paternal section (every key and value, for the
 no-Y, too-few and available cases) and asserts the forbidden words are absent.
 
@@ -1393,8 +1445,15 @@ Review round two (D15-D27), the values and readings chosen where a decision left
   column no index covers - so the choice is between a sampled share and no ratio; the sample
   keeps the field informative and is exact for every upload small enough to fit in it.
   `x_het_ratio` therefore changes from exact to estimated on large genomes with nothing
-  precomputed, and no new output field was added to mark that: the number is already
-  documented as an unvalidated heuristic hint, and no decision in the tool reads it.
+  precomputed. That was escalated rather than decided here, and D29 settled it: the response
+  now carries `x_het_ratio_basis`.
+- D30: the staleness check keeps the full count's verdict for every state these statistics can
+  reach except one, and buys that with `max(rowid)` plus the uploader's own recorded count
+  instead of reading 85 million rows on the path that exists to be fast. The alternative
+  readings were measured, not weighed by taste: the suggested bounded count is slower per row
+  than the optimised `count(*)` and bounded only by the statistics' own claim, so on a fresh
+  genome it saves nothing; an exact count cannot be bounded on SQLite at all. The narrowing is
+  named in the spec and in a test rather than left to be found.
 
 ## Open questions
 

@@ -1597,7 +1597,8 @@ class PaternalTests(_Base):
         with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as gn:
             gn.row_factory = sqlite3.Row
             _, sx_full, _, _ = L._fold_stats(tools._variant_stats(gn))
-            sx_cheap = L._sex_inputs_bounded(gn)
+            sx_cheap, sampled = L._sex_inputs_bounded(gn)
+            self.assertFalse(sampled)          # this fixture fits in the sample: exact
             for k, v in sx_full.items():          # every input the sex check reads
                 self.assertEqual(sx_cheap[k], v, k)
             self.assertEqual(L._sex_check(sx_cheap, None), L._sex_check(sx_full, None))
@@ -1630,6 +1631,151 @@ class PaternalTests(_Base):
             p = self.tool().paternal          # the same db, meta and all
         self.assertEqual(p.y_check.y_calls, 1006)
 
+    def test_the_het_ratio_says_whether_it_is_exact_or_sampled(self):
+        """Why: D29 - the ratio became sampled on a large genome with nothing precomputed,
+        and exact again once a backfill stores the statistics. A number in the response that
+        changes meaning depending on whether a job has run, with nothing in the response
+        saying which it is, is the drift this round exists to remove. `y_calls`, the gate,
+        is exact in every case."""
+        small = self.paternal(self.MALE + _filler() + self.SEX_ROWS)
+        self.assertEqual(small.y_check.x_het_ratio_basis, "exact")   # read whole
+        self.assertIsNotNone(small.y_check.x_het_ratio)
+        wide = [("X", 3_000_000 + i, "A", "G", "0/1" if i % 3 else "1/1")
+                for i in range(L.SEX_SAMPLE_ROWS + 500)]
+        big = self.paternal(self.MALE + _filler() + self.SEX_ROWS + wide, name="wide2.db")
+        self.assertEqual(big.y_check.x_het_ratio_basis, "sampled")   # the cap was reached
+        self.assertIsNotNone(big.y_check.x_het_ratio)
+        self.assertEqual(big.y_check.y_calls, small.y_check.y_calls)  # the gate is exact
+        # no ratio at all (no X rows) -> no claim about one
+        none = self.paternal(self.MALE + _filler(), name="nox.db")
+        self.assertIsNone(none.y_check.x_het_ratio)
+        self.assertIsNone(none.y_check.x_het_ratio_basis)
+
+    def test_stored_statistics_report_an_exact_ratio(self):
+        """Why: D29 - the precomputed path counts every row, so its ratio is exact and must
+        say so; this is the difference the field exists to make visible."""
+        self.genome(self.MALE + _filler() + self.SEX_ROWS)
+        self._store_stats(os.environ["GENOME_DB"])
+        p = self.tool().paternal
+        self.assertEqual(p.y_check.x_het_ratio_basis, "exact")
+
+    def _store_stats(self, path, bump_rows=0):
+        """Write a genuine `genome_summary_stats` value for this genome, as
+        `build_genome_summary.py` does."""
+        with sqlite3.connect(path) as w:
+            w.row_factory = sqlite3.Row
+            stats = tools._variant_stats(w)
+            stats["row_count"] = w.execute(
+                "SELECT count(*) FROM variants").fetchone()[0] + bump_rows
+            w.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+            w.execute("INSERT OR REPLACE INTO meta VALUES ('genome_summary_stats', ?)",
+                      (json.dumps(stats),))
+        return stats
+
+    def test_stored_statistics_are_validated_without_counting_the_table(self):
+        """Why: D30 - the staleness check was `count(*) FROM variants`, an index scan over
+        every row (2.02 s cold at 10 million rows, against 0.011 s for one `max(rowid)`
+        seek) sitting on the path taken *because* the
+        statistics were precomputed: backfilling them would have introduced the cost D28
+        removed. The bounded check must keep the contract - stale statistics are still
+        detected and ignored - which is what this pins."""
+        path = self.genome(self.MALE + _filler() + self.SEX_ROWS)
+        stats = self._store_stats(path)
+        raw = json.dumps(stats)
+        with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as gn:
+            gn.row_factory = sqlite3.Row
+            seen = []
+            gn.set_trace_callback(seen.append)
+            self.assertIsNotNone(tools._stored_stats(gn, raw))        # fresh: accepted
+            self.assertFalse([s for s in seen if "count(*) from variants" in
+                              " ".join(s.split()).lower()], seen)
+            # a wrong row count is still stale, in both directions
+            self.assertIsNone(tools._stored_stats(gn, json.dumps(
+                dict(stats, row_count=stats["row_count"] + 1))))
+            self.assertIsNone(tools._stored_stats(gn, json.dumps(
+                dict(stats, row_count=stats["row_count"] - 1))))
+            self.assertIsNone(tools._stored_stats(gn, json.dumps(
+                dict(stats, row_count=None))))
+            self.assertIsNone(tools._stored_stats(gn, json.dumps(
+                dict(stats, stats_version=tools.STATS_VERSION + 1))))
+        # a row appended after the statistics were stored: detected
+        with sqlite3.connect(path) as w:
+            w.execute("INSERT INTO variants(chrom,pos,ref,alt,gt) VALUES ('1',99,'A','G','0/1')")
+        with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as gn:
+            gn.row_factory = sqlite3.Row
+            self.assertIsNone(tools._stored_stats(gn, raw))
+            # and the statistics for the new state are accepted again
+            self.assertIsNotNone(tools._stored_stats(gn, json.dumps(
+                dict(stats, row_count=stats["row_count"] + 1))))
+
+    def test_the_recorded_upload_count_is_the_free_witness(self):
+        """Why: D30 - `meta.total_variants` is written by the uploader in the same
+        transaction as the rows, so it is the one row count available at no cost at all.
+        Statistics whose own count disagrees with it describe a different table and are
+        stale, and that is decided before any query touches `variants`."""
+        path = self.genome(self.MALE + _filler() + self.SEX_ROWS)
+        stats = self._store_stats(path)
+        with closing(sqlite3.connect(path)) as w:
+            w.execute("INSERT OR REPLACE INTO meta VALUES ('total_variants', ?)",
+                      (str(stats["row_count"] + 5),))
+            w.commit()
+        with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as gn:
+            gn.row_factory = sqlite3.Row
+            seen = []
+            gn.set_trace_callback(seen.append)
+            self.assertFalse(tools._row_count_matches(gn, stats["row_count"]))
+            self.assertFalse([s for s in seen if "from variants" in s.lower()], seen)
+        with closing(sqlite3.connect(path)) as w:            # agreeing again: accepted
+            w.execute("INSERT OR REPLACE INTO meta VALUES ('total_variants', ?)",
+                      (str(stats["row_count"]),))
+            w.commit()
+        with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as gn:
+            gn.row_factory = sqlite3.Row
+            self.assertTrue(tools._row_count_matches(gn, stats["row_count"]))
+
+    def test_statistics_for_a_table_with_gaps_in_its_ids_are_still_checked(self):
+        """Why: D30 - `max(rowid)` decides the dense table every upload produces, but it is
+        not the answer on a table whose ids have gaps: there the bounded count decides, and
+        it must decide exactly as the full count did, accepting the true size and rejecting
+        every other."""
+        path = self.genome(self.MALE + _filler() + self.SEX_ROWS)
+        with sqlite3.connect(path) as w:
+            w.execute("DELETE FROM variants WHERE rowid IN (2, 4, 6)")
+            n = w.execute("SELECT count(*) FROM variants").fetchone()[0]
+            m = w.execute("SELECT max(rowid) FROM variants").fetchone()[0]
+        self.assertNotEqual(n, m)                       # gaps: the cheap fact cannot decide
+        with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as gn:
+            gn.row_factory = sqlite3.Row
+            self.assertTrue(tools._row_count_matches(gn, n))
+            self.assertFalse(tools._row_count_matches(gn, n + 1))
+            self.assertFalse(tools._row_count_matches(gn, n - 1))
+            self.assertFalse(tools._row_count_matches(gn, 0))
+
+    def test_the_one_stale_state_the_bounded_check_cannot_see(self):
+        """Why: D30 asks for the contract kept, and this is the single place it is narrowed,
+        written down rather than left for someone to discover. A row count equal to the
+        greatest rowid is accepted without counting, so statistics stored *before* a deletion
+        that left the greatest rowid in place are still accepted. Telling that state from a
+        dense, fresh table needs the real count, and the real count cannot be had without
+        scanning every row - which is the cost D30 exists to remove. Nothing in this codebase
+        deletes a variant row, and an in-place UPDATE of one was invisible to the full count
+        too. If that ever changes, this test is the one to read: deleting a row **including**
+        the greatest rowid is still detected, as the second half shows."""
+        path = self.genome(self.MALE + _filler() + self.SEX_ROWS)
+        with closing(sqlite3.connect(path)) as w:
+            before = w.execute("SELECT count(*) FROM variants").fetchone()[0]
+            w.execute("DELETE FROM variants WHERE rowid = 3")      # not the greatest
+            w.commit()
+        with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as gn:
+            gn.row_factory = sqlite3.Row
+            self.assertTrue(tools._row_count_matches(gn, before))   # the accepted narrowing
+        with closing(sqlite3.connect(path)) as w:
+            w.execute("DELETE FROM variants WHERE rowid = (SELECT max(rowid) FROM variants)")
+            w.commit()
+        with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as gn:
+            gn.row_factory = sqlite3.Row
+            self.assertFalse(tools._row_count_matches(gn, before))  # still detected
+
     def test_sex_check_genotype_reads_are_bounded_per_contig(self):
         """Why: D28 - "bounded" has to mean bounded: the genotype column is not in any index,
         so every row the sample takes is a row read. The sample is capped per contig, which
@@ -1640,12 +1786,13 @@ class PaternalTests(_Base):
         path = self.genome(rows + self.MALE + _filler(), name="wide.db")
         with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as gn:
             gn.row_factory = sqlite3.Row
-            het, homalt, hap = L._gt_counts(gn, L._X_CHROMS, "X")
-            self.assertEqual(het + homalt + hap, L.SEX_SAMPLE_ROWS)   # capped, not 20,500
-            exact = L._gt_counts(gn, L._X_CHROMS, "X", limit=10 ** 9)
-            self.assertEqual(sum(exact), L.SEX_SAMPLE_ROWS + 500)
+            n, het, homalt, hap = L._gt_counts(gn, L._X_CHROMS, "X")
+            self.assertEqual(n, L.SEX_SAMPLE_ROWS)          # capped, not 5,500
+            self.assertEqual(het + homalt + hap, n)
+            whole = L._gt_counts(gn, L._X_CHROMS, "X", limit=10 ** 9)
+            self.assertEqual(whole[0], L.SEX_SAMPLE_ROWS + 500)
             # the share is what the ratio needs, and the sample keeps it
-            self.assertAlmostEqual(het / L.SEX_SAMPLE_ROWS, exact[0] / sum(exact), places=2)
+            self.assertAlmostEqual(het / n, whole[1] / whole[0], places=2)
             self.assertEqual(L._contig_rows(gn, L._X_CHROMS),      # counts stay exact
                              L.SEX_SAMPLE_ROWS + 500)
 
@@ -2335,7 +2482,7 @@ class ToolTests(_Base):
             "sub-branches", path=[step] * steps, conflicting_markers=[cm] * 50,
             conflicting_markers_total=99999, confidence="moderate",
             y_check=L.YCheck(y_detected=True, y_calls=9999999, y_calls_min=1000,
-                             x_het_ratio=0.123),
+                             x_het_ratio=0.123, x_het_ratio_basis="sampled"),
             stats=L.YStats(**{k: 99999 for k in L.YStats.model_fields}),
             support=L.YSupport(**{k: 99999 for k in L.YSupport.model_fields}),
             tree="YFull YTree 14.06.0", caveats=self._paternal_caveats())
@@ -2439,20 +2586,19 @@ class ToolTests(_Base):
         self.assertTrue(payload["error"])
         self.assertEqual(payload["error_type"], "response_too_large")
 
-    # SQL on `variants` that no `lineage()` call may issue (D28). Three rules, each one a
-    # shape the 14.6-second statement had: no GROUP BY (the aggregate's own shape); every
-    # statement restricted by chrom, pos or rsid, or bounded by LIMIT; and any SUM over
-    # rows - which has to read a column no index covers - bounded by LIMIT. An indexed
-    # count on one contig stays allowed: that is the cheap answer D28 asks for.
+    # SQL on `variants` that no `lineage()` call may issue (D28). Four rules, each one a
+    # shape a statement that cost seconds had: no GROUP BY (the aggregate's own shape);
+    # every statement restricted by chrom, pos or rsid, or bounded by LIMIT; any SUM over
+    # rows - which has to read a column no index covers - bounded by LIMIT; and no
+    # unbounded `count(*)` (D30's staleness check). An indexed count on one contig stays
+    # allowed, and so does `max(rowid)`, which reads one b-tree entry, not the table.
     NO_GROUP_BY = re.compile(r"\bgroup\s+by\b")
+    NO_FULL_COUNT = re.compile(r"\bcount\s*\(\s*\*\s*\)\s+from\s+variants\b(?!.*\bwhere\b)")
+    O1_SHAPES = (re.compile(r"\bmax\s*\(\s*rowid\s*\)"),)
 
-    def test_no_statement_in_a_call_aggregates_the_whole_variants_table(self):
-        """Why: D28 - a single full-table aggregate (`_variant_stats`, for the chrX/chrY
-        signal) was 14.6 s of a 17.4 s call on the real genome, and nothing in the result
-        said so: the cost is invisible until someone profiles it. This traces every SQL
-        statement a whole call issues and fails if any of them scans the table to the end,
-        so the cheap path cannot be undone by a later change somewhere else on it."""
-        self.genome(PaternalTests.MALE + _filler() + PaternalTests.SEX_ROWS)
+    def _trace_a_call(self):
+        """Every SQL statement one whole `lineage()` call issues, from the genome
+        connection the tool opens itself."""
         seen = []
         real = config.connect_ro
 
@@ -2464,16 +2610,43 @@ class ToolTests(_Base):
             out = run(L.lineage())
         self.assertNotIsInstance(out, ErrorOut)
         self.assertTrue(seen)
-        hits = [s for s in seen if "from variants" in " ".join(s.split()).lower()]
+        return [" ".join(s.split()).lower() for s in seen
+                if "from variants" in " ".join(s.split()).lower()]
+
+    def _assert_bounded(self, hits):
         self.assertTrue(hits)
-        for s in hits:
-            one = " ".join(s.split()).lower()
+        for one in hits:
             if self.NO_GROUP_BY.search(one):
                 self.fail(f"grouped scan of variants: {one[:160]}")
+            if self.NO_FULL_COUNT.search(one):
+                self.fail(f"unbounded count over variants: {one[:160]}")
+            if any(p.search(one) for p in self.O1_SHAPES):
+                continue
             self.assertTrue(" limit " in one or "chrom" in one or "rsid" in one
                             or " pos " in one, one[:160])
             if "sum(" in one:
                 self.assertIn(" limit ", one, f"unbounded SUM over variants: {one[:160]}")
+
+    def test_no_statement_in_a_call_aggregates_the_whole_variants_table(self):
+        """Why: D28 - a single full-table aggregate (`_variant_stats`, for the chrX/chrY
+        signal) was 14.6 s of a 17.4 s call on the real genome, and nothing in the result
+        said so: the cost is invisible until someone profiles it. This traces every SQL
+        statement a whole call issues and fails if any of them scans the table to the end,
+        so the cheap path cannot be undone by a later change somewhere else on it."""
+        self.genome(PaternalTests.MALE + _filler() + PaternalTests.SEX_ROWS)
+        self._assert_bounded(self._trace_a_call())
+
+    def test_the_precomputed_path_is_traced_too(self):
+        """Why: D30 - the guard above only ever saw a genome with nothing precomputed, so the
+        path taken once `genome_summary` has stored its statistics - the path the deployment
+        backfill will create - was untraced, which is exactly where a full-table count sat
+        unnoticed. Same rules, on a genome that carries real stored statistics."""
+        self.genome(PaternalTests.MALE + _filler() + PaternalTests.SEX_ROWS)
+        PaternalTests._store_stats(self, os.environ["GENOME_DB"])
+        hits = self._trace_a_call()
+        self._assert_bounded(hits)
+        self.assertTrue([h for h in hits if "max(rowid)" in h],   # the bounded check ran
+                        "the stored statistics were not validated on this path")
 
     def test_the_whole_genome_flag_is_computed_once_for_all_sections(self):
         """Why: D28 - the flag is read by the maternal, paternal and archaic sections; it
