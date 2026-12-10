@@ -159,6 +159,11 @@ class YCheck(BaseModel):
     y_calls: int
     y_calls_min: int
     x_het_ratio: float | None = None
+    x_het_ratio_basis: str | None = Field(
+        None, description="how x_het_ratio was obtained: 'exact' (every row counted, from "
+                          "precomputed statistics or a genome small enough to read whole) "
+                          "or 'sampled' (bounded rows per contig). y_calls is exact either "
+                          "way, and it alone is the gate.")
 
 
 class YStats(BaseModel):
@@ -877,33 +882,40 @@ def _contig_rows(gn, chroms, key=None):
 
 
 def _gt_counts(gn, chroms, key=None, limit=SEX_SAMPLE_ROWS):
-    """(het, hom-alt, haploid) over at most `limit` rows of one contig. Exact whenever the
-    contig holds no more than `limit` rows, which covers every genotyping array and every
-    test fixture; above that it is a sample, which is all the sex check needs because it
-    uses these counts as a *share* (D28)."""
-    r = gn.execute(f"SELECT SUM(gt IN {_HET}), SUM(gt IN ('1/1','1|1')), SUM({_HAP}) FROM "
+    """(rows read, het, hom-alt, haploid) over at most `limit` rows of one contig. Exact
+    whenever the contig holds no more than `limit` rows, which covers every genotyping array
+    and every test fixture; above that it is a sample, which is all the sex check needs
+    because it uses these counts as a *share* (D28). `rows read == limit` is how the caller
+    knows the cap was reached, and so whether to call the result sampled (D29)."""
+    r = gn.execute(f"SELECT count(*), SUM(gt IN {_HET}), SUM(gt IN ('1/1','1|1')), "
+                   f"SUM({_HAP}) FROM "
                    "(SELECT gt FROM variants WHERE chrom IN (?,?)"
                    + (_nonpar_sql(key) if key else "") + " LIMIT ?)",
                    (*chroms, limit)).fetchone()
     return tuple(int(x or 0) for x in r)
 
 
-def _sex_inputs_bounded(gn):
+def _sex_inputs_bounded(gn) -> tuple[dict, bool]:
     """D28: the sex check's inputs without `_variant_stats`, whose one grouped scan over
     every row cost 14.6 s of a 17.4 s `lineage()` call on a real 85-million-row genome -
     to decide whether a genome has a Y and how heterozygous its X is. Both chrY and chrX
     row counts are exact (an indexed count on two contigs); the genotype shares come from
     a bounded sample per contig. The autosomal share is the denominator of a ratio whose
-    decision thresholds are 0.4 and 0.7, so it does not need 82 million rows to be read."""
-    x_het, x_homalt, x_hap = _gt_counts(gn, _X_CHROMS, "X")
+    decision thresholds are 0.4 and 0.7, so it does not need 82 million rows to be read.
+    Returns the inputs and whether any contig reached the cap, so the ratio built from them
+    can say which it is (D29)."""
+    n, x_het, x_homalt, x_hap = _gt_counts(gn, _X_CHROMS, "X")
+    capped = n >= SEX_SAMPLE_ROWS
     a_het = a_homalt = 0
     for c in range(1, 23):
-        het, homalt, _ = _gt_counts(gn, (str(c), f"chr{c}"))
+        n, het, homalt, _ = _gt_counts(gn, (str(c), f"chr{c}"))
+        capped = capped or n >= SEX_SAMPLE_ROWS
         a_het += het
         a_homalt += homalt
     return {"x_rows": _contig_rows(gn, _X_CHROMS), "x_n": _contig_rows(gn, _X_CHROMS, "X"),
             "x_het": x_het, "x_homalt": x_homalt, "x_hap": x_hap,
-            "y_calls": _contig_rows(gn, _Y_CHROMS, "Y"), "a_het": a_het, "a_homalt": a_homalt}
+            "y_calls": _contig_rows(gn, _Y_CHROMS, "Y"), "a_het": a_het,
+            "a_homalt": a_homalt}, capped
 
 
 def _y_check(gn) -> YCheck:
@@ -911,11 +923,14 @@ def _y_check(gn) -> YCheck:
     stats = _stored_stats(gn, meta.get("genome_summary_stats"))
     if stats is not None:                      # precomputed: exact, and already paid for
         _, sx, _, _ = _fold_stats(stats)
+        sampled = False
     else:                                      # D28: never the full-table aggregate
-        sx = _sex_inputs_bounded(gn)
+        sx, sampled = _sex_inputs_bounded(gn)
     chk = _sex_check(sx, None)
     return YCheck(y_detected=chk.y_calls >= Y_CALLS_MALE_MIN, y_calls=chk.y_calls,
-                  y_calls_min=Y_CALLS_MALE_MIN, x_het_ratio=chk.x_het_ratio)
+                  y_calls_min=Y_CALLS_MALE_MIN, x_het_ratio=chk.x_het_ratio,
+                  x_het_ratio_basis=None if chk.x_het_ratio is None       # D29
+                  else ("sampled" if sampled else "exact"))
 
 
 def _y_rows_by_pos(gn, mask):

@@ -2545,9 +2545,47 @@ def _meta_values(gn) -> dict:
         f"SELECT key,value FROM meta WHERE key IN ({','.join('?' * len(keys))})", keys)}
 
 
+def _row_count_matches(gn, stored) -> bool:
+    """Does `variants` still hold the `stored` rows the statistics were computed from?
+    (D30) `count(*) FROM variants` answers it by scanning an index over every row - 2.02 s
+    cold at 10 million rows against 0.011 s for the `max(rowid)` seek below, and seconds
+    more at 85 million - and this is the path taken *because*
+    the statistics are precomputed, so the cost would be paid exactly where it was meant to
+    be saved. Three bounded facts decide it instead:
+
+    - `meta.total_variants`, the row count the uploader wrote with the rows themselves:
+      free, and it catches a reload that rewrote the table;
+    - `max(rowid)`, one b-tree seek: rows are inserted in one sequential pass and nothing
+      in this codebase deletes a variant row, so `max(rowid) == count` on every genome it
+      writes. Below `stored` it proves rows are missing whatever the ids look like;
+    - for anything else (ids with gaps, or rows added), a count bounded at `stored + 1`,
+      which decides exactly as the full count did at a cost bounded by the stats' own claim.
+
+    The contract is kept for every change these statistics can see: a different row count,
+    a reloaded genome, a truncated table. The one case the full count caught and this does
+    not is a hand-made deletion that leaves the greatest rowid in place (ids with gaps are
+    otherwise counted); an in-place UPDATE of a row was invisible to the full count too."""
+    if not isinstance(stored, int) or stored < 0:
+        return False
+    if _has_table(gn, "meta"):
+        r = gn.execute("SELECT value FROM meta WHERE key='total_variants'").fetchone()
+        if r is not None and re.fullmatch(r"[0-9]+", str(r[0]).strip()):
+            if int(str(r[0]).strip()) != stored:
+                return False
+    m = gn.execute("SELECT max(rowid) FROM variants").fetchone()[0]
+    if m == stored:                 # the dense table every upload produces
+        return True
+    if m is None:                   # no rows at all
+        return stored == 0
+    if m < stored:                  # fewer rows than the statistics claim
+        return False
+    return gn.execute("SELECT count(*) FROM (SELECT 1 FROM variants LIMIT ?)",
+                      (stored + 1,)).fetchone()[0] == stored
+
+
 def _stored_stats(gn, raw):
-    """The stored stats dict when it parses, carries this STATS_VERSION and its
-    row_count equals count(*); else None."""
+    """The stored stats dict when it parses, carries this STATS_VERSION and still describes
+    a table of the same size (`_row_count_matches`, bounded - D30); else None."""
     if not raw:
         return None
     try:
@@ -2556,7 +2594,7 @@ def _stored_stats(gn, raw):
         return None
     if not isinstance(st, dict) or st.get("stats_version") != STATS_VERSION:
         return None
-    if st.get("row_count") != gn.execute("SELECT count(*) FROM variants").fetchone()[0]:
+    if not _row_count_matches(gn, st.get("row_count")):
         return None
     current = None            # frequencies built (or rebuilt) after the stats were stored
     if _has_table(gn, "meta"):

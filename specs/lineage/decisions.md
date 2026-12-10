@@ -161,3 +161,34 @@ Taken by the orchestrator on the research's judgement calls (research.md §9).
   a cheap count or a sampled estimate settles. Compute it once per call and share it
   between the sections rather than per section. Target: `lineage()` well under 2 s on a
   genome with no precomputed statistics; report the measured warm and cold times.
+- **D29. A number that switched from exact to estimated says so.** The X-heterozygosity
+  ratio is now sampled rather than exact on a large genome with nothing precomputed, and
+  it is in the response. A figure that silently changes meaning depending on whether a
+  backfill has run is the kind of quiet drift this whole round exists to remove, even for
+  a heuristic hint no decision reads. Mark it in the output -- one field or a suffix on
+  the existing one -- stating whether it is exact or sampled, and say in the spec that
+  the gate itself (`y_calls`) stays exact either way.
+- **D30. The staleness check on the precomputed path is bounded too.** Validating stored
+  statistics with `count(*) FROM variants` means the fast path carries a full-table count:
+  about 0.25 s warm extrapolated to 85 million rows, 1.89 s cold at 10 million, and the
+  deployment has no stored statistics today, so the deploy backfill would *introduce*
+  this cost rather than remove it. Answer the same question without the scan -- whether
+  the table still has the size the statistics were computed from -- for instance by
+  counting only past the stored total (`SELECT count(*) FROM (SELECT 1 FROM variants
+  LIMIT <stored> + 1)`), which distinguishes "unchanged" from "changed" at bounded cost.
+  Keep the contract: stale statistics must still be detected and ignored. Extend the SQL
+  guard test to a fixture that *does* carry stored statistics, so this path is traced too;
+  today it is not, which is why the regression could hide there.
+- **D31. The D30 narrowing is accepted.** A stored row count equal to `max(rowid)` is
+  taken as unchanged without counting, so statistics stored before a deletion that left
+  the greatest rowid in place would still be accepted. That state is undetectable by any
+  bounded check, and the implementer established that it cannot arise here: only
+  `webapp.py` inserts variant rows, in sequential batches with `meta.total_variants`
+  written in the same transaction, and no production code deletes a variant row. The
+  full count it replaces could not see an in-place update either, so the contract was
+  never airtight. Everything that can actually happen is still caught -- a row added, a
+  row deleted including the greatest rowid, a count wrong either way, a null count, a
+  `stats_version` bump, and a `meta.total_variants` that disagrees. The named test
+  `test_the_one_stale_state_the_bounded_check_cannot_see` keeps it readable rather than
+  rediscoverable, and the one-line revert is recorded if a future writer ever deletes
+  rows.
