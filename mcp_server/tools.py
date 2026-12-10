@@ -1779,13 +1779,15 @@ async def polygenic_scores(topics: list[str] | str | None = None,
 # ─── discover (insight-discover spec) ────────────────────────────────────────
 # Deterministic code ranks and words everything; the model only narrates. Every string
 # (title, why, basis, notes, caveats, next) is built from the spec templates.
+import logging
+_panel_log = logging.getLogger('genoscope.panel')
 _DP_MIN = 10   # low-confidence call thresholds (genotype-confidence backlog spec reuses
 _GQ_MIN = 20   # these names and `_low_confidence`)
 _DISCOVER_RARE_FREQ = 0.05
 _DISCOVER_MIN_MAGNITUDE = 1.0
 _DISCOVER_TAIL_PERCENT = 5.0
 _DISCOVER_LIMIT_MAX = 25
-_DISCOVER_LENSES = ("surprising", "good_news", "risks", "polygenic_extremes")
+_DISCOVER_LENSES = ("surprising", "good_news", "risks", "polygenic_extremes", "fun")
 _GRADE_ORDER = {"A": 0, "B": 1, "C": 2, "D": 3}   # ascending = best first; null -> 4
 _GRADE_NULL = 4
 _TIER_LABEL = {4: "a meta-analysis, systematic review or guideline",
@@ -2315,6 +2317,456 @@ def _discover_prs(pop, min_evidence, limit, offset) -> _PrsResult:
     return _PrsResult(insights, total, len(withheld), notes, base)
 
 
+# ─── fun lens: curated traits panel (fun-traits spec) ────────────────────────
+_PANEL_PATH = os.path.join(os.path.dirname(__file__), "traits_panel.json")
+_PANEL_CACHE = None             # the cached _Panel; tests reset it
+_REF_MISMATCH_LOGGED = set()    # trait ids already logged for ref_mismatch (per process)
+_WGS_MIN_VARIANTS = 2_000_000   # "looks like a whole genome": total variant rows at least this
+_ASSUMED_REF_MIN_FREQ = 0.02    # below this (ref;ref) frequency a missing row is not read as reference
+_FUN_CATEGORIES = ("taste_food", "senses", "sleep", "sport", "appearance", "metabolism",
+                   "immunity")
+_FUN_POPS = ("AFR", "AMR", "EAS", "EUR", "SAS")
+_FUN_CLASSES = ("hom_ref", "het", "hom_alt")
+_FUN_TRAIT_KEYS = {"id", "title", "category", "gene", "snp", "outcomes", "self_check",
+                   "evidence", "populations", "caveats", "curator_note"}
+_FUN_REQUIRED_KEYS = ("id", "title", "category", "snp", "outcomes", "self_check",
+                      "evidence", "populations", "caveats")
+_FUN_SNP_KEYS = ("rsid", "chrom", "pos", "ref", "alt", "strand")
+_FUN_EVIDENCE_KEYS = ("grade", "basis", "pmids")
+_FUN_OUTCOME_KEYS = ("label", "sentence")
+_FUN_ID = re.compile(r"[a-z][a-z0-9_]{2,40}")
+_FUN_RSID = re.compile(r"rs[0-9]+")
+_FUN_CHROMS = {str(i) for i in range(1, 23)}
+_FUN_UNDETERMINED_ORDER = ("no_call", "unexpected_allele", "ref_mismatch",
+                           "conflicting_rows", "no_coverage", "not_wgs",
+                           "implausible_reference")
+_FUN_CATEGORY_PHRASE = {"taste_food": "taste and food", "senses": "senses",
+                        "sleep": "sleep", "sport": "sport", "appearance": "appearance",
+                        "metabolism": "metabolism", "immunity": "immunity"}
+_FUN_BASIS_PREFIX = ("curated panel entry, claim-level grade (not the paper-type proxy "
+                     "the other lenses use): ")
+_PLACEHOLDER_ALTS = {".", "<NON_REF>", "<*>"}
+
+
+@dataclass
+class _Panel:
+    traits: list      # validated trait dicts in file order, each with `file_index`
+    skipped: list     # [(id_or_#index, reason)]
+    fatal: str | None
+
+
+def _nonblank(s, maxlen=None) -> bool:
+    """String rule: non-empty after strip, length measured on the stripped string."""
+    return (isinstance(s, str) and bool(s.strip())
+            and (maxlen is None or len(s.strip()) <= maxlen))
+
+
+def _validate_trait(entry, file_index):
+    """-> (trait dict | None, reason | None); reason is the first failing rule."""
+    if not isinstance(entry, dict):
+        return None, "not_object"
+    nested = [(entry.get("snp"), _FUN_SNP_KEYS), (entry.get("evidence"), _FUN_EVIDENCE_KEYS)]
+    outs = entry.get("outcomes")
+    if isinstance(outs, dict):
+        nested.append((outs, _FUN_CLASSES))
+        nested += [(o, _FUN_OUTCOME_KEYS) for o in outs.values()]
+    if (set(entry) - _FUN_TRAIT_KEYS
+            or any(isinstance(o, dict) and set(o) - set(keys) for o, keys in nested)):
+        return None, "unknown_key"
+    if any(k not in entry for k in _FUN_REQUIRED_KEYS):
+        return None, "missing_key"
+    if not (isinstance(entry["id"], str) and _FUN_ID.fullmatch(entry["id"])):
+        return None, "bad_id"
+    if not _nonblank(entry["title"], 80):
+        return None, "bad_title"
+    if entry["category"] not in _FUN_CATEGORIES or not isinstance(entry["category"], str):
+        return None, "bad_category"
+    if "gene" in entry and not _nonblank(entry["gene"]):
+        return None, "bad_gene"
+    snp = entry["snp"] if isinstance(entry["snp"], dict) else {}
+    if not (isinstance(snp.get("rsid"), str) and _FUN_RSID.fullmatch(snp["rsid"])):
+        return None, "bad_snp.rsid"
+    if not (isinstance(snp.get("chrom"), str) and snp["chrom"] in _FUN_CHROMS):
+        return None, "bad_snp.chrom"
+    if not (type(snp.get("pos")) is int and snp["pos"] > 0):
+        return None, "bad_snp.pos"
+    if not (isinstance(snp.get("ref"), str) and snp["ref"] in ("A", "C", "G", "T")):
+        return None, "bad_snp.ref"
+    if (not (isinstance(snp.get("alt"), str) and snp["alt"] in ("A", "C", "G", "T"))
+            or snp["alt"] == snp["ref"]):
+        return None, "bad_snp.alt"
+    if snp.get("strand") != "+":
+        return None, "bad_snp.strand"
+    outcomes = entry["outcomes"] if isinstance(entry["outcomes"], dict) else {}
+    for cls in _FUN_CLASSES:
+        o = outcomes.get(cls)
+        if not (isinstance(o, dict) and _nonblank(o.get("label"), 40)
+                and _nonblank(o.get("sentence"), 220)
+                and o["sentence"].strip().endswith(".")):
+            return None, f"bad_outcomes.{cls}"
+    sc = entry["self_check"]
+    if not (_nonblank(sc, 160) and sc.strip().endswith("?")):
+        return None, "bad_self_check"
+    ev = entry["evidence"] if isinstance(entry["evidence"], dict) else {}
+    if ev.get("grade") not in ("A", "B") or not isinstance(ev.get("grade"), str):
+        return None, "bad_grade"
+    if not _nonblank(ev.get("basis")):
+        return None, "bad_basis"
+    pm = ev.get("pmids")
+    if not (isinstance(pm, list) and pm and len(set(map(str, pm))) == len(pm)
+            and all(isinstance(p, str) and re.fullmatch(r"[0-9]+", p) for p in pm)):
+        return None, "bad_pmids"
+    pops = entry["populations"]
+    if not (isinstance(pops, list) and pops and len(set(map(str, pops))) == len(pops)
+            and all(isinstance(p, str) and p in _FUN_POPS for p in pops)):
+        return None, "bad_populations"
+    cv = entry["caveats"]
+    if not (isinstance(cv, list) and cv and all(_nonblank(c) for c in cv)):
+        return None, "bad_caveats"
+    if "curator_note" in entry and not _nonblank(entry["curator_note"]):
+        return None, "bad_curator_note"
+    return {**entry, "file_index": file_index}, None
+
+
+def _load_panel() -> _Panel:
+    """Load + validate the panel once per process. Never raises; never run at import."""
+    global _PANEL_CACHE
+    if _PANEL_CACHE is not None:
+        return _PANEL_CACHE
+    panel = _read_panel()
+    if panel.fatal or panel.skipped:
+        _panel_log.error("fun panel problems: fatal=%s skipped=%s", panel.fatal,
+                         ", ".join(f"{i}: {r}" for i, r in panel.skipped) or None)
+    _PANEL_CACHE = panel
+    return panel
+
+
+def _read_panel() -> _Panel:
+    def fatal(msg):
+        return _Panel([], [], msg)
+    if not os.path.exists(_PANEL_PATH):
+        return fatal("traits_panel.json not found")
+    try:
+        with open(_PANEL_PATH, encoding="utf-8") as fh:
+            text = fh.read()
+    except (OSError, UnicodeDecodeError):
+        return fatal("traits_panel.json could not be read")
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):
+        return fatal("traits_panel.json is not valid JSON")
+    if not isinstance(data, dict) or not isinstance(data.get("traits"), list):
+        return fatal("traits_panel.json has the wrong shape (expected an object with a "
+                     "traits list)")
+    if type(data.get("schema_version")) is not int or data["schema_version"] != 1:
+        return fatal("unsupported schema_version (expected 1)")
+    if data.get("build") != "GRCh37":
+        return fatal("unsupported build (expected GRCh37)")
+    if not data["traits"]:
+        return fatal("traits_panel.json has no traits")
+    traits, skipped = [], []
+    seen_id, seen_rsid, seen_site = set(), set(), set()
+    for i, entry in enumerate(data["traits"]):
+        t, reason = _validate_trait(entry, i)
+        if t is not None:       # duplicates: first valid entry in file order wins
+            site = (t["snp"]["chrom"], t["snp"]["pos"])
+            if t["id"] in seen_id:
+                t, reason = None, "duplicate_id"
+            elif t["snp"]["rsid"] in seen_rsid:
+                t, reason = None, "duplicate_rsid"
+            elif site in seen_site:
+                t, reason = None, "duplicate_site"
+        if t is None:
+            tid = entry.get("id") if isinstance(entry, dict) else None
+            skipped.append((tid if _nonblank(tid) else f"#{i}", reason))
+            continue
+        seen_id.add(t["id"]); seen_rsid.add(t["snp"]["rsid"])
+        seen_site.add((t["snp"]["chrom"], t["snp"]["pos"]))
+        traits.append(t)
+    return _Panel(traits, skipped, None)
+
+
+def _looks_like_wgs(conn) -> bool:
+    """Whole-genome-like upload: >= _WGS_MIN_VARIANTS rows (meta.total_variants when it
+    holds a valid non-negative integer, else count(*)) AND every autosome has a row."""
+    total = None
+    if _has_table(conn, "meta"):
+        r = conn.execute("SELECT value FROM meta WHERE key='total_variants'").fetchone()
+        if r is not None and re.fullmatch(r"[0-9]+", str(r[0]).strip()):
+            total = int(str(r[0]).strip())
+    if total is None:
+        total = conn.execute("SELECT count(*) FROM variants").fetchone()[0]
+    if total < _WGS_MIN_VARIANTS:
+        return False
+    return all(conn.execute("SELECT 1 FROM variants WHERE chrom IN (?, ?) LIMIT 1",
+                            (str(c), f"chr{c}")).fetchone() is not None
+               for c in range(1, 23))
+
+
+def _classify_site_row(row, snp) -> str:
+    """-> 'ignore' | 'match' | 'ref_mismatch' | 'unexpected_allele'. Evaluation order is
+    5a, 1, 4, 2, 3, 5 (spec "Genotype determination"); the first rule that applies wins."""
+    ref = snp["ref"]
+    R = (row["ref"] or "").upper()
+    A = (row["alt"] or "").upper()
+    if "," in A:                                          # 5a: unsplit multi-allelic ALT
+        return "unexpected_allele"
+    if (len(R) == 1 and R in "ACGT" and R != ref) or (len(R) > 1 and R[0] != ref):
+        return "ref_mismatch"                             # 1: panel ref/strand is wrong
+    if R == ref and ((len(A) == 1 and A in "ACGT") or A in _PLACEHOLDER_ALTS):
+        return "match"                                    # 4: substitution or placeholder
+    if R[:1] == ref:
+        if A == "*":                                      # 2: spanning deletion
+            return "unexpected_allele"
+        if A and ((len(R) > 1 and A[0] != R[0])
+                  or (len(R) == 1 and len(A) > 1 and A[0] != R[0])):
+            return "unexpected_allele"                    # 2: MNV / complex row
+        if A and A[0] == R[0] and (len(R) > 1 or len(A) > 1):
+            return "ignore"                               # 3: anchored indel
+    return "unexpected_allele"                            # 5: catch-all
+
+
+def _site_rows(gn, snp):
+    c = snp["chrom"]
+    dpgq = _has_columns(gn, "variants", "dp", "gq")
+    order = "gq IS NULL, gq, dp IS NULL, dp, rowid" if dpgq else "rowid"
+    return gn.execute(
+        "SELECT rsid, chrom, pos, ref, alt, gt, filter" + (", dp, gq" if dpgq else "")
+        + " FROM variants WHERE chrom IN (?, ?) AND pos = ? ORDER BY " + order,
+        (c, f"chr{c}", snp["pos"])).fetchall()
+
+
+@dataclass
+class _FunCtx:
+    ref_freq: dict = field(default_factory=dict)   # rsid -> freq of the (ref;ref) genotype
+    _wgs: bool | None = None
+
+    def looks_wgs(self, gn) -> bool:
+        if self._wgs is None:
+            self._wgs = _looks_like_wgs(gn)
+        return self._wgs
+
+
+@dataclass
+class _Geno:
+    cls: str | None = None        # hom_ref | het | hom_alt | None (undetermined)
+    reason: str | None = None     # undetermined reason token
+    call_row: object = None       # the genome row behind a real call
+    assumed: bool = False         # assumed reference, no coverage track
+    confirmed: bool = False       # reference confirmed by callable_regions
+    stored_chrom: str | None = None
+    genotype: str | None = None   # "(A;G)"
+
+
+def _class_of(pair, snp):
+    if pair == (snp["ref"], snp["ref"]):
+        return "hom_ref"
+    return "hom_alt" if pair == (snp["alt"], snp["alt"]) else "het"
+
+
+def _determine_genotype(gn, trait, ctx) -> _Geno:
+    snp = trait["snp"]
+    rows = _site_rows(gn, snp)
+    kinds = [_classify_site_row(r, snp) for r in rows]
+    if "ref_mismatch" in kinds:
+        if trait["id"] not in _REF_MISMATCH_LOGGED:
+            _REF_MISMATCH_LOGGED.add(trait["id"])
+            _panel_log.error("panel trait %s: genome REF disagrees with panel ref %s at "
+                             "%s:%s; trait not determined", trait["id"], snp["ref"],
+                             snp["chrom"], snp["pos"])
+        return _Geno(reason="ref_mismatch")
+    if "unexpected_allele" in kinds:
+        return _Geno(reason="unexpected_allele")
+    matching = [r for r, k in zip(rows, kinds) if k == "match"]
+    allowed = {snp["ref"], snp["alt"]}
+    if matching:                                          # case 1
+        pairs = [(r, _gt_alleles(r["gt"], r["ref"], r["alt"])) for r in matching]
+        if any(a is None or len(a) != 2 for _, a in pairs):
+            return _Geno(reason="no_call")
+        pairs = [(r, tuple(sorted(x.upper() for x in a))) for r, a in pairs]
+        if any(x not in allowed for _, p in pairs for x in p):
+            return _Geno(reason="unexpected_allele")
+        nonref = [(r, p) for r, p in pairs if p != (snp["ref"], snp["ref"])]
+        use = nonref or pairs      # 0/0 split siblings never conflict with a non-ref row
+        if len({p for _, p in use}) > 1:
+            return _Geno(reason="conflicting_rows")
+        row, pair = use[0]         # rows are ordered weakest evidence first
+        return _Geno(cls=_class_of(pair, snp), call_row=row, stored_chrom=row["chrom"],
+                     genotype=f"({pair[0]};{pair[1]})")
+    ref_gt = f"({snp['ref']};{snp['ref']})"
+    c = snp["chrom"]
+    if _has_table(gn, "callable_regions"):                # case 2: the track decides
+        st = _callable_status(gn, [(c, snp["pos"]), (f"chr{c}", snp["pos"])])
+        if st and st[0] == "homozygous_reference":
+            r = gn.execute("SELECT chrom FROM callable_regions WHERE chrom IN (?, ?) AND "
+                           "? BETWEEN start AND end AND status='callable' LIMIT 1",
+                           (c, f"chr{c}", snp["pos"])).fetchone()
+            return _Geno(cls="hom_ref", confirmed=True, genotype=ref_gt,
+                         stored_chrom=r["chrom"] if r else c)
+        return _Geno(reason="no_coverage")
+    if not ctx.looks_wgs(gn):                             # case 3
+        return _Geno(reason="not_wgs")
+    f = ctx.ref_freq.get(snp["rsid"])
+    if f is not None and f < _ASSUMED_REF_MIN_FREQ:
+        return _Geno(reason="implausible_reference")
+    return _Geno(cls="hom_ref", assumed=True, genotype=ref_gt)
+
+
+def _fun_pop_freq(pop, rsids):
+    """rsid -> {genotype label -> freq} in `pop`; {} without a population or table."""
+    if not pop:
+        return {}
+    try:
+        with closing(config.connect_ro("snpedia")) as sn:
+            if not _has_table(sn, "pop_freq"):
+                return {}
+            ph = ",".join("?" * len(rsids))
+            out = {}
+            for r in sn.execute("SELECT rsid,genotype,freq FROM pop_freq "
+                                f"WHERE population=? AND rsid IN ({ph})", [pop, *rsids]):
+                out.setdefault(r["rsid"], {})[r["genotype"]] = r["freq"]
+            return out
+    except NotFound:
+        return {}
+
+
+def _fun_corpus(pmids):
+    """-> (in_corpus set, retracted set, available). Plain `articles` lookup by pmid."""
+    try:
+        with closing(config.connect_ro("pubmed")) as pm:
+            if not _has_table(pm, "articles"):
+                return set(), set(), False
+            has_ret = _has_columns(pm, "articles", "retracted")
+            ph = ",".join("?" * len(pmids))
+            rows = pm.execute(f"SELECT pmid{', retracted' if has_ret else ''} FROM "
+                              f"articles WHERE pmid IN ({ph})", sorted(pmids)).fetchall()
+    except NotFound:
+        return set(), set(), False
+    found = {str(r["pmid"]) for r in rows}
+    return found, ({str(r["pmid"]) for r in rows if r["retracted"]} if has_ret else set()), True
+
+
+def _discover_fun(pop, min_evidence, limit, offset) -> _LensResult:
+    panel = _load_panel()
+    if panel.fatal:
+        return _LensResult([], 0, 0, [f"fun panel unavailable: {panel.fatal}; the other "
+                                      "lenses are unaffected"])
+    notes = []
+    if panel.skipped:
+        notes.append(f"{len(panel.skipped)} panel entries were skipped as malformed ("
+                     + ", ".join(f"{i}: {r}" for i, r in panel.skipped)
+                     + "); the rest are shown")
+    bar = _GRADE_ORDER[min_evidence]
+    kept = [t for t in panel.traits if _GRADE_ORDER[t["evidence"]["grade"]] <= bar]
+    withheld = len(panel.traits) - len(kept)
+    freqs = _fun_pop_freq(pop, [t["snp"]["rsid"] for t in kept]) if kept else {}
+    ctx = _FunCtx()
+    for t in kept:
+        sn = t["snp"]
+        f = freqs.get(sn["rsid"], {}).get(f"{sn['ref']};{sn['ref']}")
+        if f is not None:
+            ctx.ref_freq[sn["rsid"]] = f
+    eligible, undetermined = [], {}
+    if kept:
+        with closing(config.connect_ro("genome")) as gn:
+            for t in kept:
+                g = _determine_genotype(gn, t, ctx)
+                if g.cls is None:
+                    undetermined[g.reason] = undetermined.get(g.reason, 0) + 1
+                else:
+                    eligible.append((t, g))
+    n_und = sum(undetermined.values())
+    if n_und:
+        parts = ", ".join(f"{r}: {undetermined[r]}" for r in _FUN_UNDETERMINED_ORDER
+                          if undetermined.get(r))
+        notes.append(f"{n_und} panel trait(s) could not be determined from this genome "
+                     "(no-call, conflicting calls, an unexpected allele, a reference base "
+                     "that disagrees with the panel, or no coverage at the site) and are "
+                     f"not shown ({parts})")
+    if undetermined.get("not_wgs"):
+        notes.append(f"{undetermined['not_wgs']} trait(s) were not determined because this "
+                     "upload does not look like a whole genome, so a missing variant row "
+                     "cannot be read as reference")
+    if undetermined.get("implausible_reference"):
+        notes.append(f"{undetermined['implausible_reference']} trait(s) were not "
+                     "determined because the genome has no variant row at the site but "
+                     f"the reference genotype is rare in {pop} ancestry, so a missed call "
+                     "is more likely than a true reference genotype")
+    all_pmids = {p for t, _ in eligible for p in t["evidence"]["pmids"]}
+    in_corpus, retracted, _avail = (_fun_corpus(all_pmids) if all_pmids
+                                    else (set(), set(), False))
+    ranked = []
+    for t, g in eligible:
+        snp, ev = t["snp"], t["evidence"]
+        out = t["outcomes"][g.cls]
+        caveats = list(t["caveats"])
+        call = None
+        if g.call_row is not None:
+            r = g.call_row
+            keys = r.keys()
+            dp = r["dp"] if "dp" in keys else None
+            gq = r["gq"] if "gq" in keys else None
+            call = CallQuality(dp=dp, gq=gq, filter=r["filter"],
+                               low_confidence=_low_confidence(dp, gq, r["filter"]))
+            if call.low_confidence:
+                caveats.append("low_confidence_call")
+        if g.assumed:
+            caveats.append("assumed_reference_no_coverage_track")
+        elif g.confirmed:
+            caveats.append("confirmed_reference_by_coverage")
+        unknown_anc = pop is None
+        outside = unknown_anc or pop not in t["populations"]
+        if outside:
+            caveats.append("ancestry_unknown" if unknown_anc
+                           else "outside_established_ancestry")
+        rarity = None
+        gmap = freqs.get(snp["rsid"])
+        if gmap:
+            label = g.genotype.strip("()")
+            af = gmap.get(label, 0.0) or 0.0
+            if af <= 0:
+                caveats.append("genotype_not_in_population_table")
+            else:
+                rarity = Rarity(population=pop, genotype_freq=af,
+                                phrase=_rarity_phrase(af, pop))
+        pmids = [p for p in ev["pmids"] if p not in retracted]
+        if len(pmids) < len(ev["pmids"]):
+            caveats.append("curated_citation_retracted")
+        nxt = []
+        if g.stored_chrom is not None:
+            nxt.append(f"query_variant(chrom={g.stored_chrom!r}, pos={snp['pos']})")
+        lit = next((p for p in pmids if p in in_corpus), None)
+        if lit:
+            nxt.append(f"search_literature(pmid={lit!r})")
+        ins = Insight(
+            id=snp["rsid"], kind="trait", source="curated_panel",
+            title=f"{t['title']}: {out['label']}",
+            why=(f"A well-replicated {_FUN_CATEGORY_PHRASE[t['category']]} trait you can "
+                 "check against your own experience (curated evidence grade "
+                 f"{ev['grade']})."),
+            gene=t.get("gene"), genotype=g.genotype, rarity=rarity,
+            evidence=Evidence(grade=ev["grade"], basis=_FUN_BASIS_PREFIX + ev["basis"],
+                              pmids=pmids),
+            call=call, caveats=caveats, clump_size=1, next=nxt,
+            outcome=out["sentence"], self_check=t["self_check"], category=t["category"])
+        ranked.append(((bool(call and call.low_confidence), outside,
+                        _GRADE_ORDER[ev["grade"]], t["file_index"]), ins, g))
+    ranked.sort(key=lambda x: x[0])
+    total = len(ranked)
+    insights = [i for _, i, _ in ranked[offset:offset + limit]]
+    n_assumed = sum(1 for _, _, g in ranked if g.assumed)
+    if n_assumed:
+        notes.append(f"{n_assumed} result(s) assume a homozygous-reference genotype "
+                     "because the genome has no variant at the site and no coverage track "
+                     "to confirm it (caveat assumed_reference_no_coverage_track)")
+    if withheld and len(insights) < limit:
+        notes.append(f"{withheld} more candidates graded below {min_evidence} were "
+                     "withheld; pass min_evidence='B' to include them")
+    if total == 0 and not n_und and not withheld:
+        notes.append("no candidates for lens 'fun': the panel has no valid entries")
+    return _LensResult(insights, total, withheld, notes)
+
+
 def _discover(lens, min_evidence, population, limit, offset) -> DiscoverOut:
     """Blocking worker for `discover`; arguments are already validated/normalised."""
     pop, src, notes, has_pf = _discover_population(population, lens)
@@ -2322,6 +2774,8 @@ def _discover(lens, min_evidence, population, limit, offset) -> DiscoverOut:
     if lens == "polygenic_extremes":
         r = _discover_prs(pop, min_evidence, limit, offset)
         base = r.base_rate
+    elif lens == "fun":
+        r = _discover_fun(pop, min_evidence, limit, offset)
     else:
         r = _discover_genotype_lenses(lens, min_evidence, pop, has_pf, limit, offset)
     return DiscoverOut(
@@ -2340,12 +2794,15 @@ async def discover(lens: str = "surprising", min_evidence: str = "B",
     insights (title, why, ancestry rarity, evidence grade, call quality, caveats, `next`
     drill-down calls). Examples: discover(); discover(lens='good_news');
     discover(lens='polygenic_extremes', min_evidence='C').
-    `lens`: surprising (default; rare genotypes), good_news, risks, polygenic_extremes.
+    `lens`: surprising (default; rare genotypes), good_news, risks, polygenic_extremes,
+    fun (curated checkable traits such as lactose or earwax type; each has a
+    self_check question).
     `min_evidence` (default 'B') keeps grade A-D at or above it; withheld counts are
     reported. `population` (EUR/EAS/AFR/SAS/AMR) is inferred when omitted. `limit`
     (default 5, max 25) + `offset` page the list; local data only.
     Rules: the evidence grade is a PROXY from cited paper types (what it rests on is in
-    each `evidence.basis`), not a claim-level grade. Read polygenic extremes against
+    each `evidence.basis`), not a claim-level grade, except lens 'fun', whose grade is
+    curated and claim-level. Read polygenic extremes against
     `base_rate`: some extremes are expected by chance. Items with `low_confidence_call`
     or `clump_size`>1 are not independent strong facts. Informational, not medical
     advice. Follow `next` to drill down. Rank order is computed by the server; do not

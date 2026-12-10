@@ -393,13 +393,17 @@ Implementation notes:
   (total/stable).
 
 - **discover** — returns **`DiscoverOut`** (`insights: list[Insight]`, ranked by the
-  server; `lens` ∈ `surprising` | `good_news` | `risks` | `polygenic_extremes`;
+  server; `lens` ∈ `surprising` | `good_news` | `risks` | `polygenic_extremes` | `fun`;
   default 5, max 25, paged by `limit`/`offset`). One shared **`Insight`** envelope for
   SNPedia genotypes, genosets and PGS scores: `title`, `why`, ancestry **`rarity`**
   (HapMap `pop_freq`, population inferred when omitted), **`evidence`** (an A-D grade
   that is a **publication-type proxy**, with an exact `basis` string and the non-retracted
   in-corpus `pmids`), **`call`** quality (`dp`/`gq`/`filter`, `low_confidence`), `caveats`,
-  `clump_size` and `next` drill-down calls. `min_evidence` (default `B`) filters; what it
+  `clump_size` and `next` drill-down calls; three optional fields (`outcome`, `self_check`,
+  `category`) are set only by lens `fun` ([[fun-traits]]: a curated panel in
+  `mcp_server/traits_panel.json`, claim-level grades, `kind='trait'`,
+  `source='curated_panel'`, reference genotypes assumed only on whole-genome-like uploads
+  and flagged). `min_evidence` (default `B`) filters; what it
   withholds is counted (`withheld_below_evidence`) and explained in `notes`.
   `polygenic_extremes` collapses scores per trait, reports a **`base_rate`** (extremes are
   expected by chance) and flags percentile 0/100 as `outside_reference_range`. Missing

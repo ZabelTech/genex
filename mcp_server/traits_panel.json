@@ -1,0 +1,849 @@
+{
+  "schema_version": 1,
+  "panel_version": "2026-12-10",
+  "build": "GRCh37",
+  "inclusion_rules": "Admit a trait only if all hold: (1) tangible and self-checkable; (2) non-medical or low stakes; (3) common variant, so at least two genotypes are common somewhere; (4) replicated: genome-wide significant in at least two independent cohorts, or a functional variant with textbook status; grade A or B only; (5) callable as an SNV from short-read data; (6) single SNP, outcome determined by the unphased genotype alone. Alleles are GRCh37 plus strand and must be confirmed in two sources; direction of effect must be confirmed from the amino-acid or functional change, not allele letters. Excluded and deferred candidates: specs/fun-traits/panel-exclusions.md.",
+  "traits": [
+    {
+      "id": "lactase_persistence",
+      "title": "Lactose tolerance",
+      "category": "taste_food",
+      "gene": "LCT (MCM6 enhancer)",
+      "snp": {
+        "rsid": "rs4988235",
+        "chrom": "2",
+        "pos": 136608646,
+        "ref": "G",
+        "alt": "A",
+        "strand": "+"
+      },
+      "outcomes": {
+        "hom_ref": {
+          "label": "Lactase likely switches off",
+          "sentence": "Your genotype at rs4988235 suggests you are lactase non-persistent: the enzyme probably declines after childhood, so large servings of fresh milk may cause bloating or discomfort."
+        },
+        "het": {
+          "label": "Likely digests milk as an adult",
+          "sentence": "You carry one copy of the lactase-persistence variant, which is normally enough to stay lactase persistent, with the enzyme switched on into adulthood."
+        },
+        "hom_alt": {
+          "label": "Likely digests milk as an adult",
+          "sentence": "You carry two copies of the lactase-persistence variant, so you are very probably lactase persistent, with the enzyme switched on into adulthood."
+        }
+      },
+      "self_check": "Can you drink a large glass of fresh milk on an empty stomach without bloating, cramps or wind in the following hours?",
+      "evidence": {
+        "grade": "A",
+        "basis": "Functional / textbook: -13910*T (rs4988235) completely associated with biochemically verified lactase persistence (Enattah 2002, 9 Finnish families + 236 individuals from 4 populations).",
+        "pmids": [
+          "11788828"
+        ]
+      },
+      "populations": [
+        "EUR"
+      ],
+      "caveats": [
+        "Near-deterministic for lactase enzyme status in people of European ancestry; how much milk causes symptoms still varies from person to person.",
+        "Lactase non-persistence is not the same as clinically significant lactose intolerance; many non-persistent adults tolerate small amounts of milk, yoghurt or cheese.",
+        "Other variants cause lactase persistence in East African and Middle Eastern populations and are not tested here, so a non-persistent result is less certain in people with that ancestry."
+      ],
+      "curator_note": "Literature names this -13910 C>T on the minus strand (T = persistence). GRCh37 plus strand is G>A, A = persistence."
+    },
+    {
+      "id": "earwax_type",
+      "title": "Earwax type",
+      "category": "appearance",
+      "gene": "ABCC11",
+      "snp": {
+        "rsid": "rs17822931",
+        "chrom": "16",
+        "pos": 48258198,
+        "ref": "C",
+        "alt": "T",
+        "strand": "+"
+      },
+      "outcomes": {
+        "hom_ref": {
+          "label": "Wet earwax",
+          "sentence": "You carry two working copies of ABCC11, so your earwax is almost certainly the wet, sticky, yellow-brown type and you produce typical underarm odour."
+        },
+        "het": {
+          "label": "Wet earwax",
+          "sentence": "You carry one working copy of ABCC11, which is enough for wet, sticky earwax and typical underarm odour."
+        },
+        "hom_alt": {
+          "label": "Dry earwax",
+          "sentence": "You carry two copies of the ABCC11 538A variant, so your earwax is almost certainly the dry, flaky, grey type and you likely have much less underarm odour."
+        }
+      },
+      "self_check": "Is your earwax dry and flaky (grey/white) rather than sticky and yellow-brown?",
+      "evidence": {
+        "grade": "A",
+        "basis": "Functional / textbook: SNP shown to determine earwax type with functional transport assay (Yoshiura 2006, 'the first example of DNA polymorphism determining a visible genetic trait'); body-odour effect replicated in ALSPAC (N about 17,000, P = 3.7e-20) and an odour/metabolomic study (Harker 2014).",
+        "pmids": [
+          "16444273",
+          "23325016",
+          "24076068"
+        ]
+      },
+      "populations": [
+        "EAS",
+        "EUR"
+      ],
+      "caveats": [
+        "Near-deterministic for earwax type; for underarm odour it is a strong tendency, not a guarantee (hygiene, diet and skin bacteria also matter).",
+        "A rare 27-base deletion in ABCC11, seen in people of Asian ancestry, can give dry earwax without two copies of this variant."
+      ],
+      "curator_note": "Literature: 538G>A on the minus strand (A = dry). GRCh37 plus strand is C>T, T = dry."
+    },
+    {
+      "id": "bitter_taste_ptc",
+      "title": "Bitter taste (PTC/PROP)",
+      "category": "taste_food",
+      "gene": "TAS2R38",
+      "snp": {
+        "rsid": "rs713598",
+        "chrom": "7",
+        "pos": 141673345,
+        "ref": "C",
+        "alt": "G",
+        "strand": "+"
+      },
+      "outcomes": {
+        "hom_ref": {
+          "label": "Probably a non-taster",
+          "sentence": "You carry two copies of the non-taster version (AVI) of the bitter receptor TAS2R38, so PTC/PROP test strips probably taste of little or nothing to you."
+        },
+        "het": {
+          "label": "Probably a taster",
+          "sentence": "You carry one taster (PAV) copy of TAS2R38; one copy is usually enough to taste PTC/PROP as bitter."
+        },
+        "hom_alt": {
+          "label": "Probably a strong taster",
+          "sentence": "You carry two taster (PAV) copies of TAS2R38, so PTC/PROP probably tastes strongly bitter, and you may find raw broccoli, kale or grapefruit more bitter than others do."
+        }
+      },
+      "self_check": "Do raw broccoli, Brussels sprouts or grapefruit taste noticeably bitter to you, or did a PTC/PROP taste strip at school taste horribly bitter?",
+      "evidence": {
+        "grade": "A",
+        "basis": "Functional / textbook: positional cloning of TAS2R38 (Kim 2003), receptor variants functionally distinct in vitro (Bufe 2005), and rs713598 the top GWAS hit for PROP in 1,457 twins (P = 1.6e-104, Reed 2010). PAV dominant, AVI recessive (Boxer 2015).",
+        "pmids": [
+          "12595690",
+          "20675712",
+          "26405625"
+        ]
+      },
+      "populations": [
+        "EUR"
+      ],
+      "caveats": [
+        "Strong but not absolute: this SNP alone explained about 46% of the variation in PROP bitterness ratings in one twin study; tongue anatomy and other genes also matter.",
+        "Single-SNP call: the full TAS2R38 haplotype uses two further variants (rs1726866, rs10246939) that usually travel with this one.",
+        "In people of African ancestry, TAS2R38 haplotypes with intermediate sensitivity are common, so this single SNP is less accurate."
+      ],
+      "curator_note": "Palindromic C/G; strand set from the amino acid. GRCh37 ref C = Ala49 (AVI, non-taster); plus G = Pro49 (PAV, taster). TAS2R38 is on the minus strand."
+    },
+    {
+      "id": "eye_colour_herc2",
+      "title": "Eye colour (blue vs brown)",
+      "category": "appearance",
+      "gene": "HERC2/OCA2",
+      "snp": {
+        "rsid": "rs12913832",
+        "chrom": "15",
+        "pos": 28365618,
+        "ref": "A",
+        "alt": "G",
+        "strand": "+"
+      },
+      "outcomes": {
+        "hom_ref": {
+          "label": "Brown eyes likely",
+          "sentence": "You carry two copies of the HERC2 version that keeps the eye-pigment gene OCA2 switched on, so brown (or dark) eyes are most likely."
+        },
+        "het": {
+          "label": "Brown or hazel likely",
+          "sentence": "You carry one blue-eye copy and one brown-eye copy at HERC2; brown, hazel or green eyes are most likely, and blue is uncommon."
+        },
+        "hom_alt": {
+          "label": "Blue (or light) eyes likely",
+          "sentence": "You carry two copies of the HERC2 blue-eye variant, which turns down OCA2 in the iris; blue or other light eyes are most likely."
+        }
+      },
+      "self_check": "What colour are your eyes: blue/grey, green/hazel, or brown?",
+      "evidence": {
+        "grade": "A",
+        "basis": "Functional and replicated: conserved regulatory element whose blue allele reduces OCA2 expression (Sturm 2008, 300-3,000 Europeans); HERC2 identified by three independent GWAS and linkage in 1,406 + 1,292 Dutch (Kayser 2008); replicated in 23andMe (Eriksson 2010).",
+        "pmids": [
+          "18252222",
+          "18252221",
+          "20585627"
+        ]
+      },
+      "populations": [
+        "EUR"
+      ],
+      "caveats": [
+        "Strong but not certain in Europeans: people with two blue-eye copies can have green or light-brown eyes, and people with one copy occasionally have blue eyes.",
+        "Green and hazel shades depend on other genes that are not tested here."
+      ],
+      "curator_note": "Literature often writes T/C on the minus strand (C = blue). GRCh37 plus strand is A>G, G = blue."
+    },
+    {
+      "id": "violet_scent_beta_ionone",
+      "title": "Violet scent (beta-ionone)",
+      "category": "senses",
+      "gene": "OR5A1",
+      "snp": {
+        "rsid": "rs6591536",
+        "chrom": "11",
+        "pos": 59211188,
+        "ref": "G",
+        "alt": "A",
+        "strand": "+"
+      },
+      "outcomes": {
+        "hom_ref": {
+          "label": "Sensitive to beta-ionone",
+          "sentence": "You carry two working copies of OR5A1, so you probably smell beta-ionone, the violet-like floral note in violets, raspberries and many perfumes, at low levels."
+        },
+        "het": {
+          "label": "Sensitive to beta-ionone",
+          "sentence": "You carry one working copy of OR5A1, which is usually enough to smell the violet-like note of beta-ionone easily."
+        },
+        "hom_alt": {
+          "label": "Less sensitive to beta-ionone",
+          "sentence": "You carry two copies of the less-active OR5A1 version, so you probably need much more beta-ionone to notice it and may describe violets and raspberry aroma as sour or woody rather than floral."
+        }
+      },
+      "self_check": "Do violets, violet sweets or raspberries have a strong, pleasant floral perfume to you?",
+      "evidence": {
+        "grade": "A",
+        "basis": "Functional (in-vitro receptor assay) plus genome-wide association (Jaeger 2013), replicated genome-wide in 1,000 Han Chinese and an independent ethnically diverse cohort of 364 (P < 5e-42 and < 8e-39; Li 2022) and in 235 Malagasy (Razafindrazaka 2021).",
+        "pmids": [
+          "23910657",
+          "35113854",
+          "34827404"
+        ]
+      },
+      "populations": [
+        "EAS",
+        "EUR"
+      ],
+      "caveats": [
+        "Strong effect on sensitivity: people with a working copy detect beta-ionone at roughly 100-fold lower concentrations.",
+        "Few people have smelled pure beta-ionone, so the everyday self-check is indirect."
+      ],
+      "curator_note": "GRCh37 ref G is the minor 'sensitive' allele (Asp183); plus A = Asn183, less sensitive. Allele naming (N183D vs D183N) is inconsistent in the literature."
+    },
+    {
+      "id": "alcohol_flush_aldh2",
+      "title": "Alcohol flush (ALDH2)",
+      "category": "metabolism",
+      "gene": "ALDH2",
+      "snp": {
+        "rsid": "rs671",
+        "chrom": "12",
+        "pos": 112241766,
+        "ref": "G",
+        "alt": "A",
+        "strand": "+"
+      },
+      "outcomes": {
+        "hom_ref": {
+          "label": "No ALDH2 flush",
+          "sentence": "You have two working copies of ALDH2, the enzyme that clears acetaldehyde, so you do not have the classic East Asian alcohol flush from this gene."
+        },
+        "het": {
+          "label": "Likely flushes with alcohol",
+          "sentence": "You carry one copy of ALDH2*2, which disables much of the enzyme; carriers commonly turn red, feel warm and get a fast heartbeat after a small drink."
+        },
+        "hom_alt": {
+          "label": "Strong flush, alcohol poorly tolerated",
+          "sentence": "You carry two copies of ALDH2*2 and have almost no ALDH2 activity; even a small amount of alcohol is likely to cause intense flushing and feeling unwell."
+        }
+      },
+      "self_check": "Does your face or neck go red, hot or blotchy after one drink of alcohol?",
+      "evidence": {
+        "grade": "A",
+        "basis": "Functional / textbook: Glu->Lys substitution inactivates the enzyme and the inactive allele is dominant (Crabb 1989); confirmed as the lead flushing locus in a 15,105-person East Asian GWAS (Cho 2023).",
+        "pmids": [
+          "2562960",
+          "37875790"
+        ]
+      },
+      "populations": [
+        "EAS"
+      ],
+      "caveats": [
+        "Strong but not deterministic: many carriers flush, but a sizeable share of carriers who drink regularly report that they no longer do.",
+        "Carriers who drink regularly have a higher risk of oesophageal cancer, so the flush is best treated as a warning sign rather than something to mask."
+      ],
+      "curator_note": "ALDH2*2 = Glu504Lys, plus-strand A. Never suggest ways to hide the flush. Decision D8: no disease-risk statistics in panel text."
+    },
+    {
+      "id": "freckles_irf4",
+      "title": "Freckles and sun sensitivity",
+      "category": "appearance",
+      "gene": "IRF4",
+      "snp": {
+        "rsid": "rs12203592",
+        "chrom": "6",
+        "pos": 396321,
+        "ref": "C",
+        "alt": "T",
+        "strand": "+"
+      },
+      "outcomes": {
+        "hom_ref": {
+          "label": "Typical freckling and tanning",
+          "sentence": "You carry no copy of the IRF4 variant linked to freckles and sun sensitivity."
+        },
+        "het": {
+          "label": "More freckles, burns more easily",
+          "sentence": "You carry one copy of the IRF4 pigmentation variant; carriers more often have freckles, skin that burns rather than tans, and lighter eyes, though often brown rather than blond hair."
+        },
+        "hom_alt": {
+          "label": "Freckles and sun sensitivity likely",
+          "sentence": "You carry two copies of the IRF4 pigmentation variant, strongly linked to freckles, skin that burns easily and lighter eyes."
+        }
+      },
+      "self_check": "Do you have (or did you have as a child) many freckles, and does your skin burn before it tans?",
+      "evidence": {
+        "grade": "A",
+        "basis": "Replicated GWAS (Han 2008, four studies, >10,000 US/Australian Europeans) plus functional mechanism: the allele impairs TFAP2A binding in a melanocyte IRF4 enhancer affecting tyrosinase (Praetorius 2013).",
+        "pmids": [
+          "18483556",
+          "24267888",
+          "20585627"
+        ]
+      },
+      "populations": [
+        "EUR"
+      ],
+      "caveats": [
+        "Shifts the odds substantially but explains only part of freckling and tanning; other pigment genes (notably MC1R, not tested here) also matter.",
+        "The same variant is linked to brown rather than blond hair, which surprises people."
+      ],
+      "curator_note": "Do not present as skin-cancer risk."
+    },
+    {
+      "id": "secretor_status_fut2",
+      "title": "Secretor status (norovirus resistance)",
+      "category": "immunity",
+      "gene": "FUT2",
+      "snp": {
+        "rsid": "rs601338",
+        "chrom": "19",
+        "pos": 49206674,
+        "ref": "G",
+        "alt": "A",
+        "strand": "+"
+      },
+      "outcomes": {
+        "hom_ref": {
+          "label": "Secretor (likely)",
+          "sentence": "You carry no copy of the common FUT2 stop variant, so you most likely secrete your blood-group sugars into saliva and gut mucus, as most people do."
+        },
+        "het": {
+          "label": "Secretor (likely)",
+          "sentence": "You carry one copy of the FUT2 stop variant and one working copy, which is normally enough to be a secretor."
+        },
+        "hom_alt": {
+          "label": "Non-secretor",
+          "sentence": "You carry two copies of the FUT2 stop variant, so you do not secrete blood-group sugars into saliva and gut mucus; non-secretors resist the most common norovirus strains (winter vomiting bug) much better than others."
+        }
+      },
+      "self_check": "When a stomach bug sweeps through your household or office, are you often the one who doesn't catch it?",
+      "evidence": {
+        "grade": "A",
+        "basis": "Functional / textbook nonsense mutation; human challenge study (Lindesmith 2003) and outbreak genotyping (Thorven 2005, n = 115), with a documented exception (Carlsson 2009).",
+        "pmids": [
+          "12692541",
+          "16306606",
+          "19440360"
+        ]
+      },
+      "populations": [
+        "EUR"
+      ],
+      "caveats": [
+        "Near-deterministic for secretor status in people of European ancestry; protection against norovirus is strong but not absolute and applies mainly to the most common strains.",
+        "In people of East or Southeast Asian ancestry a different FUT2 variant (rs1047781) causes weak or non-secretor status and is not tested, so a 'secretor' result is less certain.",
+        "Being a non-secretor is no reason to relax hygiene around stomach bugs.",
+        "Some sequencing reads at this site also match a nearby pseudogene, so the genotype call deserves a quality check."
+      ],
+      "curator_note": "Secretor status is also associated with some diseases (PMID 24828903); the panel reports only the everyday trait. About 22% of overlapping 100-mers match a second location (UCSC hg19 mappability)."
+    },
+    {
+      "id": "hair_thickness_edar",
+      "title": "Hair thickness and shovel-shaped incisors",
+      "category": "appearance",
+      "gene": "EDAR",
+      "snp": {
+        "rsid": "rs3827760",
+        "chrom": "2",
+        "pos": 109513601,
+        "ref": "A",
+        "alt": "G",
+        "strand": "+"
+      },
+      "outcomes": {
+        "hom_ref": {
+          "label": "Typical hair-fibre thickness",
+          "sentence": "You carry no copy of EDAR 370A, the East Asian and Native American variant that thickens hair fibres."
+        },
+        "het": {
+          "label": "Thicker hair fibres",
+          "sentence": "You carry one copy of EDAR 370A, which makes individual scalp hairs thicker and front teeth more likely to be shovel-shaped."
+        },
+        "hom_alt": {
+          "label": "Thick hair, shovel-shaped incisors",
+          "sentence": "You carry two copies of EDAR 370A; thicker, straighter scalp hair and shovel-shaped upper incisors (ridged on the tongue side) are more likely."
+        }
+      },
+      "self_check": "Are your individual scalp hairs thick and straight, and are the backs of your upper front teeth scooped like a shovel?",
+      "evidence": {
+        "grade": "A",
+        "basis": "Functional and replicated: associations with hair thickness in Thai, Indonesian and Japanese cohorts (Fujimoto 2008a/b), with shovel-shaped incisors in two Japanese populations (Kimura 2009), and recapitulated in a knock-in mouse (thicker hair, more eccrine glands; Kamberov 2013). In more than 6,000 admixed Latin Americans rs3827760 was the lead variant for scalp hair shape (P = 3e-119; Adhikari 2016).",
+        "pmids": [
+          "18704500",
+          "19804850",
+          "23415220",
+          "26926045"
+        ]
+      },
+      "populations": [
+        "AMR",
+        "EAS"
+      ],
+      "caveats": [
+        "Additive and moderate: explains part of hair-fibre thickness and about a fifth of the variation in incisor shovelling in Japanese cohorts.",
+        "Hair thickness and straightness also depend on other genes and on hair care."
+      ],
+      "curator_note": "Literature: 1540T>C on the minus strand (C = 370A). GRCh37 plus strand is A>G, G = 370A."
+    },
+    {
+      "id": "skin_pigmentation_slc24a5",
+      "title": "Skin pigmentation (SLC24A5)",
+      "category": "appearance",
+      "gene": "SLC24A5",
+      "snp": {
+        "rsid": "rs1426654",
+        "chrom": "15",
+        "pos": 48426484,
+        "ref": "A",
+        "alt": "G",
+        "strand": "+"
+      },
+      "outcomes": {
+        "hom_ref": {
+          "label": "Two light-skin alleles",
+          "sentence": "You carry two copies of the SLC24A5 Thr111 allele, which lightens skin and is nearly universal in Europeans and common in South Asians."
+        },
+        "het": {
+          "label": "One light-skin allele",
+          "sentence": "You carry one copy of the SLC24A5 light-skin allele and one ancestral copy."
+        },
+        "hom_alt": {
+          "label": "Ancestral SLC24A5",
+          "sentence": "You carry two copies of the ancestral SLC24A5 allele found in most Africans and East Asians; East Asian light skin comes from other genes."
+        }
+      },
+      "self_check": "Does your skin tone sit toward the lighter end of the range in your family or community?",
+      "evidence": {
+        "grade": "A",
+        "basis": "Functional / textbook: zebrafish golden mutant rescue and association with lighter skin in admixed populations (Lamason 2005); replicated in South Asians (Basu Mallick 2013).",
+        "pmids": [
+          "16357253",
+          "24244186"
+        ]
+      },
+      "populations": [
+        "EUR",
+        "SAS"
+      ],
+      "caveats": [
+        "Informative between populations, not within Europe, where almost everyone carries two light-skin copies.",
+        "Skin tone is polygenic; this is one of many genes and a story about human migration, not a measure of anything else."
+      ],
+      "curator_note": "Socially sensitive: present as evolution of pigmentation, never as a ranking. GRCh37 ref A = Thr111 (derived light allele), so most Europeans have no variant row."
+    },
+    {
+      "id": "asparagus_odour",
+      "title": "Asparagus-urine smell",
+      "category": "senses",
+      "gene": "OR2M7",
+      "snp": {
+        "rsid": "rs4481887",
+        "chrom": "1",
+        "pos": 248496863,
+        "ref": "A",
+        "alt": "G",
+        "strand": "+"
+      },
+      "outcomes": {
+        "hom_ref": {
+          "label": "Probably smells it",
+          "sentence": "You carry two copies of the olfactory-receptor variant linked to noticing the sulphurous smell of urine after eating asparagus (about 74% of people with this genotype reported smelling it)."
+        },
+        "het": {
+          "label": "Probably smells it",
+          "sentence": "You carry one copy of the variant linked to smelling asparagus urine; one copy seems enough (about 71% of people with this genotype reported smelling it)."
+        },
+        "hom_alt": {
+          "label": "Higher chance you can't smell it",
+          "sentence": "You carry no copy of the smell-promoting variant; people with this genotype more often cannot smell asparagus urine (about 43% reported not smelling it, versus about 26-29% of carriers)."
+        }
+      },
+      "self_check": "After eating asparagus, do you notice a strong, sulphurous smell in your urine?",
+      "evidence": {
+        "grade": "B",
+        "basis": "Replicated genome-wide significant association: discovered in a 23andMe cohort (Eriksson 2010), confirmed in a small psychophysical study (Pelchat 2011) and, independently, genome-wide significant (P = 1.41e-43) in 6,909 European-Americans from the Nurses' Health Study and Health Professionals Follow-up Study (Markt 2016).",
+        "pmids": [
+          "20585627",
+          "27965198",
+          "20876394"
+        ]
+      },
+      "populations": [
+        "EUR"
+      ],
+      "caveats": [
+        "Shifts the odds only; it does not decide the outcome.",
+        "Not everyone produces the odour, so not smelling it can also mean not producing it.",
+        "Based on self-reported surveys."
+      ],
+      "curator_note": "GRCh37 ref A is the minor 'can smell' allele; most people have a hom-alt row."
+    },
+    {
+      "id": "muscle_actn3",
+      "title": "Sprint-muscle protein (ACTN3)",
+      "category": "sport",
+      "gene": "ACTN3",
+      "snp": {
+        "rsid": "rs1815739",
+        "chrom": "11",
+        "pos": 66328095,
+        "ref": "T",
+        "alt": "C",
+        "strand": "+"
+      },
+      "outcomes": {
+        "hom_ref": {
+          "label": "No alpha-actinin-3 (XX)",
+          "sentence": "You carry two copies of ACTN3 577X, so your fast-twitch muscle fibres make no alpha-actinin-3; about 18% of Europeans share this harmless genotype, which is less common among elite sprinters."
+        },
+        "het": {
+          "label": "Makes alpha-actinin-3 (RX)",
+          "sentence": "You carry one working copy of ACTN3, enough to make the fast-muscle protein alpha-actinin-3."
+        },
+        "hom_alt": {
+          "label": "Makes alpha-actinin-3 (RR)",
+          "sentence": "You carry two working copies of ACTN3; this RR genotype is over-represented among elite sprint and power athletes."
+        }
+      },
+      "self_check": "Have you always been relatively better at short explosive efforts (sprints, jumps) than at long steady endurance?",
+      "evidence": {
+        "grade": "B",
+        "basis": "Functional null variant with textbook status (absent protein in 18% of white people, Yang 2003); association with sprint/power athletic status replicated across many cohorts and meta-analyses, modest effect.",
+        "pmids": [
+          "12879365",
+          "21542061",
+          "38609671"
+        ]
+      },
+      "populations": [
+        "EUR"
+      ],
+      "caveats": [
+        "Certain for the protein, weak for performance: across 25 studies the working version was only modestly more common in power athletes.",
+        "There is no reliable self-check: in about 15,000 ordinary adults the genotype showed no link to grip strength or other physical measures.",
+        "Training, body size and many other genes matter far more than ACTN3 for any individual."
+      ],
+      "curator_note": "GRCh37 ref T = 577X (stop). XX people have no variant row; RR people have a hom-alt C/C row. Grade B applies to the athletic claim."
+    },
+    {
+      "id": "androstenone_smell_or7d4",
+      "title": "Androstenone smell",
+      "category": "senses",
+      "gene": "OR7D4",
+      "snp": {
+        "rsid": "rs61729907",
+        "chrom": "19",
+        "pos": 9325252,
+        "ref": "G",
+        "alt": "A",
+        "strand": "+"
+      },
+      "outcomes": {
+        "hom_ref": {
+          "label": "Androstenone more likely strong",
+          "sentence": "You carry two working (RT) copies of the androstenone receptor OR7D4, so you are more likely than others to find androstenone, the smell of boar-taint pork and stale sweat, strong and unpleasant."
+        },
+        "het": {
+          "label": "Androstenone smells milder",
+          "sentence": "You carry one copy of the impaired OR7D4 WM variant; as a group carriers find androstenone weaker and less unpleasant, sometimes even sweet or odourless."
+        },
+        "hom_alt": {
+          "label": "Androstenone smells mild or of nothing",
+          "sentence": "You carry two copies of the impaired OR7D4 WM variant, so androstenone probably smells weak, pleasant or of nothing to you."
+        }
+      },
+      "self_check": "Does uncastrated-boar pork, or a sweaty locker room, give off a strong urine-like smell to you that others don't notice?",
+      "evidence": {
+        "grade": "B",
+        "basis": "Functional (the WM receptor is severely impaired in vitro) plus association (Keller 2007), replicated in an independent sample (Knaapila 2012, P = 0.00002), a food study (Lunde 2012) and genome-wide data in Han Chinese (Li 2022, P < 9.3e-8 discovery).",
+        "pmids": [
+          "17873857",
+          "22362865",
+          "22567099"
+        ]
+      },
+      "populations": [
+        "EAS",
+        "EUR"
+      ],
+      "caveats": [
+        "Shifts the odds: in one study a quarter of people with two working copies still did not find androstenone strong.",
+        "Other OR7D4 variants and repeated exposure also change how androstenone smells.",
+        "Some sequencing reads at this site also match a second genomic location, so the genotype call deserves a quality check."
+      ],
+      "curator_note": "About 27% of overlapping 100-mers match a second location (UCSC hg19 mappability). P79L (rs61732668) is not covered."
+    },
+    {
+      "id": "hair_curl_tchh",
+      "title": "Hair curl (TCHH)",
+      "category": "appearance",
+      "gene": "TCHH",
+      "snp": {
+        "rsid": "rs11803731",
+        "chrom": "1",
+        "pos": 152083325,
+        "ref": "A",
+        "alt": "T",
+        "strand": "+"
+      },
+      "outcomes": {
+        "hom_ref": {
+          "label": "No straight-hair variant",
+          "sentence": "You carry no copy of the TCHH variant linked to straighter hair, so wavy or curly hair is somewhat more likely for you than for carriers."
+        },
+        "het": {
+          "label": "One straight-hair variant",
+          "sentence": "You carry one copy of the TCHH variant linked to straighter hair; in one large survey about 45% of people with one copy of a closely linked marker had straight hair, against 27% with none."
+        },
+        "hom_alt": {
+          "label": "Two straight-hair variants",
+          "sentence": "You carry two copies of the TCHH variant linked to straighter hair; in one large survey about half of people with two copies of a closely linked marker had straight hair, against 27% with none."
+        }
+      },
+      "self_check": "Is your natural hair straight rather than wavy or curly?",
+      "evidence": {
+        "grade": "B",
+        "basis": "Replicated genome-wide significant association: three Australian samples of European descent (P = 1.5e-31, Medland 2009); 23andMe customers (proxy rs17646946, minor allele straighter; Eriksson 2010); meta-analysis of three European cohorts and replication (proxy rs17646946, P = 5.8e-134 in 25,356 people; Liu 2018); lead hair-shape SNP at 1q21 in more than 6,000 admixed Latin Americans (rs11803731, P = 3e-12; Adhikari 2016). Missense variant; causality not proven.",
+        "pmids": [
+          "19896111",
+          "20585627",
+          "29220522",
+          "26926045"
+        ]
+      },
+      "populations": [
+        "AMR",
+        "EUR"
+      ],
+      "caveats": [
+        "Modest: this locus explains about 6% of the variation in hair shape in Europeans, and many people with no copy have straight hair.",
+        "The percentages come from a closely linked marker (rs17646946) in a self-report survey, not from this exact SNP.",
+        "Informative mainly for people of European ancestry; elsewhere nearly everyone has no copy."
+      ],
+      "curator_note": "Palindromic A/T; direction resolved from the amino acid (plus T = Met790 = straighter), Adhikari 2016 Table 1, frequency and LD with rs17646946. Added by the verifier, so checked by one agent plus the orchestrator's coordinate check only."
+    },
+    {
+      "id": "blond_hair_kitlg",
+      "title": "Blond hair variant (KITLG)",
+      "category": "appearance",
+      "gene": "KITLG",
+      "snp": {
+        "rsid": "rs12821256",
+        "chrom": "12",
+        "pos": 89328335,
+        "ref": "T",
+        "alt": "C",
+        "strand": "+"
+      },
+      "outcomes": {
+        "hom_ref": {
+          "label": "No blond-hair variant",
+          "sentence": "You carry no copy of the KITLG enhancer variant common in blond northern Europeans."
+        },
+        "het": {
+          "label": "One blond-hair variant",
+          "sentence": "You carry one copy of the northern-European KITLG variant that slightly reduces hair-follicle pigment signalling; it raises the odds of naturally blond hair."
+        },
+        "hom_alt": {
+          "label": "Two blond-hair variants",
+          "sentence": "You carry two copies of the KITLG blond-hair variant; together with other pigment genes this makes naturally light hair more likely."
+        }
+      },
+      "self_check": "Is your natural hair colour blond (before any greying)?",
+      "evidence": {
+        "grade": "B",
+        "basis": "Replicated genome-wide significant association (Icelandic discovery, Icelandic and Dutch replication; Sulem 2007) with functional follow-up: the SNP alters a LEF1 site in a hair-follicle enhancer and lightens hair in transgenic mice (Guenther 2014).",
+        "pmids": [
+          "24880339",
+          "17952075"
+        ]
+      },
+      "populations": [
+        "EUR"
+      ],
+      "caveats": [
+        "Shifts the odds only: roughly doubles the odds of blond versus brown hair per copy in northern Europeans, with smaller effects in other studies.",
+        "Hair colour is polygenic; many blond people do not carry this variant."
+      ],
+      "curator_note": "Guenther 2014 writes 'A to G' on the minus strand. GRCh37 plus strand is T>C, C = blond allele (inferred from strand; Sulem 2007 full text was not available)."
+    },
+    {
+      "id": "bitter_taste_quinine",
+      "title": "Tonic-water bitterness (quinine)",
+      "category": "taste_food",
+      "gene": "TAS2R19",
+      "snp": {
+        "rsid": "rs10772420",
+        "chrom": "12",
+        "pos": 11174276,
+        "ref": "G",
+        "alt": "A",
+        "strand": "+"
+      },
+      "outcomes": {
+        "hom_ref": {
+          "label": "Quinine tastes milder",
+          "sentence": "You carry two copies of the TAS2R19 version linked to rating quinine (the bitter in tonic water) as less intense."
+        },
+        "het": {
+          "label": "Average quinine bitterness",
+          "sentence": "You carry one copy of each version of the TAS2R19 quinine-taste variant."
+        },
+        "hom_alt": {
+          "label": "Quinine tastes more bitter",
+          "sentence": "You carry two copies of the TAS2R19 version linked to rating quinine as more intensely bitter."
+        }
+      },
+      "self_check": "Does plain tonic water taste unpleasantly bitter to you compared with how others describe it?",
+      "evidence": {
+        "grade": "B",
+        "basis": "Genome-wide significant in 1,457 Australian twins and siblings (P = 1.8e-15) and replicated in an independent US twin sample (Twinsburg, Ohio; n = 73, P = 1e-5) with the same allele (Reed 2010). A further twin study reports confirming the quinine association (Knaapila 2012, abstract only; its independence from Reed's US twins was not verified).",
+        "pmids": [
+          "20675712",
+          "22977065"
+        ]
+      },
+      "populations": [
+        "EUR"
+      ],
+      "caveats": [
+        "Modest effect: the locus explained about 6% of the variation in quinine bitterness ratings; treat as a nudge.",
+        "Thinnest replication in the panel: one discovery cohort plus a small second twin sample.",
+        "The variant may tag a nearby causal gene rather than TAS2R19 itself.",
+        "The site lies in a duplicated region of the bitter-receptor gene cluster, so the genotype call deserves a quality check."
+      ],
+      "curator_note": "Segmental duplication (about 91-93% identity with two nearby copies, UCSC hg19)."
+    },
+    {
+      "id": "alcohol_flush_adh1b",
+      "title": "Alcohol conversion speed (ADH1B)",
+      "category": "metabolism",
+      "gene": "ADH1B",
+      "snp": {
+        "rsid": "rs1229984",
+        "chrom": "4",
+        "pos": 100239319,
+        "ref": "T",
+        "alt": "C",
+        "strand": "+"
+      },
+      "outcomes": {
+        "hom_ref": {
+          "label": "Fast alcohol converter (2 copies)",
+          "sentence": "You carry two copies of ADH1B*2, which turns alcohol into acetaldehyde quickly; people with this version are somewhat more likely to flush or feel unwell after a drink."
+        },
+        "het": {
+          "label": "Fast alcohol converter (1 copy)",
+          "sentence": "You carry one copy of ADH1B*2, the fast version of the enzyme that turns alcohol into acetaldehyde; carriers are somewhat more likely to flush or feel unwell after a drink."
+        },
+        "hom_alt": {
+          "label": "Typical alcohol conversion",
+          "sentence": "You carry two copies of the common slower ADH1B*1 version, as most Europeans and Africans do."
+        }
+      },
+      "self_check": "Do you tend to feel flushed, hot or queasy quickly after an alcoholic drink?",
+      "evidence": {
+        "grade": "B",
+        "basis": "Replicated association with flushing in Europeans (Australian twins n = 4,597; two Copenhagen cohorts n = 1,216 and 6,784) and East Asians (15,105-person GWAS, Cho 2023); functional coding variant with faster ethanol oxidation.",
+        "pmids": [
+          "18996923",
+          "20205700",
+          "37875790"
+        ]
+      },
+      "populations": [
+        "EAS",
+        "EUR"
+      ],
+      "caveats": [
+        "Shifts the odds modestly; many carriers of the fast version do not flush.",
+        "In East Asians about 90% of people carry the fast version and flushing is driven mainly by ALDH2 (rs671), so this result adds little there.",
+        "The same variant has been studied in relation to drinking habits; this panel reports only the everyday reaction."
+      ],
+      "curator_note": "GRCh37 ref T = His48 (ADH1B*2, fast), rare outside East Asia: most Europeans have a hom-alt C/C row meaning 'typical'. A missing row is a true His/His only if the site was really read. Decision D8: flushing only, no dependence statistics."
+    },
+    {
+      "id": "pigmentation_slc45a2",
+      "title": "Hair and skin pigmentation (SLC45A2)",
+      "category": "appearance",
+      "gene": "SLC45A2",
+      "snp": {
+        "rsid": "rs16891982",
+        "chrom": "5",
+        "pos": 33951693,
+        "ref": "C",
+        "alt": "G",
+        "strand": "+"
+      },
+      "outcomes": {
+        "hom_ref": {
+          "label": "Two ancestral Leu374 alleles",
+          "sentence": "You carry two copies of the ancestral SLC45A2 Leu374 allele, the usual genotype outside Europe; among Europeans it is rare and linked to black hair and darker skin."
+        },
+        "het": {
+          "label": "One lighter-pigment allele",
+          "sentence": "You carry one copy of the SLC45A2 Phe374 allele, which reduces melanin production."
+        },
+        "hom_alt": {
+          "label": "Two lighter-pigment alleles",
+          "sentence": "You carry two copies of SLC45A2 Phe374, the allele behind much of the lighter skin and hair in Europeans."
+        }
+      },
+      "self_check": "Is your natural hair very dark (black) and skin olive or darker, rather than light?",
+      "evidence": {
+        "grade": "B",
+        "basis": "Replicated association with hair, skin and eye colour (Branicki 2008; Cook 2009 in 226 southern Europeans with melanocyte functional data; genome-wide significant for hair colour in 23andMe customers, Eriksson 2010 Table 3).",
+        "pmids": [
+          "18806926",
+          "18650849"
+        ]
+      },
+      "populations": [
+        "EUR"
+      ],
+      "caveats": [
+        "Large difference between populations; within Europeans the ancestral version is rare.",
+        "Pigmentation is polygenic; many other genes contribute."
+      ],
+      "curator_note": "Socially sensitive: present as evolution of pigmentation. Palindromic C/G; strand set from the amino acid: plus G = Phe374 (derived, lighter)."
+    }
+  ]
+}

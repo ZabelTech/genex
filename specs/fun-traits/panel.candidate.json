@@ -1,0 +1,1758 @@
+{
+ "generated": "2026-12-10",
+ "build": "GRCh37",
+ "strand": "plus",
+ "notes": "Candidate panel for independent verification. 'ref/ref', 'ref/alt', 'alt/alt' refer to the plus-strand ref_plus/alt_plus of the single variant. Entries with model 'rule' define named outcomes via the 'rule' string; their ref/ref etc. keys only point to the rule.",
+ "entries": [
+  {
+   "id": "lactase_persistence",
+   "title": "Digesting milk as an adult (lactase persistence)",
+   "category": "taste_food",
+   "variants": [
+    {
+     "rsid": "rs4988235",
+     "chrom": "2",
+     "pos_grch37": 136608646,
+     "ref_plus": "G",
+     "alt_plus": [
+      "A"
+     ],
+     "effect_allele_plus": "A",
+     "literature_notation": "LCT/MCM6 -13910 C/T (written C/T-13910 or -13910*T) on the LCT (minus) strand; T = persistence. Plus strand G/A; A = persistence.",
+     "coord_sources": [
+      "ensembl_grch37",
+      "dbsnp_vcf"
+     ]
+    },
+    {
+     "rsid": "rs41380347",
+     "chrom": "2",
+     "pos_grch37": 136608651,
+     "ref_plus": "A",
+     "alt_plus": [
+      "C"
+     ],
+     "effect_allele_plus": "C",
+     "literature_notation": "-13915 T/G on the LCT strand; G = persistence (Arabian allele). Plus strand A/C; C = persistence.",
+     "coord_sources": [
+      "ensembl_grch37",
+      "dbsnp_vcf"
+     ]
+    },
+    {
+     "rsid": "rs145946881",
+     "chrom": "2",
+     "pos_grch37": 136608746,
+     "ref_plus": "C",
+     "alt_plus": [
+      "G"
+     ],
+     "effect_allele_plus": "G",
+     "literature_notation": "-14010 G/C on the LCT strand; C = persistence (East African allele). Plus strand C/G; G = persistence. Palindromic C/G SNP: never infer strand from the alleles.",
+     "coord_sources": [
+      "ensembl_grch37",
+      "dbsnp_vcf"
+     ]
+    },
+    {
+     "rsid": "rs41525747",
+     "chrom": "2",
+     "pos_grch37": 136608643,
+     "ref_plus": "G",
+     "alt_plus": [
+      "C"
+     ],
+     "effect_allele_plus": "C",
+     "literature_notation": "-13907 C/G on the LCT strand; G = persistence (East African allele). Plus strand G/C; C = persistence. Palindromic C/G SNP.",
+     "coord_sources": [
+      "ensembl_grch37",
+      "dbsnp_vcf"
+     ]
+    }
+   ],
+   "model": "rule",
+   "rule": "n = total count of effect alleles (plus strand) across rs4988235-A, rs41380347-C, rs145946881-G, rs41525747-C. n == 0 -> 'non_persistent'; n >= 1 -> 'persistent'. Report 'persistent_two_copies' when one site is homozygous for its effect allele or n >= 2 (the label is the same trait; the extra copy only adds confidence). No phasing is needed because one persistence allele is sufficient (dominant). A site with no variant row counts as 0 effect alleles only under the lens's reference-genotype rule.",
+   "inheritance": "dominant",
+   "genotype_outcomes": {
+    "non_persistent": {
+     "label": "Lactase likely switches off",
+     "text": "You carry none of the known lactase-persistence variants, so like most adults worldwide your lactase enzyme probably declines after childhood; large servings of fresh milk may cause bloating or discomfort."
+    },
+    "persistent": {
+     "label": "Likely digests milk as an adult",
+     "text": "You carry one copy of a lactase-persistence variant; one copy is normally enough to keep the lactase enzyme switched on into adulthood."
+    },
+    "persistent_two_copies": {
+     "label": "Likely digests milk as an adult",
+     "text": "You carry two copies of lactase-persistence variants, so your lactase enzyme very probably stays switched on into adulthood."
+    },
+    "ref/ref": {
+     "label": "(see rule)",
+     "text": "For this entry use the rule outcomes; with only rs4988235 typed, G/G = non_persistent."
+    },
+    "ref/alt": {
+     "label": "(see rule)",
+     "text": "rs4988235 G/A = persistent."
+    },
+    "alt/alt": {
+     "label": "(see rule)",
+     "text": "rs4988235 A/A = persistent_two_copies."
+    }
+   },
+   "predictiveness": "Near-deterministic for lactase enzyme status in Europeans: Enattah 2002 found -13910 'completely associates with biochemically verified lactase non-persistence' in Finnish families and 236 individuals. Symptoms after milk are much less predictable (dose, gut flora, colonic adaptation), so the self-check is softer than the enzyme call.",
+   "evidence_grade": "A",
+   "evidence_basis": "Functional / textbook: -13910*T (rs4988235) completely associated with biochemically verified lactase persistence (Enattah 2002, 9 Finnish families + 236 individuals from 4 populations); the African/Arabian alleles were found by genotype-phenotype association in 470 Tanzanians, Kenyans and Sudanese and enhance LCT promoter transcription in vitro (Tishkoff 2007), and -13915*G correlates with intestinal lactase activity in Saudi biopsies (Imtiaz 2007).",
+   "pmids": [
+    "11788828",
+    "17159977",
+    "17911653"
+   ],
+   "populations": {
+    "established_in": [
+     "EUR",
+     "AFR",
+     "Middle East"
+    ],
+    "notes": "rs4988235 is the causal allele in Europe and South/Central Asia. Many lactase-persistent Africans and Arabians lack it and carry -13915G, -14010C or -13907G instead, which is why the rule uses all four. In East Asians none of these alleles is common (non-persistence is the norm). 1000 Genomes has no Middle Eastern or East African pastoralist samples, so the frequencies understate rs41380347 and rs145946881 in those groups."
+   },
+   "allele_freq": {
+    "EUR": 0.508,
+    "AFR": 0.0272,
+    "EAS": 0.0,
+    "SAS": 0.1135,
+    "AMR": 0.2161,
+    "source": "1000 Genomes phase 3 via Ensembl GRCh37 REST; frequency of the effect allele rs4988235-A (plus strand)",
+    "per_variant": {
+     "rs41380347": {
+      "EUR": 0.0,
+      "AFR": 0.0,
+      "EAS": 0.0,
+      "SAS": 0.0,
+      "AMR": 0.0043,
+      "source": "1000 Genomes phase 3 via Ensembl GRCh37 REST; frequency of the effect allele rs41380347-C (plus strand)"
+     },
+     "rs145946881": {
+      "EUR": 0.0,
+      "AFR": 0.0129,
+      "EAS": 0.0,
+      "SAS": 0.0,
+      "AMR": 0.0,
+      "source": "1000 Genomes phase 3 via Ensembl GRCh37 REST; frequency of the effect allele rs145946881-G (plus strand)"
+     },
+     "rs41525747": {
+      "EUR": 0.0,
+      "AFR": 0.0016,
+      "EAS": 0.0,
+      "SAS": 0.0,
+      "AMR": 0.0,
+      "source": "NCBI ALFA (release in Variation Services API build 20260205170148); AFR=ALFA 'African', AMR=ALFA Latin American 1+2; frequency of the effect allele rs41525747-C (plus strand)"
+     }
+    }
+   },
+   "self_check": "Can you drink a large glass of fresh milk on an empty stomach without bloating, cramps or wind in the following hours?",
+   "caveats": [
+    "The GRCh37 reference carries the non-persistence allele at all four sites, so a lactase-persistent person has variant rows and a non-persistent person usually has none.",
+    "Lactase non-persistence is not the same as clinically significant lactose intolerance; many non-persistent adults tolerate small amounts of milk, yoghurt or cheese.",
+    "Other, rarer persistence alleles have been reported and are not in this rule; a negative call in a person of African or Middle Eastern pastoralist ancestry is less certain.",
+    "Secondary lactase loss (gut infection, coeliac disease) can cause milk intolerance regardless of genotype."
+   ],
+   "verification": {
+    "coords": "verified",
+    "citations": "verified",
+    "notes": "Ensembl GRCh37 and dbSNP GRCh37 VCF agree on positions and REF for all four SNPs. rs41525747 has no 1000 Genomes data in Ensembl; frequency from ALFA. rs41380347/rs145946881/rs41525747 are rare in 1000 Genomes."
+   }
+  },
+  {
+   "id": "coffee_intake_cyp1a2",
+   "title": "Coffee consumption nudge (CYP1A1-CYP1A2)",
+   "category": "metabolism",
+   "variants": [
+    {
+     "rsid": "rs2472297",
+     "chrom": "15",
+     "pos_grch37": 75027880,
+     "ref_plus": "C",
+     "alt_plus": [
+      "T"
+     ],
+     "effect_allele_plus": "T",
+     "literature_notation": "Reported as rs2472297-T (Sulem 2011), the same as plus strand. Intergenic between CYP1A1 and CYP1A2; in LD with the Cornelis 2011 lead SNP rs2470893 (r2 0.66 in 1000 Genomes CEU, Ensembl LD endpoint).",
+     "coord_sources": [
+      "ensembl_grch37",
+      "dbsnp_vcf"
+     ]
+    }
+   ],
+   "model": "single_snp",
+   "inheritance": "additive",
+   "genotype_outcomes": {
+    "ref/ref": {
+     "label": "Typical coffee intake",
+     "text": "You carry no copy of the CYP1A1-CYP1A2 variant linked to drinking more coffee."
+    },
+    "ref/alt": {
+     "label": "Slightly more coffee",
+     "text": "You carry one copy of a variant near the caffeine-clearing enzyme CYP1A2; on average carriers drink about 0.2 cups more coffee a day."
+    },
+    "alt/alt": {
+     "label": "Somewhat more coffee",
+     "text": "You carry two copies of a variant near CYP1A2; on average this adds about 0.4 cups of coffee a day, probably because caffeine is cleared faster."
+    }
+   },
+   "predictiveness": "Weak: about 0.2 cups/day per allele (Sulem 2011, coffee drinkers). Shifts the average only; most of the person-to-person variation in coffee drinking is not explained.",
+   "evidence_grade": "B",
+   "evidence_basis": "Replicated genome-wide significant association: Sulem 2011 meta-analysis of Iceland, Netherlands, Sorbs and USA coffee drinkers plus Icelandic and Danish follow-up (P = 5.4e-14); the 15q24 CYP1A1-CYP1A2 locus independently reached genome-wide significance in 47,341 US Europeans (Cornelis 2011) and was confirmed in the 91,462-person Coffee and Caffeine Genetics Consortium (Cornelis 2015).",
+   "pmids": [
+    "21357676",
+    "21490707",
+    "25288136"
+   ],
+   "populations": {
+    "established_in": [
+     "EUR"
+    ],
+    "notes": "Effect allele is rare outside Europeans (absent in 1000 Genomes EAS). In non-European users nearly everyone is ref/ref, so the trait carries little information. Association held in smokers and non-smokers (Sulem 2011)."
+   },
+   "allele_freq": {
+    "EUR": 0.2147,
+    "AFR": 0.0144,
+    "EAS": 0.0,
+    "SAS": 0.0327,
+    "AMR": 0.0893,
+    "source": "1000 Genomes phase 3 via Ensembl GRCh37 REST; frequency of the effect allele rs2472297-T (plus strand)"
+   },
+   "self_check": "Do you drink more coffee than most people around you, without feeling jittery?",
+   "caveats": [
+    "Habit, culture and price dominate coffee intake; this variant is a nudge, not a predictor.",
+    "This is not the CYP1A2 'fast/slow metaboliser' SNP rs762551 used by many consumer tests; rs762551 was not a lead SNP in the caffeine GWAS cited here.",
+    "Smoking changes caffeine clearance independently of genotype (general pharmacology background, not separately sourced here)."
+   ],
+   "verification": {
+    "coords": "verified",
+    "citations": "verified",
+    "notes": "Coordinates agree between Ensembl and dbSNP. Direction from Sulem 2011 abstract (rs2472297-T increases consumption)."
+   }
+  },
+  {
+   "id": "caffeine_intake_ahr",
+   "title": "Caffeine intake nudge (AHR)",
+   "category": "metabolism",
+   "variants": [
+    {
+     "rsid": "rs4410790",
+     "chrom": "7",
+     "pos_grch37": 17284577,
+     "ref_plus": "T",
+     "alt_plus": [
+      "C"
+     ],
+     "effect_allele_plus": "C",
+     "literature_notation": "Cornelis 2011 reports effect allele T (EAF 0.38) with a negative beta, i.e. C = higher intake; the T frequency matches plus strand, so plus C = higher intake. Sulem 2011 reports the proxy rs6968865-T as the coffee-increasing allele (r2 = 0.98 with rs4410790 in 1000 Genomes CEU).",
+     "coord_sources": [
+      "ensembl_grch37",
+      "dbsnp_vcf"
+     ]
+    }
+   ],
+   "model": "single_snp",
+   "inheritance": "additive",
+   "genotype_outcomes": {
+    "ref/ref": {
+     "label": "Slightly less caffeine",
+     "text": "You carry two copies of the AHR variant linked to lower caffeine intake; on average people like you consume a little less caffeine."
+    },
+    "ref/alt": {
+     "label": "Average caffeine intake",
+     "text": "You carry one copy of each version of the AHR caffeine variant, the middle of the range."
+    },
+    "alt/alt": {
+     "label": "Slightly more caffeine",
+     "text": "You carry two copies of the AHR variant linked to higher caffeine intake (AHR switches on the caffeine-clearing enzyme CYP1A2); on average people like you consume a little more caffeine."
+    }
+   },
+   "predictiveness": "Weak: Cornelis 2011 reports a crude mean difference of 44 mg/day caffeine (roughly half a cup of coffee) between the two homozygotes; this SNP and the CYP1A2 SNP together explained 0.06-0.72% of variation in intake.",
+   "evidence_grade": "B",
+   "evidence_basis": "Replicated genome-wide significant association: lead SNP of the 7p21 locus in 47,341 US Europeans (P = 2.4e-19, Cornelis 2011); the same locus (proxy rs6968865) replicated in an independent Icelandic/Dutch/German/US/Danish meta-analysis (Sulem 2011) and in the 91,462-person consortium (Cornelis 2015).",
+   "pmids": [
+    "21490707",
+    "21357676",
+    "25288136"
+   ],
+   "populations": {
+    "established_in": [
+     "EUR"
+    ],
+    "notes": "Allele is common in all populations; association established in Europeans (Cornelis 2015 follow-up included African Americans). A small Japanese breath-test study (n = 130, PMID 32303460) linked rs4410790 to caffeine demethylation."
+   },
+   "allele_freq": {
+    "EUR": 0.6153,
+    "AFR": 0.4402,
+    "EAS": 0.4137,
+    "SAS": 0.4724,
+    "AMR": 0.3732,
+    "source": "1000 Genomes phase 3 via Ensembl GRCh37 REST; frequency of the effect allele rs4410790-C (plus strand)"
+   },
+   "self_check": "Compared with friends, do you get through more coffee, tea or cola in a day?",
+   "caveats": [
+    "Effect is small; most people will not notice it.",
+    "Reference allele T is the lower-intake allele, so ref/ref is not 'typical' here: it is the low end."
+   ],
+   "verification": {
+    "coords": "verified",
+    "citations": "verified",
+    "notes": "Coordinates agree. Direction from Cornelis 2011 full text Table 2 (EA T, beta -0.15) because the abstract does not name the SNP; cross-checked against Sulem 2011 proxy via Ensembl LD (r2 0.98)."
+   }
+  },
+  {
+   "id": "bitter_taste_ptc",
+   "title": "Tasting the bitterness of PTC/PROP and raw brassicas (TAS2R38)",
+   "category": "taste_food",
+   "variants": [
+    {
+     "rsid": "rs713598",
+     "chrom": "7",
+     "pos_grch37": 141673345,
+     "ref_plus": "C",
+     "alt_plus": [
+      "G"
+     ],
+     "effect_allele_plus": "G",
+     "literature_notation": "TAS2R38 A49P (P49A). TAS2R38 is on the minus strand: the gene-strand codon change is GCA (Ala) -> CCA (Pro). Plus strand C = Ala49 (non-taster AVI haplotype), G = Pro49 (taster PAV haplotype). Palindromic C/G SNP: papers and arrays differ in strand, so always map via the amino acid.",
+     "coord_sources": [
+      "ensembl_grch37",
+      "dbsnp_vcf"
+     ],
+     "note": "Ensembl also maps this rsID to a GRCh37 patch (HG7_PATCH); the primary-assembly mapping is used."
+    }
+   ],
+   "model": "single_snp",
+   "inheritance": "dominant",
+   "genotype_outcomes": {
+    "ref/ref": {
+     "label": "Probably a non-taster",
+     "text": "You carry two copies of the non-taster version (AVI) of the bitter receptor TAS2R38, so PTC/PROP test strips probably taste of little or nothing to you."
+    },
+    "ref/alt": {
+     "label": "Probably a taster",
+     "text": "You carry one taster (PAV) copy of TAS2R38; one copy is usually enough to taste PTC/PROP as bitter."
+    },
+    "alt/alt": {
+     "label": "Probably a strong taster",
+     "text": "You carry two taster (PAV) copies of TAS2R38, so PTC/PROP probably tastes strongly bitter, and you may find raw broccoli, kale or grapefruit more bitter than others do."
+    }
+   },
+   "predictiveness": "Strong: TAS2R38 haplotypes 'completely explain the bimodal distribution' and 55-85% of variance in PTC sensitivity (Kim 2003); rs713598 alone accounted for 45.9% of PROP intensity variance (Reed 2010). Effect on liking of vegetables is much weaker.",
+   "evidence_grade": "A",
+   "evidence_basis": "Functional / textbook: positional cloning of TAS2R38 (Kim 2003), receptor variants functionally distinct in vitro (Bufe 2005), and rs713598 the top GWAS hit for PROP in 1,457 twins (P = 1.6e-104, Reed 2010). PAV dominant, AVI recessive (Boxer 2015).",
+   "pmids": [
+    "12595690",
+    "20675712",
+    "26405625"
+   ],
+   "populations": {
+    "established_in": [
+     "EUR",
+     "global"
+    ],
+    "notes": "Haplotypes are global (Kim 2003: five haplotypes worldwide). Rare haplotypes (AAV, AAI, PAI; about 4% of haplotypes in Boxer 2015) give intermediate sensitivity and are mis-scored by a single SNP."
+   },
+   "allele_freq": {
+    "EUR": 0.4225,
+    "AFR": 0.475,
+    "EAS": 0.6756,
+    "SAS": 0.3446,
+    "AMR": 0.6585,
+    "source": "1000 Genomes phase 3 via Ensembl GRCh38 REST; frequency of the effect allele rs713598-G (plus strand)"
+   },
+   "self_check": "Do raw broccoli, Brussels sprouts or grapefruit taste noticeably bitter to you, or did a PTC/PROP taste strip at school taste horribly bitter?",
+   "caveats": [
+    "Single-SNP call; the full haplotype uses rs713598, rs1726866 (A262V) and rs10246939 (V296I), which are in strong LD.",
+    "The GRCh37 reference carries the non-taster Ala49 allele, so ref/ref = likely non-taster.",
+    "PROP 'supertasting' also depends on tongue papilla density and other genes."
+   ],
+   "verification": {
+    "coords": "verified",
+    "citations": "verified",
+    "notes": "Ensembl and dbSNP agree (chr7:141673345 C>G). Amino-acid mapping confirmed with Ensembl VEP (G = Pro49). No 1000 Genomes data in Ensembl GRCh37 for this rsID; frequencies from Ensembl GRCh38 (same 1000 Genomes data)."
+   }
+  },
+  {
+   "id": "bitter_taste_quinine",
+   "title": "How bitter tonic water tastes (quinine, TAS2R19)",
+   "category": "taste_food",
+   "variants": [
+    {
+     "rsid": "rs10772420",
+     "chrom": "12",
+     "pos_grch37": 11174276,
+     "ref_plus": "G",
+     "alt_plus": [
+      "A"
+     ],
+     "effect_allele_plus": "A",
+     "literature_notation": "TAS2R19 R299C (formerly TAS2R48). Gene on minus strand: CGC (Arg) -> TGC (Cys). Reed 2010 states 'The TAS2R19 A allele corresponds to the cysteine', i.e. plus-strand notation; plus A = Cys = more intense quinine bitterness.",
+     "coord_sources": [
+      "ensembl_grch37",
+      "dbsnp_vcf"
+     ]
+    }
+   ],
+   "model": "single_snp",
+   "inheritance": "additive",
+   "genotype_outcomes": {
+    "ref/ref": {
+     "label": "Quinine tastes milder",
+     "text": "You carry two copies of the TAS2R19 version linked to rating quinine (the bitter in tonic water) as less intense."
+    },
+    "ref/alt": {
+     "label": "Average quinine bitterness",
+     "text": "You carry one copy of each version of the TAS2R19 quinine-taste variant."
+    },
+    "alt/alt": {
+     "label": "Quinine tastes more bitter",
+     "text": "You carry two copies of the TAS2R19 version linked to rating quinine as more intensely bitter."
+    }
+   },
+   "predictiveness": "Weak to modest: the locus explained 5.8% of variance in quinine intensity ratings (Reed 2010); causal variant not resolved because of tight LD with salivary proline-rich protein genes.",
+   "evidence_grade": "B",
+   "evidence_basis": "Genome-wide significant in 1,457 Australian twins and siblings (P = 1.8e-15) and replicated in an independent US twin sample (P = 1e-5, n about 69) with the same allele (Reed 2010); association reconfirmed in a further twin study (Knaapila 2012).",
+   "pmids": [
+    "20675712",
+    "22977065"
+   ],
+   "populations": {
+    "established_in": [
+     "EUR"
+    ],
+    "notes": "Both samples were of European ancestry. No data on transfer to other populations."
+   },
+   "allele_freq": {
+    "EUR": 0.5107,
+    "AFR": 0.3698,
+    "EAS": 0.222,
+    "SAS": 0.2746,
+    "AMR": 0.4409,
+    "source": "NCBI ALFA (release in Variation Services API build 20260205170148); AFR=ALFA 'African', AMR=ALFA Latin American 1+2; frequency of the effect allele rs10772420-A (plus strand)"
+   },
+   "self_check": "Does plain tonic water taste unpleasantly bitter to you compared with how others describe it?",
+   "caveats": [
+    "The replication sample was small; treat as a nudge.",
+    "The variant may tag a nearby causal gene rather than TAS2R19 itself."
+   ],
+   "verification": {
+    "coords": "verified",
+    "citations": "verified",
+    "notes": "Coordinates agree (Ensembl/dbSNP, chr12:11174276 G>A). Direction from Reed 2010 full text (PMC2951861). Frequencies from NCBI ALFA because Ensembl has no population data for this rsID."
+   }
+  },
+  {
+   "id": "asparagus_odour",
+   "title": "Smelling 'asparagus pee'",
+   "category": "senses",
+   "variants": [
+    {
+     "rsid": "rs4481887",
+     "chrom": "1",
+     "pos_grch37": 248496863,
+     "ref_plus": "A",
+     "alt_plus": [
+      "G"
+     ],
+     "effect_allele_plus": "G",
+     "literature_notation": "Eriksson 2010 reports alleles G/A with minor allele A (MAF 0.26) decreasing the odds of anosmia; plus-strand notation (GRCh37 ref A is the minor allele). Near OR2M7 in the 1q44 olfactory-receptor cluster.",
+     "coord_sources": [
+      "ensembl_grch37",
+      "dbsnp_vcf"
+     ]
+    }
+   ],
+   "model": "single_snp",
+   "inheritance": "dominant",
+   "genotype_outcomes": {
+    "ref/ref": {
+     "label": "Probably smells it",
+     "text": "You carry two copies of the olfactory-receptor variant linked to noticing the sulphurous smell of urine after eating asparagus (about 74% of people with this genotype reported smelling it)."
+    },
+    "ref/alt": {
+     "label": "Probably smells it",
+     "text": "You carry one copy of the variant linked to smelling asparagus urine; one copy seems enough (about 71% of people with this genotype reported smelling it)."
+    },
+    "alt/alt": {
+     "label": "Higher chance you can't smell it",
+     "text": "You carry no copy of the smell-promoting variant; people with this genotype more often cannot smell asparagus urine (about 43% reported not smelling it, versus about 26-29% of carriers)."
+    }
+   },
+   "predictiveness": "Shifts the odds: dominant-model OR 0.48 for anosmia per carrier status; anosmia 43.3% in G/G versus 29.1% in G/A and 26.0% in A/A (Eriksson 2010, Table 9, 23andMe self-report).",
+   "evidence_grade": "B",
+   "evidence_basis": "Replicated genome-wide significant association: discovered in a 23andMe cohort (Eriksson 2010), confirmed in a small psychophysical study (Pelchat 2011) and, independently, genome-wide significant (P = 1.41e-43) in 6,909 European-Americans from the Nurses' Health Study and Health Professionals Follow-up Study (Markt 2016).",
+   "pmids": [
+    "20585627",
+    "27965198",
+    "20876394"
+   ],
+   "populations": {
+    "established_in": [
+     "EUR"
+    ],
+    "notes": "All three studies were of European ancestry. Markt 2016 found three independent signals in the region, so this single SNP captures only part of the genetics."
+   },
+   "allele_freq": {
+    "EUR": 0.7227,
+    "AFR": 0.9002,
+    "EAS": 0.8621,
+    "SAS": 0.8978,
+    "AMR": 0.7824,
+    "source": "1000 Genomes phase 3 via Ensembl GRCh37 REST; frequency of the effect allele rs4481887-G (plus strand)"
+   },
+   "self_check": "After eating asparagus, do you notice a strong, sulphurous smell in your urine?",
+   "caveats": [
+    "Not everyone produces the odour; a person who cannot smell it may simply not produce it (Pelchat 2011).",
+    "The GRCh37 reference carries the minor 'can smell' allele A; most people are alt/alt.",
+    "Self-reported phenotype in all GWAS."
+   ],
+   "verification": {
+    "coords": "verified",
+    "citations": "verified",
+    "notes": "Coordinates agree. Direction and genotype percentages from Eriksson 2010 full text (PMC2891811, Table 9); Markt 2016 replication P value from its full text (PMC5154975) because its abstract names other lead SNPs."
+   }
+  },
+  {
+   "id": "earwax_type",
+   "title": "Wet or dry earwax (and underarm odour)",
+   "category": "appearance",
+   "variants": [
+    {
+     "rsid": "rs17822931",
+     "chrom": "16",
+     "pos_grch37": 48258198,
+     "ref_plus": "C",
+     "alt_plus": [
+      "T"
+     ],
+     "effect_allele_plus": "T",
+     "literature_notation": "ABCC11 538G>A (G180R) on the gene (minus) strand; A = dry earwax. Plus strand C/T; T = dry (Arg180).",
+     "coord_sources": [
+      "ensembl_grch37",
+      "dbsnp_vcf"
+     ]
+    }
+   ],
+   "model": "single_snp",
+   "inheritance": "recessive",
+   "genotype_outcomes": {
+    "ref/ref": {
+     "label": "Wet earwax",
+     "text": "You carry two working copies of ABCC11, so your earwax is almost certainly the wet, sticky, yellow-brown type and you produce typical underarm odour."
+    },
+    "ref/alt": {
+     "label": "Wet earwax",
+     "text": "You carry one working copy of ABCC11, which is enough for wet, sticky earwax and typical underarm odour."
+    },
+    "alt/alt": {
+     "label": "Dry earwax",
+     "text": "You carry two copies of the ABCC11 538A variant, so your earwax is almost certainly the dry, flaky, grey type and you likely have much less underarm odour."
+    }
+   },
+   "predictiveness": "Near-deterministic for earwax: 'The AA genotype corresponds to dry earwax, and GA and GG to wet type' (Yoshiura 2006). For underarm odour, A/A homozygotes have much lower odour but not none (Harker 2014); A/A were almost 5-fold over-represented among people who rarely use deodorant (Rodriguez 2013, ~17,000 ALSPAC).",
+   "evidence_grade": "A",
+   "evidence_basis": "Functional / textbook: SNP shown to determine earwax type with functional transport assay (Yoshiura 2006, 'the first example of DNA polymorphism determining a visible genetic trait'); body-odour effect replicated in ALSPAC (N about 17,000, P = 3.7e-20) and an odour/metabolomic study (Harker 2014).",
+   "pmids": [
+    "16444273",
+    "23325016",
+    "24076068"
+   ],
+   "populations": {
+    "established_in": [
+     "EAS",
+     "EUR"
+    ],
+    "notes": "Holds in all populations. A rare 27-bp ABCC11 deletion found in a few people of Asian ancestry also causes dry earwax and is not covered."
+   },
+   "allele_freq": {
+    "EUR": 0.1362,
+    "AFR": 0.0121,
+    "EAS": 0.7798,
+    "SAS": 0.4816,
+    "AMR": 0.1398,
+    "source": "1000 Genomes phase 3 via Ensembl GRCh37 REST; frequency of the effect allele rs17822931-T (plus strand)"
+   },
+   "self_check": "Is your earwax dry and flaky (grey/white) rather than sticky and yellow-brown?",
+   "caveats": [
+    "The rare ABCC11 27-bp deletion (Asian ancestry) can make a G/A person dry-type.",
+    "Body odour also depends on hygiene, diet and skin bacteria; the odour claim is a tendency, not a guarantee."
+   ],
+   "verification": {
+    "coords": "verified",
+    "citations": "verified",
+    "notes": "Coordinates agree. VEP confirms plus T = Arg180."
+   }
+  },
+  {
+   "id": "alcohol_flush_aldh2",
+   "title": "Alcohol flush ('Asian glow', ALDH2)",
+   "category": "metabolism",
+   "variants": [
+    {
+     "rsid": "rs671",
+     "chrom": "12",
+     "pos_grch37": 112241766,
+     "ref_plus": "G",
+     "alt_plus": [
+      "A"
+     ],
+     "effect_allele_plus": "A",
+     "literature_notation": "ALDH2 Glu487Lys (mature-protein numbering; Glu504Lys in the precursor, as Ensembl VEP reports). ALDH2 is on the plus strand: G (Glu, ALDH2*1) / A (Lys, ALDH2*2).",
+     "coord_sources": [
+      "ensembl_grch37",
+      "dbsnp_vcf"
+     ]
+    }
+   ],
+   "model": "single_snp",
+   "inheritance": "dominant",
+   "genotype_outcomes": {
+    "ref/ref": {
+     "label": "No ALDH2 flush",
+     "text": "You have two working copies of ALDH2, the enzyme that clears acetaldehyde, so you do not have the classic East Asian alcohol flush from this gene."
+    },
+    "ref/alt": {
+     "label": "Likely flushes with alcohol",
+     "text": "You carry one copy of ALDH2*2, which disables much of the enzyme; most carriers turn red, feel warm and get a fast heartbeat after a small drink."
+    },
+    "alt/alt": {
+     "label": "Strong flush, alcohol poorly tolerated",
+     "text": "You carry two copies of ALDH2*2 and have almost no ALDH2 activity; even a small amount of alcohol is likely to cause intense flushing and feeling unwell."
+    }
+   },
+   "predictiveness": "Near-deterministic for the flushing tendency: the inactive allele is dominant (Crabb 1989); in 4,051 Japanese men the ALDH2*2 carrier odds ratio for current or former flushing was 23.0 (Yokoyama 2020, PMID 32084087).",
+   "evidence_grade": "A",
+   "evidence_basis": "Functional / textbook: Glu->Lys substitution inactivates the enzyme and the inactive allele is dominant (Crabb 1989); confirmed as the lead flushing locus in a 15,105-person East Asian GWAS (Cho 2023).",
+   "pmids": [
+    "2562960",
+    "37875790"
+   ],
+   "populations": {
+    "established_in": [
+     "EAS"
+    ],
+    "notes": "Essentially absent outside East Asia (1000 Genomes EUR 0, SAS 0). Europeans who flush do so for other reasons (see ADH1B entry)."
+   },
+   "allele_freq": {
+    "EUR": 0.0,
+    "AFR": 0.0015,
+    "EAS": 0.1736,
+    "SAS": 0.0,
+    "AMR": 0.0029,
+    "source": "1000 Genomes phase 3 via Ensembl GRCh37 REST; frequency of the effect allele rs671-A (plus strand)"
+   },
+   "self_check": "Does your face or neck go red, hot or blotchy after one drink of alcohol?",
+   "caveats": [
+    "Heterozygous carriers who drink have a higher oesophageal-cancer risk (meta-analysis of 31 case-control studies, AG/GG OR 1.39, higher in drinking men; PMID 25848305); the product should not frame ALDH2*2 as just a party trick or suggest ways to hide the flush.",
+    "Tolerance can develop in heterozygotes who drink regularly, so some carriers report no longer flushing."
+   ],
+   "verification": {
+    "coords": "verified",
+    "citations": "verified",
+    "notes": "Coordinates agree. VEP: plus A = Lys."
+   }
+  },
+  {
+   "id": "alcohol_flush_adh1b",
+   "title": "Fast alcohol conversion and flushing (ADH1B)",
+   "category": "metabolism",
+   "variants": [
+    {
+     "rsid": "rs1229984",
+     "chrom": "4",
+     "pos_grch37": 100239319,
+     "ref_plus": "T",
+     "alt_plus": [
+      "C"
+     ],
+     "effect_allele_plus": "T",
+     "literature_notation": "ADH1B Arg48His (also written Arg47His; ADH1B*2 = His). Gene on the minus strand; literature usually writes G>A or 'G-allele (48Arg) / A-allele (48His)' on the gene strand. Plus strand: C = Arg48 (ADH1B*1), T = His48 (ADH1B*2, fast). NOTE: the GRCh37 reference carries the T (His, *2) allele, so the effect allele is the REFERENCE allele.",
+     "coord_sources": [
+      "ensembl_grch37",
+      "dbsnp_vcf"
+     ]
+    }
+   ],
+   "model": "single_snp",
+   "inheritance": "dominant",
+   "genotype_outcomes": {
+    "ref/ref": {
+     "label": "Fast alcohol converter (2 copies)",
+     "text": "You carry two copies of ADH1B*2, which turns alcohol into acetaldehyde quickly; people like you more often flush and tend to drink less."
+    },
+    "ref/alt": {
+     "label": "Fast alcohol converter (1 copy)",
+     "text": "You carry one copy of ADH1B*2, the fast version of the enzyme that turns alcohol into acetaldehyde; carriers more often flush or feel unwell after drinking and tend to drink less."
+    },
+    "alt/alt": {
+     "label": "Typical alcohol conversion",
+     "text": "You carry two copies of the common slower ADH1B*1 version, as most Europeans and Africans do."
+    }
+   },
+   "predictiveness": "Shifts the odds: in Danes, A/G+A/A (His carriers) had OR 1.82 for alcohol-induced 'hypersensitivity' reactions (Linneberg 2010); in Australian twins His carriers reported more flushing (P = 8.2e-7) and lower consumption (Macgregor 2009); among Japanese, ADH1B*2 carriers OR 2.27 for flushing (Yokoyama 2020).",
+   "evidence_grade": "B",
+   "evidence_basis": "Replicated association with flushing in Europeans (Australian twins n = 4,597; two Copenhagen cohorts n = 1,216 and 6,784) and East Asians (15,105-person GWAS, Cho 2023); functional coding variant with faster ethanol oxidation.",
+   "pmids": [
+    "18996923",
+    "20205700",
+    "37875790"
+   ],
+   "populations": {
+    "established_in": [
+     "EUR",
+     "EAS"
+    ],
+    "notes": "His allele is common in East Asia (about 70% in 1000 Genomes EAS) and rare in Europe (about 3%). In East Asians, ALDH2 rs671 dominates flushing; ADH1B adds to it."
+   },
+   "allele_freq": {
+    "EUR": 0.0288,
+    "AFR": 0.0015,
+    "EAS": 0.6974,
+    "SAS": 0.0204,
+    "AMR": 0.0576,
+    "source": "1000 Genomes phase 3 via Ensembl GRCh37 REST; frequency of the effect allele rs1229984-T (plus strand)"
+   },
+   "self_check": "Do you tend to feel flushed, hot or queasy quickly after a drink, and stop sooner than friends?",
+   "caveats": [
+    "Medical framing must be avoided: ADH1B*2 is also associated with lower risk of alcohol dependence; the panel reports only the everyday reaction.",
+    "Reference/alternate inversion: most Europeans will show a homozygous-ALT row (C/C) that means 'typical'; absence of a row means the rare His/His genotype only if the site is confirmed callable."
+   ],
+   "verification": {
+    "coords": "verified",
+    "citations": "verified",
+    "notes": "Coordinates agree (Ensembl allele_string T/A/C/G; dbSNP REF T). VEP: plus T = His48, C = Arg48. Reference carries the derived His allele; flagged in literature_notation."
+   }
+  },
+  {
+   "id": "muscle_actn3",
+   "title": "Sprint-muscle protein alpha-actinin-3 (ACTN3 R577X)",
+   "category": "sport",
+   "variants": [
+    {
+     "rsid": "rs1815739",
+     "chrom": "11",
+     "pos_grch37": 66328095,
+     "ref_plus": "T",
+     "alt_plus": [
+      "C"
+     ],
+     "effect_allele_plus": "T",
+     "literature_notation": "ACTN3 R577X (c.1729C>T; ACTN3 is on the plus strand). Plus C = Arg577 (R), T = stop (X). The GRCh37 reference carries the X (T) allele, so the effect allele (X) is the REFERENCE allele. Ensembl VEP numbers it codon 620 on a longer transcript and calls the alt C 'stop_lost'.",
+     "coord_sources": [
+      "ensembl_grch37",
+      "dbsnp_vcf"
+     ]
+    }
+   ],
+   "model": "single_snp",
+   "inheritance": "recessive",
+   "genotype_outcomes": {
+    "ref/ref": {
+     "label": "No alpha-actinin-3 (XX)",
+     "text": "You carry two copies of ACTN3 577X, so your fast-twitch muscle fibres make no alpha-actinin-3; about 18% of Europeans share this harmless genotype, which is less common among elite sprinters."
+    },
+    "ref/alt": {
+     "label": "Makes alpha-actinin-3 (RX)",
+     "text": "You carry one working copy of ACTN3, enough to make the fast-muscle protein alpha-actinin-3."
+    },
+    "alt/alt": {
+     "label": "Makes alpha-actinin-3 (RR)",
+     "text": "You carry two working copies of ACTN3; this RR genotype is over-represented among elite sprint and power athletes."
+    }
+   },
+   "predictiveness": "Deterministic for the protein (XX = absent; North 1999 / Yang 2003) but weak for performance: R allele OR 1.28 in power athletes versus controls (meta-analysis of 25 studies, 14,541 people, El Ouali 2024); no association with grip strength or physical capability in about 15,000 general-population adults (Alfred 2011).",
+   "evidence_grade": "B",
+   "evidence_basis": "Functional null variant with textbook status (absent protein in 18% of white people, Yang 2003); association with sprint/power athletic status replicated across many cohorts and meta-analyses, modest effect.",
+   "pmids": [
+    "12879365",
+    "21542061",
+    "38609671"
+   ],
+   "populations": {
+    "established_in": [
+     "EUR",
+     "EAS"
+    ],
+    "notes": "X allele is common outside Africa (about 0.43-0.59) and uncommon in Africans (about 0.12); athletic associations are best established in Europeans (Alfred 2011)."
+   },
+   "allele_freq": {
+    "EUR": 0.4344,
+    "AFR": 0.115,
+    "EAS": 0.4435,
+    "SAS": 0.5869,
+    "AMR": 0.572,
+    "source": "1000 Genomes phase 3 via Ensembl GRCh37 REST; frequency of the effect allele rs1815739-T (plus strand)"
+   },
+   "self_check": "Have you always been relatively better at short explosive efforts (sprints, jumps) than at long steady endurance?",
+   "caveats": [
+    "Grade applies to the athletic claim; the protein status itself is certain.",
+    "Training, body size and many other genes matter far more than ACTN3 for any individual.",
+    "Reference/alternate inversion: XX people have no variant row."
+   ],
+   "verification": {
+    "coords": "verified",
+    "citations": "verified",
+    "notes": "Coordinates agree (dbSNP REF T; Ensembl allele_string T/C/A). VEP confirms C = Arg, T = stop."
+   }
+  },
+  {
+   "id": "eye_colour_herc2",
+   "title": "Blue versus brown eyes (HERC2/OCA2)",
+   "category": "appearance",
+   "variants": [
+    {
+     "rsid": "rs12913832",
+     "chrom": "15",
+     "pos_grch37": 28365618,
+     "ref_plus": "A",
+     "alt_plus": [
+      "G"
+     ],
+     "effect_allele_plus": "G",
+     "literature_notation": "HERC2 intron 86, regulates OCA2. Sturm 2008 and Cook 2009 write it on the HERC2 (minus) strand as T/C with C = blue. Plus strand A/G; G = blue, A = brown.",
+     "coord_sources": [
+      "ensembl_grch37",
+      "dbsnp_vcf"
+     ]
+    }
+   ],
+   "model": "single_snp",
+   "inheritance": "recessive",
+   "genotype_outcomes": {
+    "ref/ref": {
+     "label": "Brown eyes likely",
+     "text": "You carry two copies of the HERC2 version that keeps the eye-pigment gene OCA2 switched on, so brown (or dark) eyes are most likely."
+    },
+    "ref/alt": {
+     "label": "Brown or hazel likely",
+     "text": "You carry one blue-eye copy and one brown-eye copy at HERC2; brown, hazel or green eyes are most likely, and blue is uncommon."
+    },
+    "alt/alt": {
+     "label": "Blue (or light) eyes likely",
+     "text": "You carry two copies of the HERC2 blue-eye variant, which turns down OCA2 in the iris; blue or other light eyes are most likely."
+    }
+   },
+   "predictiveness": "Strong in Europeans: this single SNP predicted eye colour with R2 = 0.68 (ordinal regression, Sturm 2008); the A allele is associated with darker eyes (Eriksson 2010). Green/hazel shades need other genes (OCA2 rs1800407, SLC24A4, TYR).",
+   "evidence_grade": "A",
+   "evidence_basis": "Functional and replicated: conserved regulatory element whose blue allele reduces OCA2 expression (Sturm 2008, 300-3,000 Europeans); HERC2 identified by three independent GWAS and linkage in 1,406 + 1,292 Dutch (Kayser 2008); replicated in 23andMe (Eriksson 2010).",
+   "pmids": [
+    "18252222",
+    "18252221",
+    "20585627"
+   ],
+   "populations": {
+    "established_in": [
+     "EUR"
+    ],
+    "notes": "The blue allele is rare outside Europe and the Near East (1000 Genomes EAS 0.002, AFR 0.03), so in non-Europeans this SNP mainly confirms brown eyes."
+   },
+   "allele_freq": {
+    "EUR": 0.6362,
+    "AFR": 0.028,
+    "EAS": 0.002,
+    "SAS": 0.0706,
+    "AMR": 0.2017,
+    "source": "1000 Genomes phase 3 via Ensembl GRCh37 REST; frequency of the effect allele rs12913832-G (plus strand)"
+   },
+   "self_check": "What colour are your eyes: blue/grey, green/hazel, or brown?",
+   "caveats": [
+    "G/G people can have green or light-brown eyes, and A/G people occasionally blue; full prediction needs a multi-SNP model (excluded from v1).",
+    "Report 'likely', not 'certain'."
+   ],
+   "verification": {
+    "coords": "verified",
+    "citations": "verified",
+    "notes": "Coordinates agree. Strand: Sturm 2008 'C allele ... blue' is on the HERC2 minus strand; plus G frequency (EUR 0.64) matches the blue allele frequency."
+   }
+  },
+  {
+   "id": "red_hair_mc1r",
+   "title": "Red hair, freckles and sunburn (MC1R)",
+   "category": "appearance",
+   "variants": [
+    {
+     "rsid": "rs1805006",
+     "chrom": "16",
+     "pos_grch37": 89985918,
+     "ref_plus": "C",
+     "alt_plus": [
+      "A"
+     ],
+     "effect_allele_plus": "A",
+     "literature_notation": "MC1R D84E (c.252C>A); MC1R on the plus strand; A = Glu84 (strong 'R' red-hair allele).",
+     "coord_sources": [
+      "ensembl_grch37",
+      "dbsnp_vcf"
+     ]
+    },
+    {
+     "rsid": "rs1805007",
+     "chrom": "16",
+     "pos_grch37": 89986117,
+     "ref_plus": "C",
+     "alt_plus": [
+      "T"
+     ],
+     "effect_allele_plus": "T",
+     "literature_notation": "MC1R R151C (c.451C>T); plus T = Cys151 ('R' allele).",
+     "coord_sources": [
+      "ensembl_grch37",
+      "dbsnp_vcf"
+     ]
+    },
+    {
+     "rsid": "rs1805008",
+     "chrom": "16",
+     "pos_grch37": 89986144,
+     "ref_plus": "C",
+     "alt_plus": [
+      "T"
+     ],
+     "effect_allele_plus": "T",
+     "literature_notation": "MC1R R160W (c.478C>T); plus T = Trp160 ('R' allele).",
+     "coord_sources": [
+      "ensembl_grch37",
+      "dbsnp_vcf"
+     ]
+    },
+    {
+     "rsid": "rs1805009",
+     "chrom": "16",
+     "pos_grch37": 89986546,
+     "ref_plus": "G",
+     "alt_plus": [
+      "C"
+     ],
+     "effect_allele_plus": "C",
+     "literature_notation": "MC1R D294H (c.880G>C); plus C = His294 ('R' allele). Palindromic G/C SNP.",
+     "coord_sources": [
+      "ensembl_grch37",
+      "dbsnp_vcf"
+     ]
+    }
+   ],
+   "model": "rule",
+   "rule": "R = total count of effect alleles (plus strand) across rs1805006-A, rs1805007-T, rs1805008-T, rs1805009-C (each site contributes 0, 1 or 2). R == 0 -> 'no_R'; R == 1 -> 'one_R'; R >= 2 -> 'two_R'. No phasing: two R alleles at different sites are almost always on different chromosomes (compound heterozygote); a cis pair is rare and would be over-called as two_R.",
+   "inheritance": "recessive",
+   "genotype_outcomes": {
+    "no_R": {
+     "label": "No major red-hair variant",
+     "text": "You carry none of the four strong MC1R red-hair variants, so natural red hair is unlikely (it can still occur through rarer variants)."
+    },
+    "one_R": {
+     "label": "Red-hair carrier",
+     "text": "You carry one strong MC1R red-hair variant: red hair is unlikely, but carriers more often have freckles, fair skin that burns, or reddish tints in a beard."
+    },
+    "two_R": {
+     "label": "Red hair likely",
+     "text": "You carry two strong MC1R red-hair variants; most people with this combination have red or strawberry-blond hair, pale skin that burns, and freckles."
+    },
+    "ref/ref": {
+     "label": "(see rule)",
+     "text": "Use the rule outcomes."
+    },
+    "ref/alt": {
+     "label": "(see rule)",
+     "text": "Use the rule outcomes."
+    },
+    "alt/alt": {
+     "label": "(see rule)",
+     "text": "Use the rule outcomes."
+    }
+   },
+   "predictiveness": "Strong: these 'R' alleles each carried OR 63.3 for red hair, and 67.1% of R/R individuals had red hair (Duffy 2004, 2,331 Australian twins and family members; the sentence is quoted in research.md and is read here as the fraction of R/R who were red-haired). MC1R is 'necessary but not always sufficient' (Box 1997).",
+   "evidence_grade": "A",
+   "evidence_basis": "Functional and replicated: four variants 'strongly associated with red hair and fair skin' (Duffy 2004); R151C, R160W, D294H associated with red hair in twins (Box 1997); reduced receptor function and dominant-negative effects in vitro (Beaumont 2007); original discovery Valverde 1995.",
+   "pmids": [
+    "14709592",
+    "9302268",
+    "17616515"
+   ],
+   "populations": {
+    "established_in": [
+     "EUR"
+    ],
+    "notes": "R alleles are almost confined to Europeans (rs1805007 EUR 0.07, others lower). Red hair in other populations is rare; weak 'r' alleles (V60L, V92M, R163Q; Duffy 2004) are not in this rule."
+   },
+   "allele_freq": {
+    "EUR": 0.0716,
+    "AFR": 0.003,
+    "EAS": 0.001,
+    "SAS": 0.0051,
+    "AMR": 0.0159,
+    "source": "1000 Genomes phase 3 via Ensembl GRCh37 REST; frequency of the effect allele rs1805007-T (plus strand)",
+    "per_variant": {
+     "rs1805006": {
+      "EUR": 0.0099,
+      "AFR": 0.0008,
+      "EAS": 0.0,
+      "SAS": 0.001,
+      "AMR": 0.0014,
+      "source": "1000 Genomes phase 3 via Ensembl GRCh37 REST; frequency of the effect allele rs1805006-A (plus strand)"
+     },
+     "rs1805008": {
+      "EUR": 0.0616,
+      "AFR": 0.0038,
+      "EAS": 0.0,
+      "SAS": 0.0041,
+      "AMR": 0.0029,
+      "source": "1000 Genomes phase 3 via Ensembl GRCh37 REST; frequency of the effect allele rs1805008-T (plus strand)"
+     },
+     "rs1805009": {
+      "EUR": 0.008,
+      "AFR": 0.0015,
+      "EAS": 0.0,
+      "SAS": 0.0,
+      "AMR": 0.0101,
+      "source": "1000 Genomes phase 3 via Ensembl GRCh37 REST; frequency of the effect allele rs1805009-C (plus strand)"
+     }
+    }
+   },
+   "self_check": "Is your natural hair red, auburn or strawberry blond (or is your beard reddish), and do you burn rather than tan?",
+   "caveats": [
+    "Weak 'r' alleles (V60L, V92M, R163Q) and rare loss-of-function MC1R variants are not counted, so 'one_R' plus an r allele can also give red hair.",
+    "Two R alleles in cis are possible but rare; the rule cannot tell without phasing.",
+    "MC1R R alleles are also associated with skin-cancer risk; the product should frame sun sensitivity, not cancer risk."
+   ],
+   "verification": {
+    "coords": "verified",
+    "citations": "verified",
+    "notes": "All four positions agree between Ensembl and dbSNP. VEP confirms the amino-acid changes. The 67.1% figure's wording in Duffy 2004 is ambiguous (see open issues)."
+   }
+  },
+  {
+   "id": "freckles_irf4",
+   "title": "Freckles and sun sensitivity (IRF4)",
+   "category": "appearance",
+   "variants": [
+    {
+     "rsid": "rs12203592",
+     "chrom": "6",
+     "pos_grch37": 396321,
+     "ref_plus": "C",
+     "alt_plus": [
+      "T"
+     ],
+     "effect_allele_plus": "T",
+     "literature_notation": "IRF4 intron 4 C>T; IRF4 on the plus strand; same notation in the literature (Eriksson 2010 'C/T', minor T).",
+     "coord_sources": [
+      "ensembl_grch37",
+      "dbsnp_vcf"
+     ]
+    }
+   ],
+   "model": "single_snp",
+   "inheritance": "additive",
+   "genotype_outcomes": {
+    "ref/ref": {
+     "label": "Typical freckling and tanning",
+     "text": "You carry no copy of the IRF4 variant linked to freckles and sun sensitivity."
+    },
+    "ref/alt": {
+     "label": "More freckles, burns more easily",
+     "text": "You carry one copy of the IRF4 pigmentation variant; carriers more often have freckles, skin that burns rather than tans, and lighter eyes, though often brown rather than blond hair."
+    },
+    "alt/alt": {
+     "label": "Freckles and sun sensitivity likely",
+     "text": "You carry two copies of the IRF4 pigmentation variant, strongly linked to freckles, skin that burns easily and lighter eyes."
+    }
+   },
+   "predictiveness": "Shifts the odds substantially: tanning-ability P = 3.9e-89 and hair colour P = 7.5e-127 across >10,000 Europeans (Han 2008); the strongest freckling signal in 23andMe (Eriksson 2010). Explains only a few percent of trait variance.",
+   "evidence_grade": "A",
+   "evidence_basis": "Replicated GWAS (Han 2008, four studies, >10,000 US/Australian Europeans) plus functional mechanism: the allele impairs TFAP2A binding in a melanocyte IRF4 enhancer affecting tyrosinase (Praetorius 2013).",
+   "pmids": [
+    "18483556",
+    "24267888",
+    "20585627"
+   ],
+   "populations": {
+    "established_in": [
+     "EUR"
+    ],
+    "notes": "T allele is largely European (1000 Genomes EUR 0.12, EAS 0)."
+   },
+   "allele_freq": {
+    "EUR": 0.1163,
+    "AFR": 0.0083,
+    "EAS": 0.0,
+    "SAS": 0.0061,
+    "AMR": 0.072,
+    "source": "1000 Genomes phase 3 via Ensembl GRCh37 REST; frequency of the effect allele rs12203592-T (plus strand)"
+   },
+   "self_check": "Do you have (or did you have as a child) many freckles, and does your skin burn before it tans?",
+   "caveats": [
+    "The same allele is associated with darker (brown) rather than blond hair, which surprises people.",
+    "Do not present as skin-cancer risk."
+   ],
+   "verification": {
+    "coords": "verified",
+    "citations": "verified",
+    "notes": "Coordinates agree. Direction: Han 2008 full text 'This variant allele was associated with lighter skin color, less tanning ability, and blue/light eye color'."
+   }
+  },
+  {
+   "id": "blond_hair_kitlg",
+   "title": "Blond hair nudge (KITLG enhancer)",
+   "category": "appearance",
+   "variants": [
+    {
+     "rsid": "rs12821256",
+     "chrom": "12",
+     "pos_grch37": 89328335,
+     "ref_plus": "T",
+     "alt_plus": [
+      "C"
+     ],
+     "effect_allele_plus": "C",
+     "literature_notation": "Guenther 2014 describes the blond-associated derived change as 'A to G', which is the opposite (minus) strand. Plus strand T/C; C = blond-associated derived allele (Ensembl ancestral allele T).",
+     "coord_sources": [
+      "ensembl_grch37",
+      "dbsnp_vcf"
+     ]
+    }
+   ],
+   "model": "single_snp",
+   "inheritance": "additive",
+   "genotype_outcomes": {
+    "ref/ref": {
+     "label": "No blond-hair variant",
+     "text": "You carry no copy of the KITLG enhancer variant common in blond northern Europeans."
+    },
+    "ref/alt": {
+     "label": "One blond-hair variant",
+     "text": "You carry one copy of the northern-European KITLG variant that slightly reduces hair-follicle pigment signalling; it raises the odds of naturally blond hair, especially in childhood."
+    },
+    "alt/alt": {
+     "label": "Two blond-hair variants",
+     "text": "You carry two copies of the KITLG blond-hair variant; together with other pigment genes this makes naturally light hair more likely."
+    }
+   },
+   "predictiveness": "Shifts the odds: OR 1.9-2.4 per allele for blond versus brown hair in northern Europeans (Sulem 2007, as reported by Guenther 2014), but a weaker effect in 23andMe customers (Eriksson 2010 remarks it 'does not have a large effect size'); helps explain 3-6% of variance together with other genes.",
+   "evidence_grade": "B",
+   "evidence_basis": "Replicated genome-wide significant association (Icelandic discovery, Icelandic and Dutch replication; Sulem 2007) with functional follow-up: the SNP alters a LEF1 site in a hair-follicle enhancer and lightens hair in transgenic mice (Guenther 2014).",
+   "pmids": [
+    "24880339",
+    "17952075"
+   ],
+   "populations": {
+    "established_in": [
+     "EUR"
+    ],
+    "notes": "Derived allele is 'virtually absent in Africa and Asia' (Guenther 2014); 1000 Genomes EUR 0.12."
+   },
+   "allele_freq": {
+    "EUR": 0.1213,
+    "AFR": 0.0023,
+    "EAS": 0.0,
+    "SAS": 0.0164,
+    "AMR": 0.0259,
+    "source": "1000 Genomes phase 3 via Ensembl GRCh37 REST; frequency of the effect allele rs12821256-C (plus strand)"
+   },
+   "self_check": "Were you blond as a child, even if your hair darkened later?",
+   "caveats": [
+    "Hair colour is polygenic; many blond people do not carry this allele.",
+    "Effect size differs between studies."
+   ],
+   "verification": {
+    "coords": "verified",
+    "citations": "verified",
+    "notes": "Coordinates agree. Strand flip relative to Guenther 2014's 'A to G' is inferred from GRCh37 plus alleles T/C (non-complementary to A/G only via the minus strand) and the derived/ancestral annotation; Sulem 2007 abstract does not name the SNP or allele."
+   }
+  },
+  {
+   "id": "hair_thickness_edar",
+   "title": "Thick straight hair and shovel-shaped incisors (EDAR 370A)",
+   "category": "appearance",
+   "variants": [
+    {
+     "rsid": "rs3827760",
+     "chrom": "2",
+     "pos_grch37": 109513601,
+     "ref_plus": "A",
+     "alt_plus": [
+      "G"
+     ],
+     "effect_allele_plus": "G",
+     "literature_notation": "EDAR V370A, written 1540T/C (1540C = 370A) on the gene (minus) strand. Plus strand A/G; G = 370A.",
+     "coord_sources": [
+      "ensembl_grch37",
+      "dbsnp_vcf"
+     ]
+    }
+   ],
+   "model": "single_snp",
+   "inheritance": "additive",
+   "genotype_outcomes": {
+    "ref/ref": {
+     "label": "Typical hair-fibre thickness",
+     "text": "You carry no copy of EDAR 370A, the East Asian and Native American variant that thickens hair fibres."
+    },
+    "ref/alt": {
+     "label": "Thicker hair fibres",
+     "text": "You carry one copy of EDAR 370A, which makes individual scalp hairs thicker and front teeth more likely to be shovel-shaped."
+    },
+    "alt/alt": {
+     "label": "Thick hair, shovel-shaped incisors",
+     "text": "You carry two copies of EDAR 370A; thick, straight scalp hair and shovel-shaped upper incisors (ridged on the tongue side) are likely."
+    }
+   },
+   "predictiveness": "Additive, moderate: the 1540C allele explained 18.9% of variance in incisor shovelling grade (Kimura 2009, P = 7.7e-10); hair cross-sectional area P = 3.8e-10 combined across Thai, Indonesian and Japanese samples (Fujimoto 2008b).",
+   "evidence_grade": "A",
+   "evidence_basis": "Functional and replicated: associations with hair thickness in Thai, Indonesian and Japanese cohorts (Fujimoto 2008a/b), with shovel-shaped incisors in two Japanese populations (Kimura 2009), and recapitulated in a knock-in mouse (thicker hair, more eccrine glands; Kamberov 2013).",
+   "pmids": [
+    "18704500",
+    "19804850",
+    "23415220"
+   ],
+   "populations": {
+    "established_in": [
+     "EAS",
+     "AMR"
+    ],
+    "notes": "Allele is common in East Asians (0.87) and Native Americans; near absent in Europeans and Africans (about 0.01), so in those users the result is almost always ref/ref."
+   },
+   "allele_freq": {
+    "EUR": 0.0109,
+    "AFR": 0.003,
+    "EAS": 0.873,
+    "SAS": 0.0133,
+    "AMR": 0.3919,
+    "source": "1000 Genomes phase 3 via Ensembl GRCh37 REST; frequency of the effect allele rs3827760-G (plus strand)"
+   },
+   "self_check": "Are your individual scalp hairs thick and straight, and are the backs of your upper front teeth scooped like a shovel?",
+   "caveats": [
+    "Hair straightness/thickness also depends on other genes and hair care."
+   ],
+   "verification": {
+    "coords": "verified",
+    "citations": "verified",
+    "notes": "Coordinates agree. VEP: plus G = Ala370."
+   }
+  },
+  {
+   "id": "skin_pigmentation_slc24a5",
+   "title": "Light-skin allele shared by Europeans and South Asians (SLC24A5)",
+   "category": "appearance",
+   "variants": [
+    {
+     "rsid": "rs1426654",
+     "chrom": "15",
+     "pos_grch37": 48426484,
+     "ref_plus": "A",
+     "alt_plus": [
+      "G"
+     ],
+     "effect_allele_plus": "A",
+     "literature_notation": "SLC24A5 A111T (Ala111Thr). Gene on the plus strand: G = ancestral Ala111, A = derived Thr111 ('derived-A allele', Basu Mallick 2013). NOTE: the GRCh37 reference carries the derived light-skin A allele, so the effect allele is the REFERENCE allele.",
+     "coord_sources": [
+      "ensembl_grch37",
+      "dbsnp_vcf"
+     ]
+    }
+   ],
+   "model": "single_snp",
+   "inheritance": "additive",
+   "genotype_outcomes": {
+    "ref/ref": {
+     "label": "Two light-skin alleles",
+     "text": "You carry two copies of the SLC24A5 Thr111 allele, which lightens skin and is nearly universal in Europeans and common in South Asians."
+    },
+    "ref/alt": {
+     "label": "One light-skin allele",
+     "text": "You carry one copy of the SLC24A5 light-skin allele and one ancestral copy."
+    },
+    "alt/alt": {
+     "label": "Ancestral SLC24A5",
+     "text": "You carry two copies of the ancestral SLC24A5 allele found in most Africans and East Asians; East Asian light skin comes from other genes."
+    }
+   },
+   "predictiveness": "Large population-level effect: explained about 27% of skin-pigmentation variation in 1,228 South Indians (Basu Mallick 2013). Within Europeans it is nearly fixed and tells nothing.",
+   "evidence_grade": "A",
+   "evidence_basis": "Functional / textbook: zebrafish golden mutant rescue and association with lighter skin in admixed populations (Lamason 2005); replicated in South Asians (Basu Mallick 2013).",
+   "pmids": [
+    "16357253",
+    "24244186"
+   ],
+   "populations": {
+    "established_in": [
+     "EUR",
+     "SAS",
+     "AMR (admixed)"
+    ],
+    "notes": "Does not explain East Asian light skin. Informative mainly for South Asian, Latin American, Middle Eastern and other admixed users."
+   },
+   "allele_freq": {
+    "EUR": 0.997,
+    "AFR": 0.0741,
+    "EAS": 0.0119,
+    "SAS": 0.6851,
+    "AMR": 0.5893,
+    "source": "1000 Genomes phase 3 via Ensembl GRCh37 REST; frequency of the effect allele rs1426654-A (plus strand)"
+   },
+   "self_check": "Does your skin tone sit toward the lighter end of the range in your family or community?",
+   "caveats": [
+    "Skin colour is socially sensitive; present as an evolutionary story, not a ranking.",
+    "Polygenic trait; many other genes contribute.",
+    "Reference/alternate inversion: most Europeans have no variant row."
+   ],
+   "verification": {
+    "coords": "verified",
+    "citations": "verified",
+    "notes": "Coordinates agree (dbSNP REF A, Ensembl A/G/T). VEP: A = Thr111."
+   }
+  },
+  {
+   "id": "pigmentation_slc45a2",
+   "title": "Lighter hair and skin variant (SLC45A2 L374F)",
+   "category": "appearance",
+   "variants": [
+    {
+     "rsid": "rs16891982",
+     "chrom": "5",
+     "pos_grch37": 33951693,
+     "ref_plus": "C",
+     "alt_plus": [
+      "G"
+     ],
+     "effect_allele_plus": "G",
+     "literature_notation": "SLC45A2 (MATP) L374F, c.1122G>C on the gene (minus) strand; C = 374F. Plus strand C/G; G = 374F (lighter). Palindromic C/G SNP: map via the amino acid.",
+     "coord_sources": [
+      "ensembl_grch37",
+      "dbsnp_vcf"
+     ]
+    }
+   ],
+   "model": "single_snp",
+   "inheritance": "additive",
+   "genotype_outcomes": {
+    "ref/ref": {
+     "label": "Ancestral L374 (darker pigment)",
+     "text": "You carry two copies of the ancestral SLC45A2 Leu374 allele; within Europeans this genotype is rare and strongly linked to black hair and darker skin."
+    },
+    "ref/alt": {
+     "label": "One lighter-pigment allele",
+     "text": "You carry one copy of the SLC45A2 Phe374 allele, which reduces melanin production."
+    },
+    "alt/alt": {
+     "label": "Two lighter-pigment alleles",
+     "text": "You carry two copies of SLC45A2 Phe374, the allele behind much of the lighter skin and hair in Europeans."
+    }
+   },
+   "predictiveness": "Within Europeans the rare L374 allele raised the odds of black hair (OR 7.05, Branicki 2008, Polish sample). Large between-population effect on skin colour.",
+   "evidence_grade": "B",
+   "evidence_basis": "Replicated association with hair, skin and eye colour (Branicki 2008; Cook 2009 in 226 southern Europeans with melanocyte functional data; genome-wide significant for hair colour in 23andMe customers, Eriksson 2010 Table 3).",
+   "pmids": [
+    "18806926",
+    "18650849"
+   ],
+   "populations": {
+    "established_in": [
+     "EUR"
+    ],
+    "notes": "F374 is near fixed in Europeans (0.94) and rare elsewhere (EAS 0.006); informative mainly in admixed users and for the minority of Europeans with L374."
+   },
+   "allele_freq": {
+    "EUR": 0.9384,
+    "AFR": 0.0356,
+    "EAS": 0.006,
+    "SAS": 0.0593,
+    "AMR": 0.464,
+    "source": "1000 Genomes phase 3 via Ensembl GRCh37 REST; frequency of the effect allele rs16891982-G (plus strand)"
+   },
+   "self_check": "Is your natural hair very dark (black) and skin olive or darker, rather than light?",
+   "caveats": [
+    "Socially sensitive; present as evolution of pigmentation.",
+    "Polygenic trait."
+   ],
+   "verification": {
+    "coords": "verified",
+    "citations": "verified",
+    "notes": "Coordinates agree. VEP: plus G = Phe374. Literature strand varies for this palindromic SNP."
+   }
+  },
+  {
+   "id": "violet_scent_beta_ionone",
+   "title": "Smelling the violet note of beta-ionone (OR5A1)",
+   "category": "senses",
+   "variants": [
+    {
+     "rsid": "rs6591536",
+     "chrom": "11",
+     "pos_grch37": 59211188,
+     "ref_plus": "G",
+     "alt_plus": [
+      "A"
+     ],
+     "effect_allele_plus": "A",
+     "literature_notation": "OR5A1 Asp183Asn. Jaeger 2013 calls the variant 'N183D'; Li 2022 calls it 'D183N' with '(G>A)' and lists the derived A allele as less sensitive. OR5A1 is on the plus strand: G = Asp183 (functional, sensitive), A = Asn183 (less sensitive). The GRCh37 reference G is the minor allele in most populations.",
+     "coord_sources": [
+      "ensembl_grch37",
+      "dbsnp_vcf"
+     ]
+    }
+   ],
+   "model": "single_snp",
+   "inheritance": "recessive",
+   "genotype_outcomes": {
+    "ref/ref": {
+     "label": "Sensitive to beta-ionone",
+     "text": "You carry two working copies of OR5A1, so you probably smell beta-ionone, the violet-like floral note in violets, raspberries and many perfumes, at low levels."
+    },
+    "ref/alt": {
+     "label": "Sensitive to beta-ionone",
+     "text": "You carry one working copy of OR5A1, which is usually enough to smell the violet-like note of beta-ionone easily."
+    },
+    "alt/alt": {
+     "label": "Less sensitive to beta-ionone",
+     "text": "You carry two copies of the less-active OR5A1 version, so you probably need much more beta-ionone to notice it and may describe violets and raspberry aroma as sour or woody rather than floral."
+    }
+   },
+   "predictiveness": "Strong: rs6591536 'explains >96% of the observed phenotypic variation' in the discovery study (Jaeger 2013); functional carriers detect about 100-fold lower concentrations (as summarised by Razafindrazaka 2021, PMID 34827404). In Malagasy participants A/G and G/G did not differ, A/A rated it less intense (recessive).",
+   "evidence_grade": "A",
+   "evidence_basis": "Functional (in-vitro receptor assay) plus genome-wide association (Jaeger 2013), replicated genome-wide in 1,000 Han Chinese and an independent ethnically diverse cohort of 364 (P < 5e-42 and < 8e-39; Li 2022) and in 235 Malagasy (Razafindrazaka 2021).",
+   "pmids": [
+    "23910657",
+    "35113854",
+    "34827404"
+   ],
+   "populations": {
+    "established_in": [
+     "EUR (New Zealand)",
+     "EAS",
+     "multi-ethnic",
+     "Madagascar"
+    ],
+    "notes": "Holds across populations tested. Less-sensitive A allele is common everywhere (EUR 0.69, EAS 0.76, AFR 0.44)."
+   },
+   "allele_freq": {
+    "EUR": 0.6938,
+    "AFR": 0.4433,
+    "EAS": 0.7609,
+    "SAS": 0.7423,
+    "AMR": 0.5836,
+    "source": "1000 Genomes phase 3 via Ensembl GRCh37 REST; frequency of the effect allele rs6591536-A (plus strand)"
+   },
+   "self_check": "Do violets, violet sweets or raspberries have a strong, pleasant floral perfume to you?",
+   "caveats": [
+    "Few people have smelled pure beta-ionone; the everyday self-check is indirect.",
+    "Allele naming (N183D vs D183N) is inconsistent in the literature; use the plus-strand alleles."
+   ],
+   "verification": {
+    "coords": "verified",
+    "citations": "verified",
+    "notes": "Coordinates agree. Direction from Li 2022 full text (PMC8812863: 'rs6591536 (G>A) ... Derived allele is less sensitive' with frequencies matching plus A) and Razafindrazaka 2021 full text (A/A less intense). Jaeger 2013 full text not retrieved (not open access); its abstract supports the causal claim but not the allele direction."
+   }
+  },
+  {
+   "id": "androstenone_smell_or7d4",
+   "title": "How androstenone (boar taint, sweat) smells to you (OR7D4)",
+   "category": "senses",
+   "variants": [
+    {
+     "rsid": "rs61729907",
+     "chrom": "19",
+     "pos_grch37": 9325252,
+     "ref_plus": "G",
+     "alt_plus": [
+      "A"
+     ],
+     "effect_allele_plus": "A",
+     "literature_notation": "OR7D4 R88W, one of the two SNPs of the WM haplotype (with T133M, rs5020278; r2 0.97 in 1000 Genomes CEU). OR7D4 is on the minus strand (CGG Arg -> TGG Trp). Plus strand G = Arg88 (functional RT), A = Trp88 (impaired WM).",
+     "coord_sources": [
+      "ensembl_grch37",
+      "dbsnp_vcf"
+     ]
+    }
+   ],
+   "model": "single_snp",
+   "inheritance": "dominant",
+   "genotype_outcomes": {
+    "ref/ref": {
+     "label": "Androstenone smells strong",
+     "text": "You carry two working (RT) copies of the androstenone receptor OR7D4, so you probably find androstenone, the smell of boar-taint pork and stale sweat, strong and unpleasant."
+    },
+    "ref/alt": {
+     "label": "Androstenone smells milder",
+     "text": "You carry one copy of the impaired OR7D4 WM variant; as a group carriers find androstenone weaker and less unpleasant, sometimes even sweet or odourless."
+    },
+    "alt/alt": {
+     "label": "Androstenone smells mild or of nothing",
+     "text": "You carry two copies of the impaired OR7D4 WM variant, so androstenone probably smells weak, pleasant or of nothing to you."
+    }
+   },
+   "predictiveness": "Shifts the odds: OR7D4 genotype 'accounts for a significant proportion' of intensity and pleasantness variance (Keller 2007); replicated in an independent sample (Knaapila 2012, P = 0.00002, N = 266) and in a pork-tasting study; many RT/RT people are nevertheless insensitive.",
+   "evidence_grade": "B",
+   "evidence_basis": "Functional (the WM receptor is severely impaired in vitro) plus association (Keller 2007), replicated in an independent sample (Knaapila 2012, P = 0.00002), a food study (Lunde 2012) and genome-wide data in Han Chinese (Li 2022, P < 9.3e-8 discovery).",
+   "pmids": [
+    "17873857",
+    "22362865",
+    "22567099"
+   ],
+   "populations": {
+    "established_in": [
+     "EUR",
+     "EAS"
+    ],
+    "notes": "WM allele frequency 0.06 (AFR) to 0.22 (EAS)."
+   },
+   "allele_freq": {
+    "EUR": 0.2008,
+    "AFR": 0.0567,
+    "EAS": 0.2163,
+    "SAS": 0.1738,
+    "AMR": 0.1066,
+    "source": "1000 Genomes phase 3 via Ensembl GRCh37 REST; frequency of the effect allele rs61729907-A (plus strand)"
+   },
+   "self_check": "Does uncastrated-boar pork, or a sweaty locker room, give off a strong urine-like smell to you that others don't notice?",
+   "caveats": [
+    "Androstenone perception has other genetic and experiential components (sensitivity can be induced by repeated exposure).",
+    "Other OR7D4 variants (e.g. P79L, rs61732668, associated in Li 2022) also change perception and are not covered."
+   ],
+   "verification": {
+    "coords": "verified",
+    "citations": "verified",
+    "notes": "Coordinates agree. VEP: plus A = Trp88. LD with rs5020278 from Ensembl LD endpoint (r2 0.97 CEU)."
+   }
+  },
+  {
+   "id": "secretor_status_fut2",
+   "title": "Secretor status and resistance to common norovirus (FUT2)",
+   "category": "immunity",
+   "variants": [
+    {
+     "rsid": "rs601338",
+     "chrom": "19",
+     "pos_grch37": 49206674,
+     "ref_plus": "G",
+     "alt_plus": [
+      "A"
+     ],
+     "effect_allele_plus": "A",
+     "literature_notation": "FUT2 428G>A (W143X; Ensembl VEP numbers it W154* on a longer transcript). FUT2 is on the plus strand: G = Trp (secretor allele Se), A = stop (se428).",
+     "coord_sources": [
+      "ensembl_grch37",
+      "dbsnp_vcf"
+     ]
+    }
+   ],
+   "model": "single_snp",
+   "inheritance": "recessive",
+   "genotype_outcomes": {
+    "ref/ref": {
+     "label": "Secretor",
+     "text": "You carry two working copies of FUT2, so you secrete your blood-group sugars into saliva and gut mucus, like most people."
+    },
+    "ref/alt": {
+     "label": "Secretor",
+     "text": "You carry one working copy of FUT2, which is enough to be a secretor."
+    },
+    "alt/alt": {
+     "label": "Non-secretor",
+     "text": "You carry two copies of the FUT2 stop variant, so you do not secrete blood-group sugars into saliva and gut mucus; non-secretors resist the most common norovirus strains (winter vomiting bug) much better than others."
+    }
+   },
+   "predictiveness": "Near-deterministic for secretor status; strong but not absolute for norovirus: no non-secretor was infected after Norwalk virus challenge (Lindesmith 2003) and none of 53 symptomatic outbreak cases was a non-secretor versus 20% of blood donors (Thorven 2005), but a GII.4 strain infected a non-secretor (Carlsson 2009).",
+   "evidence_grade": "A",
+   "evidence_basis": "Functional / textbook nonsense mutation; human challenge study (Lindesmith 2003) and outbreak genotyping (Thorven 2005, n = 115), with a documented exception (Carlsson 2009).",
+   "pmids": [
+    "12692541",
+    "16306606",
+    "19440360"
+   ],
+   "populations": {
+    "established_in": [
+     "EUR",
+     "AFR"
+    ],
+    "notes": "rs601338 is common in Europeans, Africans and South Asians (allele 0.28-0.49) but nearly absent in East Asians (0.004), whose partial secretor allele is FUT2 A385T (rs1047781, EAS 0.44), not covered here."
+   },
+   "allele_freq": {
+    "EUR": 0.4414,
+    "AFR": 0.4909,
+    "EAS": 0.004,
+    "SAS": 0.2832,
+    "AMR": 0.3415,
+    "source": "1000 Genomes phase 3 via Ensembl GRCh37 REST; frequency of the effect allele rs601338-A (plus strand)"
+   },
+   "self_check": "When a stomach bug sweeps through your household or office, are you often the one who doesn't catch it?",
+   "caveats": [
+    "Protection is strain-specific (mainly GII.4 and GI.1); other noroviruses and rotavirus behave differently.",
+    "Secretor status is also associated with some diseases (reviewed for Crohn's disease and primary sclerosing cholangitis, PMID 24828903); the panel reports only the everyday trait.",
+    "Do not suggest non-secretors need fewer hygiene precautions."
+   ],
+   "verification": {
+    "coords": "verified",
+    "citations": "verified",
+    "notes": "Coordinates agree. VEP: plus A = stop."
+   }
+  },
+  {
+   "id": "abo_blood_group",
+   "title": "ABO blood group",
+   "category": "other",
+   "variants": [
+    {
+     "rsid": "rs8176719",
+     "chrom": "9",
+     "pos_grch37": 136132908,
+     "ref_plus": "T",
+     "alt_plus": [
+      "TC"
+     ],
+     "effect_allele_plus": "TC",
+     "literature_notation": "ABO c.261delG, the O01/O02 frameshift; ABO is on the minus strand. The GRCh37 reference ALREADY LACKS the G (reference = O allele). dbSNP GRCh37 VCF: REF T, ALT TC at 136132908 (left-anchored insertion). Ensembl GRCh37 describes the same event as allele_string '-/C' at 136132909-136132908 (insertion between 136132908 and 136132909). The ALT (inserted C on plus = G on gene strand) is the functional, non-O sequence.",
+     "coord_sources": [
+      "ensembl_grch37",
+      "dbsnp_vcf"
+     ],
+     "note": "Effect allele here = functional (non-deleted) allele. Positions differ by representation only (VCF anchor 136132908 vs Ensembl insertion coordinate 136132909); not a disagreement."
+    },
+    {
+     "rsid": "rs8176746",
+     "chrom": "9",
+     "pos_grch37": 136131322,
+     "ref_plus": "G",
+     "alt_plus": [
+      "T"
+     ],
+     "effect_allele_plus": "T",
+     "literature_notation": "ABO c.796C>A (Leu266Met); gene-strand A = B allele. Plus G = A-type Leu266, T = B-type Met266.",
+     "coord_sources": [
+      "ensembl_grch37",
+      "dbsnp_vcf"
+     ]
+    },
+    {
+     "rsid": "rs8176747",
+     "chrom": "9",
+     "pos_grch37": 136131315,
+     "ref_plus": "C",
+     "alt_plus": [
+      "G"
+     ],
+     "effect_allele_plus": "G",
+     "literature_notation": "ABO c.803G>C (Gly268Ala); gene-strand C = B allele. Plus C = A-type Gly268, G = B-type Ala268. Palindromic C/G. Used only as a concordance check with rs8176746.",
+     "coord_sources": [
+      "ensembl_grch37",
+      "dbsnp_vcf"
+     ]
+    },
+    {
+     "rsid": "rs41302905",
+     "chrom": "9",
+     "pos_grch37": 136131316,
+     "ref_plus": "C",
+     "alt_plus": [
+      "T"
+     ],
+     "effect_allele_plus": "T",
+     "literature_notation": "ABO c.802G>A (Gly268Arg), the O03 ('O2') allele that is non-functional without the 261delG. Plus C = G (normal), T = A (O2).",
+     "coord_sources": [
+      "ensembl_grch37",
+      "dbsnp_vcf"
+     ]
+    }
+   ],
+   "model": "rule",
+   "rule": "Let f = number of ALT (TC insertion) alleles at rs8176719 (0-2; 'functional' chromosomes), b = number of T alleles at rs8176746, b2 = number of G alleles at rs8176747, o2 = number of T alleles at rs41302905. If b != b2 -> 'indeterminate'. If b + o2 > f -> 'indeterminate'. a = f - b - o2 (functional A chromosomes). If a == 0 and b == 0 -> 'O'; a > 0 and b == 0 -> 'A'; a == 0 and b > 0 -> 'B'; a > 0 and b > 0 -> 'AB'. No phasing needed because B (796A/803C) and O2 (802A) alleles do not carry the 261delG, so each is assumed to sit on a functional (non-deleted) chromosome. Missing rows at all four sites = O/O only under the lens's reference-genotype rule.",
+   "inheritance": "codominant (A and B) over recessive O",
+   "genotype_outcomes": {
+    "O": {
+     "label": "Blood group O (predicted)",
+     "text": "Both your ABO copies carry a known O mutation, so you are predicted to be blood group O."
+    },
+    "A": {
+     "label": "Blood group A (predicted)",
+     "text": "You carry at least one A-type ABO copy and no B-type copy, so you are predicted to be blood group A."
+    },
+    "B": {
+     "label": "Blood group B (predicted)",
+     "text": "You carry at least one B-type ABO copy and no A-type copy, so you are predicted to be blood group B."
+    },
+    "AB": {
+     "label": "Blood group AB (predicted)",
+     "text": "You carry one A-type and one B-type ABO copy, so you are predicted to be blood group AB."
+    },
+    "indeterminate": {
+     "label": "Could not be predicted",
+     "text": "Your ABO variants do not fit the common patterns, which can happen with rare ABO alleles; only a blood test can say."
+    },
+    "ref/ref": {
+     "label": "(see rule)",
+     "text": "Use the rule outcomes; note rs8176719 ref/ref = O at that site."
+    },
+    "ref/alt": {
+     "label": "(see rule)",
+     "text": "Use the rule outcomes."
+    },
+    "alt/alt": {
+     "label": "(see rule)",
+     "text": "Use the rule outcomes."
+    }
+   },
+   "predictiveness": "High for the common alleles: genotyping 261delG plus 796/803 distinguishes the six common genotypes (Naruto 2025), and adding the O alleles lacking the deletion (802A) is needed for full concordance with serology (Mobegi 2025). In Han Chinese a three-SNP model reached 0.98 accuracy against serology (PMID 34202464).",
+   "evidence_grade": "A",
+   "evidence_basis": "Functional / textbook: A and B transferases differ by a few substitutions and the O allele carries a single-base deletion (Yamamoto 1990); SNP-based ABO typing concordant with serology (Mobegi 2025; Naruto 2025).",
+   "pmids": [
+    "2333095",
+    "40564908",
+    "39688789"
+   ],
+   "populations": {
+    "established_in": [
+     "global"
+    ],
+    "notes": "Works across populations for common alleles; rare O and weak-A/B subgroup alleles vary by population (e.g. Bw/Ax alleles in East Asians). A2 is reported as A. Rh (positive/negative) is NOT predictable here: in Europeans RhD-negative is mainly a whole-gene RHD deletion, which is not an SNV (background knowledge, not separately sourced in this research)."
+   },
+   "allele_freq": {
+    "EUR": 0.3946,
+    "AFR": 0.2943,
+    "EAS": 0.38,
+    "SAS": 0.4008,
+    "AMR": 0.232,
+    "source": "1000 Genomes phase 3 via Ensembl GRCh37 REST; frequency of the effect allele rs8176719 insertion (ALT TC; Ensembl allele 'C'; functional non-O allele) (plus strand)",
+    "per_variant": {
+     "rs8176746": {
+      "EUR": 0.0845,
+      "AFR": 0.1694,
+      "EAS": 0.1935,
+      "SAS": 0.2331,
+      "AMR": 0.0476,
+      "source": "1000 Genomes phase 3 via Ensembl GRCh38 REST; frequency of the effect allele rs8176746-T (plus strand)"
+     },
+     "rs8176747": {
+      "EUR": 0.0845,
+      "AFR": 0.1694,
+      "EAS": 0.1935,
+      "SAS": 0.2331,
+      "AMR": 0.0476,
+      "source": "1000 Genomes phase 3 via Ensembl GRCh38 REST; frequency of the effect allele rs8176747-G (plus strand)"
+     },
+     "rs41302905": {
+      "EUR": 0.0288,
+      "AFR": 0.003,
+      "EAS": 0.0,
+      "SAS": 0.0082,
+      "AMR": 0.0173,
+      "source": "1000 Genomes phase 3 via Ensembl GRCh38 REST; frequency of the effect allele rs41302905-T (plus strand)"
+     }
+    }
+   },
+   "self_check": "Do you know your blood group from a donation card, pregnancy test or hospital record? Does it match?",
+   "caveats": [
+    "The GRCh37 reference is an O allele at rs8176719: an O/O person has no variant row there; a person with an insertion call carries A or B.",
+    "Rare alleles (cis-AB, B(A), weak A/B, other O alleles) are not covered; report 'predicted' and never use for transfusion.",
+    "Variant callers must report the 1-bp insertion at chr9:136132908 (T>TC); a caller that misses small indels will turn every A/B person into O."
+   ],
+   "verification": {
+    "coords": "verified",
+    "citations": "verified",
+    "notes": "Ensembl and dbSNP agree once the insertion representation is reconciled (VCF anchor base 136132908 vs Ensembl insertion coordinates 136132909-136132908). SNV sites agree. rs8176746/rs8176747/rs41302905 frequencies from Ensembl GRCh38 (no 1000 Genomes data on the GRCh37 endpoint)."
+   }
+  }
+ ]
+}

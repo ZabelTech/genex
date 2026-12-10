@@ -293,7 +293,9 @@ class Rarity(BaseModel):
 class Evidence(BaseModel):
     grade: str | None                # "A".."D"; null only when tier data is unavailable
     basis: str                       # exactly what the grade rests on
-    pmids: list[str] = []            # non-retracted cited PMIDs present in the local corpus
+    pmids: list[str] = []            # non-retracted cited PMIDs present in the local corpus;
+                                     # lens "fun": curated PMIDs kept whether or not in the corpus,
+                                     # only corpus-marked-retracted ones removed
 
 
 class CallQuality(BaseModel):        # genotype insights only
@@ -305,8 +307,8 @@ class CallQuality(BaseModel):        # genotype insights only
 
 class Insight(BaseModel):
     id: str                          # rsid | gsNNN | PGS score id
-    kind: str                        # "genotype" | "genoset" | "polygenic_score"
-    source: str                      # "snpedia" | "pgs_catalog"
+    kind: str                        # "genotype" | "genoset" | "polygenic_score" | "trait"
+    source: str                      # "snpedia" | "pgs_catalog" | "curated_panel"
     title: str
     why: str                         # deterministic one-liner: why this surfaced
     gene: str | None = None
@@ -321,6 +323,9 @@ class Insight(BaseModel):
     caveats: list[str] = []
     clump_size: int = 1
     next: list[str] = []             # drill-down calls, as strings
+    outcome: str | None = None       # lens "fun": the sentence for the user's genotype class
+    self_check: str | None = None    # lens "fun": a question the user can answer from their own life
+    category: str | None = None      # lens "fun": panel category
 
     def by_id_hint(self) -> str | None:
         return self.next[0] if self.next else None
