@@ -483,6 +483,23 @@ class VocabularyTests(unittest.TestCase):
         self.assertEqual((len(out.entries), out.total_matches), (50, 51))
         self.assertEqual(out.next, ["list_vocabulary(kind='mesh', offset=50)"])
 
+    def test_mesh_lists_on_a_corpus_without_ui_column(self):
+        """The deployed corpus predates build_mesh.py: its mesh table has no `ui` column.
+        The vocabulary must still list (ui null) instead of failing with a SQL error;
+        found by running the tool against the real corpus."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        paths = build_world(d)
+        c = sqlite3.connect(paths["pubmed"])
+        c.execute("CREATE TABLE mesh (pmid TEXT, descriptor TEXT, major INTEGER)")
+        c.executemany("INSERT INTO mesh VALUES (?,?,?)",
+                      [("1", "Lactose Intolerance", 1), ("2", "Lactose Intolerance", 0),
+                       ("2", "Milk", 0)])
+        c.commit(); c.close()
+        out = self.lv(paths, kind="mesh", contains="lactose")
+        self.assertEqual([(e.name, e.ui, e.n, e.major_n) for e in out.entries],
+                         [("Lactose Intolerance", None, 2, 1)])
+
     def test_response_cap_truncates_page_and_resumes_after_kept(self):
         """A page over the response cap sheds trailing entries with the truncation signal,
         and the paging hook resumes right after the entries actually kept (no gap)."""

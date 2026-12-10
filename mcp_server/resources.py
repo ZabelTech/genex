@@ -160,8 +160,10 @@ def _mesh_vocabulary() -> dict:
             if not tools._has_table(pm, "mesh"):
                 return {"total_descriptors": 0, "descriptors": [],
                         "note": "this corpus carries no MeSH data"}
+            # A corpus built before build_mesh.py has no `ui` column.
+            ui = "MAX(ui)" if tools._has_columns(pm, "mesh", "ui") else "NULL"
             rows = pm.execute(
-                "SELECT descriptor, MAX(ui) AS ui, count(*) AS n, "
+                f"SELECT descriptor, {ui} AS ui, count(*) AS n, "
                 "COALESCE(sum(major),0) AS major_n FROM mesh "
                 "GROUP BY descriptor ORDER BY n DESC, descriptor").fetchall()
     except GenoscopeError as ex:
