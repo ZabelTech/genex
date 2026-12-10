@@ -889,7 +889,10 @@ if [[ -n "${CURL_FAIL_TBI:-}" && "$url" == *.tbi ]]; then exit 22; fi
 """ % _PIN,
     "bcftools": r"""#!/bin/bash
 echo "bcftools $*" >> "$STUB_LOG"
-if [[ "$1" == index && "$2" == -s ]]; then printf '1\t1\t1\n22\t1\t1\nMT\t1\t1\n'; exit 0; fi
+if [[ "$1" == index && "$2" == -s ]]; then   # as on the real EBI index: no count metadata
+  echo "index does not contain any count metadata" >&2; exit 1; fi
+if [[ "$1" == view && "$2" == -h ]]; then
+  printf '##contig=<ID=1,assembly=b37,length=249250621>\n##contig=<ID=22,assembly=b37,length=51304566>\n##contig=<ID=MT,assembly=b37,length=16569>\n'; exit 0; fi
 if [[ "$1" == index ]]; then for a; do f="$a"; done; touch "$f.tbi"; exit 0; fi
 while [[ $# -gt 0 ]]; do if [[ "$1" == -o ]]; then touch "$2"; fi; shift; done
 cat >/dev/null 2>&1 || true

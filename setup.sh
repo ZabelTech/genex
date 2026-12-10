@@ -195,8 +195,10 @@ else
         fi
         [[ -f "$FRAW.tbi" ]] || { echo "ERROR: could not download $FRAW.tbi" >&2; exit 1; }
     fi
-    # Contigs to keep: 1..22,X,Y that the file has (drops MT, GL*, decoys).
-    have=$(bcftools index -s "$FRAW" | cut -f1)
+    # Contigs to keep: 1..22,X,Y that the header declares (drops MT, GL*, decoys). Read
+    # from the header, not `bcftools index -s`: the EBI .tbi carries no count metadata
+    # and `index -s` fails on it. A declared contig with no records is harmless to -r.
+    have=$(bcftools view -h "$FRAW" | grep '^##contig=<ID=' | cut -d= -f3 | cut -d, -f1 | cut -d'>' -f1)
     FREQ_CONTIGS=""
     for c in $(seq 1 22) X Y; do
         if grep -qx "$c" <<<"$have"; then FREQ_CONTIGS="${FREQ_CONTIGS:+$FREQ_CONTIGS,}$c"; fi
