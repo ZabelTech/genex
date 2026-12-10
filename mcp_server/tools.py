@@ -161,14 +161,20 @@ def _cap_response(result, kwargs):
 async def query_variant(rsid: str | None = None, chrom: str | None = None,
                         pos: int | None = None,
                         build: str = "GRCh37") -> VariantsOut | ErrorOut:
-    """Retrieve raw sequencing data for genomic variant(s) by rsID or by
-    chromosomal position: ref/alt, genotype (GT), depth, quality, filter.
-    Returns all matches (usually one): a position can hold several co-located
-    records, and on an rsID miss the lookup retries by the rsID's GRCh37 position
-    (recovering co-located/merged rsIDs), keeping only allele-compatible rows.
-    `build` is the build of a supplied chrom/pos: GRCh37 (default; the genome's
-    build) or GRCh38, which is lifted to GRCh37 before lookup. rsIDs are
-    build-independent and never lifted. Results carry `next` follow-up calls."""
+    """Use when you need the raw call at one site: the person's genotype for a known
+    rsID or position, to check a finding or answer "do I carry X?".
+    Returns every matching record (usually one), PASS rows first: ref/alt, genotype
+    (`gt`), depth (`dp`), genotype quality (`gq`), `qual` and `filter`, plus `next`
+    follow-up calls. A position can hold several co-located records; on an rsID miss
+    the lookup retries at the rsID's GRCh37 position and keeps only allele-compatible
+    rows. When no variant is stored and the genome's coverage track covers the site,
+    `status` says which case it is, with `region_mean_dp`: `homozygous_reference` (read
+    and matches the reference) or `no_coverage` (not reliably read; never report this
+    as "you don't carry it"). Otherwise a miss is a not_found error, which is not proof
+    of absence either.
+    Give `rsid`, or both `chrom` and `pos`. `build` is the build of a supplied
+    chrom/pos: GRCh37 (default, the genome's build) or GRCh38, which is lifted to
+    GRCh37 first (`lifted_from` records the input). rsIDs are never lifted."""
     if not rsid and not (chrom and pos is not None):
         raise GenoscopeError(
             "provide either rsid, or both chrom and pos",
@@ -433,39 +439,30 @@ async def query_findings(rsid: str | None = None, gene: str | None = None,
                          clump: bool = False,
                          include_retracted: bool = False,
                          population: str | None = None) -> FindingsOut | ErrorOut:
-    """Findings for the user's genome — generic `Finding` objects with a `type`:
-    "snpedia" (a genotype you carry that SNPedia annotates: id=rsid, content=page
-    prose as plain text, magnitude/repute, pmids=papers the page cites), "pmid" (a paper
-    cited by a variant you carry whose title/abstract OR MeSH descriptors matched
-    `keyword`: id=PMID, content=abstract, year/journal/pub_types, anchored to the
-    variant via variant_id), and "genoset" (a SNPedia boolean rule over MULTIPLE of
-    your genotypes that fires: id=gsNNN, content=the genoset page listing its
-    constituent genotypes, magnitude/repute, pmids=papers it cites). Genosets are
-    returned only for whole-genome queries (no rsid/gene/chrom filter). Without
-    `keyword` only snpedia + genoset findings are returned.
-    With `keyword` you get snpedia findings whose own annotation (summary or page)
-    matches PLUS pmid findings for cited papers whose abstract/title OR MeSH terms
-    match — both. MeSH adds curated-vocabulary recall (e.g. keyword "hypertension"
-    catches papers NLM tagged with that descriptor though the word is absent from the
-    abstract; see the `genome://mesh` resource for the vocabulary). The corpus indexes
-    FORMAL biomedical (MeSH) vocabulary, so if a lay term returns nothing, reformulate
-    to the clinical name ("heart attack" -> "myocardial infarction") and retry — a
-    zero-result keyword search returns a `suggestion` reminding you. Filter by gene,
-    magnitude range, repute, chromosome. `keyword` is a string OR a list of strings:
-    list items are OR'd, while whitespace WITHIN an item stays AND-bound (e.g.
-    ["resistance training", "hypertension"] = (resistance AND training) OR hypertension).
-    `content` (plain-text SNPedia page prose, or the abstract) is always
-    populated for the returned set; results carry `next` follow-up calls. Snpedia findings carry a clump_id/clump_size
-    grouping correlated odds ratios (don't multiply); `clump=True` collapses each
-    clump to its lead. `gene` is the canonical dbSNP GENEINFO gene (null if dbSNP
-    assigns none). `total_matches` is the full count; page the ordered result with
-    `limit` (≤100) + `offset`. pmid findings carry `evidence_tier` (1..4, study-type
-    strength) and exclude retracted papers by default (count surfaced as
-    `retracted_excluded`); `include_retracted=True` keeps them. `population` (a
-    superpopulation: EUR/EAS/AFR/SAS/AMR — get it from `infer_ancestry`) annotates each
-    snpedia finding with `population_geno_freq` (how common your genotype is there), a
-    plain-words `rarity_phrase` and a `frequency_flag` ("rare_in_population"/"absent_in_population") — flagging when a
-    European-derived odds ratio likely doesn't transfer to your ancestry."""
+    """Use when you want the person's annotated genotypes for a given rsID, gene,
+    chromosome or keyword. For open-ended "what is interesting" requests use
+    `discover`: this tool sorts by SNPedia magnitude, a wiki editor's subjective score.
+    Returns `Finding` objects by `type`: "snpedia" (an annotated genotype the person
+    carries: id=rsID, magnitude, repute, `pmids` the page cites); "genoset" (a SNPedia
+    rule over several genotypes that fires; only without an rsid/gene/chrom filter);
+    and, only with `keyword`, "pmid" (a paper cited by a carried variant whose title,
+    abstract or MeSH terms match: id=PMID, `variant_id`, `evidence_tier` 1-4 and a
+    plain-words `evidence_label`). With `keyword`, snpedia and genoset findings must
+    also match it. `content` is plain text: the SNPedia page or the abstract. Results
+    carry `next` calls; `total_matches` is the full count.
+    Parameters: `rsid`, `gene` (dbSNP gene symbol), `chrom`, `min_magnitude`,
+    `max_magnitude`, `repute` ('Good' or 'Bad'), `keyword` (a string, or a list whose
+    items are OR'd while words within an item are AND'd), `limit` (max 100) + `offset`,
+    `order_by` (magnitude_desc default, magnitude_asc, gene, chrom_pos).
+    Rules: keyword search uses formal biomedical (MeSH) vocabulary; if a lay term finds
+    nothing, retry with the clinical name ('heart attack' -> 'myocardial infarction');
+    `genome://mesh` lists the terms. Snpedia findings sharing a `clump_id` are
+    correlated: do not multiply their odds ratios; `clump=True` keeps one lead per
+    clump. Retracted papers are excluded unless `include_retracted=True`
+    (`retracted_excluded` counts them). `population` (EUR/EAS/AFR/SAS/AMR, from
+    `infer_ancestry`) adds `population_geno_freq`, a `rarity_phrase` (quote it as
+    given) and a `frequency_flag` (rare_in_population or absent_in_population): an
+    odds ratio from another ancestry may not transfer."""
     if order_by not in _ORDER:
         raise GenoscopeError(f"invalid order_by; choose one of {list(_ORDER)}")
     limit = max(1, min(int(limit), 100))
@@ -482,15 +479,18 @@ async def query_findings(rsid: str | None = None, gene: str | None = None,
 @mcp.tool()
 @tool_guard
 async def infer_ancestry() -> AncestryOut | ErrorOut:
-    """Infer the genome's most likely **superpopulation** (AFR/AMR/EAS/EUR/SAS) from
-    its genotypes — a LOCAL, approximate estimate via naive Bayes over SNPedia's
-    HapMap population-genotype frequencies (no external call). Returns the top
-    superpopulation + `confidence`, the `runner_up`, all five `posteriors`, and
-    `markers_used`. APPROXIMATE and superpopulation-level: markers are LD-correlated
-    so confidence is overstated, and real people are admixed — treat it as a hint, not
-    a label. Pass the result as `query_findings(population=...)` to flag findings whose
-    risk allele is rare/absent in your ancestry (a European odds ratio may not
-    transfer). Results carry `next` follow-up calls; `genome_summary` is the overview."""
+    """Use when the person asks about their ancestry, or when how common a finding is
+    depends on it. Estimates the most likely superpopulation (AFR, AMR, EAS, EUR or SAS)
+    locally, by naive Bayes over SNPedia's HapMap genotype frequencies. Returns
+    `superpopulation` and `confidence`, the `runner_up`, all five `posteriors`,
+    `markers_used`, a `note` and `next` calls; with too few informative markers
+    `superpopulation` is null.
+    Treat it as a hint, not a label: it works only at superpopulation level, its markers
+    are correlated so the confidence is overstated, and real people are often admixed.
+    Pass the result as `population=` to `query_findings` (rarity phrases and flags for
+    genotypes rare or absent in that ancestry, where an odds ratio from another
+    ancestry may not transfer), `discover` or `polygenic_scores` (the reference panel).
+    `genome_summary` already includes this estimate."""
     return await asyncio.to_thread(_infer_ancestry_hooked)
 
 
@@ -1261,30 +1261,26 @@ async def search_literature(query: list[str] | str | None = None,
                             offset: int = 0,
                             include_retracted: bool = False,
                             order_by: str = "relevance") -> LiteratureOut | ErrorOut:
-    """Search this genome's literature (title + abstract + MeSH terms) — titles,
-    journals, authors, abstracts, PMIDs. Fully local — no external API call. A
-    `query` keyword search matches the title/abstract AND the paper's MeSH descriptors
-    (curated-vocabulary recall — no extra parameter; the `genome://mesh` resource
-    lists the vocabulary), and returns ONLY papers whose full text is cached locally
-    (the deep layer; abstract-only papers are reached via query_findings instead),
-    ranked by relevance (BM25, title weighted above abstract; MeSH-only hits rank
-    after scored text hits) by default. `query` is a string OR a list of strings:
-    list items are OR'd, while whitespace WITHIN an item stays AND-bound (e.g.
-    ["resistance training", "hypertension"] = (resistance AND training) OR
-    hypertension). The corpus indexes FORMAL biomedical (MeSH) vocabulary, so if a lay
-    term returns nothing, reformulate to the clinical name ("heart attack" ->
-    "myocardial infarction") and retry — a zero-result search returns a `suggestion`
-    reminding you. Page with
-    `max_results` (≤50) + `offset` (`total_matches` is the full count). `order_by`:
-    "relevance" (default), "year" (newest first), or "evidence" (evidence tier
-    desc, then relevance). Each result carries a `score` (BM25 relevance) and
-    `evidence_tier` (1..4, study-type strength) with a plain-words `evidence_label`;
-    results carry `next` follow-up calls. The `query` search excludes
-    retracted papers by default (count surfaced as `retracted_excluded`);
-    `include_retracted=True` keeps them. `pmid` fetches one specific article by
-    PubMed ID (unrestricted — same record as the `genome://literature/{pmid}`
-    resource; always returns the record). `has_fulltext` reflects only whether a
-    PMCID exists, not whether full text was actually cached."""
+    """Use when you need the paper behind a claim: fetch a PMID a result cites, or
+    search the local literature on a topic. Local only; the mirror is a subset of
+    PubMed, so say so when it has nothing.
+    `pmid` fetches one article by PubMed ID from the whole mirror (same record as
+    `genome://literature/{pmid}`). `query` searches title, abstract and MeSH terms but
+    returns only papers whose full text is cached locally, so an empty result is weak
+    evidence of absence; papers cited by the person's variants are better reached with
+    `query_findings(keyword=...)`. Each article has title, journal, year, authors,
+    PMID, DOI, the abstract (unless `include_abstract=False`), a BM25 `score` (query
+    only), and `evidence_tier` (1-4, study-type strength) with a plain-words
+    `evidence_label` to use when saying how strong a paper is. Results carry `next`
+    calls. `has_fulltext` only means a PMCID exists.
+    `query` is a string, or a list whose items are OR'd while words within an item are
+    AND'd. It uses formal biomedical (MeSH) vocabulary: if a lay term finds nothing,
+    retry with the clinical name ('heart attack' -> 'myocardial infarction');
+    `genome://mesh` lists the terms. `order_by`: relevance (default), year (newest
+    first) or evidence (tier, then relevance). Page with `max_results` (max 50) +
+    `offset`; `total_matches` is the full count. Retracted papers are excluded from
+    `query` results unless `include_retracted=True` (`retracted_excluded` counts
+    them)."""
     if pmid:
         p = _norm_pmid(pmid)
         if not p:
@@ -1761,26 +1757,26 @@ async def polygenic_scores(topics: list[str] | str | None = None,
                            min_coverage: float = 0.9, population: str | None = None,
                            order_by: str = "percentile_then_coverage",
                            limit: int = 25, offset: int = 0) -> PrsOut | ErrorOut:
-    """Rank this genome against published **PGS Catalog** polygenic scores — an ordered
-    list of evaluated **risk factors**, one `RiskFactor` per score (raw_score, coverage,
-    and a percentile vs a 1000 Genomes reference when available). `raw_score` is
-    `Σ wᵢ·dosageᵢ` over the score's variants (OR/HR weights summed in log space); a
-    variant the genome doesn't call is **mean-imputed** at `2·effect_allele_freq`, not
-    dropped, so `coverage = variants_used/variants_total` is a separate reliability signal
-    (`variants_total` = the published variant count). Scores below `min_coverage`
-    (default 0.9) are dropped; those still incomplete carry a `low_coverage` caveat.
-    **`topics`** filters by trait category (membership — a score under any matching
-    category is kept). **Pass only topics from the `genome://prs/topics` resource;
-    unknown topics are rejected** with the valid set. `score_id` selects one score;
-    `trait` matches either an ontology id (`trait_efo`, e.g. `EFO_0001645`) or the
-    human trait label (`trait_reported`, case-insensitive substring — e.g. `height`).
-    `population` (a superpopulation EUR/EAS/AFR/
-    SAS/AMR — from `infer_ancestry`) picks the reference distribution and flags an
-    ancestry mismatch. `order_by` ∈ {percentile_then_coverage (default — interpretable
-    scores first, then by coverage), coverage_desc, trait}; page with `limit` (≤100) +
-    `offset`; `total_matches` is the full count. Percentiles are relative to the
-    reference panel, **not** a clinical diagnosis — informational only. Results carry
-    `next` follow-up calls."""
+    """Use when the person asks about the polygenic score for a specific trait or
+    condition, or a topic's scores. For "where do I stand out" across all traits use
+    `discover(lens='polygenic_extremes')`, which picks the tails and reports
+    `base_rate`.
+    Returns one `RiskFactor` per published PGS Catalog score: `raw_score`, `coverage`,
+    `percentile` against a 1000 Genomes `reference_population` when one exists,
+    `topics`, `caveats`, and `next` calls. `raw_score` sums weight x dosage (OR/HR
+    weights in log space). A site the genome does not call counts as homozygous
+    reference when the reference panel has it (and, with a coverage track, it was
+    read); otherwise it is mean-imputed. `coverage` (variants_used / variants_total)
+    is the reliability signal. Caveats: low_coverage, no_reference_distribution,
+    palindromic, homref_sensitive (an extreme that may come from assuming reference).
+    Parameters: `topics` (only values from the `genome://prs/topics` resource; unknown
+    topics are rejected), `score_id`, `trait` (an ontology id such as EFO_0001645, or
+    a word in the trait label such as 'height'), `min_coverage` (default 0.9; sparser
+    scores are dropped), `population` (EUR/EAS/AFR/SAS/AMR, from `infer_ancestry`;
+    picks the reference panel, and `ancestry_flag` marks when it is unavailable),
+    `order_by` (percentile_then_coverage default, highest first; coverage_desc;
+    trait), `limit` (max 100) + `offset`.
+    A percentile is a rank against the reference panel, not a diagnosis."""
     if order_by not in _PRS_ORDER:
         raise GenoscopeError(f"invalid order_by; choose one of {list(_PRS_ORDER)}")
     if isinstance(topics, str):
@@ -2539,7 +2535,11 @@ def _genome_summary() -> GenomeSummaryOut:
     annotation = _annotation(notes)
     nxt = []
     if annotation.snpedia is not None:
-        nxt += ["discover()", "discover(lens='good_news')"]
+        nxt.append("discover()")
+    if _load_panel().traits:    # the fun lens needs only the panel and the genome
+        nxt.append("discover(lens='fun')")
+    if annotation.snpedia is not None:
+        nxt.append("discover(lens='good_news')")
     if (annotation.polygenic_scores_evaluated or 0) > 0:
         nxt.append("discover(lens='polygenic_extremes')")
     return GenomeSummaryOut(subject=subject, variants=counts, sex_check=sex_check,
@@ -3583,8 +3583,9 @@ async def discover(lens: str = "surprising", min_evidence: str = "B",
     `min_evidence` (default 'B') keeps grade A-D at or above it; withheld counts are
     reported. `population` (EUR/EAS/AFR/SAS/AMR) is inferred when omitted. `limit`
     (default 5, max 25) + `offset` page the list; local data only.
-    Rules: the evidence grade is a PROXY from cited paper types (what it rests on is in
-    each `evidence.basis`), not a claim-level grade, except lens 'fun', whose grade is
+    Rules: the evidence grade is a PROXY from cited paper types (polygenic_extremes:
+    B-D from coverage, caveats and reference-panel match; what it rests on is in each
+    `evidence.basis`), not a claim-level grade, except lens 'fun', whose grade is
     curated and claim-level. Read polygenic extremes against
     `base_rate`: some extremes are expected by chance. Items with `low_confidence_call`
     or `clump_size`>1 are not independent strong facts. Informational, not medical
