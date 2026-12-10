@@ -281,3 +281,67 @@ class PrsOut(Capped):
     LIST_FIELD: ClassVar[str | None] = "factors"  # response-size-limit spec
     total_matches: int
     factors: list[RiskFactor]
+
+
+# ─── discover (insight-discover spec) ───────────────────────────────────────
+class Rarity(BaseModel):
+    population: str                  # EUR/EAS/AFR/SAS/AMR
+    genotype_freq: float | None      # 0..1; null for PRS
+    phrase: str                      # deterministic rarity phrase
+
+
+class Evidence(BaseModel):
+    grade: str | None                # "A".."D"; null only when tier data is unavailable
+    basis: str                       # exactly what the grade rests on
+    pmids: list[str] = []            # non-retracted cited PMIDs present in the local corpus
+
+
+class CallQuality(BaseModel):        # genotype insights only
+    dp: int | None = None
+    gq: int | None = None
+    filter: str | None = None
+    low_confidence: bool
+
+
+class Insight(BaseModel):
+    id: str                          # rsid | gsNNN | PGS score id
+    kind: str                        # "genotype" | "genoset" | "polygenic_score"
+    source: str                      # "snpedia" | "pgs_catalog"
+    title: str
+    why: str                         # deterministic one-liner: why this surfaced
+    gene: str | None = None
+    genotype: str | None = None      # SNPedia "(A;G)" form; null for genoset/PRS
+    direction: str | None = None     # "good" | "bad" | "unknown"; null for PRS
+    magnitude: float | None = None   # SNPedia magnitude
+    percentile: float | None = None  # PRS
+    raw_score: float | None = None   # PRS
+    rarity: Rarity | None = None
+    evidence: Evidence
+    call: CallQuality | None = None  # null for genoset and PRS (not assessed)
+    caveats: list[str] = []
+    clump_size: int = 1
+    next: list[str] = []             # drill-down calls, as strings
+
+    def by_id_hint(self) -> str | None:
+        return self.next[0] if self.next else None
+
+
+class BaseRate(BaseModel):           # polygenic_extremes only
+    traits_evaluated: int
+    traits_in_tails: int
+    expected_in_tails: float
+    tail_percent: float
+    statement: str
+
+
+class DiscoverOut(Capped):
+    LIST_FIELD: ClassVar[str | None] = "insights"
+    total_matches: int               # eligible insights after clumping/collapse, before paging
+    lens: str
+    population: str | None           # population actually used for rarity / PRS reference
+    population_source: str | None    # "caller" | "inferred" | None
+    min_evidence: str
+    withheld_below_evidence: int     # lens-eligible but graded below min_evidence
+    insights: list[Insight]
+    base_rate: BaseRate | None = None
+    notes: list[str] = []            # degradations and shortfall explanations (Rule 11)

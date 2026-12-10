@@ -15,12 +15,15 @@ import re
 import sqlite3
 import time
 from contextlib import closing
+from dataclasses import dataclass, field
+from decimal import ROUND_HALF_UP, Decimal
 
 from . import config, usage
 from .app import mcp
 from .errors import GenoscopeError, NotFound
-from .schemas import (AncestryOut, Article, Capped, ErrorOut, Finding, FindingsOut,
-                      LiteratureOut, PrsOut, RiskFactor, VariantOut, VariantsOut)
+from .schemas import (AncestryOut, Article, BaseRate, CallQuality, Capped, DiscoverOut,
+                      ErrorOut, Evidence, Finding, FindingsOut, Insight, LiteratureOut,
+                      PrsOut, Rarity, RiskFactor, VariantOut, VariantsOut)
 
 _RSID = re.compile(r"(?:rs)?(\d+)$", re.IGNORECASE)
 
@@ -1080,9 +1083,13 @@ def _attach_population_freq(snpedia_findings, population):
             f.frequency_flag = "rare_in_population"
 
 
-def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
-                    limit, offset, order_by, clump=False,
-                    include_retracted=False, population=None) -> FindingsOut:
+def _carried_genotypes(rsid, gene, chrom, min_mag, max_mag, repute):
+    """The SNPedia genotypes the genome carries under the gene/chrom/magnitude/repute/
+    rsid filters (NOT keyword): returns (pairs, blocks, n_candidates) where `pairs` is
+    [(Finding(type='snpedia'), genome_row), ...] (the genome row that matched, so callers
+    can read dp/gq/filter), `blocks` the LD blocks and `n_candidates` the number of
+    `genotype_attrs` candidate rows before the genome join (0 -> nothing matched the
+    filters at all). Shared by `_query_findings` and `discover`."""
     with closing(config.connect_ro("snpedia")) as sn:
         has_genes = _has_table(sn, "gene_lookup")
         where, params = [], []
@@ -1110,8 +1117,9 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
         if where:
             sql += " WHERE " + " AND ".join(where)
         cand = sn.execute(sql, params).fetchall()
+        blocks = _load_ld_blocks(sn)  # for LD clumping (mcp.spec.md §7.2)
         if not cand:
-            return FindingsOut(total_matches=0, findings=[], clumped=clump)
+            return [], blocks, 0
         # Resolve each candidate rsID to its GRCh37 locus so we can join to the
         # genome by POSITION, not rsID: the genome's stored rsID can differ from
         # SNPedia's at co-located dbSNP sites / merges (e.g. ACTN3 rs1815739 vs the
@@ -1127,16 +1135,15 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
                                      f"WHERE rsid IN ({ph})", chunk):
                     loci.setdefault(lr["rsid"], set()).add(
                         (str(lr["chrom"]), int(lr["pos"])))
-        blocks = _load_ld_blocks(sn)  # for LD clumping (mcp.spec.md §7.2)
-        kw_snpedia = _snpedia_keyword_rsids(sn, keyword) if _terms(keyword) else None
 
     # Genome variants keyed by position (for loci-resolved rsIDs) and by rsID (a
     # fallback for rsIDs dbSNP didn't place — preserves the pre-position behaviour).
     positions = sorted({p for ps in loci.values() for p in ps})
     no_locus = sorted(r for r in rsids if r not in loci)
     by_pos, by_rsid = {}, {}
-    cols = "rsid,chrom,pos,ref,alt,gt,filter"
     with closing(config.connect_ro("genome")) as gn:
+        cols = "rsid,chrom,pos,ref,alt,gt,filter" + (
+            ",dp,gq" if _has_columns(gn, "variants", "dp", "gq") else "")
         by_chrom = {}  # chrom -> [pos, ...]
         for c, p in positions:
             by_chrom.setdefault(c, []).append(p)
@@ -1154,7 +1161,7 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
                                 chunk):
                 by_rsid.setdefault(v["rsid"], []).append(v)
 
-    carried = []  # every type='snpedia' finding under the (non-keyword) filters
+    carried = []  # (type='snpedia' Finding, genome row) under the (non-keyword) filters
     for r in cand:
         locs = loci.get(r["rsid"])
         rows = ([v for cp in locs for v in by_pos.get(cp, [])] if locs
@@ -1168,12 +1175,27 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
                 continue
             if chrom and str(v["chrom"]) != str(chrom):
                 continue
-            carried.append(Finding(
+            carried.append((Finding(
                 type="snpedia", id=r["rsid"], variant_id=r["rsid"], gene=r["gene"],
                 chrom=v["chrom"], pos=v["pos"],
                 genotype=f"({r['allele1']};{r['allele2']})",
-                magnitude=r["magnitude"], repute=r["repute"], summary=r["summary"]))
+                magnitude=r["magnitude"], repute=r["repute"], summary=r["summary"]), v))
             break  # one finding per SNPedia genotype row; avoid duplicate genome rows
+    return carried, blocks, len(cand)
+
+
+def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
+                    limit, offset, order_by, clump=False,
+                    include_retracted=False, population=None) -> FindingsOut:
+    pairs, blocks, n_candidates = _carried_genotypes(
+        rsid, gene, chrom, min_mag, max_mag, repute)
+    if not n_candidates:
+        return FindingsOut(total_matches=0, findings=[], clumped=clump)
+    carried = [f for f, _ in pairs]  # every type='snpedia' finding under the filters
+    kw_snpedia = None
+    if _terms(keyword):
+        with closing(config.connect_ro("snpedia")) as sn:
+            kw_snpedia = _snpedia_keyword_rsids(sn, keyword)
 
     # Keyword splits the result: snpedia findings whose own annotation matches, PLUS
     # pmid findings for cited papers whose abstract/title matches (both returned).
@@ -1752,3 +1774,596 @@ async def polygenic_scores(topics: list[str] | str | None = None,
     return await asyncio.to_thread(
         _polygenic_scores, topics, score_id, trait, float(min_coverage), population,
         order_by, limit, offset)
+
+
+# ─── discover (insight-discover spec) ────────────────────────────────────────
+# Deterministic code ranks and words everything; the model only narrates. Every string
+# (title, why, basis, notes, caveats, next) is built from the spec templates.
+_DP_MIN = 10   # low-confidence call thresholds (genotype-confidence backlog spec reuses
+_GQ_MIN = 20   # these names and `_low_confidence`)
+_DISCOVER_RARE_FREQ = 0.05
+_DISCOVER_MIN_MAGNITUDE = 1.0
+_DISCOVER_TAIL_PERCENT = 5.0
+_DISCOVER_LIMIT_MAX = 25
+_DISCOVER_LENSES = ("surprising", "good_news", "risks", "polygenic_extremes")
+_GRADE_ORDER = {"A": 0, "B": 1, "C": 2, "D": 3}   # ascending = best first; null -> 4
+_GRADE_NULL = 4
+_TIER_LABEL = {4: "a meta-analysis, systematic review or guideline",
+               3: "a controlled or comparative study",
+               2: "a review or case report",
+               1: "an untyped paper"}
+_PRS_KNOWN_CAVEATS = ("low_coverage", "palindromic")
+_MISSING_POP_FREQ_NOTE = ("population frequency table (pop_freq) is not built; "
+                          "genotype rarity is unavailable")
+_ARTIFACT_SENTENCE = (" A value beyond every reference individual can also indicate a "
+                      "scoring artifact.")
+
+
+def _dec(x) -> Decimal:
+    """Exact decimal of a float/int via its shortest repr — never Decimal(float)
+    (Decimal(0.08) is 0.08000000000000000166..., so 1/x would round the wrong way)."""
+    return Decimal(str(x))
+
+
+def _round_half_up(d: Decimal, places: int = 0) -> Decimal:
+    return d.quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP)
+
+
+def _sig2(d: Decimal) -> Decimal:
+    """`d` (> 0) rounded half-up to 2 significant figures."""
+    return d.quantize(Decimal(1).scaleb(d.adjusted() - 1), rounding=ROUND_HALF_UP)
+
+
+def _rarity_phrase(freq, pop) -> str:
+    """Plain-language rarity of a genotype with frequency `freq` (0 < freq <= 1) in
+    superpopulation `pop`. freq < 0.1 -> 'about 1 in N people' (N = 1/freq, 2 s.f.,
+    half-up, plain digits); else 'about P% of people'. Never called with freq <= 0."""
+    if not freq or freq <= 0:
+        raise ValueError("_rarity_phrase requires freq > 0")
+    f = _dec(freq)
+    if f < Decimal("0.1"):
+        n = int(_sig2(Decimal(1) / f))
+        return f"about 1 in {n} people of {pop} ancestry"
+    return f"about {int(_round_half_up(f * 100))}% of people of {pop} ancestry"
+
+
+def _prs_rarity_phrase(percentile, pop) -> str:
+    q = int(_round_half_up(_dec(percentile)))
+    if q >= 50:
+        return f"higher than about {q}% of {pop} reference individuals"
+    return f"lower than about {100 - q}% of {pop} reference individuals"
+
+
+def _direction(repute) -> str:
+    r = (repute or "").strip().lower()
+    return r if r in ("good", "bad") else "unknown"
+
+
+def _low_confidence(dp, gq, filt) -> bool:
+    """Single low-confidence-call predicate (None dp/gq = unknown, not low)."""
+    return bool((filt not in (None, "PASS")) or (dp is not None and dp < _DP_MIN)
+                or (gq is not None and gq < _GQ_MIN))
+
+
+def _genotype_title(gene, rsid, genotype, summary) -> str:
+    head = f"{gene or rsid} {genotype}"
+    s = (summary or "").strip()
+    return f"{head}: {s}" if s else head
+
+
+def _genoset_title(summary, gsid) -> str:
+    return (summary or "").strip() or gsid
+
+
+def _prs_title(trait_reported, trait_efo, score_id) -> str:
+    return (trait_reported or "").strip() or (trait_efo or "").strip() or score_id
+
+
+def _why(lens, kind=None, magnitude=None, pop=None, rarity_phrase=None,
+         percentile=None, reference_population=None) -> str:
+    """The deterministic one-liner for why an item surfaced under `lens`."""
+    if lens == "surprising":
+        return (f"Rare in {pop} ancestry ({rarity_phrase}); "
+                f"SNPedia magnitude {magnitude:g}.")
+    if lens in ("good_news", "risks"):
+        what = "genotype combination" if kind == "genoset" else "genotype"
+        rating = "Good" if lens == "good_news" else "Bad"
+        return f"SNPedia rates this {what} {rating} (magnitude {magnitude:g})."
+    p = _dec(percentile)
+    outside = p <= 0 or p >= 100
+    if outside:
+        x = "<0.1"
+    else:
+        x = format(float(Decimal(100) - p if p >= 50 else p), "g")
+    side = "top" if p >= 50 else "bottom"
+    text = (f"In the {side} {x}% of {reference_population} reference individuals "
+            f"for this score (percentile {format(float(p), 'g')}).")
+    return text + _ARTIFACT_SENTENCE if outside else text
+
+
+def _grade_from_tiers(usable_tiers) -> str:
+    """A/B/C/D from the tiers of the non-retracted, in-corpus cited papers."""
+    if not usable_tiers:
+        return "D"
+    t = max(usable_tiers)
+    return "A" if t >= 4 else "B" if t == 3 else "C"
+
+
+def _snpedia_basis(n, m, r, best_tier) -> str:
+    """The exact genotype/genoset evidence basis string (spec §4). n = distinct cited
+    PMIDs, m = those in the corpus (retracted included), r = retracted among m,
+    best_tier = max tier over the usable (m - r) papers or None."""
+    if n == 0:
+        return "cites no papers"
+    head = f"cites {n} {'paper' if n == 1 else 'papers'}"
+    if m == 0:
+        return f"{head}; none in local corpus"
+    out = f"{head}; {m} in local corpus"
+    if r > 0:
+        out += f" ({r} retracted, excluded)"
+    if m - r <= 0 or best_tier is None:
+        return out + ", none usable"
+    return out + f", best is {_TIER_LABEL[best_tier]} (tier {best_tier})"
+
+
+def _grade_prs(caveats, ancestry_flag) -> str:
+    """B..D (never A) for a PGS Catalog score; D fails closed on an unknown caveat."""
+    if any(c not in _PRS_KNOWN_CAVEATS for c in caveats):
+        return "D"
+    if "low_coverage" in caveats or ancestry_flag:
+        return "C"
+    return "B"
+
+
+def _prs_basis(coverage, caveats, ancestry_flag) -> str:
+    out = (f"published PGS Catalog score; coverage {coverage:.2f}; "
+           "no validation metric stored")
+    if "low_coverage" in caveats:
+        out += "; low coverage (below 0.95)"
+    if ancestry_flag:
+        out += ("; reference population mismatch (genome population differs from the "
+                "reference panel used)")
+    for c in caveats:
+        if c not in _PRS_KNOWN_CAVEATS:
+            out += f"; unrecognised caveat '{c}' (graded D, fail closed)"
+    return out
+
+
+def _trait_key(trait_efo, trait_reported, score_id) -> str:
+    """Collapse key for scores of one trait: the full sorted EFO id set, else the
+    lower-cased trait_reported, else the score itself (never merges distinct traits)."""
+    ids = sorted({t.strip().upper() for t in (trait_efo or "").split(",") if t.strip()})
+    if ids:
+        return "efo:" + ",".join(ids)
+    rep = (trait_reported or "").strip().lower()
+    return "rep:" + rep if rep else "score:" + score_id
+
+
+def _pmid_sort(pmid) -> int:
+    return int(pmid) if str(pmid).isdigit() else 10 ** 18
+
+
+def _discover_population(population, lens):
+    """-> (population, source, notes, pop_freq_present). Caller value wins; else infer
+    the superpopulation; when neither resolves, population is None (rarity is never
+    invented). Missing snpedia.db / pop_freq degrade, they do not raise."""
+    try:
+        with closing(config.connect_ro("snpedia")) as sn:
+            present = _has_table(sn, "pop_freq")
+    except NotFound:
+        present = False
+    if population:
+        return population, "caller", ([] if present else [_MISSING_POP_FREQ_NOTE]), present
+    try:
+        anc = _infer_ancestry()
+    except GenoscopeError:
+        anc = None
+    if anc is not None and anc.superpopulation:
+        return (anc.superpopulation, "inferred",
+                [f"population inferred as {anc.superpopulation} (confidence "
+                 f"{anc.confidence:g}); pass population= to override"], present)
+    if lens == "polygenic_extremes":
+        note = ("population could not be inferred; percentiles and rarity use each "
+                "score's most-populated reference panel")
+    elif not present:
+        note = _MISSING_POP_FREQ_NOTE
+    else:
+        note = ("population could not be inferred (too few ancestry-informative "
+                "markers); genotype rarity is unavailable")
+    return None, None, [note], present
+
+
+def _plus_genotype(row):
+    al = _gt_alleles(row["gt"], row["ref"], row["alt"])
+    return ";".join(sorted(a.upper() for a in al)) if al else None
+
+
+def _discover_rarity(pairs, pop):
+    """Per pair (aligned list): (Rarity | None, caveat | None) for the user's plus-strand
+    genotype in `pop`, from the SAME genome row that matched (not an rsID lookup).
+    No pop_freq rows for the rsid -> (None, None); rows exist but the genotype label has
+    freq <= 0 (missing or stored 0.0) -> (None, 'genotype_not_in_population_table')."""
+    rsids = sorted({f.id for f, _ in pairs})
+    freq = {}  # rsid -> {genotype label -> freq}
+    with closing(config.connect_ro("snpedia")) as sn:
+        for i in range(0, len(rsids), 900):
+            ch = rsids[i:i + 900]; ph = ",".join("?" * len(ch))
+            for r in sn.execute("SELECT rsid,genotype,freq FROM pop_freq "
+                                f"WHERE population=? AND rsid IN ({ph})", [pop, *ch]):
+                freq.setdefault(r["rsid"], {})[r["genotype"]] = r["freq"]
+    out = []
+    for f, row in pairs:
+        gmap = freq.get(f.id)
+        g = _plus_genotype(row)
+        if not gmap or g is None:
+            out.append((None, None))
+            continue
+        af = gmap.get(g, 0.0) or 0.0
+        if af <= 0:
+            out.append((None, "genotype_not_in_population_table"))
+            continue
+        out.append((Rarity(population=pop, genotype_freq=af,
+                           phrase=_rarity_phrase(af, pop)), None))
+    return out
+
+
+def _pubmed_tier_map(pmids):
+    """pmid -> (tier, retracted) for the PMIDs found in the corpus (NULL tier -> 1, NULL
+    retracted -> False); None when tier data is unavailable (file absent, or the
+    evidence_tier / retracted columns not built)."""
+    try:
+        with closing(config.connect_ro("pubmed")) as pm:
+            if not _has_columns(pm, "articles", "evidence_tier", "retracted"):
+                return None
+            out = {}
+            allp = sorted(pmids)
+            for i in range(0, len(allp), 900):
+                ch = allp[i:i + 900]; ph = ",".join("?" * len(ch))
+                for r in pm.execute("SELECT pmid,evidence_tier,retracted FROM articles "
+                                    f"WHERE pmid IN ({ph})", ch):
+                    t = r["evidence_tier"]
+                    out[str(r["pmid"])] = (int(t) if t is not None else 1,
+                                           bool(r["retracted"]))
+            return out
+    except NotFound:
+        return None
+
+
+def _evidence_for(cited, tiers) -> Evidence:
+    """Evidence for one genotype/genoset from its cited PMIDs and the tier map."""
+    found = {p: tiers[p] for p in cited if p in tiers}
+    usable = {p: t for p, (t, ret) in found.items() if not ret}
+    r = len(found) - len(usable)
+    best = max(usable.values()) if usable else None
+    pmids = sorted(usable, key=lambda p: (-usable[p], _pmid_sort(p)))
+    return Evidence(grade=_grade_from_tiers(list(usable.values())),
+                    basis=_snpedia_basis(len(cited), len(found), r, best), pmids=pmids)
+
+
+def _discover_evidence(rsids, genoset_findings):
+    """-> (ev_by_rsid, ev_by_genoset_id, notes). Degrades (grade None, min_evidence not
+    applied, a note) when the citation tables or the pubmed tier data are unavailable —
+    detected by table/column checks, never by an empty result."""
+    if not rsids and not genoset_findings:
+        return {}, {}, []
+    with closing(config.connect_ro("snpedia")) as sn:
+        cite_ok = _has_table(sn, "snpedia_pages") and _has_table(sn, "snpedia_references")
+        cited = _findings_pmids(sn, rsids) if (cite_ok and rsids) else {}
+    gcited = {}
+    if cite_ok and genoset_findings:
+        _attach_genoset_content(genoset_findings)  # content is discarded, never emitted
+        gcited = {f.id: sorted(set(f.pmids or [])) for f in genoset_findings}
+    notes = []
+    tiers = None
+    if cite_ok:
+        allp = {p for v in cited.values() for p in v} | {p for v in gcited.values() for p in v}
+        tiers = _pubmed_tier_map(allp)
+    if not cite_ok:
+        basis = ("citation tables unavailable (snpedia_references / snpedia_pages "
+                 "not built)")
+        notes.append(basis + "; evidence grades are null and min_evidence was not applied")
+    elif tiers is None:
+        basis = "evidence tiers unavailable (pubmed.sqlite / evidence_tier not built)"
+        notes.append(basis + "; evidence grades are null and min_evidence was not applied")
+    if not cite_ok or tiers is None:
+        deg = Evidence(grade=None, basis=basis, pmids=[])
+        return ({r: deg for r in rsids},
+                {f.id: deg for f in genoset_findings}, notes)
+    return ({r: _evidence_for(cited.get(r, []), tiers) for r in rsids},
+            {f.id: _evidence_for(gcited.get(f.id, []), tiers) for f in genoset_findings},
+            notes)
+
+
+@dataclass
+class _Cand:
+    """One genotype/genoset candidate on its way from grading to the envelope."""
+    kind: str                       # "genotype" | "genoset"
+    id: str
+    title: str
+    evidence: Evidence
+    magnitude: float | None
+    repute: str | None
+    gene: str | None = None
+    genotype: str | None = None
+    finding: Finding | None = None
+    rarity: Rarity | None = None
+    caveats: list = field(default_factory=list)
+    call: CallQuality | None = None
+    clump_size: int = 1
+
+    @property
+    def low_conf(self) -> bool:
+        return bool(self.call and self.call.low_confidence)
+
+    @property
+    def grade_ord(self) -> int:
+        g = self.evidence.grade
+        return _GRADE_ORDER[g] if g else _GRADE_NULL
+
+
+def _lens_key(lens, c):
+    """Total order per lens (low-confidence calls last, then the lens keys, ending in id)."""
+    mag = -(c.magnitude or 0.0)
+    if lens == "surprising":
+        return (c.low_conf, c.rarity.genotype_freq, c.grade_ord, mag, c.id)
+    if lens == "good_news":
+        return (c.low_conf, c.grade_ord, mag, c.id)
+    return (c.low_conf, mag, c.grade_ord, c.id)       # risks
+
+
+def _withheld_note(n, min_evidence) -> str:
+    return (f"{n} more candidates graded below {min_evidence} were withheld; "
+            "pass min_evidence='C' to include them")
+
+
+@dataclass
+class _LensResult:
+    insights: list
+    total_matches: int
+    withheld_below_evidence: int
+    notes: list
+
+
+@dataclass
+class _PrsResult(_LensResult):
+    base_rate: BaseRate | None = None
+
+
+def _drill_next(c, evidence_pmids, pop) -> list:
+    nxt = []
+    if c.kind == "genotype":
+        arg = f", population={pop!r}" if pop else ""
+        nxt.append(f"query_findings(rsid={c.id!r}{arg})")
+    if evidence_pmids:
+        nxt.append(f"search_literature(pmid={evidence_pmids[0]!r})")
+    return nxt
+
+
+def _cand_insight(c, lens, pop) -> Insight:
+    caveats = list(c.caveats)
+    if c.clump_size > 1:
+        caveats.append(f"correlated_with_{c.clump_size - 1}_other_findings")
+    why = _why(lens, kind=c.kind, magnitude=c.magnitude or 0.0, pop=pop,
+               rarity_phrase=c.rarity.phrase if c.rarity else None)
+    return Insight(
+        id=c.id, kind=c.kind, source="snpedia", title=c.title, why=why, gene=c.gene,
+        genotype=c.genotype, direction=_direction(c.repute), magnitude=c.magnitude,
+        rarity=c.rarity, evidence=c.evidence, call=c.call, caveats=caveats,
+        clump_size=c.clump_size, next=_drill_next(c, c.evidence.pmids, pop))
+
+
+def _discover_genotype_lenses(lens, min_evidence, pop, has_pf, limit, offset):
+    repute = {"surprising": None, "good_news": "Good", "risks": "Bad"}[lens]
+    pairs, blocks, _ = _carried_genotypes(
+        None, None, None, _DISCOVER_MIN_MAGNITUDE, None, repute)
+    genosets = ([] if lens == "surprising" else
+                _genoset_findings(_DISCOVER_MIN_MAGNITUDE, None, repute, None))
+    rar = (_discover_rarity(pairs, pop) if (pop and has_pf and pairs)
+           else [(None, None)] * len(pairs))
+    cands = []
+    for (f, row), (rarity, rcav) in zip(pairs, rar):
+        if lens == "surprising" and not (
+                rarity and 0 < rarity.genotype_freq < _DISCOVER_RARE_FREQ):
+            continue
+        keys = row.keys()
+        dp = row["dp"] if "dp" in keys else None
+        gq = row["gq"] if "gq" in keys else None
+        filt = row["filter"] if "filter" in keys else None
+        low = _low_confidence(dp, gq, filt)
+        caveats = ([rcav] if rcav else []) + (["low_confidence_call"] if low else [])
+        cands.append(_Cand(
+            kind="genotype", id=f.id, title=_genotype_title(f.gene, f.id, f.genotype,
+                                                           f.summary),
+            evidence=None, magnitude=f.magnitude, repute=f.repute, gene=f.gene,
+            genotype=f.genotype, finding=f, rarity=rarity, caveats=caveats,
+            call=CallQuality(dp=dp, gq=gq, filter=filt, low_confidence=low)))
+    gs_by_id = {g.id: g for g in genosets}
+    for g in genosets:
+        cands.append(_Cand(kind="genoset", id=g.id, title=_genoset_title(g.summary, g.id),
+                           evidence=None, magnitude=g.magnitude, repute=g.repute))
+    ev_rs, ev_gs, notes = _discover_evidence(
+        sorted({c.id for c in cands if c.kind == "genotype"}),
+        [gs_by_id[c.id] for c in cands if c.kind == "genoset"])
+    for c in cands:
+        c.evidence = (ev_rs if c.kind == "genotype" else ev_gs)[c.id]
+    # min_evidence: keep grade >= it; a null grade (degraded) is never filtered.
+    bar = _GRADE_ORDER[min_evidence]
+    kept = [c for c in cands if c.evidence.grade is None or _GRADE_ORDER[c.evidence.grade] <= bar]
+    withheld = len(cands) - len(kept)
+    # One lead per clump (the lens's best, not the highest magnitude); genosets unclumped.
+    geno = [c for c in kept if c.kind == "genotype"]
+    _assign_clumps([c.finding for c in geno], blocks)
+    groups = {}
+    for c in geno:
+        groups.setdefault(c.finding.clump_id, []).append(c)
+    leads = []
+    for members in groups.values():
+        lead = min(members, key=lambda c: _lens_key(lens, c))
+        lead.clump_size = len(members)
+        leads.append(lead)
+    ordered = sorted(leads + [c for c in kept if c.kind == "genoset"],
+                     key=lambda c: _lens_key(lens, c))
+    total = len(ordered)
+    insights = [_cand_insight(c, lens, pop) for c in ordered[offset:offset + limit]]
+    if withheld > 0 and len(insights) < limit:
+        notes.append(_withheld_note(withheld, min_evidence))
+    if total == 0:
+        if not has_pf and lens == "surprising":
+            pass                       # the missing-table note already states the cause
+        elif lens == "surprising" and not pop:
+            pass                       # the no-population note already states the cause
+        elif withheld == 0:
+            reason = {
+                "surprising": "no carried genotype with magnitude >= 1 and a "
+                              "population frequency below 5%",
+                "good_news": "no carried genotype or genoset rated Good with "
+                             "magnitude >= 1",
+                "risks": "no carried genotype or genoset rated Bad with magnitude >= 1",
+            }[lens]
+            notes.append(f"no candidates for lens '{lens}': {reason}")
+    return _LensResult(insights, total, withheld, notes)
+
+
+def _discover_prs(pop, min_evidence, limit, offset) -> _PrsResult:
+    """polygenic_extremes (spec §8). A GenoscopeError from `_polygenic_scores` (no
+    prs.db / not precomputed) propagates: the user asked for this lens, so fail loud."""
+    out = _polygenic_scores(None, None, None, 0.9, pop, "coverage_desc", 10 ** 9, 0)
+    notes = []
+    scored = [f for f in out.factors if f.percentile is not None]
+    homref = [f for f in scored if "homref_sensitive" in f.caveats]
+    scored = [f for f in scored if "homref_sensitive" not in f.caveats]
+    if homref:
+        notes.append(f"{len(homref)} score(s) flagged homref_sensitive were excluded "
+                     "(an extreme percentile there may be an artifact); all were "
+                     "extreme (percentile >= 99 or <= 1), so traits_in_tails is "
+                     "slightly biased low relative to expected_in_tails and the "
+                     "base-rate comparison is slightly conservative")
+    grade = {f.score_id: _grade_prs(f.caveats, f.ancestry_flag) for f in scored}
+    groups = {}
+    for f in scored:
+        groups.setdefault(_trait_key(f.trait_efo, f.trait_reported, f.score_id),
+                          []).append(f)
+    traits = []   # (kept score, K other scores)
+    for members in groups.values():
+        kept = min(members, key=lambda f: (_GRADE_ORDER[grade[f.score_id]],
+                                           -(f.coverage or 0.0), f.score_id))
+        traits.append((kept, len(members) - 1))
+    lo, hi = _DISCOVER_TAIL_PERCENT, 100 - _DISCOVER_TAIL_PERCENT
+    tails = [(f, k) for f, k in traits if f.percentile >= hi or f.percentile <= lo]
+    n = len(traits)
+    expected = n * 2 * _DISCOVER_TAIL_PERCENT / 100
+    base = BaseRate(
+        traits_evaluated=n, traits_in_tails=len(tails), expected_in_tails=expected,
+        tail_percent=_DISCOVER_TAIL_PERCENT,
+        statement=(f"{len(tails)} of {n} traits are in the top/bottom "
+                   f"{_DISCOVER_TAIL_PERCENT:g}% of the reference distribution; about "
+                   f"{expected:.1f} would be expected for anyone by chance (more if "
+                   "scores are correlated). Being extreme on some traits is normal."))
+    bar = _GRADE_ORDER[min_evidence]
+    eligible = [(f, k) for f, k in tails if _GRADE_ORDER[grade[f.score_id]] <= bar]
+    withheld = [(f, k) for f, k in tails if _GRADE_ORDER[grade[f.score_id]] > bar]
+    eligible.sort(key=lambda fk: (-abs(fk[0].percentile - 50),
+                                  _GRADE_ORDER[grade[fk[0].score_id]], fk[0].score_id))
+    total = len(eligible)
+    insights = []
+    for f, k in eligible[offset:offset + limit]:
+        p = f.percentile
+        outside = p <= 0 or p >= 100
+        caveats = list(f.caveats)
+        if f.ancestry_flag:
+            caveats.append("reference_population_mismatch")
+        if outside:
+            caveats.append("outside_reference_range")
+        if k > 0:
+            caveats.append(f"n_other_scores_for_this_trait={k}")
+        caveats.append("base_rate_applies")
+        arg = f", population={pop!r}" if pop else ""
+        nxt = [f"polygenic_scores(score_id={f.score_id!r}{arg})"]
+        if k > 0:
+            trait = (f.trait_reported or "").strip()
+            if not trait:
+                ids = sorted({t.strip().upper() for t in (f.trait_efo or "").split(",")
+                              if t.strip()})
+                raw = {t.upper() for t in (f.trait_efo or "").split(",")}
+                trait = next((i for i in ids if i in raw), "")
+            if trait:
+                nxt.append(f"polygenic_scores(trait={trait!r}{arg})")
+        insights.append(Insight(
+            id=f.score_id, kind="polygenic_score", source="pgs_catalog",
+            title=_prs_title(f.trait_reported, f.trait_efo, f.score_id),
+            why=_why("polygenic_extremes", percentile=p,
+                     reference_population=f.reference_population),
+            percentile=p, raw_score=f.raw_score,
+            rarity=Rarity(population=f.reference_population, genotype_freq=None,
+                          phrase=_prs_rarity_phrase(p, f.reference_population)),
+            evidence=Evidence(grade=grade[f.score_id],
+                              basis=_prs_basis(f.coverage, f.caveats, f.ancestry_flag),
+                              pmids=[]),
+            caveats=caveats, next=nxt))
+    if withheld and len(insights) < limit:
+        wm = sum(1 for f, _ in withheld if f.ancestry_flag)
+        if wm:
+            notes.append(
+                f"{wm} of the {len(withheld)} in-tail traits graded below "
+                f"{min_evidence} have a reference population mismatch (the genome's "
+                f"population ({pop}) has no reference panel for those scores); "
+                "pass min_evidence='C' to include them")
+        if len(withheld) - wm > 0:
+            notes.append(_withheld_note(len(withheld) - wm, min_evidence))
+    if total == 0 and not withheld:
+        notes.append("no candidates for lens 'polygenic_extremes': no trait in a tail")
+    return _PrsResult(insights, total, len(withheld), notes, base)
+
+
+def _discover(lens, min_evidence, population, limit, offset) -> DiscoverOut:
+    """Blocking worker for `discover`; arguments are already validated/normalised."""
+    pop, src, notes, has_pf = _discover_population(population, lens)
+    base = None
+    if lens == "polygenic_extremes":
+        r = _discover_prs(pop, min_evidence, limit, offset)
+        base = r.base_rate
+    else:
+        r = _discover_genotype_lenses(lens, min_evidence, pop, has_pf, limit, offset)
+    return DiscoverOut(
+        total_matches=r.total_matches, lens=lens, population=pop, population_source=src,
+        min_evidence=min_evidence, withheld_below_evidence=r.withheld_below_evidence,
+        insights=r.insights, base_rate=base, notes=notes + r.notes)
+
+
+@mcp.tool()
+@tool_guard
+async def discover(lens: str = "surprising", min_evidence: str = "B",
+                   population: str | None = None, limit: int = 5,
+                   offset: int = 0) -> DiscoverOut | ErrorOut:
+    """Use when the user asks what is interesting, surprising, good or notable about
+    their genome and you don't know what to look up. Returns a short, ranked list of
+    insights (title, why, ancestry rarity, evidence grade, call quality, caveats, `next`
+    drill-down calls). Examples: discover(); discover(lens='good_news');
+    discover(lens='polygenic_extremes', min_evidence='C').
+    `lens`: surprising (default; rare genotypes), good_news, risks, polygenic_extremes.
+    `min_evidence` (default 'B') keeps grade A-D at or above it; withheld counts are
+    reported. `population` (EUR/EAS/AFR/SAS/AMR) is inferred when omitted. `limit`
+    (default 5, max 25) + `offset` page the list; local data only.
+    Rules: the evidence grade is a PROXY from cited paper types (what it rests on is in
+    each `evidence.basis`), not a claim-level grade. Read polygenic extremes against
+    `base_rate`: some extremes are expected by chance. Items with `low_confidence_call`
+    or `clump_size`>1 are not independent strong facts. Informational, not medical
+    advice. Follow `next` to drill down. Rank order is computed by the server; do not
+    re-rank."""
+    lens_n = (lens or "").strip().lower()
+    if lens_n not in _DISCOVER_LENSES:
+        raise GenoscopeError(f"invalid lens {lens!r}; choose one of "
+                             f"{list(_DISCOVER_LENSES)}")
+    ev = (min_evidence or "").strip().upper()
+    if ev not in _GRADE_ORDER:
+        raise GenoscopeError(f"invalid min_evidence {min_evidence!r}; choose one of "
+                             f"{list(_GRADE_ORDER)}")
+    pop = None
+    if population:
+        pop = str(population).strip().upper()
+        if pop not in _SUPERPOPS:
+            raise GenoscopeError(f"invalid population {population!r}; choose one of "
+                                 f"{list(_SUPERPOPS)}")
+    limit = max(1, min(int(limit), _DISCOVER_LIMIT_MAX))
+    offset = max(0, int(offset))
+    return await asyncio.to_thread(_discover, lens_n, ev, pop, limit, offset)

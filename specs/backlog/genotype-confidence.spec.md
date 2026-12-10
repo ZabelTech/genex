@@ -1,6 +1,8 @@
 # Spec: Inline genotype confidence in findings
 
-Status: **proposed.** Source: `improvements.spec.md` A-P2. The most surgical of the
+Status: **proposed** (`discover` already carries the same dp/gq/filter/low_confidence
+signal in its own envelope and defines `_DP_MIN`/`_GQ_MIN`/`_low_confidence` in
+`tools.py`; reuse them here). Source: `improvements.spec.md` A-P2. The most surgical of the
 set — the data is already read, just not surfaced. Touches `mcp_server/tools.py`
 (`query_findings`) and `mcp_server/schemas.py`.
 

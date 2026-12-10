@@ -460,3 +460,23 @@ spec-implied): rarity is also populated on `good_news`/`risks` genotype insights
 is available (the envelope field exists for every genotype insight, and the spec only restricts
 *requiring* it to `surprising`); `_Cand` is a private dataclass in `tools.py` rather than a new
 public model.
+
+## Deviations
+
+Implemented 2026-12-10. Behaviour follows spec.md + decisions.md; no spec/plan conflict found. Small
+adaptations, none changing behaviour:
+
+1. Step 0: reused the existing venv (`mcp` 1.30.0) instead of creating a new one.
+2. Steps 5 and 6 were implemented in one pass, so the `NotImplementedError` placeholder for the
+   genotype lenses never existed; tests for both pipelines were added together in `tests/test_discover.py`.
+3. `_discover_population(population, lens)` takes `lens` so it can pick the PRS-specific "could not be
+   inferred" note versus the genotype one; the inferred-population note text
+   (`population inferred as XXX (confidence c); pass population= to override`) is wording chosen here,
+   the spec only requires it to name the population and confidence.
+4. Ranking uses one `_lens_key(lens, cand)` for the three genotype lenses; the PRS key is inline in
+   `_discover_prs` (no separate key-builder functions). Step 9's implemented-spec copy lists the real
+   helper names.
+5. Fixture detail: the raw-`trait_efo` strip case uses `PGS010` = `"B, A"` (kept, lowest id) and `PGS011` =
+   `"A,B"` so the kept score is the one whose raw column has the space; emitted `trait='B'`.
+6. Docs (Step 9) done: `specs/implemented/insight-discover.spec.md` (status line + "Files in play" helper
+   names), `specs/mcp.spec.md` §8 (table row 5 + implementation note), `genotype-confidence.spec.md` status line.

@@ -323,6 +323,7 @@ caching/throttle/`httpx` scaffolding is still built so they drop in later.
 | 2 | `query_findings` | `result.sqlite` × `snpedia.db` | none | live match + attribute extract (§7.2); also the by-id SNPedia page retrieval (was `search_snpedia`) |
 | 3 | `search_literature` | `data/pubmed.sqlite` | none | local — our downloaded PubMed metadata |
 | 4 | `polygenic_scores` | `result.sqlite` × `data/prs.db` | none | ranked PGS Catalog risk factors over the genome ([[prs-scoring]]); topic filter validated against `genome://prs/topics` |
+| 5 | `discover` | `result.sqlite` × `snpedia.db` × `pubmed.sqlite` × `prs.db` | none | ranked, deterministic "insights" in one envelope across four lenses (insight-discover spec) |
 
 Implementation notes:
 
@@ -390,6 +391,21 @@ Implementation notes:
   exists, not whether full text was cached. The keyword search pages with
   `max_results` (≤50) + `offset`, ordered newest-first with `pmid` as a tiebreaker
   (total/stable).
+
+- **discover** — returns **`DiscoverOut`** (`insights: list[Insight]`, ranked by the
+  server; `lens` ∈ `surprising` | `good_news` | `risks` | `polygenic_extremes`;
+  default 5, max 25, paged by `limit`/`offset`). One shared **`Insight`** envelope for
+  SNPedia genotypes, genosets and PGS scores: `title`, `why`, ancestry **`rarity`**
+  (HapMap `pop_freq`, population inferred when omitted), **`evidence`** (an A-D grade
+  that is a **publication-type proxy**, with an exact `basis` string and the non-retracted
+  in-corpus `pmids`), **`call`** quality (`dp`/`gq`/`filter`, `low_confidence`), `caveats`,
+  `clump_size` and `next` drill-down calls. `min_evidence` (default `B`) filters; what it
+  withholds is counted (`withheld_below_evidence`) and explained in `notes`.
+  `polygenic_extremes` collapses scores per trait, reports a **`base_rate`** (extremes are
+  expected by chance) and flags percentile 0/100 as `outside_reference_range`. Missing
+  sources degrade with a note (null grade / null rarity), except `prs.db` for
+  `polygenic_extremes`, which fails loud. Built on `_carried_genotypes` (extracted from
+  `_query_findings`); local data only.
 
 ## 9. Resources (in scope)
 
