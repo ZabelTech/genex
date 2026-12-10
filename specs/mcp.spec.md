@@ -110,7 +110,7 @@ mcp_server/
 ├── schemas.py         # Pydantic OUTPUT models (→ outputSchema / structuredContent)
 ├── tools.py           # query_variant, query_findings, search_literature
 ├── resources.py       # genome:// variants / findings / region / literature (§9)
-└── prompts.py         # genome_overview, variant_briefing
+└── prompts.py         # menu prompts: genome_overview, surprise_me, fun_traits, … (§10)
 build_snpedia_db.py     # builds data/snpedia.db (+ genotype_attrs w/ orientation)
 build_gene_lookup.py    # builds gene_lookup(rsid,gene) + snpedia_loci into data/snpedia.db from dbSNP
 build_callable_regions.py  # ingests a coverage/callability BED -> genome callable_regions (§7.2)
@@ -417,7 +417,10 @@ Implementation notes:
   rows not matched to dbSNP), an *inferred* **`sex_check`** beside the recorded sex (bands
   `X_RATIO_MALE_MAX`/`X_RATIO_FEMALE_MIN`/`Y_CALLS_MALE_MIN`, a heuristic never used
   elsewhere), call-quality means, a `coverage` section, annotation counts (SNPedia,
-  polygenic scores, articles, ancestry), degradation `notes` and `next`. The variant
+  polygenic scores, articles, ancestry), degradation `notes` and `next` (in order, capped
+  at three: `discover()` with SNPedia data, `discover(lens='fun')` when the traits panel
+  loads, `discover(lens='good_news')` with SNPedia data, then
+  `discover(lens='polygenic_extremes')` when scores were evaluated). The variant
   statistics are precomputed per genome by `build_genome_summary.py` (run by `webapp.py`
   after the PRS precompute; stored as `meta.genome_summary_stats`, stamped with
   `STATS_VERSION` and the row count) and fall back to the same live scan with a note;
@@ -453,16 +456,32 @@ before building `REPORTS_DIR / f"{rsid}.md"` to close path traversal, and return
 
 The design doc's prompts (`cardiovascular_risk_report`, `drug_interaction_check`,
 `pathway_deep_dive`) orchestrate external/findings tools → **out of scope** for v1
-(§17). A local-only prompt — e.g. "summarise my notable SNPedia findings" over
-`query_findings` — can ship instead.
+(§17). Local-only prompts ship instead (`prompts.py`), as user-triggered menu entries:
+`genome_overview` (`genome_summary`, then `discover()` / `lens='fun'` /
+`lens='good_news'`), `surprise_me`, `fun_traits` (the fun lens as a guessing game:
+`self_check` first, then the reveal), `good_news`, `where_i_stand`
+(`polygenic_extremes` read against `base_rate`), `ancestry_story` (`infer_ancestry`,
+then rarity by ancestry), `deep_dive(topic)` (keyword findings with the clinical-term
+retry, polygenic scores, literature), `variant_briefing(rsid)`, and `GoodBasePrompt`
+(the analyst persona; web search only when the client has it, sources only when
+consulted, optional `[ask: ...]` follow-ups). The tour prompts carry the same
+storytelling pattern and evidence wording as the instructions, because some clients
+drop the instructions.
 
 **Server `instructions` (implemented).** The FastMCP instance (`app.py`) sets an
-`instructions` string, returned to the host at `initialize` and *optionally* injected
-into the model's system prompt. It asks the model to **back claims with evidence**
-(cite the `pmids` on findings; retrieve via `search_literature` / the literature
-resource; say so when the curated mirror has no paper), to **distinguish
-no_coverage from homozygous_reference** (§7.2), and to **not multiply clumped odds
-ratios** (§7.2). This is **advisory, not enforceable** — MCP is cooperative, the host
+`instructions` string (at most 2,000 characters), returned to the host at `initialize`
+and *optionally* injected into the model's system prompt. In priority order it says
+where to start (`genome_summary`, then `discover`, then the drill-down tools and their
+`next` calls), what makes a finding worth telling, how to tell one (a five-beat
+pattern and an A-D evidence wording ladder), the tone, and the correctness rules: cite
+the `pmids` results carry and say so when the mirror (a subset of PubMed) has nothing;
+**distinguish no_coverage from homozygous_reference** (§7.2) and treat an assumed
+reference genotype as likely, not measured; **do not multiply clumped odds ratios**
+(§7.2); read a polygenic percentile as a rank against a reference panel, against
+`base_rate`; retry lay keywords with the clinical term; take PRS topics only from
+`genome://prs/topics`. The subject line is appended per connection at initialize.
+`tests/test_steering_text.py` pins the budgets, tool and lens references and the rules.
+This is **advisory, not enforceable** — MCP is cooperative, the host
 decides whether to honour it. Inline `pmids` (§8) make the citation ask cheap; a hard
 "always cite" guarantee belongs in the **client/host system prompt** or a
 deterministic post-check in the consuming app, outside this server.

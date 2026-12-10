@@ -496,13 +496,19 @@ class DegradationTests(unittest.TestCase):
         self.assertEqual(len(out.notes), 2)   # computed-live + subject not recorded
 
     def test_snpedia_db_absent(self):
-        out, _ = self.summary(snpedia=False, prs=[_spec("PGS_A", "EUR", "EFO_1", 50)])
+        out, paths = self.summary(snpedia=False, prs=[_spec("PGS_A", "EUR", "EFO_1", 50)])
         self.assertIsNone(out.annotation.snpedia)
         self.assertIn("SNPedia data is not available", out.notes)
         self.assertIsNone(out.annotation.ancestry)
         self.assertIn("ancestry inference is not available: no ancestry frequency table "
                       "on this server", out.notes)
-        self.assertEqual(out.next, ["discover(lens='polygenic_extremes')"])
+        # The fun lens needs only the curated panel and the genome, so it is still
+        # offered without SNPedia; the SNPedia lenses are not.
+        self.assertEqual(out.next, ["discover(lens='fun')",
+                                    "discover(lens='polygenic_extremes')"])
+        with use(paths):
+            for s in out.next:
+                self.assertNotIsInstance(_exec_hook(s), ErrorOut, s)
 
     def test_snpedia_present_without_genotype_attrs_table(self):
         paths = build_world(os.path.join(self.tmp, "w"))
@@ -1028,9 +1034,22 @@ class NextHookTests(_LitCase):
             _exec_hook("nope(a=1)")
 
     def test_genome_summary_next_follows_its_own_sections(self):
+        # The opening call offers the default lens, the fun traits and the good news;
+        # the cap of three leaves polygenic_extremes to the snpedia-absent case.
         out = run(genome_summary())
-        self.assertEqual(out.next, ["discover()", "discover(lens='good_news')",
-                                    "discover(lens='polygenic_extremes')"])
+        self.assertEqual(out.next, ["discover()", "discover(lens='fun')",
+                                    "discover(lens='good_news')"])
+
+    def test_genome_summary_omits_fun_when_the_panel_is_unusable(self):
+        # Offering a lens that can only answer "panel unavailable" wastes the opening call.
+        prev = tools._PANEL_PATH
+        tools._PANEL_PATH, tools._PANEL_CACHE = os.path.join(self.tmp, "none.json"), None
+        try:
+            out = run(genome_summary())
+        finally:
+            tools._PANEL_PATH, tools._PANEL_CACHE = prev, None
+        self.assertNotIn("discover(lens='fun')", out.next)
+        self.assertEqual(out.next[:2], ["discover()", "discover(lens='good_news')"])
 
 
 class HookFailureTests(_LitCase):
