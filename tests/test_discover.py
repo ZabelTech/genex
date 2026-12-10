@@ -423,8 +423,11 @@ class CarriedGenotypesRegressionTests(_WorldCase):
         self.assertNotIn(("snpedia", "rs102"), types)   # annotation does not match
 
     def test_output_models_gain_no_fields(self):
+        """Call confidence reaches findings only as the nested `call` (same model as
+        discover's), not as flat dp/gq fields (api-upgrades Part 3)."""
         self.assertNotIn("dp", Finding.model_fields)
         self.assertNotIn("gq", Finding.model_fields)
+        self.assertIn("call", Finding.model_fields)
         self.assertEqual(set(FindingsOut.model_fields),
                          {"truncated", "truncation", "total_matches", "findings",
                           "clumped", "retracted_excluded", "suggestion", "next"})
@@ -1361,7 +1364,10 @@ class DiscoverPrsAllMismatchTests(_WorldCase):
         self.assertEqual(out.notes, [
             "2 of the 2 in-tail traits graded below B have a reference population "
             "mismatch (the genome's population (AFR) has no reference panel for those "
-            "scores); pass min_evidence='C' to include them"])
+            "scores); pass min_evidence='C' to include them",
+            # api-upgrades 1.4: no performance file in this fixture, so grading ran
+            # without the validation signal and discover says so, once.
+            tools._PERF_MISSING_NOTE])
 
     def test_notes_exist_once_on_both_layers(self):
         """`_discover_prs` owns the notes; `_discover` must not duplicate them."""

@@ -38,11 +38,12 @@ from mcp_server.tools import (_TIER_LABEL, STATS_VERSION, X_RATIO_FEMALE_MIN,
                               _variant_stats, _wikitext_to_text, discover,
                               genome_summary, infer_ancestry, polygenic_scores,
                               query_findings, query_variant, search_literature)
+from mcp_server.vocabulary import list_vocabulary
 
 _TOOLS = {"query_variant": query_variant, "query_findings": query_findings,
           "infer_ancestry": infer_ancestry, "search_literature": search_literature,
           "polygenic_scores": polygenic_scores, "discover": discover,
-          "genome_summary": genome_summary}
+          "genome_summary": genome_summary, "list_vocabulary": list_vocabulary}
 
 
 def _exec_hook(s):
@@ -1027,7 +1028,10 @@ class NextHookTests(_LitCase):
                 self.assertNotIsInstance(out, ErrorOut, s)
                 seen.add(s.split("(")[0])
         # no hook points back at the overview or at the raw-row lookup
-        self.assertEqual(seen, set(_TOOLS) - {"query_variant", "genome_summary"})
+        # list_vocabulary is not reached from these tools; its own hooks are executed
+        # through _exec_hook in tests/test_api_upgrades.py.
+        self.assertEqual(seen, set(_TOOLS) - {"query_variant", "genome_summary",
+                                              "list_vocabulary"})
 
     def test_exec_hook_rejects_unknown_tool(self):
         with self.assertRaises(AssertionError):

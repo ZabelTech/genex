@@ -1,6 +1,6 @@
 # Spec: Inline genotype confidence in findings
 
-Status: **proposed** (`discover` already carries the same dp/gq/filter/low_confidence
+Status: **superseded** by `specs/api-upgrades/spec.md` Part 3; stale in 11 places per research §5. (Was: proposed; `discover` already carries the same dp/gq/filter/low_confidence
 signal in its own envelope and defines `_DP_MIN`/`_GQ_MIN`/`_low_confidence` in
 `tools.py`; reuse them here). Source: `improvements.spec.md` A-P2. The most surgical of the
 set — the data is already read, just not surfaced. Touches `mcp_server/tools.py`

@@ -25,7 +25,7 @@ from .errors import GenoscopeError, NotFound
 from .schemas import (AncestryOut, AncestrySummary, AnnotationSummary, Article, BaseRate,
                       CallQuality, CallQualityStats, Capped, CoverageSummary, DiscoverOut,
                       ErrorOut, Evidence, Finding, FindingsOut, GenomeSummaryOut, Insight,
-                      LiteratureOut, PrsOut, Rarity, RiskFactor, SexCheck, SnpediaCounts,
+                      LiteratureOut, PrsHeadline, PrsOut, PrsValidation, Rarity, RiskFactor, SexCheck, SnpediaCounts,
                       SummarySubject, VariantCounts, VariantOut, VariantsOut)
 
 _log = logging.getLogger("genoscope.tools")
@@ -443,7 +443,8 @@ async def query_findings(rsid: str | None = None, gene: str | None = None,
     chromosome or keyword. For open-ended "what is interesting" requests use
     `discover`: this tool sorts by SNPedia magnitude, a wiki editor's subjective score.
     Returns `Finding` objects by `type`: "snpedia" (an annotated genotype the person
-    carries: id=rsID, magnitude, repute, `pmids` the page cites); "genoset" (a SNPedia
+    carries: id=rsID, magnitude, repute, `pmids` the page cites, `call` with
+    dp/gq/filter and `low_confidence`); "genoset" (a SNPedia
     rule over several genotypes that fires; only without an rsid/gene/chrom filter);
     and, only with `keyword`, "pmid" (a paper cited by a carried variant whose title,
     abstract or MeSH terms match: id=PMID, `variant_id`, `evidence_tier` 1-4 and a
@@ -1199,7 +1200,15 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
         rsid, gene, chrom, min_mag, max_mag, repute)
     if not n_candidates:
         return FindingsOut(total_matches=0, findings=[], clumped=clump)
-    carried = [f for f, _ in pairs]  # every type='snpedia' finding under the filters
+    carried = []  # every type='snpedia' finding under the filters, with its call quality
+    for f, row in pairs:
+        keys = row.keys()
+        dp = row["dp"] if "dp" in keys else None
+        gq = row["gq"] if "gq" in keys else None
+        filt = row["filter"] if "filter" in keys else None
+        f.call = CallQuality(dp=dp, gq=gq, filter=filt,
+                             low_confidence=_low_confidence(dp, gq, filt))
+        carried.append(f)
     kw_snpedia = None
     if _terms(keyword):
         with closing(config.connect_ro("snpedia")) as sn:
@@ -1557,6 +1566,82 @@ def _by_score(prs, sids, sql_tmpl):
         yield from prs.execute(sql_tmpl.format(ph=ph), chunk)
 
 
+_PERF_MISSING_NOTE = ("PGS Catalog performance data not built (run "
+                      "build_prs_performance.py); validation omitted and grades do not "
+                      "account for it")
+_PERF_UNREADABLE_NOTE = ("PGS Catalog performance data is unreadable (rebuild with "
+                         "build_prs_performance.py); validation omitted and grades do not "
+                         "account for it")
+
+
+def _pop_known(population) -> str | None:
+    """The person's superpopulation for validation purposes: `population` stripped and
+    upper-cased when it is one of the five codes, else None (unknown). Used only by the
+    validation logic; reference-panel selection still compares `population` as given."""
+    p = (population or "").strip().upper()
+    return p if p in _SUPERPOPS else None
+
+
+def _headline_row(rows, pop_known):
+    """D5: the evaluation matching the person's superpopulation, then one by a different
+    publication, then the largest sample (NULL last), then the smallest ppm_id."""
+    def key(r):
+        n = r["n_individuals"]
+        return (0 if pop_known and r["superpop"] == pop_known else 1,
+                0 if r["external"] else 1, -(n if n is not None else -1), r["ppm_id"])
+    return min(rows, key=key)
+
+
+def _validation_of(rows, pop_known) -> PrsValidation:
+    n_ext = sum(1 for r in rows if r["external"])
+    anc = sorted({(r["superpop"] or (r["ancestry"] or "").strip() or "not reported")
+                  for r in rows})
+    matches = None if pop_known is None else any(r["superpop"] == pop_known for r in rows)
+    a = ", ".join(anc)
+    if not rows:
+        note = "no published evaluation in the PGS Catalog"
+    elif matches is False:
+        note = f"evaluated only in {a} samples; none in {pop_known}"
+    else:
+        note = f"{len(rows)} evaluations ({n_ext} by another publication) in {a}"
+    head = None
+    if rows:
+        h = _headline_row(rows, pop_known)
+        head = PrsHeadline(metric=h["metric"], estimate=h["estimate"],
+                           ci_lower=h["ci_lower"], ci_upper=h["ci_upper"],
+                           n=h["n_individuals"], ancestry=h["ancestry"],
+                           external=bool(h["external"]), pmid=h["pmid"])
+    return PrsValidation(evaluations=len(rows), external_evaluations=n_ext,
+                         ancestries=anc, matches_population=matches, headline=head,
+                         note=note)
+
+
+def _prs_validation(score_ids, pop_known):
+    """-> ({score_id: PrsValidation}, missing_note | None). Reads only the small
+    prs_performance file (never prs_models). Presence is checked on every call, whatever
+    the id list. NEVER raises: genome_summary reads NotFound(entity != 'prs') as "not
+    precomputed", so a leaked NotFound here would produce a false note there."""
+    try:
+        with closing(config.connect_ro("prs_performance")) as pf:
+            if not _has_table(pf, "prs_performance"):
+                return {}, _PERF_MISSING_NOTE
+            by: dict[str, list] = {sid: [] for sid in score_ids}
+            ids = list(by)
+            for i in range(0, len(ids), 900):
+                chunk = ids[i:i + 900]
+                ph = ",".join("?" * len(chunk))
+                for r in pf.execute(
+                        "SELECT ppm_id,score_id,pmid,external,ancestry,superpop,"
+                        "n_individuals,metric,estimate,ci_lower,ci_upper "
+                        f"FROM prs_performance WHERE score_id IN ({ph})", chunk):
+                    by[r["score_id"]].append(r)
+            return {sid: _validation_of(rows, pop_known) for sid, rows in by.items()}, None
+    except (GenoscopeError, sqlite3.Error, OSError):
+        return {}, _PERF_MISSING_NOTE
+    except (TypeError, ValueError, KeyError, AttributeError):
+        return {}, _PERF_UNREADABLE_NOTE   # file present but its values are malformed
+
+
 def _build_callable_lookup(conn):
     """Build an in-memory `(norm_chrom, pos) -> bool` lookup from the genome's optional
     `callable_regions` track (see `_callable_status`), for `_score_models`. Returns None
@@ -1644,7 +1729,8 @@ def _score_models(model_rows, by_pos, wtype, callable_at=None):
 
 
 def _polygenic_scores(topics, score_id, trait, min_coverage, population,
-                      order_by, limit, offset) -> PrsOut:
+                      order_by, limit, offset, best_per_trait=False) -> PrsOut:
+    pop_known = _pop_known(population)
     with closing(config.connect_ro("prs")) as prs:
         valid = {r["topic"] for r in prs.execute(
             "SELECT DISTINCT topic FROM prs_score_topics")}
@@ -1657,7 +1743,8 @@ def _polygenic_scores(topics, score_id, trait, min_coverage, population,
                                 f"its values; valid topics: {sorted(valid)}"))
         scores = _prs_candidates(prs, topics, score_id, trait)
         if not scores:
-            return PrsOut(total_matches=0, factors=[])
+            _, note = _prs_validation([], pop_known)
+            return PrsOut(total_matches=0, factors=[], notes=[note] if note else [])
         sids = [r["score_id"] for r in scores]
         topic_map: dict[str, list[str]] = {}
         for r in _by_score(prs, sids, "SELECT score_id,topic FROM prs_score_topics "
@@ -1746,8 +1833,32 @@ def _polygenic_scores(topics, score_id, trait, min_coverage, population,
             variants_total=total, coverage=round(coverage, 4), percentile=pct,
             reference_population=ref_pop, ancestry_flag=ancestry_flag, caveats=caveats))
 
+    # PGS Catalog evaluations (separate small file; absent -> validation null, grades as
+    # before, one note). Looked up for every surviving factor because the new caveats feed
+    # the grade, which the per-trait collapse below ranks by.
+    vals, perf_note = _prs_validation([f.score_id for f in factors], pop_known)
+    for f in factors:
+        v = vals.get(f.score_id)
+        if v is None:
+            continue
+        f.validation = v
+        if v.evaluations == 0:
+            f.caveats.append("no_published_evaluation")
+        elif v.matches_population is False:
+            f.caveats.append("not_evaluated_in_population")
+    notes = [perf_note] if perf_note else []
+    if best_per_trait:
+        kept = _collapse_best_per_trait(factors, _prs_grade)
+        for f, k in kept:
+            f.other_scores_for_trait = k
+        factors = [f for f, _ in kept]
+        if any(k > 0 for _, k in kept):
+            notes.append("results collapsed to one score per trait (the best-graded, then "
+                         "highest coverage); call without best_per_trait for every score "
+                         "of a trait (see other_scores_for_trait)")
     factors.sort(key=_PRS_ORDER[order_by])
-    return PrsOut(total_matches=len(factors), factors=factors[offset:offset + limit])
+    return PrsOut(total_matches=len(factors), factors=factors[offset:offset + limit],
+                  notes=notes)
 
 
 @mcp.tool()
@@ -1756,27 +1867,28 @@ async def polygenic_scores(topics: list[str] | str | None = None,
                            score_id: str | None = None, trait: str | None = None,
                            min_coverage: float = 0.9, population: str | None = None,
                            order_by: str = "percentile_then_coverage",
-                           limit: int = 25, offset: int = 0) -> PrsOut | ErrorOut:
+                           limit: int = 25, offset: int = 0,
+                           best_per_trait: bool = False) -> PrsOut | ErrorOut:
     """Use when the person asks about the polygenic score for a specific trait or
     condition, or a topic's scores. For "where do I stand out" across all traits use
-    `discover(lens='polygenic_extremes')`, which picks the tails and reports
-    `base_rate`.
+    `discover(lens='polygenic_extremes')` (tails and `base_rate`).
     Returns one `RiskFactor` per published PGS Catalog score: `raw_score`, `coverage`,
-    `percentile` against a 1000 Genomes `reference_population` when one exists,
-    `topics`, `caveats`, and `next` calls. `raw_score` sums weight x dosage (OR/HR
-    weights in log space). A site the genome does not call counts as homozygous
-    reference when the reference panel has it (and, with a coverage track, it was
-    read); otherwise it is mean-imputed. `coverage` (variants_used / variants_total)
-    is the reliability signal. Caveats: low_coverage, no_reference_distribution,
-    palindromic, homref_sensitive (an extreme that may come from assuming reference).
-    Parameters: `topics` (only values from the `genome://prs/topics` resource; unknown
-    topics are rejected), `score_id`, `trait` (an ontology id such as EFO_0001645, or
-    a word in the trait label such as 'height'), `min_coverage` (default 0.9; sparser
-    scores are dropped), `population` (EUR/EAS/AFR/SAS/AMR, from `infer_ancestry`;
-    picks the reference panel, and `ancestry_flag` marks when it is unavailable),
-    `order_by` (percentile_then_coverage default, highest first; coverage_desc;
-    trait), `limit` (max 100) + `offset`.
-    A percentile is a rank against the reference panel, not a diagnosis."""
+    `percentile` in a 1000 Genomes `reference_population` when one exists, `topics`,
+    `caveats`, `validation`, and `next`. `raw_score` sums weight x
+    dosage (OR/HR in log space). An uncalled site counts as homozygous reference when
+    the panel has it (with a coverage track, read), else is mean-imputed.
+    `coverage` (used / total variants) is the reliability. Caveats:
+    low_coverage, no_reference_distribution, palindromic, homref_sensitive (extreme
+    may be an artifact), no_published_evaluation, not_evaluated_in_population.
+    `validation`: PGS Catalog evaluations (ancestries, headline); labels are not
+    comparable across scores.
+    Parameters: `topics` (values from `list_vocabulary` or `genome://prs/topics`),
+    `score_id`, `trait` (EFO id like EFO_0001645, or a label word like 'height'), `min_coverage` (default 0.9; drops sparser), `population` (EUR/EAS/AFR/SAS/AMR, from `infer_ancestry`;
+    picks the reference panel; `ancestry_flag` marks a mismatch), `order_by`
+    (percentile_then_coverage default, highest first; coverage_desc; trait), `limit`
+    (max 100) + `offset`, `best_per_trait` (True keeps the
+    best-graded score per trait; results still follow `order_by`).
+    A percentile is a rank, not a diagnosis."""
     if order_by not in _PRS_ORDER:
         raise GenoscopeError(f"invalid order_by; choose one of {list(_PRS_ORDER)}")
     if isinstance(topics, str):
@@ -1785,7 +1897,7 @@ async def polygenic_scores(topics: list[str] | str | None = None,
     offset = max(0, int(offset))
     return await asyncio.to_thread(
         _polygenic_scores_hooked, topics, score_id, trait, float(min_coverage), population,
-        order_by, limit, offset)
+        order_by, limit, offset, bool(best_per_trait))
 
 
 # ─── genome_summary (summary-hooks spec) ─────────────────────────────────────
@@ -1916,9 +2028,9 @@ def _infer_ancestry_hooked() -> AncestryOut:
 
 
 def _polygenic_scores_hooked(topics, score_id, trait, min_coverage, population,
-                             order_by, limit, offset) -> PrsOut:
+                             order_by, limit, offset, best_per_trait=False) -> PrsOut:
     out = _polygenic_scores(topics, score_id, trait, min_coverage, population,
-                            order_by, limit, offset)
+                            order_by, limit, offset, best_per_trait)
     if out.factors:
         if not population and _has_pop_freq():
             out.next.append("infer_ancestry()")
@@ -2577,7 +2689,8 @@ _TIER_LABEL = {4: "a meta-analysis, systematic review or guideline",
                3: "a controlled or comparative study",
                2: "a review or case report",
                1: "an untyped paper"}
-_PRS_KNOWN_CAVEATS = ("low_coverage", "palindromic")
+_PRS_KNOWN_CAVEATS = ("low_coverage", "palindromic", "no_published_evaluation",
+                      "not_evaluated_in_population")
 _MISSING_POP_FREQ_NOTE = ("population frequency table (pop_freq) is not built; "
                           "genotype rarity is unavailable")
 _ARTIFACT_SENTENCE = (" A value beyond every reference individual can also indicate a "
@@ -2695,14 +2808,27 @@ def _grade_prs(caveats, ancestry_flag) -> str:
     """B..D (never A) for a PGS Catalog score; D fails closed on an unknown caveat."""
     if any(c not in _PRS_KNOWN_CAVEATS for c in caveats):
         return "D"
-    if "low_coverage" in caveats or ancestry_flag:
+    if ("low_coverage" in caveats or "no_published_evaluation" in caveats
+            or "not_evaluated_in_population" in caveats or ancestry_flag):
         return "C"
     return "B"
 
 
-def _prs_basis(coverage, caveats, ancestry_flag) -> str:
-    out = (f"published PGS Catalog score; coverage {coverage:.2f}; "
-           "no validation metric stored")
+def _prs_basis(coverage, caveats, ancestry_flag, validation=None, population=None) -> str:
+    """`validation` (a PrsValidation, present only when the performance file is built)
+    replaces the fixed "no validation metric stored" with what was measured; metric values
+    never appear here. `population` is the normalised superpopulation (see _pop_known)."""
+    out = f"published PGS Catalog score; coverage {coverage:.2f}; "
+    if validation is None:
+        out += "no validation metric stored"
+    elif validation.evaluations == 0:
+        out += "no published evaluation in the PGS Catalog"
+    else:
+        out += (f"PGS Catalog evaluations: {validation.evaluations} "
+                f"({validation.external_evaluations} by another publication) in "
+                f"{', '.join(validation.ancestries)}")
+    if "not_evaluated_in_population" in caveats and population:
+        out += f"; no published evaluation in the person's ancestry ({population})"
     if "low_coverage" in caveats:
         out += "; low coverage (below 0.95)"
     if ancestry_flag:
@@ -2722,6 +2848,26 @@ def _trait_key(trait_efo, trait_reported, score_id) -> str:
         return "efo:" + ",".join(ids)
     rep = (trait_reported or "").strip().lower()
     return "rep:" + rep if rep else "score:" + score_id
+
+
+def _prs_grade(f) -> str:
+    """The evidence grade of one RiskFactor (shared by discover and best_per_trait)."""
+    return _grade_prs(f.caveats, f.ancestry_flag)
+
+
+def _collapse_best_per_trait(factors, grade_of):
+    """One score per trait key: -> [(kept, K)] in first-seen trait order, K = number of
+    other members sharing the key. Winner = min over (grade, -coverage, score_id). The
+    single implementation behind both `discover(lens='polygenic_extremes')` and
+    `polygenic_scores(best_per_trait=True)`, so the two cannot disagree. `grade_of` maps a
+    RiskFactor to its grade letter."""
+    groups: dict[str, list] = {}
+    for f in factors:
+        groups.setdefault(_trait_key(f.trait_efo, f.trait_reported, f.score_id),
+                          []).append(f)
+    return [(min(members, key=lambda f: (_GRADE_ORDER[grade_of(f)], -(f.coverage or 0.0),
+                                         f.score_id)), len(members) - 1)
+            for members in groups.values()]
 
 
 def _pmid_sort(pmid) -> int:
@@ -3024,15 +3170,7 @@ def _discover_prs(pop, min_evidence, limit, offset) -> _PrsResult:
                      "slightly biased low relative to expected_in_tails and the "
                      "base-rate comparison is slightly conservative")
     grade = {f.score_id: _grade_prs(f.caveats, f.ancestry_flag) for f in scored}
-    groups = {}
-    for f in scored:
-        groups.setdefault(_trait_key(f.trait_efo, f.trait_reported, f.score_id),
-                          []).append(f)
-    traits = []   # (kept score, K other scores)
-    for members in groups.values():
-        kept = min(members, key=lambda f: (_GRADE_ORDER[grade[f.score_id]],
-                                           -(f.coverage or 0.0), f.score_id))
-        traits.append((kept, len(members) - 1))
+    traits = _collapse_best_per_trait(scored, lambda f: grade[f.score_id])  # (kept, K)
     lo, hi = _DISCOVER_TAIL_PERCENT, 100 - _DISCOVER_TAIL_PERCENT
     tails = [(f, k) for f, k in traits if f.percentile >= hi or f.percentile <= lo]
     n = len(traits)
@@ -3082,7 +3220,8 @@ def _discover_prs(pop, min_evidence, limit, offset) -> _PrsResult:
             rarity=Rarity(population=f.reference_population, genotype_freq=None,
                           phrase=_prs_rarity_phrase(p, f.reference_population)),
             evidence=Evidence(grade=grade[f.score_id],
-                              basis=_prs_basis(f.coverage, f.caveats, f.ancestry_flag),
+                              basis=_prs_basis(f.coverage, f.caveats, f.ancestry_flag,
+                                               f.validation, _pop_known(pop)),
                               pmids=[]),
             caveats=caveats, next=nxt))
     if withheld and len(insights) < limit:
@@ -3097,6 +3236,9 @@ def _discover_prs(pop, min_evidence, limit, offset) -> _PrsResult:
             notes.append(_withheld_note(len(withheld) - wm, min_evidence))
     if total == 0 and not withheld:
         notes.append("no candidates for lens 'polygenic_extremes': no trait in a tail")
+    for n in (_PERF_MISSING_NOTE, _PERF_UNREADABLE_NOTE):
+        if n in out.notes:   # grading happened without the validation signal
+            notes.append(n)
     return _PrsResult(insights, total, len(withheld), notes, base)
 
 

@@ -116,6 +116,13 @@ class VariantsOut(Capped):
 
 
 # ─── query_findings ───────────────────────────────────────────────────────
+class CallQuality(BaseModel):        # genotype insights and snpedia findings
+    dp: int | None = None
+    gq: int | None = None
+    filter: str | None = None
+    low_confidence: bool
+
+
 class Finding(BaseModel):
     """A generic finding (mcp.spec.md §8). `type` discriminates the source:
       - "snpedia": a genotype you carry that SNPedia annotates. id=rsid;
@@ -170,6 +177,10 @@ class Finding(BaseModel):
     clump_size: int = 1
     clump_members: list[str] | None = None
     clump_note: str | None = None
+
+    # Call confidence of the matched genome row (snpedia findings only; null for pmid and
+    # genoset). Same model and thresholds as discover's `Insight.call`.
+    call: CallQuality | None = None
 
     def by_id_hint(self) -> str | None:
         """The by-id retrieval call for this finding, named in the hard-error
@@ -256,6 +267,30 @@ class LiteratureOut(Capped):
 
 
 # ─── polygenic_scores ([[prs-scoring]]) ─────────────────────────────────────
+class PrsHeadline(BaseModel):
+    """One PGS Catalog evaluation picked as the representative. The metric label is the
+    Catalog's own, verbatim; values are not comparable across scores (many are
+    covariate-adjusted, OR/HR/Beta carry no unit)."""
+    metric: str | None = None
+    estimate: float | None = None
+    ci_lower: float | None = None
+    ci_upper: float | None = None
+    n: int | None = None
+    ancestry: str | None = None
+    external: bool = False
+    pmid: str | None = None
+
+
+class PrsValidation(BaseModel):
+    """Published evaluations of a score (PGS Catalog performance metadata)."""
+    evaluations: int
+    external_evaluations: int
+    ancestries: list[str]
+    matches_population: bool | None = None   # null when the person's population is unknown
+    headline: PrsHeadline | None = None
+    note: str
+
+
 class RiskFactor(BaseModel):
     """One published PGS Catalog score evaluated against this genome. `raw_score` is
     `Σ wᵢ·dosageᵢ` over the model's variants (OR/HR weights summed in log space). The
@@ -282,7 +317,12 @@ class RiskFactor(BaseModel):
     caveats: list[str] = []            # "low_coverage", "no_reference_distribution",
     # "palindromic", or "homref_sensitive" (an extreme percentile that may be a hom-ref-
     # assumption artifact: a reference-allele-dominated score on a genome with no coverage
-    # track, so uncalled sites are assumed hom-ref rather than imputed)
+    # track, so uncalled sites are assumed hom-ref rather than imputed), or (only when the
+    # PGS Catalog performance data is built) "no_published_evaluation" /
+    # "not_evaluated_in_population" (the person's superpopulation was never evaluated)
+    validation: PrsValidation | None = None   # null when performance data is not built
+    # best_per_trait=True only: how many other scores share this score's trait key
+    other_scores_for_trait: int | None = None
 
 
 class PrsOut(Capped):
@@ -290,6 +330,7 @@ class PrsOut(Capped):
     total_matches: int
     factors: list[RiskFactor]
     next: list[str] = []
+    notes: list[str] = []
 
 
 # ─── genome_summary (summary-hooks spec) ────────────────────────────────────
@@ -393,13 +434,6 @@ class Evidence(BaseModel):
     pmids: list[str] = []            # non-retracted cited PMIDs present in the local corpus;
                                      # lens "fun": curated PMIDs kept whether or not in the corpus,
                                      # only corpus-marked-retracted ones removed
-
-
-class CallQuality(BaseModel):        # genotype insights only
-    dp: int | None = None
-    gq: int | None = None
-    filter: str | None = None
-    low_confidence: bool
 
 
 class Insight(BaseModel):
