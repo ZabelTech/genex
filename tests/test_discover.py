@@ -427,7 +427,7 @@ class CarriedGenotypesRegressionTests(_WorldCase):
         self.assertNotIn("gq", Finding.model_fields)
         self.assertEqual(set(FindingsOut.model_fields),
                          {"truncated", "truncation", "total_matches", "findings",
-                          "clumped", "retracted_excluded", "suggestion"})
+                          "clumped", "retracted_excluded", "suggestion", "next"})
 
     def test_pairs_carry_the_matched_genome_row_by_position(self):
         """The helper hands back the genome row that matched (ACTN3 keyed rs1857733425

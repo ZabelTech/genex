@@ -663,6 +663,9 @@ def run_job(job_id: str, input_path: Path) -> None:
         # fails the job — the annotation result written above already stands.
         _safe_step(job_id, "prs_precompute", log_path, job_dir, log,
                    "build_prs_precomputed.py", "--genome", "result.sqlite")
+        # 5c. genome_summary variant statistics (best-effort; tool falls back to a live scan).
+        _safe_step(job_id, "genome_summary", log_path, job_dir, log,
+                   "build_genome_summary.py", "--genome", "result.sqlite")
 
         # 6. Literature pipeline (best-effort): rsID -> PMID -> metadata -> full
         # text. annotate_vcf.sh keeps its intermediate in a tmpdir, so there's

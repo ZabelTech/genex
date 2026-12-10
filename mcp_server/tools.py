@@ -9,6 +9,7 @@ import asyncio
 import bisect
 import functools
 import json
+import logging
 import math
 import os
 import re
@@ -21,9 +22,13 @@ from decimal import ROUND_HALF_UP, Decimal
 from . import config, usage
 from .app import mcp
 from .errors import GenoscopeError, NotFound
-from .schemas import (AncestryOut, Article, BaseRate, CallQuality, Capped, DiscoverOut,
-                      ErrorOut, Evidence, Finding, FindingsOut, Insight, LiteratureOut,
-                      PrsOut, Rarity, RiskFactor, VariantOut, VariantsOut)
+from .schemas import (AncestryOut, AncestrySummary, AnnotationSummary, Article, BaseRate,
+                      CallQuality, CallQualityStats, Capped, CoverageSummary, DiscoverOut,
+                      ErrorOut, Evidence, Finding, FindingsOut, GenomeSummaryOut, Insight,
+                      LiteratureOut, PrsOut, Rarity, RiskFactor, SexCheck, SnpediaCounts,
+                      SummarySubject, VariantCounts, VariantOut, VariantsOut)
+
+_log = logging.getLogger("genoscope.tools")
 
 _RSID = re.compile(r"(?:rs)?(\d+)$", re.IGNORECASE)
 
@@ -163,7 +168,7 @@ async def query_variant(rsid: str | None = None, chrom: str | None = None,
     (recovering co-located/merged rsIDs), keeping only allele-compatible rows.
     `build` is the build of a supplied chrom/pos: GRCh37 (default; the genome's
     build) or GRCh38, which is lifted to GRCh37 before lookup. rsIDs are
-    build-independent and never lifted."""
+    build-independent and never lifted. Results carry `next` follow-up calls."""
     if not rsid and not (chrom and pos is not None):
         raise GenoscopeError(
             "provide either rsid, or both chrom and pos",
@@ -400,7 +405,8 @@ def _query_variant(rsid, chrom, pos, build="GRCh37") -> VariantsOut:
     rows.sort(key=lambda r: r["filter"] != "PASS")  # PASS first; stable otherwise
     return VariantsOut(total_matches=len(rows),
                        variants=[VariantOut(**_row(v)) for v in rows],
-                       query_build=b, lifted_from=lifted_from)
+                       query_build=b, lifted_from=lifted_from,
+                       next=_variant_next(ent if rsid else rows[0]["rsid"]))
 
 
 # ─── query_findings ───────────────────────────────────────────────────────
@@ -429,7 +435,7 @@ async def query_findings(rsid: str | None = None, gene: str | None = None,
                          population: str | None = None) -> FindingsOut | ErrorOut:
     """Findings for the user's genome — generic `Finding` objects with a `type`:
     "snpedia" (a genotype you carry that SNPedia annotates: id=rsid, content=page
-    wikitext, magnitude/repute, pmids=papers the page cites), "pmid" (a paper
+    prose as plain text, magnitude/repute, pmids=papers the page cites), "pmid" (a paper
     cited by a variant you carry whose title/abstract OR MeSH descriptors matched
     `keyword`: id=PMID, content=abstract, year/journal/pub_types, anchored to the
     variant via variant_id), and "genoset" (a SNPedia boolean rule over MULTIPLE of
@@ -448,8 +454,8 @@ async def query_findings(rsid: str | None = None, gene: str | None = None,
     magnitude range, repute, chromosome. `keyword` is a string OR a list of strings:
     list items are OR'd, while whitespace WITHIN an item stays AND-bound (e.g.
     ["resistance training", "hypertension"] = (resistance AND training) OR hypertension).
-    `content` (full wikitext/abstract) is always
-    populated for the returned set. Snpedia findings carry a clump_id/clump_size
+    `content` (plain-text SNPedia page prose, or the abstract) is always
+    populated for the returned set; results carry `next` follow-up calls. Snpedia findings carry a clump_id/clump_size
     grouping correlated odds ratios (don't multiply); `clump=True` collapses each
     clump to its lead. `gene` is the canonical dbSNP GENEINFO gene (null if dbSNP
     assigns none). `total_matches` is the full count; page the ordered result with
@@ -457,8 +463,8 @@ async def query_findings(rsid: str | None = None, gene: str | None = None,
     strength) and exclude retracted papers by default (count surfaced as
     `retracted_excluded`); `include_retracted=True` keeps them. `population` (a
     superpopulation: EUR/EAS/AFR/SAS/AMR — get it from `infer_ancestry`) annotates each
-    snpedia finding with `population_geno_freq` (how common your genotype is there) and
-    a `frequency_flag` ("rare_in_population"/"absent_in_population") — flagging when a
+    snpedia finding with `population_geno_freq` (how common your genotype is there), a
+    plain-words `rarity_phrase` and a `frequency_flag` ("rare_in_population"/"absent_in_population") — flagging when a
     European-derived odds ratio likely doesn't transfer to your ancestry."""
     if order_by not in _ORDER:
         raise GenoscopeError(f"invalid order_by; choose one of {list(_ORDER)}")
@@ -484,8 +490,8 @@ async def infer_ancestry() -> AncestryOut | ErrorOut:
     so confidence is overstated, and real people are admixed — treat it as a hint, not
     a label. Pass the result as `query_findings(population=...)` to flag findings whose
     risk allele is rare/absent in your ancestry (a European odds ratio may not
-    transfer)."""
-    return await asyncio.to_thread(_infer_ancestry)
+    transfer). Results carry `next` follow-up calls; `genome_summary` is the overview."""
+    return await asyncio.to_thread(_infer_ancestry_hooked)
 
 
 _CLUMP_WINDOW = 500_000  # bp; fallback grouping span when no LD block covers a site
@@ -742,13 +748,13 @@ def _pmid_findings(carried, keyword, include_retracted=False):
             type="pmid", id=pmid, variant_id=a.id, summary=title, content=abstract,
             pmids=None, gene=a.gene, chrom=a.chrom, pos=a.pos, genotype=a.genotype,
             year=year, journal=journal, pub_types=ptypes.get(pmid) or None,
-            evidence_tier=tier))
+            evidence_tier=tier, evidence_label=_tier_label(tier)))
     return out, retracted_excluded
 
 
 def _attach_content_and_pmids(snpedia_findings):
     """For type='snpedia' findings (the returned set): content = the SNPedia page
-    wikitext (always), pmids = the page's cited PMIDs (evidence handles)."""
+    prose as plain text (`_wikitext_to_text`, always), pmids = the page's cited PMIDs (evidence handles)."""
     if not snpedia_findings:
         return
     by_title = {f"Rs{f.id[2:]}": f for f in snpedia_findings}
@@ -761,7 +767,7 @@ def _attach_content_and_pmids(snpedia_findings):
                                       f"WHERE title IN ({ph})", ch):
                     f = by_title.get(row["title"])
                     if f:
-                        f.content = _wikitext(row["raw_json"])
+                        f.content = _wikitext_to_text(_wikitext(row["raw_json"]))
         pmids = _findings_pmids(sn, [f.id for f in snpedia_findings])
     for f in snpedia_findings:
         f.pmids = pmids.get(f.id)
@@ -946,7 +952,7 @@ def _genoset_findings(min_mag, max_mag, repute, keyword) -> list:
 
 def _attach_genoset_content(genoset_findings):
     """For type='genoset' findings (the returned set): content = the genoset page
-    wikitext (lists its constituent genotypes), pmids = the page's cited PMIDs."""
+    as plain text (lists its constituent genotypes), pmids = the page's cited PMIDs."""
     if not genoset_findings:
         return
     by_title = {f"Gs{f.id[2:]}": f for f in genoset_findings}
@@ -961,7 +967,7 @@ def _attach_genoset_content(genoset_findings):
                                   f"WHERE title IN ({ph})", ch):
                 f = by_title.get(row["title"])
                 if f:
-                    f.content = _wikitext(row["raw_json"])
+                    f.content = _wikitext_to_text(_wikitext(row["raw_json"]))
                     page_f[row["page_id"]] = f
         if page_f and _has_table(sn, "snpedia_references"):
             pids = list(page_f)
@@ -1077,6 +1083,8 @@ def _attach_population_freq(snpedia_findings, population):
         f.population = pop
         af = gmap.get(g, 0.0)        # genotype present in this pop's labels? else ~0
         f.population_geno_freq = af
+        if af > 0:
+            f.rarity_phrase = _rarity_phrase(af, pop)
         if af <= 0:
             f.frequency_flag = "absent_in_population"
         elif af < 0.01:
@@ -1229,7 +1237,9 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
     if population:  # ancestry-matched genotype frequency + rarity flag (snpedia only)
         _attach_population_freq([f for f in returned if f.type == "snpedia"], population)
     out = FindingsOut(total_matches=total, findings=returned, clumped=clump,
-                      retracted_excluded=retracted_excluded)
+                      retracted_excluded=retracted_excluded,
+                      next=_findings_next(returned, rsid, gene, chrom, keyword,
+                                          population))
     # A bare rsID query is an exact by-id fetch (the by-id retrieval Finding.by_id_hint
     # names): the caller asked for that one variant's findings in full, so it's the
     # uncapped escape hatch — never trimmed by the response-size cap, even when a
@@ -1268,7 +1278,8 @@ async def search_literature(query: list[str] | str | None = None,
     `max_results` (≤50) + `offset` (`total_matches` is the full count). `order_by`:
     "relevance" (default), "year" (newest first), or "evidence" (evidence tier
     desc, then relevance). Each result carries a `score` (BM25 relevance) and
-    `evidence_tier` (1..4, study-type strength). The `query` search excludes
+    `evidence_tier` (1..4, study-type strength) with a plain-words `evidence_label`;
+    results carry `next` follow-up calls. The `query` search excludes
     retracted papers by default (count surfaced as `retracted_excluded`);
     `include_retracted=True` keeps them. `pmid` fetches one specific article by
     PubMed ID (unrestricted — same record as the `genome://literature/{pmid}`
@@ -1329,7 +1340,8 @@ def _article_from_row(pm, r, include_abstract, score=None,
         year=r["year"], authors=authors, doi=r["doi"], pmcid=r["pmcid"],
         has_fulltext=bool(r["pmcid"]),
         abstract=r["abstract"] if include_abstract else None,
-        score=score, evidence_tier=evidence_tier)
+        score=score, evidence_tier=evidence_tier,
+        evidence_label=_tier_label(evidence_tier))
 
 
 def _fetch_article(pmid, include_abstract) -> LiteratureOut:
@@ -1379,6 +1391,7 @@ def _search_literature(query, max_results, offset, include_abstract,
                                          include_abstract, order_by, ft, ret,
                                          has_ret, include_retracted)
             if out is not None:
+                out.next = _literature_next(out, query, include_abstract)
                 return out
         # Fallback: no FTS index -> the original LIKE scan, newest-first. No
         # relevance/evidence signal is available, so those modes degrade to this
@@ -1400,9 +1413,11 @@ def _search_literature(query, max_results, offset, include_abstract,
             [*like_params, max_results, offset]).fetchall()
         arts = [_article_from_row(pm, r, include_abstract,
                                   evidence_tier=_evidence_tier(pm, r)) for r in rows]
-    return LiteratureOut(query=_qdisplay(query), total_matches=total,
-                         returned=len(arts), articles=arts,
-                         retracted_excluded=retracted_excluded)
+    out = LiteratureOut(query=_qdisplay(query), total_matches=total,
+                        returned=len(arts), articles=arts,
+                        retracted_excluded=retracted_excluded)
+    out.next = _literature_next(out, query, include_abstract)
+    return out
 
 
 def _search_literature_fts(pm, query, max_results, offset, include_abstract,
@@ -1764,7 +1779,8 @@ async def polygenic_scores(topics: list[str] | str | None = None,
     ancestry mismatch. `order_by` ∈ {percentile_then_coverage (default — interpretable
     scores first, then by coverage), coverage_desc, trait}; page with `limit` (≤100) +
     `offset`; `total_matches` is the full count. Percentiles are relative to the
-    reference panel, **not** a clinical diagnosis — informational only."""
+    reference panel, **not** a clinical diagnosis — informational only. Results carry
+    `next` follow-up calls."""
     if order_by not in _PRS_ORDER:
         raise GenoscopeError(f"invalid order_by; choose one of {list(_PRS_ORDER)}")
     if isinstance(topics, str):
@@ -1772,8 +1788,775 @@ async def polygenic_scores(topics: list[str] | str | None = None,
     limit = max(1, min(int(limit), 100))
     offset = max(0, int(offset))
     return await asyncio.to_thread(
-        _polygenic_scores, topics, score_id, trait, float(min_coverage), population,
+        _polygenic_scores_hooked, topics, score_id, trait, float(min_coverage), population,
         order_by, limit, offset)
+
+
+# ─── genome_summary (summary-hooks spec) ─────────────────────────────────────
+# Opening overview of the genome, `next` follow-up hints on the older tools, and the
+# plain-text converter for SNPedia page content. Everything here is deterministic code;
+# it may CALL discover's pure helpers (_rarity_phrase, _TIER_LABEL, _direction,
+# _SUPERPOPS) but never edits the discover section below.
+
+def _tier_label(tier) -> str | None:
+    """Plain-words label of an evidence tier (1..4), else None (no fabricated label)."""
+    return _TIER_LABEL.get(tier) if isinstance(tier, int) else None
+
+
+def _hint(label, fn):
+    """Run a `next` prerequisite check. Never raises (D9): the hint is optional and the
+    tool's own data was already read. A GenoscopeError means the source is simply absent
+    (silent); anything else (e.g. 'database is locked') is logged and the hint omitted."""
+    try:
+        return fn()
+    except GenoscopeError:
+        return None
+    except Exception:  # noqa: BLE001 — optional hint must never fail the tool
+        _log.warning("next hint %r suppressed", label, exc_info=True)
+        return None
+
+
+def _has_genotype_attrs(rsid=None) -> bool:
+    """snpedia.db has `genotype_attrs` (and, given `rsid`, a row for it)."""
+    def check():
+        with closing(config.connect_ro("snpedia")) as sn:
+            if not _has_table(sn, "genotype_attrs"):
+                return False
+            if rsid is None:
+                return True
+            return sn.execute("SELECT 1 FROM genotype_attrs WHERE rsid=? LIMIT 1",
+                              (rsid,)).fetchone() is not None
+    return bool(_hint("genotype_attrs", check))
+
+
+def _has_pop_freq() -> bool:
+    def check():
+        with closing(config.connect_ro("snpedia")) as sn:
+            return _has_table(sn, "pop_freq")
+    return bool(_hint("pop_freq", check))
+
+
+def _has_precomputed_prs() -> bool:
+    """prs.db present AND prs_precomputed rows in the genome for the served catalog.
+    prs.db first: catalog_sig does a bare os.stat and would raise on an absent file."""
+    def check():
+        with closing(config.connect_ro("prs")):
+            pass
+        with closing(config.connect_ro("genome")) as gn:
+            if not _has_table(gn, "prs_precomputed"):
+                return False
+            return gn.execute(
+                "SELECT 1 FROM prs_precomputed WHERE catalog_sig=? LIMIT 1",
+                (config.catalog_sig(config.prs_db_path()),)).fetchone() is not None
+    return bool(_hint("prs_precomputed", check))
+
+
+def _pmids_in_corpus(pmids) -> set:
+    """The subset of `pmids` present in the pubmed `articles` table (chunked by 900).
+    Empty when there is no corpus or the check fails."""
+    def check():
+        want = sorted({str(p) for p in pmids})
+        found = set()
+        with closing(config.connect_ro("pubmed")) as pm:
+            if not _has_table(pm, "articles"):
+                return found
+            for i in range(0, len(want), 900):
+                ch = want[i:i + 900]
+                ph = ",".join("?" * len(ch))
+                found |= {str(r[0]) for r in pm.execute(
+                    f"SELECT pmid FROM articles WHERE pmid IN ({ph})", ch)}
+        return found
+    return _hint("articles", check) or set()
+
+
+# ── `next` builders (each takes the finished result and the call arguments) ──
+def _variant_next(rsid) -> list[str]:
+    rsid = _norm_rsid(rsid)
+    if rsid and _has_genotype_attrs(rsid):
+        return [f"query_findings(rsid={rsid!r})"]
+    return []
+
+
+def _findings_next(returned, rsid, gene, chrom, keyword, population) -> list[str]:
+    """First-item-only rules, so the strings are stable when the response cap sheds
+    trailing findings. An empty page gives []."""
+    if not returned:
+        return []
+    first, nxt = returned[0], []
+    if not population and first.type == "snpedia" and _has_pop_freq():
+        nxt.append("infer_ancestry()")
+    if first.pmids:
+        present = _pmids_in_corpus(first.pmids)
+        p = next((str(p) for p in first.pmids if str(p) in present), None)
+        if p:
+            nxt.append(f"search_literature(pmid={p!r})")
+    if not (rsid or gene or chrom or _terms(keyword)) and _has_genotype_attrs():
+        nxt.append("discover()")
+    return nxt[:3]
+
+
+def _literature_next(out, query, include_abstract) -> list[str]:
+    if not out.articles:
+        return []
+    nxt = []
+    if not include_abstract:
+        nxt.append(f"search_literature(pmid={out.articles[0].pmid!r})")
+    if _has_genotype_attrs():
+        nxt.append(f"query_findings(keyword={query!r})")
+    return nxt
+
+
+def _infer_ancestry_hooked() -> AncestryOut:
+    out = _infer_ancestry()
+    pop = out.superpopulation
+    if pop:
+        has_gt = _has_genotype_attrs()
+        if has_gt:
+            out.next.append(f"query_findings(population={pop!r})")
+            out.next.append(f"discover(population={pop!r})")
+        if _has_precomputed_prs():
+            out.next.append(f"polygenic_scores(population={pop!r})")
+    return out
+
+
+def _polygenic_scores_hooked(topics, score_id, trait, min_coverage, population,
+                             order_by, limit, offset) -> PrsOut:
+    out = _polygenic_scores(topics, score_id, trait, min_coverage, population,
+                            order_by, limit, offset)
+    if out.factors:
+        if not population and _has_pop_freq():
+            out.next.append("infer_ancestry()")
+        pop = (population or "").strip().upper()
+        out.next.append("discover(lens='polygenic_extremes', population=%r)" % pop
+                        if pop in _SUPERPOPS else "discover(lens='polygenic_extremes')")
+    return out
+
+
+# ── plain-text converter for SNPedia / genoset page content (spec 2.2) ──────
+_SENT_OPEN, _SENT_CLOSE = "", ""      # opaque-text placeholders
+_CLNSIG_WORDS = {"0": "uncertain significance", "1": "not provided", "2": "benign",
+                 "3": "likely benign", "4": "likely pathogenic", "5": "pathogenic",
+                 "6": "drug response", "7": "histocompatibility", "255": "other"}
+_LINK_DROP = ("file:", "image:", "category:")
+_EXT_LINK = re.compile(r"\[(https?://[^\s\]]+)(?:\s+([^\]]*))?\]")
+
+
+def _match_close(text, i, opener, closer):
+    """Index just past the closer matching the opener at text[i], depth-counted; None
+    when unbalanced (the caller then treats the opener as literal text)."""
+    depth, j, n = 0, i, len(text)
+    while j < n:
+        if text.startswith(opener, j):
+            depth += 1; j += len(opener)
+        elif text.startswith(closer, j):
+            depth -= 1; j += len(closer)
+            if depth == 0:
+                return j
+        else:
+            j += 1
+    return None
+
+
+def _replace_templates(text, fn) -> str:
+    """Replace each balanced `{{...}}` by fn(body); an unbalanced `{{` stays literal."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        if text.startswith("{{", i):
+            end = _match_close(text, i, "{{", "}}")
+            if end is not None:
+                out.append(fn(text[i + 2:end - 2]))
+                i = end
+                continue
+            out.append("{{"); i += 2
+            continue
+        out.append(text[i]); i += 1
+    return "".join(out)
+
+
+def _links(text) -> str:
+    """Rule 4: `[[target|label]]` -> label, `[[target]]` -> target, File/Image/Category
+    links dropped, external links to their label (or URL). Unbalanced `[[` stays literal."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        if text.startswith("[[", i):
+            end = _match_close(text, i, "[[", "]]")
+            if end is None:
+                out.append("[["); i += 2
+                continue
+            inner = text[i + 2:end - 2]
+            if not inner.strip().lower().startswith(_LINK_DROP):
+                target, _, label = inner.partition("|")
+                out.append(_links(label.strip() or target.strip()))
+            i = end
+            continue
+        out.append(text[i]); i += 1
+    return _EXT_LINK.sub(lambda m: (m.group(2) or m.group(1)).strip(), "".join(out))
+
+
+def _split_template(body) -> list[str]:
+    """Split a template body on top-level `|` (nesting-aware for `{{ }}` and `[[ ]]`)."""
+    parts, cur, depth, i, n = [], [], 0, 0, len(body)
+    while i < n:
+        two = body[i:i + 2]
+        if two in ("{{", "[["):
+            depth += 1; cur.append(two); i += 2
+        elif two in ("}}", "]]"):
+            depth = max(0, depth - 1); cur.append(two); i += 2
+        elif body[i] == "|" and depth == 0:
+            parts.append("".join(cur)); cur = []; i += 1
+        else:
+            cur.append(body[i]); i += 1
+    parts.append("".join(cur))
+    return parts
+
+
+def _clean_arg(value) -> str:
+    """A template argument value as plain text: nested templates dropped, links per
+    rule 4, quote marks removed, whitespace collapsed. 'None' counts as empty."""
+    v = _links(_replace_templates(value, lambda _b: ""))
+    v = re.sub(r"'''|''", "", v)
+    v = " ".join(v.split())
+    return "" if v.lower() == "none" else v
+
+
+def _parse_args(parts, continuation=False):
+    """(named, positional) from split args. Named keys lower-cased and trimmed, split at
+    the first `=` (only when the key part holds no markup). With `continuation`
+    (ClinVar), a positional argument after a named one is re-joined to it with `|`."""
+    named, pos, last = {}, [], None
+    for p in parts:
+        k, eq, v = p.partition("=")
+        if eq and "{{" not in k and "[[" not in k and k.strip():
+            last = " ".join(k.lower().split())
+            named.setdefault(last, v)
+        elif continuation and last is not None:
+            named[last] += "|" + p
+        elif not continuation:
+            pos.append(p)
+    return ({k: _clean_arg(v) for k, v in named.items()},
+            [_clean_arg(p) for p in pos])
+
+
+def _digits(v) -> str:
+    m = re.search(r"\d+", v or "")
+    return m.group(0) if m else ""
+
+
+def _seg_line(head, segs, n, no_n_head) -> str:
+    """`<head> (PMID n): s1; s2` / `<head> (PMID n)` / `<no_n_head>: s1; s2`; '' if empty."""
+    segs = [s for s in segs if s]
+    if n:
+        return f"{head} (PMID {n})" + (": " + "; ".join(segs) if segs else "")
+    return f"{no_n_head}: " + "; ".join(segs) if segs else ""
+
+
+def _vals(raw) -> list[str]:
+    """`|`-joined ClinVar value parts: empty and not_provided dropped, deduplicated."""
+    out = []
+    for p in (raw or "").split("|"):
+        p = p.strip()
+        if p and p.lower().replace("_", " ") != "not provided" and p not in out:
+            out.append(p)
+    return out
+
+
+def _clinvar_line(a) -> str:
+    sig = "/".join(_CLNSIG_WORDS.get(p.strip(), p.strip())
+                   for p in a.get("clnsig", "").split("|") if p.strip())
+    cond = ", ".join(_vals(a.get("clndbn") or a.get("disease")))
+    rev = ", ".join(_vals(a.get("clnrevstat")))
+    acc = ", ".join(_vals(a.get("clnacc")))
+    if not sig and not cond:
+        return ""
+    fwd = a.get("reversed", "").strip().lower() in ("true", "yes", "1")
+    allele = (a.get("fwdalt") if fwd else a.get("alt")) or ""
+    head = f"ClinVar (SNPedia snapshot, allele {allele})" if allele else \
+        "ClinVar (SNPedia snapshot)"
+    body = (f"{sig} for {cond}" if sig and cond else sig or f"condition: {cond}")
+    return f"{head}: {body}" + (f"; review: {rev}" if rev else "") + \
+        (f"; {acc}" if acc else "")
+
+
+def _render_template(body):
+    """(text, is_block) for an allow-listed template, else None (dropped, never raw)."""
+    parts = _split_template(body)
+    name = " ".join(parts[0].strip().lower().split())
+    if name.startswith(":"):                       # transclusion `{{:ClinGen Actionability X}}`
+        name, parts = name[1:].strip(), [parts[0].strip()[1:]]
+    if name == "include":                          # `{{Include|ClinGen Actionability X}}`
+        named, pos = _parse_args(parts[1:])
+        if not pos:
+            return None
+        name, parts = " ".join(pos[0].lower().split()), [pos[0]]
+    if name.startswith("clingen actionability"):
+        rest = " ".join(parts[0].split())[len("clingen actionability"):].strip()
+        return ("ClinGen actionability list" + (f": {rest}" if rest else ""), True)
+    if name == "clinvar":
+        named, _ = _parse_args(parts[1:], continuation=True)
+        line = _clinvar_line(named)
+        return (line, True) if line else None
+    named, pos = _parse_args(parts[1:])
+    first = named.get("pmid") or (pos[0] if pos else "")
+    if name == "pmid auto":
+        n = _digits(first)
+        t = named.get("title", "")
+        return (f"PMID {n}" + (f": {t}" if t else ""), True) if n else None
+    if name == "pmid":
+        n = _digits(first)
+        return (f"PMID {n}", False) if n else None
+    if name == "pmid auto gwas":
+        segs = [named.get("trait", ""),
+                f"p={named['pval']}" if named.get("pval") else "",
+                f"OR {named['or']}" if named.get("or") else "",
+                f"risk allele {named['riskallele']}" if named.get("riskallele") else ""]
+        line = _seg_line("GWAS", segs, _digits(named.get("pmid")), "GWAS")
+        return (line, True) if line else None
+    if name == "gwas summary":
+        segs = [named.get("condition", ""),
+                f"p={named['pvalue']}" if named.get("pvalue") else "",
+                f"OR {named['or']}" if named.get("or") else "",
+                f"95% CI {named['95ci']}" if named.get("95ci") else "",
+                f"risk allele {named['risk allele']}" if named.get("risk allele") else ""]
+        line = _seg_line("GWAS summary", segs, _digits(named.get("pubmedid")),
+                         "GWAS summary")
+        return (line, True) if line else None
+    if name == "report ge":
+        segs = [named.get("disease", ""),
+                f"OR {named['oddsratioall']}" if named.get("oddsratioall") else "",
+                f"risk allele {named['riskallele']}" if named.get("riskallele") else "",
+                f"population {named['riskpopulation']}"
+                if named.get("riskpopulation") else ""]
+        line = _seg_line("Association report", segs, _digits(named.get("pubmed")),
+                         "Association report")
+        return (line, True) if line else None
+    if name == "omim":
+        oid = named.get("omim") or named.get("id") or (pos[0] if pos else "")
+        if not oid:
+            return None
+        d = named.get("desc", "")
+        return (f"OMIM {oid}" + (f": {d}" if d else ""), True)
+    if name == "doi":
+        v = named.get("doi") or (pos[0] if pos else "")
+        return (f"doi:{v}", False) if v else None
+    if name == "hgsnp":
+        segs = [f"{lab} {named[k]}" for k, lab in (
+            ("derived_haplogroup", "derived haplogroup"),
+            ("ancestral_allele", "ancestral allele"),
+            ("derived_allele", "derived allele")) if named.get(k)]
+        return ("Haplogroup SNP: " + "; ".join(segs), True) if segs else None
+    if name == "haplogroup":
+        return (f"haplogroup {pos[0]}", False) if pos and pos[0] else None
+    return None            # Rsnum, Genotype, on chip, population diversity, Genoset,
+    #                        #show:, and every unrecognised name
+
+
+_LIST_RUN = re.compile(r"^[*#;:]+")
+_HEADING = re.compile(r"^(={1,5})\s*(.*?)\s*\1\s*$")
+
+
+def _line_text(line) -> str:
+    """Rule 5 for one line (line-start constructs only)."""
+    m = _HEADING.match(line.strip())
+    if m:
+        return f"{m.group(2)}:" if m.group(2) else ""
+    run = _LIST_RUN.match(line)
+    if not run:
+        return line
+    rest = line[run.end():].strip()
+    chars = run.group(0)
+    if "*" in chars or "#" in chars:
+        return f"- {rest}" if rest else ""
+    if chars[0] == ":":
+        return rest
+    term, sep, definition = rest.partition(" : ")      # `;` definition
+    return f"{term.strip()}: {definition.strip()}" if sep else (
+        f"{rest}:" if rest else "")
+
+
+def _wikitext_to_text(wikitext) -> str | None:
+    """SNPedia / genoset page wikitext -> plain text (spec 2.2). Pure, deterministic and
+    total: scanners with explicit depth counters, an unbalanced opener stays literal,
+    unknown templates are dropped (never rendered raw). None when nothing is left."""
+    if not wikitext:
+        return None
+    text = str(wikitext).replace(_SENT_OPEN, "").replace(_SENT_CLOSE, "")
+    m = re.match(r"\s*#redirect\s*\[\[([^\]|]*)", text, re.IGNORECASE)
+    if m:                                                           # rule 0
+        return f"Redirect: {m.group(1).strip()}"
+    text = re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL)         # rule 1
+    text = re.sub(r"<ref\b[^>]*/>|<ref\b[^>]*>.*?</ref\s*>", "", text,
+                  flags=re.DOTALL | re.IGNORECASE)
+    text = re.sub(r"<(nowiki|gallery)\b[^>]*/>|<(nowiki|gallery)\b[^>]*>.*?</\2\s*>",
+                  "", text, flags=re.DOTALL | re.IGNORECASE)
+    text = re.sub(r"__[A-Z]+__", "", text)
+    pieces: list[tuple[str, bool]] = []
+
+    def tpl(body):                                                  # rule 2
+        r = _render_template(body)
+        if r is None or not r[0]:
+            return ""
+        pieces.append(r)
+        return f"{_SENT_OPEN}{len(pieces) - 1}{_SENT_CLOSE}"
+    text = _replace_templates(text, tpl)
+    text = re.sub(r"(?m)^\{\|.*?^\|\}[ \t]*$", "", text, flags=re.DOTALL)   # rule 3
+    text = _links(text)                                             # rule 4
+    text = "\n".join(_line_text(ln) for ln in text.split("\n"))     # rule 5
+    text = re.sub(r"'''|''", "", text)
+    text = re.sub(r"<br\s*/?>", "\n", text, flags=re.IGNORECASE)
+    text = re.sub(r"</?[A-Za-z][^>]*>", "", text)
+
+    def put(mm):
+        t, block = pieces[int(mm.group(1))]
+        return f"\n{t}\n" if block else t
+    text = re.sub(f"{_SENT_OPEN}(\\d+){_SENT_CLOSE}", put, text)
+    lines = (" ".join(ln.split()) for ln in text.split("\n"))        # rule 6
+    text = "\n".join(ln for ln in lines if ln != "-")  # marker left by a block-only item
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    return text or None
+
+
+# ── variant statistics (spec 1.3, 1.4) ───────────────────────────────────────
+STATS_VERSION = 1       # bump whenever the set or meaning of the statistics changes
+# Sex-check bands (D8). With two X chromosomes the het share among non-reference calls
+# on non-PAR X is expected near the autosomal share (ratio near 1); with one X every het
+# call is a diploid-calling artefact (paralogous / X-transposed regions), measured 0.28 on
+# the one male genome available. The edges leave a wide gap either side of that single
+# measurement and chrY must agree. Bands rest on one male genome plus this reasoning, are
+# reported as "inferred" only, and never alter any other result.
+X_RATIO_MALE_MAX = 0.4
+X_RATIO_FEMALE_MIN = 0.7
+Y_CALLS_MALE_MIN = 1000
+_PAR_GRCH37 = {"X": ((60001, 2699520), (154931044, 155260560)),
+               "Y": ((10001, 2649520), (59034050, 59363566))}
+_NO_RSID_NOTE = ("variants not matched to a dbSNP record by the annotation step; this "
+                 "includes genuinely uncatalogued variants and annotation misses, so it "
+                 "is not a count of novel or private mutations.")
+_BASES = "('A','C','G','T','a','c','g','t')"
+_HET = "('0/1','1/0','0|1','1|0')"
+_HAP = ("gt IS NOT NULL AND gt NOT IN ('','.') "
+        "AND instr(gt,'/')=0 AND instr(gt,'|')=0")
+
+
+def _variant_stats(gn) -> dict:
+    """Every variant statistic from one grouped scan (plus four indexed PAR range
+    queries); the single implementation shared by build_genome_summary.py and the live
+    fallback. JSON-safe dict (the stored form, spec 1.3)."""
+    has_dp = _has_columns(gn, "variants", "dp")
+    has_gq = _has_columns(gn, "variants", "gq")
+    snv = f"ref IN {_BASES} AND alt IN {_BASES}"
+    sql = ("SELECT chrom, COUNT(*) n, "
+           f"SUM({snv}) snv, "
+           f"SUM(upper(ref||alt) IN ('AG','GA','CT','TC') AND {snv}) ti, "
+           f"SUM(gt IN {_HET}) het, SUM(gt IN ('1/1','1|1')) homalt, "
+           f"SUM(gt IN ('0/0','0|0')) homref, SUM({_HAP}) hap, "
+           "SUM(rsid IS NULL OR rsid IN ('','.')) norsid"
+           + (", SUM(dp) dp_sum, COUNT(dp) dp_n" if has_dp else "")
+           + (", SUM(gq) gq_sum, COUNT(gq) gq_n" if has_gq else "")
+           + " FROM variants GROUP BY chrom")
+    chroms = []
+    for r in gn.execute(sql):
+        d = {k: (r[k] or 0) for k in r.keys() if k != "chrom"}
+        d["chrom"] = r["chrom"]
+        for k in ("dp_sum", "dp_n", "gq_sum", "gq_n"):
+            d.setdefault(k, 0)
+        d["par"] = None
+        key = _norm_chrom(r["chrom"]).upper()
+        if key in _PAR_GRCH37:
+            par = {"n": 0, "het": 0, "homalt": 0, "hap": 0}
+            for lo, hi in _PAR_GRCH37[key]:
+                q = gn.execute(
+                    f"SELECT COUNT(*), SUM(gt IN {_HET}), SUM(gt IN ('1/1','1|1')), "
+                    f"SUM({_HAP}) FROM variants WHERE chrom=? AND pos BETWEEN ? AND ?",
+                    (r["chrom"], lo, hi)).fetchone()
+                for k, v in zip(("n", "het", "homalt", "hap"), q):
+                    par[k] += v or 0
+            d["par"] = par
+        chroms.append(d)
+    return {"stats_version": STATS_VERSION, "row_count": sum(c["n"] for c in chroms),
+            "chroms": chroms, "has_dp": has_dp, "has_gq": has_gq}
+
+
+def _fold_stats(stats):
+    """Pure fold of the stats dict into (VariantCounts, sex-check inputs,
+    CallQualityStats, notes); shared by the stored and live paths."""
+    t = {k: 0 for k in ("n", "snv", "ti", "het", "homalt", "homref", "hap", "norsid",
+                        "dp_sum", "dp_n", "gq_sum", "gq_n")}
+    cls = {"A": 0, "X": 0, "Y": 0, "M": 0, "O": 0}
+    sx = {"x_rows": 0, "x_n": 0, "x_het": 0, "x_homalt": 0, "x_hap": 0,
+          "y_calls": 0, "a_het": 0, "a_homalt": 0}
+    autosomes = {str(i) for i in range(1, 23)}
+    for c in stats["chroms"]:
+        for k in t:
+            t[k] += c.get(k, 0)
+        key = _norm_chrom(c["chrom"]).upper()
+        par = c.get("par") or {"n": 0, "het": 0, "homalt": 0, "hap": 0}
+        if key in autosomes:
+            cls["A"] += c["n"]; sx["a_het"] += c["het"]; sx["a_homalt"] += c["homalt"]
+        elif key == "X":
+            cls["X"] += c["n"]; sx["x_rows"] += c["n"]
+            sx["x_n"] += c["n"] - par["n"]; sx["x_het"] += c["het"] - par["het"]
+            sx["x_homalt"] += c["homalt"] - par["homalt"]
+            sx["x_hap"] += c["hap"] - par["hap"]
+        elif key == "Y":
+            cls["Y"] += c["n"]; sx["y_calls"] += c["n"] - par["n"]
+        elif key in ("M", "MT"):
+            cls["M"] += c["n"]
+        else:
+            cls["O"] += c["n"]
+    tv = t["snv"] - t["ti"]
+    counts = VariantCounts(
+        total=t["n"], snv=t["snv"], indel_other=t["n"] - t["snv"],
+        heterozygous=t["het"], homozygous_alt=t["homalt"], hom_ref_rows=t["homref"],
+        other_gt=t["n"] - t["het"] - t["homalt"] - t["homref"], haploid=t["hap"],
+        transitions=t["ti"], transversions=tv,
+        ti_tv=round(t["ti"] / tv, 3) if tv else None,
+        autosomes=cls["A"], chr_x=cls["X"], chr_y=cls["Y"], chr_m=cls["M"],
+        other_contigs=cls["O"], no_rsid=t["norsid"], no_rsid_note=_NO_RSID_NOTE)
+    notes = []
+    if not stats.get("has_dp"):
+        notes.append("the genome has no dp column; mean read depth is not available")
+    if not stats.get("has_gq"):
+        notes.append("the genome has no gq column; mean genotype quality is not available")
+    quality = CallQualityStats(
+        mean_dp=round(t["dp_sum"] / t["dp_n"], 1) if t["dp_n"] else None,
+        mean_gq=round(t["gq_sum"] / t["gq_n"], 1) if t["gq_n"] else None,
+        rows_with_dp=t["dp_n"], rows_with_gq=t["gq_n"])
+    return counts, sx, quality, notes
+
+
+def _sex_kind(recorded):
+    r = (recorded or "").strip().lower()
+    if not r:
+        return "missing"
+    return "male" if r in ("m", "male") else "female" if r in ("f", "female") else "other"
+
+
+def _sex_check(sx, recorded) -> SexCheck:
+    """Inferred sex from non-PAR X het share vs autosomes and the non-PAR chrY row
+    count (spec 1.4). A heuristic hint beside the recorded value, never a label."""
+    x_called = sx["x_het"] + sx["x_homalt"] + sx["x_hap"]
+    a_called = sx["a_het"] + sx["a_homalt"]
+    ratio = None
+    if x_called and a_called and sx["a_het"]:
+        ratio = round((sx["x_het"] / x_called) / (sx["a_het"] / a_called), 3)
+    y = sx["y_calls"]
+    if sx["x_rows"] == 0:
+        inferred = None
+    elif ratio is None:
+        inferred = "undetermined"
+    elif ratio < X_RATIO_MALE_MAX and y >= Y_CALLS_MALE_MIN:
+        inferred = "male"
+    elif ratio >= X_RATIO_FEMALE_MIN and y < Y_CALLS_MALE_MIN:
+        inferred = "female"
+    else:
+        inferred = "undetermined"
+    kind = _sex_kind(recorded)
+    rec = recorded if (recorded or "").strip() else None
+    I = inferred
+    if kind in ("male", "female"):
+        if I in ("male", "female"):
+            note = (f"inferred sex ({I}) matches the recorded sex" if I == kind else
+                    f"inferred sex ({I}) differs from the recorded sex ({kind}); the "
+                    "inference is heuristic (X heterozygosity and chrY call count), so "
+                    "treat a mismatch as a prompt to check the sample, not as a finding")
+        elif I == "undetermined":
+            note = (f"recorded sex is {kind}; the chrX/chrY signal is ambiguous, so it "
+                    "can neither confirm nor contradict it")
+        else:
+            note = f"recorded sex is {kind}; the genome has no chrX rows to infer from"
+    elif kind == "other":
+        if I in ("male", "female"):
+            note = (f"recorded sex '{rec}' is not recognised; inferred sex from "
+                    f"chrX/chrY is {I} (heuristic)")
+        elif I == "undetermined":
+            note = f"recorded sex '{rec}' is not recognised; the chrX/chrY signal is ambiguous"
+        else:
+            note = (f"recorded sex '{rec}' is not recognised and the genome has no "
+                    "chrX rows to infer from")
+    else:
+        if I in ("male", "female"):
+            note = ("no sex recorded for this genome; inferred sex from chrX/chrY is "
+                    f"{I} (heuristic)")
+        elif I == "undetermined":
+            note = "no sex recorded for this genome; the chrX/chrY signal is ambiguous"
+        else:
+            note = ("no sex recorded for this genome and it has no chrX rows to infer "
+                    "from")
+    consistent = (I == kind) if kind in ("male", "female") and I in ("male", "female") \
+        else None
+    return SexCheck(recorded=rec, inferred=I, x_het_ratio=ratio, y_calls=y,
+                    x_haploid_calls=sx["x_hap"], consistent=consistent, note=note)
+
+
+# ── genome_summary tool ──────────────────────────────────────────────────────
+_LIVE_NOTE = ("variant statistics were computed live because they are not precomputed "
+              "for this genome (or are out of date); run `python "
+              "build_genome_summary.py --genome <path>` to precompute them")
+
+
+def _meta_values(gn) -> dict:
+    """The `meta` keys the summary uses ({} when the table is absent)."""
+    if not _has_table(gn, "meta"):
+        return {}
+    keys = ("subject_name", "subject_sex", "subject_age", "genome_summary_stats",
+            "total_variants", "variants_with_rsid")
+    return {r["key"]: r["value"] for r in gn.execute(
+        f"SELECT key,value FROM meta WHERE key IN ({','.join('?' * len(keys))})", keys)}
+
+
+def _stored_stats(gn, raw):
+    """The stored stats dict when it parses, carries this STATS_VERSION and its
+    row_count equals count(*); else None."""
+    if not raw:
+        return None
+    try:
+        st = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(st, dict) or st.get("stats_version") != STATS_VERSION:
+        return None
+    if st.get("row_count") != gn.execute("SELECT count(*) FROM variants").fetchone()[0]:
+        return None
+    return st if isinstance(st.get("chroms"), list) else None
+
+
+def _int_or_none(v):
+    try:
+        return int(str(v).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _coverage(gn) -> CoverageSummary:
+    if not _has_table(gn, "callable_regions"):
+        return CoverageSummary(
+            available=False,
+            note="no coverage track for this genome: a site absent from the variant "
+                 "list may be homozygous reference or may not have been sequenced, "
+                 "and the two cannot be told apart")
+    cov = low = 0
+    for r in gn.execute("SELECT status, SUM(end-start+1) FROM callable_regions "
+                        "GROUP BY status"):
+        if r[0] == "callable":
+            cov += r[1] or 0
+        else:
+            low += r[1] or 0
+    if cov + low == 0:
+        return CoverageSummary(available=True, callable_bases=0,
+                               low_or_no_coverage_bases=0,
+                               note="the coverage track is present but lists no regions")
+    return CoverageSummary(
+        available=True, callable_bases=cov, low_or_no_coverage_bases=low,
+        fraction_callable=round(cov / (cov + low), 4),
+        note="coverage is measured over the listed regions only")
+
+
+def _annotation(notes) -> AnnotationSummary:
+    """Live annotation counts; each part degrades on GenoscopeError only (spec 1.5)."""
+    snp = pgs = arts = anc = None
+    try:
+        with closing(config.connect_ro("snpedia")) as sn:
+            has_gt = _has_table(sn, "genotype_attrs")
+            has_gs = has_gt and _has_table(sn, "genoset_attrs")
+    except NotFound:
+        has_gt = has_gs = False
+    if has_gt:
+        try:
+            pairs, _, _ = _carried_genotypes(None, None, None, None, None, None)
+            d = [_direction(f.repute) for f, _ in pairs]
+            firing = len(_genoset_findings(None, None, None, None)) if has_gs else None
+            if not has_gs:
+                notes.append("genoset rules are not available in this SNPedia build; "
+                             "firing genosets were not evaluated")
+            snp = SnpediaCounts(
+                genotypes_carried=len(pairs), good=d.count("good"), bad=d.count("bad"),
+                other_repute=d.count("unknown"),
+                magnitude_ge_1=sum(1 for f, _ in pairs if (f.magnitude or 0) >= 1),
+                genosets_firing=firing)
+        except GenoscopeError:
+            notes.append("SNPedia data is not available")
+    else:
+        notes.append("SNPedia data is not available")
+    try:
+        pgs = _polygenic_scores(None, None, None, 0.9, None, "coverage_desc", 1,
+                                0).total_matches
+    except NotFound as e:
+        notes.append("no polygenic score catalog on this server" if e.entity == "prs"
+                     else "polygenic scores are not precomputed for this genome")
+    except GenoscopeError:
+        notes.append("polygenic scores are not precomputed for this genome")
+    try:
+        with closing(config.connect_ro("pubmed")) as pm:
+            if _has_table(pm, "articles"):
+                arts = pm.execute("SELECT count(*) FROM articles").fetchone()[0]
+    except GenoscopeError:
+        pass
+    if arts is None:
+        notes.append("no literature corpus for this genome")
+    try:
+        a = _infer_ancestry()
+        anc = AncestrySummary(superpopulation=a.superpopulation,
+                              confidence=a.confidence, markers_used=a.markers_used)
+        if a.superpopulation is None:
+            notes.append("ancestry could not be inferred: too few ancestry-informative "
+                         "markers in the genome")
+    except GenoscopeError:
+        notes.append("ancestry inference is not available: no ancestry frequency "
+                     "table on this server")
+    return AnnotationSummary(snpedia=snp, polygenic_scores_evaluated=pgs,
+                             literature_articles=arts, ancestry=anc)
+
+
+def _genome_summary() -> GenomeSummaryOut:
+    notes: list[str] = []
+    with closing(config.connect_ro("genome")) as gn:       # NotFound -> standard ErrorOut
+        meta = _meta_values(gn)
+        stats = _stored_stats(gn, meta.get("genome_summary_stats"))
+        if stats is None:
+            stats = _variant_stats(gn)
+            notes.append(_LIVE_NOTE)
+        coverage = _coverage(gn)
+    counts, sx, quality, fold_notes = _fold_stats(stats)
+    notes += fold_notes
+    mt, mr = _int_or_none(meta.get("total_variants")), _int_or_none(
+        meta.get("variants_with_rsid"))
+    if mt is not None and mr is not None and (
+            mt != counts.total or mt - mr != counts.no_rsid):
+        notes.append(f"meta totals (total_variants={mt}, variants_with_rsid={mr}) "
+                     f"differ from the scanned counts (total={counts.total}, "
+                     f"no_rsid={counts.no_rsid}); the scanned counts are reported")
+    parts = [(meta.get(k) or "") for k in
+             ("subject_name", "subject_sex", "subject_age")]
+    if any(p.strip() for p in parts):
+        name, sex, age = (p if p.strip() else None for p in parts)
+        subject = SummarySubject(
+            name=name, sex=sex, age=age,
+            line=", ".join(x for x in (name, sex, f"age {age}" if age else None) if x))
+    else:
+        subject = None
+        notes.append("subject details are not recorded in this genome")
+    sex_check = _sex_check(sx, meta.get("subject_sex"))
+    annotation = _annotation(notes)
+    nxt = []
+    if annotation.snpedia is not None:
+        nxt += ["discover()", "discover(lens='good_news')"]
+    if (annotation.polygenic_scores_evaluated or 0) > 0:
+        nxt.append("discover(lens='polygenic_extremes')")
+    return GenomeSummaryOut(subject=subject, variants=counts, sex_check=sex_check,
+                            call_quality=quality, coverage=coverage,
+                            annotation=annotation, notes=notes, next=nxt[:3])
+
+
+@mcp.tool()
+@tool_guard
+async def genome_summary() -> GenomeSummaryOut | ErrorOut:
+    """Use first when the user asks about their genome in general or you do not know
+    what to look up. An overview: stored variant-row counts and kinds (SNV/indel,
+    het/hom, Ti/Tv, rows not matched to dbSNP), an inferred sex check beside the recorded
+    sex, call quality, coverage, how much annotated material exists (SNPedia genotypes,
+    polygenic scores, literature, ancestry), and `next` calls to make. Local data only;
+    not medical advice."""
+    return await asyncio.to_thread(_genome_summary)
 
 
 # ─── discover (insight-discover spec) ────────────────────────────────────────

@@ -324,6 +324,7 @@ caching/throttle/`httpx` scaffolding is still built so they drop in later.
 | 3 | `search_literature` | `data/pubmed.sqlite` | none | local — our downloaded PubMed metadata |
 | 4 | `polygenic_scores` | `result.sqlite` × `data/prs.db` | none | ranked PGS Catalog risk factors over the genome ([[prs-scoring]]); topic filter validated against `genome://prs/topics` |
 | 5 | `discover` | `result.sqlite` × `snpedia.db` × `pubmed.sqlite` × `prs.db` | none | ranked, deterministic "insights" in one envelope across four lenses (insight-discover spec) |
+| 6 | `genome_summary` | `result.sqlite` × `snpedia.db` × `pubmed.sqlite` × `prs.db` | stored stats in `meta` | opening overview of the genome with `next` calls (summary-hooks spec) |
 
 Implementation notes:
 
@@ -410,6 +411,23 @@ Implementation notes:
   sources degrade with a note (null grade / null rarity), except `prs.db` for
   `polygenic_extremes`, which fails loud. Built on `_carried_genotypes` (extracted from
   `_query_findings`); local data only.
+
+- **genome_summary** — returns **`GenomeSummaryOut`** (no parameters): stored-row counts and
+  kinds (`total` is rows, not carried variants; SNV/indel, het/hom, `hom_ref_rows`, Ti/Tv,
+  rows not matched to dbSNP), an *inferred* **`sex_check`** beside the recorded sex (bands
+  `X_RATIO_MALE_MAX`/`X_RATIO_FEMALE_MIN`/`Y_CALLS_MALE_MIN`, a heuristic never used
+  elsewhere), call-quality means, a `coverage` section, annotation counts (SNPedia,
+  polygenic scores, articles, ancestry), degradation `notes` and `next`. The variant
+  statistics are precomputed per genome by `build_genome_summary.py` (run by `webapp.py`
+  after the PRS precompute; stored as `meta.genome_summary_stats`, stamped with
+  `STATS_VERSION` and the row count) and fall back to the same live scan with a note;
+  run the script once per existing genome at deploy.
+- **Result hooks on the other tools** — `next` (at most three follow-up call strings,
+  built in the tool's blocking worker; a failing prerequisite check omits the string and
+  logs a warning on `genoscope.tools`, never failing the tool), `rarity_phrase` on
+  population-annotated SNPedia findings, `evidence_label` beside `evidence_tier`, and
+  `Finding.content` for SNPedia/genoset findings as plain text (`_wikitext_to_text`: an
+  allow-list keeps data-bearing templates as compact lines; unknown templates are dropped).
 
 ## 9. Resources (in scope)
 
