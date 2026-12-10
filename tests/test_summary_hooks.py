@@ -493,7 +493,9 @@ class DegradationTests(unittest.TestCase):
         self.assertEqual(out.annotation.polygenic_scores_evaluated, 1)
         self.assertEqual(out.annotation.literature_articles, 10)
         self.assertEqual(out.annotation.ancestry.superpopulation, "EUR")
-        self.assertEqual(len(out.notes), 2)   # computed-live + subject not recorded
+        # computed-live + subject not recorded + allele frequencies not built (this world
+        # has no variant_freq table)
+        self.assertEqual(len(out.notes), 3)
 
     def test_snpedia_db_absent(self):
         out, paths = self.summary(snpedia=False, prs=[_spec("PGS_A", "EUR", "EFO_1", 50)])

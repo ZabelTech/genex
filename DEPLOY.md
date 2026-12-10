@@ -108,6 +108,56 @@ columns + `snpedia_fts` index) — a pre-build copy silently runs degraded
   `put` the parts (re-`put` only a failed part), then
   `cat part_* > dbsnp_GRCh37_chr.vcf.gz` on the box.
 
+### Allele frequencies (1000 Genomes): seed and backfill
+
+`build_allele_freq.py` joins every genome against a prepared 1000 Genomes phase 3 sites
+file, `ref/1000G_phase3_sites_GRCh37_chr.vcf.gz` (+ `.tbi`, about 1 GB). Without it the
+ingest step logs `allele_freq: exit 2 -> skipped` and every consumer reports `not_built`.
+`.dockerignore` excludes `ref/` and `*.vcf.gz`, so the file never ships in the image; on
+Fly `ref/` is a symlink into the `/data` volume.
+
+(a) Seed the file: either run the new `setup.sh` step on the box (it needs `bcftools`; it
+downloads the 1.46 GB EBI file and also runs on a machine whose dbSNP cache already
+exists), or copy a prepared file, in the style of the seeding above:
+
+```sh
+fly ssh sftp shell <<'EOF'
+put ref/1000G_phase3_sites_GRCh37_chr.vcf.gz      /data/ref/
+put ref/1000G_phase3_sites_GRCh37_chr.vcf.gz.tbi  /data/ref/
+EOF
+fly machine restart <id>     # entrypoint re-chowns /data/ref
+```
+
+(b) Backfill existing genomes (until then they report `not_built`). For each
+`uploads/<id>/result.sqlite`:
+
+```sh
+python build_allele_freq.py --genome uploads/<id>/result.sqlite     # about 2 minutes
+python build_genome_summary.py --genome uploads/<id>/result.sqlite  # plus the stats scan
+```
+
+Run the backfill of a live genome while the server is idle: the build streams the file
+without holding a lock, but its final table swap takes the write lock for about 10 to 30
+seconds, and MCP tool calls on that genome in that window can fail with `database is
+locked`. It needs about 600 MB of free disk next to the genome (the staging file, removed
+afterwards, plus a rollback journal about the size of the old table during the swap) and
+about 400 MB of memory (measured 359 MB for a 403,000-row contig). Rerunning `build_allele_freq.py` without rerunning `build_genome_summary.py`
+makes `genome_summary` use its slow live path (about 12 s) until the second script runs.
+
+If a backfill is interrupted (killed, machine restart), rerun `build_allele_freq.py` for
+that genome before anything else: a kill during the swap leaves `result.sqlite-journal`,
+and until SQLite rolls it back every read-only open of that genome (every MCP tool) fails
+with "attempt to write a readonly database". The script's first step opens the genome
+read-write once, which performs the rollback and leaves the old table intact.
+
+(c) `ALLELE_FREQ_SITES=<path>` overrides the sites file location (a named path that is
+missing makes the build fail with exit 1; a missing default path is "skipped", exit 2).
+
+(d) `setup.sh` overrides: `FREQ_ONLY=1` runs only this step (no reference prep, no dbSNP,
+no `samtools` check); `FREQ_RAW=<bgzip VCF>` (with its `.tbi`) uses a local copy instead
+of the download and skips the size check; `FREQ_REF=<fasta>` is the reference for `norm`
+(uncompressed or bgzip, not plain gzip); `FREQ_OUT=<path>` is the output file.
+
 ## 4. End-to-end verify (spec §5.3)
 
 ```sh

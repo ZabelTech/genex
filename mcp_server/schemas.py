@@ -82,6 +82,19 @@ class Capped(BaseModel):
 
 
 # ─── query_variant ────────────────────────────────────────────────────────
+class FrequencyOut(BaseModel):
+    """1000 Genomes phase 3 allele frequency of a stored variant, or why there is none.
+    All eight keys are always present; unused ones are null."""
+    status: str                     # seen|not_seen|no_reference|not_in_genome|not_built
+    af: float | None = None
+    ac: int | None = None
+    an: int | None = None
+    band: str | None = None         # common|low_frequency|rare|very_rare (by global af)
+    populations: dict[str, float] | None = None   # AFR/AMR/EAS/EUR/SAS, non-null only
+    source: str | None = None
+    note: str | None = None
+
+
 class VariantOut(BaseModel):
     chrom: str
     pos: int
@@ -93,6 +106,7 @@ class VariantOut(BaseModel):
     dp: int | None = None
     qual: float | None = None
     filter: str | None = None
+    frequency: FrequencyOut | None = None
 
 
 class VariantsOut(Capped):
@@ -368,6 +382,38 @@ class AnnotationSummary(BaseModel):
     ancestry: AncestrySummary | None
 
 
+class BandCounts(BaseModel):
+    common: int                     # af >= 5%
+    low_frequency: int              # 1% <= af < 5%
+    rare: int                       # 0.1% <= af < 1%
+    very_rare: int                  # af < 0.1%, including AC=0 records
+    not_seen: int                   # contig covered by the reference set, no record
+    no_reference: int               # contig not covered (chrM, decoys)
+    ac_zero: int                    # subset of very_rare listed with AC=0 (global view only)
+
+
+class FrequencyBands(BaseModel):
+    snv: BandCounts
+    indel_other: BandCounts
+
+
+class FrequencyPopulation(BaseModel):
+    superpopulation: str
+    confidence: float | None
+    bands: FrequencyBands
+
+
+class FrequencySummary(BaseModel):
+    source: str
+    samples: int
+    built_at: str | None
+    wording: str                    # how to say "not seen" (never "novel")
+    rows: int                       # equals variants.total
+    overall: FrequencyBands
+    population: FrequencyPopulation | None
+    notes: list[str] = []           # the indel caveat
+
+
 class GenomeSummaryOut(BaseModel):
     subject: SummarySubject | None
     genome_build: str = "GRCh37"
@@ -376,6 +422,7 @@ class GenomeSummaryOut(BaseModel):
     call_quality: CallQualityStats
     coverage: CoverageSummary
     annotation: AnnotationSummary
+    frequency: FrequencySummary | None = None   # null when allele frequencies are not built
     notes: list[str] = []           # every degradation (Rule 11)
     next: list[str] = []
 
