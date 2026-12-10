@@ -15,6 +15,7 @@ from . import clinical as _clinical    # noqa: E402,F401
 from . import resources as _resources  # noqa: E402,F401
 from . import vocabulary as _vocabulary  # noqa: E402,F401
 from . import prompts as _prompts      # noqa: E402,F401
+from . import pgx as _pgx              # noqa: E402,F401
 
 
 def main() -> None:
