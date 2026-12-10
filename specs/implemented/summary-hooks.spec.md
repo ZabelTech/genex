@@ -1,6 +1,6 @@
 # Spec: `genome_summary` tool + result hooks on the existing tools
 
-Status: **implemented.** One new MCP tool (`genome_summary`), new additive output fields on the
+Status: **implemented.** Amended by the text steering pass: `genome_summary`'s `next` list is now `discover()`, `discover(lens='fun')` (when the traits panel loads), `discover(lens='good_news')`, with `discover(lens='polygenic_extremes')` only when fewer than three of those apply; where this document lists the earlier order, the code and `tests/test_summary_hooks.py` are authoritative. One new MCP tool (`genome_summary`), new additive output fields on the
 five existing tools (`next`, `rarity_phrase`, `evidence_label`), and one behaviour change
 (SNPedia and genoset `Finding.content` becomes plain text; Decisions D1 to D3 below). Local data only: no
 external call, no new data file. One new per-genome precompute script
