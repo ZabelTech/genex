@@ -247,3 +247,16 @@ escalations that change what the owner gets; the orchestrator settles them here.
   unresolved plan nits as work items with the decisions above as the tie-breaker. If the
   plan is not approved after two further rounds, it ships as it stands and the residue
   goes to the implementer in writing.
+- **D36 (plan round 2). The within-continent warning states its measured numbers, and no
+  build refuses over it.** The proposed guard has the logic backwards: a build-time
+  refusal belongs on a claim that would *overstate* what the tool can do, not on a caveat
+  that understates it. If within-continent detection turns out better than the warning
+  implies, the right answer is a more accurate warning, never a refused build; and one
+  borderline pair (Finland x Tuscany at 52.5%) is not a reason to withhold the whole
+  feature. So the qualitative word goes: instead of "frequently goes undetected", the
+  sentence quotes the measured same-continent figures from the shipped data (the median
+  and the range across the simulated same-continent cells, rendered from the database
+  exactly as the cross-continental range is), together with that cross-continental range.
+  Both numbers come from the build, neither is typed by hand, and the sentence stays true
+  whichever way the genome-wide measurement moves. The builder logs the per-cell figures
+  and `FINER_ANCESTRY_DATA.md` shows them.

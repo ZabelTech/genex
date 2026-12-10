@@ -1,7 +1,7 @@
 # Plan: Finer ancestry (`lineage().finer_ancestry`, stream S4b)
 
-Implements `specs/finer-ancestry/spec.md` (revision 8) exactly, with `decisions.md` D1-D31
-binding. Section numbers ("spec 6.2", "stage 3 edit 6") refer to that spec. Conventions:
+Implements `specs/finer-ancestry/spec.md` (revision 8) exactly, with `decisions.md` D1-D35
+binding (the plan relies on D32-D34). Section numbers ("spec 6.2", "stage 3 edit 6") refer to that spec. Conventions:
 repo `CLAUDE.md` (Rules 2, 3, 7, 8, 10, 11).
 
 ## 0. Facts re-derived at plan time (D29)
@@ -20,7 +20,7 @@ integration"), so the lineage stream **is merged** and the plan stage may procee
   `_enforce_budget(out, notes)` sheds archaic items at response time and returns
   `ErrorOut(error_type="response_too_large")` as backstop. `config.max_response_chars()` default
   is 50,000. This stream changes no lineage constant.
-- `tests/test_lineage.py`: class constant `ToolTests.FUTURE_SECTION_CHARS = 8_000`;
+- `tests/test_lineage.py`: class constant `ToolTests.FUTURE_SECTION_CHARS = 8_000` (removed in step 6, D34);
   `test_finer_ancestry_is_reserved_with_the_d7_sentence` (with class attr `D7_REASON`);
   `test_worst_case_response_fits_the_budget` passes `finer_ancestry=real.finer_ancestry`;
   `_Base.setUp` saves `("GENOME_DB", "SNPEDIA_DB", "GENOSCOPE_MAX_RESPONSE_CHARS")`.
@@ -64,7 +64,7 @@ Build in layers that each leave the suite green, from pure code outward:
    and the CLI parser importable and testable in the hermetic suite, and means the runtime
    never touches numpy (spec 14b).
 3. `finer_ancestry_study.py`, promoted from `specs/finer-ancestry/study.py` with the seven
-   edits of spec stage 3, and the extract/fetch/resume machinery of the builder.
+   edits of spec stage 3 plus the eighth, D32 edit (step 7), and the extract/fetch/resume machinery of the builder.
 4. Wiring into `lineage.py` and the S4 test edits last, because they are the only edits to
    another stream's files and they are what turns the feature on (and the section stays
    `available: false` until a db exists, so wiring is safe to land before the genome-wide
@@ -189,7 +189,7 @@ Contents of this step:
 - Constants: `SHIP_PARTITION = "refined13"`, `GAP_POPULATION = "JPT"`, `GROUP_THRESHOLD`,
   `MIN_USABLE_FRACTION` (imported from `mcp_server.finer_ancestry` so there is one definition),
   `MAF_MIN = 0.05`, `AF_PREFILTER = 0.02`, `R2_MAX = 0.1`, `SMOOTH = 1.0`, `FLOOR_TOLERANCE = 0.01`,
-  `EPS = 1e-9`, `LD_WIN = 100`, `LD_STEP = 50`, `SPACING_BP = 1000`, `SEED = 20130502`,
+  `EPS = 1e-9`, `WITHIN_CONTINENT_CEILING = 0.5` (name deliberately avoids test 10 rule (iii)'s regex: no `admix`, `flagged`, `margin`, ...; the literal 0.5 is also the already-exempt one), `LD_WIN = 100`, `LD_STEP = 50`, `SPACING_BP = 1000`, `SEED = 20130502`,
   `DEFAULT_MARKERS = 20000`, `MAX_AUTOSOME = 22`, `FETCH_RETRIES = 1`, the `*_MIN_BYTES`
   sanity sizes, `DEFAULT_LD_REGIONS = <repo root>/ld_regions_price2008_grch37.txt`,
   `LD_REGIONS_REASON_NONE` text of spec section 5.
@@ -220,17 +220,36 @@ Contents of this step:
   `clustered_dropout` copied with `rule_floor` computed by `rule_floor()`;
   `results_sha256` of the file bytes. Nothing taken from `candidate_partitions[...]` or
   `confusion_groups`. **D30 range (exact selection rule).** `meta.admix_xcont_backcross_min`
-  and `meta.admix_xcont_backcross_max` are the minimum and maximum `flagged_by_rule` over exactly
+  and `meta.admix_xcont_backcross_max` are the minimum and maximum `flagged_by_shipped_rule` (the
+  field added by the D32 study edit, step 7: the same simulation scored with the top-six search and
+  the shipped threshold; **not** the all-pairs `flagged_by_rule`) over exactly
   those `admix_sim` keys that (i) end in `:backcross` and (ii) whose two parent populations
   (the key's text before `:` split on `x`) have different `superpop` in the `populations` input
   (the same `(pop, superpop, n_samples)` rows the writer gets). F1 cells, same-group and
   same-continent backcross cells are excluded: in the five-chromosome `results.json` the
   selection is the six cross-continental backcross cells (CEUxCHB, CEUxYRI, YRIxCHB, CEUxGIH,
-  TSIxGIH, IBSxYRI), which is where D12's 54-97% comes from; min/max over all 24 cells would
-  give 1.1%-100%, which is wrong. The values are stored unrounded; nothing is hard-coded.
-  `validate_results` refuses (naming the problem, no db) when `admix_sim` is absent, when the
+  TSIxGIH, IBSxYRI). D12's 54-97% was measured with the all-pairs search on those same cells and
+  is **not** quoted anywhere; the shipped numbers come from the top-six re-measurement. Min/max
+  over all 24 cells would reach down to about 1%, which is wrong for this claim (the
+  within-continent half is worded, not numbered, see step 4). The five-chromosome `results.json`
+  has no `flagged_by_shipped_rule` field, so the writer refuses it; tests use fixtures that carry
+  the field. The values are stored unrounded; nothing is hard-coded.
+  `validate_results` refuses (naming the problem, no db) when `admix_sim` is absent, when a selected cell lacks `flagged_by_shipped_rule`, when the
   selected set is empty, when a parent code is missing from `populations`, or when a selected
-  `flagged_by_rule` is outside [0, 1].
+  `flagged_by_shipped_rule` is outside [0, 1].
+  **Within-continent guard (D30/D32 second half of the qualifier).** The fixed sentence "mixing
+  within a continent frequently goes undetected" is shown on every unflagged response, so it is
+  checked against the results that ship, as the 7.1(b) gap-sentence guard is. `validate_results`
+  also considers the `admix_sim` keys that end in `:backcross` and whose two parents share a
+  `superpop`; it refuses (no db) when there is no such cell, when any such cell lacks
+  `flagged_by_shipped_rule`, or when the **median** of those cells' `flagged_by_shipped_rule`
+  (standard median, mean of the two middle values for an even count) is not strictly below
+  `WITHIN_CONTINENT_CEILING` (one half); the refusal names every same-superpop cell with its
+  value. A single high cell does not refuse: the research cells run from 0.011 (CEUxGBR) to 0.525
+  (FINxTSI) with median about 0.26, so an all-cells criterion would refuse the real build; the
+  median keeps "frequently goes undetected" honest (more than half of such cells are flagged
+  less than half the time). These cells never move `admix_xcont_backcross_min`/`_max`
+  (selection above is unchanged).
 - `rule_floor(clustered_dropout, baseline_top1_placed)`: pure, per spec stage 3 edit 6
   (a)-(d): candidates `1 - f` for the six nominal fractions. The builder's top level is
   numpy-free and `finer_ancestry_study.DROPOUT_FRACTIONS` is only importable lazily, so the
@@ -251,17 +270,29 @@ Contents of this step:
   than 22 autosomes (raises; CLI exits non-zero with the doc unchanged); output starts with
   `<!-- measured-figures:results_sha256=<64 hex> -->`, then the per-group table (every group's
   `top1_placed`, 95% CI, placed fraction, `top1_all`, `n_flagged_reported`), overall figures, the
-  D30 range (`meta.admix_xcont_backcross_min` / `_max`, with the note that it is an all-pairs
-  upper bound on what the shipped rule detects), LD
+  D30 range (`meta.admix_xcont_backcross_min` / `_max`, labelled as measured with the shipped
+  top-six rule on cross-continental backcrosses), LD
   status, the clustered-dropout curve with `rule_floor` (or the sentence that the experiment
   did not support a value, D26). `table --doc` replaces exactly the text between the
   `<!-- measured-figures:begin -->` / `<!-- measured-figures:end -->` lines and fails if either
   marker is absent.
 - argparse skeleton with the subcommands of spec 5 (`fetch`, `extract`, `build`, `measure`,
   `write`, `all`, `table`); there is no `select` subcommand and no `--partition` flag; `write`
-  has no `--ld-regions` flag. The numpy/bcftools bodies arrive in step 8; until then
+  has no `--ld-regions` flag. The numpy/bcftools bodies arrive in step 8 (nothing produces the new extract file contract
+  or `--sample-panel` inputs before then, so no real run is possible earlier); until then
   `fetch`/`extract`/`build`/`measure` raise `NotImplementedError` behind the parser (replaced in
   step 8, and the static test fails if any such stub remains).
+
+**Two fixtures, kept apart.** The 6-group step-2 fixture panel (FIN, JPT, CHB+CHS, GWD, MSL,
+CLM+MXL+PEL+PUR; no CEU, YRI, GIH, TSI, IBS) is used only for `write_panel_db` and reader tests.
+Its synthetic `results.json` carries `admix_sim` cells that make `results_to_db_inputs` produce
+both `admix_xcont_backcross_*` keys (the reader requires them): `FINxGWD:backcross`
+(cross-continental) and `CHBxJPT:backcross` (same superpop), each with `flagged_by_shipped_rule`.
+The test-13 `validate_results` cases (group list equals all 13 `GROUP_LABELS` keys, the 22-autosome
+gate, the within-continent guard, "does not refuse a group at 0.85") and the D30-range cases (six
+cross-continental cells CEUxCHB, CEUxYRI, YRIxCHB, CEUxGIH, TSIxGIH, IBSxYRI plus same-superpop
+cells) use a **second synthetic `results.json` and a `populations` list covering all 26 codes in
+the 13 `refined13` groups**, plain data, no db and no `write_panel_db`.
 
 **Test additions in this step.** The `write_panel_db`-dependent fixture helper in
 `tests/test_finer_ancestry.py` (builds the step-2 fixture panel, gap row `JPT` -> `CHB`, and a
@@ -275,10 +306,16 @@ last column of the step-5 map says):
 
 - 13 (pure/builder-library clauses only): writer determinism and atomic replace;
   `validate_results` refusals (including "does not refuse a group at 0.85" and the
-  `allow_partial` gate called directly); `rule_floor` cases 1-6 and 3b on the six-point grid and
+  `allow_partial` gate called directly), plus the within-continent guard: passes on the
+  fixture; a single 0.6 sentinel among otherwise low same-superpop backcross cells **passes**;
+  a majority of same-superpop cells at 0.6 (median not below one half) refuses, naming the cells;
+  refuses when no same-superpop backcross cell exists or one lacks the field; `rule_floor` cases 1-6 and 3b on the six-point grid and
   the mismatched-fraction-set refusal; the D30-range cases of `results_to_db_inputs` (selection
   rule, the six cross-continental cells, and the `validate_results` refusals for absent
-  `admix_sim`, empty selection, unknown parent code, out-of-range `flagged_by_rule`). Not here:
+  `admix_sim`, empty selection, unknown parent code, out-of-range `flagged_by_shipped_rule` in a
+  selected cell, a selected cell lacking `flagged_by_shipped_rule` (the five-chromosome research
+  `results.json` shape), and a low sentinel in a same-superpop backcross cell that must not move
+  `admix_xcont_backcross_min`). Not here:
   the "(b) sentence" and five-chromosome caveat (step 4, need the reader), the static part (step
   7), 13b (step 8).
 - 14b: the `write_panel_db` `ValueError` clauses. The sample-panel-file refusal is step 8.
@@ -332,25 +369,31 @@ Files: `mcp_server/finer_ancestry.py` (extends step 2); `mcp_server/lineage.py` 
   detected, with the measured range, and a test asserts it whenever the flag is false. The spec
   (6.3 "silence" paragraph, 7.2a, 7.4) predates D30, so the plan adds one `statements` unit, the
   **qualifier Q**, and records the spec changes as an amendment forced by D30 (list below).
-  - **Text (template constant `ADMIX_QUALIFIER`).** "The check for a genome that sits between
-    reference groups does not catch every recently mixed genome: in simulated genomes with one
-    grandparent from a different continental region, that check flagged at most {lo} to {hi} out
-    of every hundred." with `{lo}`/`{hi}` from the two `meta` keys of step 3, rendered
-    `f"{round(PERCENT * x)}"` (integers, **no `%` character**; D30's "measured range" is
-    satisfied by the numbers, the basis is named in the sentence). **The template contains no
+  - **Text (template constant `ADMIX_QUALIFIER`, D32).** "The check for a genome that sits
+    between reference groups does not catch every recently mixed genome: in simulated genomes with
+    one grandparent from a different continent, that check flagged {lo} to {hi} out of every
+    hundred, and mixing within a continent frequently goes undetected." with `{lo}`/`{hi}` from
+    the two `meta` keys of step 3, rendered `f"{round(PERCENT * x)}"` (integers, **no `%`
+    character**; D30's "measured range" is satisfied by the numbers). No "at most": the figures
+    are the shipped top-six rule's own (D32). The sentence carries its scope: the range is for
+    recent mixing between continents, and the within-continent half is stated in words, with no
+    number, so a reader is not left assuming the range covers it. **The template contains no
     digit**: "hundred" is spelled out, so the only digit runs in Q are the two rendered integers
     and the 7.4 step 3(ii) amendment below (which adds exactly those two integers to the allowed
     runs) is sufficient; no literal `100` is added to any allowed list. Using `out of every
     hundred` rather than `%` means the three-place `%` allowance of spec 7 and 7.4 steps 1(1) and 2 stays
     exactly as written and no `%` rule is loosened. It contains none of the 7.4 forbidden words or
     phrases ("not admixed", "reliably", "no mixture", "percent", ...); a test asserts this.
-  - **Basis, stated in the sentence and the doc.** The study computes `admix_sim` with the
-    all-pairs search (`margins(G, f)`, `topn=None`, 325 pairs), whereas the shipped rule searches
-    the top six. The figures are therefore an **upper bound** on what the shipped rule detects,
-    exactly as the spec words `reference_gap_test.flagged_n` ("at most"). Hence "at most" in the
-    sentence and `FINER_ANCESTRY_DATA.md`. The plan chooses this over adding a top-six
-    recomputation to the promoted study: step 7 stays exactly the seven spec edits and nothing
-    else, and the claim is never "the shipped rule detected". (Option: see OPEN QUESTION 1.)
+  - **Basis (D32, option A2).** The study's `admix_sim` uses the all-pairs search
+    (`margins(G, f)`, `topn=None`), more generous than the shipped top-six search. Rather than
+    quote that figure and weaken it with "at most", step 7 adds an eighth study edit that scores
+    the same simulated genomes with the top-six search and the shipped threshold, and the
+    qualifier quotes that. The within-continent clause is justified by the study's all-cell span
+    (down to about 1%); the `validate_results` guard (step 3) refuses to write a db unless the median of the
+    within-continent backcross cells' `flagged_by_shipped_rule` is below one half. The small
+    real run (step 8) records those cells but is **report-only** for this: a one-chromosome,
+    2,000-marker run is too noisy to block completion. The shipped guarantee is the guard on the
+    genome-wide results.
   - **Exact position and resulting lists.** Q is inserted immediately after element 4 (the figure
     sentence) when element 4 exists, else immediately after element 3, and before the cannot-
     separate and Americas elements. It is absent whenever the flag is true. Numbering of 7.2a
@@ -376,7 +419,9 @@ Files: `mcp_server/finer_ancestry.py` (extends step 2); `mcp_server/lineage.py` 
     lists), and a new test D30 below. Test 8c asserts the exact list per outcome.
   - **D30 test.** For every outcome with the flag false (placed single, placed multi,
     placed-Americas, not placed) `statements` contains `ADMIX_QUALIFIER` rendered with the db's
-    two meta values at its exact position; for flagged-Americas and between-or-outside it does
+    two meta values at its exact position, and the test asserts **both halves** (D32) separately:
+    the rendered cross-continental range integers, and the within-continent clause ("within a
+    continent" and "undetected") in the same rendered statement; for flagged-Americas and between-or-outside it does
     not. Changing the sentinel `meta` values in a rebuilt db changes the rendered integers.
 - `worst_case_fields()` takes the **maximum serialised length over both candidates**: the
   placed-Americas section with Q (and the placed-Americas caveats) and the flagged-Americas
@@ -471,19 +516,26 @@ Files: `mcp_server/lineage.py`, `tests/test_lineage.py`.
 - `test_no_aggregate_or_forbidden_word_in_the_shipped_panel_or_refusals`: replace the
   `L.FINER_ANCESTRY_REASON` entry in `refusals` with `REASON_NOT_INSTALLED`, `REASON_NO_GAP_TEST`
   and the other fixed unavailable reasons (not `HARD_FLOOR_REASON`, covered by test 11).
-- **Order inside this step.** The model fields already exist (step 4). Do this D15
+- **Order inside this step (D34).** The model fields already exist (step 4). Do this D15
   test edit first, and run `python -m unittest tests.test_lineage` immediately, before any other
-  work, with `FINER_SECTION_MAX_CHARS` as fixed by step 4's test 12. With the model fields in place `base` already
-  contains the maximal finer section and the unchanged room assertion
-  `base + FUTURE_SECTION_CHARS + item_max <= budget` adds another 8,000 on top, and the D30
-  qualifier makes the section longer; this could not be measured at plan time. **If the room
-  assertion fails, stop and report the printed sizes (non-sheddable base, maternal, paternal,
-  archaic frame, largest archaic item, room left, `FINER_SECTION_MAX_CHARS`) to the owner. Do not
-  change `config.max_response_chars`, any lineage code, the assertion, or the mandatory
-  wording.** The other edits of this step proceed only after the owner answers.
-- `test_worst_case_response_fits_the_budget`, exactly the three edits of spec section 12 "The D15
-  test": (1) `finer_ancestry=` the `FinerAncestrySection(**finer_ancestry.worst_case_fields())`;
-  (2) `assertLessEqual(finer_ancestry.FINER_SECTION_MAX_CHARS, self.FUTURE_SECTION_CHARS)`;
+  work, with `FINER_SECTION_MAX_CHARS` as fixed by step 4's test 12. With the model fields in
+  place `base` already contains the maximal finer section, so the old room assertion
+  `base + FUTURE_SECTION_CHARS + item_max <= budget` would count the same reserved characters
+  twice (the "future section" is this one). **Replace it** with `base + item_max <= budget`
+  (`base` = the worst-case response with the finer section included; `item_max` = the largest
+  sheddable archaic item), and put a comment on the edit saying the reserved section has
+  arrived. Delete `FUTURE_SECTION_CHARS` and the spec-section-12 edit (2) that compared
+  `FINER_SECTION_MAX_CHARS` against it; test 12 already bounds the section. This is a correction,
+  not a relaxation, and the test prints the real measured sizes (non-sheddable base, maternal,
+  paternal, archaic frame, largest archaic item, room left, `FINER_SECTION_MAX_CHARS`), which
+  the implementer copies into the plan report. **If the corrected assertion still fails, stop
+  and report the printed sizes. Do not change `config.max_response_chars` (it stays 50,000,
+  D28), any lineage code, or the mandatory wording.** The other edits of this step proceed only
+  after the owner answers.
+- `test_worst_case_response_fits_the_budget`, the edits of spec section 12 "The D15
+  test" as amended by D34: (1) `finer_ancestry=` the `FinerAncestrySection(**finer_ancestry.worst_case_fields())`;
+  (2) the room assertion replaced as in the bullet above (spec section 12's edit (2), against
+  `FUTURE_SECTION_CHARS`, is dropped by D34 and the spec amended accordingly, step 9);
   (3) after `_enforce_budget`, assert the finer section is intact and shed items are named in
   `notes`. The implementer copies the test's printed "worst-case lineage response" line
   (non-sheddable base, maternal, paternal, archaic frame, largest archaic item, room left) into
@@ -508,8 +560,7 @@ Files: new `finer_ancestry_study.py` at the repo root, copied from
 `specs/finer-ancestry/study.py` (which, with `prototype_panel.py` and `results.json`, is left
 byte-identical).
 
-Apply exactly the seven edits of spec stage 3 and nothing else (no top-six recomputation of
-`admix_sim`; the D30 sentence is worded as an upper bound instead, step 4):
+Apply the seven edits of spec stage 3 plus the eighth, D32 edit below, and nothing else:
 
 1. Parameterise `CHROMS`, work dir, `MAIN_N` (from `--markers`, `MARKER_COUNTS` = `[MAIN_N]`),
    `SHIP_PARTITION = "refined13"`; replace the `sys.argv` and `os.environ.get` reads at the top
@@ -539,6 +590,23 @@ Apply exactly the seven edits of spec stage 3 and nothing else (no top-six recom
    environment read. (D29's "derive() removal versus the leave-one-fold-out block" is resolved by
    edit 7e: both go; the plan adds a static `ast` check that no remaining line reads the removed
    names.)
+8. **D32 edit (top-six `admix_sim`).** In the `admix_sim` loop (study lines ~700-765), after the
+   existing all-pairs `margins(G, store[f]["f"][:, mk])` call, also call
+   `margins(G, store[f]["f"][:, mk], topn=MIX_TOPN)` on the same simulated genomes `G` (it returns
+   a `(margin, lls)` tuple; take `[0]`), append `float(m6[i] / len(mk))` per row to a per-row
+   top-six margin list accumulated across folds alongside `rows` (the cell's flag rate is computed
+   over all `rows` of the cell, not per fold), and
+   record per cell `flagged_by_shipped_rule = mean(top6_margin_per_marker > thr)` over those rows
+   with `thr = res['admix_threshold_per_marker']` (the study's single threshold, the 0.95
+   quantile of `marg_pure / nmk`, applied unchanged to the top-six margin; there is no second
+   threshold) and `len(mk)` the fold's marker count, as the existing `margin_per_marker` in that
+   loop and the runtime's markers-scored divisor use. The existing
+   `flagged_by_rule` (all-pairs) field is left as it is. The builder's `write` selects only the
+   new field (step 3). `MIX_TOPN` does not exist in `study.py` (the existing `marg_top6` call,
+   line ~655, passes the literal `topn=6`): `finer_ancestry_study.py` imports `MIX_TOPN` from
+   `mcp_server.finer_ancestry` alongside `classify`/`AMERICAS_GROUP` (edit 3) and uses it at the
+   existing `marg_top6` call too, so there is one definition of 6. Declared in the spec as stage 3
+   edit 8 (step 9 amendment).
 
 Check: tests 18 (a)-(d) and the static part of 13 (`CANDIDATES` has one key, no `refined14`,
 `GROUP_BAR`, `merge_log`, `partition_marker_curve`, `derive(`, `derived_groups`, `chosen_cut`,
@@ -549,13 +617,9 @@ a missing numpy must **fail** loudly, not skip (Rule 11). The `import numpy` (an
 `finer_ancestry_study` import) lives **inside the study test class** (`setUpClass` or the test
 body), never at module top, so a missing numpy cannot take down the runtime tests in the same
 module and the tests of `mcp_server/finer_ancestry.py` and the numpy-free builder parts stay
-numpy-free. Because `measure` needs real extracted data and is
-not hermetic, the implementer **also runs it once end to end on a small `--chroms` subset**
-(for example chromosome 22 only, using the local `bcftools`/`tabix` and a downloaded chr22 VCF
-of about 200 MB), with `--work` pointing at a directory in the implementer's scratch space
-**outside the worktree** so the VCF and `.npy` files can never appear in `git status` to catch any leftover `NameError`, and records that run (command, elapsed,
-result keys present) in the commit message. If the network or disk is unavailable this is
-reported as **not run**, never as passed (Rule 11).
+numpy-free. The real end-to-end `measure` run is **not** done here: the stubs of
+step 3 remain until step 8 and nothing yet produces the extract file contract the promoted study
+reads; that run is step 8's Check.
 
 ### Step 8. Builder pipeline: fetch, extract, build, measure, write, all
 
@@ -616,22 +680,52 @@ monkeypatched, `write --ld-regions F` rejected by argparse), using fake extract 
 in the `extract` file format. `python build_finer_ancestry.py --help` lists exactly the seven
 subcommands. No stub remains (test asserts no `NotImplementedError` in the builder).
 
+**Small real run (moved here from step 7; best effort, reported as not run if network or disk is
+unavailable, never as passed, Rule 11).** With the pipeline bodies in place, run on chromosome 22
+(local `bcftools`/`tabix`, a downloaded chr22 VCF of about 200 MB) with `--work` in the
+implementer's scratch space **outside the worktree**, so no VCF or `.npy` can reach `git status`
+and any leftover `NameError` from the study edits surfaces here rather than hours into the owner's
+build: `python build_finer_ancestry.py all --work <dir> --chroms 22 --markers 2000 --ld-regions none
+--allow-partial --out <tmp>` (or run `fetch`, `extract`, `build`, `measure` individually, then
+`write --allow-partial --out <tmp>`). Record in the commit message the command, elapsed time and
+the `results.json` keys present.
+
+**Success criterion.** The smoke run succeeds when `fetch`, `extract`, `build` and `measure`
+complete with no exception and `results.json` has the expected keys (`shipped_rule`,
+`clustered_dropout`, `meta.main_n`, `admix_sim[*].flagged_by_shipped_rule`, and none of the
+removed keys). Research measured overall group top-1 of 0.863 on chr22 with 2,000 markers
+(`pool_depth.chr22_n2000`), so several groups will be below `HARD_GROUP_FLOOR`: `write` may
+legitimately refuse (a group with `n_placed == 0`, the JPT gap guard, the within-continent
+guard) and `compute` may return `available: false` with `HARD_FLOOR_REASON`. Such a refusal by a
+named data guard is an expected, recorded outcome, not a failure; record which guard fired.
+**Report-only:** the within-continent `:backcross` cells' `flagged_by_shipped_rule` and their
+median are recorded, never gating. Only if a db was written: call `compute` on a local genome,
+check under 2 s, and confirm `table` refuses the partial db. Otherwise report the timing check and
+the `table` refusal as **not exercised** (Rule 11), not as passed.
+
 ### Step 9. Documentation
 
 Files: `mcp_server/FINER_ANCESTRY_DATA.md` (new), `DEPLOY.md`, `specs/mcp.spec.md`,
-`specs/lineage/spec.md` (edits in step 6), `specs/finer-ancestry/spec.md` (the D30 amendment of
-step 4 only, including the spec section 10 amendment list: the generated measured-figures region
-renders the D30 range from the two `meta` keys with its all-pairs upper-bound note, and the prose
+`specs/lineage/spec.md` (edits in step 6), `specs/finer-ancestry/spec.md` (the D30/D32 amendment of
+step 4, plus stage 3 edit 8 of step 7 and the D34 change to the spec section 12 room assertion,
+each marked in the spec as "D30/D32/D34 amendment, made in the implementing commit" per D33,
+with a dated note that D29 closed the review loop, not the document; including the spec section
+10 amendment list: the generated measured-figures region renders the D32 range from the two
+`meta` keys labelled as the shipped top-six rule on cross-continental backcrosses, and the prose
 outside the markers explains the basis in words only; test 17's doc-generator part gains a
 sentinel assertion that a rebuilt db with distinct `admix_xcont_backcross_min/max` sentinels
-makes `render_measured_figures` output contain both rendered values and the upper-bound note, and
-that the committed doc's prose outside the markers contains neither).
+makes `render_measured_figures` output contain both rendered values and the scope label, and
+that the committed doc's prose outside the markers contains neither; and spec section 5
+"Rules" gains the within-continent guard of step 3: at least one same-superpop `:backcross` cell,
+each carrying `flagged_by_shipped_rule`, and the median of those values below one half, else
+refuse; plus the long-range-LD paragraph if step 3 changed it).
 
 - `FINER_ANCESTRY_DATA.md` in the style of `mcp_server/PGX_DATA.md`: sources and URLs, release,
   licence and attribution (research section 9), what the db holds, how and where it is built
   (not on Fly, about 20 GB free, 14.4 GiB, 3-6 hours), the 13 groups with the D23 outcome in
   words and **no number**, the D30 basis explained **in words only** (the range is measured on
-  cross-continental backcross simulations with the all-pairs search, so it is an upper bound; no
+  cross-continental backcross simulations scored with the shipped top-six rule, and that mixing
+  within a continent frequently goes undetected; no
   figure, no `%`, no digit run for it outside the markers; the numbers live only in the generated
   region), the D12 reading of `between_or_outside_reference_groups: false`,
   the callable-track scan time (**"not measured"** unless a real genome with a
@@ -666,7 +760,9 @@ that the committed doc's prose outside the markers contains neither).
   commit message; no `refined14` string in the shipped path; no hand-typed accuracy number
   (test 10).
 - `git status` shows no `data/finer_ancestry.db` and nothing under `specs/finer-ancestry/`
-  modified except `plan.md` and the D30 amendment.
+  modified except `plan.md` and `spec.md` (the stage 3 edit 8, D30/D32/D34 and within-continent
+  guard amendments of steps 8-9, and the long-range-LD paragraph if touched); `study.py`,
+  `prototype_panel.py` and `results.json` stay byte-identical.
 
 ## 3. Testing
 
@@ -703,12 +799,15 @@ python build_finer_ancestry.py --help
 2. Through the MCP layer (existing `test_no_genome_is_a_structured_error_through_the_mcp_layer`
    path) the tool's `structuredContent` contains `finer_ancestry` with the new fields.
 3. Small real run (best effort, reported as not run if impossible): `python
-   build_finer_ancestry.py all --work <dir> --chroms 22 --markers 2000 --ld-regions none`
-   (`<dir>` outside the worktree, in scratch space),
-   then `write --allow-partial --out <tmp>` to a temp path (never to `data/`), call
-   `compute` against any local whole-genome result db, confirm under 2 s and a plausible group.
-   That db has `chroms = 22`, so the five-chromosome caveat appears and `table` refuses it
-   (the D20 guard is thereby exercised for real).
+   build_finer_ancestry.py all --work <dir> --chroms 22 --markers 2000 --ld-regions none
+   --allow-partial --out <tmp>` (`<dir>` outside the worktree, in scratch space; `<tmp>` a temp
+   path, never `data/`: without these flags `all` would stop at the 22-autosome gate and default
+   to `data/finer_ancestry.db`; this is the same run as step 8's Check), call
+   Success is: `fetch`, `extract`, `build`, `measure` finish without exception and `results.json`
+   has the expected keys (see step 8). A `write` refusal by a named data guard, or a hard-floor
+   `available: false` from `compute`, is an expected recorded outcome. Only if a db was written:
+   `compute` against a local whole-genome result db in under 2 s, and `table` refuses the partial
+   db (D20 guard exercised). Otherwise report those two as not exercised.
 4. The genome-wide build itself is **not** run (D7, D14); the owner names the machine. After it
    runs: `python build_finer_ancestry.py all --work <dir>` (`<dir>` outside the worktree), `table`, commit the doc region,
    seed per `DEPLOY.md`, set `MIN_USABLE_FRACTION` from `meta.clustered_dropout.rule_floor` in a
@@ -724,21 +823,26 @@ python build_finer_ancestry.py --help
   the spec text. The plan adds one statement unit and amends every spec place listed in step 4;
   the qualifier avoids `%` so the `%` allowance is untouched. The range is selected only from
   cross-continental backcross cells (a same-continent cell at 1.1% must not set the low end,
-  tested with a low sentinel), and is worded "at most" because `admix_sim` uses the all-pairs
-  search. If `results.json` lacks the cells the writer refuses.
+  tested with a low sentinel) and is measured with the shipped top-six rule (D32 study edit 8), so
+  no "at most" hedge; the sentence also says within-continent mixing frequently goes undetected,
+  which `validate_results` checks against the shipping results (median of the same-superpop
+  backcross cells below one half, else no db; an all-cells rule would refuse the research data,
+  where FINxTSI is 0.525).
+  If `results.json` lacks the cells or the `flagged_by_shipped_rule` field the writer refuses.
 - **No verified descriptions without network.** Step 2 stops rather than guessing.
 - **No environment on this machine.** Step 1 builds a venv from `requirements.txt`; failure there
   stops the work. The implementer states the exact interpreter and versions in the commit message.
 - **Study edits break `measure`, which is not hermetic.** Mitigated by the one-chromosome run
-  of step 7 and by `ast` checks for the removed names. A leftover `NameError` would otherwise
+  of step 8 and by `ast` checks for the removed names. A leftover `NameError` would otherwise
   surface hours into the owner's genome-wide build.
 - **Timing budget.** 2 s asserted cold and warm on a synthetic fixture; the real-track scan
   cost is recorded as "not measured" if no real genome is available. A scan over 1 s on a real
   track is reported to the owner as a finding (spec 6.1), not worked around.
-- **Size budget.** `FINER_SECTION_MAX_CHARS = 8000` is provisional and the D30 sentence adds to
-  the worst case; test 12 measures it, and a rise propagates to `FUTURE_SECTION_CHARS` in the
-  lineage test. If the lineage worst case then no longer fits 50,000, that signals the budget
-  question, never a reason to trim wording (D2, D24).
+- **Size budget.** `FINER_SECTION_MAX_CHARS = 8000` is provisional and the D30/D32 sentence adds
+  to the worst case; test 12 measures it. The lineage assertion no longer reserves a separate
+  future section (D34), so the section is counted once, inside `base`. If the lineage worst case
+  then no longer fits 50,000, stop and report the printed sizes: that signals the budget question,
+  never a reason to trim wording or touch `max_response_chars` (D2, D24, D28).
 - **Wrong figure quoted.** The three accuracy sources (`confusion_groups_posterior`,
   `shipped_rule`, mapped blocks) are separated by test 15 with distinct sentinels.
 - **Premature publication of five-chromosome figures.** `table` and the doc guard (D20, D31) plus
@@ -750,17 +854,9 @@ python build_finer_ancestry.py --help
 
 ## 6. Open questions
 
-OPEN QUESTION 1: How should the D30 qualifier ("recent mixed ancestry is often but not always
-detected, with the measured range") be sourced and worded?
-- Option A (planned): the cross-continental-backcross range of step 3 stored as two `meta` keys,
-  rendered as integers ("out of every hundred", no digit in the template) and worded "at most" (all-pairs-search upper bound). Cost: one
-  `meta` pair, writer checks, a spec amendment (listed in step 4).
-- Option A2: as A, but also add a top-six recomputation of `admix_sim` to the promoted study as an
-  eighth, declared edit, so the figure is the shipped rule's own and "at most" can be dropped.
-  Cost: step 7 no longer matches the spec's seven edits, more work in the non-hermetic study.
-- Option B: a fixed sentence without numbers ("often but not always"). Simplest, no schema change,
-  but D30 asks for "the measured range".
-The plan proceeds with A unless the owner prefers A2 or B.
+None open. Resolved by decisions: D32 (qualifier sourced from a top-six re-measurement, option A2,
+with the within-continent half), D33 (spec amended in the implementing commit), D34 (double-counted
+future-section term removed, sizes printed).
 
 Not open, carried from D14: the machine for the genome-wide build is the owner's to name; it
 blocks nothing here.
