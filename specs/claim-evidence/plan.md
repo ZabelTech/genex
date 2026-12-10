@@ -546,3 +546,102 @@ Also recorded, not deviations:
   `/`). The already-seeded `data/snpedia.db` keeps single symbols until the dbSNP scan is
   re-run, so the D30 fix does not take effect on the deployment until then. `DEPLOY.md`
   says so.
+
+
+## Deviations, review round 2 (D32 to D40)
+
+1. **D32: the bundle alone cannot catch "Avoid codeine".** The decision says the medicine
+   list "comes from the shipped CPIC bundle's own drug names rather than anything
+   hand-typed". Measured: `pgx_panel.json` holds 44 distinct drug names and **codeine is
+   not one of them** (grep count 0 across the whole repo except `decisions.md`; the only
+   drug named in `pgx.NOT_CALLABLE` is ivacaftor). "Avoid codeine" is D14's own example, so
+   the bundle list is kept as the decision asks and `_MEDICINE_STEMS` is added beside it:
+   INN morphemes (`statin`, `prazole`, `olol`, `codeine`, `azepam`, ...), not drug names,
+   matched as a word suffix at a minimum word length of 6. Measured over the 4,498-string
+   offline corpus plus 125 adversarial biochemistry words, the stems add **zero** false
+   positives once `terol` is removed (`cholesterol` ends in it). `MIN_LEN` 6 vs 7 was
+   measured over the same corpus: identical result sets, except that 6 also catches the
+   bare class nouns `statin`, `fibrate` and `thiazide`, and still excludes `April`.
+
+2. **D32: one narrow exemption was needed, and is stated in the spec.** With the new
+   clause 2, the CPIC card withheld ITSELF: `_PGX_WHY` renders "...voriconazole; B for
+   doxepin; raise it with a prescriber...", so a verb sat beside two medicine names. Five
+   tests failed. `source == "cpic"` now skips clauses 1-3 on the rendered template fields
+   only -- the template is governed by D14's own machine check, which is stricter about the
+   words it may contain -- while its `caveats`, which are copied verbatim from the bundle,
+   ARE still scanned. Verified that the bundle's `skipped` caveats, its top-level
+   `disclaimer`, `display_notes`, `diplotype_note` and `phase_note` all pass the filter.
+
+3. **D33: no false positive beyond the five named ones exists offline.** The decision asks
+   for a measurement rather than the five strings the reviewer tried. Measured over 4,498
+   distinct strings (sources listed in spec section 4.2): the keyword rule matches 142, the
+   medicine filter matches 24 and NONE of those 24 is shipped data, and
+   every match from SHIPPED data is either correct (ACMG phenotype labels) or in a field
+   `_sensitivity` never reads (`NOT_CALLABLE` reasons, panel `caveats`/`curator_note`). The
+   five D33 names appear only in `decisions.md`. The exception list therefore covers exactly
+   the measured families and nothing speculative. The real GWAS/SNPedia vocabularies are on
+   the deploy list.
+
+4. **D37: the CPIC source cannot contribute to `withheld_below_evidence` with real data.**
+   The decision asks for the deck's pharmacogene slot, its evidence bar "and its share of
+   the withheld count" to be observable in the fixture world. The first two are now
+   observable: `wgs_world()` makes the fixture genome whole-genome-like (a
+   `meta.total_variants` row and a row per autosome, which `_looks_like_wgs` needs) and
+   gives it CYP2C19 `*2/*2`, so a grade-A `discuss_with_clinician` card appears in slot 3.
+   The third is **unreachable**: measured across the bundle, all 27 gene-phenotype pairs
+   that produce an insight are grade A, because every qualifying drug set contains a
+   level-A pair, so no bar can withhold one. The measurement itself is now a test, so a
+   bundle refresh that introduces a B-only pair turns this into a reachable case instead of
+   passing quietly, and the state is still exercised through a stub.
+
+5. **D37: the gate population is decisive in the fixture, so BOTH branches are tested.**
+   The decision says to "exercise the ancestry-gate population". In the fixture world the
+   inferred EUR posterior passes `_ancestry_decisive`, so the gate opens on the inferred
+   value; the test asserts that against `_ancestry_decisive(anc)` itself rather than
+   assuming it, and a second test lowers the confidence to check the closed-gate branch
+   (display EUR, gate `None`).
+
+6. **D37: one round-2 test had to be re-scoped, not just extended.**
+   `test_raising_the_bar_never_adds_an_item` asserted the subset relation on the DECK's
+   page. With a fixture rich enough to fill the 25-item page that invariant is false by
+   design: a looser bar adds candidates, which pushes items off a fixed-size round-robin
+   page. It is now asserted per SOURCE (where it is a real invariant) plus a deck-level
+   `total_matches` monotonicity test. Round 2's version passed only because the fixture
+   was too thin to fill a page -- which is the same class of defect D37 is about.
+
+7. **D40: `base_rate` is dropped only by the MEDICINE FILTER, not by an empty page.** The
+   first attempt nulled `base_rate` whenever no polygenic insight was on a single-lens page.
+   That broke `test_discover.DiscoverPrsTests.test_afr_on_eur_only_panel_is_all_mismatch_
+   grade_c`, which documents the opposite and deliberate behaviour: a tightened
+   `min_evidence` that empties the page KEEPS the base rate, because the base rate describes
+   the evaluated set and not the page. D40's wording is specific ("dropped when the medicine
+   filter removes the last polygenic item"), so the rule now lives in `_discover_prs`, next
+   to the filter, and fires only there.
+
+8. **D36: the ClinVar file guard needed a ClinVar file.** `use(paths)` sets the five
+   discover sources and `CLINVAR_DB` is not one of them, so `config.clinvar_db_path()`
+   resolved to `data/clinvar.db`, which does not exist on this machine -- the guard would
+   have compared against a path nothing could open and could never have fired. The test now
+   builds a real one-record mirror and points `CLINVAR_DB` at it, which is also the stronger
+   check: the file exists, holds a pathogenic record, and is still never opened.
+
+9. **D39: `_is_ukb_cohort` was rewritten, not patched.** The six spellings the decision
+   names fail for three different reasons (`_` and a digit are not `\b` boundaries; `UK-BB`
+   splits the abbreviation; `the UK Biobank` is not at the start), so the pattern now allows
+   a separator run between any two letters, ends the abbreviation on a non-LETTER, and is a
+   `search` rather than a `match`. Verified over 19 spellings that must match and 15 that
+   must not -- `UK Blood Donors`, `UKBEC`, `UKBS`, `UKTwins` and `UK Household Longitudinal
+   Study` are all still refused, which is the constraint the decision keeps.
+
+10. **One defect of my own round-two work, found while moving the filter (D34).**
+    `_discover_pgx` measured `withheld_below_evidence` AFTER the medicine filter, so a
+    filtered pharmacogene card was reported twice -- once under its own note and once as
+    withheld below the evidence bar -- and the two notes disagreed about the same card.
+    The count is now taken before the filter, as `_discover_genotype_lenses` already did.
+    Fixed and pinned, because it is the same class of defect D34 exists to remove.
+
+11. **Nothing outside D32-D40 was changed.** Two things found and NOT fixed, per the "report
+    rather than fix" instruction: the reviewer's own 44-mutation list is not in the worktree
+    (there is no review report under `specs/`), so the re-run of those mutations could not be
+    repeated here; and `_discover_pgx` takes no `limit`/`offset` of its own, which is fine
+    for the deck but means a future `lens='pharmacogenomics'` would need paging added.
