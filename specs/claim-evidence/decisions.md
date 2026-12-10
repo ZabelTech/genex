@@ -49,3 +49,24 @@ escalations that change what the owner gets; the orchestrator settles them here.
   sentence names the gene, the phenotype and that CPIC has prescribing guidance for the
   listed drugs, and says to raise it with a prescriber or pharmacist before or when one
   of them is prescribed. Ambiguous or withheld phenotypes produce no insight.
+- **D15. A serious keyword in an attached GWAS statement's trait does make the insight
+  `serious`**, exactly as one in the title or the SNPedia summary does; D7's "title,
+  summary or trait" covers the trait of any statement attached to the insight. The
+  default `highlights` deck is meant to be light, and a panel item is checked against
+  the panel's own classification before the keyword rule, so a pigmentation variant
+  whose GWAS trait mentions a carcinoma is held back rather than printed under a light
+  heading. Two consequences must be visible rather than silent: the held-back count is
+  reported (D9), and the spec must state that an insight's sensitivity can therefore
+  change when the GWAS mirror is built, because the trait text only exists then.
+- **D16. `lens='actionable'` shows `serious` items, each carrying its `sensitivity`.**
+  D9 scopes the hold-back to the default deck; a caller that asks for actionable items
+  by name has asked for exactly these, and hiding an item meant for a conversation with
+  a clinician defeats the lens. The fixed `clinical_variants()` pointer stays.
+- **D17. VKORC1 and CYP4F2 produce no `discover` insight**, because the bundle gives
+  them no CPIC phenotype and D14 forbids an insight whose sentence cannot name one.
+  Inventing a genotype-titled sentence for them would need new medicine wording and a
+  second inclusion path, which is beyond this stream. Two things make the gap honest
+  rather than hidden: the `discover` docstring says which pharmacogenes it can and
+  cannot speak for, and when `pharmacogenomics` insights are in play the response
+  carries a note that two genes with CPIC guidance, one of them VKORC1 for warfarin,
+  are reachable only through `pharmacogenomics(gene=...)`. That note names no result.
