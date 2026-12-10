@@ -660,3 +660,27 @@ Recorded by the implementer. Each is the smallest adaptation that keeps the spec
       line ("N archaic items dropped to fit the response size limit") is unchanged.
     - The worst case grew from 49,411 to 49,807 characters before D27 re-expressed it; the two
       new caveats (D20, D26) were shortened to keep the margin, and both are now charged.
+22. **D28 (added after the first deployment profile).** The 14.6-second statement was
+    `_variant_stats`, reached from `_y_check` for the **sex check's** numbers, not for the
+    whole-genome-likeness flag as D28's wording has it: `_looks_like_wgs` is a separate,
+    already-cheap function whose only unbounded step was its `count(*)` fallback. Both are
+    fixed, which is what the decision asks for in substance:
+    - `_y_check` keeps the precomputed statistics when they exist and otherwise calls the new
+      `_sex_inputs_bounded`, which gets `y_calls`/`x_rows`/`x_n` exactly from indexed counts
+      and the genotype shares from at most `SEX_SAMPLE_ROWS = 5,000` rows per contig.
+      `SEX_SAMPLE_ROWS` was 20,000 first; measurement (0.94 s of the cold call) brought it to
+      5,000 (0.33 s) with no effect on any decision the numbers feed.
+    - `_looks_like_wgs`'s fallback count is bounded at `_WGS_MIN_VARIANTS`. Same boolean,
+      bounded work; it lives in `tools.py` and is shared with the fun-traits path, which gets
+      the same speedup. This is the one edit outside `lineage.py`.
+    - "Compute it once per call and share it between the sections" was **already true** -
+      `_lineage` builds a single `_FunCtx` and all four sections read it - so the change there
+      is a test that pins it (the probe runs at most once per call), which passed before the
+      fix as well and is honest about that.
+    - `x_het_ratio` is now a sampled estimate on large genomes with nothing precomputed, where
+      it used to be exact. No new output field was added to say so (the number is documented
+      as a heuristic hint and no decision reads it); the spec states exactly when it is exact
+      and when it is sampled. Flagged as the judgement call in this step.
+    - Not changed: `_stored_stats`'s `row_count` staleness check still runs one
+      `count(*) FROM variants` (0.03 s warm, 1.9 s cold at 10 million rows) on genomes that
+      *do* have stored statistics. It belongs to `genome_summary`'s contract, not this tool's.
