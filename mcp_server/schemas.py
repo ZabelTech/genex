@@ -111,13 +111,15 @@ class VariantsOut(Capped):
     # was lifted to the genome's GRCh37 before lookup (else null).
     query_build: str = "GRCh37"
     lifted_from: str | None = None
+    # Follow-up calls (summary-hooks spec 2.1): at most three, only for sources present.
+    next: list[str] = []
 
 
 # ─── query_findings ───────────────────────────────────────────────────────
 class Finding(BaseModel):
     """A generic finding (mcp.spec.md §8). `type` discriminates the source:
       - "snpedia": a genotype you carry that SNPedia annotates. id=rsid;
-        summary=genotype blurb; content=the SNPedia page wikitext; pmids=papers the
+        summary=genotype blurb; content=the SNPedia page prose as plain text; pmids=papers the
         page cites; magnitude/repute populated.
       - "pmid": a paper (cited by a variant you carry) whose title/abstract matched
         the keyword. id=PMID; summary=paper title; content=the abstract; pmids=papers
@@ -127,7 +129,7 @@ class Finding(BaseModel):
     id: str                            # rsid (snpedia) | PMID (pmid)
 
     summary: str | None = None         # genotype blurb | paper title
-    content: str | None = None         # full SNPedia wikitext | full abstract
+    content: str | None = None         # plain-text SNPedia page prose | full abstract
     pmids: list[str] | None = None     # papers cited BY this source
 
     # Linked variant context (optional; the carried variant this finding is about).
@@ -147,6 +149,7 @@ class Finding(BaseModel):
     # genotype is rare/absent there, i.e. a European-derived odds ratio may not transfer.
     population: str | None = None          # the superpopulation these refer to
     population_geno_freq: float | None = None
+    rarity_phrase: str | None = None       # plain-words rarity of population_geno_freq (> 0)
     frequency_flag: str | None = None      # "rare_in_population" | "absent_in_population"
 
     # Paper evidence metadata (type=pmid only; null for snpedia).
@@ -158,6 +161,7 @@ class Finding(BaseModel):
     # weighs — NOT a hidden multiplier (evidence-tier.spec.md §3). None when the
     # build hasn't run (column absent) — graceful degradation, no fabricated tier.
     evidence_tier: int | None = None
+    evidence_label: str | None = None      # plain-words label of evidence_tier
 
     # LD clumping (mcp.spec.md §7.2; snpedia findings only — odds ratios that share a
     # clump_id are correlated and must not be multiplied). clump=True collapses each
@@ -190,6 +194,7 @@ class FindingsOut(Capped):
     # In-band nudge on a zero-result keyword search: the corpus indexes formal MeSH
     # vocabulary, so a lay term may need reformulating (see mesh-entry-expansion.spec).
     suggestion: str | None = None
+    next: list[str] = []
 
 
 # ─── infer_ancestry (ancestry-frequencies.spec) ─────────────────────────────
@@ -205,6 +210,7 @@ class AncestryOut(BaseModel):
     markers_used: int
     posteriors: dict[str, float] = {}
     note: str | None = None
+    next: list[str] = []
 
 
 # ─── search_literature ─────────────────────────────────────────────────────
@@ -225,6 +231,7 @@ class Article(BaseModel):
     # Intrinsic evidence strength from <PublicationType> (1..4; see Finding).
     # None when the build hasn't populated the column (graceful degradation).
     evidence_tier: int | None = None
+    evidence_label: str | None = None
 
     def by_id_hint(self) -> str:
         """The by-id retrieval call for this article, named in the hard-error
@@ -245,6 +252,7 @@ class LiteratureOut(Capped):
     # In-band nudge on a zero-result query: reformulate a lay term to formal MeSH
     # vocabulary and retry (see mesh-entry-expansion.spec).
     suggestion: str | None = None
+    next: list[str] = []
 
 
 # ─── polygenic_scores ([[prs-scoring]]) ─────────────────────────────────────
@@ -281,6 +289,95 @@ class PrsOut(Capped):
     LIST_FIELD: ClassVar[str | None] = "factors"  # response-size-limit spec
     total_matches: int
     factors: list[RiskFactor]
+    next: list[str] = []
+
+
+# ─── genome_summary (summary-hooks spec) ────────────────────────────────────
+class SummarySubject(BaseModel):
+    name: str | None = None
+    sex: str | None = None
+    age: str | None = None
+    line: str                       # deterministic: present parts joined by ", "
+
+
+class VariantCounts(BaseModel):
+    total: int                      # stored rows (includes 0/0 rows), not a carried-variant count
+    snv: int                        # ref and alt both a single base in {A,C,G,T}, case-insensitive
+    indel_other: int                # every other row (indels, MNPs, symbolic alleles, '*', '.', N)
+    heterozygous: int               # gt in 0/1, 1/0, 0|1, 1|0
+    homozygous_alt: int             # gt in 1/1, 1|1
+    hom_ref_rows: int               # gt in 0/0, 0|0 (stored rows that are neither het nor hom-alt)
+    other_gt: int                   # total - heterozygous - homozygous_alt - hom_ref_rows
+    haploid: int                    # single-allele gt (subset of other_gt)
+    transitions: int
+    transversions: int
+    ti_tv: float | None             # transitions / transversions over SNVs; null if 0 tv; round(x, 3)
+    autosomes: int
+    chr_x: int
+    chr_y: int
+    chr_m: int
+    other_contigs: int
+    no_rsid: int                    # rsid null or '' or '.'
+    no_rsid_note: str
+
+
+class SexCheck(BaseModel):
+    recorded: str | None            # meta subject_sex as stored
+    inferred: str | None            # "male" | "female" | "undetermined"; null if no X data
+    x_het_ratio: float | None       # round(x, 3)
+    y_calls: int                    # non-PAR chrY rows
+    x_haploid_calls: int            # non-PAR chrX single-allele rows
+    consistent: bool | None
+    note: str
+
+
+class CallQualityStats(BaseModel):
+    mean_dp: float | None
+    mean_gq: float | None
+    rows_with_dp: int
+    rows_with_gq: int
+
+
+class CoverageSummary(BaseModel):
+    available: bool                 # callable_regions present
+    callable_bases: int | None = None
+    low_or_no_coverage_bases: int | None = None
+    fraction_callable: float | None = None
+    note: str
+
+
+class SnpediaCounts(BaseModel):
+    genotypes_carried: int
+    good: int
+    bad: int
+    other_repute: int
+    magnitude_ge_1: int
+    genosets_firing: int | None     # null when genoset tables absent
+
+
+class AncestrySummary(BaseModel):
+    superpopulation: str | None
+    confidence: float | None
+    markers_used: int
+
+
+class AnnotationSummary(BaseModel):
+    snpedia: SnpediaCounts | None
+    polygenic_scores_evaluated: int | None
+    literature_articles: int | None
+    ancestry: AncestrySummary | None
+
+
+class GenomeSummaryOut(BaseModel):
+    subject: SummarySubject | None
+    genome_build: str = "GRCh37"
+    variants: VariantCounts
+    sex_check: SexCheck
+    call_quality: CallQualityStats
+    coverage: CoverageSummary
+    annotation: AnnotationSummary
+    notes: list[str] = []           # every degradation (Rule 11)
+    next: list[str] = []
 
 
 # ─── discover (insight-discover spec) ───────────────────────────────────────
