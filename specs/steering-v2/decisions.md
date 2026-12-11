@@ -41,3 +41,10 @@
   click can be accidental. One question is cheap, and it is where the person learns what a
   clinical finding can and cannot mean before they are looking at one. The second ask
   before `include_sensitive=True` stays regardless.
+  **Amended by clinical-variants D29 (owner):** `include_sensitive` now defaults to
+  `True`, so there is no second ask to keep; the last sentence above is withdrawn, and
+  `prompts.ASK_BEFORE_SENSITIVE` is removed with it. The first ask stays exactly as D8
+  requires (before the first `clinical_variants` call) and now carries what both asks
+  used to, including that a finding may name a condition with no effective prevention or
+  treatment. Consequently `specs/steering-v2/spec.md` §6 test 6f, its §5 prompt summary
+  and its quoted `INSTRUCTIONS` "Gates" block describe a gate that no longer exists.

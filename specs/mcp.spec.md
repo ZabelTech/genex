@@ -393,7 +393,7 @@ was re-checked against `mcp_server/traits_panel.json` and holds (every `traits` 
 | Gate | What opens it | Who decides | Closed behaviour |
 |---|---|---|---|
 | the clinical gate | calling `clinical_variants` at all | the person asks for clinically classified variants; no other tool reads `clinvar.db` under any lens or parameter (D3), and there is no `include_clinical` parameter anywhere | ClinVar findings simply never appear |
-| the sensitive-genes gate | `include_sensitive=True` | the person asks a second time, after seeing the ordinary result | findings in BRCA1/2 and the adult-onset neurodegeneration genes are hidden; counted in `held_back.sensitive_genes` only on an unfiltered query; a direct `gene=` query for one returns `SENSITIVE_GENE_QUERY_NOTE` and no count; a condition name that names such a gene is withheld (D26), and `show_withheld_condition_names=True` shows that name alone, without opening this gate (D28) |
+| the sensitive-genes gate — **withdrawn as a default by [[clinical-variants]] D29**; `include_sensitive` now defaults to `True`, so this row describes a caller's option, not an opt-in the person must give | it is open unless the caller passes `include_sensitive=False` | the caller, on behalf of a person who says they would rather not see those genes; nothing is asked a second time | with `include_sensitive=False`: findings in BRCA1/2 and the adult-onset neurodegeneration genes are hidden; counted in `held_back.sensitive_genes` only on an unfiltered query; a direct `gene=` query for one returns `SENSITIVE_GENE_QUERY_NOTE` and no count; a condition name that names such a gene is withheld (D26), and `show_withheld_condition_names=True` shows that name alone, without opening this gate (D28) |
 
 Response cap: `config.max_response_chars()` = `$GENOSCOPE_MAX_RESPONSE_CHARS`, default
 **50,000** characters of serialized JSON, with three outcomes.
@@ -698,9 +698,11 @@ Implementation notes:
   **`grade`** and **`basis`** ([[claim-evidence]] D4) taken from ClinVar's own review
   status — A for 3-4 stars, B for 2, C for 1, capped at B when the record is
   `low_penetrance` — independent of `discover`'s publication-type proxy grades, and
-  quoting the finding's own `review_status` so the two cannot drift apart. Two gates hold findings back and count
-  them with the call that shows them: `min_stars` (default 2) and `include_sensitive`
-  (default false; BRCA1/2 and adult-onset neurodegeneration genes). No sensitive gene is
+  quoting the finding's own `review_status` so the two cannot drift apart. `min_stars`
+  (default 2) holds findings back and counts them with the call that shows them.
+  `include_sensitive` (**default true since [[clinical-variants]] D29**) does the same for
+  BRCA1/2 and the adult-onset neurodegeneration genes when a caller passes `false`; an
+  ordinary call returns them. With the gate closed, no sensitive gene is
   ever named, and a direct `gene=` query for one returns a fixed note and no count. A
   condition name that names such a gene is withheld on a shown finding and has its own
   narrow opt-in, `show_withheld_condition_names` (default false), which unredacts that
@@ -782,9 +784,12 @@ sentence read out as returned), `good_news`, `where_i_stand`
 (`polygenic_extremes` read against `base_rate`), `ancestry_story` (`infer_ancestry`,
 then rarity by ancestry), `deep_ancestry` (`infer_ancestry` then `lineage`: each
 section's `available`/`reason`, haplogroups as one line of descent, archaic alleles
-never summed, `finer_ancestry.statements` read as given), `clinical_check` (both gates
-in order, per D8: ask, `clinical_variants()`, `held_back`, ask again, then
-`include_sensitive=True`), `pharmacy_prep` (`pharmacogenomics`, the assumed and unread
+never summed, `finer_ancestry.statements` read as given), `clinical_check` (one ask, per
+D8 and [[clinical-variants]] D29: ask — carrying what a finding can and cannot mean, that
+a finding may name a condition that cannot be prevented or treated, and the
+genetic-counsellor pointer — then `clinical_variants()`, then `held_back`;
+`include_sensitive=False` only if the person asks for those genes to be left out),
+`pharmacy_prep` (`pharmacogenomics`, the assumed and unread
 sites, `not_callable`, `classification` as a strength of recommendation and never an
 instruction), `trait_to_evidence` (one trait from `discover(lens='fun')` down through
 `query_variant`, `query_findings` and `search_literature`), `deep_dive(topic)` (keyword

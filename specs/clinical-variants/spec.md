@@ -296,7 +296,7 @@ comparison.
 
 ```
 clinical_variants(min_stars: int = 2, gene: str | None = None, acmg_only: bool = False,
-                  include_sensitive: bool = False,
+                  include_sensitive: bool = True,
                   show_withheld_condition_names: bool = False,
                   limit: int = 10, offset: int = 0)
 ```
@@ -310,13 +310,19 @@ clinical_variants(min_stars: int = 2, gene: str | None = None, acmg_only: bool =
 - `acmg_only`: keep only findings with at least one gene on the ACMG list, whether or not
   the reporting rule is met (a single MUTYH heterozygote is shown, labelled
   `acmg_rule_met = false`). Not a "default hold-back", so not counted as one.
-- `include_sensitive` and `min_stars` are the two gates counted below.
+- `include_sensitive` and `min_stars` are the two gates counted below. Since D29
+  `include_sensitive` defaults to **`True`**: an ordinary call returns findings in
+  `SENSITIVE_GENES`, and everything the sensitive gate does below happens only when a
+  caller passes `include_sensitive=False`.
 - `show_withheld_condition_names` (D28): false by default; true shows the condition names
   the D26 redaction withholds, on the findings the response already carries, and does
   nothing else. It holds back nothing, so it is never counted; it is not a gate and never
   changes which findings exist, so it cannot reveal, count or hint at a finding whose own
   gene is in `SENSITIVE_GENES`. `include_sensitive=True` keeps unredacting on its own, so
-  the two are not exclusive and this one is redundant once the gate is open.
+  the two are not exclusive and this one is redundant once the gate is open. Since D29
+  the gate is open by default, so this parameter changes anything only on a call that
+  also passes `include_sensitive=False`; it still works there, and its tests say so
+  explicitly.
 
 ### Algorithm
 
@@ -568,16 +574,24 @@ one held-back bucket:
    changed: the stars call sets `min_stars=1`; the sensitive call sets
    `include_sensitive=True`. `limit` and `offset` are never included (offset resets).
    The other gate keeps the caller's own value, so when both buckets are non-zero the
-   stars call keeps `include_sensitive` as the caller set it (omitted when default
-   false) and the sensitive call keeps the caller's `min_stars`. Worked examples:
+   stars call keeps `include_sensitive` as the caller set it and the sensitive call keeps
+   the caller's `min_stars`. **D29 inverts which value is written**: the strings carry the
+   caller's *non-default* arguments, and the non-default value of `include_sensitive` is
+   now `False`, so it is written only by a caller who closed the gate, and the sensitive
+   call (which sets `include_sensitive=True`, now the default) drops it. A
+   `sensitive_genes_call` therefore exists only on a gate-closed call, and it names the
+   default call. Worked examples:
    - caller `clinical_variants()`: `below_min_stars_call = "clinical_variants(min_stars=1)"`,
-     `sensitive_genes_call = "clinical_variants(include_sensitive=True)"`.
-   - caller `clinical_variants(gene='HFE', min_stars=3, limit=5)`:
-     `"clinical_variants(gene='HFE', min_stars=1)"` and
-     `"clinical_variants(gene='HFE', min_stars=3, include_sensitive=True)"`.
-   - caller `clinical_variants(acmg_only=True)`:
-     `"clinical_variants(acmg_only=True, min_stars=1)"` and
-     `"clinical_variants(acmg_only=True, include_sensitive=True)"`.
+     and no `sensitive_genes_call` (the gate is open, so nothing is held back by it).
+   - caller `clinical_variants(include_sensitive=False)`:
+     `below_min_stars_call = "clinical_variants(min_stars=1, include_sensitive=False)"`,
+     `sensitive_genes_call = "clinical_variants()"`.
+   - caller `clinical_variants(gene='HFE', min_stars=3, include_sensitive=False, limit=5)`:
+     `"clinical_variants(gene='HFE', min_stars=1, include_sensitive=False)"` and
+     `"clinical_variants(gene='HFE', min_stars=3)"`.
+   - caller `clinical_variants(acmg_only=True, include_sensitive=False)`:
+     `"clinical_variants(acmg_only=True, min_stars=1, include_sensitive=False)"` and
+     `"clinical_variants(acmg_only=True)"`.
    (D18: for a filtered query the sensitive call appears only inside the fixed
    filtered-query sentence, never as `sensitive_genes_call`.)
    The sensitive text says: "N finding(s) in genes that carry a second opt-in were not
@@ -706,10 +720,14 @@ clinically classified variants, carrier status or ACMG secondary findings; retur
 ClinVar pathogenic/likely pathogenic variants found in the genome with condition, stars,
 zygosity, call quality, inheritance, an `interpretation` token, ACMG status, caveats and
 `next` calls; `min_stars` (default 2), `gene`, `acmg_only`, `include_sensitive` (default
-false; hidden counts are reported), `show_withheld_condition_names` (default false; true
+**true** since D29; `false` hides BRCA1/2 and the neurodegeneration genes and reports the
+hidden count only when unfiltered), `show_withheld_condition_names` (default false; true
 unredacts a withheld condition name and nothing else), `limit` (max 25) + `offset`;
 research-grade, confirm in a clinical lab, not a diagnosis; do not re-rank; do not turn a
-missing finding into reassurance; offer genetic counselling for a serious finding.
+missing finding into reassurance; offer genetic counselling for a serious finding, or one
+with no effective prevention (D29: the docstring is the only surface every client gets,
+so it carries that wording; the withdrawn "Ask before including sensitive genes" is
+gone).
 Model-facing text beyond this docstring is S8's.
 
 ### Errors and degradation summary
@@ -807,7 +825,36 @@ Usage logging comes with `tool_guard`. No genome data is logged by the tool beyo
   condition names, which can be longer, so a test measures a worst-case page (25 findings
   of long, repeatedly withheld names) against `config.max_response_chars()` instead of
   reasoning about it: the response is still a `ClinicalVariantsOut` within the budget,
-  shed and marked by `Capped.cap` if it has to be.
+  shed and marked by `Capped.cap` if it has to be. (That test now closes the gate
+  explicitly, because the redaction it measures exists only there.)
+- **D29 (owner), `include_sensitive` defaults to `True`.** The second gate is withdrawn.
+  An ordinary `clinical_variants()` returns findings in `SENSITIVE_GENES` alongside the
+  rest; `held_back.sensitive_genes` is 0 and none of `SENSITIVE_NOTE`,
+  `SENSITIVE_GENE_QUERY_NOTE` or `FILTERED_SENSITIVE_NOTE` appears. Everything the gate
+  does — the counting (D7/D18), the one fixed note for a direct query to a sensitive gene
+  (D14), the partner suppression (D19), the condition-name redaction (D26) and its narrow
+  opt-in (D28) — is unchanged and still runs when a caller passes
+  `include_sensitive=False`. Consequences:
+  - The call strings invert, as Gates item 4 now sets out: `include_sensitive=False` is
+    the value worth echoing, and `sensitive_genes_call` exists only on a gate-closed
+    call.
+  - The fixed texts are **not** reworded; they are still the D25 literals. Note for the
+    owner: each of them calls the set "genes that carry a second opt-in", which is now
+    true only of the caller who closed the gate, not of the product.
+  - The response grows, because the ordinary page can now carry sensitive findings. A
+    test measures the worst case with the gate open (26 findings in sensitive genes,
+    eight long condition names each) against `config.max_response_chars()`.
+  - `prompts.clinical_check`'s single ask carries what both asks used to: what a finding
+    can and cannot mean, that a finding may name a condition that cannot be prevented or
+    treated (naming BRCA1/2 and the adult-onset neurodegeneration genes), and the
+    genetic-counsellor pointer. D8's ordering (the ask before the first
+    `clinical_variants` call) stands. `prompts.ASK_BEFORE_SENSITIVE` is removed: it
+    existed for the withdrawn ask and described nothing else.
+  - A client that never loads the prompts never puts that question to anybody. The tool
+    docstring therefore carries "offer genetic counselling for a serious finding, or one
+    with no effective prevention"; `INSTRUCTIONS` could not take the sentence as well
+    without breaking its pinned 3,000-character ceiling, which is recorded here rather
+    than paid for by raising the ceiling.
 - **D27, call quality and the error path.** `CallQuality` is built only for findings that
   survive the sensitive gate, and a `dp`/`gq` value that is not an integer is read as
   unknown. A malformed row behind the gate (for example `dp = 12.5` or `'abc'`) therefore
@@ -891,11 +938,14 @@ Tool behaviour (at least):
 7. 1-star finding: absent by default, `held_back.below_min_stars == 1` and the call
    string present; with `min_stars=1` present with caveat `single_submitter`; counted
    once only.
-8. Sensitive-gene finding (BRCA2 fixture): hidden by default, `held_back.sensitive_genes`
-   counted, response text contains none of the `SENSITIVE_GENES` symbols (whole-symbol match with
-   word boundaries: `APP`, `GBA`, `FUS` occur inside other symbols); with
-   `include_sensitive=True` shown. A finding that is both sensitive and 1-star is counted
-   in the sensitive bucket only.
+8. Sensitive-gene finding (BRCA2 fixture): **shown by an ordinary call** (D29), with
+   `held_back.sensitive_genes == 0` and no sensitive note. With
+   `include_sensitive=False` it is hidden, `held_back.sensitive_genes` is counted, and the
+   response text contains none of the `SENSITIVE_GENES` symbols (whole-symbol match with
+   word boundaries: `APP`, `GBA`, `FUS` occur inside other symbols). A finding that is
+   both sensitive and 1-star is counted in the sensitive bucket only. Every test about
+   the gate states which side it is on by passing `include_sensitive` explicitly; none
+   relies on the default.
 9. Indel match (`ref=GTT`, `alt=G`) found; allele mismatch at the same position (same
    ref, different alt; and different ref) gives no finding; rsID equal but position
    differs gives no finding; rsID missing in the genome but position+alleles match gives a
@@ -948,13 +998,13 @@ Tool behaviour (at least):
     `./1` gives `zygosity == "half_call"` with `half_call` and never `carrier`; `0/2`
     gives no finding; a `./.` row before a `0/1` row at the same site yields the `0/1`
     finding.
-25. Sensitive gate and partners: a hidden finding under genes `{BRCA2, OTHER}` and a
-    visible finding in `OTHER`: the visible finding's `same_gene_partners` does not
-    contain the hidden id and the visible finding is byte-identical to the one in a
-    world without the hidden finding (D19), `acmg.reportable_findings` counts only shown
-    findings, and the whole-symbol scan finds nothing. With the gate open the id is
-    listed.
-26. Held-back call strings equal the three worked examples exactly. Response-level
+25. Sensitive gate and partners (with `include_sensitive=False`): a hidden finding under
+    genes `{BRCA2, OTHER}` and a visible finding in `OTHER`: the visible finding's
+    `same_gene_partners` does not contain the hidden id and the visible finding is
+    byte-identical to the one in a world without the hidden finding (D19),
+    `acmg.reportable_findings` counts only shown findings, and the whole-symbol scan
+    finds nothing. With the gate open (the default) the id is listed.
+26. Held-back call strings equal the four worked examples exactly. Response-level
     paging `next` equals the exact string of the worked example above (and, with default
     filters and `limit`, `"clinical_variants(offset=N)"` forms with the caller's
     non-default `min_stars`/`include_sensitive` retained), and following it yields no

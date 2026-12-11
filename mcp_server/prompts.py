@@ -10,10 +10,18 @@ from .app import mcp
 
 # D8: `clinical_check` asks before its first call even though the person picked the
 # prompt — a host or assistant can invoke a prompt unchosen, and a menu click can be
-# accidental. Both sentences are module constants because tests pin their position
-# relative to the calls they gate (steering-v2 spec §6 test 6e/6f).
+# accidental. The sentence is a module constant because a test pins its position relative
+# to the call it gates (steering-v2 spec §6 test 6e).
+#
+# D29 withdrew the second ask (`include_sensitive` now defaults to True), so this single
+# question is the only place the server asks a person anything before showing them a
+# clinical finding, and the only place it tells them a finding may name a condition with
+# no effective prevention or treatment. It is not a guarantee: a client that never loads
+# the prompt list never puts this question to anybody, and the server cannot tell. What
+# every client does get is the `clinical_variants` docstring, which is why the "no
+# effective prevention" wording and the counselling offer are written there as well.
+# The companion constant for the withdrawn second ask is gone with it (D29).
 ASK_BEFORE_CLINICAL = "Do you want me to look at clinically classified variants?"
-ASK_BEFORE_SENSITIVE = "Do you want me to include those genes too?"
 
 # D2/D6: the standing limits live in the server INSTRUCTIONS and in GoodBasePrompt.
 # Every other prompt points at them with this one line instead of repeating them.
@@ -196,14 +204,18 @@ def clinical_check() -> str:
     """A careful look at clinically classified variants, if you want to see them."""
     return (
         "Help this person decide about, and then read, clinically classified variants.\n"
-        f"1. Ask first, before calling anything: \"{ASK_BEFORE_CLINICAL}\" Say what such "
-        "a finding can and cannot mean: it may be carrier status (one copy of a "
-        "recessive condition, usually with no effect on them), it may be a finding that "
-        "needs confirming in a clinical laboratory, and most people carry few or none. "
-        "Proceed only on a yes; if they decline, offer discover(lens='fun') instead.\n"
-        "2. Call clinical_variants() with its defaults (min_stars 2, sensitive genes "
-        "held back). Read its `statement` and `cannot_see` aloud: a finding this tool "
-        "did not return is never reassurance.\n"
+        f"1. Ask first, before calling anything: \"{ASK_BEFORE_CLINICAL}\" This is the "
+        "only question they get, so say in it what such a finding can and cannot mean: "
+        "it may be carrier status (one copy of a recessive condition, usually with no "
+        "effect on them), it may be a finding that needs confirming in a clinical "
+        "laboratory, and most people carry few or none — and some of these findings name "
+        "a condition that cannot be prevented or treated, among them BRCA1/2 and the "
+        "adult-onset neurodegeneration genes. A genetic counsellor can help them think "
+        "about that, before or after they look. Proceed only on a yes; if they decline, "
+        "offer discover(lens='fun') instead.\n"
+        "2. Call clinical_variants() with its defaults (min_stars 2; findings in every "
+        "gene, the ones named above included). Read its `statement` and `cannot_see` "
+        "aloud: a finding this tool did not return is never reassurance.\n"
         "3. Per finding, give the gene, the condition, the `interpretation_text` as "
         "returned, the zygosity, the ClinVar stars with `review_status_plain`, and the "
         "caveat that matters most. Its `grade`/`basis` come from ClinVar's review "
@@ -211,10 +223,11 @@ def clinical_check() -> str:
         "query_variant(chrom='<its chrom>', pos=0) with the finding's own position when "
         "it has no rsID, because this tool matches by position. For a cited paper use "
         "search_literature(pmid='<a pmid>').\n"
-        "4. `held_back` counts what the two gates withheld, with the call that shows "
-        "each. Mention the second gate only if they ask about it; then ask "
-        f"\"{ASK_BEFORE_SENSITIVE}\" and call clinical_variants(include_sensitive=True) "
-        "only on a yes.\n"
+        "4. `held_back` counts what the star bar withheld, with the call that shows it. "
+        "If they say at any point that they would rather not see the genes named in step "
+        "1, call clinical_variants(include_sensitive=False) from then on: it withholds "
+        "them, counts what it withheld without naming it, and withholds a condition name "
+        "that names one of them.\n"
         "5. For anything serious, say calmly what was found, that this is research-grade "
         "sequencing and not a clinical test, and offer genetic counselling.\n"
         f"{_LIMITS_POINTER}"

@@ -8,12 +8,14 @@ statement / cannot-see texts. Nothing is model-generated.
 
 Honesty rules enforced here: 0-star records are never reported or counted (D1, D15);
 "carrier" is said only under interpretation row 8 (D5); findings in SENSITIVE_GENES are
-hidden unless include_sensitive=True, and nothing derived from a hidden finding (ids,
-partners, counts other than held_back.sensitive_genes on the unfiltered query, notes) is
-emitted (D7, D18, D19); a filtered query with the gate closed carries one fixed sentence
-and no count (D14, D18). The withheld condition name of D26 has its own opt-in,
-show_withheld_condition_names=True, which unredacts that name on findings the tool already
-shows and changes nothing else: the gate still keys on the record's own genes (D28).
+returned by an ordinary call (D29 withdrew the second gate: include_sensitive defaults to
+True) and are hidden only when the caller passes include_sensitive=False, and then nothing
+derived from a hidden finding (ids, partners, counts other than held_back.sensitive_genes
+on the unfiltered query, notes) is emitted (D7, D18, D19); a filtered query with the gate
+closed carries one fixed sentence and no count (D14, D18). The withheld condition name of
+D26 has its own opt-in, show_withheld_condition_names=True, which unredacts that name on
+findings the tool already shows and changes nothing else: the gate still keys on the
+record's own genes (D28), and is reached only by a caller who closed it.
 """
 
 from __future__ import annotations
@@ -197,11 +199,12 @@ REVIEW_STATUS_PLAIN = {
 SIGNIFICANCE = {"P": "Pathogenic", "LP": "Likely pathogenic",
                 "P/LP": "Pathogenic/Likely pathogenic"}
 
-# Second opt-in (D7). BRCA1/BRCA2 follow the FDA-authorised consumer BRCA report, which
-# is locked until the person specifically chooses it (research §7). The others are
-# adult-onset neurodegeneration genes with no effective prevention, where a person may
-# reasonably prefer not to know. `GBA` is the legacy symbol of GBA1 (an alias, so a
-# catalog built from an older symbol set still hides it), not an addition to D7's list.
+# The gated set (D7, kept by D29 as a caller's choice rather than a default). BRCA1/BRCA2
+# follow the FDA-authorised consumer BRCA report (research §7). The others are adult-onset
+# neurodegeneration genes with no effective prevention, where a person may reasonably
+# prefer not to know -- which is why `include_sensitive=False` still withholds this exact
+# set for a conversation that asks for that. `GBA` is the legacy symbol of GBA1 (an alias,
+# so a catalog built from an older symbol set still hides it), not an addition to the list.
 SENSITIVE_GENES = frozenset({
     "BRCA1", "BRCA2",
     "LRRK2", "GBA1", "GBA", "PRNP", "APP", "PSEN1", "PSEN2", "MAPT", "GRN", "SNCA",
@@ -275,10 +278,13 @@ _D_CLASS = frozenset({"homozygous", "hemizygous", "haploid"})
 _S_CLASS = frozenset({"heterozygous", "half_call"})
 _LIMIT_MAX = 25
 _PAGE_RE = re.compile(r"offset=\d+\)$")
-# The order is the order a call string writes them; the new D28 opt-in goes last so the
-# strings the spec works through (gene, acmg_only, min_stars, include_sensitive) are
-# unchanged.
-_DEFAULTS = {"gene": None, "acmg_only": False, "min_stars": 2, "include_sensitive": False,
+# The order is the order a call string writes them; the D28 opt-in goes last so the order
+# the spec works through (gene, acmg_only, min_stars, include_sensitive) is unchanged.
+# D29 flipped `include_sensitive` to True, which inverts which value a call string shows:
+# every string here is built from the caller's NON-default arguments, so the value now
+# worth echoing is `include_sensitive=False` (the caller closing the gate), and the call
+# that opens it again is the default call with that argument dropped.
+_DEFAULTS = {"gene": None, "acmg_only": False, "min_stars": 2, "include_sensitive": True,
              "show_withheld_condition_names": False}
 
 
@@ -1052,7 +1058,7 @@ def _validate(min_stars, gene, acmg_only, include_sensitive,
     return gene_raw or None
 
 
-def _clinical_variants(min_stars=2, gene=None, acmg_only=False, include_sensitive=False,
+def _clinical_variants(min_stars=2, gene=None, acmg_only=False, include_sensitive=True,
                        show_withheld_condition_names=False,
                        limit=10, offset=0) -> ClinicalVariantsOut:
     gene_raw = _validate(min_stars, gene, acmg_only, include_sensitive,
@@ -1214,7 +1220,7 @@ def _clinical_variants(min_stars=2, gene=None, acmg_only=False, include_sensitiv
 @mcp.tool()
 @tool_guard
 async def clinical_variants(min_stars: int = 2, gene: str | None = None,
-                            acmg_only: bool = False, include_sensitive: bool = False,
+                            acmg_only: bool = False, include_sensitive: bool = True,
                             show_withheld_condition_names: bool = False,
                             limit: int = 10,
                             offset: int = 0) -> ClinicalVariantsOut | ErrorOut:
@@ -1229,15 +1235,15 @@ async def clinical_variants(min_stars: int = 2, gene: str | None = None,
     `cannot_see` and `held_back` counts with the call that shows each.
     Parameters: `min_stars` 2 (integer 1-4; holds back single-submitter records), `gene`
     (none; one gene), `acmg_only` false (true keeps ACMG-list genes),
-    `include_sensitive` false (holds back genes needing a second opt-in, counted only
-    when unfiltered), `show_withheld_condition_names` false (true unredacts a withheld
-    condition name, nothing else), `limit` 10 (1-25) with `offset` 0.
+    `include_sensitive` true (false hides BRCA1/2 and neurodegeneration genes, counted
+    only if unfiltered), `show_withheld_condition_names` false (true unredacts a
+    withheld condition name, nothing else), `limit` 10 (1-25) with `offset` 0.
     Failures: `min_stars`, `limit` and `offset` are validated, never clamped: out of
     range is an error. A missing catalog is a not_found error with the build command.
     Rules: not a diagnosis; a finding must be confirmed in a clinical laboratory, with a
     genetic professional, before any decision. Never read a missing finding as
-    reassurance: read `cannot_see`. Ask before including sensitive genes. For a serious
-    finding, offer genetic counselling."""
+    reassurance: read `cannot_see`. For a serious finding, or one with no effective
+    prevention, offer genetic counselling."""
     return await asyncio.to_thread(_clinical_variants, min_stars, gene, acmg_only,
                                    include_sensitive, show_withheld_condition_names,
                                    limit, offset)
