@@ -1,7 +1,7 @@
 # Spec: steering v2 (text for the finished surface)
 
 Status: **draft.** Stream S8 of `specs/plans/insight-surface-v2.plan.md`, the last one.
-Binding inputs: `brief.md` and `decisions.md` (D1-D5, reflected below). Text only: no
+Binding inputs: `brief.md` and `decisions.md` (D1-D8, reflected below). Text only: no
 logic, parameter, schema or return-field change (D1).
 
 Files touched:
@@ -31,7 +31,7 @@ session, and guarded by tests that fail when it rots.
 - Any behaviour change. If the right sentence would need one, it goes in "Follow-ups",
   not in the code (D1).
 - New tools, parameters, fields or renames. Adding `Annotated[..., Field(description=)]`
-  to signatures is held for an owner decision (Open question 2) because it changes the
+  to signatures is deferred to a follow-up (D7) because it changes the
   published schema.
 - New resources, new lenses, a new evidence scheme.
 - Web-search guidance beyond what `GoodBasePrompt` already says.
@@ -46,8 +46,8 @@ session, and guarded by tests that fail when it rots.
 - Tool descriptions are the docstrings. Measured docstring lengths (characters, before
   this stream): query_variant 1250, query_findings 1885, infer_ancestry 878,
   search_literature 1439, polygenic_scores 1492, genome_summary 535, discover 1450,
-  clinical_variants 1467, pharmacogenomics 1485, lineage 1509, list_vocabulary 828;
-  **total 14,218**. Several already sit at the 1,500 per-tool test ceiling, so adding
+  clinical_variants 1467, pharmacogenomics 1485, lineage 1491, list_vocabulary 828;
+  **total 14,200** (measured with the test's own `_norm` over `mcp.list_tools()` descriptions). Several already sit at the 1,500 per-tool test ceiling, so adding
   "failure to expect" text means cutting elsewhere. No parameter carries its own schema
   description; parameters are explained only inside the docstring.
 - `INSTRUCTIONS` is 2,092 characters. It names all 11 tools, but only "Further tools:
@@ -153,7 +153,7 @@ Replace the string in `mcp_server/app.py`. Requirements:
 2. It names all 11 tools, every lens (`highlights`, `actionable`, `surprising`,
    `good_news`, `risks`, `polygenic_extremes`, `fun`), the order of work (D3), the
    cost classes, the two gates, the cap and how to page, and the limits.
-3. **Limits are stated here once, in plain sentences (D2)**, and quoted, not paraphrased
+3. **Limits are stated here in plain sentences (D2, amended by D6)**, and quoted, not paraphrased
    (D4), from the sources that already carry them. A test ties each quotation to its
    source constant (section 6) so a reworded source breaks the build instead of drifting.
 4. Everything stated is checked against the code (Verification).
@@ -251,7 +251,9 @@ uses, with parameters that exist.
 
 Content rules for the new prompts:
 
-- `clinical_check`: begins by asking the person whether they want to look at clinically
+- `clinical_check` (D8, decided: asks before the first call, even though the person chose
+  the prompt, because a host or assistant can invoke a prompt unchosen and a menu click
+  can be accidental): begins by asking the person whether they want to look at clinically
   classified variants and what that can mean (carrier status, a finding that needs lab
   confirmation, and that most people carry few or none); proceeds only on yes. Calls
   `clinical_variants()`, defaults (`min_stars` 2, `include_sensitive` false). Offers the
@@ -281,7 +283,7 @@ Content rules for the new prompts:
 - **Limits are not repeated in the new prompts (D2).** Each new prompt carries one line:
   "Follow the limits in the server instructions." Where the tool's own response carries
   the disclaimer (clinical findings, pharmacogenomics, predicted blood group) the prompt
-  tells the model to read it out as returned. See Open question 1 for `GoodBasePrompt`.
+  tells the model to read it out as returned. `GoodBasePrompt` repeats the standing limits (D6, below).
 - Menu descriptions (first docstring line) stay one line, <= 100 characters (existing
   test).
 - **Mandatory corrections to `_HOW_TO_TELL` and `GoodBasePrompt`** (these are not
@@ -307,19 +309,32 @@ Content rules for the new prompts:
      standard dose." (`pgx.py` ~l.1616) is reworded so it no longer passes test 9 only via
      the substring "not" inside "phenotype": "... its strength of recommendation for that
      phenotype; it is never an instruction to take a dose." No allow-list is used.
+     Likewise the `polygenic_scores` docstring sentence "`raw_score` sums weight x dosage
+     (OR/HR in log space)." (allele dosage, not drug dosing) matches `dosage` with no limit
+     word; it is reworded to "`raw_score` sums weight x effect-allele count (OR/HR in log
+     space)." Test 9 keeps its regex (`dos(e|es|ing|age)`); the wording changes, not the
+     regex. These two sentences are the only current failures of test 9.
   3. `GoodBasePrompt` is extended to name `pharmacogenomics`, `clinical_variants` (only
      when asked), `lineage` and `list_vocabulary` as bare tool names, in the style of the
      existing "Where to start" sentence. Measured today: `_GOOD_BASE_PROMPT` is **2,838
      characters** against the 3,000 ceiling (162 headroom); corrections 1 and 2 are
-     roughly length-neutral, so the additions must fit in about 150 characters. If they do
-     not, the implementer does not raise the ceiling silently: it is Open question 1
-     (option B raises it) and is reported back.
+     roughly length-neutral. **D6 (decided): the standing limits are repeated in
+     `GoodBasePrompt`** (dosing, predicted blood group, finer-ancestry wording, assumed
+     reference, "never advise changing a medicine"), about 600 characters, and the
+     `GoodBasePrompt` ceiling is raised from 3,000 to about 3,700 (the implementer sets
+     it to the measured length rounded up). The `INSTRUCTIONS` copy and the
+     `GoodBasePrompt` copy are built from the same source fragments and test 4 asserts
+     each pinned fragment occurs in both, so the two cannot drift. Per-tool text still
+     points at the limits rather than repeating them; only these two full statements
+     exist. Reason: the web chat reaches the model only through `GoodBasePrompt`.
 
 ### 3. Tool docstrings
 
 Goal: the schema alone is enough to call each tool correctly. Because the schema carries
-no parameter descriptions today, the docstring is the only place (Open question 2 covers
-moving them).
+no parameter descriptions today, the docstring is the only place. **D7 (decided):
+parameter documentation stays in the docstrings in this stream**; moving it into
+`Annotated[..., Field(description=...)]` would change the published `inputSchema` (D1), so
+the goal is only partly met and the move is a named follow-up.
 
 Required shape for each of the 11 docstrings, in this order:
 1. First sentence: "Use when ..." (extends the existing rule from 5 tools to all 11).
@@ -360,25 +375,24 @@ parameters the first draft omitted:
 | `genome_summary` | none | no genome -> standard `ErrorOut` |
 | `discover` | `lens` default `highlights`, `min_evidence` 'B', `population` inferred when omitted, `limit` default 8 for highlights else 5, max 25, `offset` 0 | invalid lens / grade / population -> error listing choices; empty lens -> reason in `notes` |
 | `clinical_variants` | `min_stars` 2 (integer 1-4; **out of range, including 0, is a structured error "invalid min_stars ...; choose an integer 1-4 (0-star records are never reported)", not a clamp**, `clinical.py::_validate`), `gene`, `acmg_only` false, `include_sensitive` false, `limit` 10 (1-25) and `offset` >= 0 (**both validated, not clamped, unlike `query_findings`, `polygenic_scores`, `search_literature` and `discover`: an out-of-range `limit` is a structured error "invalid limit ...; choose 1-25" and a negative `offset` is rejected**, `clinical.py::_validate`; the docstring must not copy the clamp wording) | missing catalog -> structured `not_found` with the build command |
-| `pharmacogenomics` | `gene` optional | genes outside the panel appear under `not_callable` with the reason; confirm what an unknown `gene` string returns and state it |
+| `pharmacogenomics` | `gene` optional | genes outside the panel appear under `not_callable` with the reason; an unknown `gene` string raises a `GenoscopeError` "unknown gene ...; supported: ..." (`pgx.py` ~l.1558); a supported gene that cannot be called on this genome returns `genes=[]` with the gene listed under `not_callable` (`pgx.py` ~l.1580); state both |
 | `lineage` | `population` AFR/AMR/EAS/EUR/SAS, case-insensitive, default inferred | invalid code -> `GenoscopeError`; a failed section -> `available: false` plus a `notes` line, never a tool failure |
 | `list_vocabulary` | `kind` 'prs_topics' or 'mesh' (required), `contains`, `limit` 50 (max 200), `offset` | invalid `kind` -> error listing choices |
 
 Where the code does not do what the docstring would naturally promise (for example a
-parameter that is clamped silently, or an unknown `gene` that returns an empty answer
-rather than an error), the docstring states what happens; if that behaviour is the
+parameter that is clamped silently), the docstring states what happens; if that behaviour is the
 problem, it goes to "Follow-ups".
 
 Budget (D2 keeps boilerplate out so this fits):
 - Per tool: <= 1,500 characters whitespace-normalised, `query_findings` <= 1,900 (the
   existing test, unchanged).
 - Total of the 11 normalised descriptions must not exceed the pre-stream total of
-  **14,218**; the implementer measures the final total and a test pins it (ceiling = the
+  **14,200**; the implementer measures the final total and a test pins it (ceiling = the
   measured final figure rounded up to the next 100). The measurement of the whole
   `list_tools` JSON (descriptions plus `inputSchema`) before and after is written into the
   PR.
 - **Resolution if the two hard requirements collide** (rule 4, every parameter with default,
-  range and failure; versus the 14,218 total and the per-tool ceilings). `discover` (1,450
+  range and failure; versus the 14,200 total and the per-tool ceilings). `discover` (1,450
   today, pinned < 1,500 in `test_discover.py` and `test_fun_traits.py`, with about ten
   pinned substrings kept) and `query_findings` (1,885 of 1,900, 13 parameters) have almost
   no room. Order of giving way: (1) prose about internals; (2) for `discover`, the
@@ -386,7 +400,7 @@ Budget (D2 keeps boilerplate out so this fits):
   `query_findings`, SNPedia wiki detail and explanations of `repute` / `population` beyond
   default and values; (3) cost-class words. A parameter's name, default, range and failure
   text is never dropped, and no per-tool or total ceiling is raised silently. If the total
-  still exceeds 14,218 after (1)-(3), the implementer reports the measured figure in the PR
+  still exceeds 14,200 after (1)-(3), the implementer reports the measured figure in the PR
   as a follow-up, and the total-test ceiling is the measured figure rounded up as above.
 - Text goes first to what a caller needs to avoid an error, last to prose about internals
   (for example how `raw_score` is computed, SNPedia wiki details), which may be cut or
@@ -513,7 +527,7 @@ Each test states in its docstring the failure it prevents (existing convention).
      exempt parameters in its failure message so the exemption is visible;
    - the description is within the per-tool budget.
 2. **Total budget:** sum of normalised descriptions <= the pinned ceiling (section 3).
-3. **`INSTRUCTIONS` length:** <= 3,000 (replaces 2,100).
+3. **`INSTRUCTIONS` length:** <= 3,000 (replaces 2,100). **`GoodBasePrompt` length:** <= the measured length after D6 rounded up (about 3,700; replaces 3,000).
 4. **Limits pinned.** Each limit is a normalised (whitespace collapsed), case-insensitive
    substring check in `INSTRUCTIONS`, and each quotation is also checked to occur in its
    named source, so a reworded source breaks the test. Fragment / source pairs:
@@ -525,10 +539,13 @@ Each test states in its docstring the failure it prevents (existing convention).
    | "never use it for transfusion or any medical decision" | every outcome sentence of entry `abo_blood_group` in `mcp_server/traits_panel.json` whose outcome is not `indeterminate` (the four outcomes that predict a group). The two `indeterminate: true` outcomes ("Blood group not predictable", "Blood group B or A, not predictable") and the entry's caveat (~l.1145, "never use it for transfusion, transplant, pregnancy care or any other medical decision") use different wording and are not the source. |
    | "an assumed reference genotype is a likely answer, not a measured one" (**the assumed-reference rule**, D4) | `prompts._GOOD_BASE_PROMPT` ("Honesty rules", first bullet), the standing wording of the old `INSTRUCTIONS` too; the test asserts the fragment occurs in both `app.INSTRUCTIONS` and `prompts._GOOD_BASE_PROMPT` (normalised, so the source's backslash line continuation is irrelevant) |
    | "closest to the 1000 Genomes reference samples" | `finer_ancestry.CLAUSE_PLACED` (starts "this genome is closest to the 1000 Genomes reference samples from ...") |
-   Also asserted in `INSTRUCTIONS` only: "no_coverage", "not read", "no medical advice",
+   **Both copies (D6).** All six fragment rows above, plus "no dosing", are asserted (normalised,
+   case-insensitive substring) in both `app.INSTRUCTIONS` and `prompts._GOOD_BASE_PROMPT`, in
+   addition to being checked against their named source, so the two copies cannot drift.
+   Asserted in `INSTRUCTIONS` only (not in `GoodBasePrompt`): "no_coverage", "not read", "no medical advice",
    "no dosing", `include_sensitive`, `clinical_variants`, `50,000`, `truncated`,
    `response_too_large`, and the three `evidence.basis` prefixes `claim-level:`,
-   `paper-type proxy:`, `score-level:` (each must occur, and "judging by the kind of
+   `paper-type proxy:`, `score-level:` (matched without regard to the trailing colon boundary, see `_has`; each must occur, and "judging by the kind of
    studies cited" must occur within the same sentence (shared `_sentences` splitter below) as `paper-type proxy:`, so the
    proxy wording cannot be attached to the wrong kind). The number 50,000 equals
    `config.max_response_chars()` with the env var unset (monkeypatch the env).
@@ -558,10 +575,9 @@ Each test states in its docstring the failure it prevents (existing convention).
 7. **Examples run:** not a unit test (hermetic). Verification step 2 does it once on a
    real copy; see below.
    **Shared helpers (tests 4, 9, 10).** `_sentences(text)` splits whitespace-normalised
-   text with `re.split(r"(?<=[.!?;])\s+(?=[A-Z`'\"(])", text)` and also at the start of each
-   list bullet (`- `), so a bullet is its own sentence; a prefix such as
+   text in this order: (1) split the raw text on line-start bullets with `re.split(r"(?m)^\s*- ", text)`, so a bullet is its own piece (an inline ` - ` dash, as in the `pharmacogenomics` docstring, is not a bullet and does not split); (2) whitespace-normalise each piece; (3) split each piece with `re.split(r"(?<=[.!?;])\s+(?=[A-Z`'\"(])", piece)`. A prefix such as
    `paper-type proxy:` does not end a sentence. `_has(word, sentence)` is a
-   case-insensitive match with word boundaries (`\b...\b`). Tests 4, 9 and 10 use these two
+   case-insensitive match using lookarounds, `(?<!\w)` + `re.escape(word)` + `(?!\w)`, not `\b...\b`, so the colon-terminated `evidence.basis` prefixes (`claim-level:`, `paper-type proxy:`, `score-level:`) match when followed by a space or quote. Tests 4, 9 and 10 use these two
    helpers for every pattern match, never bare substrings.
 8. Existing tests are kept; the ones whose numbers change (2,100) are edited in place, and
    the one `test_discover.py` assertion named in section 3.1 is edited.
@@ -617,43 +633,15 @@ Each test states in its docstring the failure it prevents (existing convention).
 - Paging parameter names differ (`limit` vs `max_results`); the docs say so rather than
   unify them.
 - Any docstring-versus-behaviour mismatch found in Verification step 2 (for example a
-  silently clamped value, an unknown `gene` for `pharmacogenomics` returning an empty
-  answer rather than an error) is listed here with its tool and call, not fixed.
-- If Open question 2 is answered "schema descriptions", that is a separate, mechanical
-  change to signatures.
+  silently clamped value) is listed here with its tool and call, not fixed.
+- Per-parameter schema descriptions (D7): add `Annotated[T, Field(description=...)]` to
+  every tool parameter once the text has settled, so the schema alone suffices to call
+  each tool; a mechanical change to signatures and the pinned `inputSchema` tests, in a
+  stream allowed to change the schema.
 
 ## Open questions
 
-OPEN QUESTION 1: `GoodBasePrompt` and the new prompts versus D2. D2 says the limits are
-stated once, in `INSTRUCTIONS`. But `prompts.py` documents that `_HOW_TO_TELL` and
-`GoodBasePrompt` repeat the evidence wording and honesty rules "because some clients drop
-INSTRUCTIONS", and the web-chat frontend uses `GoodBasePrompt` as a persona.
-- A (the draft's choice for the new prompts): new prompts carry one pointer line; existing
-  `GoodBasePrompt` keeps its current honesty rules unchanged. Budget stays small; a client
-  that drops `INSTRUCTIONS` gets the limits only from `GoodBasePrompt`, and the new
-  clinical, pharmacy, blood-group and ancestry limits reach it nowhere.
-- B: add the new limits (dosing, blood group, ancestry wording, assumed reference) to
-  `GoodBasePrompt` too (about 600 characters, ceiling raised from 3,000 to about 3,700).
-  Robust to a dropped `INSTRUCTIONS`, but two copies to keep in step; the tests in section 6
-  would pin both.
-
-OPEN QUESTION 2: where parameter documentation lives. The brief wants "the schema alone
-is enough to call each one correctly", and the schema carries no parameter descriptions
-today.
-- A (the draft): keep parameter text in the docstring only. No signature change, D1 holds
-  literally, parameters are covered by the section 6 test; cost: one long string per tool
-  inside the 1,500-character ceiling, which forces cuts.
-- B: add `Annotated[T, Field(description=...)]` to each parameter. Descriptions then sit in
-  `inputSchema` where clients display them, and docstrings can shrink. But it edits every
-  signature and changes the published schema (descriptions appear in `inputSchema`), so it
-  arguably breaches D1 ("no schema change"), and the total `list_tools` size may grow.
-
-OPEN QUESTION 3: the clinical prompt. The brief asks for "a careful look at the clinical
-gate". Should the prompt (a) always ask consent first and proceed only on yes (the draft),
-or (b) be user-invoked, so that picking it from the menu counts as the person asking? (a)
-is safer and repeats a question the person has just answered by choosing the prompt; (b) is
-smoother but means the gate is opened by a menu click, which D2/INSTRUCTIONS ("called only
-when the person asks") arguably allows and a cautious reading does not.
+None open. Former open questions 1-3 are settled by D6 (limits repeated in `GoodBasePrompt`, ceiling about 3,700, both copies pinned to the same fragments), D7 (parameter docs stay in docstrings; schema descriptions are a follow-up) and D8 (the clinical prompt asks before the first call).
 
 Decided without asking (objective): `genome_summary` keeps "Use first when" (test pinned, section 3 rule 1); the `discover` "not medical advice" pin is edited out in favour of D2 (section 3.1); the grade rule is keyed to `evidence.basis` because that is what the merged code does; the `INSTRUCTIONS` test ceiling is raised to 3,000 to
 match the brief; the gates are described as implemented (clinical tool plus
