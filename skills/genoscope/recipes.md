@@ -171,19 +171,23 @@ about ACMG findings?". This recipe is gated; read `SKILL.md` section 5 first.
 
 1. Ask before calling anything, even if the person's message sounds like a request: say
    what a clinically classified finding can and cannot mean (carrier status, a result
-   needing laboratory confirmation, and that most people carry few or none), and wait
-   for a yes.
-2. `clinical_variants()` with its defaults. Read `statement` and `cannot_see` out.
+   needing laboratory confirmation, and that most people carry few or none), say that
+   some of these findings name a condition that cannot be prevented or treated (BRCA1/2
+   and the adult-onset neurodegeneration genes among them), offer genetic counselling,
+   and wait for a yes. This is the only question asked, so it has to carry all of it.
+2. `clinical_variants()` with its defaults, which return findings in every gene. Read
+   `statement` and `cannot_see` out.
 3. Per finding: gene, condition, `interpretation_text` as returned, zygosity, the
    ClinVar stars with `review_status_plain`, and the caveat that matters most. The
    `grade`/`basis` are `claim-level:` from ClinVar's review status, not a paper-type
    proxy. Use `query_variant(rsid=…)` for call quality, or `query_variant(chrom=…,
    pos=…)` when the finding has no rsID, and `search_literature(pmid=…)` for a cited
    paper.
-4. `held_back` names what the two gates withheld and the call that shows each. Offer the
-   `min_stars` call if they want single-submitter records. Mention the sensitive-gene
-   gate only if they ask; then ask a second time before
-   `clinical_variants(include_sensitive=True)`.
+4. `held_back` names what the star bar withheld and the call that shows it. Offer the
+   `min_stars` call if they want single-submitter records. If the person would rather not
+   see the genes named in step 1, use `clinical_variants(include_sensitive=False)` from
+   then on; `held_back.sensitive_genes` then counts what it withheld, on an unfiltered
+   query only.
 5. For anything serious: calm, short sentences, research-grade not a clinical test, and
    an offer of genetic counselling. Never present "nothing found" as reassurance.
 

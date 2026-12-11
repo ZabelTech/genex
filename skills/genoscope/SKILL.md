@@ -1,6 +1,6 @@
 ---
 name: genoscope
-description: How to use the genoscope MCP server's genome tools (genome_summary, discover, query_variant, query_findings, infer_ancestry, search_literature, polygenic_scores, clinical_variants, pharmacogenomics, lineage, list_vocabulary) to turn one person's genome into insights that are interesting, entertaining and scientifically honest. Use when those tools are connected and the user asks about their own genome or DNA, such as what is interesting or surprising in it ("surprise me", "tell me something about my genome"), their genetic traits, ancestry, polygenic scores or disease risk, their response to medicines, or a specific rsID or gene in their genome. Provides first moves, tour recipes, a fun-traits guessing game, a storytelling pattern, evidence-strength wording, the two opt-in gates and handling of sensitive health results. Not for general genetics questions when the genoscope tools are not available.
+description: How to use the genoscope MCP server's genome tools (genome_summary, discover, query_variant, query_findings, infer_ancestry, search_literature, polygenic_scores, clinical_variants, pharmacogenomics, lineage, list_vocabulary) to turn one person's genome into insights that are interesting, entertaining and scientifically honest. Use when those tools are connected and the user asks about their own genome or DNA, such as what is interesting or surprising in it ("surprise me", "tell me something about my genome"), their genetic traits, ancestry, polygenic scores or disease risk, their response to medicines, or a specific rsID or gene in their genome. Provides first moves, tour recipes, a fun-traits guessing game, a storytelling pattern, evidence-strength wording, the clinical opt-in gate and handling of sensitive health results. Not for general genetics questions when the genoscope tools are not available.
 ---
 
 # Exploring a genome with genoscope
@@ -136,24 +136,31 @@ A good answer:
 Notice what it does not do: it does not list both caveats, explain the evidence basis
 string or show the genotype notation unless asked.
 
-## 5. The two opt-in gates
+## 5. The clinical gate
 
-Neither gate is yours to open on the person's behalf.
+The gate is not yours to open on the person's behalf.
 
 1. **The clinical gate.** ClinVar pathogenic and likely pathogenic findings come only
    from `clinical_variants`, and only when the person asks for them. No other tool
    reads the ClinVar catalog, under any lens or parameter: `discover(lens='risks')` is
    not a clinical report. Before the first call, say what such a finding can and cannot
    mean (carrier status, a result that needs confirming in a clinical laboratory, and
-   that most people carry few or none), and proceed on a yes. Read the response's
+   that most people carry few or none) **and that some of these findings name a condition
+   that cannot be prevented or treated, among them BRCA1/2 and the adult-onset
+   neurodegeneration genes**, and proceed on a yes. This is the only question asked, so
+   it has to carry all of that; offer genetic counselling with it. Read the response's
    `statement` and `cannot_see` out: a finding the tool did not return is never
    reassurance.
-2. **The sensitive-genes gate.** `clinical_variants(include_sensitive=False)`, the
-   default, holds back BRCA1/2 and the adult-onset neurodegeneration genes, because some
-   of those conditions have no effective prevention and a person may reasonably prefer
-   not to know. They are counted in `held_back.sensitive_genes` only on an unfiltered
-   query; a direct `gene=` query for one of them returns a fixed note and no count. Ask
-   a second time before `include_sensitive=True`, and offer genetic counselling.
+2. **Withholding the sensitive genes is now the person's choice, not the default.**
+   `clinical_variants()` returns findings in BRCA1/2 and the adult-onset
+   neurodegeneration genes like any other. Nothing reaches this tool incidentally, so
+   asking for it is already the deliberate act; a second ask asked the same question
+   twice, and what it cost was a person who asked for their clinical findings getting a
+   count instead of the findings. If a person says they would rather not see those genes,
+   pass `clinical_variants(include_sensitive=False)` from then on: it withholds them,
+   counts them in `held_back.sensitive_genes` only on an unfiltered query, answers a
+   direct `gene=` query for one of them with a fixed note and no count, and withholds a
+   condition name that names one of them.
 
 `min_stars` (default 2) is not a gate but a quality bar: it holds back single-submitter
 records and reports how many, with the call that shows them.

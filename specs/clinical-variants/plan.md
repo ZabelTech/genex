@@ -556,3 +556,29 @@ Recorded by the implementer. None changes behaviour the spec or decisions requir
     after the sensitive gate. `_as_count` reads a non-integer `dp`/`gq` as unknown.
     Of the two halves, only coercion is observable end to end today, so the
     "survivors only" half has its own test, which counts `CallQuality` constructions.
+
+### D29, the owner opens the gate by default (this change)
+
+**Deviations: none from what D29 asks for.** Three judgement calls it did not settle,
+taken as written rather than silently:
+
+1. **The D25 fixed texts are not reworded.** `SENSITIVE_NOTE`,
+   `SENSITIVE_GENE_QUERY_NOTE`, `FILTERED_SENSITIVE_NOTE`, the zero-findings clause and
+   `_CONDITION_WITHHELD` all call the gated set "genes that carry a second opt-in". That
+   is now true only of a caller who passed `include_sensitive=False` -- which is the only
+   caller who ever sees any of these strings -- so each sentence is still accurate in
+   context, and leaving them byte-identical keeps D25 pinning and the D14 byte-identity
+   proofs meaningful. Flagged to the owner rather than rewritten.
+2. **The "no effective prevention" wording went into the tool docstring, not
+   `INSTRUCTIONS`.** `INSTRUCTIONS` is pinned at 3,000 characters and the sentence did
+   not fit; the docstring had room once "Ask before including sensitive genes" came out.
+   The docstring is also the surface every client gets, which `INSTRUCTIONS` is not.
+3. **`prompts.ASK_BEFORE_SENSITIVE` is removed**, with the test that pinned it. Its only
+   job was the withdrawn second ask. `specs/steering-v2/decisions.md` D8 is amended in
+   place to record that its last sentence is withdrawn; that stream's `spec.md` still
+   describes two gates and is listed there as stale.
+
+`specs/mcp.spec.md` is also corrected in three places (the gate table row, the
+`clinical_variants` paragraph and the `clinical_check` summary): each described a second
+opt-in the server no longer has. No test reads that file, so the correction is for the
+next reader, not for a check.

@@ -451,8 +451,11 @@ class LimitsPinnedTests(unittest.TestCase):
         self.assertIn("50,000", app.INSTRUCTIONS)
 
     def test_the_sensitive_gate_names_the_genes_the_code_holds_back(self):
-        """Why: INSTRUCTIONS promises the second opt-in covers BRCA1/2 and adult-onset
-        neurodegeneration. If the code's list no longer holds them, the promise is false."""
+        """Why: INSTRUCTIONS tells a client that `include_sensitive=False` withholds
+        BRCA1/2 and the adult-onset neurodegeneration genes. Since D29 that is an option
+        a caller takes rather than a default, but the sentence is just as falsifiable: if
+        the code's list no longer holds those genes, the text promises a withholding that
+        does not happen."""
         for gene in ("BRCA1", "BRCA2"):
             self.assertIn(gene, clinical.SENSITIVE_GENES)
         self.assertIn("BRCA1/2", app.INSTRUCTIONS)
@@ -492,18 +495,33 @@ class PromptCoverageTests(unittest.TestCase):
         self.assertNotIn("include_sensitive", first.group(0),
                          "the first call opens the sensitive gate unasked")
 
-    def test_clinical_check_asks_a_second_time_before_the_sensitive_genes(self):
-        """Why: the sensitive-gene gate exists because some people would rather not
-        know. Every `include_sensitive=True` must sit behind its own question, and that
-        question must come after the person has seen the ordinary result."""
+    def test_the_single_ask_carries_what_the_withdrawn_second_ask_used_to(self):
+        """Why: D29. The second gate is gone, so there is no second question and no
+        `include_sensitive=True` to put behind one — the prompt must not offer either,
+        or it tells a model to pass a parameter that is already the default.
+
+        What the withdrawn ask carried is the part that must not vanish with it: with the
+        gate open, this single question is the only place a person is told that a clinical
+        finding may name a condition with no effective prevention or treatment. It must
+        say so, name the genes that is true of, and point at a genetic counsellor, all
+        before the first call (D8's ordering, pinned by the test above)."""
         text = _render("clinical_check")
         first_call = text.index("clinical_variants(")
-        ask2 = text.index(prompts.ASK_BEFORE_SENSITIVE)
-        self.assertGreater(ask2, first_call)
-        hits = [m.start() for m in re.finditer(r"include_sensitive\s*=\s*True", text)]
-        self.assertTrue(hits, "the prompt never offers the second gate")
-        for at in hits:
-            self.assertLess(ask2, at)
+        self.assertNotIn("include_sensitive=True", text)
+        self.assertIsNone(re.search(r"include_sensitive\s*=\s*True", text))
+        ask = text.index(prompts.ASK_BEFORE_CLINICAL)
+        for carried in ("cannot be prevented or treated", "BRCA1/2",
+                        "adult-onset neurodegeneration", "genetic counsellor"):
+            at = text.find(carried)
+            self.assertNotEqual(at, -1, f"the single ask no longer says {carried!r}")
+            self.assertGreater(at, ask, carried)
+            self.assertLess(at, first_call,
+                            f"{carried!r} comes after the first clinical_variants( call")
+        # the gate survives as something a caller may choose, so the prompt still has to
+        # know how to honour "I would rather not see those"
+        self.assertIn("clinical_variants(include_sensitive=False)", text)
+        self.assertGreater(text.index("clinical_variants(include_sensitive=False)"),
+                           first_call)
 
 
 class NoDosingAdviceTests(unittest.TestCase):
