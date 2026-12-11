@@ -508,7 +508,13 @@ Implementation notes:
   `include_clinical` parameter. **No source's text may read as advice about a medicine**
   (D14/D26/D32): an advice verb beside a dose word OR beside a medicine name, or a dose
   quantifier beside a dose word, withholds the item -- it is never reworded -- and the
-  count is stated in a note. Medicine names come from the shipped CPIC bundle's own drug
+  count is stated in a note. **A string that REPORTS rather than instructs is not advice**
+  (D41): one that names a risk, an association, a response or a level and gives the reader
+  no imperative is shown, however many medicines it names, so the SLCO1B1 statin-myopathy
+  association reaches the page; a dose phrase or a clause-opening imperative still
+  withholds. A **single lens also names the rsIDs it withheld** (D42), pointing at
+  `query_findings(rsid=...)`, which applies no such filter; the decks give the count only,
+  because their two SNPedia lenses share candidates. Medicine names come from the shipped CPIC bundle's own drug
   names plus a list of INN stems (`codeine` is in no bundle). The check runs inside each
   source BEFORE it counts and pages (D34), so `total_matches` and the page agree; when it
   removes the last polygenic item from a `polygenic_extremes` page, `base_rate` goes with

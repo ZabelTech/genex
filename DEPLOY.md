@@ -168,13 +168,22 @@ the old file keeps working until it is replaced.
 
 **Two checks that need the real catalogs** (they cannot be run on a machine with no data):
 
-- Run `discover` across all seven lenses against the real `snpedia.db` and `gwas.db`, and
-  grep the response text for the medicine filter's notes and for the serious hold-back
-  count. The filter and the serious-keyword exception list were measured over every trait
-  string reachable offline (4,249 of them), but the real GWAS Catalog and SNPedia trait
-  vocabularies are far larger: a false positive there would silently withhold a real
-  finding ("stroke volume" was one such, now excepted), and a false negative would show a
-  prescribing instruction.
+- **Re-measure the medicine filter against the real `snpedia.db` after every change to
+  it.** This is not a one-off check. The first real-vocabulary run found four withholdings,
+  two of which were plain risk statements a user should see -- `rs4363657` "increased
+  myopathy risk for statin" (the SLCO1B1 association) and `rs16969968` "lower risk for
+  cocaine" -- and that class of error cannot be found offline: the risk-statement idiom
+  lives in the catalog vocabulary, not in a spec or a fixture. D41 separates instruction
+  from description and all four strings are now pinned as tests with their verdicts, but
+  the reporting-idiom list is deliberately only the four idioms D41 names, so a further
+  idiom in the real vocabulary would still over-block. Run `discover` across all seven
+  lenses and read every `advice about a medicine` note and the sites the single-lens note
+  now names: each one should be an instruction, not a report.
+- Run the same seven lenses against the real `gwas.db` and grep for the serious hold-back
+  count. The serious-keyword exception list was measured over every trait string reachable
+  offline (4,627 of them), but the real GWAS Catalog and SNPedia vocabularies are far
+  larger: a false positive there silently withholds a real finding ("stroke volume" was one
+  such, now excepted).
 - Have a clinician read the pharmacogene comparator line for **CYP3A5**. The comparator is
   the modal allele paired with itself, derived from the bundle's own CPIC frequencies; it
   gives the right answer for every shipped gene, but it is not the population-typical
