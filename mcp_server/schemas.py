@@ -331,9 +331,17 @@ class RiskFactor(BaseModel):
     caveats: list[str] = []            # "low_coverage", "no_reference_distribution",
     # "palindromic", or "homref_sensitive" (an extreme percentile that may be a hom-ref-
     # assumption artifact: a reference-allele-dominated score on a genome with no coverage
-    # track, so uncalled sites are assumed hom-ref rather than imputed), or (only when the
+    # track, so uncalled sites are assumed hom-ref rather than imputed), or
+    # "platform_sensitive" (an extreme percentile on a score whose effect allele is the
+    # reference allele at >=95% of sites: effectively an ALT-allele count, sensitive to
+    # calling differences between the user's platform and the low-coverage reference
+    # panel — treat as uncertain; the percentile itself is not altered), or
+    # "reference_distribution_outdated" (prs.db's distributions were built by older
+    # scoring code; the percentile is withheld until they are rebuilt), or (only when the
     # PGS Catalog performance data is built) "no_published_evaluation" /
-    # "not_evaluated_in_population" (the person's superpopulation was never evaluated)
+    # "not_evaluated_in_population" (the person's superpopulation was never evaluated).
+    # Neither "platform_sensitive" nor "reference_distribution_outdated" is in
+    # tools._PRS_KNOWN_CAVEATS, so an insight carrying one grades D (fail closed).
     validation: PrsValidation | None = None   # null when performance data is not built
     # best_per_trait=True only: how many other scores share this score's trait key
     other_scores_for_trait: int | None = None

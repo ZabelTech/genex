@@ -319,6 +319,13 @@ _PRS_MINI = [_spec("PGS030", "Trait Thirty", "EFO_30", 100),
 def _build_prs(path, specs):
     c = sqlite3.connect(path)
     build_prs_models.create_schema(c)
+    # The distributions below stand for ones a current `build_prs_distributions --fill-eaf`
+    # wrote, so stamp prs_meta the way that run does ([[prs-scoring]] "Version gate"). An
+    # unstamped prs.db means "built by older scoring code": the tool then withholds every
+    # percentile with a `reference_distribution_outdated` caveat, which would leave this
+    # world with no scored insight at all rather than the deck these tests are about.
+    c.execute("INSERT OR REPLACE INTO prs_meta VALUES ('distributions_version', ?)",
+              (str(tools._PRS_SCORING_VERSION),))
     for s in specs:
         c.execute("INSERT INTO prs_scores VALUES (?,?,?,?,?,?,?)",
                   (s["id"], s["rep"], s["efo"], "beta", s["total"], "GRCh37", None))

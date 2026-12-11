@@ -62,6 +62,16 @@ compressed max.</p>
 
 <form id="upload-form">
   <input type="file" id="file" accept=".vcf,.vcf.gz,.gz,application/gzip" required>
+  <fieldset id="coverage-fields">
+    <legend>Coverage track (optional)</legend>
+    <input type="file" id="coverage" accept=".bed,.bed.gz,.gz,application/gzip">
+    <p class="muted">A callability BED makes PRS percentiles tell "homozygous reference"
+    from "not sequenced". From your BAM/CRAM:<br>
+    <code>MOSDEPTH_Q0=no_coverage MOSDEPTH_Q1=low_coverage MOSDEPTH_Q2=callable
+    mosdepth -n --quantize 0:1:10: out sample.bam</code>, then upload
+    <code>out.quantized.bed.gz</code>. A depth BED (<code>chrom start end mean_dp</code>)
+    works too.</p>
+  </fieldset>
   <fieldset id="subject-fields">
     <legend>About this genome (optional)</legend>
     <input type="text" id="name" maxlength="100" placeholder="Name">
@@ -262,6 +272,8 @@ form.addEventListener('submit', async (e) => {
 
   const fd = new FormData();
   fd.append('file', fileInput.files[0]);
+  const coverageInput = document.getElementById('coverage');
+  if (coverageInput.files.length) fd.append('coverage', coverageInput.files[0]);
   // Optional subject demographics — only sent when filled in.
   for (const id of ['name', 'sex', 'age']) {
     const v = (document.getElementById(id).value || '').trim();
