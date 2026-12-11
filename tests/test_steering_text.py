@@ -318,6 +318,7 @@ class ToolContractTests(unittest.TestCase):
                     "polygenic_scores.trait (no default)",
                     "query_findings.chrom (no default)",
                     "query_findings.gene (no default)",
+                    "query_findings.genoset (no default)",
                     "query_findings.keyword (no default)",
                     "query_findings.max_magnitude (no default)",
                     "query_findings.min_magnitude (no default)",

@@ -49,6 +49,24 @@ def _norm_rsid(v) -> str | None:
     return f"rs{int(m.group(1))}" if m else None
 
 
+_GENOSET = re.compile(r"gs(\d+)", re.IGNORECASE)
+
+
+def _norm_genoset(v) -> str | None:
+    """The canonical genoset id (`gs123`) for a caller-supplied value, or None when the
+    value is not one.
+
+    D47: STRICT where `_norm_rsid` is deliberately permissive. `_norm_rsid` SEARCHES for
+    trailing digits, so `gs1` becomes `rs1` — a confident answer about an unrelated
+    variant, which is the silent wrongness D45 exists to prevent and the reason the
+    genoset parameter cannot be routed through it. So the whole value must be `gs` and
+    digits: no prefixless digits (a pasted rsID's digits would resolve to a real but
+    unrelated genoset), no `rs`, nothing embedded in other text. Case is free, because
+    the catalog writes the id `gs123` and its page title `Gs123`."""
+    m = _GENOSET.fullmatch(str(v or "").strip())
+    return f"gs{int(m.group(1))}" if m else None
+
+
 def _norm_chrom(c) -> str:
     """Canonical chromosome key — drop a leading 'chr'. The genome stores 'chr1'
     but PGS/1000G-derived tables (prs_models) store '1'; normalize both sides so a
@@ -465,40 +483,56 @@ async def query_findings(rsid: str | None = None, gene: str | None = None,
                          order_by: str = "magnitude_desc",
                          clump: bool = False,
                          include_retracted: bool = False,
-                         population: str | None = None) -> FindingsOut | ErrorOut:
-    """Use when you want the person's annotated genotypes for a given rsID, gene,
-    chromosome or keyword. For open-ended "what is interesting" requests use
-    `discover`: this tool sorts by SNPedia magnitude, a wiki editor's subjective score.
+                         population: str | None = None,
+                         genoset: str | None = None) -> FindingsOut | ErrorOut:
+    """Use when you want the person's annotated genotypes for an rsID, gene, chromosome,
+    genoset or keyword. For open-ended "what is interesting" use `discover`: this sorts
+    by SNPedia magnitude, a wiki editor's subjective score.
     About 6s, the slowest drill-down.
-    Returns `Finding` objects by `type`: "snpedia" (an annotated genotype carried:
-    id=rsID, magnitude, repute, cited `pmids`, `call` with dp/gq/filter and
-    `low_confidence`); "genoset" (a SNPedia rule over several genotypes that fires;
-    only without an rsid/gene/chrom filter); and, only with `keyword`, "pmid" (a paper
-    a carried variant cites that matches: id=PMID, `variant_id`, `evidence_tier` 1-4,
-    `evidence_label`). `content` is plain text, `total_matches` the full count, and
-    results carry `next`.
-    Parameters, default none unless said: `rsid` (one variant; a bare rsID query is a
-    by-id fetch, exempt from the response cap); `gene` (dbSNP symbol); `chrom`;
-    `min_magnitude`/`max_magnitude`; `repute` ('Good' or 'Bad'); `keyword`, a string or
-    a list (items OR'd, words within an item AND'd), which snpedia and genoset findings
-    must match too; `population` EUR/EAS/AFR/SAS/AMR from `infer_ancestry`, adding
-    `population_geno_freq`, a `rarity_phrase` to quote as given and a `frequency_flag`;
-    `limit` 25, clamped 1-100, with `offset` 0; `order_by` 'magnitude_desc' (default),
-    'magnitude_asc', 'gene' or 'chrom_pos'; `clump` false (true keeps one lead per
-    clump); `include_retracted` false, `retracted_excluded` counting those dropped.
-    Keyword search uses formal MeSH vocabulary (`genome://mesh`): retry a lay term with
-    the clinical name. Limits, clumping included, are in the server instructions.
-    Failures: invalid `order_by` -> error listing the choices; `keyword` matching
-    nothing -> no findings plus a `suggestion`; an unknown `repute` matches nothing and
-    an unknown `population` adds no frequency fields, neither rejected."""
+    Returns `Finding`s by `type`: "snpedia" (an annotated genotype carried: id=rsID,
+    magnitude, repute, cited `pmids`, `call` with dp/gq/filter, `low_confidence`);
+    "genoset" (a SNPedia rule over several genotypes that fires; only without
+    rsid/gene/chrom); and, with `keyword`, "pmid" (a matching paper a carried
+    variant cites: id=PMID, `variant_id`, `evidence_tier` 1-4, `evidence_label`).
+    `content` is plain text, `total_matches` the full count; results carry `next`.
+    Parameters, default none unless said: `rsid` (one variant; a bare rsID query is
+    by-id, exempt from the cap); `gene` (dbSNP symbol); `chrom`; `genoset` ('gs12', that
+    rule alone, by-id); `min_magnitude`/`max_magnitude`; `repute` ('Good' or 'Bad');
+    `keyword`, a string or a list (items OR'd, words within an item AND'd), which
+    snpedia and genoset findings must match too; `population` EUR/EAS/AFR/SAS/AMR from
+    `infer_ancestry`, adding `population_geno_freq`, a `rarity_phrase` to quote as given
+    and `frequency_flag`; `limit` 25, clamped 1-100, with `offset` 0; `order_by`
+    'magnitude_desc' (default), 'magnitude_asc', 'gene', 'chrom_pos'; `clump` false
+    (true keeps one lead per clump); `include_retracted` false, `retracted_excluded`
+    counts those dropped.
+    Keyword terms are MeSH (`genome://mesh`); retry a lay term with the clinical name.
+    Limits, clumping included, are in the server instructions.
+    Failures: invalid `order_by` -> the choices; a bad, unknown or site-filtered
+    `genoset` -> error; `keyword` matching nothing -> no findings plus a `suggestion`; an
+    unknown `repute` matches nothing and an unknown `population` adds no frequency
+    fields, neither rejected."""
     if order_by not in _ORDER:
         raise GenoscopeError(f"invalid order_by; choose one of {list(_ORDER)}")
+    gs = None
+    if genoset is not None:
+        # D47. Strict, and refused rather than reinterpreted beside a site filter: both
+        # halves exist so this parameter can never become the silently-wrong call D45
+        # describes (`rsid='gs1'` answering about rs1).
+        gs = _norm_genoset(genoset)
+        if gs is None:
+            raise GenoscopeError(f"invalid genoset {genoset!r}; a genoset id is 'gs' "
+                                 "and digits", suggestion="e.g. genoset='gs123'")
+        if rsid or gene or chrom:
+            raise GenoscopeError(
+                "genoset cannot be combined with rsid, gene or chrom: a genoset is a "
+                "rule over several variants, so a single-site filter selects nothing",
+                suggestion=f"query_findings(genoset={gs!r})")
     limit = max(1, min(int(limit), 100))
     offset = max(0, int(offset))
     out = await asyncio.to_thread(
         _query_findings, rsid, gene, chrom, min_magnitude, max_magnitude,
         repute, keyword, limit, offset, order_by, clump, include_retracted,
-        population)
+        population, gs)
     if _terms(keyword) and out.total_matches == 0:
         out.suggestion = _reformulate_suggestion(keyword)
     return out
@@ -924,17 +958,37 @@ def _gs_fires(gs, alleles, orient, gcrit, cache, stack) -> bool:
     return res
 
 
-def _genoset_findings(min_mag, max_mag, repute, keyword) -> list:
+def _genoset_findings(min_mag, max_mag, repute, keyword, genoset=None) -> list:
     """type='genoset' Findings for SNPedia genosets that FIRE against the genome —
     boolean rules (`genoset_attrs.criteria`) over the user's genotypes, looked up by
     rsID. Filtered by magnitude/repute and (by summary) keyword. [] when genoset_attrs
-    isn't built. Content + cited PMIDs are attached later, for the paged set only."""
+    isn't built. Content + cited PMIDs are attached later, for the paged set only.
+
+    D47: `genoset` (an already-canonical `gs123`) evaluates that ONE rule instead of all
+    of them, and an id the catalog does not carry is a loud `NotFound` rather than an
+    empty page — an explicit by-id fetch that answers "nothing" for a typo is the kind of
+    silence Rule 11 forbids. A rule that is in the catalog and does not fire still
+    returns []: the rule exists, it simply is not true of this genome. The criteria map
+    is NOT pruned to the one id, because a genoset's criteria may reference other
+    genosets and pruning would make a nested rule silently false."""
     with closing(config.connect_ro("snpedia")) as sn:
         if not _has_table(sn, "genoset_attrs"):
+            if genoset:
+                raise NotFound("genoset table not built", entity="genoset_attrs",
+                               suggestion="run build_snpedia.py")
             return []
         rows = sn.execute("SELECT genoset,magnitude,repute,summary,criteria "
                           "FROM genoset_attrs").fetchall()
         gcrit = {r["genoset"]: r["criteria"] for r in rows if r["criteria"]}
+        if genoset and genoset not in gcrit:
+            known = any(r["genoset"] == genoset for r in rows)
+            raise NotFound(
+                f"genoset {genoset} has no criteria in this SNPedia catalog, so it "
+                "cannot be evaluated" if known else
+                f"genoset {genoset} is not in this SNPedia catalog",
+                entity="genoset",
+                suggestion="query_findings() lists the genosets that fire for this "
+                           "genome, each with its id")
         if not gcrit:
             return []
         attrs = {r["genoset"]: r for r in rows}
@@ -955,10 +1009,12 @@ def _genoset_findings(min_mag, max_mag, repute, keyword) -> list:
                     if al and len(al) == 2:
                         alleles[v["rsid"]] = al
     except GenoscopeError:
+        if genoset:
+            raise      # D47: a by-id fetch must not read "no genome" as "it did not fire"
         return []
     terms = _terms(keyword)
     cache, out = {}, []
-    for gs in gcrit:
+    for gs in ([genoset] if genoset else gcrit):
         if not _gs_fires(gs, alleles, orient, gcrit, cache, set()):
             continue
         a = attrs[gs]
@@ -1222,11 +1278,18 @@ def _carried_genotypes(rsid, gene, chrom, min_mag, max_mag, repute):
 
 def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
                     limit, offset, order_by, clump=False,
-                    include_retracted=False, population=None) -> FindingsOut:
-    pairs, blocks, n_candidates = _carried_genotypes(
-        rsid, gene, chrom, min_mag, max_mag, repute)
-    if not n_candidates:
-        return FindingsOut(total_matches=0, findings=[], clumped=clump)
+                    include_retracted=False, population=None,
+                    genoset=None) -> FindingsOut:
+    if genoset:
+        # D47: a by-id genoset fetch. The snpedia and pmid legs are about carried
+        # genotypes at a site, which this query is not asking for, so they are skipped
+        # rather than filtered to nothing; the genoset leg below does the work.
+        pairs, blocks = [], {}
+    else:
+        pairs, blocks, n_candidates = _carried_genotypes(
+            rsid, gene, chrom, min_mag, max_mag, repute)
+        if not n_candidates:
+            return FindingsOut(total_matches=0, findings=[], clumped=clump)
     carried = []  # every type='snpedia' finding under the filters, with its call quality
     for f, row in pairs:
         keys = row.keys()
@@ -1236,15 +1299,19 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
         f.call = CallQuality(dp=dp, gq=gq, filter=filt,
                              low_confidence=_low_confidence(dp, gq, filt))
         carried.append(f)
+    # A genoset query carries no genotypes to split, so the keyword legs (the snpedia
+    # page index and the cited abstracts) have nothing to read; `keyword` still filters
+    # the genoset's own summary, inside `_genoset_findings`.
+    kw_terms = bool(_terms(keyword)) and not genoset
     kw_snpedia = None
-    if _terms(keyword):
+    if kw_terms:
         with closing(config.connect_ro("snpedia")) as sn:
             kw_snpedia = _snpedia_keyword_rsids(sn, keyword)
 
     # Keyword splits the result: snpedia findings whose own annotation matches, PLUS
     # pmid findings for cited papers whose abstract/title matches (both returned).
     retracted_excluded = 0
-    if _terms(keyword):
+    if kw_terms:
         results = [f for f in carried if f.id in kw_snpedia]
         pmid_findings, retracted_excluded = _pmid_findings(
             carried, keyword, include_retracted)
@@ -1254,9 +1321,10 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
 
     # Genosets: SNPedia boolean rules over multiple genotypes that fire as their own
     # type='genoset' findings. They span several variants, so they're included only
-    # for whole-genome queries (no single-variant rsid/gene/chrom filter).
-    if not (rsid or gene or chrom):
-        results = results + _genoset_findings(min_mag, max_mag, repute, keyword)
+    # for whole-genome queries (no single-variant rsid/gene/chrom filter) — or, with
+    # `genoset`, as the one rule the caller named (D47).
+    if genoset or not (rsid or gene or chrom):
+        results = results + _genoset_findings(min_mag, max_mag, repute, keyword, genoset)
 
     snp = [f for f in results if f.type == "snpedia"]
     _assign_clumps(snp, blocks)  # clumping is a SNPedia odds-ratio concept (pmid: n/a)
@@ -1275,12 +1343,14 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
     out = FindingsOut(total_matches=total, findings=returned, clumped=clump,
                       retracted_excluded=retracted_excluded,
                       next=_findings_next(returned, rsid, gene, chrom, keyword,
-                                          population))
+                                          population, genoset))
     # A bare rsID query is an exact by-id fetch (the by-id retrieval Finding.by_id_hint
     # names): the caller asked for that one variant's findings in full, so it's the
     # uncapped escape hatch — never trimmed by the response-size cap, even when a
-    # single finding's wikitext overflows the budget.
-    if rsid and not _terms(keyword):
+    # single finding's wikitext overflows the budget. A `genoset` query is the same kind
+    # of fetch over a genoset page, and D43's withheld pointer leads here, so the source
+    # text it promises must arrive whole rather than shed (D47).
+    if (rsid or genoset) and not _terms(keyword):
         out._cap_exempt = True
     return out
 
@@ -2012,7 +2082,8 @@ def _variant_next(rsid) -> list[str]:
     return []
 
 
-def _findings_next(returned, rsid, gene, chrom, keyword, population) -> list[str]:
+def _findings_next(returned, rsid, gene, chrom, keyword, population,
+                   genoset=None) -> list[str]:
     """First-item-only rules, so the strings are stable when the response cap sheds
     trailing findings. An empty page gives []."""
     if not returned:
@@ -2025,7 +2096,10 @@ def _findings_next(returned, rsid, gene, chrom, keyword, population) -> list[str
         p = next((str(p) for p in first.pmids if str(p) in present), None)
         if p:
             nxt.append(f"search_literature(pmid={p!r})")
-    if not (rsid or gene or chrom or _terms(keyword)) and _has_genotype_attrs():
+    # `discover()` is offered to a whole-genome query only, and a `genoset` query is as
+    # narrow as a by-rsID one (D47).
+    if (not (rsid or gene or chrom or genoset or _terms(keyword))
+            and _has_genotype_attrs()):
         nxt.append("discover()")
     return nxt[:3]
 
@@ -2972,7 +3046,7 @@ _DOSE_QUANTIFIERS = ("high", "low", "small", "larg", "great", "less", "lesser", 
 # metabolism" as drugs. `terol` (salbuterol, salmeterol) is absent for the same reason:
 # `cholesterol` ends in it, and hiding every cholesterol finding to catch an inhaler is
 # the wrong trade. Measured over every trait, panel, bundle, spec and fixture string
-# reachable offline (4,627 of them), plus 125 adversarial biochemistry words, these stems
+# reachable offline (4,750 of them), plus 125 adversarial biochemistry words, these stems
 # match 41 words: the 28 bundle drug names that appear in the corpus, eight further genuine
 # medicines the bundle does not cover (atenolol, codeine, oxycodone, lidocaine,
 # benzocaine, procaine, bupivacaine, diazepam) and five bare morphemes quoted in the spec
@@ -2994,7 +3068,7 @@ _MEDICINE_STEMS = ("statin", "prazole", "sartan", "pril", "olol", "mycin", "cill
 # "avoid alcohol" and "stop smoking", which this filter deliberately passes.
 _NOT_MEDICINES = frozenset({"cocaine"})
 # A stem match shorter than this is not a drug name: `April` ends in the `pril` stem.
-# Six, not seven: over the 4,627 offline strings the two differ only by the bare class
+# Six, not seven: over the 4,750 offline strings the two differ only by the bare class
 # nouns `statin` and `azepam`, which six catches and seven misses, and both are correct.
 _MEDICINE_MIN_LEN = 6
 _ADVICE_VERB = f"(?:{'|'.join(_ADVICE_VERBS)})\\w*"
@@ -3026,17 +3100,24 @@ _MEDICINE_ADVICE_RE = re.compile(          # clauses 1 and 3
 _DESCRIPTIVE_RE = re.compile(r"\b(?:risks?|associat\w*|response to|levels? of)\b",
                              re.IGNORECASE)
 # An instruction aimed at the reader overrides the reporting idiom ("Avoid codeine;
-# increased risk of respiratory depression" is still advice). Two forms count:
-#   (a) a clause-opening IMPERATIVE — the bare verb form, which is what an English
-#       imperative is. "Increased", "reduction" and "lowering" are inflected and so are
-#       not imperatives, which is exactly how "increased myopathy risk" is told apart
-#       from "Reduce the dose". The negative lookahead keeps "lower risk for cocaine"
-#       out: a verb whose object is a reporting word is not an instruction either.
-#   (b) a DOSE WORD inside the matched phrase — D41: "a dose phrase that tells the reader
-#       what dose to use still withholds". This is the deliberately conservative half:
-#       "higher doses are associated with myopathy" is withheld even though it reports,
-#       because every costly false positive measured so far named no dose at all, and a
-#       sentence about what dose to take is the thing D14 exists to stop.
+# increased risk of respiratory depression" is still advice). One form counts: a
+# clause-opening IMPERATIVE — the bare verb form, which is what an English imperative is.
+# "Increased", "reduction" and "lowering" are inflected and so are not imperatives, which
+# is exactly how "increased myopathy risk" is told apart from "Reduce the dose". The
+# negative lookahead keeps "lower risk for cocaine" out: a verb whose object is a
+# reporting word is not an instruction either.
+#
+# D46 (owner) WITHDREW the second form, a dose word inside the matched phrase. Naming a
+# dose does not by itself make a sentence advice: "higher doses are associated with
+# increased myopathy risk" is a fact about a published association, and withholding it was
+# the conservative half D41 flagged for exactly this revisit. The withdrawal changes none
+# of the four measured verdicts (they are re-asserted in a test): "reduction in warfarin"
+# and "Lower doses" carry no reporting idiom at all, so the first clause of
+# `_reports_rather_than_instructs` already withholds them. What it DOES cost is measured
+# and recorded rather than patched around: an instruction that also reports and does not
+# open a clause in the bare verb form ("Patients at risk should take a lower dose") is now
+# shown. That limit is pinned by name in a test and tabled in the spec; the owner decides
+# whether the real catalog words anything that way.
 _IMPERATIVE_VERBS = ("avoid", "stop", "start", "take", "use", "reduce", "lower", "raise",
                      "increase", "decrease", "halve", "double", "switch", "discontinue",
                      "withhold", "omit", "adjust", "change", "titrate", "substitute",
@@ -3046,7 +3127,6 @@ _IMPERATIVE_RE = re.compile(
     r"(?:^|[.;:!?])\W*(?:do\s+not\s+|don'?t\s+|never\s+|always\s+)?"
     rf"(?:{'|'.join(_IMPERATIVE_VERBS)})\b"
     r"(?!\W+(?:risks?|associat\w*|response|levels?)\b)", re.IGNORECASE)
-_DOSE_WORD_RE = re.compile(rf"\b{_DOSE_WORD}\b", re.IGNORECASE)
 _MEDICINE_NAMES_CACHE = None    # frozenset of lowercase names; tests reset to None
 
 
@@ -3098,21 +3178,23 @@ def _medicine_advice_text(*texts):
     return None
 
 
-def _reports_rather_than_instructs(text, phrase) -> bool:
+def _reports_rather_than_instructs(text) -> bool:
     """D41. True when `text` REPORTS a risk, an association, a response or a level and
     gives the reader no instruction, so the match is a description and not advice. See the
-    comment on `_DESCRIPTIVE_RE` for the four measured cases this exists for."""
+    comment on `_DESCRIPTIVE_RE` for the four measured cases this exists for.
+
+    D46 (owner): naming a dose is no longer a veto, so a report that names one is shown.
+    The matched phrase was the only thing the withdrawn clause read, so it is no longer an
+    argument: the verdict now depends on the whole string and nothing else."""
     if not _DESCRIPTIVE_RE.search(text):
         return False                # nothing marks this as a report
-    if _DOSE_WORD_RE.search(phrase):
-        return False                # a dose phrase instructs, however it is framed
     return not _IMPERATIVE_RE.search(text)
 
 
 def _medicine_advice_phrase(text):
     """The matched phrase when `text` reads as advice about a medicine, else None. Clause 2
     is built per call because the medicine list is read from the bundle at run time; the
-    reporting test (D41) is applied last, to whatever the clauses matched."""
+    reporting test (D41/D46) is applied last, once some clause has matched."""
     if not text:
         return None
     m = _MEDICINE_ADVICE_RE.search(text)          # clauses 1 and 3
@@ -3127,7 +3209,7 @@ def _medicine_advice_phrase(text):
         if m is None:
             return None
     phrase = m.group(0)
-    return None if _reports_rather_than_instructs(text, phrase) else phrase
+    return None if _reports_rather_than_instructs(text) else phrase
 
 
 _ACMG_GENES_CACHE = None        # ((path, mtime), frozenset of symbols); tests reset to None
@@ -5505,17 +5587,23 @@ def _withheld_next(ids, lens) -> list[str]:
     The call has to suit the id, because `next` entries are copied and run: a polygenic
     score is reached through `polygenic_scores`, and `query_findings(rsid=...)` would be
     worse than nothing for one -- `_norm_rsid` reads the trailing digits of a score id and
-    would silently query an unrelated rsID. A genoset id (`gs...`) has no id-addressed
-    route at all for the same reason, so it yields NO entry and the note points at the
-    whole-genome query instead; inventing a parameter for it is not this decision's
-    business. Ids are taken in the note's order, so `next` names the note's first site."""
+    would silently query an unrelated rsID. A genoset is reached through
+    `query_findings(genoset=...)`, the parameter D47 added for exactly this: `rsid='gs1'`
+    would have answered about rs1. A gene (the pharmacogenomics source) is not a site and
+    still yields no entry. Ids are taken in the note's order, so `next` names the note's
+    first site -- the first one with a route, which since D47 is the first one named
+    unless it is a gene."""
     distinct = sorted(set(ids))
     if not distinct:
         return []
     if lens == "polygenic_extremes":
         return [f"polygenic_scores(score_id={distinct[0]!r})"]
-    site = next((i for i in distinct if _FUN_RSID.fullmatch(i)), None)
-    return [f"query_findings(rsid={site!r})"] if site else []
+    for i in distinct:
+        if _FUN_RSID.fullmatch(i):
+            return [f"query_findings(rsid={i!r})"]
+        if _norm_genoset(i):                                         # D47
+            return [f"query_findings(genoset={i!r})"]
+    return []
 
 
 def _medicine_withheld_ids_note(ids, pointer=None) -> str:
@@ -5526,8 +5614,8 @@ def _medicine_withheld_ids_note(ids, pointer=None) -> str:
     the tool this note names applies no filter of this kind.
 
     D43: `pointer` is the same string `next` carries, so the prose and `next` can never
-    name different calls. With no pointer (a withheld genoset, which has no id-addressed
-    route) the note names the whole-genome query, which does reach it."""
+    name different calls. With no pointer (a withheld pharmacogene, whose id is a gene
+    symbol and not a site) the note names the whole-genome query, which does reach it."""
     # DISTINCT: two lenses can withhold the same candidate, and an id listed twice reads
     # as two findings at two sites.
     distinct = sorted(set(ids))

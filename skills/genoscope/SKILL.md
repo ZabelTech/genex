@@ -37,7 +37,8 @@ request matches one of them.
   and `population_source`.
 - **The drill-down tools** for specifics: `query_variant` (the raw call at an rsID or
   position), `query_findings` (SNPedia findings, filterable by `rsid`, `gene`, `chrom`,
-  `keyword`, magnitude, `repute`, `population`), `infer_ancestry`, `search_literature`
+  `keyword`, magnitude, `repute`, `population`, or one genoset by `genoset`),
+  `infer_ancestry`, `search_literature`
   (the local paper collection, or one paper by `pmid`), `polygenic_scores` (by
   `trait`, `score_id` or `topics`), `pharmacogenomics` (medicines), `lineage` (deep
   ancestry), `clinical_variants` (gated; section 5).

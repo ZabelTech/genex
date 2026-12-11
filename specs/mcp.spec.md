@@ -341,7 +341,7 @@ caching/throttle/`httpx` scaffolding is still built so they drop in later.
 | `genome_summary` | `tools.py` | `result.sqlite` × `snpedia.db` × `pubmed.sqlite` × `prs.db`; stored stats in `meta` | ms from stored stats, **20.7 s** on a live scan | the opening overview, and `next` calls to make | no |
 | `discover` | `tools.py` | `result.sqlite` × `snpedia.db` × `pubmed.sqlite` × `prs.db` × `gwas.db` × `pgx_panel.json` (**never** `clinvar.db`) | **1.2–3.7 s**, by lens | "what is interesting about my genome", through seven lenses | no |
 | `query_variant` | `tools.py` | `result.sqlite` (+ `variant_freq`, `callable_regions`) | **0.00 s** | the raw call at one rsID or position | no |
-| `query_findings` | `tools.py` | `result.sqlite` × `snpedia.db` × `pubmed.sqlite` | **6.17 s** | annotated genotypes by rsID, gene, chrom or keyword; the by-id SNPedia page | no |
+| `query_findings` | `tools.py` | `result.sqlite` × `snpedia.db` × `pubmed.sqlite` | **6.17 s** | annotated genotypes by rsID, gene, chrom or keyword; one genoset by id; the by-id SNPedia page | no |
 | `infer_ancestry` | `tools.py` | `result.sqlite` × `snpedia.db` (HapMap frequencies) | **1.13 s** | the superpopulation hint other tools take as `population=` | no |
 | `search_literature` | `tools.py` | `data/pubmed.sqlite` (+ full-text manifest) | **0.74 s** | one paper by PMID, or the local full-text search | no |
 | `polygenic_scores` | `tools.py` | `result.sqlite` × `data/prs.db` (+ `prs_performance.db`) | **0.80 s** | published PGS Catalog scores for a trait, score or topic | no |
@@ -405,7 +405,7 @@ Response cap: `config.max_response_chars()` = `$GENOSCOPE_MAX_RESPONSE_CHARS`, d
 |---|---|---|
 | `truncated: true` + `truncation` naming the resume `offset` | a `Capped` list response is over budget, so trailing items are shed | `query_variant`, `query_findings`, `search_literature`, `polygenic_scores`, `discover`, `clinical_variants`, `list_vocabulary`; `pharmacogenomics` sheds genes and names the `pharmacogenomics(gene=…)` calls instead of an offset; `lineage` drops archaic items with a note (`LIST_FIELD` is None, so the base shed is a no-op) |
 | `error_type="response_too_large"` | even one item will not fit inline | any `Capped` tool; `lineage` when no archaic item is left to drop |
-| cap-exempt, returned whole | an exact by-id fetch the caller asked for | `search_literature(pmid=…)`, and `query_findings(rsid=…)` with no `keyword` |
+| cap-exempt, returned whole | an exact by-id fetch the caller asked for | `search_literature(pmid=…)`, and `query_findings(rsid=…)` or `query_findings(genoset=…)` with no `keyword` |
 | never truncated | not a `Capped` list response | `genome_summary`, `infer_ancestry` |
 
 Standing limits, with the constant each quotation comes from. `tests/test_steering_text.py`
@@ -492,6 +492,30 @@ Implementation notes:
     that's a SNPedia effect-size concept). Anchored to the citing variant via
     **`variant_id`** (the highest-magnitude one). `pmids` (this paper's own reference
     list) is **deferred** until reference extraction (a follow-up) — null for now.
+  - **`type="genoset"`** — a SNPedia boolean rule (`genoset_attrs.criteria`) over several
+    of the person's genotypes that **fires**. `id`=`gs<digits>`, `content`=the genoset
+    page as plain text, `pmids`=the page's citations. Because it spans several variants it
+    appears in a **whole-genome** query (no `rsid`/`gene`/`chrom`) — or on its own, named
+    by **`genoset`** (D47).
+
+    **`genoset='gs123'`** is a **by-id fetch** of that one rule: the snpedia and pmid legs
+    are skipped (they are about carried genotypes at a site, which this query is not
+    asking for), and it is **cap-exempt** like a bare `rsid` fetch, because D43's withheld
+    pointer leads here and the source text it promises must arrive whole. The parameter is
+    **strict where `_norm_rsid` is permissive**, which is the whole reason it exists:
+    `_norm_rsid('gs1')` is `rs1`, so a genoset routed through `rsid=` would return a
+    confident answer about an unrelated variant (D45). So the value must be `gs` and
+    digits entire — case-free, leading zeros dropped — and **bare digits are refused**
+    too, since a pasted rsID's digits would otherwise resolve to a real but unrelated
+    genoset. `magnitude`/`repute`/`keyword` still filter the named genoset (they describe
+    the rule itself); `rsid`/`gene`/`chrom` are **refused beside it** rather than one of
+    them silently dropped, because a single-site filter and a multi-variant rule cannot
+    both be honoured. Failures, each a structured error (`-> FindingsOut | ErrorOut`): a
+    malformed id or a site filter beside it → `error`; an id the catalog does not carry,
+    or carries with no criteria → `not_found` naming which; a missing `genoset_attrs`
+    table → `not_found` (the treatment `gene` gets when `gene_lookup` is absent). A
+    genoset that **is** in the catalog and does not fire is an empty result, not an error:
+    the rule exists and simply is not true of this genome.
 
   Without `keyword`, only snpedia findings are returned. **With `keyword` you get
   both** — snpedia findings whose own annotation (summary or page) matches, **plus**
@@ -596,11 +620,16 @@ Implementation notes:
   count is stated in a note. **A string that REPORTS rather than instructs is not advice**
   (D41): one that names a risk, an association, a response or a level and gives the reader
   no imperative is shown, however many medicines it names, so the SLCO1B1 statin-myopathy
-  association reaches the page; a dose phrase or a clause-opening imperative still
-  withholds. A **single lens also names the rsIDs it withheld** (D42) and **carries the call that
+  association reaches the page; a clause-opening imperative still withholds. **Naming a
+  dose is no longer a veto** (D46): "higher doses are associated with increased myopathy
+  risk" is a published association and is shown, while "reduction in warfarin" and "Lower
+  doses", which report nothing, are still withheld. A **single lens also names the rsIDs it
+  withheld** (D42) and **carries the call that
   reaches the first of them in `next`** (D43) -- `query_findings(rsid=...)`, which applies
-  no such filter, or `polygenic_scores(score_id=...)` for a withheld score, since
-  `query_findings` would silently read a score id's trailing digits as a different rsID.
+  no such filter, `polygenic_scores(score_id=...)` for a withheld score, since
+  `query_findings` would silently read a score id's trailing digits as a different rsID,
+  or `query_findings(genoset=...)` for a withheld genoset (D47, which closed D44's gap);
+  only a gene symbol still has no pointer.
   That is the only page-level `next` entry a lens may carry (D40, as amended). The decks
   give the count only, with no ids in their notes or `next`, because their two SNPedia
   lenses share candidates. Medicine names come from the shipped CPIC bundle's own drug

@@ -51,13 +51,17 @@ release, which is why they are listed rather than assumed.
 1. **Re-measure the medicine filter against the real `snpedia.db`**, after any
    change to it. Expected: `rs1057910` ("reduction in warfarin") and
    `rs2279343` ("Lower doses") withheld; `rs4363657` ("increased myopathy risk
-   for statin") and `rs16969968` ("lower risk for cocaine") **shown**. The
-   reporting-idiom list holds only four idioms, so a fifth in the real
-   vocabulary would over-block again and only this run can tell you.
-2. **Follow the withheld pointer once**: a withholding lens should offer
-   `query_findings(rsid='rs1057910')`; run it and check the finding comes back.
+   for statin") and `rs16969968` ("lower risk for cocaine") **shown** — all four
+   still hold after D46 withdrew the dose veto. The reporting-idiom list holds
+   only four idioms, so a fifth in the real vocabulary would over-block again,
+   and D46's cost (an instruction that also reports is now shown) can only be
+   measured here; both are detailed in the release notes below.
+2. **Follow the withheld pointer once**, for each id kind a real run produces: a
+   withholding lens should offer `query_findings(rsid='rs1057910')`, and for a
+   withheld genoset `query_findings(genoset='gs...')` (D47); run it and check the
+   finding comes back.
 3. **The serious-condition keyword check against the real `gwas.db`** — 143
-   matches over the 4,627 strings available offline, all correct there.
+   matches over the 4,750 strings available offline, all correct there.
 4. **`clinical_variants` grades against the real ClinVar**, including that a
    condition naming a gated gene is withheld while its finding is kept.
 5. **A clinician's eye on the CYP3A5 line.** Its comparator is the modal allele
@@ -234,17 +238,31 @@ the old file keeps working until it is replaced.
   idiom in the real vocabulary would still over-block. Run `discover` across all seven
   lenses and read every `advice about a medicine` note and the sites the single-lens note
   now names: each one should be an instruction, not a report.
+- **D46 (owner) withdrew the dose veto, so this run has a second thing to look for.** A
+  sentence that reports a risk, an association, a response or a level is now shown even
+  when it names a dose ("higher doses are associated with increased myopathy risk" is a
+  published association). The four measured verdicts are unchanged and tested. What the
+  withdrawal costs is measured and recorded rather than patched around: an instruction
+  that ALSO reports and does not open a clause in the bare verb form is now shown --
+  "Patients at risk should take a lower dose", "The dose should be reduced in carriers at
+  risk of toxicity", "Half the usual dose is recommended for patients at risk of
+  bleeding", "Carriers need a lower warfarin dose; risk of bleeding". None of those forms
+  exists offline, so **grep the real catalog for them** (dose words near `should`,
+  `recommended`, `requires`, `need`) and report what you find: if the vocabulary words
+  prescribing advice that way, the owner has a rule to decide on. An instruction in the
+  bare verb form ("Reduce the warfarin dose", "Lower doses") is still withheld.
 - **Follow the withheld pointer once, on real data (D43).** When a single lens withholds,
   its `next` now carries the call that reaches the first withheld item -- on the real
   `snpedia.db` that should be `query_findings(rsid='rs1057910')` for the warfarin string.
   Run that call and check the finding comes back. The offline fixtures prove the string is
   built correctly; only the real catalog proves the id it names is one the real
-  `query_findings` can resolve. If a lens withholds a GENOSET, `next` is empty by design
-  and the note points at bare `query_findings()`; that is a known limit, recorded in the
-  spec, because `query_findings` has no parameter that names a genoset.
+  `query_findings` can resolve. If a lens withholds a GENOSET, the pointer is now
+  `query_findings(genoset='gs...')` -- D47 (owner) closed D44's gap with a real parameter
+  -- so follow that one too, on a real genoset id, and check the rule and its page text
+  come back. Only a withheld pharmacogene (a gene symbol) still has no pointer.
 - Run the same seven lenses against the real `gwas.db` and grep for the serious hold-back
   count. The serious-keyword exception list was measured over every trait string reachable
-  offline (4,627 of them), but the real GWAS Catalog and SNPedia vocabularies are far
+  offline (4,750 of them), but the real GWAS Catalog and SNPedia vocabularies are far
   larger: a false positive there silently withholds a real finding ("stroke volume" was one
   such, now excepted).
 - Have a clinician read the pharmacogene comparator line for **CYP3A5**. The comparator is
