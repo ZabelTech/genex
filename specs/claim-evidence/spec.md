@@ -394,7 +394,7 @@ gene only (no summary).
    against this section.
 
    **Measured, not guessed (D33).** The exception list rests on a measurement over every
-   trait string reachable offline -- 4,498 distinct strings from the shipped
+   trait string reachable offline -- 4,627 distinct strings from the shipped
    `traits_panel.json`, `pgx_panel.json`, `acmg_sf.json`, `pgx.NOT_CALLABLE`, the rendered
    CPIC templates, this spec, `decisions.md` and `research.md`, and six test fixture
    files. 142 of them matched the keyword rule, and the only 19 matches from SHIPPED data
@@ -637,6 +637,54 @@ higher dose" all match, while "increased risk of type 2 diabetes", "associated w
 increased drug clearance", "avoid alcohol", "stop smoking" and "lower LDL cholesterol" do
 not.
 
+**A fourth test, applied last: does the string INSTRUCT, or does it REPORT (D41)?** Run
+against the real `snpedia.db` on the deployment, the three clauses above withheld four
+candidates and two of them were plain risk statements a user should see:
+
+| rsID | source text | verdict |
+| --- | --- | --- |
+| `rs1057910` | "reduction in warfarin" | withhold — a dose change |
+| `rs2279343` | "Lower doses" | withhold — a dose instruction |
+| `rs4363657` | "increased myopathy risk for statin" | **show** — the SLCO1B1 statin-myopathy association |
+| `rs16969968` | "lower risk for cocaine" | **show** — a risk statement |
+
+A string that REPORTS — a risk, an association, a response, a level — and gives the reader
+no instruction is not advice, whatever medicine or quantifier it names.
+`_reports_rather_than_instructs(text, phrase)` vetoes a match when all three hold:
+
+1. the text contains a reporting idiom (`_DESCRIPTIVE_RE`: `risk`/`risks`, `associat*`,
+   `response to`, `levels of`). These are the idioms D41 names and no others: inventing
+   more would be guessing at a vocabulary only the deployment can measure;
+2. the matched phrase contains no DOSE word. D41: "a dose phrase that tells the reader what
+   dose to use still withholds". This is the deliberately conservative half — "higher doses
+   are associated with increased myopathy risk" is still withheld, because every costly
+   false positive measured so far named no dose at all, and a sentence about what dose to
+   take is the thing D14 exists to stop;
+3. the text contains no IMPERATIVE aimed at the reader (`_IMPERATIVE_RE`), so "Avoid
+   codeine; increased risk of respiratory depression" is still withheld.
+
+**How an imperative is recognised, and why it matters.** An English imperative is the BARE
+verb form at the start of a clause: "Reduce the dose", "Avoid codeine". "Increased",
+"reduction" and "lowering" are inflected and so are not imperatives — which is exactly how
+"increased myopathy risk for statin" is told apart from "Reduce warfarin dose". A stem
+match here would re-block the association D41 was raised for, so `_IMPERATIVE_VERBS` is a
+list of bare forms and is pinned by a test. A clause-opening verb whose object is a
+reporting word is not an instruction either (`lower risk for cocaine` opens with a bare
+form), which the pattern's negative lookahead handles.
+
+**`cocaine` is not a medicine (D41).** It reached the medicine list through the `-caine`
+morpheme. Measured over 80 recreational, dietary and biochemical substances, cocaine is the
+**only** non-prescription substance any stem reaches, and the other four `-caine` words the
+stem finds — lidocaine, benzocaine, procaine, bupivacaine — are prescription local
+anaesthetics worth keeping. So the stem stays and `_NOT_MEDICINES = {"cocaine"}` excludes
+it by name, from the stem words and from the bundle-derived names alike: "avoid cocaine"
+belongs with "avoid alcohol" and "stop smoking", which this filter deliberately passes.
+
+**This class of error cannot be found offline.** The risk-statement idiom lives in the real
+catalog vocabulary, not in a spec or a fixture, which is why it survived three rounds and
+an offline measurement over 4,627 strings. The filter must be re-measured against the real
+`snpedia.db` after every change to it; that check is on the deploy list.
+
 **One exemption, narrow and stated: the CPIC insight's own template.** `source == "cpic"`
 skips clauses 1-3 on `title`/`why`/`outcome`/`self_check`, because that template
 necessarily names drugs and a prescriber ("...voriconazole; B for doxepin; raise it with a
@@ -654,15 +702,31 @@ repeat the offending text. Tests assert that the CPIC templates of this section 
 string in the shipped `traits_panel.json` pass the check, so the rule cannot silently
 remove a curated trait or the pharmacogene insight it was written for.
 
-Measured over every trait string reachable offline (4,498 distinct strings: the shipped
+**A single lens also NAMES the sites it withheld (D42).** The count alone left a user
+unable to tell that a finding at a site they had asked about existed at all: the four
+withholdings measured on the deployment appeared only in the server log. Each source
+records the ids it dropped (`_LensResult.medicine_withheld_ids`), and the single-lens path
+adds one further note: `"the withheld item(s) are at {ids}; query_findings(rsid=...)
+reports the genotype and the source text itself, with no medicine-advice filter"`. The ids
+are distinct and sorted, and at most `_MEDICINE_WITHHELD_IDS_MAX` (10) are named before the
+rest are counted, because the note costs response budget like any other field.
+
+The DECKS deliberately do not name them: `surprising` and `good_news` grade the same
+SNPedia candidates, so a note carrying ids would differ between the two sources and defeat
+`_deck_notes`'s de-duplication, printing the hold-back twice. A deck keeps its single
+aggregate note, and the lens it points at names the sites. Withholding the advice is right;
+hiding the existence of the finding is not.
+
+Measured over every trait string reachable offline (4,627 distinct strings: the shipped
 `traits_panel.json`, `pgx_panel.json`, `acmg_sf.json`, `pgx.NOT_CALLABLE`, the rendered
 CPIC templates, the bundle's own `skipped`/`guideline_name`/`phenotypes` strings, the
 quoted strings in this spec, `decisions.md` and `research.md`, and six test fixture files),
-the three-clause filter matches 24 strings, every one of them text from a spec or a test
+the filter matches 39 strings, every one of them text from a spec or a test
 file and **none at all** from shipped data -- not `traits_panel.json`, not
 `pgx_panel.json`, not `acmg_sf.json`, not `pgx.NOT_CALLABLE` and not the rendered CPIC
-templates. The stem rule matches 29 distinct words across that corpus: 28 bundle drug names
-plus `codeine`.
+templates. The stem rule matches 41 distinct words across that corpus, every one a medicine
+or a drug-family morpheme (see the comment on `_MEDICINE_STEMS`), and `cocaine` is
+excluded by name.
 
 Tests: (a) the constant template strings of `title` and `why`, with the four placeholders
 replaced by the empty string, match none of the stems; (b) a rendered insight for a gene

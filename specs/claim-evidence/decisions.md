@@ -253,3 +253,43 @@ escalations that change what the owner gets; the orchestrator settles them here.
   withheld note on a short page; `next == []` asserted on the old lenses; `base_rate`
   dropped when the medicine filter removes the last polygenic item on a page; and the
   genoset `basis` prefix.
+
+## Review round 3 (measured against the real SNPedia vocabulary on the deployment)
+
+- **D41. The medicine filter must not withhold statements that report a risk, only ones
+  that instruct.** Run against the real `snpedia.db` on the deployment, the stricter
+  filter withheld four candidates, and two of them are plain risk statements that a user
+  should see:
+  - `rs1057910` -- "reduction in warfarin" -- **withhold is correct**.
+  - `rs2279343` -- "Lower doses" -- **withhold is correct**.
+  - `rs4363657` -- "increased myopathy risk for statin" -- **false positive**. This is
+    the SLCO1B1 statin-myopathy association, one of the most useful pharmacogenomic
+    facts there is, and the filter now hides it.
+  - `rs16969968` -- "lower risk for cocaine" -- **false positive**. A risk statement, and
+    "cocaine" reached the medicine list through the `-caine` morpheme.
+  Fix the rule so it separates instruction from description: a string that states a risk,
+  an association or a response ("risk", "risk of/for", "associated with", "response to",
+  "levels of") and contains no instruction directed at the reader is not advice, whatever
+  medicine or quantifier it names. An imperative ("avoid", "stop taking", "do not take",
+  "reduce", "halve"), or a dose phrase that tells the reader what dose to use, still
+  withholds. Add all four strings above as test cases with these verdicts, and re-measure
+  on the deployment afterwards -- the offline corpus cannot show this class of error,
+  which is why it survived three rounds.
+  Also reconsider `-caine` and any other morpheme that matches a non-prescription
+  substance: the medicine list exists to catch advice about a medicine, and a recreational
+  drug named in a risk statement is not that.
+- **D42. A withheld candidate is counted and explained, not silently dropped.** The four
+  withholdings above appear only in the server log. The response says nothing about them
+  beyond the aggregate note, so a user cannot tell that a finding at a site they asked
+  about exists but was held back. Report the count in the response note (it already is)
+  **and** make the single-lens path name the rsIDs it withheld, so a caller can ask about
+  them directly through `query_findings`, which applies no such filter. Withholding to
+  avoid giving advice is right; hiding the existence of the finding is not.
+- **D43. A withheld finding is reachable by following `next`, not only by reading prose.**
+  D42 made the single lens name the sites it withheld, but the pointer lives in note text
+  and the lens's `next` stays empty, so a client that follows `next` mechanically -- which
+  is the whole point of having it -- never reaches them. When a lens withholds at least
+  one item, `next` carries `query_findings(rsid=...)` for the first withheld site, and
+  D40's pin is amended to allow exactly that case and no other. The decks still do not
+  name ids (naming them breaks the deck's note de-duplication, as D42 found), so the deck
+  points at the lens and the lens points at the genotype.

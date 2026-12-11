@@ -557,11 +557,12 @@ Also recorded, not deviations:
    drug named in `pgx.NOT_CALLABLE` is ivacaftor). "Avoid codeine" is D14's own example, so
    the bundle list is kept as the decision asks and `_MEDICINE_STEMS` is added beside it:
    INN morphemes (`statin`, `prazole`, `olol`, `codeine`, `azepam`, ...), not drug names,
-   matched as a word suffix at a minimum word length of 6. Measured over the 4,498-string
-   offline corpus plus 125 adversarial biochemistry words, the stems add **zero** false
-   positives once `terol` is removed (`cholesterol` ends in it). `MIN_LEN` 6 vs 7 was
-   measured over the same corpus: identical result sets, except that 6 also catches the
-   bare class nouns `statin`, `fibrate` and `thiazide`, and still excludes `April`.
+   matched as a word suffix at a minimum word length of 6. Measured over the offline
+   corpus plus 125 adversarial biochemistry words, the stems add **zero** false positives
+   once `terol` is removed (`cholesterol` ends in it). `MIN_LEN` 6 vs 7 was measured over
+   the same corpus: the two differ only by bare class nouns that 6 catches correctly
+   (`statin`, `azepam`; `fibrate` and `thiazide` in the earlier run), and 6 still excludes
+   `April`.
 
 2. **D32: one narrow exemption was needed, and is stated in the spec.** With the new
    clause 2, the CPIC card withheld ITSELF: `_PGX_WHY` renders "...voriconazole; B for
@@ -573,9 +574,10 @@ Also recorded, not deviations:
    `disclaimer`, `display_notes`, `diplotype_note` and `phase_note` all pass the filter.
 
 3. **D33: no false positive beyond the five named ones exists offline.** The decision asks
-   for a measurement rather than the five strings the reviewer tried. Measured over 4,498
-   distinct strings (sources listed in spec section 4.2): the keyword rule matches 142, the
-   medicine filter matches 24 and NONE of those 24 is shipped data, and
+   for a measurement rather than the five strings the reviewer tried. Measured over the
+   offline corpus (sources listed in spec section 4.2; 4,627 strings in the final run):
+   the keyword rule matches 143, the medicine filter matches 39 and NONE of those 39 is
+   shipped data, and
    every match from SHIPPED data is either correct (ACMG phenotype labels) or in a field
    `_sensitivity` never reads (`NOT_CALLABLE` reasons, panel `caveats`/`curator_note`). The
    five D33 names appear only in `decisions.md`. The exception list therefore covers exactly
@@ -645,3 +647,81 @@ Also recorded, not deviations:
     (there is no review report under `specs/`), so the re-run of those mutations could not be
     repeated here; and `_discover_pgx` takes no `limit`/`offset` of its own, which is fine
     for the deck but means a future `lens='pharmacogenomics'` would need paging added.
+
+
+## Deviations, review round 3 (D41 and D42)
+
+1. **D41's reporting test is applied to the whole string, its dose test to the matched
+   phrase.** The decision words the rule as a property of the string ("a string that states
+   a risk ... and contains no instruction aimed at the reader"), but "a dose phrase that
+   tells the reader what dose to use still withholds" is a property of what matched. So
+   `_reports_rather_than_instructs(text, phrase)` takes both: the reporting idiom and the
+   imperative are looked for in the whole text, the dose word only inside the matched
+   phrase. Measured on the four real strings plus 26 others, that combination gives the
+   right answer for every one.
+
+2. **The imperative test needed TWO halves, not one.** A clause-opening advice verb is not
+   enough: "lower risk for cocaine" opens with `lower`, which is a bare verb form, so a
+   plain imperative test put the costliest false positive straight back. The pattern
+   therefore also refuses a verb whose object is a reporting word. And the verb list had to
+   become BARE FORMS (`avoid`, `reduce`, `lower`) rather than the stems the advice clauses
+   use (`avoid`, `reduc`, `lower`): a stem match reads "increased" and "reduction" as
+   imperatives, which is precisely the confusion D41 exists to remove. `_IMPERATIVE_VERBS`
+   is a third pinned list for that reason.
+
+3. **`caine` is kept and `cocaine` is excluded by name.** D41 asks that `-caine` and any
+   other morpheme matching a non-prescription substance be reconsidered. Measured over 80
+   recreational, dietary and biochemical substances: **cocaine is the only non-prescription
+   substance any stem reaches**, and the four other `-caine` words the stem finds are
+   prescription local anaesthetics (lidocaine, benzocaine, procaine, bupivacaine). Dropping
+   the stem would lose those for one exclusion, so `_NOT_MEDICINES = {"cocaine"}` excludes
+   the word instead -- from the stem words AND from the bundle-derived names, so a future
+   bundle listing cocaine cannot reintroduce it. The 80-substance measurement is kept as a
+   test.
+
+4. **The conservative half is recorded as a choice, not an oversight.** "Higher doses are
+   associated with increased myopathy risk" reports, yet it is still withheld, because its
+   matched phrase contains a dose word. D41's instruction clause covers it, every costly
+   false positive measured so far named no dose at all, and a sentence about what dose to
+   take is what D14 exists to stop. The spec says so and a test asserts it, so the next
+   real-vocabulary run can revisit it on evidence rather than rediscovering it.
+
+5. **The reporting-idiom list is exactly the four D41 names.** `risk`/`risks`, `associat*`,
+   `response to`, `levels of`. A test asserts that "chance of", "likelihood",
+   "probability", "odds", "correlates" and "predisposition" are NOT in it -- not because
+   they are wrong, but because only the deployment can measure whether they appear in the
+   real vocabulary, and guessing here is how the list goes stale in the other direction.
+   The deploy list says to re-measure.
+
+6. **D42 names the sites in a note rather than in a new response field.** The ids are
+   carried internally on `_LensResult.medicine_withheld_ids` and rendered into one extra
+   note on the single-lens path. A new `DiscoverOut` field would have cost budget on every
+   response including the overwhelming majority that withhold nothing, and the codebase
+   already points at other tools from note text ("pharmacogenomics(gene=...) reports
+   them"). The note is bounded at `_MEDICINE_WITHHELD_IDS_MAX` (10) names plus a count, and
+   a test asserts the worst case -- a full page of long-trait insights with three GWAS
+   statements each, plus the note at maximum length -- still serialises inside
+   `config.max_response_chars()` untruncated.
+
+7. **The decks deliberately do NOT name the sites.** `surprising` and `good_news` grade the
+   same SNPedia candidates, so a note carrying ids differs between the two sources and
+   defeats `_deck_notes`'s de-duplication, printing the hold-back twice -- the defect D30
+   fixed. The deck keeps its single aggregate note and the lens it points at names the
+   sites. D42 asks for the single-lens path specifically, so this is the decision's own
+   scope, but it is worth stating: a deck user sees the count, not the rsIDs.
+
+8. **Two defects in my own new code, both found by their own tests.** (a) D42's note used
+   `sorted(ids)[:MAX]`, which does not de-duplicate, so an id withheld by two lenses was
+   listed twice and read as two findings at two sites -- fixed to `sorted(set(ids))`.
+   (b) The bundle-path half of the cocaine exclusion was **unobservable**: the shipped
+   bundle does not list cocaine, so `assertNotIn("cocaine", _medicine_names())` held
+   whether the exclusion was there or not, and a mutation removing it passed. The test now
+   stubs a bundle that DOES list cocaine (beside warfarin, so the test also sees that real
+   medicines still come through), which is the case a bundle refresh would create.
+
+9. **Nothing outside D41-D42 was changed.** One thing noted and not fixed: the four
+   withheld rsIDs are now named on the single-lens path, but `query_findings` is reached
+   only through that note's text -- the lens's `next` list is still empty (D40 pins that),
+   so a client that follows `next` mechanically will not visit them. Whether `next` should
+   carry `query_findings(rsid=...)` when something was withheld is a judgement for you, not
+   a defect I should decide on my own.
