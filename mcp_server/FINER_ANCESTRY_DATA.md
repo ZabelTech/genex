@@ -53,9 +53,17 @@ ranking and frequencies are all fitted on training folds only. The figures thems
 not written in this document (D20/D31): they live in the db and in the generated region
 below, so a stale number cannot be read as the shipped one.
 
-A group whose shipped-rule accuracy is below the hard floor makes the reader withhold the
-whole section with the measured figure in the reason (D24); the builder still writes the db
-and warns, so the owner sees the number rather than a silent pass.
+No accuracy figure, however low, makes the section unavailable (D37 withdraws the hard floor
+of D24): a weak group is reported, and the person placed in it is told the measured accuracy,
+the confidence interval and the placed fraction **of their own group** - never an overall
+figure, so nobody is shown a stronger group's number. Every group's figures are published
+beside it, in the response caveats and in the generated region below, so the owner and the
+reader both see the number rather than a silent pass. The per-group accuracy bar that
+survives is a build-time one, and a question about which partition to ship: the bar a
+candidate partition with *more* groups must clear to be adopted (D22/D24). The build prints a
+notice naming any group below it, so whoever runs the build sees it and can weigh a different
+partition; the notice says in so many words that the panel is written, the section ships and
+the figure reaches the person. The bar never hides a result from the person it describes.
 
 ## What `between_or_outside_reference_groups: false` does and does not mean
 

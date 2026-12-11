@@ -190,9 +190,11 @@ fly machine restart <id>
 `FINER_ANCESTRY_DB` needs no setting in `fly.toml`: the default `data/finer_ancestry.db`
 resolves through the `/app/data -> /data/data` symlink, as the other catalogs do. After
 seeding, check the section answers: the server logs one `genoscope.finer_ancestry` line per
-call with the outcome, the markers used and the elapsed milliseconds. If the panel's
-weakest group measures below the hard floor the section stays unavailable and says so with
-the measured figure — that is the panel being refused, not a deployment fault.
+call with the outcome, the markers used and the elapsed milliseconds. A weak group is no
+reason for the section to go quiet: since finer-ancestry D37 there is no accuracy floor, and
+every group's measured accuracy is published in the response caveats instead. If the section
+is unavailable, the reason names a data or genome cause (panel not installed, unreadable or
+incomplete, not whole-genome data, too few usable markers) — read it as given.
 
 **GWAS Catalog mirror (`discover`).** Build `data/gwas.db` locally from public data (the
 GWAS Catalog associations, studies and EFO-mapping files, downloaded to a temporary

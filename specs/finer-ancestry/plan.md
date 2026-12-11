@@ -940,3 +940,25 @@ spec, and none changes a user-visible promise.
 14. **Test-section headers name their spec test numbers.** Step 10's gap grep expects every
     spec section 11 number to be findable in the test module; the classes carried behavioural
     names only, so each got a one-line header naming the spec test(s) it lands.
+15. **Post-merge, after this plan was executed: D37 (owner) withdrew the runtime accuracy
+    floor.** Every site this plan built for D24's hard floor is removed rather than adapted:
+    the plan's `HARD_GROUP_FLOOR = 0.90` in step 4's constant list and its allow-list entry,
+    step 8's builder warning for a group below 0.90 (replaced, on the coordinator's
+    instruction, by a build-time **notice** at the surviving bar: `UPGRADE_BAR_PERCENT = 93`
+    with `UPGRADE_BAR_PLACES = 1` in the builder only, read at D22's one-decimal rounding,
+    worded "published, not withheld" and refusing nothing — the operator is the one person who
+    can act on a weak group, by choosing a different partition), the truncated hard-floor reason of the
+    rendering rules, step 4's hard-floor branch in `_read_panel`, and the hard-floor entries in
+    the step 5 landing map (spec test 1a) and the forbidden-content walk. The builder's
+    `validate_results()` keeps its warnings channel, and the notice above is now its only
+    producer (the CLI still prints what it returns). What the plan built for D24's other half — the
+    per-group accuracy sentence, the all-groups caveat lines, the overall figure confined to
+    provenance — and the D30/D32/D36 qualifier are untouched. Spec amended in the same commit
+    per D33; see the amendment at the top of `spec.md` and its D37 entry.
+    The plan's own earlier text (steps 4, 5, 8, 9 and verification 3) still names the floor as
+    built; read those passages as history. In particular verification 3's expectation changes:
+    a trial build whose weakest group measures below 0.90 — the 3-chromosome run measured 87.5%
+    — no longer makes `compute` return `available: false`; it returns the ordinary section with
+    87.5% quoted for a genome placed in that group. A `write` refusal by a named **data** guard
+    (`n_placed == 0`, the JPT gap guard, the 22-autosome gate) is still the only expected
+    refusal there.
