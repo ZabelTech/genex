@@ -141,3 +141,19 @@ The owner can veto any of them later; D7 in particular is a product choice.
   "BRCA2-related cancer predisposition", so today's redaction is a speed bump for a
   reader who did not ask, not a secret -- and a speed bump with no marked way past it is
   just a dead end.
+- **D29 (owner). `include_sensitive` defaults to `True`.** The second gate is withdrawn:
+  findings in BRCA1/2 and the rest of `SENSITIVE_GENES` are returned by an ordinary call.
+  The reasoning that makes this sound rather than merely requested: `clinical_variants` is
+  a tool nothing calls incidentally -- no lens, no deck and no summary reaches it -- so
+  calling it is already a deliberate act, and the second gate asked the same question a
+  second time. What it cost was real: a person who asked for their clinical findings got
+  a count instead of the findings, and the way out was a parameter they had to be told
+  about. **The gate's machinery stays and still works when a caller passes
+  `include_sensitive=False`** -- the counting, the one fixed note, the partner suppression
+  and the condition-name redaction with its narrow opt-in -- so a client that wants to
+  withhold these genes from a particular conversation still can; it is now a choice the
+  caller makes rather than a default they must undo. Consequence that must be handled, not
+  assumed: with the default open, the **prompt's single ask is the only place a person is
+  told that a clinical finding may name a condition with no effective prevention or
+  treatment**, so that ask has to carry what the withdrawn second ask used to, and the
+  text must be honest that a client which never loads the prompts never asks at all.
