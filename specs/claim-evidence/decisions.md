@@ -324,3 +324,21 @@ escalations that change what the owner gets; the orchestrator settles them here.
   genoset can then offer a call that reaches it, so every withheld id kind has a pointer
   and D43 is complete. The permissive rsID normaliser must not be the route -- that is
   the silent-wrongness D45 exists to prevent.
+- **D48 (owner). The medicine-advice filter is removed entirely.** It withheld SNPedia's
+  own summary text from `discover` when the text read as advice about a medicine (D14).
+  The owner's call, and the reasoning that decides it: **the same sentence has always
+  been readable through `query_findings`, which has no such filter**, so the filter never
+  prevented a person from reading anything -- it only made two tools disagree about the
+  same source text, at the cost of five rounds of false positives, two of which withheld
+  real findings from this genome (the SLCO1B1 statin-myopathy association and a nicotine
+  variant). A redaction that the next call undoes is not a safeguard; it is a defect with
+  a good intention. What protects the person is the standing limit on what the assistant
+  may *say* -- never suggest starting, stopping or changing a medicine without a clinician
+  or pharmacist -- which is steering text, stays, and is pinned by tests in two places.
+  Published source text is reported as what it is: what SNPedia says about a variant.
+  Removed with it: the withheld counts and notes, the D42 id list and the D43/D45
+  pointer, which existed only to make a withheld item reachable. **Not removed:** the
+  serious-condition hold-back on the fun decks, the two clinical opt-in gates, the
+  `pharmacogenomics` CPIC framing and its own never-advise text, and every standing limit
+  in the instructions, the prompts and the skill. `query_findings(genoset=...)` stays --
+  it is a useful way to address a rule by id, independent of why it was added.
