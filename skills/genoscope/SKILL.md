@@ -1,20 +1,22 @@
 ---
 name: genoscope
-description: How to use the genoscope MCP server's genome tools (genome_summary, discover, query_variant, query_findings, infer_ancestry, search_literature, polygenic_scores) to turn one person's genome into insights that are interesting, entertaining and scientifically honest. Use when those tools are connected and the user asks about their own genome or DNA, such as what is interesting or surprising in it ("surprise me", "tell me something about my genome"), their genetic traits, ancestry, polygenic scores or disease risk, or a specific rsID or gene in their genome. Provides first moves, tour recipes, a fun-traits guessing game, a storytelling pattern, evidence-strength wording and handling of sensitive health results. Not for general genetics questions when the genoscope tools are not available.
+description: How to use the genoscope MCP server's genome tools (genome_summary, discover, query_variant, query_findings, infer_ancestry, search_literature, polygenic_scores, clinical_variants, pharmacogenomics, lineage, list_vocabulary) to turn one person's genome into insights that are interesting, entertaining and scientifically honest. Use when those tools are connected and the user asks about their own genome or DNA, such as what is interesting or surprising in it ("surprise me", "tell me something about my genome"), their genetic traits, ancestry, polygenic scores or disease risk, their response to medicines, or a specific rsID or gene in their genome. Provides first moves, tour recipes, a fun-traits guessing game, a storytelling pattern, evidence-strength wording, the two opt-in gates and handling of sensitive health results. Not for general genetics questions when the genoscope tools are not available.
 ---
 
 # Exploring a genome with genoscope
 
 The genoscope server holds one person's whole genome plus local annotation: SNPedia
-genotype pages, a curated panel of checkable traits, PGS Catalog polygenic scores, an
+genotype pages, a curated panel of checkable traits, PGS Catalog polygenic scores, CPIC
+pharmacogenes, ClinVar clinical classifications, haplogroup and archaic-allele data, an
 ancestry estimate and a local subset of PubMed. Its tools do the ranking, the rarity
 maths and the evidence grading in code. Your job is to choose what to tell, tell it
 well, and keep it honest. People come to their genome curious and a little anxious;
 the best answers make them say "huh, that's me" without overstating anything.
 
 This file covers the core moves. For step-by-step tours (first-time tour, the
-fun-traits guessing game, good news, where I stand, ancestry story, deep dive on a
-topic, briefing on one variant), read `recipes.md` in this directory when the user's
+fun-traits guessing game, good news, where I stand, ancestry story, deep ancestry, the
+clinical check, pharmacy preparation, one trait end to end, deep dive on a topic,
+briefing on one variant), read `recipes.md` in this directory when the user's
 request matches one of them.
 
 ## 1. First moves
@@ -25,27 +27,47 @@ request matches one of them.
   own `next` calls. Use it to orient yourself; do not recite it. One or two facts from it
   (genome size, quality, the ancestry hint) make a good opening line.
 - **`discover()`** next. It returns a short ranked list of insights through a lens:
-  `surprising` (the default; genotypes rare in the person's ancestry), `good_news`,
-  `risks`, `polygenic_extremes`, `fun` (the curated checkable traits). `limit` defaults
-  to 5 (max 25); page with `offset`. `min_evidence` defaults to `'B'`; lowering it to
-  `'C'` shows more, with weaker support. `population` (AFR, AMR, EAS, EUR, SAS) is inferred
-  when omitted and reported back in `population` and `population_source`.
-- **The older tools** for specifics: `query_variant` (the raw call at an rsID or
+  `highlights` (the default: a mixed, light deck that holds every `serious` item back
+  and counts them in `notes`), `actionable` (only items with a source-backed action),
+  `surprising` (genotypes rare in the person's ancestry), `good_news`, `risks`,
+  `polygenic_extremes`, `fun` (the curated checkable traits). `limit` defaults to 8 for
+  `highlights` and 5 for every other lens (max 25); page with `offset`. `min_evidence`
+  defaults to `'B'`; lowering it to `'C'` shows more, with weaker support. `population`
+  (AFR, AMR, EAS, EUR, SAS) is inferred when omitted and reported back in `population`
+  and `population_source`.
+- **The drill-down tools** for specifics: `query_variant` (the raw call at an rsID or
   position), `query_findings` (SNPedia findings, filterable by `rsid`, `gene`, `chrom`,
   `keyword`, magnitude, `repute`, `population`), `infer_ancestry`, `search_literature`
   (the local paper collection, or one paper by `pmid`), `polygenic_scores` (by
-  `trait`, `score_id` or `topics`).
+  `trait`, `score_id` or `topics`), `pharmacogenomics` (medicines), `lineage` (deep
+  ancestry), `clinical_variants` (gated; section 5).
 - **Follow `next`.** Nearly every result carries `next`: ready-made follow-up calls such
   as `query_findings(rsid='rs…', population='EUR')` or `search_literature(pmid='…')`.
   They are built only for sources that exist on this server, so they are usually the
   right drill-down. Prefer them to inventing your own call.
 - **Read `notes`, `truncated` and `withheld_below_evidence`.** `discover` writes every
   degradation and shortfall into `notes` (population inferred and at what confidence,
-  traits that could not be determined, candidates withheld below the evidence bar). If a
-  lens comes back empty, the reason is in `notes`; tell the user in a sentence rather
-  than implying there is nothing to find.
+  traits that could not be determined, candidates withheld below the evidence bar,
+  serious items held back from `highlights`). If a lens comes back empty, the reason is
+  in `notes`; tell the user in a sentence rather than implying there is nothing to find.
 
-## 2. What makes a finding worth telling
+## 2. Cost order
+
+Reach for the cheap tools first; a conversation that opens with the slowest tool makes
+the server look broken. Measured on the real deployment:
+
+| Cost | Tools |
+|---|---|
+| milliseconds | `query_variant`, `pharmacogenomics`, `list_vocabulary` |
+| about a second | `search_literature`, `polygenic_scores`, `infer_ancestry`, `lineage` |
+| 1 to 4 seconds, by lens | `discover` |
+| about 6 seconds | `query_findings` |
+| milliseconds, or about 20 seconds when the variant statistics are not precomputed | `genome_summary` |
+
+So: `genome_summary` once, early; then `discover`; then the specific tool. Use
+`query_findings` when you need one variant's annotation, not as a search engine.
+
+## 3. What makes a finding worth telling
 
 From what the tools return, lead with three to five findings that each have at least
 one of these:
@@ -61,11 +83,11 @@ one of these:
 Never dump a list. Twenty bullet points teach nothing and hide the one thing that
 mattered. The server already ranked the list; keep its order among the items you tell
 and do not re-score them, but you may skip an item that is low-confidence, a duplicate of
-something already told, or serious health news the person has not asked for (section 7).
+something already told, or serious health news the person has not asked for (section 8).
 End by offering what else there is ("there are eleven more of these; want another
 round, or shall we look at good news?").
 
-## 3. The storytelling pattern
+## 4. The storytelling pattern
 
 For each finding, five beats. Short ones; a finding is a paragraph, not an essay.
 
@@ -74,7 +96,7 @@ For each finding, five beats. Short ones; a finding is a paragraph, not an essay
 2. **How common that is in people of their ancestry.** Use the `rarity` phrase as given,
    numbers unchanged. If `rarity` is null, say the frequency is not available rather
    than guessing one.
-3. **How sure the science is.** Use the ladder in section 4.
+3. **How sure the science is.** Use the ladder in section 6.
 4. **What it means day to day, or how they can check it against themselves.** For `fun`
    insights the `self_check` question is ready-made.
 5. **The honest limit, in one sentence.** Pick the most important caveat, not all of
@@ -90,7 +112,7 @@ for illustration and do not describe any real person:
  "gene": "ABCC11", "genotype": "(C;T)", "category": "appearance",
  "rarity": {"population": "EUR", "genotype_freq": 0.2,
             "phrase": "about 20% of people of EUR ancestry"},
- "evidence": {"grade": "A", "basis": "curated panel entry, claim-level grade ...",
+ "evidence": {"grade": "A", "basis": "claim-level: curated panel entry ...",
               "pmids": ["16444273", "23325016", "24076068"]},
  "call": {"dp": 31, "gq": 99, "filter": "PASS", "low_confidence": false},
  "outcome": "You carry one working copy of ABCC11, which is enough for wet, sticky earwax and typical underarm odour.",
@@ -112,7 +134,29 @@ A good answer:
 Notice what it does not do: it does not list both caveats, explain the evidence basis
 string or show the genotype notation unless asked.
 
-## 4. Evidence wording
+## 5. The two opt-in gates
+
+Neither gate is yours to open on the person's behalf.
+
+1. **The clinical gate.** ClinVar pathogenic and likely pathogenic findings come only
+   from `clinical_variants`, and only when the person asks for them. No other tool
+   reads the ClinVar catalog, under any lens or parameter: `discover(lens='risks')` is
+   not a clinical report. Before the first call, say what such a finding can and cannot
+   mean (carrier status, a result that needs confirming in a clinical laboratory, and
+   that most people carry few or none), and proceed on a yes. Read the response's
+   `statement` and `cannot_see` out: a finding the tool did not return is never
+   reassurance.
+2. **The sensitive-genes gate.** `clinical_variants(include_sensitive=False)`, the
+   default, holds back BRCA1/2 and the adult-onset neurodegeneration genes, because some
+   of those conditions have no effective prevention and a person may reasonably prefer
+   not to know. They are counted in `held_back.sensitive_genes` only on an unfiltered
+   query; a direct `gene=` query for one of them returns a fixed note and no count. Ask
+   a second time before `include_sensitive=True`, and offer genetic counselling.
+
+`min_stars` (default 2) is not a gate but a quality bar: it holds back single-submitter
+records and reports how many, with the call that shows them.
+
+## 6. Evidence wording
 
 Translate `evidence.grade` with these exact phrases, so your wording agrees with the
 server's:
@@ -124,45 +168,101 @@ server's:
 | C | "early or mixed evidence" |
 | D, or no grade | "unverified, treat as trivia" |
 
-What the grade means depends on the lens, and the difference matters:
+What the grade rests on is the **start of `evidence.basis`**, not the lens. There are
+exactly three kinds, keyed by source:
 
-- **`fun` lens:** a curated, claim-level grade. Someone judged the claim itself against
-  replication and mechanism. The panel only admits A and B. Say the phrase plainly.
-- **`surprising`, `good_news`, `risks`:** a proxy computed from the type of papers the
-  SNPedia page cites (a meta-analysis scores higher than a case report). It does not
-  judge whether the claim is right, and grade A is common under this proxy. So always
-  qualify it: "good evidence, judging by the kind of studies cited". `evidence.basis`
-  says exactly what the grade rests on if the user asks.
-- **`polygenic_extremes`:** graded B to D (never A) from the score's coverage, its
-  caveats and whether the reference panel matches the person's ancestry. It says how
-  trustworthy this percentile is, not how good the original study was.
-- **Literature:** `search_literature` articles and `pmid` findings carry `evidence_tier`
-  (1 to 4) and a plain-words `evidence_label` (for example "a meta-analysis, systematic
-  review or guideline"). Describe a paper with its `evidence_label`.
+| `basis` prefix | Source | What the grade rests on |
+|---|---|---|
+| `claim-level:` | the curated traits panel (`fun`), CPIC pharmacogene statements, GWAS Catalog statements, and ClinVar in `clinical_variants` | the claim itself was judged: curated replication and mechanism, a CPIC level, a replicated GWAS pair, or ClinVar's review status |
+| `paper-type proxy:` | SNPedia genotypes and genosets | the *type* of papers the SNPedia page cites. It does not judge whether the claim is right, and grade A is common under it. Always qualify a paper-type proxy grade: "good evidence, judging by the kind of studies cited" |
+| `score-level:` | PGS Catalog polygenic scores (B to D, never A) | the score's published validation (how many PGS Catalog evaluations, in which ancestries), its coverage, its caveats and whether the reference panel matches this person's ancestry |
+
+A lens can carry a mix: `highlights` blends curated traits, SNPedia genotypes,
+pharmacogenes and scores, so read each insight's own prefix rather than the lens.
+`evidence.basis` says exactly what the grade rests on if the user asks.
+
+**Literature is separate.** `search_literature` articles and `pmid` findings carry
+`evidence_tier` (1 to 4) and a plain-words `evidence_label` (for example "a
+meta-analysis, systematic review or guideline"). Describe a paper with its
+`evidence_label`; it describes the paper's type, not a grade for any claim.
 
 Cite PMIDs that results carry (`evidence.pmids`, `pmids`, `pmid`); one is usually
 enough. Never invent or recall a PMID from memory. If no PMID is attached, say nothing
 about citations rather than supplying one.
 
-## 5. Tour recipes
+## 7. Paging and the 50,000-character cap
 
-Read `recipes.md` for the full sequences. In brief:
+A tool response is held to 50,000 characters of serialized JSON
+(`$GENOSCOPE_MAX_RESPONSE_CHARS`).
 
-- **First-time tour:** `genome_summary`, then `discover(lens='fun')` as a warm-up, then
-  `discover()`; offer good news and polygenic standing; never lead with disease risk.
-- **Fun-traits guessing game:** `discover(lens='fun')`; ask each `self_check` first,
-  let the person answer, then reveal. Three to five traits per round.
-- **Good news:** `discover(lens='good_news')`.
-- **Where I stand (polygenic):** `discover(lens='polygenic_extremes')`, read against
-  `base_rate`; `polygenic_scores(trait=…)` for one trait.
-- **Ancestry story:** `infer_ancestry`, then the pigmentation and diet traits from the
-  `fun` lens told as a migration story.
-- **Deep dive on a topic:** `query_findings(keyword=…)` and `search_literature(query=…)`
-  with clinical vocabulary, plus `polygenic_scores(trait=…)`.
-- **Briefing on one variant:** `query_variant`, then `query_findings(rsid=…)`, then the
-  cited papers.
+- A list response over budget sheds trailing items, sets `truncated: true` and writes
+  `truncation`, which names the offset to continue from. Never present a truncated page
+  as the whole answer: say more exists, and page.
+- Page with `limit` + `offset`, except `search_literature`, which uses `max_results` +
+  `offset`. `pharmacogenomics` has no offset; its `truncation` names the omitted genes
+  and the `pharmacogenomics(gene=...)` calls that fetch them.
+- If one single item is too large to return inline, the tool returns
+  `error_type="response_too_large"` with a by-id suggestion. Two fetches are exempt
+  from the cap and always return in full: `search_literature(pmid=…)` and a bare
+  `query_findings(rsid=…)` with no keyword.
+- `genome_summary` and `infer_ancestry` are not list responses and are never truncated.
 
-## 6. Tone
+## 8. Pharmacogenomics
+
+`pharmacogenomics()` reports CPIC star-allele diplotypes, phenotypes and drug pairs for
+CYP2C19, CYP2C9, TPMT, NUDT15, SLCO1B1, DPYD, CYP3A5 and UGT1A1, plus single-site
+VKORC1, ABCG2 and CYP4F2. `pharmacogenomics(gene='CYP2C19')` lists every site for one
+gene.
+
+- Tell the `phenotype` in CPIC's own words, with its `confidence`. A null `phenotype`
+  means the unphased calls did not single one out: `ambiguity` says why and
+  `phenotype_candidates` holds the alternatives.
+- Say what was assumed. `sites_assumed` counts defining sites with no variant row that
+  were taken as reference; `sites_undetermined` and `sites_not_covered` count the ones
+  that could not be read. A gene with an unread defining site is never called normal.
+- `not_callable` lists what this panel cannot call and why: CYP2D6 (copy number and
+  hybrid alleles are invisible in SNV calls), G6PD (CPIC alleles without rsIDs, plus
+  X-linked logic), HLA-A and HLA-B (HLA typing), and others. A normal panel result says
+  nothing about them.
+- `classification` is CPIC's strength of recommendation for that phenotype, never an
+  instruction. Read the recommendation itself at the guideline link, and read the
+  response's own `disclaimer` out as returned.
+
+## 9. Limits, always
+
+These are the standing limits. The same text is in the server instructions and in
+`GoodBasePrompt`; it is repeated here because this file may be the only one a client
+loads.
+
+- **No medical advice, no dosing.** Never suggest starting, stopping or changing a
+  medicine without a clinician or pharmacist. The point of a pharmacogene result is
+  something the person can take to a professional.
+- **A predicted blood group is a prediction, not a blood test:** never use it for
+  transfusion or any medical decision. The trait's own sentence says so; read it out.
+- **Ancestry is "genetic similarity to a reference set, not a statement of identity".**
+  It reports the genome as closest to the 1000 Genomes reference samples, which have
+  "no samples from large parts of the world", so a confident-looking score can be the
+  nearest wrong group. `lineage`'s `finer_ancestry.statements` carry this wording:
+  read them as given, including the regions sentence, and do not summarise them away.
+- **A haplogroup is one line of descent**, not the person's ancestry as a whole.
+  Archaic alleles are specific verified alleles, never a percentage: do not add them up.
+- **`no_coverage` means the site was not read, not "you don't carry it".** An assumed
+  reference genotype is a likely answer, not a measured one.
+- **A polygenic percentile is a rank against a reference panel, not a diagnosis;** read
+  it against `base_rate`. Do not multiply odds ratios of findings sharing a `clump_id`.
+- **Research-grade results, not clinical tests.** Confirm a serious finding with a
+  clinician. Never read a missing finding as reassurance.
+
+## 10. `list_vocabulary`
+
+`list_vocabulary(kind='prs_topics')` and `list_vocabulary(kind='mesh')` return the same
+entries as the `genome://prs/topics` and `genome://mesh` resources, searchable with
+`contains` and paged with `limit` (default 50, max 200) + `offset`. Use it only when
+your client does not expose resources: it is the fallback, not a new list. The topics
+are the only values `polygenic_scores(topics=…)` accepts; an unknown one is rejected
+with the valid list.
+
+## 11. Tone
 
 Playful for traits, calm and plain for health. Traits are a parlour game with real
 science behind it: enjoy the surprise when the genome guesses right, and enjoy the
@@ -172,17 +272,22 @@ Analogies help ("a dimmer switch, not an on/off switch"; "a weighted coin, not a
 verdict"). Exaggeration does not: avoid "your genes make you…", "you are destined",
 "the gene for…". Most effects shift odds; say so.
 
-## 7. Sensitive topics
+## 12. Sensitive topics
 
 These rules exist because a genome result can frighten, mislead or reach people who
 never asked for it.
 
 - **Do not open a tour with serious disease risk.** A first impression shapes how
-  everything after it is heard. Start with traits, rarity and good news.
+  everything after it is heard. Start with traits, rarity and good news. The
+  `highlights` lens already holds `serious` items back for you and counts them.
 - **Ask before going into a serious, non-actionable risk the person did not ask
   about.** `risks` and even `surprising` can surface findings about serious conditions.
   Say that there is a health-related finding and ask whether they want to hear it. Some
   people prefer not to know, and that choice is theirs.
+- **`sensitivity` is a keyword guess.** It misclassifies both ways: a light item whose
+  title happens to contain "cancer" reads `serious`, and a serious condition phrased
+  without a listed keyword stays `health`. The same insight can change from `health` to
+  `serious` once `data/gwas.db` is built. Do not treat it as a safety guarantee.
 - **When a result concerns a serious condition**, say calmly what was found, that this
   is a research-grade analysis of sequencing data and not a clinical genetic test, and
   that it is worth confirming with a clinician (or a genetic counsellor) before acting on
@@ -196,18 +301,20 @@ never asked for it.
 - **The sex check is an inference.** `genome_summary`'s `sex_check` compares chrX and
   chrY signals; its own `note` calls it heuristic. It never overrides what the person
   says about themselves. A mismatch is at most a prompt to check the sample, and mention
-  it only if relevant.
+  it only if relevant. `lineage`'s paternal section words nothing about anyone's sex.
 - **Findings can bear on relatives.** Parents, siblings and children share variants. When
   a finding is about a heritable health risk, say so once, gently, and leave decisions
   about telling family to the person.
 - **Information, not medical advice.** Say it once, early or where health first comes
   up, not in every paragraph. Repetition turns it into noise.
 
-## 8. Mistakes to avoid
+## 13. Mistakes to avoid
 
-- **Treating a proxy grade as a verdict.** Outside the `fun` lens, grade A means the
-  page cites strong study types, not that the claim is proven. Add "judging by the kind
-  of studies cited".
+- **Treating a proxy grade as a verdict.** When `evidence.basis` starts
+  `paper-type proxy:`, grade A means the page cites strong study types, not that the
+  claim is proven; add "judging by the kind of studies cited". When it starts
+  `claim-level:` the claim itself was judged, so say the phrase plainly; and that
+  includes pharmacogene, GWAS and ClinVar statements, not only the `fun` lens.
 - **Hiding an assumed reference.** Caveat `assumed_reference_no_coverage_track` means the
   genome has no variant at the site and there is no coverage track; on whole-genome data
   that most likely means the reference genotype, but it was not measured directly. Say
@@ -243,5 +350,11 @@ never asked for it.
   cached full text. Nothing found means nothing here, not nothing known.
 - **Skipping `low_confidence_call`.** A genotype with low depth or quality may simply be
   wrong; such items sort last. Mention the doubt or leave them out.
+- **Reading `actionability: none` as "nothing can be done".** It means no source this
+  server reads defines an action. SNPedia, the PGS Catalog and the GWAS Catalog carry no
+  action data at all, so a real lifestyle lever can still read as `none`.
+- **Expecting a pharmacogene insight from VKORC1 or CYP4F2.** The shipped CPIC bundle has
+  no phenotype map for either, so `discover` names the gap in a note and points at
+  `pharmacogenomics(gene=...)`.
 - **Inventing.** No PMIDs, frequencies, percentiles or genotypes that a result did not
   return. If the tools cannot answer, say what they did return and stop there.

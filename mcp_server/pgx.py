@@ -1603,22 +1603,24 @@ def _build_response(gene) -> PgxOut:
 @tool_guard
 async def pharmacogenomics(gene: str | None = None) -> PgxOut | ErrorOut:
     """Use when the user asks how their genes may affect their response to medicines
-    (drug-gene results such as clopidogrel, statins, warfarin, thiopurines,
-    fluoropyrimidines, tacrolimus, NSAIDs or antidepressants). Covers CYP2C19, CYP2C9,
-    TPMT, NUDT15, SLCO1B1, DPYD, CYP3A5 and UGT1A1, plus VKORC1, ABCG2 and CYP4F2 as
-    single-site reports. Per gene it returns the defining-site calls with how many were
-    assumed reference, every CPIC star-allele diplotype the unphased calls allow, and a
-    phenotype: the one all candidates share, else the single top-scoring candidate's
-    (`conventional_call` - what a standard pharmacogenomic tool reports), keeping the
-    alternatives, their CPIC frequencies and an `ambiguity` note; null when the top score
-    is tied or a defining site could not be read. Drug pairs carry CPIC level, the
-    guideline link and CPIC's `classification` - its strength of recommendation for that
-    phenotype, often to use the standard dose. DPYD gives an activity score, not a
-    diplotype. CYP2D6 (copy number and hybrid alleles are invisible in SNV calls), G6PD
-    (alleles without rsIDs, X-linked logic), HLA-A and HLA-B (HLA typing needed) and other
-    genes are listed under `not_callable` with the reason.
-    `gene` limits the answer to one gene with every site listed, e.g.
-    pharmacogenomics(gene="CYP2C19"). Research-grade sequencing, not a clinical test:
-    never suggest starting, stopping or changing a medicine without a clinician or
-    pharmacist; report what was assumed and what is ambiguous."""
+    (clopidogrel, statins, warfarin, thiopurines). Milliseconds.
+    Covers CYP2C19, CYP2C9, TPMT, NUDT15, SLCO1B1, DPYD, CYP3A5, UGT1A1, plus
+    single-site VKORC1, ABCG2 and CYP4F2. Per gene: the defining-site calls with
+    `sites_assumed`/`sites_undetermined`/`sites_not_covered` counts, every CPIC
+    diplotype the unphased calls allow, and a `phenotype`: the one all candidates share,
+    else the top-scoring candidate's (`conventional_call`), with `phenotype_candidates`
+    and an `ambiguity` note; null when the top score is tied or a defining site could
+    not be read. Drug pairs carry CPIC level, the guideline link and `classification`,
+    CPIC's strength of recommendation for that phenotype, never an instruction to take a
+    dose. DPYD gives an activity score, not a diplotype. CYP2D6 (copy number and hybrid
+    alleles are invisible in SNV calls), G6PD (no rsIDs, X-linked logic), HLA-A, HLA-B
+    and others sit under `not_callable` with the reason.
+    `gene` (default none) limits the answer to one gene, every site listed, e.g.
+    pharmacogenomics(gene="CYP2C19").
+    Failures: an unknown gene symbol is a not_found error listing the supported and
+    not-callable genes; a supported gene this genome cannot call returns `genes=[]` with
+    it under `not_callable`.
+    Research-grade sequencing, not a clinical test: never suggest starting, stopping or
+    changing a medicine without a clinician or pharmacist; report what was assumed and
+    what is ambiguous."""
     return await asyncio.to_thread(_pharmacogenomics, gene)

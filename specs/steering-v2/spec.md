@@ -529,7 +529,9 @@ Each test states in its docstring the failure it prevents (existing convention).
 2. **Total budget:** sum of normalised descriptions <= the pinned ceiling (section 3).
 3. **`INSTRUCTIONS` length:** <= 3,000 (replaces 2,100). **`GoodBasePrompt` length:** <= the measured length after D6 rounded up (about 3,700; replaces 3,000).
 4. **Limits pinned.** Each limit is a normalised (whitespace collapsed), case-insensitive
-   substring check in `INSTRUCTIONS`, and each quotation is also checked to occur in its
+   whole-token check (`_has`, below) in **both** full statements — `app.INSTRUCTIONS` and
+   `prompts._GOOD_BASE_PROMPT` — per the "Both copies (D6)" paragraph after the table,
+   which governs; and each quotation is also checked to occur in its
    named source, so a reworded source breaks the test. Fragment / source pairs:
    | Fragment | Source |
    |---|---|
@@ -543,7 +545,7 @@ Each test states in its docstring the failure it prevents (existing convention).
    case-insensitive substring) in both `app.INSTRUCTIONS` and `prompts._GOOD_BASE_PROMPT`, in
    addition to being checked against their named source, so the two copies cannot drift.
    Asserted in `INSTRUCTIONS` only (not in `GoodBasePrompt`): "no_coverage", "not read", "no medical advice",
-   "no dosing", `include_sensitive`, `clinical_variants`, `50,000`, `truncated`,
+   `include_sensitive`, `clinical_variants`, `50,000`, `truncated`,
    `response_too_large`, and the three `evidence.basis` prefixes `claim-level:`,
    `paper-type proxy:`, `score-level:` (matched without regard to the trailing colon boundary, see `_has`; each must occur, and "judging by the kind of
    studies cited" must occur within the same sentence (shared `_sentences` splitter below) as `paper-type proxy:`, so the
@@ -647,3 +649,53 @@ Decided without asking (objective): `genome_summary` keeps "Use first when" (tes
 match the brief; the gates are described as implemented (clinical tool plus
 `include_sensitive`), not as in the plan; no new prompt takes an argument, because a
 trait or gene argument would add a validated input the prompt layer does not have today.
+
+## Deviations
+
+There is no `plan.md` for this stream (brief, spec and decisions only), so the
+implementation deviations are recorded here.
+
+1. **Total description budget exceeded: 15,210 against the pre-stream 14,200.** Section
+   3's give-way order was applied in full and the per-tool ceilings are all met (the
+   largest slack left anywhere is 5 characters), but rule 4 forbids dropping any
+   parameter's name, default, range or failure text, and documenting those for 11 tools
+   costs more than the slack. Per section 3's own budget clause the total-test ceiling is
+   the measured figure rounded up: `DESCRIPTIONS_TOTAL_MAX = 15300`. This is a real
+   regression in context cost (+7%) and a named follow-up, not a fixed problem. The
+   cheapest future saving is D7: once parameters carry schema descriptions, the
+   per-parameter prose can leave the docstrings entirely.
+2. **`clinical_variants` lost its `clinical_variants(gene='HFE')` example.** It was the
+   only give-way item left that bought enough characters, and it is the one tool with no
+   measured cost, so no cost word could be traded away instead. The `gene` parameter is
+   still named with its behaviour; only the worked call is gone.
+3. **`discover` lost the `sensitivity`/GWAS-mirror sentence** (that an insight can move
+   from `health` to `serious` once `data/gwas.db` is built). It survives in `SKILL.md`
+   section 12, which is where a reader who needs that nuance is.
+4. **`clinical_variants` carries no cost word at all**, by the brief's rule: no figure
+   was measured for it, and no cost word may enter unmeasured text. `specs/mcp.spec.md`'s
+   tool table says "not measured" rather than guessing from its neighbours.
+5. **`polygenic_scores`: "weight x dosage" became "weight x effect-allele count".** The
+   no-dosing test (section 6, test 9) is deliberately blunt and allow-list-free, and a
+   model skimming a genomics docstring that contains "dosage" is a real hazard, so the
+   sentence gave way rather than the rule. Note the small imprecision this introduces:
+   `_sum_dosage` (`tools.py` ~l.1696-1752) uses 0/1/2 for called and assumed-reference
+   sites but `2.0 * effect_allele_freq`, a fraction, for mean-imputed ones, so
+   "effect-allele count" is exact only for the first case. The clause immediately after
+   it names mean imputation, which is why the wording was kept.
+6. **Verification step 2 could not be run.** It asks for every documented example to be
+   executed against the real deployment; no genome, catalog or reference data exists on
+   this machine and the tests are hermetic. Every factual claim was instead read out of
+   the merged implementation, and the examples are left for the user to run against
+   `genoscope-rz` (listed in the hand-off report).
+7. **Items 1, 5 and 6 of the review list were already resolved in this spec revision**
+   (`_has` already specified with lookarounds, `_sentences` already order-determined,
+   the header already reading D1-D8), and the "1,509" baseline the list mentions
+   corresponds to nothing: re-measuring gives `lineage` 1,491 normalised (1,589 raw),
+   and every figure in section 3's baseline table is correct as written. Only item 4 was
+   a genuine contradiction in the spec text, and the test-4 preamble is amended above so
+   the "Both copies (D6)" paragraph governs.
+8. **`skills/genoscope/SKILL.md` quotes all six limit fragments verbatim** under a pinned
+   `## 9. Limits, always` heading, rather than relying on the pointer-to-instructions
+   fallback test 10 allows. The skill may be the only text a client loads, and D2's
+   one-place rule is about the two full statements, not about a surface that replaces
+   them.

@@ -136,14 +136,18 @@ async def list_vocabulary(kind: str, contains: str | None = None, limit: int = 5
     """Use when you cannot read the resources `genome://prs/topics` or `genome://mesh`
     (your client does not expose resources) and need the exact vocabulary words: the
     polygenic topics that `polygenic_scores(topics=...)` accepts, or the MeSH descriptors
-    that `query_findings(keyword=...)` and `search_literature` match.
-    `kind` is 'prs_topics' (entries carry `score_count` and `traits`, most scores first)
-    or 'mesh' (entries carry `ui`, `n` documents and `major_n`, most frequent first).
-    `contains` is a case-insensitive substring filter (for topics it also matches the trait
-    labels). `limit` (default 50, max 200) + `offset` page the filtered list;
-    `total_matches` is the filtered count and `next` has the call for the next page, plus a
-    ready `polygenic_scores` call for the first topic. The same data as the resources, not
-    a new list."""
+    that `query_findings(keyword=...)` and `search_literature` match. Milliseconds; the
+    same data as the resources, not a new list.
+    Returns `entries`, `total_matches` (the filtered count) and `next`: the call for the
+    next page, plus a ready `polygenic_scores` call for the first topic.
+    Parameters: `kind` is required and is 'prs_topics' (entries carry `score_count` and
+    `traits`, most scores first) or 'mesh' (entries carry `ui`, `n` documents and
+    `major_n`, most frequent first). `contains` (default none) is a case-insensitive
+    substring filter; for topics it also matches the trait labels. `limit` 50 (clamped
+    1-200) with `offset` 0 page the filtered list.
+    Failures: a missing `kind`, or any value but those two, is a structured error listing
+    the choices; a database file that was never built is a `not_found` error, while a
+    built file with no table is an empty result plus a note."""
     if kind not in KINDS:
         raise GenoscopeError(f"invalid kind {kind!r}; choose one of {list(KINDS)}",
                              entity="kind")
