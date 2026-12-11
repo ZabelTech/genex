@@ -25,17 +25,17 @@ from mcp_server import config, pgx, tools
 from mcp_server.errors import GenoscopeError
 from mcp_server.schemas import DiscoverOut, Evidence, Insight
 from mcp_server.server import mcp          # registers every tool
-from mcp_server.tools import discover, genome_summary
+from mcp_server.tools import discover, genome_summary, query_findings
 
 try:
     from test_claim_evidence import (adh1b_fixture, pdrug, pgene, pgx_genes,
-                                     tool_result)
+                                     resolve_next, tool_result)
     from test_discover import _PRS_FULL, _PRS_MINI, build_world, use
     from test_gwas_build import OBO, _Case as _GwasCase, row as grow
     from test_pharmacogenomics import PgxCase, bsite, row
 except ImportError:  # pragma: no cover: `python -m unittest tests.<module>`
     from tests.test_claim_evidence import (adh1b_fixture, pdrug, pgene, pgx_genes,
-                                           tool_result)
+                                           resolve_next, tool_result)
     from tests.test_discover import _PRS_FULL, _PRS_MINI, build_world, use
     from tests.test_gwas_build import OBO, _Case as _GwasCase, row as grow
     from tests.test_pharmacogenomics import PgxCase, bsite, row
@@ -855,7 +855,12 @@ class ReportVersusInstructionTests(unittest.TestCase):
     def test_the_four_measured_strings_get_their_measured_verdicts(self):
         """The four real withholdings from the deployment run, each with the verdict the
         orchestrator gave it. These are the only strings in this file that came from the
-        real catalog rather than from a spec or a fixture."""
+        real catalog rather than from a spec or a fixture.
+
+        D46 (owner) withdrew the dose veto and asked for this to be PROVED rather than
+        assumed: the two withholdings survive it because neither names a risk, an
+        association, a response or a level, so `_reports_rather_than_instructs` refuses
+        them at its first clause and never reaches the question of a dose."""
         for rsid, text, want in self.MEASURED:
             self.assertEqual(self.verdict(text), want, (rsid, text))
 
@@ -894,13 +899,14 @@ class ReportVersusInstructionTests(unittest.TestCase):
     def test_an_instruction_still_withholds_however_it_is_framed(self):
         """The other side, and the reason the reporting test is not a blanket veto: an
         imperative aimed at the reader is advice even in a sentence that also reports a
-        risk, and a dose phrase is advice even when it is framed as an association."""
+        risk. D46 withdrew the dose half of this test (see
+        `test_naming_a_dose_no_longer_vetoes_a_report`); the imperative half is
+        untouched, which is why these strings read the same before and after it."""
         for text in ("Avoid codeine; increased risk of respiratory depression",
                      "Increased risk of myopathy; stop simvastatin",
                      "Do not take clopidogrel: the risk of stent thrombosis is higher",
                      "Never prescribe codeine; risk of apnoea",
-                     "higher doses are associated with increased myopathy risk",
-                     "a lower dose is associated with the same response",
+                     "Reduce the dose; risk of bleeding",
                      "reduction in warfarin", "Lower doses"):
             self.assertIsNotNone(tools._medicine_advice_phrase(text), text)
 
@@ -945,18 +951,54 @@ class ReportVersusInstructionTests(unittest.TestCase):
             "limit", "restrict", "begin", "cease", "consider", "prescribe",
             "administer"}))
 
-    def test_a_dose_phrase_in_the_match_always_withholds(self):
-        """The deliberately conservative half of D41, asserted as a decision rather than
-        left implicit: a matched phrase containing a dose word withholds even when the
-        sentence reports. Every costly false positive measured so far named no dose at
-        all, and a sentence about what dose to take is what D14 exists to stop."""
-        self.assertTrue(tools._reports_rather_than_instructs(
-            "increased myopathy risk for statin", "increased myopathy risk for statin"))
-        self.assertFalse(tools._reports_rather_than_instructs(
-            "higher doses carry increased risk", "higher doses"))
-        self.assertFalse(tools._reports_rather_than_instructs(
-            "Reduce the warfarin dose", "Reduce the warfarin dose"),
-            "no reporting idiom at all")
+    def test_naming_a_dose_no_longer_vetoes_a_report(self):
+        """D46 (owner). D41's conservative half -- a matched phrase containing a dose word
+        withholds even in a sentence that reports -- is WITHDRAWN: "higher doses are
+        associated with increased myopathy risk" is a fact about a published association,
+        not an instruction, and it was the half the spec flagged for this revisit. What
+        decides is now the reporting idiom and the imperative, and nothing else: a
+        sentence with no reporting idiom, or one carrying an instruction to the reader,
+        still withholds however it mentions a dose."""
+        for report in ("increased myopathy risk for statin",
+                       "higher doses are associated with increased myopathy risk",
+                       "higher doses carry increased risk",
+                       "a lower dose is associated with the same response",
+                       "increased risk of myopathy at higher doses"):
+            self.assertTrue(tools._reports_rather_than_instructs(report), report)
+            self.assertIsNone(tools._medicine_advice_phrase(report), report)
+        for advice in ("Reduce the warfarin dose",       # no reporting idiom at all
+                       "Lower doses",
+                       "may require a higher dose",
+                       "Halve the dose; risk of bleeding"):   # an imperative, and a report
+            self.assertFalse(tools._reports_rather_than_instructs(advice), advice)
+            self.assertIsNotNone(tools._medicine_advice_phrase(advice), advice)
+
+    # A RECORDED LIMIT, not an endorsement: these are genuine prescribing instructions
+    # that D46's withdrawal lets through, because each also reports and none opens a
+    # clause with a bare verb form. They are kept here the way D44's genoset gap was kept
+    # -- pinned so the state is visible and a later decision has somewhere to land --
+    # rather than fixed by inventing a rule the owner did not ask for. Telling "should
+    # take a lower dose" from "dose requirement is associated with this genotype" is a
+    # judgement about the decision's scope, so it is the owner's to make.
+    LEAKED = ("Patients at risk should take a lower dose",
+              "The dose should be reduced in carriers at risk of toxicity",
+              "Half the usual dose is recommended for patients at risk of bleeding",
+              "Carriers need a lower warfarin dose; risk of bleeding",
+              "This genotype requires a higher warfarin dose; levels of INR vary")
+
+    def test_a_dose_instruction_that_also_reports_is_shown_a_recorded_limit(self):
+        """D46's measured cost. None of these is in the offline corpus or in shipped data,
+        so only the real `snpedia.db` can say whether the catalog words anything this way;
+        the deploy list carries that re-measurement. An instruction in the bare verb form
+        is still caught, which is what keeps the plainest and most dangerous forms out."""
+        for text in self.LEAKED:
+            self.assertIsNone(tools._medicine_advice_phrase(text),
+                              f"{text!r}: the limit this test records has changed; if "
+                              "that was deliberate, the spec's D46 table changes with it")
+        self.assertIsNotNone(
+            tools._medicine_advice_phrase("Consider a lower dose: risk of adverse "
+                                          "response"),
+            "the same sentence in the bare verb form is still withheld")
 
     def test_cocaine_is_not_a_medicine_and_the_caine_stem_stays(self):
         """D41's second half. Measured over 80 recreational, dietary and biochemical
@@ -1223,35 +1265,244 @@ class WithheldIsReachableByNextTests(unittest.TestCase):
         self.assertIn(out.next[0], [n for n in out.notes
                                     if "the withheld item(s) are at" in n][0])
 
-    def test_a_genoset_has_no_id_addressed_route_so_next_stays_empty(self):
-        """A genoset fires over several variants and `query_findings` has no parameter that
-        names one -- `rsid='gs1'` would query rs1, a different thing entirely. So `next`
-        stays empty rather than carrying a call that goes somewhere else, and the note
-        points at the whole-genome query, which does reach it. Flagged for the reviewer:
-        closing this properly means a new parameter, which D43 does not ask for."""
-        self.assertEqual(tools._norm_rsid("gs1"), "rs1")          # silently wrong
-        self.assertEqual(tools._withheld_next(["gs1"], "good_news"), [])
-        note = tools._medicine_withheld_ids_note(["gs1"], None)
+    def test_a_withheld_genoset_is_offered_through_the_genoset_parameter(self):
+        """D47 (owner) closes D44's gap, so this test's predecessor -- which pinned "no
+        offer for a genoset" -- encoded a limit that no longer exists. What it was really
+        guarding is still guarded, and is the whole reason the parameter is strict: the
+        permissive rsID normaliser must never be the route, because `rsid='gs1'` returns
+        a confident answer about rs1. Every withheld id kind now has a pointer or
+        honestly has none."""
+        self.assertEqual(tools._norm_rsid("gs1"), "rs1")          # still silently wrong
+        self.assertEqual(tools._withheld_next(["gs1"], "good_news"),
+                         ["query_findings(genoset='gs1')"])
+        note = tools._medicine_withheld_ids_note(
+            ["gs1"], tools._withheld_next(["gs1"], "good_news")[0])
         self.assertIn("gs1", note)
-        self.assertIn("query_findings()", note)
-        # a gene name (the pharmacogenomics source) is not a site either
+        self.assertIn("query_findings(genoset='gs1')", note)
+        self.assertNotIn("rsid=", note)
+        # a gene name (the pharmacogenomics source) is still not a site, and the note
+        # falls back to the whole-genome query for it
         self.assertEqual(tools._withheld_next(["CYP2C19"], "actionable"), [])
+        self.assertIn("query_findings()",
+                      tools._medicine_withheld_ids_note(["CYP2C19"], None))
+
+    def test_a_withheld_genoset_is_reachable_by_following_next(self):
+        """D43 end to end for the id kind that could not be reached before D47: the lens
+        withholds the genoset, names it, offers a call, and the call -- parsed and run
+        through `mcp.call_tool`, never eval'd -- returns that genoset with the source text
+        the note promises. A pointer that did not resolve would be worse than none."""
+        import test_discover as td
+        gsets = [(gs, mag, rep,
+                  "Reduce warfarin dose; stop if bleeding" if gs == "gs1" else summ,
+                  crit, p) for gs, mag, rep, summ, crit, p in td._GENOSETS]
+        with mock.patch.object(td, "_GENOSETS", gsets):
+            paths = build_world(os.path.join(self.tmp, "gs"), prs=_PRS_MINI)
+        with use(paths):
+            out = run(discover(lens="good_news", min_evidence="D", limit=25))
+            self.assertIsInstance(out, DiscoverOut, out)
+            self.assertNotIn("gs1", [i.id for i in out.insights])
+            self.assertEqual(out.next, ["query_findings(genoset='gs1')"], out.next)
+            named = [n for n in out.notes if "the withheld item(s) are at" in n]
+            self.assertEqual(len(named), 1, out.notes)
+            self.assertIn(out.next[0], named[0])
+            name, got = resolve_next(out.next[0])
+        self.assertEqual(name, "query_findings")
+        self.assertFalse(got.get("error"), got)
+        self.assertEqual([(f["type"], f["id"]) for f in got["findings"]],
+                         [("genoset", "gs1")])
+        self.assertIn("warfarin", got["findings"][0]["summary"])
+        self.assertTrue(got["findings"][0]["content"], "the source text itself")
 
     def test_the_first_site_named_is_the_first_site_offered(self):
         """Two withholdings: the note lists them sorted and `next` takes the first of
         those, so the offer is stable under paging and does not depend on which source
-        dropped its candidate first."""
+        dropped its candidate first. Since D47 that is literally the first id named --
+        `gs2` here, which the old code skipped for want of a parameter."""
         self.assertEqual(
             tools._withheld_next(["rs999", "rs101", "gs2", "rs999"], "risks"),
-            ["query_findings(rsid='rs101')"])
+            ["query_findings(genoset='gs2')"])
+        self.assertEqual(
+            tools._withheld_next(["rs999", "rs101", "CYP2C19"], "risks"),
+            ["query_findings(rsid='rs101')"], "a gene is skipped, not offered")
 
     def test_the_deck_offers_no_withheld_pointer(self):
         """The decks still do not name ids (naming them breaks `_deck_notes`'s
         de-duplication, D42), so the deck points at the lens and the lens points at the
-        site. A deck `next` naming a withheld site would reintroduce the double note."""
+        site. A deck `next` naming a withheld site would reintroduce the double note --
+        by rsID, and since D47 by genoset too."""
         with use(self.world("deck")):
             out = run(discover(min_evidence="D", limit=25))
-        self.assertFalse([x for x in out.next if "query_findings(rsid=" in x], out.next)
+        self.assertFalse([x for x in out.next if "query_findings(rsid=" in x
+                          or "query_findings(genoset=" in x], out.next)
+
+
+class GenosetParameterTests(unittest.TestCase):
+    """D47 (owner). `query_findings` had no parameter that named a genoset, so a withheld
+    genoset had no pointer (D44) and a genoset reached a caller only through a whole-genome
+    query. The parameter closes that, and its whole design problem is the one D45 names:
+    `_norm_rsid` is a permissive search, so `gs1` becomes `rs1` and a caller sent down that
+    route gets a confident answer about an unrelated variant. So this parameter is strict
+    where that one is permissive, and refuses rather than reinterprets."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        # gs9 is in the catalog and cannot fire (no genome row carries rs999); gs8 is in
+        # the catalog with no criteria at all.
+        import test_discover as td
+        gsets = list(td._GENOSETS) + [
+            ("gs9", 1.0, "Good", "gs nine never fires", "rs999(A;A)", []),
+            ("gs8", 1.0, "Good", "gs eight has no rule", "", [])]
+        with mock.patch.object(td, "_GENOSETS", gsets):
+            cls.paths = build_world(os.path.join(cls.tmp, "w"))
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def find(self, **kw):
+        with use(self.paths):
+            return run(query_findings(**kw))
+
+    def err(self, **kw):
+        return tool_result("query_findings", kw)
+
+    def test_the_prefix_is_required_because_the_rsid_route_is_silently_wrong(self):
+        """The trap D47 points at, asserted on both normalisers side by side. Bare digits
+        are refused too: a pasted rsID's digits would otherwise resolve to a real but
+        unrelated genoset, which is the same silent wrongness pointing the other way."""
+        self.assertEqual(tools._norm_rsid("gs1"), "rs1")           # permissive: a SEARCH
+        for good, want in (("gs1", "gs1"), ("GS1", "gs1"), ("Gs123", "gs123"),
+                           ("  gs7 ", "gs7"), ("gs007", "gs7")):
+            self.assertEqual(tools._norm_genoset(good), want, good)
+        for bad in ("1", "123", "rs1", "rs1815739", "gs", "gs1x", "x gs1", "gs1 and gs2",
+                    "PGS000018", "CYP2C19", "", None):
+            self.assertIsNone(tools._norm_genoset(bad), bad)
+
+    def test_a_genoset_query_returns_that_genoset_with_its_source_text(self):
+        out = self.find(genoset="gs1")
+        self.assertEqual([(f.type, f.id, f.magnitude, f.repute) for f in out.findings],
+                         [("genoset", "gs1", 3.0, "Good")])
+        self.assertEqual(out.total_matches, 1)
+        self.assertTrue(out.findings[0].content, "the genoset page as plain text")
+        self.assertEqual(out.findings[0].pmids, ["1005"])
+        self.assertEqual([f.id for f in self.find(genoset="GS1").findings], ["gs1"])
+
+    def test_it_returns_nothing_else_beside_the_genoset(self):
+        """A caller naming a genoset asked for that rule, not for the page of SNPedia
+        genotypes a bare query returns: the whole point of the parameter is that the
+        withheld-pointer call lands on the one item the note named."""
+        self.assertEqual([f.type for f in self.find(genoset="gs1").findings], ["genoset"])
+        bare = self.find(limit=100)
+        self.assertGreater(len([f for f in bare.findings if f.type == "snpedia"]), 1)
+        self.assertEqual(sorted(f.id for f in bare.findings if f.type == "genoset"),
+                         ["gs1", "gs2", "gs3"])
+
+    def test_a_genoset_in_the_catalog_that_does_not_fire_is_empty_not_an_error(self):
+        """The honest distinction: the rule exists and is not true of this genome, which
+        is a result and not a failure. An id the catalog does not carry IS a failure --
+        the next test -- because answering "nothing" for a typo is the silence Rule 11
+        forbids."""
+        out = self.find(genoset="gs9")
+        self.assertEqual((out.total_matches, out.findings), (0, []))
+
+    def test_an_unknown_genoset_is_a_structured_not_found_through_call_tool(self):
+        with use(self.paths):
+            err = self.err(genoset="gs4242")
+        self.assertTrue(err["error"], err)
+        self.assertEqual(err["error_type"], "not_found")
+        self.assertEqual(err["entity"], "genoset")
+        self.assertIn("gs4242", err["message"])
+        self.assertIn("query_findings()", err["suggestion"])
+
+    def test_a_genoset_with_no_criteria_says_that_rather_than_unknown(self):
+        """Two different states, two different messages: the catalog knows this id but
+        carries no rule for it, so it can never fire and "not in this catalog" would be a
+        lie."""
+        with use(self.paths):
+            err = self.err(genoset="gs8")
+        self.assertEqual(err["error_type"], "not_found")
+        self.assertIn("no criteria", err["message"])
+
+    def test_a_malformed_genoset_is_a_structured_error_through_call_tool(self):
+        """Annotated `-> FindingsOut | ErrorOut`, so the structured error survives the MCP
+        edge instead of becoming an opaque ToolError."""
+        with use(self.paths):
+            for bad in ("gs1x", "1", "rs1815739"):
+                err = self.err(genoset=bad)
+                self.assertTrue(err["error"], bad)
+                self.assertIn("'gs' and digits", err["message"])
+                self.assertIn("gs123", err["suggestion"])
+
+    def test_a_genoset_is_refused_beside_a_site_filter_rather_than_reinterpreted(self):
+        """A genoset is a rule over several variants, so `rsid`/`gene`/`chrom` and
+        `genoset` cannot both be honoured. Silently dropping one of them is how a caller
+        ends up reading an answer to a question it did not ask."""
+        with use(self.paths):
+            for site in ({"rsid": "rs101"}, {"gene": "ACTN3"}, {"chrom": "1"}):
+                err = self.err(genoset="gs1", **site)
+                self.assertTrue(err["error"], site)
+                self.assertIn("cannot be combined", err["message"])
+                self.assertIn("query_findings(genoset='gs1')", err["suggestion"])
+
+    def test_the_genoset_is_still_filtered_by_magnitude_repute_and_keyword(self):
+        """Those filters describe the genoset itself, so they keep working; only the
+        single-site filters conflict. A genoset that fires but fails one of them is an
+        empty result, exactly as it is in a whole-genome query."""
+        self.assertEqual(self.find(genoset="gs1", repute="Bad").total_matches, 0)
+        self.assertEqual(self.find(genoset="gs1", min_magnitude=5.0).total_matches, 0)
+        self.assertEqual(self.find(genoset="gs1", max_magnitude=3.0).total_matches, 1)
+        self.assertEqual([f.id for f in self.find(genoset="gs1",
+                                                  keyword="one good").findings], ["gs1"])
+        self.assertEqual(self.find(genoset="gs1", keyword="zebrafishword").total_matches,
+                         0)
+
+    def test_the_fetch_is_cap_exempt_and_offers_no_whole_genome_next(self):
+        """It is the same kind of call as a bare `rsid` fetch -- one item the caller named
+        -- and D43's withheld pointer leads here, so the source text it promises must
+        arrive whole. `discover()` is offered to a whole-genome query only."""
+        out = self.find(genoset="gs1")
+        self.assertTrue(out._cap_exempt)
+        self.assertNotIn("discover()", out.next)
+        self.assertIn("discover()", self.find(limit=100).next)
+        self.assertFalse(self.find(genoset="gs1", keyword="one good")._cap_exempt,
+                         "a keyword query is a search, not a by-id fetch")
+
+    def test_clumping_a_genoset_query_is_a_no_op_not_a_crash(self):
+        """Clumping is a SNPedia odds-ratio concept over genotypes; a genoset has no
+        locus, so `clump=True` must neither drop it nor fail."""
+        out = self.find(genoset="gs1", clump=True)
+        self.assertEqual([f.id for f in out.findings], ["gs1"])
+        self.assertTrue(out.clumped)
+
+    def test_a_missing_genoset_table_says_so_rather_than_returning_nothing(self):
+        """The same treatment `gene` gets when `gene_lookup` is absent: a filter that
+        cannot be honoured because its table was never built is a loud error, not an
+        empty page that reads as "this genome does not have it"."""
+        d = os.path.join(self.tmp, "nogs")
+        import test_discover as td
+        with mock.patch.object(td, "_GENOSETS", []):
+            paths = build_world(d)
+        c = sqlite3.connect(paths["snpedia"])
+        try:
+            c.execute("DROP TABLE genoset_attrs")
+            c.commit()
+        finally:
+            c.close()
+        with use(paths):
+            err = self.err(genoset="gs1")
+            self.assertEqual(run(query_findings(limit=100)).total_matches > 0, True,
+                             "the rest of the tool still works")
+        self.assertEqual(err["error_type"], "not_found")
+        self.assertEqual(err["entity"], "genoset_attrs")
+
+    def test_a_by_id_genoset_fetch_without_a_genome_is_not_silence(self):
+        """`_genoset_findings` swallows a missing genome because a whole-genome query has
+        other sources to report; an explicit by-id fetch has none, so the same condition
+        must reach the caller."""
+        with use(dict(self.paths, genome=os.path.join(self.tmp, "absent.db"))):
+            err = self.err(genoset="gs1")
+        self.assertTrue(err["error"], err)
 
 
 class SeriousExceptionTests(unittest.TestCase):

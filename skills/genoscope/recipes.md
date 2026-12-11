@@ -84,7 +84,8 @@ resistance), graded A or B at claim level.
 3. If an item has `clump_size` > 1, it stands for several correlated findings at one
    locus; tell it once.
 4. Drill into one the person likes with its `next` (`query_findings(rsid=…)` for the
-   SNPedia text, `search_literature(pmid=…)` for the best cited paper).
+   SNPedia text, `query_findings(genoset=…)` for a genoset's own page,
+   `search_literature(pmid=…)` for the best cited paper).
 
 ## Where I stand (polygenic)
 

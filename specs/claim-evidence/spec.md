@@ -394,10 +394,10 @@ gene only (no summary).
    against this section.
 
    **Measured, not guessed (D33).** The exception list rests on a measurement over every
-   trait string reachable offline -- 4,627 distinct strings from the shipped
+   trait string reachable offline -- 4,750 distinct strings from the shipped
    `traits_panel.json`, `pgx_panel.json`, `acmg_sf.json`, `pgx.NOT_CALLABLE`, the rendered
    CPIC templates, this spec, `decisions.md` and `research.md`, and six test fixture
-   files. 142 of them matched the keyword rule, and the only 19 matches from SHIPPED data
+   files. 143 of them matched the keyword rule, and the only 18 matches from SHIPPED data
    were (a) 13 `acmg_sf.json` phenotype labels, which are correct, (b) the two
    RYR1/CACNA1S `NOT_CALLABLE` reasons ("malignant hyperthermia susceptibility"), which
    `_sensitivity` never reads, and (c) three `traits_panel.json` `caveats`/`curator_note`
@@ -650,18 +650,45 @@ candidates and two of them were plain risk statements a user should see:
 
 A string that REPORTS — a risk, an association, a response, a level — and gives the reader
 no instruction is not advice, whatever medicine or quantifier it names.
-`_reports_rather_than_instructs(text, phrase)` vetoes a match when all three hold:
+`_reports_rather_than_instructs(text)` vetoes a match when both hold:
 
 1. the text contains a reporting idiom (`_DESCRIPTIVE_RE`: `risk`/`risks`, `associat*`,
    `response to`, `levels of`). These are the idioms D41 names and no others: inventing
    more would be guessing at a vocabulary only the deployment can measure;
-2. the matched phrase contains no DOSE word. D41: "a dose phrase that tells the reader what
-   dose to use still withholds". This is the deliberately conservative half — "higher doses
-   are associated with increased myopathy risk" is still withheld, because every costly
-   false positive measured so far named no dose at all, and a sentence about what dose to
-   take is the thing D14 exists to stop;
-3. the text contains no IMPERATIVE aimed at the reader (`_IMPERATIVE_RE`), so "Avoid
+2. the text contains no IMPERATIVE aimed at the reader (`_IMPERATIVE_RE`), so "Avoid
    codeine; increased risk of respiratory depression" is still withheld.
+
+**The dose veto is withdrawn (D46, owner).** D41 had a third clause: a matched phrase
+containing a dose word withheld even in a sentence that reports, which was the
+deliberately conservative half the spec flagged for exactly this revisit. Naming a dose
+does not by itself make a sentence advice — "higher doses are associated with increased
+myopathy risk" is a fact about a published association — so the clause is gone and the
+matched phrase is no longer an argument to the function. **The four measured verdicts are
+unchanged, and that is proved rather than assumed** (`ReportVersusInstructionTests`):
+"reduction in warfarin" and "Lower doses" carry no reporting idiom at all, so clause 1
+refuses them before a dose is ever in question. Measured over the offline corpus, exactly
+five strings change verdict, all of them report-style sentences from `decisions.md` and
+the tests, and none from shipped data.
+
+**A measured consequence, recorded and NOT patched around (D46).** The withdrawal is not
+free. A sentence that both instructs and reports, and whose instruction does not open a
+clause in the bare verb form, is now shown where it used to be withheld:
+
+| sentence | pre-D46 | now |
+| --- | --- | --- |
+| "Patients at risk should take a lower dose" | withhold | **show** |
+| "The dose should be reduced in carriers at risk of toxicity" | withhold | **show** |
+| "Half the usual dose is recommended for patients at risk of bleeding" | withhold | **show** |
+| "Carriers need a lower warfarin dose; risk of bleeding" | withhold | **show** |
+| "This genotype requires a higher warfarin dose; levels of INR vary" | withhold | **show** |
+| "Consider a lower dose: risk of adverse response" | withhold | withhold (bare-form "Consider") |
+
+None of these is in the offline corpus and none is in shipped data, so only the real
+`snpedia.db` can say whether the vocabulary contains them; the deploy list carries the
+re-measurement. They are pinned as a **recorded limit** in a test that says so, in the way
+D44's genoset gap was, rather than fixed by inventing a rule the owner did not ask for: a
+replacement would have to tell "should take a lower dose" from "dose requirement is
+associated with this genotype", which is a judgement about the decision's scope.
 
 **How an imperative is recognised, and why it matters.** An English imperative is the BARE
 verb form at the start of a clause: "Reduce the dose", "Avoid codeine". "Increased",
@@ -682,7 +709,7 @@ belongs with "avoid alcohol" and "stop smoking", which this filter deliberately 
 
 **This class of error cannot be found offline.** The risk-statement idiom lives in the real
 catalog vocabulary, not in a spec or a fixture, which is why it survived three rounds and
-an offline measurement over 4,627 strings. The filter must be re-measured against the real
+an offline measurement over 4,750 strings. The filter must be re-measured against the real
 `snpedia.db` after every change to it; that check is on the deploy list.
 
 **One exemption, narrow and stated: the CPIC insight's own template.** `source == "cpic"`
@@ -725,15 +752,20 @@ The call has to suit the id, because a `next` entry is copied and run:
 | --- | --- | --- |
 | an rsID (`rs4363657`) | `query_findings(rsid='rs4363657')` | — |
 | a polygenic score (`PGS000018`) | `polygenic_scores(score_id='PGS000018')` | `_norm_rsid` reads the trailing digits and would silently query `rs18` |
-| a genoset (`gs1`) | none; `next` stays empty | `_norm_rsid('gs1')` is `rs1`, a different thing entirely |
+| a genoset (`gs1`) | `query_findings(genoset='gs1')` (D47) | `_norm_rsid('gs1')` is `rs1`, a different thing entirely |
 | a gene (`CYP2C19`, pgx) | none, and pgx is deck-only anyway | not a site |
 
 A wrong pointer is worse than no pointer here: both bad cases fail SILENTLY, returning a
-real response about something the caller did not ask about. The genoset case is a known
-limit, not an oversight -- `query_findings` has no parameter that names one, so the note
-points at the whole-genome query, which does reach it, and `next` stays empty rather than
-sending the caller to another variant. Closing it properly means a new parameter, which D43
-does not ask for; it is flagged in the test that pins the behaviour.
+real response about something the caller did not ask about.
+
+**The genoset gap is closed (D47, owner).** D44 recorded it as a limit: `query_findings`
+had no parameter that named a genoset, so a lens withholding only a genoset left `next`
+empty and pointed at the bare whole-genome query. The parameter now exists (see
+`query_findings` in `specs/mcp.spec.md`), so every withheld id kind has a pointer or
+honestly has none, and D43 is complete. The route D45 refused is still refused: the
+parameter takes `gs` and digits and nothing else, so no value of it can be read by the
+permissive `_norm_rsid`. The ids `next` offers are taken in the note's order, which since
+D47 means the first id named unless it is a gene symbol.
 
 The note and `next` are rendered from **one** string, so a client that reads the prose and
 a client that follows `next` always land in the same place.
@@ -745,11 +777,12 @@ deck keeps its single aggregate note and points at the lens; the lens names the 
 points at the genotype. Withholding the advice is right; hiding the existence of the
 finding is not.
 
-Measured over every trait string reachable offline (4,627 distinct strings: the shipped
+Measured over every trait string reachable offline (4,750 distinct strings: the shipped
 `traits_panel.json`, `pgx_panel.json`, `acmg_sf.json`, `pgx.NOT_CALLABLE`, the rendered
 CPIC templates, the bundle's own `skipped`/`guideline_name`/`phenotypes` strings, the
 quoted strings in this spec, `decisions.md` and `research.md`, and six test fixture files),
-the filter matches 39 strings, every one of them text from a spec or a test
+the filter matches 41 strings (re-measured after D46), every one of them instruction text
+from a spec, `decisions.md` or a test
 file and **none at all** from shipped data -- not `traits_panel.json`, not
 `pgx_panel.json`, not `acmg_sf.json`, not `pgx.NOT_CALLABLE` and not the rendered CPIC
 templates. The stem rule matches 41 distinct words across that corpus, every one a medicine
