@@ -293,3 +293,18 @@ escalations that change what the owner gets; the orchestrator settles them here.
   D40's pin is amended to allow exactly that case and no other. The decks still do not
   name ids (naming them breaks the deck's note de-duplication, as D42 found), so the deck
   points at the lens and the lens points at the genotype.
+- **D44. The genoset gap stays open, as a recorded limit.** `query_findings` has no
+  parameter that names a genoset, so a lens that withholds only a genoset leaves `next`
+  empty and its note points at a bare `query_findings()`, which does reach it. Closing it
+  properly means a new parameter, which is a behaviour change this stream is not allowed
+  to make and which the honest alternative -- a call that silently resolves `gs1` to
+  `rs1` -- would be far worse than. It is a named follow-up, recorded in the spec, in
+  `DEPLOY.md` and in the test that pins it.
+- **D45. D43 is amended to what the code can actually honour.** Taken literally it asked
+  for `query_findings(rsid=...)` for every withheld id, which would have been silently
+  wrong: `_norm_rsid` is a permissive search, so `PGS000018` becomes `rs18` and `gs1`
+  becomes `rs1` -- a confident response about an unrelated variant. The call is therefore
+  chosen per id kind: `query_findings(rsid=...)` for an rsID,
+  `polygenic_scores(score_id=...)` for a score, nothing for a genoset or a gene. The note
+  and `next` are rendered from one string so prose and machine-readable pointer cannot
+  name different calls.

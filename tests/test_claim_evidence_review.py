@@ -1053,7 +1053,8 @@ class WithheldIdsAreNamedTests(unittest.TestCase):
         named = [n for n in out.notes if "the withheld item(s) are at" in n]
         self.assertEqual(len(named), 1, out.notes)
         self.assertIn("rs101", named[0])
-        self.assertIn("query_findings(rsid=...)", named[0])
+        # D43: the note names the SAME call `next` carries, concrete and runnable
+        self.assertIn("query_findings(rsid='rs101')", named[0])
         self.assertIn("no medicine-advice filter", named[0])
 
     def test_the_count_note_is_still_there_beside_it(self):
@@ -1120,10 +1121,11 @@ class WithheldIdsAreNamedTests(unittest.TestCase):
         page plus a full withheld list — must still serialise inside the budget."""
         self.assertEqual(tools._MEDICINE_WITHHELD_IDS_MAX, 10)
         many = [f"rs{9000000 + i}" for i in range(40)]
-        note = tools._medicine_withheld_ids_note(many)
+        pointer = tools._withheld_next(many, "good_news")[0]      # the longest form
+        note = tools._medicine_withheld_ids_note(many, pointer)
         self.assertIn("rs9000000", note)
         self.assertIn("and 30 more", note)
-        self.assertEqual(note.count("rs"), 11)      # 10 named + the query_findings hint
+        self.assertEqual(note.count("rs"), 12)   # 10 named + the 2 in the pointer call
         # the worst case this note can reach: a full page of long-trait SNPedia insights
         # carrying three GWAS statements each, plus the note at its maximum length
         import test_discover as td
@@ -1135,6 +1137,7 @@ class WithheldIdsAreNamedTests(unittest.TestCase):
         with use(paths):
             out = run(discover(lens="good_news", min_evidence="D", limit=25))
         out.notes = list(out.notes) + [note]
+        out.next = [pointer]        # D43: `next` costs budget on the same response
         self.assertLessEqual(len(out.model_dump_json()),
                              config.max_response_chars())
         self.assertFalse(out.truncated)
@@ -1146,6 +1149,109 @@ class WithheldIdsAreNamedTests(unittest.TestCase):
         self.assertIn("rs1, rs2", note)
         self.assertEqual(note.count("rs2"), 1)
         self.assertNotIn("more", note)
+
+
+class WithheldIsReachableByNextTests(unittest.TestCase):
+    """D43. D42 made the withheld sites discoverable by READING the note, but a client that
+    follows `next` mechanically -- the whole point of having `next` -- never reached them,
+    because D40 pinned `next` empty on every lens. When a lens withholds, `next` now
+    carries the call that reaches the first withheld item, and nothing else."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def world(self, name, text="Reduce warfarin dose; stop if bleeding", rsid="rs101",
+              **kw):
+        import test_discover as td
+        attrs = [(a[0], *a[1:5], text, a[6]) if a[0] == rsid else a for a in td._ATTRS]
+        with mock.patch.object(td, "_ATTRS", attrs):
+            return build_world(os.path.join(self.tmp, name), prs=_PRS_MINI, **kw)
+
+    def test_a_withholding_lens_points_at_the_site_through_next(self):
+        with use(self.world("one")):
+            out = run(discover(lens="good_news", min_evidence="D", limit=25))
+        self.assertIsInstance(out, DiscoverOut, out)
+        self.assertNotIn("rs101", [i.id for i in out.insights])
+        self.assertEqual(out.next, ["query_findings(rsid='rs101')"], out.next)
+
+    def test_next_and_the_note_can_never_name_different_calls(self):
+        """The reason `next` and the note are rendered from one string: a client that reads
+        the prose and a client that follows `next` must land in the same place, or one of
+        them is being sent somewhere the other knows is wrong."""
+        with use(self.world("agree")):
+            out = run(discover(lens="good_news", min_evidence="D", limit=25))
+        named = [n for n in out.notes if "the withheld item(s) are at" in n]
+        self.assertEqual(len(named), 1, out.notes)
+        self.assertEqual(len(out.next), 1, out.next)
+        self.assertIn(out.next[0], named[0])
+
+    def test_a_lens_that_withheld_nothing_offers_nothing(self):
+        """The amended D40 pin: a withholding is the ONLY thing that puts an entry in a
+        lens's `next`. A lens that grew a page-level offer for any other reason would be a
+        change to the response shape."""
+        clean = build_world(os.path.join(self.tmp, "clean"), prs=_PRS_MINI)
+        with use(clean):
+            for lens in ("surprising", "good_news", "risks", "fun",
+                         "polygenic_extremes"):
+                out = run(discover(lens=lens, min_evidence="D", limit=25))
+                self.assertEqual(out.next, [], lens)
+
+    def test_the_polygenic_lens_points_at_the_score_not_at_a_bogus_rsid(self):
+        """A score id is not a site. `query_findings(rsid='PGS000018')` does not fail
+        loudly -- `_norm_rsid` reads the trailing digits and queries an unrelated variant --
+        so a blanket `query_findings(rsid=...)` would send the caller somewhere wrong and
+        look like it worked. That is why the call is chosen per id kind."""
+        self.assertEqual(tools._norm_rsid("PGS000018"), "rs18")   # silently wrong
+        self.assertEqual(tools._withheld_next(["PGS000018"], "polygenic_extremes"),
+                         ["polygenic_scores(score_id='PGS000018')"])
+
+    def test_the_polygenic_lens_points_at_the_score_end_to_end(self):
+        paths = build_world(os.path.join(self.tmp, "prs"), prs=_PRS_FULL)
+        real = tools._medicine_advice_text
+        with use(paths):
+            kept = run(discover(lens="polygenic_extremes", min_evidence="D", limit=25))
+            self.assertTrue(kept.insights)
+            self.assertEqual(kept.next, [])
+            with mock.patch.object(
+                    tools, "_medicine_advice_text",
+                    lambda *t: "x" if any(x for x in t) else real(*t)):
+                out = run(discover(lens="polygenic_extremes", min_evidence="D", limit=25))
+        self.assertEqual(out.insights, [])
+        self.assertEqual(len(out.next), 1, out.next)
+        self.assertTrue(out.next[0].startswith("polygenic_scores(score_id="), out.next)
+        self.assertIn(out.next[0], [n for n in out.notes
+                                    if "the withheld item(s) are at" in n][0])
+
+    def test_a_genoset_has_no_id_addressed_route_so_next_stays_empty(self):
+        """A genoset fires over several variants and `query_findings` has no parameter that
+        names one -- `rsid='gs1'` would query rs1, a different thing entirely. So `next`
+        stays empty rather than carrying a call that goes somewhere else, and the note
+        points at the whole-genome query, which does reach it. Flagged for the reviewer:
+        closing this properly means a new parameter, which D43 does not ask for."""
+        self.assertEqual(tools._norm_rsid("gs1"), "rs1")          # silently wrong
+        self.assertEqual(tools._withheld_next(["gs1"], "good_news"), [])
+        note = tools._medicine_withheld_ids_note(["gs1"], None)
+        self.assertIn("gs1", note)
+        self.assertIn("query_findings()", note)
+        # a gene name (the pharmacogenomics source) is not a site either
+        self.assertEqual(tools._withheld_next(["CYP2C19"], "actionable"), [])
+
+    def test_the_first_site_named_is_the_first_site_offered(self):
+        """Two withholdings: the note lists them sorted and `next` takes the first of
+        those, so the offer is stable under paging and does not depend on which source
+        dropped its candidate first."""
+        self.assertEqual(
+            tools._withheld_next(["rs999", "rs101", "gs2", "rs999"], "risks"),
+            ["query_findings(rsid='rs101')"])
+
+    def test_the_deck_offers_no_withheld_pointer(self):
+        """The decks still do not name ids (naming them breaks `_deck_notes`'s
+        de-duplication, D42), so the deck points at the lens and the lens points at the
+        site. A deck `next` naming a withheld site would reintroduce the double note."""
+        with use(self.world("deck")):
+            out = run(discover(min_evidence="D", limit=25))
+        self.assertFalse([x for x in out.next if "query_findings(rsid=" in x], out.next)
 
 
 class SeriousExceptionTests(unittest.TestCase):
@@ -2186,9 +2292,12 @@ class RealSourceDeckTests(unittest.TestCase):
                 self.assertIn(f"more than {n} eligible", note[0])
 
     def test_the_old_lenses_offer_nothing_next(self):
-        """D40. `next` is `[]` on every lens but the two decks — the per-insight `next`
-        carries the follow-ups there. A lens that grew a page-level offer would be a
-        change to the response shape and nothing asserted its absence."""
+        """D40, as amended by D43. `next` is `[]` on every lens but the two decks — the
+        per-insight `next` carries the follow-ups there. A lens that grew a page-level
+        offer would be a change to the response shape and nothing asserted its absence.
+        D43 allows exactly ONE exception and no other: a lens that withheld an item
+        carries the call that reaches it (`WithheldIsReachableByNextTests`). This fixture
+        withholds nothing, so the pin still reads `[]` here."""
         with use(self.paths):
             for lens in ("surprising", "good_news", "risks", "fun",
                          "polygenic_extremes"):

@@ -706,16 +706,44 @@ remove a curated trait or the pharmacogene insight it was written for.
 unable to tell that a finding at a site they had asked about existed at all: the four
 withholdings measured on the deployment appeared only in the server log. Each source
 records the ids it dropped (`_LensResult.medicine_withheld_ids`), and the single-lens path
-adds one further note: `"the withheld item(s) are at {ids}; query_findings(rsid=...)
-reports the genotype and the source text itself, with no medicine-advice filter"`. The ids
-are distinct and sorted, and at most `_MEDICINE_WITHHELD_IDS_MAX` (10) are named before the
-rest are counted, because the note costs response budget like any other field.
+adds one further note: `"the withheld item(s) are at {ids}; {pointer} reports the item and
+its source text itself, with no medicine-advice filter"`. The ids are distinct and sorted,
+and at most `_MEDICINE_WITHHELD_IDS_MAX` (10) are named before the rest are counted,
+because the note costs response budget like any other field.
 
-The DECKS deliberately do not name them: `surprising` and `good_news` grade the same
-SNPedia candidates, so a note carrying ids would differ between the two sources and defeat
-`_deck_notes`'s de-duplication, printing the hold-back twice. A deck keeps its single
-aggregate note, and the lens it points at names the sites. Withholding the advice is right;
-hiding the existence of the finding is not.
+**And a single lens REACHES them through `next` (D43).** Naming the sites in prose only
+helps a reader; a client that follows `next` mechanically -- which is what `next` is for --
+never got there, because D40 pinned `next` empty on every lens. So when a lens withholds at
+least one item, `next` carries `_withheld_next(ids, lens)`: one call that reaches the first
+withheld item, in the same order the note names them. **D40's pin is amended to allow
+exactly that case and no other** -- a lens that withheld nothing still offers nothing, and a
+test asserts it on all five.
+
+The call has to suit the id, because a `next` entry is copied and run:
+
+| withheld id | call | why not `query_findings(rsid=...)` |
+| --- | --- | --- |
+| an rsID (`rs4363657`) | `query_findings(rsid='rs4363657')` | — |
+| a polygenic score (`PGS000018`) | `polygenic_scores(score_id='PGS000018')` | `_norm_rsid` reads the trailing digits and would silently query `rs18` |
+| a genoset (`gs1`) | none; `next` stays empty | `_norm_rsid('gs1')` is `rs1`, a different thing entirely |
+| a gene (`CYP2C19`, pgx) | none, and pgx is deck-only anyway | not a site |
+
+A wrong pointer is worse than no pointer here: both bad cases fail SILENTLY, returning a
+real response about something the caller did not ask about. The genoset case is a known
+limit, not an oversight -- `query_findings` has no parameter that names one, so the note
+points at the whole-genome query, which does reach it, and `next` stays empty rather than
+sending the caller to another variant. Closing it properly means a new parameter, which D43
+does not ask for; it is flagged in the test that pins the behaviour.
+
+The note and `next` are rendered from **one** string, so a client that reads the prose and
+a client that follows `next` always land in the same place.
+
+The DECKS deliberately name no ids, in their notes or in `next`: `surprising` and
+`good_news` grade the same SNPedia candidates, so a note carrying ids would differ between
+the two sources and defeat `_deck_notes`'s de-duplication, printing the hold-back twice. A
+deck keeps its single aggregate note and points at the lens; the lens names the sites and
+points at the genotype. Withholding the advice is right; hiding the existence of the
+finding is not.
 
 Measured over every trait string reachable offline (4,627 distinct strings: the shipped
 `traits_panel.json`, `pgx_panel.json`, `acmg_sf.json`, `pgx.NOT_CALLABLE`, the rendered

@@ -5489,12 +5489,36 @@ def _medicine_withhold_note(n, sources) -> str:
 _MEDICINE_WITHHELD_IDS_MAX = 10     # the note names at most this many, then counts
 
 
-def _medicine_withheld_ids_note(ids) -> str:
+def _withheld_next(ids, lens) -> list[str]:
+    """D43. The call that REACHES the first withheld item, for `next`, so a client that
+    follows `next` mechanically gets there without reading the note's prose (D42).
+
+    The call has to suit the id, because `next` entries are copied and run: a polygenic
+    score is reached through `polygenic_scores`, and `query_findings(rsid=...)` would be
+    worse than nothing for one -- `_norm_rsid` reads the trailing digits of a score id and
+    would silently query an unrelated rsID. A genoset id (`gs...`) has no id-addressed
+    route at all for the same reason, so it yields NO entry and the note points at the
+    whole-genome query instead; inventing a parameter for it is not this decision's
+    business. Ids are taken in the note's order, so `next` names the note's first site."""
+    distinct = sorted(set(ids))
+    if not distinct:
+        return []
+    if lens == "polygenic_extremes":
+        return [f"polygenic_scores(score_id={distinct[0]!r})"]
+    site = next((i for i in distinct if _FUN_RSID.fullmatch(i)), None)
+    return [f"query_findings(rsid={site!r})"] if site else []
+
+
+def _medicine_withheld_ids_note(ids, pointer=None) -> str:
     """D42. Name the sites whose text was withheld, so a caller can ask about the finding
     itself. The four withholdings measured on the deployment appeared only in the server
     log, so a user could not tell that a finding at a site they had asked about existed at
     all. Withholding the advice is right; hiding the existence of the finding is not, and
-    `query_findings` reports the genotype with no filter of this kind."""
+    the tool this note names applies no filter of this kind.
+
+    D43: `pointer` is the same string `next` carries, so the prose and `next` can never
+    name different calls. With no pointer (a withheld genoset, which has no id-addressed
+    route) the note names the whole-genome query, which does reach it."""
     # DISTINCT: two lenses can withhold the same candidate, and an id listed twice reads
     # as two findings at two sites.
     distinct = sorted(set(ids))
@@ -5502,7 +5526,7 @@ def _medicine_withheld_ids_note(ids) -> str:
     more = len(distinct) - len(shown)
     return (f"the withheld item(s) are at {', '.join(shown)}"
             + (f" and {more} more" if more > 0 else "")
-            + "; query_findings(rsid=...) reports the genotype and the source text "
+            + f"; {pointer or 'query_findings()'} reports the item and its source text "
               "itself, with no medicine-advice filter")
 
 
@@ -5596,9 +5620,11 @@ def _discover(lens, min_evidence, population, limit, offset) -> DiscoverOut:
             f"a data file this lens reads is unreadable ({type(e).__name__}); "
             f"lens {lens!r} cannot be built from it",
             suggestion="rebuild or restore the catalog, or try another lens") from e
-    lens_notes = list(r.notes)
+    lens_notes, nxt = list(r.notes), []
     if r.medicine_withheld_ids:         # D42: single lenses name the sites, decks do not
-        lens_notes.append(_medicine_withheld_ids_note(r.medicine_withheld_ids))
+        nxt = _withheld_next(r.medicine_withheld_ids, lens)          # D43
+        lens_notes.append(_medicine_withheld_ids_note(
+            r.medicine_withheld_ids, nxt[0] if nxt else None))
     if r.gwas_note:                     # single lenses: after the lens's own notes
         lens_notes.append(r.gwas_note)
     all_notes = notes + lens_notes
@@ -5606,7 +5632,7 @@ def _discover(lens, min_evidence, population, limit, offset) -> DiscoverOut:
     return DiscoverOut(
         total_matches=r.total_matches, lens=lens, population=pop, population_source=src,
         min_evidence=min_evidence, withheld_below_evidence=r.withheld_below_evidence,
-        insights=insights, base_rate=base, notes=all_notes)
+        insights=insights, base_rate=base, notes=all_notes, next=nxt)
 
 
 @mcp.tool()

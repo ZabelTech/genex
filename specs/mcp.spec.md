@@ -512,9 +512,13 @@ Implementation notes:
   (D41): one that names a risk, an association, a response or a level and gives the reader
   no imperative is shown, however many medicines it names, so the SLCO1B1 statin-myopathy
   association reaches the page; a dose phrase or a clause-opening imperative still
-  withholds. A **single lens also names the rsIDs it withheld** (D42), pointing at
-  `query_findings(rsid=...)`, which applies no such filter; the decks give the count only,
-  because their two SNPedia lenses share candidates. Medicine names come from the shipped CPIC bundle's own drug
+  withholds. A **single lens also names the rsIDs it withheld** (D42) and **carries the call that
+  reaches the first of them in `next`** (D43) -- `query_findings(rsid=...)`, which applies
+  no such filter, or `polygenic_scores(score_id=...)` for a withheld score, since
+  `query_findings` would silently read a score id's trailing digits as a different rsID.
+  That is the only page-level `next` entry a lens may carry (D40, as amended). The decks
+  give the count only, with no ids in their notes or `next`, because their two SNPedia
+  lenses share candidates. Medicine names come from the shipped CPIC bundle's own drug
   names plus a list of INN stems (`codeine` is in no bundle). The check runs inside each
   source BEFORE it counts and pages (D34), so `total_matches` and the page agree; when it
   removes the last polygenic item from a `polygenic_extremes` page, `base_rate` goes with
