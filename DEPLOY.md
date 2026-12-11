@@ -179,6 +179,14 @@ the old file keeps working until it is replaced.
   idiom in the real vocabulary would still over-block. Run `discover` across all seven
   lenses and read every `advice about a medicine` note and the sites the single-lens note
   now names: each one should be an instruction, not a report.
+- **Follow the withheld pointer once, on real data (D43).** When a single lens withholds,
+  its `next` now carries the call that reaches the first withheld item -- on the real
+  `snpedia.db` that should be `query_findings(rsid='rs1057910')` for the warfarin string.
+  Run that call and check the finding comes back. The offline fixtures prove the string is
+  built correctly; only the real catalog proves the id it names is one the real
+  `query_findings` can resolve. If a lens withholds a GENOSET, `next` is empty by design
+  and the note points at bare `query_findings()`; that is a known limit, recorded in the
+  spec, because `query_findings` has no parameter that names a genoset.
 - Run the same seven lenses against the real `gwas.db` and grep for the serious hold-back
   count. The serious-keyword exception list was measured over every trait string reachable
   offline (4,627 of them), but the real GWAS Catalog and SNPedia vocabularies are far

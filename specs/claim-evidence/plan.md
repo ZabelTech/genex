@@ -725,3 +725,47 @@ Also recorded, not deviations:
    so a client that follows `next` mechanically will not visit them. Whether `next` should
    carry `query_findings(rsid=...)` when something was withheld is a judgement for you, not
    a defect I should decide on my own.
+
+
+## Deviations, review round 3 continued (D43)
+
+1. **The pointer is chosen per id kind, because `next` entries are run, not read.** D43
+   words the offer as `query_findings(rsid=...)`, and for an rsID that is exactly what it
+   is. But a single lens can withhold a **polygenic score** (`polygenic_extremes`) or a
+   **genoset** (`surprising`/`good_news`/`risks`), and `_norm_rsid` is a permissive
+   `(?:rs)?(\d+)$` search: `PGS000018` becomes `rs18` and `gs1` becomes `rs1`. Either
+   pointer would return a real, confident response **about a different thing** -- a silent
+   wrong answer, which is worse than no answer. So `_withheld_next(ids, lens)` emits
+   `polygenic_scores(score_id=...)` for a score, `query_findings(rsid=...)` for the first
+   withheld rsID, and nothing for a genoset or a gene name. Both silently-wrong cases are
+   asserted in the tests as the reason, not just the rule.
+
+2. **The genoset case is a documented limit, not a closure.** `query_findings` has no
+   parameter that names a genoset -- they are returned only on a whole-genome query -- so a
+   genoset-only withholding leaves `next` empty and the note points at bare
+   `query_findings()`, which does reach it. Giving genosets an id route means a new
+   parameter, which D43 does not ask for and I did not add. Flagged here and in the test
+   that pins it.
+
+3. **The note and `next` are rendered from one string.** `_medicine_withheld_ids_note` now
+   takes the pointer `next` carries. This also corrected a defect in my own D42 note: it
+   said `query_findings(rsid=...)` unconditionally, so on the `polygenic_extremes` lens it
+   told the reader to make a call that cannot reach the withheld score. One string means
+   prose and `next` cannot name different calls, and a mutation that lets them diverge is
+   red.
+
+4. **D40's pin is amended in place, not replaced.** The existing test still asserts
+   `next == []` on all five old lenses in a fixture that withholds nothing, with a
+   docstring naming the single exception and where it is pinned; the positive case lives in
+   `WithheldIsReachableByNextTests`. A mutation that offers the pointer when nothing was
+   withheld is red against both.
+
+5. **The decks are unchanged**, in notes and in `next`. Naming ids there breaks
+   `_deck_notes`'s de-duplication (the D42 finding, now stated in the spec), so the deck
+   points at the lens and the lens points at the item. A mutation adding a withheld-site
+   pointer to a deck's `next` is red.
+
+6. **Budget.** `next` is not the `LIST_FIELD`, so capping never sheds it; it is measured
+   as part of the serialised response like any other field. The D42 worst-case test now
+   also sets `next`, so the full page plus the maximal note plus the offer is asserted
+   inside `config.max_response_chars()` with `truncated` false.
