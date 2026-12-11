@@ -308,3 +308,19 @@ escalations that change what the owner gets; the orchestrator settles them here.
   `polygenic_scores(score_id=...)` for a score, nothing for a genoset or a gene. The note
   and `next` are rendered from one string so prose and machine-readable pointer cannot
   name different calls.
+
+## Owner decisions, post-merge
+
+- **D46 (owner). Naming a dose does not by itself make a sentence advice.** The dose-word
+  veto in `_reports_rather_than_instructs` is removed: a sentence that reports a risk, an
+  association, a response or a level, and instructs the reader to do nothing, is shown
+  even when it names a dose. "Higher doses are associated with increased myopathy risk"
+  is a fact about a published association, and withholding it was the conservative half
+  the spec flagged for exactly this revisit. The instruction clauses are untouched, so
+  "reduction in warfarin dose" and "Lower doses" -- which carry no reporting idiom --
+  must still be withheld; prove that on the measured strings rather than assume it.
+- **D47 (owner). `query_findings` gets a parameter that names a genoset.** D44's gap is
+  closed as a behaviour change rather than left as a limit: a lens that withholds a
+  genoset can then offer a call that reaches it, so every withheld id kind has a pointer
+  and D43 is complete. The permissive rsID normaliser must not be the route -- that is
+  the silent-wrongness D45 exists to prevent.

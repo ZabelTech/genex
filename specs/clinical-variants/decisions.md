@@ -125,3 +125,19 @@ The owner can veto any of them later; D7 in particular is a product choice.
 - **D27. Call quality is built only for findings that survive the gate**, and
   out-of-range `dp`/`gq` values are coerced rather than raising, so no error path can
   depend on a hidden row.
+
+## Owner decisions, post-merge
+
+- **D28 (owner). Keep the redaction, add a narrow way out of it.** D26 stands: the
+  condition name is withheld and the finding is kept. But the only existing way to read
+  the withheld name is `include_sensitive=True`, which also reveals every finding in
+  BRCA1/2 and the rest of the gated set -- a far bigger step than the person asked for,
+  and the one thing the gate exists to make deliberate. So the redaction needs its own
+  opt-in, independent of the sensitive gate: a caller can ask for unredacted condition
+  names on findings in non-gated genes **without** opening the sensitive gate, and
+  opening the sensitive gate continues to unredact as it does today. The withheld phrase
+  must name the narrow option, not the wide one. This is not a weakening: the condition
+  **ids** are already in the response and `MedGen:CN377758` resolves straight back to
+  "BRCA2-related cancer predisposition", so today's redaction is a speed bump for a
+  reader who did not ask, not a secret -- and a speed bump with no marked way past it is
+  just a dead end.

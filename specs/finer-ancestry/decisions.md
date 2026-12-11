@@ -260,3 +260,17 @@ escalations that change what the owner gets; the orchestrator settles them here.
   Both numbers come from the build, neither is typed by hand, and the sentence stays true
   whichever way the genome-wide measurement moves. The builder logs the per-cell figures
   and `FINER_ANCESTRY_DATA.md` shows them.
+
+## Owner decisions, post-merge
+
+- **D37 (owner). The section always ships, quoting its measured accuracy. The runtime
+  floor is removed.** D24's hard 90% cutoff is withdrawn by the owner: a placed person is
+  told where they were placed and how accurate that placement is for *their* group, and
+  they judge it. The reader must not withhold the section on accuracy grounds at all.
+  What stays: the accuracy sentence quotes the measured figure, the confidence interval
+  and the placed fraction **for the group the person was placed in**, never the overall
+  97.4% (D24's other half, which the owner did not change); the D30/D32 qualifier about
+  mixed ancestry being often but not always detected; and the build-time 93.0% bar for
+  *adopting a finer partition*, which is a question about which partition to ship and not
+  about hiding a result from the person it describes. The 3-chromosome trial build, whose
+  weakest group measured 87.5% and was withheld, must now ship that number instead.
