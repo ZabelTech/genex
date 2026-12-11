@@ -16,6 +16,61 @@ mounted at `/data`; the app's `ref/`, `data/`, `uploads/` are symlinks into it
 is **not** downloaded on the server and **not** baked into the image — you push
 the already-built local artifacts onto the volume once (step 3).
 
+## 0. This release, in order
+
+The insight-surface release added five catalogs and two per-genome backfills.
+Every step below has its own section later in this file with the details; this
+is the order and what it costs. Nothing here is optional unless marked: a
+missing catalog does not break the server, but the tool that needs it reports
+itself unavailable, which is the honest outcome and not the intended one.
+
+**Built off the box** (needs disk and network; then seeded onto the volume as
+in step 3). The repo carries the pharmacogenomics bundle and the lineage data
+files already, so they need no build.
+
+| # | Build | Output | Cost |
+|---|---|---|---|
+| 1 | `build_clinvar.py --download --download-gencc` | `data/clinvar.db` | ~130 MB |
+| 2 | `build_prs_performance.py --src-dir <PGS metadata>` | `data/prs_performance.db` | 3.3 MB; EBI FTP refuses connections intermittently, so use `curl --retry 8 --retry-all-errors --retry-connrefused` |
+| 3 | `build_gwas.py --download` | `data/gwas.db` | compare `pairs`, `rsids` and `rows_no_pmid` against the previous build: the count should **fall**, because the UK Biobank cohort check now recognises six more spellings |
+| 4 | `build_finer_ancestry.py all --work <dir outside the repo> --ld-regions none` | `data/finer_ancestry.db` | 14.4 GiB download, 4–6 h, ~20 GB free, plus 1–2 h for the second partition. **Needs a machine named by the owner.** Until it runs, `lineage()`'s finer-ancestry section reports itself not installed |
+| 5 | `build_gene_lookup.py --dbsnp ref/dbsnp_GRCh37_chr.vcf.gz --snpedia data/snpedia.db` | updates `snpedia.db` | 15–20 min dbSNP scan. **Until this runs**, `gene_lookup` keeps one symbol per variant, so a finding whose *second* gene is on the ACMG list can still be shown as light |
+
+**On the box, after the volume is seeded.**
+
+| # | Step | Cost |
+|---|---|---|
+| 6 | `setup.sh` step 6: prepare the 1000 Genomes sites file | 3 m 44 s measured on rz; 841 MB + index |
+| 7 | `build_allele_freq.py --genome uploads/<id>/result.sqlite`, per genome | 4 m 38 s measured; the genome file grows 486 MB → 761 MB |
+| 8 | `build_genome_summary.py --genome uploads/<id>/result.sqlite`, per genome | **not optional in practice**: without it `genome_summary` takes 20.7 s on a real genome instead of well under a second, and `lineage` pays a bounded probe instead of the stored statistics |
+| 9 | `build_mesh.py`, per genome corpus | a corpus built before this script has no `ui` column; the MeSH vocabulary lists without it, but the term ids are null |
+
+**Checks only real data can make.** Each of these found a defect during this
+release, which is why they are listed rather than assumed.
+
+1. **Re-measure the medicine filter against the real `snpedia.db`**, after any
+   change to it. Expected: `rs1057910` ("reduction in warfarin") and
+   `rs2279343` ("Lower doses") withheld; `rs4363657` ("increased myopathy risk
+   for statin") and `rs16969968` ("lower risk for cocaine") **shown**. The
+   reporting-idiom list holds only four idioms, so a fifth in the real
+   vocabulary would over-block again and only this run can tell you.
+2. **Follow the withheld pointer once**: a withholding lens should offer
+   `query_findings(rsid='rs1057910')`; run it and check the finding comes back.
+3. **The serious-condition keyword check against the real `gwas.db`** — 143
+   matches over the 4,627 strings available offline, all correct there.
+4. **`clinical_variants` grades against the real ClinVar**, including that a
+   condition naming a gated gene is withheld while its finding is kept.
+5. **A clinician's eye on the CYP3A5 line.** Its comparator is the modal allele
+   paired with itself, not the population-typical phenotype; it is the one gene
+   whose behaviour the fix changed.
+6. **`lineage()`'s four sections** (verified once on the real genome: maternal
+   H2a1c, paternal I-DF29, 5 of 13 archaic items carried, finer ancestry
+   reporting itself not installed; 1.6 s warm).
+7. **The documented examples** in the docstrings, `skills/genoscope/SKILL.md`
+   and `recipes.md`, run against the deployment.
+8. **The callable-track scan time** for finer ancestry on a real genome; the
+   data document records it as not measured.
+
 ## 1. One-time setup
 
 ```sh
