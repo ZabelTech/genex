@@ -3019,8 +3019,42 @@ _TIER_LABEL = {4: "a meta-analysis, systematic review or guideline",
                3: "a controlled or comparative study",
                2: "a review or case report",
                1: "an untyped paper"}
-_PRS_KNOWN_CAVEATS = ("low_coverage", "palindromic", "no_published_evaluation",
-                      "not_evaluated_in_population")
+# Every caveat token `_polygenic_scores` can put on a `RiskFactor`, mapped to the grade
+# cap its meaning justifies ("C" = at most C; None = no cap, B still reachable). A token
+# our own code emits is known BY DEFINITION, so it belongs here with a decision; the
+# fail-closed D in `_grade_prs` is the net for a token that is NOT ours — from data, or
+# from future code nobody has classified yet. Reaching that net with one of our own tokens
+# was a registration bug: `_prs_basis` then printed "unrecognised caveat 'x'", which is
+# false about a string this file writes.
+# `tests/test_prs.py::PrsCaveatRegistrationTests` derives the emitted set from the AST of
+# `_polygenic_scores`, so adding a token without a decision here fails the suite.
+_PRS_CAVEAT_CAP = {
+    # (1) The published EVIDENCE is weak (api-upgrades D4): B additionally requires an
+    # evaluation in the person's superpopulation, so the absence of one caps at C.
+    "no_published_evaluation": "C",
+    "not_evaluated_in_population": "C",
+    # (2) The score's INPUTS are unreliable — the evidence is fine, this genome's reading
+    # of it is not. `low_coverage` has always capped at C; the two artifact flags say the
+    # same kind of thing about an extreme percentile, so they cap the same way.
+    "low_coverage": "C",
+    "homref_sensitive": "C",
+    "platform_sensitive": "C",
+    # (3) Visible but not a defect: scored on the reported strand and flagged, never
+    # silently mis-dosed. Decided B when the grade table was written.
+    "palindromic": None,
+    # (4) No percentile at all. The published evidence is unchanged and the inputs are
+    # fine — only a derived output is missing — so "no cap" is the reading that follows
+    # from (1)-(3). It is NOT applied here: the grade is also the collapse key, and at B
+    # these would OUTRANK an interpretable score, which api-upgrades spec 1.1's cross-tool
+    # invariant ("an X member grades D and loses on grade") and
+    # test_api_upgrades.CollapseHelperTests pin against. Registered at today's grade so
+    # the basis string stops lying; the cap itself is an open question for the owner.
+    "no_reference_distribution": "D",
+    "reference_distribution_outdated": "D",
+}
+# The names only, derived — `_PRS_CAVEAT_CAP` above is the single source of truth. Kept
+# under this name because api-upgrades D4 and its spec/research/plan all refer to it.
+_PRS_KNOWN_CAVEATS = tuple(_PRS_CAVEAT_CAP)
 _MISSING_POP_FREQ_NOTE = ("population frequency table (pop_freq) is not built; "
                           "genotype rarity is unavailable")
 _ARTIFACT_SENTENCE = (" A value beyond every reference individual can also indicate a "
@@ -3297,11 +3331,15 @@ def _snpedia_basis(n, m, r, best_tier) -> str:
 
 
 def _grade_prs(caveats, ancestry_flag) -> str:
-    """B..D (never A) for a PGS Catalog score; D fails closed on an unknown caveat."""
-    if any(c not in _PRS_KNOWN_CAVEATS for c in caveats):
+    """B..D (never A) for a PGS Catalog score: the worst cap over the caveats present in
+    `_PRS_CAVEAT_CAP`, with `ancestry_flag` capping at C (api-upgrades D4). A caveat that
+    table does not classify is D, fail closed — that net is for a token from data or from
+    unclassified future code, never for one `_polygenic_scores` emits (pinned by
+    test_prs.PrsCaveatRegistrationTests)."""
+    caps = [_PRS_CAVEAT_CAP.get(c, "D") for c in caveats]
+    if "D" in caps:
         return "D"
-    if ("low_coverage" in caveats or "no_published_evaluation" in caveats
-            or "not_evaluated_in_population" in caveats or ancestry_flag):
+    if ancestry_flag or "C" in caps:
         return "C"
     return "B"
 
@@ -3813,6 +3851,20 @@ def _discover_prs(pop, min_evidence, limit, offset) -> _PrsResult:
     prs.db / not precomputed) propagates: the user asked for this lens, so fail loud."""
     out = _polygenic_scores(None, None, None, 0.9, pop, "coverage_desc", 10 ** 9, 0)
     notes = []
+    # Percentiles withheld because prs.db's distributions predate the current scoring code
+    # ([[prs-scoring]] "Version gate"). Those factors drop out of `scored` below, so
+    # without this the deck would say "no trait in a tail" — true but read as "nothing
+    # stands out", when the truth is that nothing could be measured. A plain note, not a
+    # `_shortfall` one, because `highlights` drops shortfall notes and it loses its PRS
+    # items to the same cause. (`actionable` has no PRS source, so it loses nothing.)
+    outdated = [f for f in out.factors if "reference_distribution_outdated" in f.caveats]
+    if outdated:
+        notes.append(
+            f"{len(outdated)} score(s) have no percentile: prs.db's reference "
+            "distributions were built by older scoring code, so percentiles are withheld "
+            "rather than served miscalibrated. Raw scores and coverage are unaffected. "
+            "Rebuild with build_prs_distributions.py --fill-eaf (see DEPLOY.md, PRS "
+            "catalog rollout).")
     scored = [f for f in out.factors if f.percentile is not None]
     homref = [f for f in scored if "homref_sensitive" in f.caveats]
     scored = [f for f in scored if "homref_sensitive" not in f.caveats]
@@ -3898,8 +3950,14 @@ def _discover_prs(pop, min_evidence, limit, offset) -> _PrsResult:
             _shortfall(notes, shortfall,
                        _withheld_note(len(withheld) - wm, min_evidence))
     if total == 0 and not withheld:
+        # Name the real cause when every score lost its percentile: "no trait in a tail"
+        # is literally true but reads as a measured negative result (Rule 11). A non-empty
+        # `outdated` is enough to mean "every score": the version stamp is a property of
+        # prs.db, not of a score, so either every percentile is served or none is.
         _shortfall(notes, shortfall,
-                   "no candidates for lens 'polygenic_extremes': no trait in a tail")
+                   "no candidates for lens 'polygenic_extremes': "
+                   + ("every score's percentile was withheld (reference distributions "
+                      "outdated)" if outdated else "no trait in a tail"))
     for n in (_PERF_MISSING_NOTE, _PERF_UNREADABLE_NOTE):
         if n in out.notes:   # grading happened without the validation signal
             notes.append(n)

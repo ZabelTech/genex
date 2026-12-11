@@ -340,8 +340,12 @@ class RiskFactor(BaseModel):
     # scoring code; the percentile is withheld until they are rebuilt), or (only when the
     # PGS Catalog performance data is built) "no_published_evaluation" /
     # "not_evaluated_in_population" (the person's superpopulation was never evaluated).
-    # Neither "platform_sensitive" nor "reference_distribution_outdated" is in
-    # tools._PRS_KNOWN_CAVEATS, so an insight carrying one grades D (fail closed).
+    # Every token here is registered in tools._PRS_CAVEAT_CAP with the grade cap its
+    # meaning justifies: at most C where the published evidence is weak or this genome's
+    # reading of the score is unreliable, no cap for "palindromic", and D for the two that
+    # leave no percentile at all. A token NOT in that table is graded D, fail closed —
+    # that net is for a caveat from data or from unclassified code, never for one this
+    # server writes.
     validation: PrsValidation | None = None   # null when performance data is not built
     # best_per_trait=True only: how many other scores share this score's trait key
     other_scores_for_trait: int | None = None

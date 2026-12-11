@@ -316,7 +316,7 @@ _PRS_MINI = [_spec("PGS030", "Trait Thirty", "EFO_30", 100),
              _spec("PGS070", "Trait Seventy", "EFO_70", 50)]
 
 
-def _build_prs(path, specs):
+def _build_prs(path, specs, stamped=True):
     c = sqlite3.connect(path)
     build_prs_models.create_schema(c)
     # The distributions below stand for ones a current `build_prs_distributions --fill-eaf`
@@ -324,8 +324,13 @@ def _build_prs(path, specs):
     # unstamped prs.db means "built by older scoring code": the tool then withholds every
     # percentile with a `reference_distribution_outdated` caveat, which would leave this
     # world with no scored insight at all rather than the deck these tests are about.
-    c.execute("INSERT OR REPLACE INTO prs_meta VALUES ('distributions_version', ?)",
-              (str(tools._PRS_SCORING_VERSION),))
+    # `stamped=False` builds that older-prs.db world on purpose (the state of a deployed
+    # prs.db that has not been rebuilt yet) — stamped HERE rather than by a later UPDATE,
+    # because config.catalog_sig is "size:mtime" at second resolution, so writing to
+    # prs.db after the precompute may or may not stale it.
+    if stamped:
+        c.execute("INSERT OR REPLACE INTO prs_meta VALUES ('distributions_version', ?)",
+                  (str(tools._PRS_SCORING_VERSION),))
     for s in specs:
         c.execute("INSERT INTO prs_scores VALUES (?,?,?,?,?,?,?)",
                   (s["id"], s["rep"], s["efo"], "beta", s["total"], "GRCh37", None))
@@ -379,12 +384,14 @@ def build_gwas_mirror(path, pairs, *, release="2026-12-08", aliases=(), meta=Tru
 
 def build_world(d, *, pop_freq=True, citation_tables=True, pubmed="full", snpedia=True,
                 dpgq=True, prs=None, precompute=True, huge_genoset=False, n_markers=20,
-                gwas=None, gwas_kwargs=None):
+                gwas=None, gwas_kwargs=None, prs_stamped=True):
     """Build fixture DBs under `d`; returns the five paths. `pubmed`: 'full' | 'no_tier'
     (no evidence_tier/retracted columns) | 'no_retracted' | 'absent'. `prs`: a spec list
-    or None (prs.db absent). `gwas`: a list of pair tuples for build_gwas_mirror, or None
-    (gwas.db absent — the default, so no test depends on a mirror it did not ask for, and
-    none can silently read the repo's own data/gwas.db)."""
+    or None (prs.db absent). `prs_stamped=False` leaves prs_meta unstamped, the state of a
+    deployed prs.db built by older scoring code (percentiles withheld). `gwas`: a list of
+    pair tuples for build_gwas_mirror, or None (gwas.db absent — the default, so no test
+    depends on a mirror it did not ask for, and none can silently read the repo's own
+    data/gwas.db)."""
     os.makedirs(d, exist_ok=True)
     paths = {k: os.path.join(d, f"{k}.db")
              for k in ("genome", "snpedia", "pubmed", "prs", "gwas")}
@@ -397,7 +404,7 @@ def build_world(d, *, pop_freq=True, citation_tables=True, pubmed="full", snpedi
         _build_pubmed(paths["pubmed"], tiers=pubmed != "no_tier",
                       retracted_col=pubmed != "no_retracted")
     if prs is not None:
-        _build_prs(paths["prs"], prs)
+        _build_prs(paths["prs"], prs, stamped=prs_stamped)
         if precompute:
             build_prs_precomputed.main(["--genome", paths["genome"], "--prs", paths["prs"]])
     return paths
@@ -1465,6 +1472,62 @@ class DiscoverPrsAllMismatchTests(_WorldCase):
         outer = run(discover(lens="polygenic_extremes", population="AFR"))
         self.assertEqual(inner.notes, outer.notes)
         self.assertEqual(len(outer.notes), len(set(outer.notes)))
+
+
+class DiscoverPrsOutdatedDistributionsTests(_WorldCase):
+    """prs.db built by older scoring code: every percentile is withheld, so the deck has
+    nothing to rank. It used to report that as "no trait in a tail" — a measured negative
+    result — and `highlights` dropped its PRS items with no note at all. A silent,
+    plausible-looking empty answer is worse than a loud one (Rule 11), and "rebuild
+    prs.db before deploying" is exactly the precondition that gets forgotten."""
+    world_kwargs = {"prs": _PRS_FULL, "prs_stamped": False, "gwas": []}
+
+    OUTDATED = ("score(s) have no percentile: prs.db's reference distributions were built "
+                "by older scoring code")
+
+    def test_the_lens_says_the_percentiles_were_withheld_and_what_fixes_it(self):
+        out = run(discover(lens="polygenic_extremes", population="EUR"))
+        self.assertEqual(out.insights, [])
+        self.assertEqual(out.base_rate.traits_evaluated, 0)
+        note = next(n for n in out.notes if self.OUTDATED in n)
+        self.assertIn("build_prs_distributions.py --fill-eaf", note)   # the fix
+        self.assertIn("Raw scores and coverage are unaffected", note)  # what still works
+        # the reason given for the empty page names the cause, not "no trait in a tail"
+        self.assertIn("no candidates for lens 'polygenic_extremes': every score's "
+                      "percentile was withheld (reference distributions outdated)",
+                      out.notes)
+        self.assertNotIn("no candidates for lens 'polygenic_extremes': no trait in a tail",
+                         out.notes)
+
+    def test_the_count_is_the_number_of_withheld_scores(self):
+        """Not a flag: the note must say how many scores it is talking about, so a partial
+        rebuild is distinguishable from a whole one."""
+        out = run(discover(lens="polygenic_extremes", population="EUR"))
+        withheld = [f for f in run(polygenic_scores(limit=100)).factors
+                    if "reference_distribution_outdated" in f.caveats]
+        self.assertTrue(withheld)
+        self.assertTrue(any(n.startswith(f"{len(withheld)} score(s) have no percentile")
+                            for n in out.notes), out.notes)
+
+    def test_highlights_carries_the_same_note(self):
+        """`highlights` loses its PRS items to the same cause, so it must say so. The note
+        is a degradation note, not a `_shortfall` one, precisely because the deck drops
+        shortfall notes (they are computed against the source's own 25-item list)."""
+        out = run(discover(lens="highlights", population="EUR"))
+        self.assertTrue(any(self.OUTDATED in n for n in out.notes), out.notes)
+        self.assertFalse(any(i.kind == "polygenic_score" for i in out.insights))
+        # and the shortfall half of the pair is still dropped by the deck, as before
+        self.assertFalse(any("no candidates for lens 'polygenic_extremes'" in n
+                             for n in out.notes))
+
+    def test_raw_scores_still_served_so_the_claim_in_the_note_is_true(self):
+        """The note promises raw scores and coverage are unaffected; hold it to that."""
+        out = run(polygenic_scores(score_id="PGS030"))
+        f = out.factors[0]
+        self.assertIsNone(f.percentile)
+        self.assertIn("reference_distribution_outdated", f.caveats)
+        self.assertIsNotNone(f.raw_score)
+        self.assertGreater(f.coverage, 0)
 
 
 if __name__ == "__main__":

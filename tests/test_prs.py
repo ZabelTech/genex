@@ -19,6 +19,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from unittest import mock
 
 import numpy as np
@@ -1011,6 +1012,21 @@ class PrsAlleleMatchingTests(unittest.TestCase):
             self.assertFalse(_prs_distributions_current(c))   # stamp dropped up front
             c.close()
 
+    def test_a_catalog_built_before_prs_meta_existed_is_not_current(self):
+        """The fail-safe that actually fires on a rollout: every deployed prs.db predates
+        the `prs_meta` table, so the gate must read a MISSING table as "not current", not
+        raise. Untested until now, which left the one branch the first deploy takes to
+        chance."""
+        from mcp_server.tools import _prs_distributions_current
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "old.db")
+            c = sqlite3.connect(db)
+            build_prs_models.create_schema(c)
+            c.execute("DROP TABLE prs_meta")         # the pre-prs_meta catalog shape
+            c.commit()
+            self.assertFalse(_prs_distributions_current(c))
+            c.close()
+
     @unittest.skipUnless(shutil.which("bcftools"), "bcftools required for region reads")
     def test_fill_eaf_parallel_matches_single_threaded(self):
         """The worker path (EAFs returned per region, streamed via a temp file, then
@@ -1131,6 +1147,163 @@ class PrsAutoRefreshTests(unittest.TestCase):
                 pass
         ping.assert_not_called()
         self.assertIsNone(prs_refresh._awake_thread)
+
+
+def _emitted_prs_caveats():
+    """The caveat tokens `_polygenic_scores` can attach to a RiskFactor, read out of the
+    SOURCE rather than typed here: every string literal appended to a `caveats` list in
+    that function. Returns (tokens, appends, literal_appends): the two counts let the
+    caller check the scan actually read every append, so an append of a COMPUTED token
+    cannot slip through unseen. No count and no token is written out here — a hand-typed
+    list is exactly the thing that goes stale when someone adds a caveat."""
+    import ast
+    import inspect
+
+    from mcp_server import tools
+    src = inspect.getsource(tools)
+    fn = next(n for n in ast.walk(ast.parse(src))
+              if isinstance(n, ast.FunctionDef) and n.name == "_polygenic_scores")
+    tokens, appends, literal_appends = set(), 0, 0
+    for node in ast.walk(fn):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "append"):
+            continue
+        target = node.func.value          # `caveats` or `f.caveats`
+        if (target.id if isinstance(target, ast.Name)
+                else getattr(target, "attr", None)) != "caveats":
+            continue
+        appends += 1
+        literals = {a.value for a in node.args
+                    if isinstance(a, ast.Constant) and isinstance(a.value, str)}
+        literal_appends += bool(literals)
+        tokens |= literals
+    return tokens, appends, literal_appends
+
+
+class PrsCaveatRegistrationTests(unittest.TestCase):
+    """`_grade_prs` grades an unclassified caveat D and `_prs_basis` calls it
+    "unrecognised ... fail closed". That net is for a token from data or from code nobody
+    has classified — a token our own code writes is known by definition, so reaching the
+    net with one of ours is a registration bug, and the message is then false about a
+    string this repo wrote. These tests make adding a caveat without a grade decision a
+    test failure instead of a silent D."""
+
+    def test_every_emitted_caveat_is_registered(self):
+        from mcp_server.tools import _PRS_CAVEAT_CAP
+        tokens, appends, literal_appends = _emitted_prs_caveats()
+        self.assertTrue(tokens, "the scan found no caveats.append() at all — it has "
+                                "stopped reading the function it is meant to audit")
+        self.assertEqual(literal_appends, appends,
+                         "a caveat is appended as a computed value, so this scan cannot "
+                         "see its token; register it by hand and relax this check")
+        self.assertEqual(tokens, set(_PRS_CAVEAT_CAP),
+                         "_PRS_CAVEAT_CAP must hold exactly the tokens "
+                         "_polygenic_scores emits: decide a grade cap for a new one, or "
+                         "drop the stale entry")
+
+    def test_caps_are_from_the_grade_vocabulary(self):
+        """A cap is "C", "D" or None (no cap, B reachable). "A" is unreachable for a PGS
+        score and "B" would be written as None, so either would be a typo."""
+        from mcp_server.tools import _PRS_CAVEAT_CAP
+        self.assertTrue(set(_PRS_CAVEAT_CAP.values()) <= {"C", "D", None},
+                        _PRS_CAVEAT_CAP)
+
+    def test_grade_table_for_the_registered_tokens(self):
+        """Why each cap: the two artifact flags say this genome's READING of the score is
+        unreliable, the same kind of statement `low_coverage` makes, so they cap at C like
+        it (and so they are reachable at min_evidence='C' instead of only 'D'). The two
+        percentile-absent tokens stay D: the grade is also the collapse key, and at B a
+        score with no percentile would outrank an interpretable one."""
+        from mcp_server.tools import _grade_prs as g
+        self.assertEqual(g(["homref_sensitive"], None), "C")
+        self.assertEqual(g(["platform_sensitive"], None), "C")
+        self.assertEqual(g(["platform_sensitive", "palindromic"], None), "C")
+        self.assertEqual(g(["no_reference_distribution"], None), "D")
+        self.assertEqual(g(["reference_distribution_outdated"], None), "D")
+        # an unclassified token still wins over any cap
+        self.assertEqual(g(["platform_sensitive", "not_in_the_table"], None), "D")
+        self.assertEqual(g([], None), "B")              # unchanged baseline
+
+    def test_basis_no_longer_calls_our_own_token_unrecognised(self):
+        """The bug this registration fixes: `platform_sensitive` is the only new token
+        that can reach an insight (percentile present, not dropped like
+        `homref_sensitive`), and its basis claimed the server did not recognise a string
+        the server itself had written."""
+        from mcp_server.tools import _prs_basis
+        s = _prs_basis(0.97, ["platform_sensitive"], None)
+        self.assertNotIn("unrecognised", s)
+        self.assertEqual(s, "published PGS Catalog score; coverage 0.97; "
+                            "no validation metric stored")
+        self.assertIn("unrecognised caveat 'from_the_data'",
+                      _prs_basis(0.97, ["from_the_data"], None))   # the net still works
+
+
+class PrsPrecomputeSignatureTests(unittest.TestCase):
+    """One signature, every reader. `build_prs_precomputed` stamps
+    `_prs_precompute_sig` (catalog + scoring version) and BOTH readers — the
+    `polygenic_scores` query and `genome_summary`/`infer_ancestry`'s `next` hint via
+    `_has_precomputed_prs` — must ask with the same string. They once did not: the hint
+    compared against a bare `config.catalog_sig`, a comparison that can never be true
+    against a stamped row, so the hint vanished on every genome and no test noticed."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        cls.genome = os.path.join(cls.tmp, "genome.db")
+        cls.prs = os.path.join(cls.tmp, "prs.db")
+        _build_genome(cls.genome)
+        _build_prs(cls.prs)
+        _precompute(cls.genome, cls.prs)
+        cls._prev = {k: os.environ.get(k) for k in ("GENOME_DB", "PRS_DB")}
+        os.environ["GENOME_DB"], os.environ["PRS_DB"] = cls.genome, cls.prs
+
+    @classmethod
+    def tearDownClass(cls):
+        for k, v in cls._prev.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def stored_sigs(self):
+        with closing(sqlite3.connect(self.genome)) as c:
+            return {r[0] for r in c.execute(
+                "SELECT DISTINCT catalog_sig FROM prs_precomputed")}
+
+    def test_the_writer_stamps_the_shared_signature(self):
+        from mcp_server.tools import _prs_precompute_sig
+        self.assertEqual(self.stored_sigs(), {_prs_precompute_sig(self.prs)})
+
+    def test_a_bare_catalog_sig_never_matches_a_stamped_row(self):
+        """Why the drift was invisible: the two formats differ only by a suffix, so a
+        reader using the wrong one gets zero rows instead of an error."""
+        from mcp_server import config
+        bare = config.catalog_sig(self.prs)
+        self.assertNotIn(bare, self.stored_sigs())
+        self.assertTrue(next(iter(self.stored_sigs())).startswith(bare + ":v"))
+
+    def test_both_readers_see_this_genome_as_precomputed(self):
+        """The exact assertion that was false: a genome `polygenic_scores` can serve must
+        also be `precomputed` to the `next`-hint reader."""
+        from mcp_server.tools import _has_precomputed_prs
+        self.assertIsInstance(run(polygenic_scores(score_id="PGS_BETA",
+                                                   min_coverage=0.0)), PrsOut)
+        self.assertTrue(_has_precomputed_prs())
+
+    def test_both_readers_go_stale_together_on_a_version_bump(self):
+        """The anti-drift guarantee: one helper feeds both readers, so a scoring-version
+        change invalidates them in lock step. If a reader built its own signature, this
+        is where the two would disagree."""
+        from mcp_server import tools
+        from mcp_server.tools import _has_precomputed_prs
+        with mock.patch.object(tools, "_PRS_SCORING_VERSION", 9999), \
+                mock.patch("mcp_server.prs_refresh.refresh_prs_precompute",
+                           return_value=False):
+            self.assertFalse(_has_precomputed_prs())
+            self.assertIsInstance(run(polygenic_scores(score_id="PGS_BETA",
+                                                       min_coverage=0.0)), ErrorOut)
+        self.assertTrue(_has_precomputed_prs())        # restored with the version
 
 
 class PrsResponseBudgetTests(unittest.TestCase):
