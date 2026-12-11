@@ -396,7 +396,7 @@ was re-checked against `mcp_server/traits_panel.json` and holds (every `traits` 
 | Gate | What opens it | Who decides | Closed behaviour |
 |---|---|---|---|
 | the clinical gate | calling `clinical_variants` at all | the person asks for clinically classified variants; no other tool reads `clinvar.db` under any lens or parameter (D3), and there is no `include_clinical` parameter anywhere | ClinVar findings simply never appear |
-| the sensitive-genes gate | `include_sensitive=True` | the person asks a second time, after seeing the ordinary result | findings in BRCA1/2 and the adult-onset neurodegeneration genes are hidden; counted in `held_back.sensitive_genes` only on an unfiltered query; a direct `gene=` query for one returns `SENSITIVE_GENE_QUERY_NOTE` and no count; a condition name that names such a gene is withheld (D26) |
+| the sensitive-genes gate | `include_sensitive=True` | the person asks a second time, after seeing the ordinary result | findings in BRCA1/2 and the adult-onset neurodegeneration genes are hidden; counted in `held_back.sensitive_genes` only on an unfiltered query; a direct `gene=` query for one returns `SENSITIVE_GENE_QUERY_NOTE` and no count; a condition name that names such a gene is withheld (D26), and `show_withheld_condition_names=True` shows that name alone, without opening this gate (D28) |
 
 Response cap: `config.max_response_chars()` = `$GENOSCOPE_MAX_RESPONSE_CHARS`, default
 **50,000** characters of serialized JSON, with three outcomes.
@@ -683,7 +683,10 @@ Implementation notes:
   quoting the finding's own `review_status` so the two cannot drift apart. Two gates hold findings back and count
   them with the call that shows them: `min_stars` (default 2) and `include_sensitive`
   (default false; BRCA1/2 and adult-onset neurodegeneration genes). No sensitive gene is
-  ever named, and a direct `gene=` query for one returns a fixed note and no count. Every
+  ever named, and a direct `gene=` query for one returns a fixed note and no count. A
+  condition name that names such a gene is withheld on a shown finding and has its own
+  narrow opt-in, `show_withheld_condition_names` (default false), which unredacts that
+  name and reveals no gated finding (D28). Every
   response states the ClinVar release, a research-grade statement and a fixed list of what
   the tool cannot see. A missing catalog is a structured `not_found` with the build
   command.
