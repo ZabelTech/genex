@@ -30,7 +30,7 @@ import sqlite3
 import sys
 
 from mcp_server.finer_ancestry import (AMERICAS_GROUP, EPS, FRACTION_PLACES,
-                                       GROUP_LABELS, GROUP_THRESHOLD, HARD_GROUP_FLOOR,
+                                       GROUP_LABELS, GROUP_THRESHOLD,
                                        MIN_USABLE_FRACTION, MIX_TOPN, PERCENT,
                                        POPULATION_DESCRIPTIONS, SCHEMA_VERSION)
 
@@ -38,6 +38,15 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 
 SHIP_PARTITION = "refined13"       # frozen (D23): no candidate, no selection step
 GAP_POPULATION = "JPT"             # the held-out population sentence 7.1(b) is built from
+# D24's surviving per-group bar, the one D37 did not withdraw: the top-1 among genomes given
+# an answer that every group of a candidate partition with **more** groups must clear for
+# that partition to be adopted (D22's rule, at the 0.1% rounding the study used). It drives
+# a build-time notice to the operator and nothing else: no build and no read is ever refused
+# over it. It lives here, in the builder, so no reader path can consult it — the reader
+# imports nothing from this module (spec test 14b) — and it is not on the static allow-list
+# of hand-typed floats, being a whole percent.
+UPGRADE_BAR_PERCENT = 93
+UPGRADE_BAR_PLACES = 1             # D22's 0.1% rounding, so 0.92982 reads as the bar, not below it
 RELEASE = "1000 Genomes phase 3, 20130502"
 ASSEMBLY = "GRCh37"
 
@@ -391,12 +400,17 @@ def validate_results(results, *, n_markers, chroms, group_threshold, populations
                      allow_partial=False):
     """Everything the CLI refuses a `results.json` for (spec section 5 "Rules").
 
-    Returns the warnings worth printing. There is **no accuracy gate** (D24): a group below
-    `HARD_GROUP_FLOOR` is warned about and still written, because the db is what lets the
-    reader say `available: false` with the measured number as the reason. What is refused is
-    missing or inconsistent data: a different partition, a different marker count, a group
-    with no quotable accuracy, a missing study block, a gap row that would make sentence
-    7.1(b) false, and fewer than 22 autosomes without `--allow-partial`.
+    Returns the warnings worth printing. There is **no accuracy gate** (D24, and D37 which
+    withdrew the reader's 90% floor): a group's measured accuracy, however low, is written
+    and published — in the response caveats and in `FINER_ANCESTRY_DATA.md` — to the person
+    placed in it, and no accuracy figure makes the reader withhold the section. A group
+    below `UPGRADE_BAR_PERCENT` is **noticed**, because the operator is the one person who
+    can act on it, by choosing a different partition; the notice says in so many words that
+    the panel is written, the section ships and the figure reaches the person.
+
+    What is refused is missing or inconsistent data: a different partition, a different
+    marker count, a group with no quotable accuracy, a missing study block, a gap row that
+    would make sentence 7.1(b) false, and fewer than 22 autosomes without `--allow-partial`.
     """
     if results.get("ship_partition") != SHIP_PARTITION:
         raise ValueError(f"results.json ship_partition is "
@@ -435,12 +449,14 @@ def validate_results(results, *, n_markers, chroms, group_threshold, populations
             raise ValueError(f"group {gid} was given no group answer in the study "
                              "(n_placed == 0): it has no accuracy to quote, so the db is "
                              "not written")
-        if sr["top1_placed"] < HARD_GROUP_FLOOR:
-            warnings.append(f"group {gid} measures "
-                            f"{PERCENT * sr['top1_placed']:.1f}% top-1 among genomes "
-                            f"given an answer, below the {HARD_GROUP_FLOOR:.2f} hard "
-                            "floor: the db is written and the reader will withhold the "
-                            "section (D24)")
+        if round(PERCENT * sr["top1_placed"], UPGRADE_BAR_PLACES) < UPGRADE_BAR_PERCENT:
+            warnings.append(
+                f"group {gid} measures {_pct(sr['top1_placed'])} top-1 among genomes given "
+                f"an answer, below the {UPGRADE_BAR_PERCENT}% per-group bar that a "
+                "partition with more groups must clear to be adopted (D22/D24). Published, "
+                "not withheld (D37): the panel is written, the section ships, and this "
+                "figure is what the people placed in that group are told. The only thing "
+                "to act on here is the choice of partition")
     gap = (results.get("leave_one_pop_out") or {}).get(GAP_POPULATION)
     if not gap:
         raise ValueError(f"results.json has no leave_one_pop_out[{GAP_POPULATION!r}]: "

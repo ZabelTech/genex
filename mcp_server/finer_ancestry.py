@@ -37,7 +37,6 @@ SCHEMA_VERSION = 1
 # Thresholds (spec section 5 "Rules" allow-list; every other number comes from the db).
 GROUP_THRESHOLD = 0.60          # D4: below this the section reports it cannot place the genome
 MIN_USABLE_FRACTION = 0.80      # D16: provisional, from a random-dropout curve
-HARD_GROUP_FLOOR = 0.90         # D24: a partition with a weaker group is withheld
 EPS = 1e-9
 MIX_TOPN = 6                    # pairs are searched among the 6 best single populations
 MAX_BIND_VARS = 900             # sqlite bound-variable budget per chunked lookup
@@ -451,9 +450,6 @@ REASON_NOT_WGS = ("this genome is not whole-genome data, so a marker with no sto
 REASON_NO_VARIANTS = "this genome's variant table could not be read"
 REASON_MISSING_META = ("the finer-ancestry reference panel is incomplete: it records no "
                        "{key}")
-HARD_FLOOR_REASON = ("the finer-ancestry reference panel is withheld: its weakest group, "
-                     "the 1000 Genomes reference samples from {label}, measured {figure} "
-                     "top-1 among genomes given an answer, below the {floor} floor.")
 REASON_USABLE_FLOOR = ("only {used} of the panel's {total} markers could be read, and a "
                        "genome is scored only when at least {floor} of them can be")
 # The fixed (non-template) unavailable reasons, for the shared forbidden-word scan.
@@ -533,19 +529,13 @@ def _read_panel(path):
     if not gap or not descriptions.get(gap.get("population")) \
             or not descriptions.get(gap.get("nearest_called")):
         raise PanelUnavailable(REASON_NO_GAP_TEST)
+    # A group with no measured accuracy is a corrupt panel (there is no figure to quote).
+    # A group with a *low* measured accuracy is not: D37 withdrew D24's 90% cutoff, so no
+    # accuracy figure withholds the section — it is published to the person it describes.
     for g in groups:
         row = accuracy.get(g["group_id"])
         if row is None or not row.get("n_placed") or row.get("top1_placed") is None:
             raise PanelUnavailable(REASON_NO_ACCURACY)
-    weakest = min(groups, key=lambda g: (accuracy[g["group_id"]]["top1_placed"],
-                                         g["group_id"]))
-    worst = accuracy[weakest["group_id"]]["top1_placed"]
-    if worst < HARD_GROUP_FLOOR:
-        # Truncated, not rounded, so a group below the floor never reads as the floor.
-        figure = math.floor(PERCENT * worst * FIGURE_SCALE) / FIGURE_SCALE
-        raise PanelUnavailable(HARD_FLOOR_REASON.format(
-            label=weakest["label"], figure=f"{figure:.1f}%",
-            floor=f"{HARD_GROUP_FLOOR:.2f}"))
     panel = {
         "populations": [p["pop"] for p in pops],
         "descriptions": descriptions,

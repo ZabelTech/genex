@@ -1,6 +1,7 @@
 # Spec: Finer ancestry (`lineage().finer_ancestry`, stream S4b)
 
-Status: **draft (revision 8).** Inputs: `brief.md`, `decisions.md` (D1-D28, binding; D23 closes
+Status: **draft (revision 8), with the D37 amendment below.** Inputs: `brief.md`,
+`decisions.md` (D1-D28, binding; D23 closes
 D13 and supersedes D18 and the 14-group half of D22; D24 replaces the 93% kill switch; D26 and
 D27 are applied in section 5 stage 3 and section 12; D28 is applied in sections 3, 9 and 12),
 `research.md`, `results.json`, `prototype_panel.py`, `study.py`, `literature-addendum.md` in
@@ -11,6 +12,22 @@ this directory. Plan: `specs/plans/insight-surface-v2.plan.md` (S4b). Convention
 It is a fixture-shaped reference, not an input to the shipped build: the shipped db is
 written from the `results.json` that stage 3 of the builder produces on the genome-wide
 data (section 5).
+
+**D37 amendment (owner, post-merge; made in the commit that applies it, as D33 allows).**
+D24's hard 90% runtime floor is **withdrawn**. The reader must not withhold the section on
+accuracy grounds at all: there is no `HARD_GROUP_FLOOR` and no `HARD_FLOOR_REASON`, and the
+lowest `group_accuracy.top1_placed` is published rather than acted on — the 3-chromosome
+trial build, whose weakest group measured 87.5% and was withheld, now ships that figure.
+Unchanged by this amendment: the accuracy sentence quotes the measured figure, the interval
+and the placed fraction of **the group the person was placed in**, never the overall figure
+(D24's other half, 7.1(c)); the D30/D32/D36 mixed-ancestry qualifier on an unflagged placed
+response; the build-time 93.0% bar a partition with *more* groups must clear to be adopted
+(D22, a question about which partition to ship) — which the builder now prints as a notice
+for the operator, worded "published, not withheld", never as a refusal (section 5, test 13);
+and every other cause of unavailability
+(no panel installed, an unreadable or incomplete panel, a group with no quotable accuracy,
+not whole-genome data, too few usable markers). Affected below: section 5 "Rules",
+6.2 rule 1, 6.3, 7, 10 and test 1a of section 11.
 
 ## 1. Goal
 
@@ -142,9 +159,9 @@ plus the new fields on the model, the import, and:
   is replaced by `finer_ancestry.REASON_NOT_INSTALLED` and every other fixed finer-ancestry
   reason text that must pass the same scan (`REASON_NO_GAP_TEST` and the other fixed
   unavailable reasons of 6.2 rule 1), each scanned with `FORBIDDEN.search(r)` is None and
-  `"%"` not in `r`. `HARD_FLOOR_REASON` is a template that renders a `%` (6.2 rule 1), so it
-  is **excluded** from that list (it is covered by test 11, which allows `%` inside it and
-  scans the rest). This test also asserts `len(out.archaic.items) == 13`, which D15/D28 do not
+  `"%"` not in `r`. (The D37 amendment removed `HARD_FLOOR_REASON`, the one reason template
+  that rendered a `%` and was therefore excluded from that list; every fixed reason left
+  passes the scan.) This test also asserts `len(out.archaic.items) == 13`, which D15/D28 do not
   break (the archaic bound is unchanged; shedding happens only when the real response exceeds
   the budget, which this test's response does not).
 - `_Base.setUp` / `tearDown`: `setUp` adds `FINER_ANCESTRY_DB` to the keys it saves in
@@ -637,12 +654,14 @@ Rules:
   float literal other than `0.0`, `0.5` and `1.0` must be the right-hand side of a
   module-level assignment to an UPPER_CASE name, and that (name, value) pair must be in
   the allow-list `GROUP_THRESHOLD = 0.60`, `MIN_USABLE_FRACTION = 0.80`, `MAF_MIN = 0.05`,
-  `AF_PREFILTER = 0.02`, `HARD_GROUP_FLOOR = 0.90` (6.2 rule 1),
+  `AF_PREFILTER = 0.02`,
   `FLOOR_TOLERANCE = 0.01` (stage 3 edit 6; the name does not match rule (iii)'s regex),
   `R2_MAX = 0.1`, `SMOOTH = 1.0`, `EPS = 1e-9`; (ii) integer literals are **not** restricted
   by (i): an integer literal anywhere is allowed unless rule (iii) applies to it, and the
   integer constants (`MIX_TOPN = 6`, `LD_WIN = 100`, `LD_STEP = 50`, `SPACING_BP = 1000`,
   `SEED = 20130502`, `DEFAULT_MARKERS = 20000`, `MAX_AUTOSOME = 22`, `MAX_BIND_VARS = 900`,
+  `UPGRADE_BAR_PERCENT = 93` and `UPGRADE_BAR_PLACES = 1` (the build-time notice of the bullet
+  below; whole integers deliberately, so no accuracy float joins the allow-list),
   `FINER_SECTION_MAX_CHARS`, `FETCH_RETRIES = 1`, the `*_MIN_BYTES` download sanity sizes of
   section 5 "Downloads") are named for readability, not enforced. The display constants
   `DISPLAY_PLACES = 3`, `MIXTURE_PLACES = 5`, `FIGURE_SCALE = 10`, `FRACTION_PLACES = 4`, `TOP_N_POPULATIONS = 3`
@@ -671,16 +690,28 @@ Rules:
   refuse on a group's accuracy, `validate_results()` has no such check, and `GROUP_FLOOR` does
   not exist. What the builder does with accuracy is record it: every group's `top1_placed`,
   `ci_placed`, `n_placed` and `n` go into `group_accuracy`, and the reader publishes all of
-  them (7.3 caveat 8; `FINER_ANCESTRY_DATA.md`). The one gate on accuracy is the reader's hard
-  floor (6.2 rule 1, `HARD_GROUP_FLOOR = 0.90`): the writer **still writes the db** when a group
-  is below it, so that the reader can return `available: false` with the measured number as the
-  reason (a builder that wrote no db could only produce "not installed"). The figure tested is
-  `shipped_rule.top1_placed` (`group_accuracy.top1_placed`), consistent with D22 and with the
-  figure quoted to users, never `top1_all`; the comparison is unrounded (6.2 rule 1).
+  them (7.3 caveat 8; `FINER_ANCESTRY_DATA.md`). **D37 amendment: there is no gate on accuracy
+  anywhere, at build time or at read time.** `HARD_GROUP_FLOOR` does not exist and is not on the
+  allow-list of the rule above: a group's measured figure, however low, is written and
+  published, and 7.1(c) tells the person placed in that group their own group's number. What
+  the builder does say is a **notice, not a gate**: `validate_results()` returns one warning
+  line per group whose `top1_placed`, rounded to one decimal place (D22's rounding), is below
+  `UPGRADE_BAR_PERCENT = 93` — the surviving bar of D22/D24, the one every group of a candidate
+  partition with **more** groups must clear to be adopted — and the CLI prints it. The line
+  states the figure, the bar, and in so many words that the panel is written, the section ships
+  and the figure is what the people placed in that group are told, so it cannot be read as a
+  withholding; the only action it invites is a choice of partition. Nothing is refused over it
+  and the exit code stays zero. `UPGRADE_BAR_PERCENT` and its `UPGRADE_BAR_PLACES` are
+  builder-only constants, whole integers (so rule (i) above does not apply and no accuracy
+  float is blessed), and **no reader path can consult them**: the reader imports nothing from
+  the builder (test 14b) and its own threshold list has no accuracy bar at all. The
+  figure written and published is `shipped_rule.top1_placed` (`group_accuracy.top1_placed`),
+  consistent with D22 and with the figure quoted to users, never `top1_all`.
   (In the five-chromosome `results.json`, BEB+GIH+PJL has `confusion_groups_posterior.per_group.top1`
-  0.92982, a different quantity: the unfiltered figure is not the one tested or quoted.) The
-  builder logs a warning naming any group below 0.90 and the number, and still exits zero (the
-  db is the deliverable, the reader makes the call). The partition and the numbers are read from
+  0.92982, a different quantity: the unfiltered figure is not the one published or quoted.)
+  Because the partition is frozen (D23/D27) there is no candidate for the bar to be applied
+  **to**; it survives as the written rule for any future candidate, and as the build-time
+  notice above. The partition and the numbers are read from
   `results.json`; nothing about them is hard-coded in prose.
 - **No group without a quotable accuracy.** The writer refuses (non-zero exit, naming the
   group) a db in which any group has `n_placed == 0` (`top1_placed` is null there, and the
@@ -859,20 +890,11 @@ bound variables at or below 900. Per marker:
    whose `population` or `nearest_called` has no `populations.description`** (7.1(b) cannot be
    rendered; reason `REASON_NO_GAP_TEST` = "the finer-ancestry reference panel is incomplete: its
    reference-gap test is missing or names a population with no description."); any group has a null `top1_placed` or
-   `n_placed == 0` in `group_accuracy` (corrupt db); **the hard floor (D24)**: the lowest
-   `group_accuracy.top1_placed` over all groups of the partition, compared unrounded and
-   strictly (`top1_placed < HARD_GROUP_FLOOR`, `HARD_GROUP_FLOOR = 0.90`, a constant of
-   `mcp_server/finer_ancestry.py` on the section 5 allow-list), so a group exactly at 0.90
-   passes. The tested figure is `shipped_rule.top1_placed` (the figure quoted to users, D22),
-   not `top1_all`. The writer still writes such a db (section 5 "Partition (D23) and group
-   accuracy (D24)"); the **reader** returns `available: false` with the reason
-   `HARD_FLOOR_REASON` = "the finer-ancestry reference panel is withheld: its weakest group, the
-   1000 Genomes reference samples from {label}, measured {figure} top-1 among genomes given an
-   answer, below the {floor} floor." naming the lowest group (ties by `group_id`) and its
-   measured figure; `{figure}` is the unrounded value **truncated, not rounded,** to one decimal
-   (`floor(PERCENT * x * FIGURE_SCALE) / FIGURE_SCALE` with `FIGURE_SCALE = 10`) and followed by
-   `%`, so a value below the floor never reads "90.0%"; `{floor}` is `f"{HARD_GROUP_FLOOR:.2f}"`
-   ("0.90"). All detail fields are None/empty for this cause (including `markers_*`). Further
+   `n_placed == 0` in `group_accuracy` (corrupt db — such a group has no figure to quote).
+   **A low measured accuracy is not a cause (D37 amendment):** the former hard floor, its
+   constant `HARD_GROUP_FLOOR` and its reason `HARD_FLOOR_REASON` are removed, the lowest
+   `group_accuracy.top1_placed` is published (7.1(c), 7.3 caveat 8) instead of refused, and no
+   unavailable reason carries an accuracy figure any more. Further
    causes: the genome's `variants` table is
    missing or unreadable (`sqlite3.Error` on the first lookup; note `compute` always
    receives an open genome connection, so "genome not available" cannot arise here: that
@@ -948,7 +970,7 @@ genome (including the Americas group below the threshold).
 
 | field | placed | flagged-Americas (D19) | between_or_outside | not_placed | unavailable (any cause) |
 |---|---|---|---|---|---|
-| `available` / `reason` | true / None | true / None | true / None | true / None | false / set (the cause's text; the hard-floor cause names the group and its measured figure) |
+| `available` / `reason` | true / None | true / None | true / None | true / None | false / set (the cause's text; no cause names an accuracy figure, D37) |
 | `status` | placed | between_or_outside_reference | between_or_outside_reference | not_placed | None |
 | `status_reason` | None | the 7.2 flagged-Americas sentence | the 7.2 withheld-group sentence | the 6.2 rule-3 sentence | None |
 | `group`, `group_label`, `confidence` | set | set | None | None | None |
@@ -963,10 +985,11 @@ genome (including the Americas group below the threshold).
 | `provenance` | set | set | set | set | None |
 
 Unavailable means "no other claim" (rule 1), so `statements`, `caveats` and `provenance` are
-empty/None, including when the db opened but the genome failed a check. The hard-floor cause
-(rule 1, D24) is the one unavailable cause whose `reason` carries a measured number: it names the
-lowest group's label and its truncated `top1_placed` figure; every other field is as in the
-column. The all-groups accuracy lines (7.3 caveat 8) are in `caveats` of every `available: true`
+empty/None, including when the db opened but the genome failed a check. No unavailable cause
+carries a measured accuracy figure (D37 amendment: the hard-floor cause is gone); the one
+cause whose `reason` carries numbers at all is the usable-marker floor, which states the two
+marker counts and the floor fraction, and whose `markers_*` fields are set as the column says.
+The all-groups accuracy lines (7.3 caveat 8) are in `caveats` of every `available: true`
 column and absent from the unavailable column.
 
 **What `between_or_outside_reference_groups: false` means (D12, decided).** D12 requires that
@@ -986,11 +1009,11 @@ outside the project's own descriptions in parentheses (research 8.2, 8.3).
 
 **Accuracy rendering (defined once).** A fraction `x` in a sentence is rendered
 `f"{PERCENT * x:.1f}%"`; a confidence interval as `f"{PERCENT*lo:.1f}%-{PERCENT*hi:.1f}%"`; counts as
-plain integers; the one exception is the hard-floor reason figure, truncated (6.2 rule 1).
+plain integers; there is no exception any more (D37 amendment: the truncated hard-floor reason
+figure is gone, and `FIGURE_SCALE` survives only in the section 9 worst-case widths).
 Structured fields (`accuracy`, `provenance`, `confidence`, `score`) hold
-unrendered floats and contain no `%`. The `%` character is allowed only inside three rendered
-strings: the 7.1(c) figure sentence, the 13 caveat-8 group lines (7.3), and the hard-floor
-`reason` (6.2 rule 1) (section 7.4).
+unrendered floats and contain no `%`. The `%` character is allowed only inside two kinds of
+rendered string: the 7.1(c) figure sentence and the 13 caveat-8 group lines (7.3) (section 7.4).
 
 ### 7.1 Mandatory in `statements` on every response with `available: true`
 
@@ -1142,8 +1165,9 @@ Conditional where stated; the others are present on every `available: true` resp
    section 7, so these are the same figures the 7.1(c) sentence quotes for the placed group.
    This is the form of D24's publication "in the response caveats": it is a caveat so the
    structured-number rule of 7.4 (floats only under `score`/`confidence`/`accuracy`/
-   `provenance`) is untouched, and the `%` and digits are allowed only inside these lines, the
-   figure sentence and the hard-floor reason (7.4). The overall figure is not among them.
+   `provenance`) is untouched, and the `%` and digits are allowed only inside these lines and
+   the figure sentence (7.4). The overall figure is not among them. A group measured below any
+   former floor is published here like any other (D37 amendment).
 
 ### 7.4 Forbidden content
 
@@ -1151,10 +1175,10 @@ Test 11 serialises each outcome (`model_dump_json()`) and applies, in this order
 
 1. **Strip exempt text** (exact-string removal, applied to each string value found by walking
    `model_dump()`, not to the JSON text, so JSON escaping cannot break a match). The exempt strings
-   nest (`1000 Genomes` occurs inside the hard-floor reason and `B_REGIONS`; every label inside
-   the caveat-8 lines, the hard-floor reason and the flagged-Americas sentences; a description
+   nest (`1000 Genomes` occurs inside `B_REGIONS`; every label inside
+   the caveat-8 lines and the flagged-Americas sentences; a description
    can occur inside a label), so the removal order is fixed: (1) the rendered accuracy strings (the 7.1(c) figure sentence,
-   the 13 caveat-8 group lines, the hard-floor `reason`), longest first; (2) **every
+   the 13 caveat-8 group lines, and the unavailable `reason` when there is one), longest first; (2) **every
    `groups.label` and every `populations.description` from the db as one set, longest string
    first** (the descriptions are the project's own sampling descriptions, which legitimately
    contain "Finnish", "British", "Japanese", "Toscani" and so on). They must be one set, not
@@ -1366,8 +1390,8 @@ hundred synthetic markers. `GWD` and
 `JPT` with `n` equal to JPT's `n_samples` and `nearest_called = CHB` (a fixture population
 with a description) and `median_posterior >= group_threshold`. The synthetic `results.json`
 uses distinct sentinels: `shipped_rule` `top1_placed` values that are distinct per group (e.g.
-0.9512 for one group, other distinct values for the rest, all above `HARD_GROUP_FLOOR` unless
-a test is about the hard floor) with `n_placed > 0`, and
+0.9512 for one group, other distinct values for the rest) with `n_placed > 0` (no floor
+constrains them, D37 amendment; a test about a weak group lowers one sentinel freely), and
 `top1_all` / `overall_accuracy` sentinels such as 0.8765 (test 15).
 **Which refusals live where:** `write_panel_db()` (library, used by most tests) has no
 genome-wide gate and does none of the results checks below; it refuses only a group with no
@@ -1375,7 +1399,9 @@ entry in the section 4 label table (it cannot write a label otherwise). The CLI 
 via a `validate_results()` step that tests call directly) holds the genome-wide 22-autosome
 gate, `n_placed == 0`, mismatched `results.json` (chroms, `ship_partition != "refined13"`, groups,
 `main_n`, missing `shipped_rule`/`clustered_dropout`) and the gap-row guard. It holds **no**
-accuracy gate (D24): a group below 0.90 is written, and the **reader** refuses it (test 1a).
+accuracy gate (D24 with the D37 amendment): a weak group is written, the **reader** reports it
+with its measured figure (test 1a), and `validate_results()` returns a build-time notice — not
+a refusal — for a group below `UPGRADE_BAR_PERCENT` (test 13).
 Tests of the refusals (13) go through the CLI or `validate_results()`; tests that need a panel
 with arbitrary sentinels use `write_panel_db()` directly. Genomes are built
 with the same in-test sqlite construction as `tests/test_pharmacogenomics.py`. Each test names
@@ -1385,17 +1411,20 @@ the behaviour it protects (Rule 8).
    row (or one naming a population with no description: `REASON_NO_GAP_TEST`), a genome with no
    `variants` table: `available: false` with a reason naming the cause; the 6.3 table's unavailable
    column holds field by field; `lineage`-side fields untouched.
-1a. Hard floor (D24), on dbs built with `write_panel_db()` and sentinel `top1_placed` for the
-    weakest group: just below (0.8999, and 0.89996), exactly at (0.90) and above (0.9001): the
-    first two return `available: false` with a `reason` naming the weakest group's label and its
-    figure (truncated: 0.8999 reads "89.9%", 0.89996 reads "89.9%", never "90.0%"), no `statements`,
-    `caveats` or `markers_*`; the last two return `available: true`. The figure tested is
-    `top1_placed`: a group with `top1_all` below 0.90 and `top1_placed` above passes, and the
-    converse fails. The comparison is unrounded (0.89996 fails though it rounds to 90.0%). A
-    group at 0.926 (below the old 0.93, above 0.90) passes. The writer writes the db in every
-    case (test 13). With two groups below the floor, the reason names the lower one (ties by
-    `group_id`). A null `top1_placed` or zero `n_placed` for any group is unavailable as a
-    corrupt db.
+1a. A weak group ships its own measured figure (**D37 amendment**, replacing the hard-floor
+    test of D24), on dbs built with `write_panel_db()` and sentinel `top1_placed` for one
+    group: 0.875 (the 3-chromosome trial build's weakest group, which the withdrawn floor
+    withheld), 0.8999, 0.89996 and 0.5 each return `available: true` with the normal `status`,
+    no `reason`, the marker counts set, and that group's figure in its own caveat-8 line. With
+    the **placed** group at 0.875, `accuracy_note` reads "87.5% of those answers were correct"
+    with the group's own interval and placed fraction, `accuracy.group_top1_placed` is 0.875,
+    and no other group's figure and no overall figure appears in it; the response still carries
+    the D2 mandatory sentences and the D30/D32/D36 qualifier. The published figure is
+    `top1_placed`, never `top1_all`, and neither is a gate: a low `top1_all` changes no
+    rendered line and a low `top1_placed` is rendered. Two weak groups are both published and
+    neither is singled out. A regression guard asserts that neither shipped module has a
+    `HARD_GROUP_FLOOR`, `HARD_FLOOR_REASON` or `GROUP_FLOOR` attribute. A null `top1_placed` or
+    zero `n_placed` for any group remains unavailable as a corrupt db.
 2. Non-whole-genome DB: unavailable (an array-style genome must not be scored as reference
    homozygous everywhere).
 3. Placed: a genome sampled from one synthetic group returns that group, confidence equal to
@@ -1464,7 +1493,8 @@ the behaviour it protects (Rule 8).
     passes on the two files, with a negative case (a temp file containing
     `temper = 0.0253` fails) and a positive control that the regex of rule (iii) matches the
     name `MARGIN_PLACES` (the reason it is `MIXTURE_PLACES`) and matches none of the named
-    constants of section 5 (`HARD_GROUP_FLOOR`, `GROUP_THRESHOLD`, `MIN_USABLE_FRACTION`,
+    constants of section 5 (`UPGRADE_BAR_PERCENT`, `UPGRADE_BAR_PLACES`, `GROUP_THRESHOLD`,
+    `MIN_USABLE_FRACTION`,
     `MAF_MIN`, `AF_PREFILTER`, `R2_MAX`, `SMOOTH`, `EPS`, `FLOOR_TOLERANCE`, `MIX_TOPN`, `LD_WIN`, `LD_STEP`,
     `SPACING_BP`, `SEED`, `DEFAULT_MARKERS`, `MAX_AUTOSOME`, `MAX_BIND_VARS`,
     `FINER_SECTION_MAX_CHARS`, `FETCH_RETRIES`, `*_MIN_BYTES`, `DISPLAY_PLACES`,
@@ -1476,8 +1506,8 @@ the behaviour it protects (Rule 8).
     label-inside-description nesting is always present; it also has a unit case on the strip
     function with label "Tokyo" and description "Japanese in Tokyo, Japan" that fails if labels
     are removed first. Positive controls: the walk fails on an injected "Finnish" outside the exempt strings and on an
-    injected "97.0%" outside the three rendered accuracy strings (figure sentence, caveat-8
-    lines, hard-floor reason), and on an injected "this genome is not admixed" (D12: no
+    injected "97.0%" outside the rendered accuracy strings (figure sentence, caveat-8
+    lines), and on an injected "this genome is not admixed" (D12: no
     template asserts the absence of admixture, so the walk over every outcome, including
     placed, finds none of the D12 phrases of 7.4 step 2). **D30/D32 amendment, made in the
     implementing commit (D33):** the walk also runs over the five rendered qualifier integers
@@ -1512,8 +1542,17 @@ the behaviour it protects (Rule 8).
     never presented as a group confidence), and quotes `flagged_n` exactly as stored, in the "at most {flagged_n} times" form when non-zero; stores
     `results_sha256`; the five-chromosome caveat appears exactly when `chroms` has fewer than 22;
     refuses a `results.json` in which any group has `n_placed == 0`, naming the group; **does not
-    refuse** a `results.json` with a group at 0.85 `top1_placed` (or 0.5): the db is written (D24;
-    the reader's refusal is test 1a); `meta.clustered_dropout` is stored and a `results.json`
+    refuse** a `results.json` with a group at 0.875, 0.85 or 0.5 `top1_placed`: the db is written
+    (D24/D37) and `validate_results()` returns exactly one **notice** per such group, which names
+    the group and its figure, names the `UPGRADE_BAR_PERCENT` bar and the partition question it
+    belongs to, says the panel is written, the section ships and the figure is what those people
+    are told, and contains none of "will withhold", "unavailable", "refus", "available: false" or
+    "not written"; the bar is read at D22's one-decimal rounding (0.93, 0.92982 and 0.929951 give
+    no notice; 0.9294 and 0.92949 give one, rendered "92.9%"), and a group at 0.926 — D24's
+    re-extracted-pool figure, which the withdrawn kill switch would have refused — is noticed and
+    written; `UPGRADE_BAR_PERCENT` and `UPGRADE_BAR_PLACES` exist on the builder only, are absent
+    from `mcp_server/finer_ancestry.py` by name as well as by import (test 14b), so no reader path
+    can consult them; `meta.clustered_dropout` is stored and a `results.json`
     without `clustered_dropout` is refused; `rule_floor` on hand-built curves on the six-point grid (usable fractions
     0.95, 0.90, 0.85, 0.80, 0.75, 0.70), baseline `top1_placed` 0.970, a cell "ok" at 0.965 and
     "fail" at 0.940; every case gives a value for every point in both schemes
@@ -1765,11 +1804,18 @@ block implementation). There is no open spec question: D15's mechanism is settle
   consequences: no `GROUP_FLOOR` and no refusal in the builder, writer, `validate_results()`,
   allow-list or tests (section 5 "Partition (D23) and group accuracy (D24)"); every group's
   accuracy, interval and placed fraction published in `caveats` (7.3 caveat 8) and in
-  `FINER_ANCESTRY_DATA.md` (section 10); the accuracy sentence quotes the placed group's figure,
-  never the overall (7.1(c)); and a hard floor `HARD_GROUP_FLOOR = 0.90` on
-  `shipped_rule.top1_placed`, unrounded, tested by the reader (6.2 rule 1), which returns
-  `available: false` with the group and its measured figure as the reason while the writer still
-  writes the db. An upgrade candidate with more groups is not in scope (D23).
+  `FINER_ANCESTRY_DATA.md` (section 10); and the accuracy sentence quotes the placed group's
+  figure, never the overall (7.1(c)). An upgrade candidate with more groups is not in scope
+  (D23).
+- **D37 (owner, post-merge): D24's hard floor is withdrawn and the section always ships on
+  accuracy grounds.** The reader has no `HARD_GROUP_FLOOR` and no `HARD_FLOOR_REASON`, and a
+  group measured below the old floor is published with its figure instead (6.2 rule 1, 7.1(c),
+  7.3 caveat 8, test 1a). Everything else of D24 stands, as does the build-time 93.0% bar for
+  adopting a partition with more groups (D22): the builder prints it as a notice to the
+  operator — the one person who can act on a weak group, by choosing a different partition —
+  worded so that it cannot be read as a withholding, from the builder-only constants
+  `UPGRADE_BAR_PERCENT`/`UPGRADE_BAR_PLACES` that no reader path can reach (section 5,
+  test 13). See the amendment at the top of this spec.
 - **D25: follow-up-arm figures carry the pool note** wherever quoted, and the genome-wide build
   supersedes them rather than reconciling them (section 10).
 - **D26: the usable-fraction floor is chosen from the measured grid** (1.00, 0.95, 0.90, 0.85,

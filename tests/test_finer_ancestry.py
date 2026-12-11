@@ -5,7 +5,8 @@ written by `build_finer_ancestry.write_panel_db()` over real population codes an
 ids, so every db a test walks carries the real labels and the verbatim descriptions the
 wording rules are about (spec section 4). Each test name says which behaviour it protects:
 the honest-wording conditions of D2, the withholding rules of D19, the publication of every
-group's accuracy of D24, and the "no hand-typed number" rule of spec section 5.
+group's accuracy of D24 (with D37: a weak group is published, never withheld), and the
+"no hand-typed number" rule of spec section 5.
 """
 
 from __future__ import annotations
@@ -689,8 +690,9 @@ class WriterTests(_TmpBase):
 
 
 class ValidateResultsTests(_TmpBase):
-    """What the CLI refuses a study's `results.json` for. D24: never an accuracy figure —
-    a weak group is written and withheld by the reader, so the number can be the reason."""
+    """What the CLI refuses a study's `results.json` for. D24/D37: never an accuracy figure
+    — a weak group is written, and the reader publishes its number to the person placed in
+    it rather than withholding the section."""
 
     def refuses(self, results, needle, **over):
         with self.assertRaises(ValueError) as cm:
@@ -733,20 +735,67 @@ class ValidateResultsTests(_TmpBase):
         res["shipped_rule"]["per_group"]["FIN"]["top1_placed"] = None
         self.refuses(res, "FIN")
 
-    def test_a_weak_group_is_warned_about_and_still_written(self):
-        # D24 in one test: 0.85 and 0.5 are published, not refused; the reader withholds.
-        for value in (0.85, 0.5):
-            res = full_results()
-            res["shipped_rule"]["per_group"]["FIN"]["top1_placed"] = value
-            warnings = B.validate_results(res, **full_kwargs())
-            self.assertTrue(any("FIN" in w for w in warnings), warnings)
-            self.assertTrue(any("hard floor" in w for w in warnings), warnings)
-        self.assertFalse(hasattr(B, "GROUP_FLOOR"))
-
-    def test_a_group_at_0_926_is_not_refused(self):
+    def weak_notice(self, value, gid="FIN"):
+        """The notices `validate_results` returns for one group measured at `value`."""
         res = full_results()
-        res["shipped_rule"]["per_group"]["FIN"]["top1_placed"] = 0.926
-        self.assertEqual(B.validate_results(res, **full_kwargs()), [])
+        res["shipped_rule"]["per_group"][gid]["top1_placed"] = value
+        return B.validate_results(res, **full_kwargs())
+
+    def test_a_weak_group_is_written_with_no_refusal_and_no_withholding_claim(self):
+        # D24/D37: 0.875 (the trial build's weakest group), 0.85 and 0.5 are written and
+        # published, never refused. The notice below exists for the operator, who can act by
+        # choosing a different partition; it must not read as a withholding.
+        for value in (0.875, 0.85, 0.5):
+            notices = self.weak_notice(value)
+            self.assertEqual(len(notices), 1, value)
+            self.assertIn("FIN", notices[0])
+            self.assertIn(f"{100 * value:.1f}%", notices[0])
+            self.assertIn("Published, not withheld (D37)", notices[0])
+            self.assertIn("the section ships", notices[0])
+            self.assertIn("told", notices[0])
+            for claim in ("will withhold", "unavailable", "refus", "available: false",
+                          "not written"):
+                self.assertNotIn(claim, notices[0], claim)
+        for name in ("GROUP_FLOOR", "HARD_GROUP_FLOOR"):
+            self.assertFalse(hasattr(B, name), name)
+
+    def test_the_notice_names_the_surviving_bar_and_not_the_withdrawn_floor(self):
+        # The bar is D24's build-time one for adopting a partition with more groups (D22),
+        # not the 90% runtime floor D37 withdrew.
+        self.assertEqual(B.UPGRADE_BAR_PERCENT, 93)
+        self.assertIn("93% per-group bar", self.weak_notice(0.85)[0])
+        self.assertIn("partition with more groups", self.weak_notice(0.85)[0])
+        self.assertNotIn("90", self.weak_notice(0.85)[0])
+
+    def test_the_bar_is_applied_at_the_studys_own_rounding(self):
+        # D22: the bar is read at the 0.1% rounding the study used, which is why the
+        # study's own 0.92982 group was not treated as below it. An unrounded comparison
+        # would notice a group that in fact reads 93.0%.
+        for clears in (0.93, 0.92982, 0.929951):
+            self.assertEqual(self.weak_notice(clears), [], clears)
+        for below in (0.9294, 0.92949):
+            self.assertEqual(len(self.weak_notice(below)), 1, below)
+            self.assertIn("92.9%", self.weak_notice(below)[0])
+
+    def test_the_build_time_bar_is_not_reachable_from_the_reader(self):
+        # The notice is the operator's; a reader that could consult the bar could act on
+        # it. The constant lives in the builder only, and
+        # ConstantTableTests.test_the_runtime_module_imports_neither_numpy_nor_the_builder
+        # is what keeps the reader from importing it.
+        for name in ("UPGRADE_BAR_PERCENT", "UPGRADE_BAR_PLACES"):
+            self.assertTrue(hasattr(B, name), name)
+            self.assertFalse(hasattr(FA, name), name)
+        with open(os.path.join(_ROOT, "mcp_server", "finer_ancestry.py")) as fh:
+            self.assertNotIn("UPGRADE_BAR", fh.read())
+
+    def test_a_group_at_0_926_is_noticed_and_not_refused(self):
+        # D24: the weakest `refined13` group measures 92.6% on the re-extracted pool, which
+        # the withdrawn 93% kill switch would have refused. It is written, with a notice
+        # saying so to the operator and nothing refused.
+        notices = self.weak_notice(0.926)
+        self.assertEqual(len(notices), 1, notices)
+        self.assertIn("92.6%", notices[0])
+        self.assertIn("Published, not withheld (D37)", notices[0])
 
     def test_the_gap_row_guard_keeps_sentence_b_true(self):
         res = full_results()
@@ -1387,55 +1436,105 @@ class UnavailableTests(_SectionBase):
         self.assertIsNone(out["group"])
 
 
-# ── spec test 1a: the D24 hard floor ──
-class HardFloorTests(_SectionBase):
-    """D24: the 93% figure is published, not enforced — but a group below 0.90 withholds
-    the section, with the measured number as the reason."""
+# ── spec test 1a: a weak group ships its own measured figure (D37) ──
+class WeakGroupShipsTests(_SectionBase):
+    """D37 (owner) withdraws D24's 90% runtime floor: no accuracy figure, however low,
+    makes the section unavailable. A placed person is told the measured figure of the group
+    they were placed in and judges it. The 3-chromosome trial build, whose weakest group
+    measured 87.5% and was withheld, must ship that number instead."""
 
-    def reason_for(self, **over):
+    TRIAL = 0.875            # the trial build's weakest group: withheld before D37
+
+    def weak(self, **over):
+        """A panel whose named groups measure the given `top1_placed`, and the section a
+        FIN genome gets from it."""
         res = fixture_results()
         for gid, value in over.items():
-            res["shipped_rule"]["per_group"][gid]["top1_placed"] = value
+            row = res["shipped_rule"]["per_group"][gid]
+            row["top1_placed"] = value
+            row["ci_placed"] = [value - 0.03, value + 0.02]
+            row["n_correct_placed"] = round(value * row["n_placed"])
         self.panel(results=res)
         return self.section(pure_dosages("FIN", 7))
 
-    def test_just_below_the_floor_withholds_the_panel_and_names_the_group(self):
-        for value, shown in ((0.8999, "89.9%"), (0.89996, "89.9%")):
-            out = self.reason_for(MSL=value)
-            self.assertFalse(out["available"])
-            self.assertIn(FA.GROUP_LABELS["MSL"], out["reason"])
-            self.assertIn(shown, out["reason"])
-            self.assertNotIn("90.0%", out["reason"])
-            self.assertEqual(out["statements"], [])
-            self.assertEqual(out["caveats"], [])
-            self.assertIsNone(out["markers_in_panel"])
+    def accuracy_line(self, out, gid):
+        lines = [c for c in out["caveats"]
+                 if c.startswith("Accuracy, " + FA.GROUP_LABELS[gid])]
+        self.assertEqual(len(lines), 1, gid)
+        return lines[0]
 
-    def test_exactly_at_and_above_the_floor_are_available(self):
-        for value in (0.90, 0.9001):
-            out = self.reason_for(MSL=value)
+    def test_a_weak_group_elsewhere_in_the_partition_is_published_not_withheld(self):
+        # The values the withdrawn floor refused, including the unrounded edge cases it was
+        # written for, now all ship with their figure in the group's own caveat line.
+        for value in (self.TRIAL, 0.8999, 0.89996, 0.5):
+            out = self.weak(MSL=value)
             self.assertTrue(out["available"], value)
+            self.assertEqual(out["status"], "placed", value)
+            self.assertIn(f"{100 * value:.1f}%", self.accuracy_line(out, "MSL"))
+            self.assertIsNone(out["reason"], value)
+            self.assertEqual(out["markers_in_panel"], N_FIXTURE_MARKERS)
 
-    def test_the_figure_tested_is_the_one_quoted_to_users(self):
-        # top1_placed, never top1_all (D22): a group can be weak on the unfiltered figure
-        # and strong on the one the section quotes.
+    def test_the_person_placed_in_an_87_point_5_group_is_told_87_point_5(self):
+        out = self.weak(FIN=self.TRIAL)
+        self.assertTrue(out["available"])
+        self.assertEqual((out["status"], out["group"]), ("placed", "FIN"))
+        self.assertIn("87.5% of those answers were correct", out["accuracy_note"])
+        self.assertIn("(95% CI 84.5%-89.5%)", out["accuracy_note"])
+        self.assertIn(out["accuracy_note"], "\n".join(out["statements"]))
+        self.assertEqual(out["accuracy"].group_top1_placed, self.TRIAL)
+        self.assertIn("87.5%", self.accuracy_line(out, "FIN"))
+
+    def test_the_figure_quoted_is_the_placed_groups_and_no_other(self):
+        # D24's surviving half: the sentence quotes the placed group's figure, never a
+        # stronger group's and never the overall one.
+        out = self.weak(FIN=self.TRIAL)
+        for gid in FIXTURE_GROUP_IDS:
+            if gid != "FIN":
+                self.assertNotIn(f"{100 * PLACED_SENTINELS[gid]:.1f}%",
+                                 out["accuracy_note"], gid)
+        self.assertNotIn(f"{100 * OVERALL_PLACED_SENTINEL:.1f}%",
+                         "\n".join(out["statements"] + out["caveats"]))
+
+    def test_a_weak_group_response_keeps_the_mandatory_wording_and_the_qualifier(self):
+        # What the owner kept: the honesty sentences of D2 and the D30/D32 qualifier are
+        # still on the response that used to be suppressed altogether.
+        out = self.weak(FIN=self.TRIAL, MSL=self.TRIAL)
+        self.assertFalse(out["between_or_outside_reference_groups"])
+        text = "\n".join(out["statements"])
+        self.assertIn(FA.A_PREFIX, text)
+        self.assertIn(FA.A_SUFFIX, text)
+        self.assertIn(FA.B_REGIONS, out["statements"][1])
+        self.assertIn(FA.C_GENERAL, out["statements"])
+        self.assertTrue(any("does not catch every recently mixed genome" in s
+                            for s in out["statements"]))
+        self.assertTrue(any("on the same continent it flagged a median of" in s
+                            for s in out["statements"]))
+
+    def test_the_published_figure_is_top1_placed_and_neither_figure_is_a_gate(self):
+        # D22: the quoted and published figure is `top1_placed`, never `top1_all`; after
+        # D37 a low value of either one is reported rather than acted on.
         res = fixture_results()
         res["confusion_groups_posterior"]["per_group"]["MSL"]["top1"] = 0.5
         self.panel(results=res)
-        self.assertTrue(self.section(pure_dosages("FIN", 7))["available"])
-        out = self.reason_for(MSL=0.5)
-        self.assertFalse(out["available"])
+        out = self.section(pure_dosages("FIN", 7))
+        self.assertTrue(out["available"])
+        self.assertNotIn("50.0%", "\n".join(out["caveats"]))
+        out = self.weak(MSL=0.5)
+        self.assertTrue(out["available"])
+        self.assertIn("50.0%", self.accuracy_line(out, "MSL"))
 
-    def test_a_group_at_0_926_passes_the_hard_floor(self):
-        self.assertTrue(self.reason_for(MSL=0.926)["available"])
+    def test_two_weak_groups_are_both_published_and_neither_is_singled_out(self):
+        out = self.weak(MSL=0.88, GWD=0.87)
+        self.assertTrue(out["available"])
+        self.assertIn("88.0%", self.accuracy_line(out, "MSL"))
+        self.assertIn("87.0%", self.accuracy_line(out, "GWD"))
 
-    def test_with_two_groups_below_the_floor_the_lower_one_is_named(self):
-        out = self.reason_for(MSL=0.88, GWD=0.87)
-        self.assertIn(FA.GROUP_LABELS["GWD"], out["reason"])
-        self.assertNotIn(FA.GROUP_LABELS["MSL"], out["reason"])
-
-    def test_ties_below_the_floor_are_broken_by_group_id(self):
-        out = self.reason_for(MSL=0.88, GWD=0.88)
-        self.assertIn(FA.GROUP_LABELS["GWD"], out["reason"])
+    def test_no_accuracy_floor_constant_or_withholding_reason_survives(self):
+        # A regression guard: re-adding either name is how the withdrawn rule would come
+        # back, and the reader must have no accuracy-based unavailable cause at all.
+        for name in ("HARD_GROUP_FLOOR", "HARD_FLOOR_REASON", "GROUP_FLOOR"):
+            self.assertFalse(hasattr(FA, name), name)
+            self.assertFalse(hasattr(B, name), name)
 
 
 # ── spec tests 3, 4, 5 and 6: the four decided outcomes ──
@@ -1997,8 +2096,10 @@ class NumbersComeFromThePanelTests(_SectionBase):
         self.assertNotEqual(before["accuracy_note"], after["accuracy_note"])
         self.assertEqual(after["accuracy"].group_top1_placed, 0.9777)
 
+    # No accuracy floor is on the allow-list: D37 removed the only one there was, so a
+    # 0.90 reappearing under a new name in either shipped file is an offence.
     ALLOWED = {("GROUP_THRESHOLD", 0.60), ("MIN_USABLE_FRACTION", 0.80),
-               ("MAF_MIN", 0.05), ("AF_PREFILTER", 0.02), ("HARD_GROUP_FLOOR", 0.90),
+               ("MAF_MIN", 0.05), ("AF_PREFILTER", 0.02),
                ("FLOOR_TOLERANCE", 0.01), ("R2_MAX", 0.1), ("SMOOTH", 1.0),
                ("EPS", 1e-9)}
     FREE = (0.0, 0.5, 1.0)
@@ -2081,7 +2182,8 @@ class NumbersComeFromThePanelTests(_SectionBase):
         import re as _re
         rx = _re.compile(self.RULE_III)
         self.assertTrue(rx.search("MARGIN_PLACES"))
-        for name in ("HARD_GROUP_FLOOR", "GROUP_THRESHOLD", "MIN_USABLE_FRACTION",
+        for name in ("UPGRADE_BAR_PERCENT", "UPGRADE_BAR_PLACES",
+                     "GROUP_THRESHOLD", "MIN_USABLE_FRACTION",
                      "MAF_MIN", "AF_PREFILTER", "R2_MAX", "SMOOTH", "EPS",
                      "FLOOR_TOLERANCE", "MIX_TOPN", "LD_WIN", "LD_STEP", "SPACING_BP",
                      "SEED", "DEFAULT_MARKERS", "MAX_AUTOSOME", "MAX_BIND_VARS",
@@ -2224,12 +2326,30 @@ class ForbiddenContentTests(_SectionBase):
                 self.assertEqual(digits, [], name)
                 self.assertEqual(numbers, [], name)
 
-    def test_the_withheld_panel_reason_is_walked_too(self):
+    def test_an_unavailable_reason_is_walked_too(self):
+        # The surviving unavailable cause whose reason carries numbers (the marker counts
+        # and the usable-marker floor): its text and fields pass the same walk.
+        self.panel()
+        markers = fixture_markers()
+        half = len(markers) // 2
+        rows = [(f"chr{markers[m][0]}", markers[m][1], "T", "C", "0/1")
+                for m in range(half)]
+        out = self.section([0] * len(markers), extra_rows=rows)
+        self.assertFalse(out["available"])
+        words, digits, numbers = self.walk(out)
+        self.assertEqual((words, digits, numbers), ([], [], []))
+
+    def test_a_weak_groups_published_figure_passes_the_walk(self):
+        # D37: 87.5% is now rendered to a user. It must come from the db like every other
+        # figure, so the digit-run step accepts it and no `%` rule is loosened.
         res = fixture_results()
-        res["shipped_rule"]["per_group"]["MSL"]["top1_placed"] = 0.88
+        row = res["shipped_rule"]["per_group"]["FIN"]
+        row["top1_placed"] = 0.875
+        row["ci_placed"] = [0.845, 0.895]
+        row["n_correct_placed"] = round(0.875 * row["n_placed"])
         self.panel(results=res)
         out = self.section(pure_dosages("FIN", 7))
-        self.assertFalse(out["available"])
+        self.assertIn("87.5%", out["accuracy_note"])
         words, digits, numbers = self.walk(out)
         self.assertEqual((words, digits, numbers), ([], [], []))
 
