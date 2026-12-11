@@ -130,6 +130,46 @@ afterwards by calling `search_literature` and confirming it returns ranked hits.
 Note: metadata fetching is windowed to bound memory (`pmid_metadata.py`); an
 unbounded earlier version OOM-killed the 8 GB host at whole-genome scale.
 
+## PRS catalog rollout (prs-scoring spec)
+
+What runs **automatically**:
+
+- **New upload.** The pipeline estimates a coverage track from the VCF's own depth
+  (`estimate_callable_regions.py`, 20 kb gap default), or ingests an uploaded
+  mosdepth/BED one. It then precomputes every PRS (`build_prs_precomputed.py`).
+- **Deploy / prs.db swap.** At startup, and whenever a `polygenic_scores` query
+  finds the served genome's precompute stale, a background
+  `build_prs_precomputed.py --if-stale` rebuilds it (~30 min for 2.7k scores). It
+  is serialised with the pipeline by a lock file. Its log is
+  `uploads/<id>/prs_refresh.log`.
+- **Scale-to-zero.** While a pipeline job or refresh runs, the app requests its own
+  public `/health` every minute through the Fly proxy (`mcp_server/prs_refresh.py`
+  `keep_awake`). This stops `auto_stop_machines` from halting the job. No manual
+  `--autostop=off` is needed. The URL is `https://$FLY_APP_NAME.fly.dev/health`;
+  override it with `GENOSCOPE_KEEPAWAKE_URL`.
+
+**Manual and off-box (heavy):** rebuilding the reference distributions. It needs
+the 1000G panel and hours of CPU, so it runs on a build box (e.g. rz1, which keeps
+the EUR panel under `/srv/genex/panel`), never on Fly:
+
+```sh
+python build_prs_distributions.py --prs-db prs.db --panel eur.vcf.gz \
+    --samples data/1000g_large/samples.panel --population EUR --force --fill-eaf --jobs 8
+```
+
+`--fill-eaf` stores the panel's effect-allele frequencies in
+`prs_models.panel_eaf`, a separate column that never touches catalog values. It
+also backfills `ref_allele`, rebuilds every distribution, and stamps
+`prs_meta.distributions_version`. Then copy `prs.db` to `/data/data/prs.db` with a
+resumable transfer (see §3) and `fly machine restart <id>`. The startup refresh
+then re-precomputes the served genome by itself.
+
+Deploy order does not matter. Code whose scoring version doesn't match prs.db's
+stamp **withholds percentiles** (`reference_distribution_outdated` caveat) instead of
+serving miscalibrated ones. Raw scores keep working once the automatic refresh has
+run. Never use an incremental precompute that reuses old rows (the old off-repo
+`/data/build_inc.py` on genoscope-rz): it would bypass the scoring-version check.
+
 ## 5. Connect (spec §5.4)
 
 Add `https://<app>.fly.dev/mcp` as a connector — Claude Code first, then

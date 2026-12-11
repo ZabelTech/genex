@@ -409,6 +409,83 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(rows[0], ("5", 1000, 2000, "callable", 40.0))
         self.assertEqual(rows[1][3], "no_coverage")
 
+    def test_estimate_callable_regions_from_vcf_depth(self):
+        # The estimate asserts "sequenced" (-> hom-ref at uncalled PRS sites) between
+        # well-covered candidate sites up to --max-gap apart. A multi-kb stretch without
+        # candidate sites is normally a covered hom-ref desert: leaving it untracked
+        # mean-imputes real hom-ref genotypes and shrinks scores toward the panel mean
+        # (seen on a real 30x WGS), so the default must bridge it. Only a gap wider
+        # than --max-gap stays untracked, as does any stretch with a low-depth end.
+        import estimate_callable_regions as ecr
+        from mcp_server.tools import _build_callable_lookup
+        vcf = os.path.join(self.tmp, "est.vcf")
+        hdr = ("##fileformat=VCFv4.2\n##FORMAT=<ID=DP,Number=1,Type=Integer,"
+               "Description=\"Read depth\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\t"
+               "FILTER\tINFO\tFORMAT\tS\n")
+        rec = "chr7\t{}\t.\tA\tG\t50\t{}\t.\tGT:DP\t{}:{}\n"
+        with open(vcf, "w") as fh:
+            fh.write(hdr
+                     + rec.format(100, "PASS", "0/1", 30)
+                     + rec.format(600, "RefCall", "0/0", 25)    # 500bp: callable
+                     + rec.format(900, "PASS", "0/1", 4)        # low depth end
+                     + rec.format(1200, "PASS", "0/1", 30)
+                     + rec.format(9400, "PASS", "1/1", 30)      # 8.2kb hom-ref desert
+                     + rec.format(40000, "PASS", "0/1", 30)     # 30.6kb gap: untracked
+                     + rec.format(40300, "PASS", "0/1", 30))
+        db = os.path.join(self.tmp, "est.db")
+        sqlite3.connect(db).close()
+        self.assertEqual(ecr.main([vcf, "--genome", db]), 0)
+        con = sqlite3.connect(db)
+        rows = con.execute("SELECT chrom,start,end,status FROM callable_regions "
+                           "ORDER BY start").fetchall()
+        ca = _build_callable_lookup(con)
+        con.close()
+        self.assertEqual(rows, [("chr7", 100, 599, "callable"),
+                                ("chr7", 600, 1199, "low_coverage"),
+                                ("chr7", 1200, 9400, "callable"),
+                                ("chr7", 40000, 40300, "callable")])
+        self.assertTrue(ca("7", 350))        # between two DP>=10 sites 500bp apart
+        self.assertFalse(ca("7", 750))       # one end only DP 4 -> not asserted
+        self.assertTrue(ca("7", 5000))       # hom-ref desert between covered sites
+        self.assertFalse(ca("7", 20000))     # inside the >max-gap stretch -> untracked
+        self.assertTrue(ca("7", 9400))       # a run includes its last site
+        self.assertTrue(ca("7", 40300))
+
+    def test_estimate_callable_regions_skips_without_depth(self):
+        # No FORMAT/DP (e.g. a genotyping-array export) -> exit 2, the pipeline's
+        # "skipped", and no track is written (scoring keeps the hom-ref default).
+        import estimate_callable_regions as ecr
+        vcf = os.path.join(self.tmp, "nodp.vcf")
+        with open(vcf, "w") as fh:
+            fh.write("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\t"
+                     "FILTER\tINFO\tFORMAT\tS\nchr1\t5\t.\tA\tG\t50\tPASS\t.\tGT\t0/1\n")
+        db = os.path.join(self.tmp, "nodp.db")
+        sqlite3.connect(db).close()
+        self.assertEqual(ecr.main([vcf, "--genome", db]), 2)
+        con = sqlite3.connect(db)
+        self.assertEqual(con.execute("SELECT count(*) FROM sqlite_master WHERE "
+                                     "name='callable_regions'").fetchone()[0], 0)
+        con.close()
+
+    def test_build_callable_regions_mosdepth_quantized_gz(self):
+        # mosdepth --quantize output (gzipped, 4 cols with a status label instead of a
+        # depth) is what the upload form asks for; it must ingest as-is, not fail on
+        # float("callable").
+        import gzip
+        import build_callable_regions as bc
+        bed = os.path.join(self.tmp, "out.quantized.bed.gz")
+        with gzip.open(bed, "wt") as fh:
+            fh.write("5\t0\t999\tno_coverage\n5\t999\t2000\tcallable\n"
+                     "5\t2000\t2100\tlow_coverage\n")
+        db = os.path.join(self.tmp, "covq.db")
+        self.assertEqual(bc.build(bed, db), 3)
+        con = sqlite3.connect(db)
+        rows = con.execute("SELECT chrom,start,end,status,mean_dp FROM "
+                           "callable_regions ORDER BY start").fetchall()
+        con.close()
+        self.assertEqual(rows[1], ("5", 1000, 2000, "callable", None))
+        self.assertEqual([r[3] for r in rows], ["no_coverage", "callable", "low_coverage"])
+
     # ── build-aware lookups + liftover (mcp.spec.md §8) ──
     def test_build_default_grch37_unchanged(self):
         # Default build is the genome's GRCh37: no liftover, provenance echoes it.

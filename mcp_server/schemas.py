@@ -274,7 +274,13 @@ class RiskFactor(BaseModel):
     caveats: list[str] = []            # "low_coverage", "no_reference_distribution",
     # "palindromic", or "homref_sensitive" (an extreme percentile that may be a hom-ref-
     # assumption artifact: a reference-allele-dominated score on a genome with no coverage
-    # track, so uncalled sites are assumed hom-ref rather than imputed)
+    # track, so uncalled sites are assumed hom-ref rather than imputed), or
+    # "platform_sensitive" (an extreme percentile on a score whose effect allele is the
+    # reference allele at >=95% of sites: effectively an ALT-allele count, sensitive to
+    # calling differences between the user's platform and the low-coverage reference
+    # panel — treat as uncertain; the percentile itself is not altered), or
+    # "reference_distribution_outdated" (prs.db's distributions were built by older
+    # scoring code; the percentile is withheld until they are rebuilt)
 
 
 class PrsOut(Capped):

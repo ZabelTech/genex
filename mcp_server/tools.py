@@ -1464,22 +1464,67 @@ _PRS_LOW_COVERAGE = 0.95  # clears min_coverage but still incomplete -> low_cove
 # coverage artifact, not real signal -> "homref_sensitive" caveat. (Empirically extreme
 # scores averaged ~0.33 effect==ref vs ~0.14 mid; see prs-percentile-calibration.)
 _PRS_HOMREF_FRAC = 0.3
+# A score whose effect allele is the REF allele at >= this fraction of in-panel sites is
+# effectively an ALT-allele count, so it is sensitive to systematic genotype-calling
+# differences between the user's platform (e.g. 30x DeepVariant) and the low-coverage
+# 1000G phase-3 reference panel — with or without a coverage track. Seen on a real 30x
+# WGS: random-orientation scores on the same sites were calibrated (null z ~ N(0,1)),
+# but these were extreme 37% of the time vs 18% for others, all toward low ALT burden.
+# Catalog ref_frac is bimodal (368/2,697 scores >= 0.95, only 11 in 0.7-0.95), so the
+# threshold sits in the gap -> extreme percentile gets a "platform_sensitive" caveat.
+# Percentile is left unchanged. Proper fix: a high-coverage panel (backlog spec
+# prs-high-coverage-panel).
+_PRS_PLATFORM_REF_FRAC = 0.95
 
 
-def _effect_dosage(alleles, effect, other):
+def _effect_dosage(alleles, effect, other, site=None):
     """Copies (0/1/2) of `effect` in the user's called `alleles`, strand-aware. Returns
     (dosage, palindromic); dosage is None when the call is incompatible with this SNP
     (caller mean-imputes). Palindromic A/T,C/G SNPs can't be strand-resolved by
     complement, so they're scored on the reported strand and flagged — not silently
     mis-dosed. This is a directional per-allele COUNT, distinct from `_alleles_match`'s
-    unordered-pair equality."""
-    e, o = (effect or "").upper(), (other or "").upper()
-    palindromic = e in _COMP and o in _COMP and _COMP[e] == o
+    unordered-pair equality.
+
+    `other` may be one allele, a multi-allelic set ('C/A' or 'C,A' — PGS Catalog rows do
+    this), or missing (None/''). An `other` equal to `effect` carries no information and
+    is dropped, so 'A'/'A' is the missing case.
+      - other set O (one or more alleles): same strand if every called allele is in
+        {effect} ∪ O; else opposite strand if every called allele is in the complements
+        of {effect} ∪ O and the site is not palindromic; else None. Palindromic means
+        complement(effect) ∈ O (A vs T/…, C vs G/…): scored on the reported strand only.
+      - other missing: never guess across strands. A call with an allele of a different
+        length than `effect` is None. Else if the call contains `effect` count it
+        (reported strand); else if it contains complement(effect) it could be `effect`
+        on the other strand -> None; else 0 (no `effect` on either strand). Not flagged
+        palindromic (the pair is unknown).
+    `site` = (ref, alt) of the VCF record the call came from. An indel model (its alleles
+    differ in length; with other missing: len(effect) > 1) only matches an indel record
+    (REF/ALTs differ in length), and a SNV/MNV model only a non-indel record — else None.
+    Stops e.g. effect G / other GC (an insertion) counting the G of a C>G SNV call, or a
+    SNP's effect matching an indel record's anchor base."""
+    e = (effect or "").upper()
+    others = {x for x in (other or "").upper().replace(",", "/").split("/") if x} - {e}
     ua = [x.upper() for x in alleles]
-    if all(x in (e, o) for x in ua):
+    palindromic = _COMP.get(e) in others
+    if site is not None:
+        model_indel = (len({len(x) for x in others | {e}}) > 1 if others
+                       else len(e) > 1)
+        rec = [site[0]] + (site[1].split(",") if site[1] else [])
+        if model_indel != (len({len(x) for x in rec}) > 1):
+            return None, palindromic
+    if not others:
+        if any(len(x) != len(e) for x in ua):
+            return None, False
+        if e in ua:
+            return ua.count(e), False
+        if _COMP.get(e) in ua:
+            return None, False                      # maybe `effect` on the other strand
+        return 0, False
+    if all(x == e or x in others for x in ua):
         return ua.count(e), palindromic
-    ce, co = _COMP.get(e), _COMP.get(o)
-    if ce and co and not palindromic and all(x in (ce, co) for x in ua):
+    ce, cos = _COMP.get(e), {_COMP.get(o) for o in others}
+    if ce and None not in cos and not palindromic and all(
+            x == ce or x in cos for x in ua):
         return ua.count(ce), palindromic            # opposite strand
     return None, palindromic
 
@@ -1551,6 +1596,45 @@ def _build_callable_lookup(conn):
     return callable_at
 
 
+# Version of the scoring semantics below. It is part of the prs_precomputed signature, so
+# rows written by older scoring code read as stale (config.catalog_sig alone only tracks
+# the prs.db file). Bump on any change that alters raw scores. v2: multi-allelic/missing/
+# ==effect other_allele matched; indel vs SNV record-kind check; hom-ref fallback only
+# where the genome has no record.
+_PRS_SCORING_VERSION = 2
+
+
+def _prs_precompute_sig(prs_path) -> str:
+    """Signature stamped on / required of prs_precomputed rows: catalog + scoring code."""
+    return f"{config.catalog_sig(prs_path)}:v{_PRS_SCORING_VERSION}"
+
+
+def _prs_freq_expr(conn) -> str:
+    """SQL for a prs_models row's imputation frequency: the catalog's effect_allele_freq,
+    else the reference panel's (panel_eaf, written by build_prs_distributions
+    --fill-eaf; absent on catalogs built before it). Every reader that imputes — the
+    panel build and the genome precompute — must use this, so both sides impute with
+    the same number. Kept in a separate column so a panel rebuild can refresh it without
+    ever touching catalog-supplied values."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(prs_models)")}
+    return ("COALESCE(effect_allele_freq, panel_eaf)" if "panel_eaf" in cols
+            else "effect_allele_freq")
+
+
+def _prs_distributions_current(conn) -> bool:
+    """True iff prs.db's reference distributions were built for the current scoring
+    version (prs_meta, written by build_prs_distributions --fill-eaf). Distributions
+    from older scoring code impute differently from the genome side, so percentiles
+    against them are miscalibrated — the tool withholds them instead (fail safe when
+    new code is deployed before the rebuilt prs.db)."""
+    try:
+        row = conn.execute(
+            "SELECT value FROM prs_meta WHERE key='distributions_version'").fetchone()
+    except sqlite3.OperationalError:   # pre-prs_meta catalog
+        return False
+    return row is not None and row[0] == str(_PRS_SCORING_VERSION)
+
+
 def _score_models(model_rows, by_pos, wtype, callable_at=None):
     """Sum the per-variant effect dosages for one score against the genome's calls in
     `by_pos` ({(_norm_chrom(chrom), pos): [variant rows]}). Returns
@@ -1584,19 +1668,24 @@ def _score_models(model_rows, by_pos, wtype, callable_at=None):
             n_effeqref += (m["effect_allele"] or "").upper() == (m["ref_allele"]).upper()
         nc, pos = _norm_chrom(m["chrom"]), int(m["pos"])
         dosage = None
-        for v in by_pos.get((nc, pos), []):
+        recs = by_pos.get((nc, pos), [])
+        for v in recs:
             al = _gt_alleles(v["gt"], v["ref"], v["alt"])
             if al and len(al) == 2:
-                d, pal = _effect_dosage(al, m["effect_allele"], m["other_allele"])
+                d, pal = _effect_dosage(al, m["effect_allele"], m["other_allele"],
+                                        (v["ref"], v["alt"]))
                 if d is not None:
                     dosage, palindromic = d, palindromic or pal
                     break
-        if dosage is None and m["ref_allele"] and (
+        if dosage is None and not recs and m["ref_allele"] and (
                 callable_at is None or callable_at(nc, pos)):
             # Uncalled site that IS in the reference panel -> homozygous reference (a
             # variant-only store omits hom-ref sites; the panel carries 0|0 rows, so this
             # matches its observation model). Gated on `callable_at` so a no-coverage site
             # is treated as no-data (mean-imputed below), not silently asserted hom-ref.
+            # Only when the genome has NO record here: a record we couldn't match (no-call,
+            # haploid, an indel at a SNP site, an allele outside the model's set) means
+            # the site is not an omitted hom-ref, so it is mean-imputed instead.
             d, pal = _effect_dosage(
                 (m["ref_allele"], m["ref_allele"]),
                 m["effect_allele"], m["other_allele"])
@@ -1639,6 +1728,7 @@ def _polygenic_scores(topics, score_id, trait, min_coverage, population,
             except (TypeError, json.JSONDecodeError):
                 lat = []
             dists.setdefault(r["score_id"], {})[r["reference_population"]] = (lat, r["n"])
+        dists_current = _prs_distributions_current(prs)
 
     # Raw scores are precomputed per-genome by build_prs_precomputed (stamped with this
     # catalog's signature), so the query is a keyed lookup — never the multi-million-row
@@ -1646,7 +1736,7 @@ def _polygenic_scores(topics, score_id, trait, min_coverage, population,
     # precompute is skipped (graceful degradation); but if NONE of the matched scores are
     # precomputed, the precompute is stale/absent for this catalog — that's an operator
     # error, not "no matches", so we raise instead of silently returning empty.
-    sig = config.catalog_sig(config.prs_db_path())
+    sig = _prs_precompute_sig(config.prs_db_path())
     pre: dict = {}
     with closing(config.connect_ro("genome")) as gn:
         # A callable-regions track means no-coverage sites were mean-imputed (not assumed
@@ -1664,10 +1754,16 @@ def _polygenic_scores(topics, score_id, trait, min_coverage, population,
             pass  # no prs_precomputed table yet -> every score is an all-miss below
     has_ref_frac = "ref_frac" in cols
     if not any(sid in pre for sid in sids):
+        # Stale/missing after a deploy or prs.db swap: start the background refresh
+        # (no-op if one is already running) so the next query in ~30 min succeeds.
+        from mcp_server.prs_refresh import refresh_prs_precompute
+        running = refresh_prs_precompute()
         raise GenoscopeError(
             "matched PRS scores are not precomputed for the current catalog",
             entity="prs_precomputed",
-            suggestion=("run build_prs_precomputed.py for this genome against the served "
+            suggestion=("a background precompute for this genome is running — retry in "
+                        "~30 minutes" if running else
+                        "run build_prs_precomputed.py for this genome against the served "
                         "prs.db (precompute is stale or missing)"))
 
     factors = []
@@ -1686,7 +1782,12 @@ def _polygenic_scores(topics, score_id, trait, min_coverage, population,
         pct = ref_pop = ancestry_flag = None
         caveats: list[str] = []
         sd = dists.get(sid, {})
-        if sd:
+        if sd and not dists_current:
+            # Built by older scoring code (prs_meta): imputes differently from the genome
+            # side, so a percentile would be miscalibrated — withhold it until prs.db is
+            # rebuilt (build_prs_distributions --fill-eaf).
+            caveats.append("reference_distribution_outdated")
+        elif sd:
             if population and population in sd:
                 ref_pop = population
             else:
@@ -1706,6 +1807,11 @@ def _polygenic_scores(topics, score_id, trait, min_coverage, population,
         if (not has_callable and has_ref_frac and pct is not None
                 and (pct >= 99 or pct <= 1) and (p["ref_frac"] or 0) >= _PRS_HOMREF_FRAC):
             caveats.append("homref_sensitive")
+        # Reference-allele-dominated + extreme: uncertain regardless of coverage track
+        # (platform vs low-coverage-panel calling differences), see _PRS_PLATFORM_REF_FRAC.
+        if (has_ref_frac and pct is not None and (pct >= 99 or pct <= 1)
+                and (p["ref_frac"] or 0) >= _PRS_PLATFORM_REF_FRAC):
+            caveats.append("platform_sensitive")
         factors.append(RiskFactor(
             score_id=sid, trait_reported=s["trait_reported"], trait_efo=s["trait_efo"],
             topics=sorted(topic_map.get(sid, [])), weight_type=s["weight_type"],
@@ -1732,6 +1838,9 @@ async def polygenic_scores(topics: list[str] | str | None = None,
     dropped, so `coverage = variants_used/variants_total` is a separate reliability signal
     (`variants_total` = the published variant count). Scores below `min_coverage`
     (default 0.9) are dropped; those still incomplete carry a `low_coverage` caveat.
+    An extreme percentile on a reference-allele-dominated score carries a
+    `platform_sensitive` caveat: treat it as uncertain (see RiskFactor.caveats).
+    `reference_distribution_outdated` means no percentile until the reference is rebuilt.
     **`topics`** filters by trait category (membership — a score under any matching
     category is kept). **Pass only topics from the `genome://prs/topics` resource;
     unknown topics are rejected** with the valid set. `score_id` selects one score;
