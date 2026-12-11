@@ -11,7 +11,9 @@ Honesty rules enforced here: 0-star records are never reported or counted (D1, D
 hidden unless include_sensitive=True, and nothing derived from a hidden finding (ids,
 partners, counts other than held_back.sensitive_genes on the unfiltered query, notes) is
 emitted (D7, D18, D19); a filtered query with the gate closed carries one fixed sentence
-and no count (D14, D18).
+and no count (D14, D18). The withheld condition name of D26 has its own opt-in,
+show_withheld_condition_names=True, which unredacts that name on findings the tool already
+shows and changes nothing else: the gate still keys on the record's own genes (D28).
 """
 
 from __future__ import annotations
@@ -237,8 +239,11 @@ _CONDITION_NOT_SPECIFIED = "condition not specified"
 _SENSITIVE_WORD_RE = re.compile(
     r"\b(" + "|".join(sorted(SENSITIVE_GENES, key=len, reverse=True)) + r")\b",
     re.IGNORECASE)
-_CONDITION_WITHHELD = ("condition name withheld: it names a gene that is shown only with "
-                       "include_sensitive=True")
+# D28: the phrase names the NARROW opt-in. Pointing a reader at include_sensitive=True to
+# satisfy a curiosity about one name would open the whole gate -- a far bigger step than
+# the one asked for, and the one thing the gate exists to make deliberate.
+_CONDITION_WITHHELD = ("condition name withheld: it names a gene that carries a second "
+                       "opt-in; show_withheld_condition_names=True shows the name")
 
 
 def names_sensitive_gene(text: str | None) -> bool:
@@ -247,10 +252,12 @@ def names_sensitive_gene(text: str | None) -> bool:
     return bool(text) and _SENSITIVE_WORD_RE.search(text) is not None
 
 
-def withheld(name: str | None, gate_closed: bool) -> str | None:
+def withheld(name: str | None, redact: bool) -> str | None:
     """A ClinVar condition name as it may be shown (D26). Used at every point where a
-    condition name reaches the output: the conditions list and the inheritance list."""
-    return _CONDITION_WITHHELD if gate_closed and names_sensitive_gene(name) else name
+    condition name reaches the output: the conditions list and the inheritance list.
+    `redact` is the D26 decision, not the gate: it is false once either opt-in is given
+    (D28), and it only ever applies to a finding the sensitive gate already let through."""
+    return _CONDITION_WITHHELD if redact and names_sensitive_gene(name) else name
 
 
 
@@ -268,7 +275,11 @@ _D_CLASS = frozenset({"homozygous", "hemizygous", "haploid"})
 _S_CLASS = frozenset({"heterozygous", "half_call"})
 _LIMIT_MAX = 25
 _PAGE_RE = re.compile(r"offset=\d+\)$")
-_DEFAULTS = {"gene": None, "acmg_only": False, "min_stars": 2, "include_sensitive": False}
+# The order is the order a call string writes them; the new D28 opt-in goes last so the
+# strings the spec works through (gene, acmg_only, min_stars, include_sensitive) are
+# unchanged.
+_DEFAULTS = {"gene": None, "acmg_only": False, "min_stars": 2, "include_sensitive": False,
+             "show_withheld_condition_names": False}
 
 
 # ─── ACMG list ───────────────────────────────────────────────────────────────
@@ -512,7 +523,7 @@ def is_common(afs) -> bool:
 # ─── call strings ────────────────────────────────────────────────────────────
 def _call_args(args: dict) -> list[str]:
     out = []
-    for k in ("gene", "acmg_only", "min_stars", "include_sensitive"):
+    for k in _DEFAULTS:
         v = args.get(k)
         if v == _DEFAULTS[k] or (k == "gene" and not v):
             continue
@@ -521,8 +532,8 @@ def _call_args(args: dict) -> list[str]:
 
 
 def held_back_call(args: dict, change: dict) -> str:
-    """The caller's non-default gene/acmg_only/min_stars/include_sensitive (in that
-    order) with exactly one gate changed; limit and offset never included."""
+    """The caller's non-default arguments, in `_DEFAULTS` order, with exactly one gate
+    changed; limit and offset never included. `args` must carry every `_DEFAULTS` key."""
     a = dict(args)
     a.update(change)
     return f"clinical_variants({', '.join(_call_args(a))})"
@@ -623,6 +634,7 @@ class Filters(BaseModel):
     gene: str | None = None
     acmg_only: bool
     include_sensitive: bool
+    show_withheld_condition_names: bool = False
 
 
 class SexCheckOut(BaseModel):
@@ -890,22 +902,22 @@ def _partners(found, pairable):
                 f.partners[sym] = ps
 
 
-def _condition(name, mondo, medgen, gate_closed) -> ClinicalCondition:
+def _condition(name, mondo, medgen, redact) -> ClinicalCondition:
     """D24 placeholder naming, then D26 withholding. A withheld name drops its condition
     ids with it: MONDO:0700269 / MedGen:CN377758 name the gene the gate hides."""
-    if gate_closed and names_sensitive_gene(name):
+    if redact and names_sensitive_gene(name):
         return ClinicalCondition(name=_CONDITION_WITHHELD, mondo=None, medgen=None)
     return ClinicalCondition(
         name=_CONDITION_NOT_SPECIFIED if name in _UNSPECIFIED else name,
         mondo=mondo, medgen=medgen)
 
 
-def _inheritance(inh, gate_closed) -> list:
+def _inheritance(inh, redact) -> list:
     """The inheritance list with condition names withheld (D26); withholding can make two
     entries equal, so they are deduplicated again, in order."""
     out = []
     for e in inh:
-        e = {**e, "condition": withheld(e["condition"], gate_closed)}
+        e = {**e, "condition": withheld(e["condition"], redact)}
         if e not in out:
             out.append(e)
     return [InheritanceEntry(**e) for e in out]
@@ -951,7 +963,9 @@ def _claim_grade(stars, review_status, low_penetrance) -> tuple:
     return grade, basis
 
 
-def _render(f: _F, M, G, inh, conflicts, acmg, min_stars, gate_closed) -> ClinicalFinding:
+def _render(f: _F, M, G, inh, conflicts, acmg, min_stars, redact) -> ClinicalFinding:
+    """One shown finding. `redact` is the D26 condition-name decision only (D28); the
+    sensitive gate has already removed every finding it hides before this runs."""
     p = f.primary
     cons = set((p["consequence"] or "").split(",")) - {""}
     partners = list({id(g): g for ps in f.partners.values() for g in ps}.values())
@@ -1006,7 +1020,7 @@ def _render(f: _F, M, G, inh, conflicts, acmg, min_stars, gate_closed) -> Clinic
     return ClinicalFinding(
         id=f"clinvar:{vid}", chrom=f.chrom, pos=f.pos, ref=f.ref, alt=f.alt, rsid=f.rsid,
         genes=genes,
-        conditions=[_condition(name, mondo, medgen, gate_closed)
+        conditions=[_condition(name, mondo, medgen, redact)
                     for name, mondo, medgen in f.conditions],
         significance=SIGNIFICANCE[p["sig_class"]], low_penetrance=bool(p["low_penetrance"]),
         other_terms=[t for t in (p["other_terms"] or "").split("|") if t],
@@ -1017,7 +1031,7 @@ def _render(f: _F, M, G, inh, conflicts, acmg, min_stars, gate_closed) -> Clinic
         clinvar=ClinVarRef(variation_id=vid, allele_id=p["allele_id"],
                            url=f"https://www.ncbi.nlm.nih.gov/clinvar/variation/{vid}/",
                            also_variation_ids=f.also_ids),
-        inheritance=_inheritance(inh, gate_closed),
+        inheritance=_inheritance(inh, redact),
         interpretation=token, interpretation_text=INTERPRETATION_TEXT[token],
         grade=grade, basis=grade_basis,
         acmg_reportable=any(g.acmg_rule_met is True for g in genes),
@@ -1025,7 +1039,8 @@ def _render(f: _F, M, G, inh, conflicts, acmg, min_stars, gate_closed) -> Clinic
         caveats=caveats, caveat_text=texts, next=_finding_next(f))
 
 
-def _validate(min_stars, gene, acmg_only, include_sensitive, limit, offset):
+def _validate(min_stars, gene, acmg_only, include_sensitive,
+              show_withheld_condition_names, limit, offset):
     if type(min_stars) is not int or not 1 <= min_stars <= 4:
         raise GenoscopeError(f"invalid min_stars {min_stars!r}; choose an integer 1-4 "
                              "(0-star records are never reported)")
@@ -1038,16 +1053,24 @@ def _validate(min_stars, gene, acmg_only, include_sensitive, limit, offset):
 
 
 def _clinical_variants(min_stars=2, gene=None, acmg_only=False, include_sensitive=False,
+                       show_withheld_condition_names=False,
                        limit=10, offset=0) -> ClinicalVariantsOut:
-    gene_raw = _validate(min_stars, gene, acmg_only, include_sensitive, limit, offset)
+    gene_raw = _validate(min_stars, gene, acmg_only, include_sensitive,
+                         show_withheld_condition_names, limit, offset)
     gene_key = gene_raw.upper() if gene_raw else None
     acmg_only, include_sensitive = bool(acmg_only), bool(include_sensitive)
+    show_names = bool(show_withheld_condition_names)
     acmg = _load_acmg()
     if acmg_only and acmg is None:
         raise GenoscopeError("the ACMG list could not be loaded, so acmg_only cannot be "
                              "applied", entity="acmg",
                              suggestion="call clinical_variants() without acmg_only")
     gate_closed = not include_sensitive
+    # D28: the narrow opt-in switches off the D26 condition-name redaction and nothing
+    # else. `gate_closed` keeps deciding which findings exist at all, so a finding whose
+    # own gene is sensitive is still removed, uncounted on a filtered query, and never
+    # rendered -- `redact` is read only for findings that survived the gate.
+    redact = gate_closed and not show_names
     filtered = bool(gene_key) or acmg_only
     # D18: hidden sensitive findings are counted only on the unfiltered query. D14: a
     # direct query for a sensitive gene gets one fixed note and nothing that depends on
@@ -1055,7 +1078,8 @@ def _clinical_variants(min_stars=2, gene=None, acmg_only=False, include_sensitiv
     count_sensitive = gate_closed and not filtered
     sensitive_gene_query = gate_closed and gene_key in SENSITIVE_GENES
     args = {"gene": gene_raw, "acmg_only": acmg_only, "min_stars": min_stars,
-            "include_sensitive": include_sensitive}
+            "include_sensitive": include_sensitive,
+            "show_withheld_condition_names": show_names}
     notes: list[str] = []
     with closing(config.connect_ro("genome")) as gn:     # NotFound -> standard error
         cat_path, meta, gencc_empty = _open_catalog()
@@ -1117,7 +1141,7 @@ def _clinical_variants(min_stars=2, gene=None, acmg_only=False, include_sensitiv
     for f in shown:
         M, G, inh, conflicts = compute_modes(
             [s for s, _ in f.genes], [(n, m) for n, m, _ in f.conditions], gencc, acmg)
-        findings.append(_render(f, M, G, inh, conflicts, acmg, min_stars, gate_closed))
+        findings.append(_render(f, M, G, inh, conflicts, acmg, min_stars, redact))
     findings.sort(key=_sort_key)
     total = len(findings)
     page = findings[offset:offset + limit]
@@ -1174,7 +1198,8 @@ def _clinical_variants(min_stars=2, gene=None, acmg_only=False, include_sensitiv
         gencc_run_date=meta.get("gencc_run_date"), total_matches=total,
         returned=len(page), offset=offset,
         filters=Filters(min_stars=min_stars, gene=gene_raw, acmg_only=acmg_only,
-                        include_sensitive=include_sensitive),
+                        include_sensitive=include_sensitive,
+                        show_withheld_condition_names=show_names),
         held_back=held,
         acmg=(AcmgSummary(version=acmg.version, genes_on_list=len(acmg.genes),
                           reportable_findings=sum(f.acmg_reportable for f in findings))
@@ -1190,27 +1215,29 @@ def _clinical_variants(min_stars=2, gene=None, acmg_only=False, include_sensitiv
 @tool_guard
 async def clinical_variants(min_stars: int = 2, gene: str | None = None,
                             acmg_only: bool = False, include_sensitive: bool = False,
+                            show_withheld_condition_names: bool = False,
                             limit: int = 10,
                             offset: int = 0) -> ClinicalVariantsOut | ErrorOut:
     """Use when, and only when, the person asks about disease-causing or clinically
     classified variants, carrier status or ACMG secondary findings. Returns the ClinVar
-    pathogenic / likely pathogenic variants in the genome (matched by position and
-    alleles, so a finding may have no rsID), each with gene, condition, stars,
-    `review_status_plain`, zygosity, call quality, inheritance, an `interpretation`
-    token with `interpretation_text`, ACMG SF status, caveats and `next`.
+    pathogenic / likely pathogenic variants found (matched by position and alleles, so
+    some have no rsID), each with gene, condition, stars, `review_status_plain`,
+    zygosity, call quality, inheritance, `interpretation` with `interpretation_text`,
+    ACMG SF status, caveats and `next`.
     Each finding's `grade`/`basis` rest on ClinVar's review status, not on discover's
-    grades. Every response gives the ClinVar release, a research-grade `statement`,
+    grades. Every response has the ClinVar release, a research-grade `statement`,
     `cannot_see` and `held_back` counts with the call that shows each.
     Parameters: `min_stars` 2 (integer 1-4; holds back single-submitter records), `gene`
-    (default none; one gene), `acmg_only` false (true keeps ACMG-list genes),
-    `include_sensitive` false (holds back genes needing a second opt-in, counted only on
-    an unfiltered query), `limit` 10 (1-25) with `offset` 0.
+    (none; one gene), `acmg_only` false (true keeps ACMG-list genes),
+    `include_sensitive` false (holds back genes needing a second opt-in, counted only
+    when unfiltered), `show_withheld_condition_names` false (true unredacts a withheld
+    condition name, nothing else), `limit` 10 (1-25) with `offset` 0.
     Failures: `min_stars`, `limit` and `offset` are validated, never clamped: out of
-    range is an error naming it. A missing catalog is a not_found error with the build
-    command.
-    Rules: research-grade, not a diagnosis; a finding must be confirmed in a clinical
-    laboratory, with a genetic professional, before any decision. Never read a missing
-    finding as reassurance: read `cannot_see`. Ask before including sensitive genes. For
-    a serious finding, offer genetic counselling."""
+    range is an error. A missing catalog is a not_found error with the build command.
+    Rules: not a diagnosis; a finding must be confirmed in a clinical laboratory, with a
+    genetic professional, before any decision. Never read a missing finding as
+    reassurance: read `cannot_see`. Ask before including sensitive genes. For a serious
+    finding, offer genetic counselling."""
     return await asyncio.to_thread(_clinical_variants, min_stars, gene, acmg_only,
-                                   include_sensitive, limit, offset)
+                                   include_sensitive, show_withheld_condition_names,
+                                   limit, offset)

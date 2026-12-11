@@ -296,7 +296,9 @@ comparison.
 
 ```
 clinical_variants(min_stars: int = 2, gene: str | None = None, acmg_only: bool = False,
-                  include_sensitive: bool = False, limit: int = 10, offset: int = 0)
+                  include_sensitive: bool = False,
+                  show_withheld_condition_names: bool = False,
+                  limit: int = 10, offset: int = 0)
 ```
 - `min_stars` must be an integer 1-4 (D1); 0 or out of range raises `GenoscopeError`
   naming the valid range. (0-star records are never reported, so 0 is not offered.)
@@ -309,6 +311,12 @@ clinical_variants(min_stars: int = 2, gene: str | None = None, acmg_only: bool =
   the reporting rule is met (a single MUTYH heterozygote is shown, labelled
   `acmg_rule_met = false`). Not a "default hold-back", so not counted as one.
 - `include_sensitive` and `min_stars` are the two gates counted below.
+- `show_withheld_condition_names` (D28): false by default; true shows the condition names
+  the D26 redaction withholds, on the findings the response already carries, and does
+  nothing else. It holds back nothing, so it is never counted; it is not a gate and never
+  changes which findings exist, so it cannot reveal, count or hint at a finding whose own
+  gene is in `SENSITIVE_GENES`. `include_sensitive=True` keeps unredacting on its own, so
+  the two are not exclusive and this one is redundant once the gate is open.
 
 ### Algorithm
 
@@ -546,13 +554,16 @@ one held-back bucket:
    hidden findings exist and finds none (the caller's own `gene=` argument echoed in the
    `filters` object is the only permitted mention). The scan holds for a response with
    no hidden finding too, because a *visible* finding's condition name can name a
-   sensitive gene (D26).
+   sensitive gene (D26). With `show_withheld_condition_names=True` the caller has asked
+   for exactly that name, so the scan runs over the response with the two condition-name
+   fields masked out (D28); nothing else in it may name a gene in the set.
 3. **Stars gate (D1).** Findings with `stars < min_stars` are removed and counted in
    `held_back.below_min_stars`, with the exact call that shows them (see item 4).
 4. `held_back` also carries `below_min_stars_call` and `sensitive_genes_call`, present
    only when the corresponding count is above zero. **Construction:** the string is
    `clinical_variants(` + the caller's non-default values of `gene`, `acmg_only`,
-   `min_stars`, `include_sensitive` (in that order, written `name=value`, strings
+   `min_stars`, `include_sensitive`, `show_withheld_condition_names` (in that order, so
+   the worked examples below are unchanged; written `name=value`, strings
    single-quoted as the caller gave them, trimmed) + `)`, with exactly one gate argument
    changed: the stars call sets `min_stars=1`; the sensitive call sets
    `include_sensitive=True`. `limit` and `offset` are never included (offset resets).
@@ -602,7 +613,8 @@ ClinicalVariantsOut(Capped):          # LIST_FIELD="findings", COUNT_FIELD="retu
   total_matches: int
   returned: int
   offset: int
-  filters: {min_stars, gene, acmg_only, include_sensitive}
+  filters: {min_stars, gene, acmg_only, include_sensitive,
+            show_withheld_condition_names}
   held_back: {below_min_stars: int, sensitive_genes: int,
               below_min_stars_call: str | None, sensitive_genes_call: str | None}
   acmg: {version: "3.3", genes_on_list: 84, reportable_findings: int} | None
@@ -635,9 +647,9 @@ above), `interpretation`, `interpretation_text`, `acmg_reportable: bool`,
   (no claim-level grounding for it here).
 - Response-level `next`: the two held-back calls when counts are above zero;
   the paging call when more pages exist, built by the held-back construction rule (the
-  caller's non-default values of `gene`, `acmg_only`, `min_stars`, `include_sensitive`
-  in that order, unchanged) plus `limit=<limit>` when non-default, then
-  `offset=<offset + returned>` last, e.g. caller `clinical_variants(gene='HFE',
+  caller's non-default values of `gene`, `acmg_only`, `min_stars`, `include_sensitive`,
+  `show_withheld_condition_names` in that order, unchanged) plus `limit=<limit>` when
+  non-default, then `offset=<offset + returned>` last, e.g. caller `clinical_variants(gene='HFE',
   limit=5)` with 12 matches gives `"clinical_variants(gene='HFE', limit=5, offset=5)"`; `genome_summary()` when
   `call.low_confidence` findings exist and the coverage track is absent is not added
   (keep `next` short, at most 3 entries).
@@ -694,10 +706,11 @@ clinically classified variants, carrier status or ACMG secondary findings; retur
 ClinVar pathogenic/likely pathogenic variants found in the genome with condition, stars,
 zygosity, call quality, inheritance, an `interpretation` token, ACMG status, caveats and
 `next` calls; `min_stars` (default 2), `gene`, `acmg_only`, `include_sensitive` (default
-false; hidden counts are reported), `limit` (max 25) + `offset`; research-grade, confirm
-in a clinical lab, not a diagnosis; do not re-rank; do not turn a missing finding into
-reassurance; offer genetic counselling for a serious finding. Model-facing text beyond
-this docstring is S8's.
+false; hidden counts are reported), `show_withheld_condition_names` (default false; true
+unredacts a withheld condition name and nothing else), `limit` (max 25) + `offset`;
+research-grade, confirm in a clinical lab, not a diagnosis; do not re-rank; do not turn a
+missing finding into reassurance; offer genetic counselling for a serious finding.
+Model-facing text beyond this docstring is S8's.
 
 ### Errors and degradation summary
 
@@ -763,8 +776,9 @@ Usage logging comes with `tool_guard`. No genome data is logged by the tool beyo
   `include_sensitive=False`, any condition name containing a sensitive gene symbol as a
   whole word (case-insensitive; never inside a longer symbol, so `NOTBRCA2X` and `GBA12`
   do not match while `BRCA2-related` and `Gaucher disease (GBA)` do) is replaced by:
-  "condition name withheld: it names a gene that is shown only with
-  include_sensitive=True". The finding, its gene, its other conditions and its
+  "condition name withheld: it names a gene that carries a second opt-in;
+  show_withheld_condition_names=True shows the name" (D28: the phrase names the narrow
+  opt-in, never the wide gate). The finding, its gene, its other conditions and its
   interpretation are unchanged, and the hidden count stays as it was (no finding is held
   back by this rule). The withheld name loses its `mondo` and `medgen` too, because
   `MONDO:0700269` / `MedGen:CN377758` resolve straight back to the name. This applies at
@@ -778,6 +792,22 @@ Usage logging comes with `tool_guard`. No genome data is logged by the tool beyo
   (VCV 3779443 on no gene and VCV 3779448 on TMEM132E, both with a
   breast-ovarian-cancer phenotype id) are accepted as 1-star noise: they are below the
   default star level, and no release-specific exclusion list is pinned.
+- **D28, the narrow opt-in out of D26.** The redaction is switched off by
+  `show_withheld_condition_names=True` as well as by `include_sensitive=True`, so reading
+  one withheld name no longer costs the whole sensitive gate. It applies at both of D26's
+  output points (`findings[].conditions[].name`, with its `mondo`/`medgen` restored, and
+  `findings[].inheritance[].condition`) and nowhere else: the sensitive gate still keys on
+  the record's own genes, so with the gate closed a finding in `SENSITIVE_GENES` is
+  removed, counted only as D7/D18 say, and never rendered, whatever this parameter is.
+  A test masks `conditions[].name` and `inheritance[].condition` out of the serialised
+  response and scans the remainder for every symbol in the set, with the parameter true
+  and a hidden finding present, and finds none. The parameter is echoed in `filters` and
+  in every call string (held-back and paging) like the other non-default arguments, so
+  following `next` keeps it. Unredacting replaces a fixed 120-character phrase with real
+  condition names, which can be longer, so a test measures a worst-case page (25 findings
+  of long, repeatedly withheld names) against `config.max_response_chars()` instead of
+  reasoning about it: the response is still a `ClinicalVariantsOut` within the budget,
+  shed and marked by `Capped.cap` if it has to be.
 - **D27, call quality and the error path.** `CallQuality` is built only for findings that
   survive the sensitive gate, and a `dp`/`gq` value that is not an integer is read as
   unknown. A malformed row behind the gate (for example `dp = 12.5` or `'abc'`) therefore

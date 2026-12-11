@@ -919,8 +919,10 @@ class MiscPureTests(unittest.TestCase):
     def test_call_strings_match_the_worked_examples(self):
         """Why: `next` and held-back calls are copied by models verbatim; they must keep
         the caller's own choices and change exactly one gate (spec Gates item 4)."""
-        base = {"gene": None, "acmg_only": False, "min_stars": 2,
-                "include_sensitive": False}
+        base = dict(clinical._DEFAULTS)
+        self.assertEqual(sorted(base), sorted(
+            ["gene", "acmg_only", "min_stars", "include_sensitive",
+             "show_withheld_condition_names"]))
         self.assertEqual(held_back_call(base, {"min_stars": 1}),
                          "clinical_variants(min_stars=1)")
         self.assertEqual(held_back_call(base, {"include_sensitive": True}),
@@ -940,6 +942,18 @@ class MiscPureTests(unittest.TestCase):
         self.assertEqual(page_call(base, 10, 10), "clinical_variants(offset=10)")
         self.assertEqual(page_call(dict(base, min_stars=1, include_sensitive=True), 10, 10),
                          "clinical_variants(min_stars=1, include_sensitive=True, offset=10)")
+        # D28: the narrow opt-in is written last, so every example above is unchanged by
+        # it, and a response built with it points at calls that keep it.
+        narrow = dict(base, show_withheld_condition_names=True)
+        self.assertEqual(held_back_call(narrow, {"min_stars": 1}),
+                         "clinical_variants(min_stars=1, "
+                         "show_withheld_condition_names=True)")
+        self.assertEqual(held_back_call(narrow, {"include_sensitive": True}),
+                         "clinical_variants(include_sensitive=True, "
+                         "show_withheld_condition_names=True)")
+        self.assertEqual(page_call(narrow, 10, 10),
+                         "clinical_variants(show_withheld_condition_names=True, "
+                         "offset=10)")
 
     def test_lower_case_gene_is_echoed_as_given(self):
         """Why: the spec writes the caller's string as given; rewriting it would change
@@ -1369,8 +1383,8 @@ class MainWorldTests(_World):
         self.assertTrue(" ".join(d.split()).startswith("Use when"))
         self.assertLessEqual(len(" ".join(d.split())), 1500)
         self.assertEqual(set(tools["clinical_variants"].inputSchema["properties"]),
-                         {"min_stars", "gene", "acmg_only", "include_sensitive", "limit",
-                          "offset"})
+                         {"min_stars", "gene", "acmg_only", "include_sensitive",
+                          "show_withheld_condition_names", "limit", "offset"})
 
     def test_structured_errors_through_call_tool(self):
         """Why: FastMCP validates the result against the return annotation; without
@@ -1391,8 +1405,9 @@ class MainWorldTests(_World):
 REVIEW_STATUS_PLAIN_1 = "a single submitter, using published criteria"
 D18_SENTENCE = ("Findings in genes that carry a second opt-in are neither shown nor counted "
                 "in a filtered query; {call} shows them.")
-D26_PHRASE = ("condition name withheld: it names a gene that is shown only with "
-              "include_sensitive=True")
+# D26 as amended by D28: the phrase names the narrow opt-in, never the wide gate.
+D26_PHRASE = ("condition name withheld: it names a gene that carries a second opt-in; "
+              "show_withheld_condition_names=True shows the name")
 D21_NOTE = ("The ClinVar condition for this variant is recessive, while the ACMG entry for "
             "this gene is for a dominant condition, so ACMG reportability is not determined "
             "here.")
@@ -2293,6 +2308,218 @@ class SensitiveConditionNameTests(_World):
             built.clear()
             call(w, include_sensitive=True)
             self.assertEqual(len(built), 2)
+
+
+def mask_condition_names(out):
+    """The serialised response with every condition name -- and the ids that resolve
+    straight back to it -- blanked at both of D26's output points, and the D28 flag
+    normalised. What is left is everything the narrow opt-in must NOT change: the genes
+    (including `inheritance[].gene`), the counts, the notes, the call strings, the
+    interpretation and the caveats. Blanked, not dropped, so nothing escapes the scan.
+    The flag's own two echoes -- `filters` and the call strings that carry it forward --
+    are normalised away here and asserted on their own."""
+    d = out.model_dump()
+    d["filters"]["show_withheld_condition_names"] = False
+    for f in d["findings"]:
+        for c in f["conditions"]:
+            c["name"], c["mondo"], c["medgen"] = "", None, None
+        for e in f["inheritance"]:
+            e["condition"] = None
+    return _D28_ECHO.sub("", json.dumps(d))
+
+
+_D28_ECHO = re.compile(r", show_withheld_condition_names=True"
+                       r"|show_withheld_condition_names=True, ")
+
+
+_LONG_NAME = ("BRCA2-related hereditary predisposition to breast, ovarian, pancreatic "
+              "and prostate cancer with early onset, multiple primary tumours and a "
+              "family history spanning at least three first-degree relatives, syndrome "
+              "number {i} of the long-name worst case measured here")
+
+
+class NarrowConditionNameOptInTests(_World):
+    """D28: reading one withheld condition name must not cost the whole sensitive gate --
+    and must not buy anything else either. The gate keys on the record's own genes and
+    goes on doing exactly that; only D26's redaction gets a second way out."""
+
+    # findings the gate hides because their OWN gene is sensitive: a 2-star BRCA1 record
+    # and a 1-star GBA1 one (so both held-back buckets are in play).
+    GATED = [rec(17, 41245000, 55102, "C", "T", gene="BRCA1:672",
+                 cond="Hereditary_breast_ovarian_cancer_syndrome",
+                 disdb="MONDO:MONDO:0011450,MedGen:C0677776"),
+             rec(1, 155205000, 4290, "G", "A", gene="GBA1:2629", stars=1,
+                 **_dz("0009265"))]
+    GATED_ROWS = [("chr17", 41245000, None, "C", "T", "0/1"),
+                  ("chr1", 155205000, None, "G", "A", "0/1")]
+    # the D26 repro records, unchanged, are the visible half of both worlds
+    VISIBLE = SensitiveConditionNameTests.RECORDS
+    VISIBLE_ROWS = SensitiveConditionNameTests.ROWS
+    GENCC = SensitiveConditionNameTests.GENCC
+
+    _pair = None
+
+    def worlds(self):
+        """(with the gated findings, without them). Same catalog records in both, so only
+        the genome rows differ -- the D14/D18 comparison the gate has to survive."""
+        if NarrowConditionNameOptInTests._pair is None:
+            recs = self.VISIBLE + self.GATED
+            NarrowConditionNameOptInTests._pair = (
+                self.world(self.VISIBLE_ROWS + self.GATED_ROWS, recs, self.GENCC, "d28a"),
+                self.world(self.VISIBLE_ROWS, recs, self.GENCC, "d28b"))
+        return NarrowConditionNameOptInTests._pair
+
+    def test_the_phrase_names_the_narrow_option_and_not_the_gate(self):
+        """Why: D28's defect. A phrase that answers "why can't I see this name?" with
+        include_sensitive=True sends a reader who wanted one word through the one gate
+        the product asks them to think about. The phrase must name the narrow option."""
+        self.assertEqual(clinical._CONDITION_WITHHELD, D26_PHRASE)
+        self.assertNotIn("include_sensitive", clinical._CONDITION_WITHHELD)
+        self.assertIn("show_withheld_condition_names=True", clinical._CONDITION_WITHHELD)
+
+    def test_the_option_unredacts_every_output_path_and_nothing_else(self):
+        """Why: D26 redacts at two places -- `conditions[].name` (with its ids) and
+        `inheritance[].condition`. A path that stayed redacted would make the opt-in a
+        half-measure; anything else that changed would make it a second gate."""
+        w, _ = self.worlds()
+        out = call(w, min_stars=1, limit=25, show_withheld_condition_names=True)
+        self.assertNotIn(D26_PHRASE, out.model_dump_json())
+        linc = one(out, "LINC00373")
+        self.assertEqual([c.model_dump() for c in linc.conditions],
+                         [{"name": "BRCA2-related cancer predisposition",
+                           "mondo": "MONDO:0700269", "medgen": "MedGen:CN377758"}])
+        spg11 = one(out, "SPG11")
+        self.assertEqual([c.name for c in spg11.conditions],
+                         ["Hereditary spastic paraplegia 11",
+                          "Cerebral amyloid angiopathy, APP-related",
+                          "SPG11-related disorder"])
+        self.assertIn("Cerebral amyloid angiopathy, APP-related",      # the second path
+                      [e.condition for e in spg11.inheritance])
+        self.assertTrue(out.filters.show_withheld_condition_names)
+        # and the rest of the response is the gate-closed response, byte for byte
+        plain = call(w, min_stars=1, limit=25)
+        self.assertEqual(mask_condition_names(out), mask_condition_names(plain))
+
+    def test_without_the_option_every_path_stays_redacted(self):
+        """Why: the other direction. The redaction is the default and nothing may undo it
+        unasked -- not the conditions list, not the inheritance list."""
+        w, _ = self.worlds()
+        for kw in ({}, {"show_withheld_condition_names": False}):
+            out = call(w, min_stars=1, limit=25, **kw)
+            self.assertEqual([c.name for c in one(out, "LINC00373").conditions],
+                             [D26_PHRASE], kw)
+            spg11 = one(out, "SPG11")
+            self.assertEqual([c.name for c in spg11.conditions][1], D26_PHRASE, kw)
+            self.assertIn(D26_PHRASE, [e.condition for e in spg11.inheritance], kw)
+            text = out.model_dump_json()
+            self.assertNotIn("BRCA2-related cancer predisposition", text)
+            self.assertNotIn("Cerebral amyloid angiopathy", text)
+            self.assertIsNone(_SENS_RE.search(text), kw)
+
+    def test_the_option_reveals_no_finding_in_a_gated_gene(self):
+        """Why: this is the whole of the new power, and its whole limit. With the gate
+        still closed, a BRCA1 and a GBA1 finding must stay hidden, uncounted where D18
+        says so, and absent from every field; the only place a sensitive symbol may
+        appear is a condition name the caller asked to read."""
+        w, without = self.worlds()
+        narrow = {"show_withheld_condition_names": True}
+        out = call(w, min_stars=1, limit=25, **narrow)
+        plain = call(w, min_stars=1, limit=25)
+        self.assertEqual([f.id for f in out.findings], [f.id for f in plain.findings])
+        for f in out.findings:
+            for x in f.genes:
+                self.assertNotIn(x.symbol.upper(), SENSITIVE_GENES, f.id)
+            self.assertEqual(f.same_gene_partners, [])
+        # the hidden findings are still hidden, and still counted exactly as before
+        self.assertEqual((out.held_back.sensitive_genes, out.held_back.below_min_stars),
+                         (plain.held_back.sensitive_genes, plain.held_back.below_min_stars))
+        self.assertEqual(out.held_back.sensitive_genes, 2)
+        # everything except the names the caller asked for carries no sensitive symbol
+        self.assertIsNone(_SENS_RE.search(mask_condition_names(out)))
+        # a filtered query stays identical whether or not the person has the hidden
+        # finding (D18), with the narrow option on
+        for kw in ({"gene": "LINC00373", "min_stars": 1}, {"gene": "SPG11"},
+                   {"acmg_only": True}, {"gene": "BRCA1"}, {"gene": "gba1"},
+                   {"gene": "NALF1", "min_stars": 1, "limit": 1}):
+            x, y = call(w, **kw, **narrow), call(without, **kw, **narrow)
+            self.assertEqual(x.model_dump_json(), y.model_dump_json(), kw)
+        # D14: the direct query for a gated gene answers with the fixed note only
+        direct = call(w, gene="BRCA1", **narrow)
+        self.assertEqual((direct.findings, direct.total_matches), ([], 0))
+        self.assertIn(clinical.SENSITIVE_GENE_QUERY_NOTE, direct.notes)
+        self.assertEqual(direct.model_dump_json(),
+                         call(without, gene="BRCA1", **narrow).model_dump_json())
+
+    def test_the_gate_still_unredacts_on_its_own(self):
+        """Why: D28 adds a way out, it does not move one. `include_sensitive=True` must
+        keep showing the names it shows today, which makes the narrow option redundant
+        once the gate is open -- the two are not exclusive."""
+        w, _ = self.worlds()
+        open_gate = call(w, min_stars=1, limit=25, include_sensitive=True)
+        both = call(w, min_stars=1, limit=25, include_sensitive=True,
+                    show_withheld_condition_names=True)
+        self.assertNotIn(D26_PHRASE, open_gate.model_dump_json())
+        self.assertEqual(mask_condition_names(open_gate), mask_condition_names(both))
+        self.assertEqual([[c.name for c in f.conditions] for f in open_gate.findings],
+                         [[c.name for c in f.conditions] for f in both.findings])
+        self.assertTrue(by_gene(open_gate, "BRCA1"))        # the gate, unchanged
+
+    def test_the_option_is_echoed_in_the_calls_the_response_offers(self):
+        """Why: a caller who follows `next` or a held-back call must land on the same
+        view, not back behind the redaction; and a caller who never asked must never be
+        shown the parameter in a call string."""
+        w, _ = self.worlds()
+        out = call(w, show_withheld_condition_names=True)
+        self.assertEqual(out.held_back.below_min_stars_call,
+                         "clinical_variants(min_stars=1, "
+                         "show_withheld_condition_names=True)")
+        self.assertEqual(out.held_back.sensitive_genes_call,
+                         "clinical_variants(include_sensitive=True, "
+                         "show_withheld_condition_names=True)")
+        paged = call(w, min_stars=1, limit=2, show_withheld_condition_names=True)
+        self.assertEqual(paged.next[-1], "clinical_variants(min_stars=1, "
+                                         "show_withheld_condition_names=True, limit=2, "
+                                         "offset=2)")
+        rest = call(w, min_stars=1, limit=2, show_withheld_condition_names=True, offset=2)
+        self.assertNotIn(D26_PHRASE, rest.model_dump_json())
+        plain = call(w, min_stars=1, limit=2)
+        for s in plain.next + [plain.held_back.below_min_stars_call or "",
+                               plain.held_back.sensitive_genes_call or ""]:
+            self.assertNotIn("show_withheld_condition_names", s)
+
+    def test_the_unredacted_worst_case_still_fits_the_response_budget(self):
+        """Why: unredacting swaps a fixed 120-char phrase for real condition names, which
+        can be much longer, so the page can only grow. Measured, not reasoned about: a
+        full page of long withheld names must still come back as a response within
+        `config.max_response_chars()` -- shed and marked if it has to be, never a
+        response_too_large where the redacted call answered."""
+        recs, rows = [], []
+        for i in range(26):
+            names = "|".join(_LONG_NAME.format(i=f"{i}.{j}").replace(" ", "_")
+                             for j in range(8))
+            recs.append(rec(7, 100000 + i, 7000 + i, "G", "A", gene=f"NOTGATED{i}:{900 + i}",
+                            cond=names, disdb="|".join(["."] * 8)))
+            rows.append(("chr7", 100000 + i, None, "G", "A", "0/1"))
+        w = self.world(rows, recs, [], "d28_long")
+        plain = call(w, limit=25)
+        out = call(w, limit=25, show_withheld_condition_names=True)
+        with use(w):
+            cap = config.max_response_chars()
+        self.assertEqual(cap, 50_000)
+        self.assertIsInstance(out, clinical.ClinicalVariantsOut)
+        self.assertLessEqual(len(out.model_dump_json()), cap)
+        self.assertGreater(out.returned, 0)          # no single finding overflows alone
+        self.assertEqual(out.returned, len(out.findings))
+        # the growth is real (so this measures something) and the cap absorbed it
+        self.assertGreater(len(_LONG_NAME), len(clinical._CONDITION_WITHHELD))
+        self.assertGreater(plain.returned, out.returned)
+        self.assertTrue(out.truncated)
+        self.assertIn(f"offset={out.returned}", out.truncation)
+        rest = call(w, limit=25, offset=out.returned,
+                    show_withheld_condition_names=True)
+        self.assertLessEqual(len(rest.model_dump_json()), cap)
+        self.assertEqual(len({f.id for f in out.findings + rest.findings}),
+                         out.returned + rest.returned)
 
 
 class GenccRealTitleTests(_Tmp):
