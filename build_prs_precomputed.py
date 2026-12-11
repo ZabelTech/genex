@@ -9,7 +9,8 @@ prs_models a single time and sum each score with the SAME _score_models the tool
 (single source of truth — the precomputed value can't drift from a live query). Output is
 a tiny prs_precomputed table written INTO the genome DB, so a new upload (a different
 genome) naturally has no precompute and gets recomputed; each row is stamped with the
-catalog's (size:mtime) signature so a rebuilt prs.db invalidates stale rows.
+catalog's (size:mtime) signature plus the scoring-code version, so a rebuilt prs.db or a
+scoring change invalidates stale rows.
 
 Only the expensive part — the raw dosage sum + coverage counts — is precomputed.
 Percentile, coverage caveats and ancestry flags stay in the tool (they read the tiny
@@ -21,6 +22,7 @@ server serves. Override with --genome / --prs.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import os
 import sqlite3
 import sys
@@ -28,7 +30,9 @@ import time
 from contextlib import closing
 
 from mcp_server import config
-from mcp_server.tools import _norm_chrom, _score_models, _build_callable_lookup
+from mcp_server.prs_refresh import precompute_fresh
+from mcp_server.tools import (_norm_chrom, _score_models, _build_callable_lookup,
+                               _prs_precompute_sig, _prs_freq_expr)
 
 SCHEMA = """
 DROP TABLE IF EXISTS prs_precomputed;            -- full rebuild each run (also migrates an
@@ -40,8 +44,8 @@ CREATE TABLE prs_precomputed (                   -- older schema that lacked ref
     palindromic     INTEGER NOT NULL,
     ref_frac        REAL    NOT NULL,  -- effect==ref fraction over in-panel sites; the tool
                                        -- flags 'homref_sensitive' on coverage-less genomes
-    catalog_sig     TEXT    NOT NULL   -- (size:mtime) of the prs.db scored against;
-);                                     -- the tool ignores rows whose sig != its catalog
+    catalog_sig     TEXT    NOT NULL   -- (size:mtime:vN) of the prs.db + scoring code
+);                                     -- version; the tool ignores rows whose sig differs
 """
 
 
@@ -49,6 +53,9 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--genome", help="genome DB to score (default: config genome)")
     ap.add_argument("--prs", help="PRS catalog DB (default: config prs)")
+    ap.add_argument("--if-stale", action="store_true",
+                    help="skip (exit 0) when the genome already holds a fresh precompute "
+                         "for this prs.db + scoring code (the background refresh path)")
     args = ap.parse_args(argv)
 
     genome_path = args.genome or config.genome_db_path()
@@ -62,7 +69,25 @@ def main(argv=None) -> int:
         print(f"PRS catalog DB not found: {prs_path!r} — nothing to precompute")
         return 2
 
-    sig = config.catalog_sig(prs_path)
+    # Serialise with any concurrent run on the same genome (the upload pipeline's step vs
+    # a background refresh from mcp_server.prs_refresh): wait for it, then re-check.
+    try:
+        lock = open(genome_path + ".prs-precompute.lock", "w")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    except OSError:
+        lock = None                       # unwritable dir: run unserialised
+    try:
+        if args.if_stale and precompute_fresh(genome_path, prs_path):
+            print(f"precompute already fresh for {genome_path} — nothing to do")
+            return 0
+        return _precompute(genome_path, prs_path)
+    finally:
+        if lock is not None:
+            lock.close()
+
+
+def _precompute(genome_path: str, prs_path: str) -> int:
+    sig = _prs_precompute_sig(prs_path)
     t0 = time.time()
     print(f"genome = {genome_path}\nprs    = {prs_path}\nsig    = {sig}", flush=True)
 
@@ -88,11 +113,12 @@ def main(argv=None) -> int:
         prs.row_factory = sqlite3.Row
         scores = prs.execute(
             "SELECT score_id, weight_type FROM prs_scores").fetchall()
+        freq = _prs_freq_expr(prs)        # catalog freq, else the panel's (same as panel)
         for i, s in enumerate(scores, 1):
             mv = prs.execute(
                 "SELECT chrom, pos, effect_allele, other_allele, weight, "
-                "effect_allele_freq, ref_allele FROM prs_models WHERE score_id=?",
-                (s["score_id"],)).fetchall()
+                f"{freq} AS effect_allele_freq, ref_allele FROM prs_models "
+                "WHERE score_id=?", (s["score_id"],)).fetchall()
             raw, used, mapped, pal, ref_frac = _score_models(
                 mv, by_pos, s["weight_type"], callable_at)
             rows.append((s["score_id"], raw, used, mapped, int(pal), round(ref_frac, 4), sig))

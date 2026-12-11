@@ -64,6 +64,10 @@ CREATE TABLE prs_distributions (
     n INTEGER,
     PRIMARY KEY (score_id, reference_population)
 );
+CREATE TABLE prs_meta (          -- build provenance. 'distributions_version' = the scoring
+    key TEXT PRIMARY KEY,        -- version the distributions + panel_eaf were built for
+    value TEXT                   -- (build_prs_distributions --fill-eaf); the tool withholds
+);                               -- percentiles from distributions of any other version
 """
 
 _INDEXES = """
@@ -87,8 +91,9 @@ _WEIGHT_CANON = {"beta": "beta", "or": "OR", "hr": "HR",
 
 
 def create_schema(conn: sqlite3.Connection) -> None:
-    """Drop + (re)create the four tables from the shared DDL. Idempotent."""
-    for tbl in ("prs_distributions", "prs_models", "prs_score_topics", "prs_scores"):
+    """Drop + (re)create the tables from the shared DDL. Idempotent."""
+    for tbl in ("prs_meta", "prs_distributions", "prs_models", "prs_score_topics",
+                "prs_scores"):
         conn.execute(f"DROP TABLE IF EXISTS {tbl}")
     conn.executescript(SCHEMA)
 

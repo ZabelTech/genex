@@ -10,9 +10,13 @@ script loads a per-interval coverage track so `query_variant` can answer
 negative. The data must come from upstream (mosdepth/GATK CallableLoci over the BAM,
 or a gVCF's non-variant blocks) — this only ingests it.
 
-Input: a BED-like, TAB-separated file, one interval per line, either
+Input: a BED-like, TAB-separated file (plain or gzipped), one interval per line, either
     chrom  start  end  mean_dp            (4 cols: status derived from depth)
+    chrom  start  end  status             (4 cols: explicit status, no depth)
     chrom  start  end  status  mean_dp    (5 cols: explicit status)
+The explicit-status 4-col form is mosdepth's quantized output, labelled with
+    MOSDEPTH_Q0=no_coverage MOSDEPTH_Q1=low_coverage MOSDEPTH_Q2=callable \\
+      mosdepth -n --quantize 0:1:10: <prefix> sample.bam   # -> <prefix>.quantized.bed.gz
 BED coordinates are 0-based half-open; they are stored as 1-based inclusive
 (start+1 .. end) so a VCF POS p is covered iff start < p <= end. `status` is one of
 callable | low_coverage | no_coverage; derived form uses --callable-min-dp (default
@@ -28,6 +32,7 @@ variants are untouched). Stdlib only.
 from __future__ import annotations
 
 import argparse
+import gzip
 import os
 import sqlite3
 import sys
@@ -52,7 +57,10 @@ def parse_line(line: str, callable_min: float, low_min: float):
     if not line or line.startswith(("#", "track", "browser")):
         return None
     parts = line.split("\t")
-    if len(parts) == 4:
+    if len(parts) == 4 and parts[3] in _STATUSES:
+        chrom, start, end, status = parts
+        mean_dp = None
+    elif len(parts) == 4:
         chrom, start, end, dp = parts
         mean_dp = float(dp)
         status = classify(mean_dp, callable_min, low_min)
@@ -78,7 +86,9 @@ def build(bed_path: str, db_path: str, callable_min: float = 10.0,
             "CREATE INDEX ix_callable ON callable_regions(chrom, start, end);")
         n = 0
         batch = []
-        with open(bed_path) as fh:
+        with open(bed_path, "rb") as probe:
+            is_gz = probe.read(2) == b"\x1f\x8b"
+        with (gzip.open(bed_path, "rt") if is_gz else open(bed_path)) as fh:
             for line in fh:
                 rec = parse_line(line, callable_min, low_min)
                 if rec is None:
@@ -102,7 +112,7 @@ def build(bed_path: str, db_path: str, callable_min: float = 10.0,
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Ingest a coverage track into "
                                  "callable_regions (mcp.spec.md §7.2).")
-    ap.add_argument("bed", help="BED-like coverage/callability track (TAB-separated)")
+    ap.add_argument("bed", help="BED-like coverage/callability track (TAB-separated, plain or gzipped)")
     ap.add_argument("--genome", required=True, help="the run's result.sqlite")
     ap.add_argument("--callable-min-dp", type=float, default=10.0)
     ap.add_argument("--low-min-dp", type=float, default=1.0)

@@ -969,8 +969,10 @@ class NextHookTests(_LitCase):
                     if sig == "missing table":
                         c.execute("ALTER TABLE pp_off RENAME TO prs_precomputed")
                     else:
+                        # the signature build_prs_precomputed stamps: catalog + scoring
+                        # version ([[prs-scoring]]), not config.catalog_sig alone
                         c.execute("UPDATE prs_precomputed SET catalog_sig=?",
-                                  (config.catalog_sig(self.paths["prs"]),))
+                                  (tools._prs_precompute_sig(self.paths["prs"]),))
                     c.commit()
         os.environ["PRS_DB"] = os.path.join(self.tmp, "no_prs.db")      # prs.db absent
         self.assertNotIn("polygenic_scores(population='EUR')", run(infer_ancestry()).next)

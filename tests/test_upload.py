@@ -107,6 +107,53 @@ def test_upload_captures_demographics():
             shutil.rmtree(webapp.UPLOADS / jid, ignore_errors=True)
 
 
+def test_coverage_track_saved_where_pipeline_finds_it():
+    """An optional coverage BED is stored under a name _coverage_track() picks up, so
+    the `callable` phase ingests it before PRS precompute — that is what turns on the
+    coverage-aware hom-ref calibration. Without one, nothing is stored (phase skips)."""
+    client = TestClient(webapp.app)
+    orig_run = webapp.run_job
+    webapp.run_job = lambda *a, **k: None
+    bed = b"1\t0\t1000\tcallable\n1\t1000\t2000\tno_coverage\n"
+    cases = [
+        # (coverage part or None, expected coverage file name or None)
+        (("out.quantized.bed.gz", gzip.compress(bed)), "callable.bed.gz"),  # mosdepth
+        (("depth.txt", bed), "callable.bed"),          # plain, routed by content
+        (None, None),
+    ]
+    created = []
+    try:
+        for cov, expected in cases:
+            files = {"file": ("s.vcf", VCF, "application/octet-stream")}
+            if cov:
+                files["coverage"] = (cov[0], cov[1], "application/octet-stream")
+            r = client.post("/upload", files=files)
+            assert r.status_code == 202, (cov, r.status_code, r.text)
+            jid = r.json()["job_id"]; created.append(jid)
+            found = webapp._coverage_track(webapp.UPLOADS / jid)
+            if expected is None:
+                assert found is None, found
+                assert _job_files(jid) == ["input.vcf"], _job_files(jid)
+            else:
+                assert found is not None and found.name == expected, (cov[0], found)
+                assert found.read_bytes() == cov[1]
+        # An empty coverage file is rejected and leaves no half-made job behind.
+        before = set(_job_files_all())
+        r = client.post("/upload", files={
+            "file": ("s.vcf", VCF, "application/octet-stream"),
+            "coverage": ("c.bed", b"", "application/octet-stream")})
+        assert r.status_code == 400, r.text
+        assert set(_job_files_all()) == before
+    finally:
+        webapp.run_job = orig_run
+        for jid in created:
+            shutil.rmtree(webapp.UPLOADS / jid, ignore_errors=True)
+
+
+def _job_files_all() -> list[str]:
+    return [d.name for d in webapp.UPLOADS.iterdir()] if webapp.UPLOADS.is_dir() else []
+
+
 def test_empty_upload_rejected():
     client = TestClient(webapp.app)
     orig_run = webapp.run_job

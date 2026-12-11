@@ -124,10 +124,33 @@ through and are summed as-is. Stored, not inferred. Scores whose `weight_type` i
    or flagged (`palindromic`), never silently mis-dosed. Apply `weight_type`
    (`OR`/`HR` → `log(weight)`) and sum `Σ wᵢ · dosageᵢ`.
 
+   **Allele-matching rules (`_effect_dosage`, shared by genome and panel).** PGS Catalog
+   `other_allele` is not always one allele: it can be a multi-allelic set (`C/A`, `C,A`),
+   equal to `effect_allele`, or NULL. An `other` equal to `effect` is dropped (no
+   information), so `A`/`A` is the missing case.
+   - **Other set O** (one or more alleles): same strand if every called allele ∈
+     {effect} ∪ O → count effect; else opposite strand if every called allele ∈ the
+     complements and the site is not palindromic → count complement(effect); else no
+     match. *Palindromic* = complement(effect) ∈ O; scored on the reported strand and
+     flagged.
+   - **Other missing**: never guess across strands. A called allele of a different length
+     than effect → no match; call contains effect → count it; call contains
+     complement(effect) (could be effect on the other strand) → no match; otherwise 0.
+   - **Record kind**: the call's own VCF record (REF/ALT) must be the same kind as the
+     model — an indel model (alleles differ in length; with other missing, len(effect) >
+     1) only matches an indel record, a SNV/MNV model only a non-indel record. Stops e.g.
+     effect `G` / other `GC` counting the `G` of a `C>G` SNV call, or a SNP matching an
+     indel record's anchor base.
+   "No match" means the site is **mean-imputed** (never 0, never hom-ref — below).
+
    **Uncalled sites: homozygous-reference where the panel knows the site, else
    mean-imputed (resolves the percentile-bias gap).** The genome is a **variant-only WGS
    store** — homozygous-reference sites are simply absent rows, not "unknown". So a mapped
-   model variant the genome doesn't call is handled in two ways:
+   model variant the genome has **no record for** is handled in two ways (a site the
+   genome *does* have a record for that can't be matched — no-call, haploid, an allele
+   outside the model's set, an indel record at a SNP — is **mean-imputed**, never
+   hom-ref: the record proves it is not an omitted hom-ref site, and the panel imputes the
+   matching unmatched genotypes the same way):
    - **In the reference panel** (`prs_models.ref_allele` populated from 1000G, step 5):
      scored as **homozygous-reference** — dosage of the effect allele in `(REF, REF)`,
      via the same directional helper. This is the **same observation model the panel
@@ -160,6 +183,27 @@ through and are summed as-is. Stored, not inferred. Scores whose `weight_type` i
    no track present, behaviour is unchanged (assume hom-ref) — the only option for a
    coverage-less variant-only VCF, which is what most uploads are.
 
+   **Imputation frequency (calibration fix 2).** `effect_allele_freq` is NULL for ~98% of
+   catalog rows, so mean-imputation on both sides was dosage 0 — wrong wherever the
+   effect allele is common. `build_prs_distributions.py --fill-eaf` (with `--population
+   EUR --force`) imputes such in-panel rows at the **panel's own effect-allele frequency**
+   (mean matched dosage / 2 over that population's samples) and persists it into a
+   **separate column `prs_models.panel_eaf`** (rows without a catalog frequency; keyed on
+   chrom, pos, effect and other allele). Every imputing reader — panel build and genome
+   precompute — uses `COALESCE(effect_allele_freq, panel_eaf)` (`tools._prs_freq_expr`),
+   so the genome is imputed with the **same number** the panel used. The separate column
+   is provenance: catalog values are never touched, and a later rebuild (e.g. a new
+   panel, backlog `prs-high-coverage-panel`) clears and refreshes every panel value.
+   Rows not in the panel stay NULL (imputed 0 on both sides, a uniform shift).
+
+   **Version gate.** A successful `--fill-eaf` run rebuilds every distribution and stamps
+   `prs_meta.distributions_version = _PRS_SCORING_VERSION` (the stamp is dropped at the
+   start of the run, so an interrupted run leaves prs.db unstamped). The tool serves
+   percentiles only from stamped distributions; otherwise it returns `percentile=null`
+   with a `reference_distribution_outdated` caveat. Measured on a real genome, new
+   scoring code against unrebuilt distributions was far worse calibrated (26.5% of
+   random scores extreme vs 9% before), so deploying code before data must fail safe.
+
 3. **Report coverage honestly** (Rule 11; ties into mcp.spec.md §7.2 coverage track).
    `coverage = variants_used / variants_total`, where **`variants_total` is the published
    `variants_number`** (so coverage reflects *both* harmonisation loss and genome
@@ -186,6 +230,17 @@ through and are summed as-is. Stored, not inferred. Scores whose `weight_type` i
    `population`, default to the score's majority development ancestry and say so. A score
    with **no** distribution row (panel coverage gap) returns `percentile=null` with
    `no_reference_distribution` — never a fabricated percentile.
+   An extreme percentile (≤1 or ≥99) on a **reference-allele-dominated** score (effect
+   allele == REF at ≥95% of in-panel sites, `ref_frac` in `prs_precomputed`) carries a
+   `platform_sensitive` caveat, with or without a coverage track; the percentile itself
+   is left unchanged. Such a score is effectively an ALT-allele count, and systematic
+   calling differences between the user's platform (e.g. 30x DeepVariant) and the
+   low-coverage 1000G phase-3 panel shift it: on a real 30x WGS (ancestry confirmed EUR)
+   random-orientation scores over the same sites were calibrated, but this class was
+   extreme 37% of the time vs 18%, all toward low ALT burden. Catalog `ref_frac` is
+   bimodal (368 of 2,697 scores ≥0.95, only 11 in 0.7–0.95), so the threshold sits in
+   the gap. The proper fix is a high-coverage panel — backlog spec
+   `prs-high-coverage-panel`.
 
 5. **Build the reference distribution from a public panel (in scope).**
    `build_prs_distributions.py` runs each ingested scoring file over the **1000 Genomes**
@@ -246,7 +301,8 @@ topic, first read `genome://prs/topics` and pass only those values.*
     # variants_total = published variants_number; variants_used = observed (non-imputed)
     percentile | null, reference_population | null,
     ancestry_flag | null,        # "reference_population_mismatch" when applicable
-    caveats: [str]               # e.g. "low_coverage", "no_reference_distribution", "palindromic"
+    caveats: [str]               # e.g. "low_coverage", "no_reference_distribution", "palindromic",
+                                 # "homref_sensitive", "platform_sensitive"
   }
   ```
 
@@ -320,12 +376,18 @@ Rule 6.)
 - **Inputs (local):** the built `data/prs.db` (`--prs-db`), a 1000 Genomes **GRCh37**
   genotype panel (`--panel`, VCF/plink) and its sample→superpopulation map (`--samples`)
   — all downloaded out-of-band.
+- **Dosage:** each biallelic panel site's three genotypes are scored once with the shared
+  `_effect_dosage` (passing the panel record's REF/ALT) and mapped over the samples, so
+  every orientation — incl. multi-allelic/missing `other_allele` — is vectorised and
+  identical to the genome path; multi-allelic/indel panel records are scored per sample.
 - **Per `(score_id, superpopulation)`:** score every panel sample with the *same*
   directional dosage + mean-imputation as query time (`2·effect_allele_freq` where the
   panel lacks a variant for that sample), collect the raw scores, and store a quantile
   lattice (e.g. 1001 sorted breakpoints) as `stats_json` with `panel`/`n` provenance.
   Resumable: skip `(score_id, superpopulation)` rows already present unless `--force`.
-- **CLI:** `--prs-db data/prs.db`, `--panel`, `--samples`, `--force`.
+- **CLI:** `--prs-db data/prs.db`, `--panel`, `--samples`, `--force`; `--fill-eaf`
+  (requires `--population` and `--force`) fills `panel_eaf` from the panel and stamps
+  `prs_meta` (step 2, "Imputation frequency" / "Version gate").
 
 ### `build_prs_precomputed.py` → `prs_precomputed` (in the genome DB)
 
@@ -344,8 +406,9 @@ lookup.
   live computation (asserted by cross-check). Writes
   `prs_precomputed(score_id, raw_score, variants_used, variants_mapped, palindromic,
   catalog_sig)` **into the genome DB** so a new upload (new genome) has no precompute and
-  is recomputed; `catalog_sig` = `config.catalog_sig(prs.db)` (`"size:mtime"`) so a
-  rebuilt catalog invalidates stale rows.
+  is recomputed; `catalog_sig` = `tools._prs_precompute_sig(prs.db)` =
+  `"size:mtime:vN"` (`config.catalog_sig` + `_PRS_SCORING_VERSION`) so a rebuilt catalog
+  **or a scoring-code change** (bump the version) invalidates stale rows.
 - **Query-time policy (skip-misses, degrade gracefully):** the tool reads only rows whose
   `catalog_sig` matches the served `prs.db`. A score with no fresh precompute is **skipped**
   (not scored live — the live scan is gone); but if matched scores exist and *none* are
@@ -353,7 +416,16 @@ lookup.
   actionable error pointing at this script. Only `raw_score` + coverage counts are
   precomputed; percentile, coverage caveats and ancestry flags stay at query time (they
   read the small `prs_distributions`), so a distribution rebuild needs no precompute rerun.
-- **CLI:** `--genome`, `--prs`.
+- **Automatic refresh** (`mcp_server/prs_refresh.py`). The webapp's startup, and a query
+  that hits the stale/missing case above, call `refresh_prs_precompute()`. It runs this
+  script with `--if-stale` for the served genome in a background thread (deduplicated
+  in-process); the error's suggestion then says a refresh is running. The script takes
+  an exclusive lock file next to the genome, so it serialises with the upload pipeline's
+  own precompute step, and `--if-stale` skips when a fresh precompute (all scores, current
+  signature) already exists. While it (or an upload pipeline) runs, `keep_awake()` pings
+  the app's public `/health` through the Fly proxy, so a scale-to-zero machine is not
+  stopped mid-job.
+- **CLI:** `--genome`, `--prs`, `--if-stale`.
 
 Run order: `build_prs_models.py`, then `build_prs_distributions.py` (reads the former's
 output), then — **per genome** — `build_prs_precomputed.py` (reads the catalog + that
