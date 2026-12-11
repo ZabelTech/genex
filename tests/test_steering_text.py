@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import json
+import os
 import re
 import unittest
+from pathlib import Path
 from unittest import mock
 
-from mcp_server import app, config, prompts, tools
+from mcp_server import app, clinical, config, finer_ancestry, pgx, prompts, tools
 from mcp_server.server import mcp   # registers tools, resources and prompts
 
 _PROMPT_ARGS = {"deep_dive": {"topic": "caffeine"}, "variant_briefing": {"rsid": "rs762551"}}
@@ -22,6 +25,42 @@ _CALL = re.compile(r"\b([a-z][a-z_]*)\(([^()]*)\)")
 _KWARG = re.compile(r"\b([a-z_]+)\s*=")
 _LENS = re.compile(r"\blens\s*=\s*['\"]([a-z_]+)['\"]")
 
+# ── the surface this text describes (steering-v2 §6 test 1) ──────────────────
+# An explicit set, not a derived one: adding or renaming a tool must fail here, so the
+# author is forced to look at the text that steers models to it.
+EXPECTED_TOOLS = {
+    "query_variant", "query_findings", "infer_ancestry", "search_literature",
+    "polygenic_scores", "genome_summary", "discover", "clinical_variants",
+    "list_vocabulary", "pharmacogenomics", "lineage",
+}
+# "Use first" marks genome_summary as the entry point (test_summary_hooks pins it too).
+_USE_PREFIX = {name: "Use when" for name in EXPECTED_TOOLS} | {
+    "genome_summary": "Use first when"}
+_NEW_PROMPTS = ("clinical_check", "pharmacy_prep", "deep_ancestry", "trait_to_evidence")
+# Each new prompt must name these tools as real `tool(...)` calls (steering-v2 §2).
+_PROMPT_TOOLS = {
+    "clinical_check": {"clinical_variants", "query_variant", "search_literature"},
+    "pharmacy_prep": {"pharmacogenomics"},
+    "deep_ancestry": {"infer_ancestry", "lineage"},
+    "trait_to_evidence": {"discover", "query_variant", "query_findings",
+                          "search_literature"},
+}
+
+# Measured ceilings. INSTRUCTIONS is sent every session; GoodBasePrompt is the only
+# other place the standing limits are written out in full (D6).
+INSTRUCTIONS_MAX = 3000
+GOOD_BASE_PROMPT_MAX = 3800
+# Sum of the 11 whitespace-normalised descriptions. The pre-stream total was 14,200;
+# documenting every parameter's default, range and failure (steering-v2 §3 rule 4) cost
+# more than the slack available, so the ceiling is the measured figure rounded up and
+# the overrun is a named follow-up, not a silent raise.
+DESCRIPTIONS_TOTAL_MAX = 15300
+
+_SKILL_DIR = Path(__file__).resolve().parent.parent / "skills" / "genoscope"
+# The SKILL.md section that is allowed to point at the server instructions instead of
+# quoting a limit verbatim (steering-v2 §6 test 10).
+_SKILL_LIMITS_HEADER = "## 9. Limits, always"
+
 
 def run(coro):
     return asyncio.run(coro)
@@ -30,6 +69,73 @@ def run(coro):
 def _norm(s: str) -> str:
     """Whitespace-normalised text, the same measure the discover description tests use."""
     return " ".join(s.split())
+
+
+def _sentences(text: str):
+    """Sentences of a model-facing text, deterministically (steering-v2 §6).
+
+    Order matters, and is fixed: line-start bullets are split FIRST, on the raw text,
+    so a bullet is its own piece; only then is each piece whitespace-normalised and
+    split on sentence-ending punctuation. Normalising first would make a line-start
+    bullet and an inline " - " dash indistinguishable, and the rule would depend on
+    line wrapping. A `basis` prefix ("paper-type proxy:") does not end a sentence.
+    """
+    out = []
+    for piece in re.split(r"(?m)^\s*- ", text):
+        piece = _norm(piece)
+        if not piece:
+            continue
+        out.extend(re.split(r"(?<=[.!?;])\s+(?=[A-Z`'\"(])", piece))
+    return [s for s in out if s.strip()]
+
+
+def _has(word: str, text: str) -> bool:
+    """Case-insensitive whole-token match of `word` in `text`.
+
+    Lookarounds, not `\\b...\\b`: the three `evidence.basis` prefixes end in a colon,
+    and `\\b` after a non-word character asserts the OPPOSITE of what is wanted, so
+    `\\bclaim-level:\\b` can never match "claim-level: " at all. `(?!\\w)` is satisfied
+    by the space or quote that really follows them.
+    """
+    return re.search(r"(?<!\w)" + re.escape(word) + r"(?!\w)", text, re.I) is not None
+
+
+def _blood_group_sentences():
+    """The outcome sentences of the `abo_blood_group` panel model that predict a group
+    (the two `indeterminate` outcomes word it differently and are not the source)."""
+    path = Path(tools.__file__).with_name("traits_panel.json")
+    panel = json.loads(path.read_text(encoding="utf-8"))
+    entry = next(m for m in panel["models"] if m["id"] == "abo_blood_group")
+    return [o["sentence"] for o in entry["outcomes"].values()
+            if not o.get("indeterminate")]
+
+
+# fragment -> (label of its source, callable returning the source strings). D4: the
+# honesty rules of the other streams are QUOTED; the test ties each quotation to the
+# constant it came from, so rewording the source breaks the build instead of drifting.
+LIMIT_FRAGMENTS = (
+    ("genetic similarity to a reference set, not a statement of identity",
+     "finer_ancestry.A_PREFIX", lambda: [finer_ancestry.A_PREFIX]),
+    ("no samples from large parts of the world",
+     "finer_ancestry.B_REGIONS", lambda: [finer_ancestry.B_REGIONS]),
+    ("closest to the 1000 Genomes reference samples",
+     "finer_ancestry.CLAUSE_PLACED", lambda: [finer_ancestry.CLAUSE_PLACED]),
+    ("never suggest starting, stopping or changing a medicine without a clinician or "
+     "pharmacist", "pgx.NEVER_ADVISE", lambda: [pgx.NEVER_ADVISE]),
+    ("never use it for transfusion or any medical decision",
+     "traits_panel.json abo_blood_group outcomes", _blood_group_sentences),
+    ("an assumed reference genotype is a likely answer, not a measured one",
+     "prompts._GOOD_BASE_PROMPT honesty rules",
+     lambda: [prompts._GOOD_BASE_PROMPT]),
+)
+# D6: both full statements carry every fragment, plus the dosing rule itself.
+BOTH_COPIES = tuple(f for f, _, _ in LIMIT_FRAGMENTS) + ("no dosing",)
+# Stated in INSTRUCTIONS only: the mechanics a client needs, not the honesty quotations.
+INSTRUCTIONS_ONLY = ("no_coverage", "not read", "no medical advice", "include_sensitive",
+                     "clinical_variants", "50,000", "truncated", "response_too_large",
+                     "claim-level:", "paper-type proxy:", "score-level:")
+_PROXY_WORDING = "judging by the kind of studies cited"
+_BASIS_PREFIXES = ("claim-level:", "paper-type proxy:", "score-level:")
 
 
 def _tools() -> dict:
@@ -53,6 +159,11 @@ def _all_texts() -> dict:
     return out
 
 
+def _skill_files() -> dict:
+    return {p.name: p.read_text(encoding="utf-8")
+            for p in (_SKILL_DIR / "SKILL.md", _SKILL_DIR / "recipes.md")}
+
+
 class PromptRenderTests(unittest.TestCase):
     def test_every_prompt_renders_non_empty_text(self):
         """Why: a prompt that raises or renders empty is a dead entry in the user's menu."""
@@ -65,7 +176,7 @@ class PromptRenderTests(unittest.TestCase):
         listed = {p.name: p for p in run(mcp.list_prompts())}
         for name in ("genome_overview", "surprise_me", "fun_traits", "good_news",
                      "where_i_stand", "ancestry_story", "deep_dive", "variant_briefing",
-                     "GoodBasePrompt"):
+                     "GoodBasePrompt", *_NEW_PROMPTS):
             self.assertIn(name, listed)
             d = listed[name].description or ""
             self.assertTrue(d.strip(), name)
@@ -109,7 +220,11 @@ class ToolAndLensReferenceTests(unittest.TestCase):
         that fail. Every `name(...)` in the text must be a registered tool, and every
         `arg=` inside it one of that tool's parameters."""
         registered = _tools()
-        for where, text in _all_texts().items():
+        texts = dict(_all_texts())
+        texts.update({f"skill:{k}": v for k, v in _skill_files().items()})
+        for where, text in texts.items():
+            if where.startswith("skill:"):
+                text = re.sub(r"```.*?```", "", text, flags=re.S)  # worked-example JSON
             for m in _CALL.finditer(text):
                 name, args = m.group(1), m.group(2)
                 self.assertIn(name, registered, f"{where}: {m.group(0)}")
@@ -133,11 +248,96 @@ class ToolAndLensReferenceTests(unittest.TestCase):
                 seen.add(lens)
         self.assertTrue({"fun", "good_news", "polygenic_extremes"} <= seen)
 
+    def test_instructions_list_every_lens(self):
+        """Why: a lens the instructions do not name is a capability no client finds.
+        `highlights` is the default and `actionable` was added with it."""
+        for lens in tools._DISCOVER_LENSES:
+            self.assertTrue(_has(lens, _norm(app.INSTRUCTIONS)), lens)
+
+
+class ToolContractTests(unittest.TestCase):
+    def test_registered_tools_are_exactly_the_expected_set(self):
+        """Why: this is the trip-wire for a tool added or renamed without its steering
+        text being written. Every other test in this class then runs over the new tool,
+        so the docstring cannot stay silent about it."""
+        self.assertEqual(set(_tools()), EXPECTED_TOOLS)
+
+    def test_every_description_opens_with_when_to_use_the_tool(self):
+        """Why: models pick tools from the first sentence; implementation detail there
+        hides when the tool is the right one. genome_summary says "Use first" because
+        it is the entry point."""
+        for name, t in _tools().items():
+            self.assertTrue(_norm(t.description).startswith(_USE_PREFIX[name]),
+                            f"{name}: {_norm(t.description)[:60]!r}")
+
+    def test_every_parameter_is_named_with_its_default(self):
+        """Why: the schema carries no parameter descriptions (D7 defers that), so the
+        docstring is the only place a caller can learn what a parameter does and what
+        it does when omitted. A default that is wrong in the text is worse than absent:
+        the caller never passes the parameter and never finds out."""
+        exempt = []
+        for name, t in sorted(_tools().items()):
+            d = _norm(t.description)
+            for p, schema in t.inputSchema.get("properties", {}).items():
+                self.assertIn(f"`{p}`", d, f"{name}.{p} is not documented, backticked")
+                if "default" not in schema or schema["default"] is None:
+                    exempt.append(f"{name}.{p} (no default)")
+                    continue
+                dv = schema["default"]
+                if isinstance(dv, bool):          # False is satisfied by "false"
+                    pat = r"(?<!\w)" + ("true" if dv else "false") + r"(?!\w)"
+                elif isinstance(dv, (int, float)):
+                    if dv == 0:                   # "0" matches almost any text
+                        exempt.append(f"{name}.{p} (zero default)")
+                        continue
+                    pat = r"(?<![\d.])" + re.escape(str(dv)) + r"(?![\d.])"
+                else:                             # quoted or backticked, as a token
+                    s = re.escape(str(dv))
+                    pat = r"['\"`]" + s + r"['\"`]"
+                    if len(str(dv)) > 1:
+                        pat += r"|(?<!\w)" + s + r"(?!\w)"
+                self.assertRegex(d, re.compile(pat, re.I),
+                                 f"{name}.{p}: default {dv!r} is not stated")
+        self.assertTrue(exempt)   # visible in the report below
+        self.assertEqual(
+            sorted(exempt),
+            sorted(["clinical_variants.gene (no default)",
+                    "clinical_variants.offset (zero default)",
+                    "discover.limit (no default)",
+                    "discover.population (no default)",
+                    "discover.offset (zero default)",
+                    "lineage.population (no default)",
+                    "list_vocabulary.contains (no default)",
+                    "list_vocabulary.kind (no default)",
+                    "list_vocabulary.offset (zero default)",
+                    "pharmacogenomics.gene (no default)",
+                    "polygenic_scores.offset (zero default)",
+                    "polygenic_scores.population (no default)",
+                    "polygenic_scores.score_id (no default)",
+                    "polygenic_scores.topics (no default)",
+                    "polygenic_scores.trait (no default)",
+                    "query_findings.chrom (no default)",
+                    "query_findings.gene (no default)",
+                    "query_findings.keyword (no default)",
+                    "query_findings.max_magnitude (no default)",
+                    "query_findings.min_magnitude (no default)",
+                    "query_findings.offset (zero default)",
+                    "query_findings.population (no default)",
+                    "query_findings.repute (no default)",
+                    "query_findings.rsid (no default)",
+                    "query_variant.chrom (no default)",
+                    "query_variant.pos (no default)",
+                    "query_variant.rsid (no default)",
+                    "search_literature.offset (zero default)",
+                    "search_literature.pmid (no default)",
+                    "search_literature.query (no default)"]),
+            "the exempt parameter list changed; check the defaults are still documented")
+
 
 class LengthBudgetTests(unittest.TestCase):
     def test_instructions_within_budget(self):
         """Why: instructions compete with other servers' for the client's system prompt."""
-        self.assertLessEqual(len(app.INSTRUCTIONS), 2100)
+        self.assertLessEqual(len(app.INSTRUCTIONS), INSTRUCTIONS_MAX)
 
     def test_tool_descriptions_within_budget(self):
         """Why: every description is loaded into context on every turn; long ones crowd
@@ -146,8 +346,14 @@ class LengthBudgetTests(unittest.TestCase):
             budget = 1900 if name == "query_findings" else 1500
             self.assertLessEqual(len(_norm(t.description)), budget, name)
 
+    def test_all_tool_descriptions_together_within_budget(self):
+        """Why: the per-tool ceilings do not bound `list_tools`, which ships every
+        description on every tool listing. This is the figure a client actually pays."""
+        total = sum(len(_norm(t.description)) for t in _tools().values())
+        self.assertLessEqual(total, DESCRIPTIONS_TOTAL_MAX, f"total {total}")
+
     def test_good_base_prompt_within_budget(self):
-        self.assertLessEqual(len(prompts._GOOD_BASE_PROMPT), 3000)
+        self.assertLessEqual(len(prompts._GOOD_BASE_PROMPT), GOOD_BASE_PROMPT_MAX)
 
 
 class InstructionSubstanceTests(unittest.TestCase):
@@ -189,6 +395,171 @@ class InstructionSubstanceTests(unittest.TestCase):
         self.assertIsNone(re.search(r"\b(19|20)\d\d\b", text))
         self.assertNotIn("MUST", text)
         self.assertIn("[ask: question]", text)
+
+
+class LimitsPinnedTests(unittest.TestCase):
+    """D2 as amended by D6: the standing limits are written out in exactly two places,
+    and both are pinned to the constants the other streams own."""
+
+    def test_every_quotation_still_matches_its_source(self):
+        """Why: D4 asks for quotations, not paraphrases. If finer_ancestry or the
+        pharmacogenomics disclaimer is reworded, a paraphrase here would drift silently
+        and the model would be told something the tool no longer says."""
+        for frag, label, source in LIMIT_FRAGMENTS:
+            self.assertTrue(any(_has(frag, _norm(s)) for s in source()),
+                            f"{frag!r} no longer occurs in {label}")
+
+    def test_both_full_statements_carry_every_limit(self):
+        """Why: D6. The web chat reaches the model only through GoodBasePrompt and never
+        sees INSTRUCTIONS, so a limit written once arrives on one path only. Pinning
+        both copies to the same fragments is what stops the two from drifting apart."""
+        for frag in BOTH_COPIES:
+            self.assertTrue(_has(frag, _norm(app.INSTRUCTIONS)),
+                            f"INSTRUCTIONS is missing {frag!r}")
+            self.assertTrue(_has(frag, _norm(prompts._GOOD_BASE_PROMPT)),
+                            f"GoodBasePrompt is missing {frag!r}")
+
+    def test_instructions_carry_the_gates_the_cap_and_the_basis_prefixes(self):
+        """Why: these are the mechanics a client cannot guess: which tool is gated, what
+        a cut response looks like, and which of the three kinds of grade it is holding."""
+        text = _norm(app.INSTRUCTIONS)
+        for term in INSTRUCTIONS_ONLY:
+            self.assertTrue(_has(term, text), f"INSTRUCTIONS is missing {term!r}")
+
+    def test_the_proxy_wording_is_attached_to_the_proxy_prefix(self):
+        """Why: "judging by the kind of studies cited" is true of a `paper-type proxy:`
+        grade and FALSE of the other two. Said loose, it either undersells a curated
+        claim or oversells a score, which is the exact rot this stream removes."""
+        carriers = [s for s in _sentences(app.INSTRUCTIONS)
+                    if _has("paper-type proxy:", s)]
+        self.assertTrue(carriers, "INSTRUCTIONS no longer names the proxy prefix")
+        self.assertTrue(any(_has(_PROXY_WORDING, s) for s in carriers),
+                        "the proxy wording is not in the same sentence as its prefix")
+
+    def test_the_cap_number_is_the_configured_default(self):
+        """Why: the paging sentence quotes 50,000. If the default moves, the text sends
+        clients looking for a boundary that is no longer there."""
+        env = {k: v for k, v in os.environ.items()
+               if k != "GENOSCOPE_MAX_RESPONSE_CHARS"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(config.max_response_chars(), 50_000)
+        self.assertIn("50,000", app.INSTRUCTIONS)
+
+    def test_the_sensitive_gate_names_the_genes_the_code_holds_back(self):
+        """Why: INSTRUCTIONS promises the second opt-in covers BRCA1/2 and adult-onset
+        neurodegeneration. If the code's list no longer holds them, the promise is false."""
+        for gene in ("BRCA1", "BRCA2"):
+            self.assertIn(gene, clinical.SENSITIVE_GENES)
+        self.assertIn("BRCA1/2", app.INSTRUCTIONS)
+
+
+class PromptCoverageTests(unittest.TestCase):
+    def test_every_new_prompt_names_the_tools_it_runs(self):
+        """Why: a prompt that describes a workflow without naming the call is a wish.
+        "Names a tool" means one thing only: a `tool(...)` call whose name is
+        registered, so the parameter check above applies to every mention."""
+        texts = _prompt_texts()
+        for name, want in _PROMPT_TOOLS.items():
+            named = {m.group(1) for m in _CALL.finditer(texts[name])}
+            self.assertTrue(want <= named, f"{name} is missing {sorted(want - named)}")
+
+    def test_the_prompt_set_covers_every_tool(self):
+        """Why: a tool no prompt reaches has no entry point a person can pick; it exists
+        only for a model that already knows to ask."""
+        named = set()
+        for text in _prompt_texts().values():
+            named |= {m.group(1) for m in _CALL.finditer(text)
+                      if m.group(1) in EXPECTED_TOOLS}
+        self.assertEqual(named, EXPECTED_TOOLS,
+                         f"no prompt calls {sorted(EXPECTED_TOOLS - named)}")
+
+    def test_clinical_check_asks_before_it_looks(self):
+        """Why: D8. Picking a prompt from a menu is not the same as asking to see
+        clinical findings; a host can invoke a prompt unchosen and a click can be
+        accidental. The question must come before the first call, and that first call
+        must not open the second gate."""
+        text = _render("clinical_check")
+        first = _CALL.search(text[text.index("clinical_variants("):])
+        i = text.index("clinical_variants(")
+        self.assertIn(prompts.ASK_BEFORE_CLINICAL, text)
+        self.assertLess(text.index(prompts.ASK_BEFORE_CLINICAL), i,
+                        "the first clinical_variants( call precedes the question")
+        self.assertNotIn("include_sensitive", first.group(0),
+                         "the first call opens the sensitive gate unasked")
+
+    def test_clinical_check_asks_a_second_time_before_the_sensitive_genes(self):
+        """Why: the sensitive-gene gate exists because some people would rather not
+        know. Every `include_sensitive=True` must sit behind its own question, and that
+        question must come after the person has seen the ordinary result."""
+        text = _render("clinical_check")
+        first_call = text.index("clinical_variants(")
+        ask2 = text.index(prompts.ASK_BEFORE_SENSITIVE)
+        self.assertGreater(ask2, first_call)
+        hits = [m.start() for m in re.finditer(r"include_sensitive\s*=\s*True", text)]
+        self.assertTrue(hits, "the prompt never offers the second gate")
+        for at in hits:
+            self.assertLess(ask2, at)
+
+
+class NoDosingAdviceTests(unittest.TestCase):
+    def test_no_model_facing_sentence_invites_dosing(self):
+        """Why: a dose word in steering text is an invitation. The server may say a
+        pharmacogene matters; it may never put a number or a change on a medicine. The
+        sentence that used to pass this check only through the "not" inside "phenotype"
+        is reworded, and polygenic "dosage" is now "effect-allele count", so no
+        allow-list is needed."""
+        dose = re.compile(r"\bdos(e|es|ing|age)\b", re.I)
+        allowed = ("never", "no dosing", "not", "without")
+        texts = dict(_all_texts())
+        texts.update({f"skill:{k}": v for k, v in _skill_files().items()})
+        for where, text in texts.items():
+            for s in _sentences(text):
+                if not dose.search(s):
+                    continue
+                self.assertTrue(any(_has(w, s) for w in allowed),
+                                f"{where}: {s!r}")
+
+    def test_the_web_search_clause_no_longer_asks_for_dosing_guidance(self):
+        """Why: GoodBasePrompt used to send the model looking for "drug-dosing guidance
+        for a pharmacogene", which is exactly what the standing limit forbids."""
+        for where, text in _all_texts().items():
+            self.assertNotIn("current clinical guidelines", text, where)
+            self.assertNotIn("drug-dosing guidance", text, where)
+
+
+class SkillTextTests(unittest.TestCase):
+    def test_the_skill_quotes_the_limits_or_points_at_them(self):
+        """Why: the skill is a third surface, read only when invoked, and it is allowed
+        to repeat the limits in full. What it may not do is carry a half-reworded copy:
+        it either quotes the fragment the source owns, or points at the instructions."""
+        skill = _norm(_skill_files()["SKILL.md"])
+        section = _norm(_skill_files()["SKILL.md"].split(_SKILL_LIMITS_HEADER)[-1])
+        for frag in [f for f, _, _ in LIMIT_FRAGMENTS] + list(_BASIS_PREFIXES):
+            self.assertTrue(_has(frag, skill) or _has("server instructions", section),
+                            f"SKILL.md neither quotes {frag!r} nor points at the "
+                            "server instructions")
+
+    def test_no_text_says_judging_by_the_studies_away_from_the_proxy_prefix(self):
+        """Why: this is the one paraphrase already known to be false. Keyed to the lens
+        it said grade A outside `fun` means strong study types; the merged code keys the
+        grade to the `evidence.basis` prefix, and CPIC, GWAS and ClinVar grades are
+        claim-level too."""
+        texts = dict(_all_texts())
+        texts.update({f"skill:{k}": v for k, v in _skill_files().items()})
+        for where, text in texts.items():
+            for s in _sentences(text):
+                if _has("judging by the kind of studies", s) or (
+                        "judging by the kind of studies" in s.lower()):
+                    self.assertIn("paper-type proxy", s.lower(), f"{where}: {s!r}")
+
+    def test_the_skill_describes_the_current_discover_defaults(self):
+        """Why: SKILL.md told readers the default lens was `surprising` with limit 5.
+        Both are false: a reader following it opened the wrong deck."""
+        skill = _norm(_skill_files()["SKILL.md"])
+        self.assertIn("highlights", skill)
+        self.assertNotRegex(skill, r"`surprising` \(the default")
+        for name in EXPECTED_TOOLS:
+            self.assertIn(name, skill, f"SKILL.md does not mention {name}")
 
 
 class SubjectLineTests(unittest.TestCase):

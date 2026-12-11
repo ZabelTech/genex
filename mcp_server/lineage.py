@@ -1662,24 +1662,25 @@ def _lineage(population):
 @tool_guard
 async def lineage(population: str | None = None) -> LineageOut | ErrorOut:
     """Use when the person asks about deep ancestry: their maternal line, paternal line,
-    or Neanderthal and Denisovan heritage. Computed locally from bundled public data.
-    Four independent sections; each either has a result or says `available: false` with a
-    plain `reason`, so read every reason and caveat:
-    - `maternal`: mitochondrial haplogroup scored against PhyloTree Build 17, with score,
-      confidence, runner-up, supporting, missing and private mutations, and uncertain
-      heterozygous calls left out.
-    - `paternal`: Y-chromosome haplogroup, worded as a branch "or one of its sub-branches",
-      with the path of derived markers, conflicting markers and confidence; only when the
-      data contains a Y. Markers with no stored row may be assumed to match the reference;
-      the caveats say so.
-    - `archaic`: zero, one or two copies of specific verified archaic-origin alleles, each
-      with its sentence, frequency in the population used, evidence and caveats. These are
-      specific alleles, not a percentage of archaic ancestry; never add them up.
-    - `finer_ancestry`: the closest of 13 merged 1000 Genomes groups with its measured
-      accuracy and nearest populations, a flag for one between or outside them, and no
-      answer when the evidence is weak; needs the panel.
+    or Neanderthal and Denisovan heritage. About 2s.
+    Four independent sections; each has a result or says `available: false` with a plain
+    `reason`, so read every reason and caveat:
+    - `maternal`: mtDNA haplogroup against PhyloTree Build 17, with score, confidence,
+      runner-up and the supporting, missing and private mutations.
+    - `paternal`: Y haplogroup, worded as a branch "or one of its sub-branches", with
+      the derived-marker path, conflicting markers and confidence; only when the data
+      contains a Y. Unstored markers may be assumed reference, said in a caveat.
+    - `archaic`: zero, one or two copies of specific verified archaic-origin alleles,
+      each with its sentence and frequency. Specific alleles, not a percentage of
+      archaic ancestry: never add them up.
+    - `finer_ancestry`: the closest of 13 merged 1000 Genomes groups, its measured
+      accuracy, a flag for one between or outside the groups, and no answer on weak
+      evidence. Read `statements` as given.
     A haplogroup describes one line of descent, not the person's ancestry as a whole.
-    `population` (AFR, AMR, EAS, EUR or SAS) sets the population for archaic frequencies;
-    by default the inferred superpopulation from infer_ancestry() is used. Not medical
-    advice."""
+    `population` (AFR, AMR, EAS, EUR, SAS, case-insensitive; default none) sets the
+    population for archaic frequencies; otherwise infer_ancestry()'s superpopulation is
+    used, and `population_source` says which.
+    Failures: an invalid code is an error naming the five; a failed section sets
+    `available: false` plus a `notes` line, never failing the tool.
+    Limits are in the server instructions."""
     return await asyncio.to_thread(_lineage, population)

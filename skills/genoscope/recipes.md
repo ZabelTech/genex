@@ -1,8 +1,9 @@
 # genoscope tour recipes
 
 Each recipe is a short sequence of calls and what to do with the output. They assume
-the storytelling pattern, evidence wording and sensitive-topic rules in `SKILL.md`.
-Adapt freely: if the user steers, follow them, and use the `next` calls results offer.
+the storytelling pattern, evidence wording, cost order, gates and sensitive-topic rules
+in `SKILL.md`. Adapt freely: if the user steers, follow them, and use the `next` calls
+results offer.
 
 ## First-time tour
 
@@ -14,18 +15,24 @@ For "what's interesting about my genome", "surprise me", or a first conversation
    is missing (no polygenic scores, no literature), adjust the plan quietly.
 2. `discover(lens='fun', limit=3)`. Open with something checkable and harmless; play it
    as a mini guessing game (see below) or simply tell two of them.
-3. `discover()` (lens `surprising`). Before telling each item, look at `direction` and
-   the title. Tell the rare, neutral or good ones with the five beats. If one concerns a
-   serious condition, do not tell it here; later, mention that there is a health-related
-   finding and ask whether they want it.
+3. `discover()`, the default `highlights` lens: a mixed deck of traits, rare genotypes,
+   pharmacogenes, good news and polygenic extremes, with every `serious` item held back
+   and counted in `notes`. Before telling each item, look at `direction` and the title.
+   Tell the rare, neutral or good ones with the five beats. If `notes` says serious
+   items were held back, mention that there are health-related findings and ask whether
+   they want them, rather than opening `discover(lens='risks')` unasked.
 4. Offer the next steps in one line: good news, where they stand on polygenic scores,
-   their ancestry story, or more traits. Let them choose.
+   their ancestry story, deep ancestry, their pharmacogenes, or more traits. Let them
+   choose.
 
 ## Fun-traits guessing game
 
-The panel holds 18 curated, replicated traits (lactose tolerance, earwax type, bitter
-taste, eye colour, violet scent, alcohol flush, freckles, norovirus resistance, hair
-thickness, asparagus smell and others), graded A or B at claim level.
+The panel holds 21 curated, replicated entries: 16 single-SNP traits (earwax type, eye
+colour, violet scent, two alcohol-flush variants, freckles, hair thickness, two skin
+pigmentation variants, asparagus smell, sprint muscle, androstenone smell, hair curl,
+blond hair, quinine bitterness, photic sneeze) and 5 multi-site models (ABO blood group,
+red hair, lactase persistence, PTC bitterness, FUT2 secretor status and its norovirus
+resistance), graded A or B at claim level.
 
 1. `discover(lens='fun', limit=5)`. Hold the results back. Note that the `title` and
    `outcome` give the answer away, so do not show them yet.
@@ -45,18 +52,23 @@ thickness, asparagus smell and others), graded A or B at claim level.
    - **An assumed reference.** With caveat `assumed_reference_no_coverage_track`, the
      genome simply has no variant at that site; on whole-genome data that most likely
      means the reference genotype, but it was not measured directly.
-   - **Other variants not tested.** The panel reads one SNP per trait. Several caveats
-     name other variants or genes that also matter (other lactase-persistence variants in
-     East African and Middle Eastern populations, MC1R for freckles, a second FUT2 variant
-     in East Asians).
+   - **Other variants not tested.** A single-SNP trait reads one site; the multi-site
+     models read several and can come back with no outcome at all rather than guess.
+     Several caveats name other variants or genes that also matter (further
+     lactase-persistence variants in East African and Arabian populations, MC1R for
+     freckles, a second FUT2 variant in East Asians).
    - **Ancestry fit.** `outside_established_ancestry` means the trait was established in
      other populations, so the prediction is weaker here.
    - **A low-confidence call** (`low_confidence_call`): the genotype itself may be wrong.
-5. Keep score lightly if the person enjoys it. For the next round call
+5. The ABO blood group entry is special: it is a prediction, not a blood test. Read its
+   own sentence out as returned, including that it must never be used for transfusion
+   or any medical decision, and treat a mismatch with the person's donor card as the
+   prediction being wrong, not the card.
+6. Keep score lightly if the person enjoys it. For the next round call
    `discover(lens='fun', limit=5, offset=5)`, and so on until `total_matches` is reached.
    If `notes` says some traits could not be determined, say so once ("two traits could
    not be read from your data") rather than skipping silently.
-6. A curious person may want the raw call: the insight's `next` offers
+7. A curious person may want the raw call: the insight's `next` offers
    `query_variant(chrom=…, pos=…)` for a real call and `search_literature(pmid=…)` for a
    cited paper in the local collection. An assumed reference has no `query_variant` entry,
    because there is no row to show.
@@ -65,9 +77,10 @@ thickness, asparagus smell and others), graded A or B at claim level.
 
 1. `discover(lens='good_news')`. These are genotypes and genotype combinations (genosets)
    that SNPedia's editors rate Good, with magnitude 1 or more.
-2. Tell three to five with the five beats. Add "judging by the kind of studies cited" to
-   the evidence phrase: the grade is a paper-type proxy. "Good" is an editor's rating, so
-   say "rated favourable" rather than "protective" unless the content says protective.
+2. Tell three to five with the five beats. Their `evidence.basis` starts
+   `paper-type proxy:`, so add "judging by the kind of studies cited" to the evidence
+   phrase. "Good" is an editor's rating, so say "rated favourable" rather than
+   "protective" unless the content says protective.
 3. If an item has `clump_size` > 1, it stands for several correlated findings at one
    locus; tell it once.
 4. Drill into one the person likes with its `next` (`query_findings(rsid=…)` for the
@@ -84,19 +97,27 @@ thickness, asparagus smell and others), graded A or B at claim level.
    not a diagnosis or a measurement of the trait. For a disease score, a high percentile
    raises relative risk modestly; it does not mean the person has or will get the
    condition.
-3. Caveats to watch: `outside_reference_range` (beyond every reference individual, which
+3. These grades are `score-level:`: they rest on the score's published validation (how
+   many PGS Catalog evaluations, in which ancestries), its coverage, its caveats and
+   whether the reference panel matches this person's ancestry. They say nothing about
+   how good the original study of the trait was.
+4. Caveats to watch: `outside_reference_range` (beyond every reference individual, which
    can be a scoring artifact), `reference_population_mismatch` (the reference panel is not
-   their ancestry), `low_coverage`, `n_other_scores_for_this_trait=K` (other published
+   their ancestry), `low_coverage`, `no_published_evaluation`,
+   `not_evaluated_in_population`, `n_other_scores_for_this_trait=K` (other published
    scores for the same trait exist and may disagree).
-4. Follow `next`: `polygenic_scores(score_id=…)` for the score's details,
-   `polygenic_scores(trait=…)` to see every score for that trait. If several scores
+5. Follow `next`: `polygenic_scores(score_id=…)` for the score's details,
+   `polygenic_scores(trait=…)` to see every score for that trait, or
+   `polygenic_scores(best_per_trait=True)` for one score per trait. If several scores
    disagree, say so; that disagreement is itself the honest answer.
-5. If the lens returns nothing and `notes` mentions a reference population mismatch, the
+6. If the lens returns nothing and `notes` mentions a reference population mismatch, the
    person's ancestry has no reference panel for these scores. Explain that, and only then
    offer `discover(lens='polygenic_extremes', min_evidence='C')` with the caveat attached.
-6. For one named trait ("where do I stand on height?"), use
+7. For one named trait ("where do I stand on height?"), use
    `polygenic_scores(trait='height')` directly. For a category, pass only `topics` listed
-   by the `genome://prs/topics` resource; unknown topics are rejected.
+   by the `genome://prs/topics` resource, or by
+   `list_vocabulary(kind='prs_topics', contains='heart')` when your client cannot read
+   resources; unknown topics are rejected with the valid list.
 
 ## Ancestry story
 
@@ -107,15 +128,97 @@ thickness, asparagus smell and others), graded A or B at claim level.
    reference samples"), never as an identity, and defer to what the person knows of
    their family.
 2. `discover(lens='fun', population=…)` and pick the traits that carry a migration story:
-   lactose tolerance (dairying spread a persistence variant through Europe), skin
+   lactase persistence (dairying spread a persistence variant through Europe), skin
    pigmentation (SLC24A5, SLC45A2: lighter skin at high latitudes), eye colour (HERC2),
    hair thickness (EDAR: East Asian and Native American history), alcohol flush (ALDH2:
    East Asian). Tell them as "your genome carries a chapter of this story", using the
    `rarity` phrase to show how common their version is.
 3. Keep pigmentation strictly descriptive: these variants trace where ancestors lived and
    how much sun they had, and nothing else.
-4. The server does not compute haplogroups, regional ancestry percentages or relatives;
-   if asked, say so plainly.
+4. For haplogroups, archaic alleles and the closest reference groups, go to the deep
+   ancestry recipe below. The server still computes no regional ancestry percentages and
+   no relatives; if asked for those, say so plainly.
+
+## Deep ancestry
+
+For "what's my haplogroup?", "do I have Neanderthal DNA?", "where exactly are my
+ancestors from?".
+
+1. `infer_ancestry()` first, for the superpopulation. Then `lineage()`.
+2. Read each of the four sections' `available` flag and, when it is false, its `reason`
+   aloud. A section that could not be computed is not an absence of ancestry.
+3. `maternal` and `paternal`: give the haplogroup and its confidence, and say plainly
+   that each describes one line of descent, not the person's ancestry as a whole. Keep
+   the paternal wording the tool gives, including "or one of its sub-branches"; there is
+   no paternal section when the data holds no Y, and the section words nothing about
+   anyone's sex.
+4. `archaic`: tell one or two of the items with their own sentences and frequencies.
+   These are specific verified alleles, not a percentage of archaic ancestry: never add
+   them up into "x% Neanderthal".
+5. `finer_ancestry`: read `statements` as given, all of them, including the sentence
+   about the regions the 1000 Genomes reference set does not cover. Do not reword them.
+   A `status` of `between_or_outside_reference` or `not_placed` means the rule declined
+   to name a group, which is an answer, not a failure.
+6. Use `population` and `population_source` to say which ancestry the archaic
+   frequencies were read against; pass `lineage(population='EAS')` to change it.
+
+## The clinical check
+
+For "do I have any disease-causing variants?", "am I a carrier of anything?", "what
+about ACMG findings?". This recipe is gated; read `SKILL.md` section 5 first.
+
+1. Ask before calling anything, even if the person's message sounds like a request: say
+   what a clinically classified finding can and cannot mean (carrier status, a result
+   needing laboratory confirmation, and that most people carry few or none), and wait
+   for a yes.
+2. `clinical_variants()` with its defaults. Read `statement` and `cannot_see` out.
+3. Per finding: gene, condition, `interpretation_text` as returned, zygosity, the
+   ClinVar stars with `review_status_plain`, and the caveat that matters most. The
+   `grade`/`basis` are `claim-level:` from ClinVar's review status, not a paper-type
+   proxy. Use `query_variant(rsid=…)` for call quality, or `query_variant(chrom=…,
+   pos=…)` when the finding has no rsID, and `search_literature(pmid=…)` for a cited
+   paper.
+4. `held_back` names what the two gates withheld and the call that shows each. Offer the
+   `min_stars` call if they want single-submitter records. Mention the sensitive-gene
+   gate only if they ask; then ask a second time before
+   `clinical_variants(include_sensitive=True)`.
+5. For anything serious: calm, short sentences, research-grade not a clinical test, and
+   an offer of genetic counselling. Never present "nothing found" as reassurance.
+
+## Pharmacy preparation
+
+For "do my genes affect my medicines?", before a pharmacy or prescriber conversation.
+
+1. `pharmacogenomics()`, then `pharmacogenomics(gene='CYP2C19')` or whichever gene they
+   name, for every site of one gene.
+2. Per gene: the `phenotype` in CPIC's own words with its `confidence`; what was assumed
+   (`sites_assumed`) and what could not be read (`sites_undetermined`,
+   `sites_not_covered`); and `ambiguity` plus `phenotype_candidates` when `phenotype` is
+   null.
+3. Read the response's own `disclaimer` and `notes` out as returned.
+4. `not_callable` and its reasons, so the person knows what the panel does not cover
+   (CYP2D6, G6PD, HLA-A, HLA-B and others).
+5. Drug pairs: the drug, CPIC's level and the guideline link. `classification` is CPIC's
+   strength of recommendation for that phenotype, never an instruction.
+6. End with something they can take to a pharmacist or clinician. Never suggest starting,
+   stopping or changing a medicine.
+
+## One trait from claim to evidence
+
+For a curious person who wants to see how a genetic claim is built.
+
+1. `discover(lens='fun')` and pick one trait together. Tell its `outcome` and curated
+   grade; the `claim-level:` basis means somebody judged the claim itself.
+2. `query_variant(rsid=…)` for the raw call: `gt` with `ref`/`alt`, plus `dp`/`gq` if
+   the call is weak. A `no_coverage` status means the site was not read.
+3. `query_findings(rsid=…)` for SNPedia's page as plain-text `content` and the `pmids`
+   it cites. That page's grade is a different kind, a `paper-type proxy:` basis, so say
+   "judging by the kind of studies cited". Some panel traits have no SNPedia page; say
+   so rather than inventing one.
+4. `search_literature(pmid=…)` for one of those papers, described by its
+   `evidence_label`. The mirror is a subset of PubMed, so a PMID it does not hold is
+   not a missing paper.
+5. Close with the trait's `self_check` question.
 
 ## Deep dive on a topic the user names
 
@@ -123,11 +226,14 @@ For "anything about my heart?", "what about sleep?", "tell me about caffeine".
 
 1. Translate the topic to clinical vocabulary first ("heart attack" to "myocardial
    infarction", "high blood pressure" to "hypertension"). The `genome://mesh` resource
-   lists the descriptors the collection uses.
+   lists the descriptors the collection uses, and
+   `list_vocabulary(kind='mesh', contains='sleep')` does the same when resources are
+   unavailable.
 2. `query_findings(keyword=['term one', 'term two'], population=…, clump=True)`. List
    items are OR'd; words within an item are AND'd. You get SNPedia findings whose text
    matches plus `pmid` findings: papers cited by variants the person carries. `clump=True`
-   collapses correlated findings to one lead.
+   collapses correlated findings to one lead. This is the slowest tool on the server
+   (about 6 seconds), so call it once with the right terms rather than probing.
 3. `search_literature(query=…, order_by='evidence')` for the strongest papers first;
    describe each by its `evidence_label`. This keyword search covers only papers whose
    full text is cached locally, so step 2 often finds more.
@@ -136,8 +242,9 @@ For "anything about my heart?", "what about sleep?", "tell me about caffeine".
    it still finds nothing, say that this local collection has nothing on it, which is not
    the same as nothing being known.
 6. Health topics: the person asked, so tell them, but with the calm framing from
-   `SKILL.md` section 7, absolute risk where possible, and a pointer to a clinician for
-   anything serious.
+   `SKILL.md` section 12, absolute risk where possible, and a pointer to a clinician for
+   anything serious. A topic that is really a question about clinically classified
+   variants belongs in the clinical check recipe, behind its gate.
 
 ## Briefing on one variant
 
@@ -155,7 +262,8 @@ For "what is rs…?" or "do I have the … variant?".
      but say it was not measured.
 2. `query_findings(rsid='rs…', population=…)` for SNPedia's interpretation: `summary`,
    plain-text `content`, `magnitude`, `repute`, `rarity_phrase`, `frequency_flag`, and the
-   `pmids` the page cites. `query_findings(gene='…')` does the same for a whole gene.
+   `pmids` the page cites. A bare rsID query is exempt from the response cap, so the
+   whole page comes back. `query_findings(gene='…')` does the same for a whole gene.
 3. `search_literature(pmid='…')` for the most relevant cited paper, often offered in
    `next`.
 4. Tell it with the five beats; if it is a health variant, use the sensitive-topic rules.

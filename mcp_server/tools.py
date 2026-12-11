@@ -165,21 +165,25 @@ async def query_variant(rsid: str | None = None, chrom: str | None = None,
                         pos: int | None = None,
                         build: str = "GRCh37") -> VariantsOut | ErrorOut:
     """Use when you need the raw call at one site: the person's genotype for a known
-    rsID or position, to check a finding or answer "do I carry X?".
+    rsID or position, to check a finding or answer "do I carry X?". Milliseconds.
     Returns every matching record (usually one), PASS rows first: ref/alt, genotype
-    (`gt`), depth (`dp`), genotype quality (`gq`), `qual` and `filter`, plus `next`
-    follow-up calls. A position can hold several co-located records; on an rsID miss
-    the lookup retries at the rsID's GRCh37 position and keeps only allele-compatible
-    rows. When no variant is stored and the genome's coverage track covers the site,
-    `status` says which case it is, with `region_mean_dp`: `homozygous_reference` (read
-    and matches the reference) or `no_coverage` (not reliably read; never report this
-    as "you don't carry it"). Otherwise a miss is a not_found error, which is not proof
-    of absence either. Each record carries `frequency`: 1000 Genomes allele frequency
-    overall and by superpopulation, or `not_seen`, `no_reference` (contig not covered,
-    e.g. chrM) or `not_built`; unseen is not proof of a new variant.
-    Give `rsid`, or both `chrom` and `pos`. `build` is the build of a supplied
-    chrom/pos: GRCh37 (default, the genome's build) or GRCh38, which is lifted to
-    GRCh37 first (`lifted_from` records the input). rsIDs are never lifted."""
+    (`gt`), depth (`dp`), genotype quality (`gq`), `qual`, `filter`, a `frequency`
+    object and `next` calls. A position can hold several co-located records; an rsID
+    miss retries at the rsID's GRCh37 position, keeping allele-compatible rows. With no
+    variant stored and the coverage track over the site, `status` says which case it is,
+    with `region_mean_dp`: `homozygous_reference` (read, matches the reference) or
+    `no_coverage` (not reliably read; never report this as "you don't carry it").
+    `frequency` holds the 1000 Genomes allele frequency overall and by superpopulation,
+    or a status of `not_seen`, `no_reference` (contig not covered, e.g. chrM) or
+    `not_built`; unseen is not proof of a new variant.
+    Parameters: `rsid`, or both `chrom` and `pos` (1-based); all three default to none.
+    `build` (default 'GRCh37', the genome's own build) is the build of a supplied
+    chrom/pos; 'GRCh38' is lifted to GRCh37 first and `lifted_from` records the input.
+    rsIDs are never lifted.
+    Failures: neither form given -> error "provide either rsid, or both chrom and pos".
+    No record and no coverage track -> `not_found`, which is not proof of absence
+    either. An unmappable GRCh38 coordinate -> `not_found`, never a wrong-build hit.
+    Limits are in the server instructions."""
     if not rsid and not (chrom and pos is not None):
         raise GenoscopeError(
             "provide either rsid, or both chrom and pos",
@@ -465,28 +469,28 @@ async def query_findings(rsid: str | None = None, gene: str | None = None,
     """Use when you want the person's annotated genotypes for a given rsID, gene,
     chromosome or keyword. For open-ended "what is interesting" requests use
     `discover`: this tool sorts by SNPedia magnitude, a wiki editor's subjective score.
-    Returns `Finding` objects by `type`: "snpedia" (an annotated genotype the person
-    carries: id=rsID, magnitude, repute, `pmids` the page cites, `call` with
-    dp/gq/filter and `low_confidence`); "genoset" (a SNPedia
-    rule over several genotypes that fires; only without an rsid/gene/chrom filter);
-    and, only with `keyword`, "pmid" (a paper cited by a carried variant whose title,
-    abstract or MeSH terms match: id=PMID, `variant_id`, `evidence_tier` 1-4 and a
-    plain-words `evidence_label`). With `keyword`, snpedia and genoset findings must
-    also match it. `content` is plain text: the SNPedia page or the abstract. Results
-    carry `next` calls; `total_matches` is the full count.
-    Parameters: `rsid`, `gene` (dbSNP gene symbol), `chrom`, `min_magnitude`,
-    `max_magnitude`, `repute` ('Good' or 'Bad'), `keyword` (a string, or a list whose
-    items are OR'd while words within an item are AND'd), `limit` (max 100) + `offset`,
-    `order_by` (magnitude_desc default, magnitude_asc, gene, chrom_pos).
-    Rules: keyword search uses formal biomedical (MeSH) vocabulary; if a lay term finds
-    nothing, retry with the clinical name ('heart attack' -> 'myocardial infarction');
-    `genome://mesh` lists the terms. Snpedia findings sharing a `clump_id` are
-    correlated: do not multiply their odds ratios; `clump=True` keeps one lead per
-    clump. Retracted papers are excluded unless `include_retracted=True`
-    (`retracted_excluded` counts them). `population` (EUR/EAS/AFR/SAS/AMR, from
-    `infer_ancestry`) adds `population_geno_freq`, a `rarity_phrase` (quote it as
-    given) and a `frequency_flag` (rare_in_population or absent_in_population): an
-    odds ratio from another ancestry may not transfer."""
+    About 6s, the slowest drill-down.
+    Returns `Finding` objects by `type`: "snpedia" (an annotated genotype carried:
+    id=rsID, magnitude, repute, cited `pmids`, `call` with dp/gq/filter and
+    `low_confidence`); "genoset" (a SNPedia rule over several genotypes that fires;
+    only without an rsid/gene/chrom filter); and, only with `keyword`, "pmid" (a paper
+    a carried variant cites that matches: id=PMID, `variant_id`, `evidence_tier` 1-4,
+    `evidence_label`). `content` is plain text, `total_matches` the full count, and
+    results carry `next`.
+    Parameters, default none unless said: `rsid` (one variant; a bare rsID query is a
+    by-id fetch, exempt from the response cap); `gene` (dbSNP symbol); `chrom`;
+    `min_magnitude`/`max_magnitude`; `repute` ('Good' or 'Bad'); `keyword`, a string or
+    a list (items OR'd, words within an item AND'd), which snpedia and genoset findings
+    must match too; `population` EUR/EAS/AFR/SAS/AMR from `infer_ancestry`, adding
+    `population_geno_freq`, a `rarity_phrase` to quote as given and a `frequency_flag`;
+    `limit` 25, clamped 1-100, with `offset` 0; `order_by` 'magnitude_desc' (default),
+    'magnitude_asc', 'gene' or 'chrom_pos'; `clump` false (true keeps one lead per
+    clump); `include_retracted` false, `retracted_excluded` counting those dropped.
+    Keyword search uses formal MeSH vocabulary (`genome://mesh`): retry a lay term with
+    the clinical name. Limits, clumping included, are in the server instructions.
+    Failures: invalid `order_by` -> error listing the choices; `keyword` matching
+    nothing -> no findings plus a `suggestion`; an unknown `repute` matches nothing and
+    an unknown `population` adds no frequency fields, neither rejected."""
     if order_by not in _ORDER:
         raise GenoscopeError(f"invalid order_by; choose one of {list(_ORDER)}")
     limit = max(1, min(int(limit), 100))
@@ -505,16 +509,16 @@ async def query_findings(rsid: str | None = None, gene: str | None = None,
 async def infer_ancestry() -> AncestryOut | ErrorOut:
     """Use when the person asks about their ancestry, or when how common a finding is
     depends on it. Estimates the most likely superpopulation (AFR, AMR, EAS, EUR or SAS)
-    locally, by naive Bayes over SNPedia's HapMap genotype frequencies. Returns
-    `superpopulation` and `confidence`, the `runner_up`, all five `posteriors`,
-    `markers_used`, a `note` and `next` calls; with too few informative markers
-    `superpopulation` is null.
+    locally, by naive Bayes over SNPedia's HapMap genotype frequencies. About a second.
+    No parameters. Returns `superpopulation` and `confidence`, the `runner_up`, all five
+    `posteriors`, `markers_used`, a `note` and `next` calls.
     Treat it as a hint, not a label: it works only at superpopulation level, its markers
     are correlated so the confidence is overstated, and real people are often admixed.
-    Pass the result as `population=` to `query_findings` (rarity phrases and flags for
-    genotypes rare or absent in that ancestry, where an odds ratio from another
-    ancestry may not transfer), `discover` or `polygenic_scores` (the reference panel).
-    `genome_summary` already includes this estimate."""
+    Pass the result as `population=` to `query_findings` (rarity phrases and frequency
+    flags), `discover` or `polygenic_scores` (the reference panel).
+    `genome_summary` already includes this estimate; `lineage` goes deeper.
+    Failures: with too few informative markers `superpopulation` is null and the `note`
+    says so, which is not a tool error. Limits are in the server instructions."""
     return await asyncio.to_thread(_infer_ancestry_hooked)
 
 
@@ -1294,25 +1298,25 @@ async def search_literature(query: list[str] | str | None = None,
                             include_retracted: bool = False,
                             order_by: str = "relevance") -> LiteratureOut | ErrorOut:
     """Use when you need the paper behind a claim: fetch a PMID a result cites, or
-    search the local literature on a topic. Local only; the mirror is a subset of
-    PubMed, so say so when it has nothing.
-    `pmid` fetches one article by PubMed ID from the whole mirror (same record as
-    `genome://literature/{pmid}`). `query` searches title, abstract and MeSH terms but
-    returns only papers whose full text is cached locally, so an empty result is weak
-    evidence of absence; papers cited by the person's variants are better reached with
-    `query_findings(keyword=...)`. Each article has title, journal, year, authors,
-    PMID, DOI, the abstract (unless `include_abstract=False`), a BM25 `score` (query
-    only), and `evidence_tier` (1-4, study-type strength) with a plain-words
-    `evidence_label` to use when saying how strong a paper is. Results carry `next`
-    calls. `has_fulltext` only means a PMCID exists.
-    `query` is a string, or a list whose items are OR'd while words within an item are
-    AND'd. It uses formal biomedical (MeSH) vocabulary: if a lay term finds nothing,
-    retry with the clinical name ('heart attack' -> 'myocardial infarction');
-    `genome://mesh` lists the terms. `order_by`: relevance (default), year (newest
-    first) or evidence (tier, then relevance). Page with `max_results` (max 50) +
-    `offset`; `total_matches` is the full count. Retracted papers are excluded from
-    `query` results unless `include_retracted=True` (`retracted_excluded` counts
-    them)."""
+    search the local literature on a topic. Local only, about a second; the mirror is a
+    subset of PubMed, so say so when it has nothing.
+    `pmid` fetches one article from the whole mirror (the `genome://literature/{pmid}`
+    record; exempt from the response cap). `query` searches title, abstract and MeSH
+    terms but returns only papers whose full text is cached locally, so an empty result
+    is weak evidence of absence; papers cited by the person's variants are better
+    reached with `query_findings(keyword=...)`. An article carries title, journal, year,
+    authors, PMID, DOI, abstract, a BM25 `score` (query only) and `evidence_tier` 1-4
+    with a plain-words `evidence_label` for saying how strong it is; `has_fulltext`
+    only means a PMCID exists.
+    Parameters: `query`, default none, a string or a list (items OR'd, words within an
+    item AND'd); `pmid`, default none, digits with or without a 'PMID:' prefix;
+    `order_by` 'relevance' (default), 'year' or 'evidence'; `max_results` 10, clamped
+    1-50, with `offset` 0, paging `query`; `include_abstract` true;
+    `include_retracted` false, `retracted_excluded` counting those dropped.
+    A lay `query` term that finds nothing should be retried with the clinical name.
+    Failures: neither `query` nor `pmid` -> "provide query or pmid"; a `pmid` with no
+    digits -> error with an example; an invalid `order_by` -> error listing the choices;
+    a `query` matching nothing -> no articles plus a `suggestion`."""
     if pmid:
         p = _norm_pmid(pmid)
         if not p:
@@ -1894,24 +1898,24 @@ async def polygenic_scores(topics: list[str] | str | None = None,
                            best_per_trait: bool = False) -> PrsOut | ErrorOut:
     """Use when the person asks about the polygenic score for a specific trait or
     condition, or a topic's scores. For "where do I stand out" across all traits use
-    `discover(lens='polygenic_extremes')` (tails and `base_rate`).
-    Returns one `RiskFactor` per published PGS Catalog score: `raw_score`, `coverage`,
-    `percentile` in a 1000 Genomes `reference_population` when one exists, `topics`,
-    `caveats`, `validation`, and `next`. `raw_score` sums weight x
-    dosage (OR/HR in log space). An uncalled site counts as homozygous reference when
-    the panel has it (with a coverage track, read), else is mean-imputed.
-    `coverage` (used / total variants) is the reliability. Caveats:
-    low_coverage, no_reference_distribution, palindromic, homref_sensitive (extreme
-    may be an artifact), no_published_evaluation, not_evaluated_in_population.
-    `validation`: PGS Catalog evaluations (ancestries, headline); labels are not
-    comparable across scores.
-    Parameters: `topics` (values from `list_vocabulary` or `genome://prs/topics`),
-    `score_id`, `trait` (EFO id like EFO_0001645, or a label word like 'height'), `min_coverage` (default 0.9; drops sparser), `population` (EUR/EAS/AFR/SAS/AMR, from `infer_ancestry`;
-    picks the reference panel; `ancestry_flag` marks a mismatch), `order_by`
-    (percentile_then_coverage default, highest first; coverage_desc; trait), `limit`
-    (max 100) + `offset`, `best_per_trait` (True keeps the
-    best-graded score per trait; results still follow `order_by`).
-    A percentile is a rank, not a diagnosis."""
+    `discover(lens='polygenic_extremes')` (tails and `base_rate`). Under a second.
+    Returns one `RiskFactor` per published PGS Catalog score: `raw_score` (weight x
+    effect-allele count, OR/HR in log space), `coverage` (used / total variants, the
+    reliability), a `percentile` in a 1000 Genomes `reference_population` when one
+    exists, `topics`, `caveats` (low_coverage, no_reference_distribution, palindromic,
+    homref_sensitive, no_published_evaluation, not_evaluated_in_population),
+    `validation` (PGS Catalog evaluation count and ancestries) and `next`.
+    Parameters, default none unless said: `topics` (a string or list; values from
+    `genome://prs/topics` or `list_vocabulary`), `score_id`, `trait` (an EFO id like
+    EFO_0001645, or a label word like 'height'), `population` (EUR/EAS/AFR/SAS/AMR,
+    from `infer_ancestry`; picks the reference panel), `min_coverage` 0.9 (drops
+    sparser scores), `order_by` 'percentile_then_coverage' (default), 'coverage_desc'
+    or 'trait', `limit` 25 (clamped 1-100) with `offset` 0, `best_per_trait` false
+    (true keeps the best-graded score per trait).
+    Failures: an unknown topic -> rejected with the valid list; an invalid `order_by`
+    -> error listing the choices; a `population` no stored panel has is not rejected:
+    the most populated panel is used and `ancestry_flag` marks it. A percentile is a
+    rank, not a diagnosis."""
     if order_by not in _PRS_ORDER:
         raise GenoscopeError(f"invalid order_by; choose one of {list(_PRS_ORDER)}")
     if isinstance(topics, str):
@@ -2798,12 +2802,17 @@ def _genome_summary() -> GenomeSummaryOut:
 @tool_guard
 async def genome_summary() -> GenomeSummaryOut | ErrorOut:
     """Use first when the user asks about their genome in general or you do not know
-    what to look up. An overview: stored variant-row counts and kinds (SNV/indel,
-    het/hom, Ti/Tv, rows not matched to dbSNP), an inferred sex check beside the recorded
-    sex, call quality, coverage, how much annotated material exists (SNPedia genotypes,
-    polygenic scores, literature, ancestry), a `frequency` section (how many variants are
-    common, rare or not seen in the 1000 Genomes reference set), and `next` calls to
-    make. Local data only; not medical advice."""
+    what to look up. No parameters. An overview: stored variant-row counts and kinds
+    (SNV/indel, het/hom, Ti/Tv, rows not matched to dbSNP), an inferred sex check beside
+    the recorded sex, call quality, coverage, how much annotated material exists
+    (SNPedia genotypes, polygenic scores, literature, ancestry), a `frequency` section
+    (how many variants are common, rare or not seen in the 1000 Genomes reference set),
+    degradation `notes` and `next` calls to make.
+    Cost: milliseconds when the variant statistics are precomputed and stored, about 20
+    seconds when they are not and the scan runs live. Call it once, at the start.
+    Failures: a source that is not built degrades to a null section plus a `notes` line
+    rather than failing the tool. Local data only; limits are in the server
+    instructions."""
     return await asyncio.to_thread(_genome_summary)
 
 
@@ -5513,25 +5522,25 @@ async def discover(lens: str = "highlights", min_evidence: str = "B",
                    population: str | None = None, limit: int | None = None,
                    offset: int = 0) -> DiscoverOut | ErrorOut:
     """Use when the user asks what is interesting, surprising, good or notable about
-    their genome and you don't know what to look up. Returns a short, varied deck of
-    insights (title, why, evidence grade, actionability, sensitivity, `next`
-    drill-down calls). Examples: discover(); discover(lens='good_news');
+    their genome and you don't know what to look up. Returns a short, varied deck
+    (title, why, evidence grade, actionability, sensitivity, `next` drill-down calls).
+    1-4s by lens. Examples: discover(); discover(lens='good_news');
     discover(lens='polygenic_extremes', min_evidence='C').
-    `lens`: highlights (default; mixed light deck, serious items held back and
-    counted), actionable (items with a source-backed action), surprising, good_news,
-    risks, polygenic_extremes, fun (curated checkable traits such as lactose or
-    earwax type; each has a self_check question). `min_evidence` (default 'B') keeps
-    grade A-D at or above it. `population` is inferred when omitted. `limit` (default
-    8 highlights, else 5; max 25) + `offset` page; local data only.
+    `lens` (default 'highlights'): highlights (mixed light deck, serious items held
+    back and counted in `notes`), actionable (items with a source-backed action),
+    surprising, good_news, risks, polygenic_extremes, fun (curated checkable traits
+    such as lactose or earwax type; each has a self_check question). `min_evidence`
+    (default 'B') keeps grade A-D at or above it. `population` (EUR/EAS/AFR/SAS/AMR) is
+    inferred when omitted. `limit` (8 for highlights, else 5; max 25) + `offset` 0 page.
     Rules: `evidence.basis` starts claim-level: (grade is the claim's own),
-    paper-type proxy: (a PROXY from cited paper types) or score-level:. Read
-    polygenic extremes against `base_rate`. Items with `low_confidence_call` or
-    `clump_size`>1 are not independent strong facts. `actionability` none means no
-    source-backed action, not that nothing can be done. `sensitivity` is a keyword
-    guess: it can misclassify, and can change once the GWAS mirror is built.
-    VKORC1 and CYP4F2 give no pharmacogene insight; use pharmacogenomics(gene=...).
-    Informational, not medical advice. Follow `next`. Rank order is computed by the
-    server; do not re-rank."""
+    paper-type proxy: (a PROXY from cited paper types) or score-level:. Read extremes
+    against `base_rate`. A `low_confidence_call` or `clump_size`>1 is not an
+    independent strong fact. `actionability` none means no
+    source-backed action, not that nothing can be done. VKORC1 and CYP4F2 give no
+    pharmacogene insight; use pharmacogenomics(gene=...). Limits are in the server
+    instructions. Rank order is computed by the server; do not re-rank.
+    Failures: an invalid `lens`, `min_evidence` or `population` -> error listing the
+    choices; an empty lens says why in `notes`."""
     lens_n = (lens or "").strip().lower()
     if lens_n not in _DISCOVER_LENSES:
         raise GenoscopeError(f"invalid lens {lens!r}; choose one of "

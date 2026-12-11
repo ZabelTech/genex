@@ -992,8 +992,12 @@ class DiscoverEnvelopeTests(_WorldCase):
                    "discover(lens='polygenic_extremes', min_evidence='C')"):
             self.assertIn(ex, d)
         self.assertLess(len(d), 1500)
+        # "not medical advice" was dropped from this description (steering-v2 D2): the
+        # disclaimer belongs where it is sent every session (app.INSTRUCTIONS, line 1,
+        # pinned by test_steering_text) and `discover`'s own response never carried it,
+        # only the docstring did. Per-tool text points at the limits instead.
         for rule in ("PROXY", "base_rate", "low_confidence_call", "clump_size",
-                     "not medical advice", "do not re-rank"):
+                     "server instructions", "do not re-rank"):
             self.assertIn(rule, d)
         self.assertIsNotNone(tool.outputSchema)
 

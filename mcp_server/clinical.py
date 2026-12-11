@@ -1194,21 +1194,23 @@ async def clinical_variants(min_stars: int = 2, gene: str | None = None,
                             offset: int = 0) -> ClinicalVariantsOut | ErrorOut:
     """Use when, and only when, the person asks about disease-causing or clinically
     classified variants, carrier status or ACMG secondary findings. Returns the ClinVar
-    pathogenic / likely pathogenic variants found in the genome (matched by position and
-    alleles), each with gene, condition, ClinVar stars and review status, zygosity, call
-    quality, inheritance, an `interpretation` token with fixed text, ACMG SF v3.3 status
-    (`acmg_rule_met`), caveats and `next` calls. Each finding's `grade`/`basis` rest on
-    ClinVar's review status, not on discover's grades. Every response gives the ClinVar
-    release, a research-grade `statement` and what the tool `cannot_see`.
-    `min_stars` (1-4, default 2) holds back single-submitter records and reports how many,
-    with the call that shows them. `include_sensitive` (default false) holds back genes
-    that need a second opt-in; they are counted only when neither `gene` nor `acmg_only`
-    is given. `gene` keeps one gene; `acmg_only` keeps ACMG-list genes. `limit` (default 10, max 25) + `offset` page the list.
-    Examples: clinical_variants(); clinical_variants(gene='HFE').
-    Rules: research-grade sequencing, not a diagnosis; a finding must be confirmed in a
-    clinical laboratory, with a genetic professional, before any decision. The order is
-    computed by the server; do not re-rank. Never turn a missing finding into
-    reassurance: read `cannot_see`. Ask the person before including sensitive genes. For
+    pathogenic / likely pathogenic variants in the genome (matched by position and
+    alleles, so a finding may have no rsID), each with gene, condition, stars,
+    `review_status_plain`, zygosity, call quality, inheritance, an `interpretation`
+    token with `interpretation_text`, ACMG SF status, caveats and `next`.
+    Each finding's `grade`/`basis` rest on ClinVar's review status, not on discover's
+    grades. Every response gives the ClinVar release, a research-grade `statement`,
+    `cannot_see` and `held_back` counts with the call that shows each.
+    Parameters: `min_stars` 2 (integer 1-4; holds back single-submitter records), `gene`
+    (default none; one gene), `acmg_only` false (true keeps ACMG-list genes),
+    `include_sensitive` false (holds back genes needing a second opt-in, counted only on
+    an unfiltered query), `limit` 10 (1-25) with `offset` 0.
+    Failures: `min_stars`, `limit` and `offset` are validated, never clamped: out of
+    range is an error naming it. A missing catalog is a not_found error with the build
+    command.
+    Rules: research-grade, not a diagnosis; a finding must be confirmed in a clinical
+    laboratory, with a genetic professional, before any decision. Never read a missing
+    finding as reassurance: read `cannot_see`. Ask before including sensitive genes. For
     a serious finding, offer genetic counselling."""
     return await asyncio.to_thread(_clinical_variants, min_stars, gene, acmg_only,
                                    include_sensitive, limit, offset)
