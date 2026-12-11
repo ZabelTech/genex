@@ -1,6 +1,13 @@
 # Plan: claim-level evidence, actionability, sensitivity, `highlights` and `actionable`
 
-Implements `specs/claim-evidence/spec.md` (cited "§n") under `decisions.md` D1-D20. Repo
+Implements `specs/claim-evidence/spec.md` (cited "§n") under `decisions.md` D1-D20. This
+file is a record of what was built, not a description of the code as it stands: every step
+and deviation below about the **medicine-advice filter** (D26/D32/D34/D41/D42/D43/D45/D46)
+was later undone by **D48 (owner)**, which removed the filter and its whole apparatus. The
+same is true of every step and deviation about the **`serious` hold-back on `highlights`**
+(D9/D21/D22/D33/D38): **D49 (owner)** removed that too, in a second pass after D48, so the
+deck now shows what its sources find and `sensitivity` is only a label. The classifier itself (`_sensitivity`, the gene, rsID and
+keyword lists, the measured exception list) survives untouched. Repo
 CLAUDE.md is the generic behavioural rulebook (surgical changes, tests encode intent, fail
 loud); it sets no build commands. Test runner is stdlib `unittest` (tests import
 `from test_tools ...`, so every run uses `-s tests`). Every command below uses the interpreter from Step 0 (`$PY`), never bare `python` (D19).

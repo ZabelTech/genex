@@ -14,7 +14,7 @@ and S3 `pharmacogenomics` tools already on `integration`.
 Make the grade of an insight rest on the claim itself wherever a source grades the claim
 (CPIC level, ClinVar review stars, replicated GWAS association, curated panel), say plainly
 on every insight which kind of grade it is, say whether anything can be done about it and
-how heavy it is, and make the default `discover()` call return a short, varied, light deck
+how heavy it is, and make the default `discover()` call return a short, varied deck
 (`highlights`) instead of one lens. Pharmacogenomics becomes a `discover` source. A new
 `actionable` lens lists only items with a source-backed action.
 
@@ -211,7 +211,7 @@ even though both `surprising` and `good_news` trigger lookups; section 6 step 8 
 position. Lookups are made for the SNPedia genotype
 insights that `_sensitivity` or the response needs: for single lenses, the returned page;
 for `highlights`, the up-to-25 SNPedia genotype items per source (sensitivity reads the
-GWAS trait, section 4.2 rule 4, before the serious filter and the page slice).
+GWAS trait, section 4.2 rule 4, before the page slice).
 
 ## 2. Schema changes (`mcp_server/schemas.py`)
 
@@ -380,8 +380,9 @@ gene only (no summary).
    - `anti-tumou?r necrosis factor`, `tumou?r necrosis factor` -- cytokine-level and
      anti-TNF-response traits (D21);
    - `(?:heat|sun) ?stroke`, `stroke (?:volume|index|work|rate|count)` -- **"stroke
-     volume" is a real cardiac GWAS trait** and was being hidden as a serious one, which is
-     the defect D33 names; heatstroke is not a cerebrovascular event either;
+     volume" is a real cardiac GWAS trait** and was being labelled a serious one (and, at
+     the time, hidden from the default deck), which is the defect D33 names; heatstroke is
+     not a cerebrovascular event either;
    - `bipolar (?:cell|neuron|interneuron)` -- retinal cell types, not the mood disorder;
    - `lethal dose`, `median lethal` -- toxicology wording (LD50), not a lethal condition;
    - `prion protein` -- the protein-level trait. Note that PRNP findings are still
@@ -409,9 +410,10 @@ gene only (no summary).
    **Carrier findings (D22).** A carrier finding for a severe recessive condition is
    `serious` through this rule, by the condition's own name: `CFTR: Cystic fibrosis
    carrier` and `HBB: Sickle cell trait carrier; 1 in 4 children affected if partner is a
-   carrier` both reached the default deck before D22 with no held-back note. Carrier
-   status is reproductive information with real consequences; it sits behind the same
-   hold-back as the condition, reachable by lens and counted.
+   carrier` both reached the default deck labelled `light` before D22. Carrier status is
+   reproductive information with real consequences; it is labelled `serious`, exactly as
+   the condition itself is. (D22 also put it behind the `highlights` hold-back, which D49
+   removed, so the label is all this rule now does.)
 
    A polygenic score whose title or trait matches is `serious`.
 5. **`health`** otherwise.
@@ -428,26 +430,26 @@ false positives (a protective "cancer" finding is `serious`, and a substring mat
 inherits that -- "cancer-free survival" is `serious` too), false negatives (no keyword
 or gene; "haemochromatosis" and "coronary artery disease" are not in the list), and a
 SNPedia insight whose attached GWAS statement names a keyword trait is `serious` even
-though the SNPedia sentence does not (conservative; the item is merely held back from
-`highlights`). The direction of every one of these is to hold back more, not less.
+though the SNPedia sentence does not. The direction of every one of these is to label
+more heavily, not less; since D49 removed the `highlights` hold-back, a
+misclassification changes how an item reads, never whether it is shown.
 
 **GWAS trait counts toward `serious` (D15).** The keyword rule (rule 4) covers the trait
 of every GWAS statement attached to the insight, exactly as it covers the title and the
 SNPedia summary. Only SNPedia genotype insights carry GWAS statements (section 9), so the
 trait reaches rule 4 only for them: a SNPedia pigmentation variant whose GWAS trait names
-a carcinoma is `serious`, held back from `highlights` and reported in the held-back count
-`k` (section 6 step 4). Because the trait text exists only once `data/gwas.db` is built,
+a carcinoma is `serious`. Because the trait text exists only once `data/gwas.db` is built,
 an insight's `sensitivity` can differ between a build without the mirror and a build with
 it (a SNPedia insight may move from `health` to `serious`). The `discover` docstring
 (one clause) and `specs/mcp.spec.md` section 8 state this (section 13).
 
 **Same rsID as a panel insight and as a SNPedia insight.** A panel (`fun`) insight can
 share its `id` with a SNPedia genotype insight (the single-SNP panel traits are keyed by
-rsID, e.g. `rs671`; section 4.1). The panel insight is `light` (rule 3) and stays in the
-deck; the SNPedia insight for the same rsID can be `serious` through its GWAS trait and is
-removed (section 6 step 4). Both are separate insights with separate evidence; nothing is
-merged. `k` does **not** count an id that is still shown in the deck by another insight
-(section 6 step 4), so the deck never says an item was held back while showing it.
+rsID, e.g. `rs671`; section 4.1). The panel insight is `light` (rule 3); the SNPedia
+insight for the same rsID can be `serious` through its GWAS trait. Both are separate
+insights with separate evidence; nothing is merged. The deck shows ONE of them: the
+round-robin takes an id once, and `fun` comes first in the source order, so the panel's
+`light` twin is the one on the page.
 
 ## 5. Pharmacogenomics as a `discover` source (D14)
 
@@ -578,217 +580,6 @@ independent of whether a phenotype contains `Decreas`. "About a medicine" is not
 `g.caveats` are copied verbatim and the shipped disclaimer says "Never start, stop or
 change a medicine on this basis".
 
-**The medicine-wording check covers every source, not only this template (D26).** D14 is
-about what the person reads, not about which template produced it. A SNPedia summary
-reading "Reduce warfarin dose; stop if bleeding" was printed verbatim, in the same
-response that said VKORC1 is not covered. The check therefore runs over every source,
-whatever the template.
-
-**Where it runs: BEFORE paging, inside each source (D34).** It used to run at the single
-point where `DiscoverOut` is built, which made `total_matches`, `next` and the page itself
-disagree with each other: the count included items the page could never show, paging
-`offset` by `limit` skipped past the gaps, and a page could come back short for no stated
-reason. Each source now filters its own candidate list before it takes `total` and slices:
-`_discover_genotype_lenses` (over candidate `title`/`summary`, so the filter sees the
-source text and not only the rendered insight), `_discover_fun`, `_discover_prs` (over
-`trait_reported` and `trait_efo`) and `_discover_pgx`. `_discover` itself no longer
-filters. In every source the filter runs AFTER the `min_evidence` cut and
-`withheld_below_evidence` is measured BEFORE it, so the two hold-backs keep separate
-counts: an item the filter removes has its own note and is not also reported as withheld
-below the evidence bar. One consequence of the new order: `base_rate` is dropped when the filter has
-removed the last polygenic item from a single-lens page, because a base rate with nothing
-to compare it against is a number with no referent.
-
-The pattern is NOT the forbidden-token regex above, which would empty the deck: "increased
-risk", "decreased function" and "increased clearance" are in most SNPedia summaries and
-are statements about biology, not instructions.
-
-**Three clauses, and a medicine list that is not hand-typed (D32).** The first version
-required a DOSE word, so the plainest and most dangerous form of prescribing advice passed
-straight through: "Avoid codeine", "Stop taking simvastatin", "Do not take clopidogrel;
-use an alternative antiplatelet" were all shown rather than withheld. An advice verb
-beside a medicine name is advice whether or not a dose is mentioned. The rule is now a
-match on ANY of:
-
-1. an advice VERB within four words of a DOSE word, in either order (the original rule);
-2. an advice VERB within four words of a MEDICINE NAME;
-3. a dose QUANTIFIER within two words of a DOSE word ("higher dose of warfarin needed",
-   "half the usual dose is recommended", "may require a higher dose" -- the verb is not
-   always adjacent to either).
-
-The verb, dose-word and quantifier lists are module constants (`_ADVICE_VERBS`,
-`_DOSE_WORDS`, `_DOSE_QUANTIFIERS`) and are **pinned by a test**, because three of the
-reviewer's four surviving mutations were edits to these lists that no test could see.
-
-The medicine names come from the **shipped CPIC bundle's own drug names** --
-`_medicine_names()` reads every `drugs[].drug` out of `pgx_panel.json` (44 distinct names
-in this bundle) and caches them; a bundle that cannot be read degrades to an empty set and
-is logged, it does not raise. Alongside them, `_MEDICINE_STEMS` is a list of INN
-morphemes (`statin`, `prazole`, `olol`, `codeine`, `azepam`, `floxacin`, ...), matched as
-a word suffix with a minimum word length of 6, because the bundle alone cannot catch a
-drug it does not cover: **codeine does not appear anywhere in `pgx_panel.json`**, and
-"Avoid codeine" is exactly D14's case. `terol` is deliberately NOT a stem (`cholesterol`
-ends in it, and "lower LDL cholesterol" is a lifestyle statement, not prescribing advice);
-`purine`, `pyrimidine` and `idine` are deliberately absent for the same reason (they are
-biochemistry words, and `thiopurine methyltransferase` is TPMT's own name).
-
-So "Reduce warfarin dose", "Avoid codeine", "Stop taking simvastatin" and "may require a
-higher dose" all match, while "increased risk of type 2 diabetes", "associated with
-increased drug clearance", "avoid alcohol", "stop smoking" and "lower LDL cholesterol" do
-not.
-
-**A fourth test, applied last: does the string INSTRUCT, or does it REPORT (D41)?** Run
-against the real `snpedia.db` on the deployment, the three clauses above withheld four
-candidates and two of them were plain risk statements a user should see:
-
-| rsID | source text | verdict |
-| --- | --- | --- |
-| `rs1057910` | "reduction in warfarin" | withhold — a dose change |
-| `rs2279343` | "Lower doses" | withhold — a dose instruction |
-| `rs4363657` | "increased myopathy risk for statin" | **show** — the SLCO1B1 statin-myopathy association |
-| `rs16969968` | "lower risk for cocaine" | **show** — a risk statement |
-
-A string that REPORTS — a risk, an association, a response, a level — and gives the reader
-no instruction is not advice, whatever medicine or quantifier it names.
-`_reports_rather_than_instructs(text)` vetoes a match when both hold:
-
-1. the text contains a reporting idiom (`_DESCRIPTIVE_RE`: `risk`/`risks`, `associat*`,
-   `response to`, `levels of`). These are the idioms D41 names and no others: inventing
-   more would be guessing at a vocabulary only the deployment can measure;
-2. the text contains no IMPERATIVE aimed at the reader (`_IMPERATIVE_RE`), so "Avoid
-   codeine; increased risk of respiratory depression" is still withheld.
-
-**The dose veto is withdrawn (D46, owner).** D41 had a third clause: a matched phrase
-containing a dose word withheld even in a sentence that reports, which was the
-deliberately conservative half the spec flagged for exactly this revisit. Naming a dose
-does not by itself make a sentence advice — "higher doses are associated with increased
-myopathy risk" is a fact about a published association — so the clause is gone and the
-matched phrase is no longer an argument to the function. **The four measured verdicts are
-unchanged, and that is proved rather than assumed** (`ReportVersusInstructionTests`):
-"reduction in warfarin" and "Lower doses" carry no reporting idiom at all, so clause 1
-refuses them before a dose is ever in question. Measured over the offline corpus, exactly
-five strings change verdict, all of them report-style sentences from `decisions.md` and
-the tests, and none from shipped data.
-
-**A measured consequence, recorded and NOT patched around (D46).** The withdrawal is not
-free. A sentence that both instructs and reports, and whose instruction does not open a
-clause in the bare verb form, is now shown where it used to be withheld:
-
-| sentence | pre-D46 | now |
-| --- | --- | --- |
-| "Patients at risk should take a lower dose" | withhold | **show** |
-| "The dose should be reduced in carriers at risk of toxicity" | withhold | **show** |
-| "Half the usual dose is recommended for patients at risk of bleeding" | withhold | **show** |
-| "Carriers need a lower warfarin dose; risk of bleeding" | withhold | **show** |
-| "This genotype requires a higher warfarin dose; levels of INR vary" | withhold | **show** |
-| "Consider a lower dose: risk of adverse response" | withhold | withhold (bare-form "Consider") |
-
-None of these is in the offline corpus and none is in shipped data, so only the real
-`snpedia.db` can say whether the vocabulary contains them; the deploy list carries the
-re-measurement. They are pinned as a **recorded limit** in a test that says so, in the way
-D44's genoset gap was, rather than fixed by inventing a rule the owner did not ask for: a
-replacement would have to tell "should take a lower dose" from "dose requirement is
-associated with this genotype", which is a judgement about the decision's scope.
-
-**How an imperative is recognised, and why it matters.** An English imperative is the BARE
-verb form at the start of a clause: "Reduce the dose", "Avoid codeine". "Increased",
-"reduction" and "lowering" are inflected and so are not imperatives — which is exactly how
-"increased myopathy risk for statin" is told apart from "Reduce warfarin dose". A stem
-match here would re-block the association D41 was raised for, so `_IMPERATIVE_VERBS` is a
-list of bare forms and is pinned by a test. A clause-opening verb whose object is a
-reporting word is not an instruction either (`lower risk for cocaine` opens with a bare
-form), which the pattern's negative lookahead handles.
-
-**`cocaine` is not a medicine (D41).** It reached the medicine list through the `-caine`
-morpheme. Measured over 80 recreational, dietary and biochemical substances, cocaine is the
-**only** non-prescription substance any stem reaches, and the other four `-caine` words the
-stem finds — lidocaine, benzocaine, procaine, bupivacaine — are prescription local
-anaesthetics worth keeping. So the stem stays and `_NOT_MEDICINES = {"cocaine"}` excludes
-it by name, from the stem words and from the bundle-derived names alike: "avoid cocaine"
-belongs with "avoid alcohol" and "stop smoking", which this filter deliberately passes.
-
-**This class of error cannot be found offline.** The risk-statement idiom lives in the real
-catalog vocabulary, not in a spec or a fixture, which is why it survived three rounds and
-an offline measurement over 4,750 strings. The filter must be re-measured against the real
-`snpedia.db` after every change to it; that check is on the deploy list.
-
-**One exemption, narrow and stated: the CPIC insight's own template.** `source == "cpic"`
-skips clauses 1-3 on `title`/`why`/`outcome`/`self_check`, because that template
-necessarily names drugs and a prescriber ("...voriconazole; B for doxepin; raise it with a
-prescriber...") and it is governed by D14's own machine check, the forbidden-token rule
-above, which is stricter about the words the template may contain. Its `caveats` ARE still
-scanned, because those are copied verbatim from the bundle and are not template text. This
-exemption was added after measuring that without it the pharmacogene card withheld itself.
-
-An insight that matches is **withheld, never reworded** (rewording a prescribing
-instruction to get around the rule is the same act), logged at WARNING with its id, source
-and the matched phrase, and counted in one note: `"{n} item(s) were withheld because the
-source text reads as advice about a medicine ({sources}); this server never relays a
-prescribing instruction, and never rewords one to get around that"`. The note does not
-repeat the offending text. Tests assert that the CPIC templates of this section and every
-string in the shipped `traits_panel.json` pass the check, so the rule cannot silently
-remove a curated trait or the pharmacogene insight it was written for.
-
-**A single lens also NAMES the sites it withheld (D42).** The count alone left a user
-unable to tell that a finding at a site they had asked about existed at all: the four
-withholdings measured on the deployment appeared only in the server log. Each source
-records the ids it dropped (`_LensResult.medicine_withheld_ids`), and the single-lens path
-adds one further note: `"the withheld item(s) are at {ids}; {pointer} reports the item and
-its source text itself, with no medicine-advice filter"`. The ids are distinct and sorted,
-and at most `_MEDICINE_WITHHELD_IDS_MAX` (10) are named before the rest are counted,
-because the note costs response budget like any other field.
-
-**And a single lens REACHES them through `next` (D43).** Naming the sites in prose only
-helps a reader; a client that follows `next` mechanically -- which is what `next` is for --
-never got there, because D40 pinned `next` empty on every lens. So when a lens withholds at
-least one item, `next` carries `_withheld_next(ids, lens)`: one call that reaches the first
-withheld item, in the same order the note names them. **D40's pin is amended to allow
-exactly that case and no other** -- a lens that withheld nothing still offers nothing, and a
-test asserts it on all five.
-
-The call has to suit the id, because a `next` entry is copied and run:
-
-| withheld id | call | why not `query_findings(rsid=...)` |
-| --- | --- | --- |
-| an rsID (`rs4363657`) | `query_findings(rsid='rs4363657')` | — |
-| a polygenic score (`PGS000018`) | `polygenic_scores(score_id='PGS000018')` | `_norm_rsid` reads the trailing digits and would silently query `rs18` |
-| a genoset (`gs1`) | `query_findings(genoset='gs1')` (D47) | `_norm_rsid('gs1')` is `rs1`, a different thing entirely |
-| a gene (`CYP2C19`, pgx) | none, and pgx is deck-only anyway | not a site |
-
-A wrong pointer is worse than no pointer here: both bad cases fail SILENTLY, returning a
-real response about something the caller did not ask about.
-
-**The genoset gap is closed (D47, owner).** D44 recorded it as a limit: `query_findings`
-had no parameter that named a genoset, so a lens withholding only a genoset left `next`
-empty and pointed at the bare whole-genome query. The parameter now exists (see
-`query_findings` in `specs/mcp.spec.md`), so every withheld id kind has a pointer or
-honestly has none, and D43 is complete. The route D45 refused is still refused: the
-parameter takes `gs` and digits and nothing else, so no value of it can be read by the
-permissive `_norm_rsid`. The ids `next` offers are taken in the note's order, which since
-D47 means the first id named unless it is a gene symbol.
-
-The note and `next` are rendered from **one** string, so a client that reads the prose and
-a client that follows `next` always land in the same place.
-
-The DECKS deliberately name no ids, in their notes or in `next`: `surprising` and
-`good_news` grade the same SNPedia candidates, so a note carrying ids would differ between
-the two sources and defeat `_deck_notes`'s de-duplication, printing the hold-back twice. A
-deck keeps its single aggregate note and points at the lens; the lens names the sites and
-points at the genotype. Withholding the advice is right; hiding the existence of the
-finding is not.
-
-Measured over every trait string reachable offline (4,750 distinct strings: the shipped
-`traits_panel.json`, `pgx_panel.json`, `acmg_sf.json`, `pgx.NOT_CALLABLE`, the rendered
-CPIC templates, the bundle's own `skipped`/`guideline_name`/`phenotypes` strings, the
-quoted strings in this spec, `decisions.md` and `research.md`, and six test fixture files),
-the filter matches 41 strings (re-measured after D46), every one of them instruction text
-from a spec, `decisions.md` or a test
-file and **none at all** from shipped data -- not `traits_panel.json`, not
-`pgx_panel.json`, not `acmg_sf.json`, not `pgx.NOT_CALLABLE` and not the rendered CPIC
-templates. The stem rule matches 41 distinct words across that corpus, every one a medicine
-or a drug-family morpheme (see the comment on `_MEDICINE_STEMS`), and `cocaine` is
-excluded by name.
-
 Tests: (a) the constant template strings of `title` and `why`, with the four placeholders
 replaced by the empty string, match none of the stems; (b) a rendered insight for a gene
 with phenotype `Decreased Function` (SLCO1B1 or ABCG2 fixture) passes the same check
@@ -838,8 +629,8 @@ Algorithm (`_discover_highlights`):
    no other source touches it. Sources run **sequentially** in that order (CLAUDE.md
    Rule 2); `_discover` already runs inside `asyncio.to_thread` as a blocking worker, so no
    further concurrency is added.
-   **Documented bound.** Each source is cut at its top 25 before step 4, so the deck, `k`
-   and `total_matches` are computed over at most 25 items per source, not over every
+   **Documented bound.** Each source is cut at its top 25 before step 5, so the deck and
+   `total_matches` are computed over at most 25 items per source, not over every
    eligible item. When any source's own `total_matches` exceeds 25, the deck adds one note
    (step 8) saying so; nothing is silently undercounted.
 3. A source that raises `GenoscopeError` (including `NotFound` for a catalog) is skipped
@@ -869,12 +660,14 @@ Algorithm (`_discover_highlights`):
    source: one `"fun source unavailable: {message}"` note, the lens's own "fun panel
    unavailable" note is dropped, and the empty-deck note is suppressed.
    Undetermined panel insights are removed here (section 4.1).
-4. Remove every insight with `sensitivity == "serious"` from every source list. `k` is the
-   number of **distinct ids** among the removed insights **that are not the id of any
-   insight in the full interleaved list of step 5** (an rsID that is serious in both
-   `surprising` and `good_news` counts once; an rsID whose `serious` SNPedia insight was
-   removed but whose `light` panel insight is in the deck counts zero, because that id is
-   shown). `k` is therefore computed after step 5.
+4. ~~Remove every insight with `sensitivity == "serious"` from every source list~~
+   **(withdrawn by D49.)** Nothing is removed on `sensitivity`: every
+   source list goes into step 5 as it is, whatever each item's label, and there is no
+   count `k`, no note about one and no `next` pointing at where the removed items could
+   be seen. The reasoning D9 recorded has been overtaken -- an assistant is steered by
+   the standing limits on what it may *say*, and `sensitivity` rides on every insight so
+   it can be read before the item is told. `_sensitivity` and its lists are unchanged
+   (section 4.2); the label is all they produce now.
 5. Round-robin in rounds: in each round, each source in the fixed order contributes one
    item, namely its next not-yet-taken item. If that item's id is already taken (first
    occurrence wins; same rsID in `surprising` and `good_news`), the source advances to its
@@ -910,18 +703,14 @@ Algorithm (`_discover_highlights`):
    assumed-homozygous-reference, homref_sensitive exclusions). `highlights` **keeps**
    degrade notes verbatim and **drops** shortfall notes, because those are computed
    against that source's `limit=25` list, not the deck's page. Replacing them, the deck adds
-   at most four notes of its own (held-back, truncation, withheld, empty-deck). Order: the
+   at most three notes of its own (truncation, withheld, empty-deck). Order: the
    population note; one note per unavailable source (source order); kept degrade notes
    (source order); the GWAS mirror note (section 1.3; once, even though `surprising` and
-   `good_news` both trigger lookups); the pharmacogene-gap note; the held-back note; the truncation note; the deck
+   `good_news` both trigger lookups); the pharmacogene-gap note; the truncation note; the deck
    withheld note; the empty-deck note. There is no page note (none exists in `_discover`).
-   - Held-back note, when `k > 0`: `"{k} serious item(s) held back from this deck;
-     discover(lens='risks') lists SNPedia risk findings and may not include all of
-     them"`; the response `next` is `["discover(lens='risks')"]` (D9); `next` is `[]` when
-     `k == 0`. The note makes no per-source claim: `risks` lists only SNPedia items with
-     repute Bad, so a held-back `surprising` item with repute Good or none, a held-back
-     `fun` item (rule 1 gene match) and a held-back polygenic or pharmacogene item are
-     not in it either; the note says only that it "may not include all of them".
+   The deck's `next` is always `[]` (D49 removed D9's held-back note, its count `k`
+   and the `discover(lens='risks')` pointer that went with them; nothing is dropped for
+   being `serious` any more, so there is nothing to point at).
    - Pharmacogene-gap note (D17), always, whenever `_discover_pgx` was evaluated in this
      call (`highlights` and `actionable`), including when it raised or produced no
      insight: `"{n} gene(s) with CPIC guidance are not called by this server at all
@@ -967,10 +756,9 @@ Algorithm (`_discover_highlights`):
      `'B'`, `B` gives `'C'`, `C` gives `'D'`). When `min_evidence` is already `'D'` nothing
      lies below it, `W` is 0 and no note is emitted.
    - Empty-deck note `"no candidates in any highlights source"`, only when `total_matches
-     == 0 and k == 0 and W == 0` and no source was unavailable (raised or `unavailable`
+     == 0 and W == 0` and no source was unavailable (raised or `unavailable`
      set), mirroring `_discover_genotype_lenses`. It does not fire for an out-of-range
-     `offset`, or when every candidate was held back as serious or withheld below
-     `min_evidence`.
+     `offset`, or when every candidate was withheld below `min_evidence`.
 9. Source lists are not shortened by the response cap beyond the normal `cap()`;
    everything added by this spec (`associations`, the two new fields, longer `basis`
    prefixes) is inside the measured size, and tests that exercise a full 25-item page
@@ -987,10 +775,11 @@ Sources: `pharmacogenomics` (all `discuss_with_clinician`) and `fun` (only the t
 items; within a band by grade (A first) and then the source's own order. The `fun`
 source is read unpaged (all panel entries, not one 25-item page). A source error, including the fun panel's `unavailable` result, becomes
 one `"{source} source unavailable: ..."` note, as in `highlights`; undetermined panel
-insights are excluded (section 4.1) and reported through the kept degrade note. Unlike `highlights`, `serious` items are **not** held back (D16: the caller asked for
+insights are excluded (section 4.1) and reported through the kept degrade note. `serious` items are **not** held back (D16: the caller asked for
 actionable items by name, and hiding an item meant for a conversation with a clinician
-defeats the lens; each carries its `sensitivity`; D9's hold-back is scoped to the default
-deck, and the fixed `clinical_variants()` pointer below stays). With
+defeats the lens; each carries its `sensitivity`; the fixed `clinical_variants()` pointer
+below stays). Since D49 removed D9's hold-back this lens is no longer the exception
+-- no lens drops an item on `sensitivity`. With
 shipped data this is currently hypothetical: no gene in `pgx_panel.json` is on the ACMG
 list or the fixed list and no PGx title contains a keyword, so no PGx item is `serious`
 today; the rule matters if the bundle or the lists change.
@@ -1043,8 +832,8 @@ their genome and you don't know what to look up. Returns a short, varied deck of
 insights (title, why, evidence grade, actionability, sensitivity, `next`
 drill-down calls). Examples: discover(); discover(lens='good_news');
 discover(lens='polygenic_extremes', min_evidence='C').
-`lens`: highlights (default; mixed light deck, serious items held back and
-counted), actionable (items with a source-backed action), surprising, good_news,
+`lens`: highlights (default; a mixed deck over all five sources, read each
+item's sensitivity), actionable (items with a source-backed action), surprising, good_news,
 risks, polygenic_extremes, fun (curated checkable traits such as lactose or
 earwax type; each has a self_check question). `min_evidence` (default 'B') keeps
 grade A-D at or above it. `population` is inferred when omitted. `limit` (default
@@ -1108,10 +897,12 @@ absent the field is `[]` and the note of section 1.3 is added.
 **Consequence of the three-statement limit, accepted (D31).** An rsID with more than
 three replicated traits keeps only the first three under that ordering, so a SERIOUS trait
 can go unattached -- and because the keyword rule of section 4.2 reads the attached
-statements, that insight can stay `health` and remain in the default deck where a fourth
-statement would have held it back. The limit stays as D15 set it: raising it costs
-response budget on every SNPedia insight for a rare case, and the hold-back does not
-depend on the statements alone (the title and the SNPedia summary are read too). The
+statements, that insight can stay labelled `health` where a fourth statement would have
+made it `serious`. The limit stays as D15 set it: raising it costs
+response budget on every SNPedia insight for a rare case, and the label does not
+depend on the statements alone (the title and the SNPedia summary are read too). Since
+D49 removed the hold-back, the consequence is a label that reads light, not an item
+that is hidden. The
 ordering is `publications` desc first, so the traits that are dropped are the least
 replicated ones.
 
@@ -1182,11 +973,12 @@ New: `tests/test_gwas_build.py`, additions to `tests/test_discover.py` (and a ne
 - Every insight from every lens has a `basis` prefix in the closed set of section 3
   and the two fields in their closed value sets (parametrized over lenses).
 - Default call equals `lens='highlights'`; default limit 8, others 5; explicit limit clamp.
-- Round-robin order with a stub per source; deduplication; `serious` left out and counted
-  in the note; paging slices the interleaved list (page 2 equals items 9 to 16 of a
+- Round-robin order with a stub per source; deduplication; a `serious` item is shown with
+  its label and changes no note and no `next`; paging slices the interleaved list (page 2
+  equals items 9 to 16 of a
   `limit=25` call); a raising source becomes a note and the others are shown;
   `_discover_prs` is called exactly once per call (patch counter); a source with more than
-  25 eligible items adds the truncation note and `total_matches`/`k` are over the top 25;
+  25 eligible items adds the truncation note and `total_matches` is over the top 25;
   an out-of-range `offset` gives an empty page, no extra note and no empty-deck note.
 - `discover` never opens `clinvar.db`: monkeypatch `config.connect_ro` to fail on
   `"clinvar"` and run every lens (D3); no `include_clinical` parameter in the tool
@@ -1194,14 +986,15 @@ New: `tests/test_gwas_build.py`, additions to `tests/test_discover.py` (and a ne
 - Missing genome (`connect_ro('genome')` raising `NotFound`): `highlights` and
   `actionable` each return the error, not an empty deck with source notes.
 - `highlights` notes: per-source withheld and "no candidates" notes are absent, degrade
-  notes present, one deck withheld note; `k` counts an rsID serious in two sources once, and counts zero for an rsID whose `serious` SNPedia insight was removed while a `light` panel insight with the same id is in the deck (test: fixture with `rs671` as a panel insight and as a SNPedia insight whose GWAS trait contains `carcinoma`: the SNPedia one is absent, the panel one is present, `k == 0`, no held-back note);
-  the held-back note has exactly the text of step 8 and makes no per-source claim (it
-  does not say which sources' items `risks` contains); a held-back `surprising` item with
-  repute Good and a held-back `fun` item are counted in `k` although `discover(lens='risks')`
-  does not list them (test asserts the note still reads correctly in that fixture); response
-  `next == ["discover(lens='risks')"]` iff `k > 0`; empty-deck note fires only when
-  `total_matches == 0 and k == 0 and W == 0` and no source unavailable (not when all
-  candidates were serious or withheld); classification is by `shortfall_notes`, tested with
+  notes present, one deck withheld note; no note mentions a held-back item and the
+  response `next` is always `[]` (D49 removed the hold-back, so a `serious` item is
+  on the page with its `sensitivity` instead of being counted in a note). An rsID that is
+  both a panel insight and a SNPedia insight appears once: the round-robin takes an id
+  once and `fun` is first in the source order (test: fixture with `rs671` as a panel
+  insight and as a SNPedia insight whose GWAS trait contains `carcinoma` -- the panel one
+  is present, no held-back note, `next == []`). Empty-deck note fires only when
+  `total_matches == 0 and W == 0` and no source unavailable (not when all
+  candidates were withheld below the bar); classification is by `shortfall_notes`, tested with
   a degrade note whose text resembles a shortfall note; the deck withheld note has the
   exact text of step 8 (`'C'` for `B`, no note at `D`); the GWAS note appears once, after
   the kept degrade notes; fun panel unusable (`_LensResult.unavailable` set) gives one
@@ -1213,8 +1006,8 @@ New: `tests/test_gwas_build.py`, additions to `tests/test_discover.py` (and a ne
 - Pharmacogene-gap note (D17): present exactly once in `highlights` and `actionable`
   (also when the pgx source raised or is empty), absent in other lenses, names no
   phenotype or recommendation, positioned as in section 6 step 8. A GWAS trait keyword
-  makes a SNPedia insight `serious` (held back, counted in `k`; D15); the same insight is
-  `health` with no mirror and `serious` with one.
+  makes a SNPedia insight `serious` (D15) without removing it from any lens; the same
+  insight is `health` with no mirror and `serious` with one.
 - `actionable` with `min_evidence='A'` and only B-grade items (B-grade PGx pairs,
   `alcohol_flush_adh1b`): empty list, withheld note naming `'B'`, no "no candidates" note;
   with nothing at all, the "no candidates" note appears; out-of-range `offset` emits neither.

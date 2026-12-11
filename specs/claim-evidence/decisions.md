@@ -342,3 +342,17 @@ escalations that change what the owner gets; the orchestrator settles them here.
   `pharmacogenomics` CPIC framing and its own never-advise text, and every standing limit
   in the instructions, the prompts and the skill. `query_findings(genoset=...)` stays --
   it is a useful way to address a rule by id, independent of why it was added.
+- **D49 (owner). The serious-condition hold-back is removed too.** D9's rule kept an
+  insight classified `serious` off the default deck, counted it, and pointed at a lens
+  where it could be seen. It is withdrawn for the reason D48 gives: the item was always
+  one call away, so the rule decided the *order* a person met their own genome in, not
+  what they could learn, and that ordering is a judgement about a particular person on a
+  particular day which a keyword list cannot make. **The `sensitivity` label stays**, and
+  with it the gene list, the APOE marker, the keyword list and its measured exceptions:
+  they are now classification rather than suppression, which is what makes an assistant
+  able to choose how to introduce a heavy finding. The decks no longer choose for it.
+  Nothing else changes: the clinical opt-in gates, the `min_stars` and `min_evidence`
+  defaults, the pharmacogenomics refusals and every standing limit in the model-facing
+  text stand. With both filters gone those limits are the whole of what stands between
+  published text and a reader, so they are held to a stricter standard than before, not
+  a looser one (see the skill-pinning follow-up).

@@ -532,7 +532,10 @@ class Insight(BaseModel):
     #     SNPedia, the PGS Catalog and the GWAS Catalog carry no action data at all, so a
     #     real lifestyle lever (say an HFE or MTHFR claim) also reads as "none" here.
     actionability: str
-    # How heavy the item is, so a caller can keep a light deck light (spec §4.2). One of
+    # How heavy the item is, as a LABEL a caller can sort, filter or phrase on (spec
+    # §4.2). No lens drops an item on it: D49 removed the `highlights` hold-back,
+    # so the default deck shows what its sources find and this field is how a caller
+    # tells a heavy item from a light one. One of
     # "light" (a curated panel or lineage item), "health" (the default), "serious" (an
     # ACMG SF or other high-stakes gene, rs429358, or a keyword in the title, the SNPedia
     # summary or an attached GWAS trait). Required.
@@ -547,9 +550,8 @@ class Insight(BaseModel):
     #     carrier" -- with a short exception list for "tumour/tumor necrosis factor";
     #   - a SNPedia insight whose attached GWAS statement names a keyword trait is
     #     `serious` even when the SNPedia sentence is not about that trait (a pigmentation
-    #     variant whose GWAS traits include a carcinoma). This is deliberate and
-    #     conservative: the item is only held back from the `highlights` deck, and the
-    #     count of held-back items is reported.
+    #     variant whose GWAS traits include a carcinoma), so a light finding can carry a
+    #     heavy label. Nothing is hidden by it; it only reads conservatively.
     # Because the GWAS trait text exists only once data/gwas.db is built, the same insight
     # can be `health` without the mirror and `serious` with it.
     sensitivity: str
@@ -584,10 +586,10 @@ class DiscoverOut(Capped):
     insights: list[Insight]
     base_rate: BaseRate | None = None
     notes: list[str] = []            # degradations and shortfall explanations (Rule 11)
-    # Follow-up calls for the response as a whole (not the per-insight `next`):
-    # lens 'highlights' points at discover(lens='risks') when serious items were held
-    # back; lens 'actionable' always points at clinical_variants(). Not the LIST_FIELD,
-    # so capping never sheds it.
+    # Follow-up calls for the response as a whole (not the per-insight `next`): only
+    # lens 'actionable' carries one, `clinical_variants()`, unconditionally (D3). Every
+    # other lens, 'highlights' included, leaves this empty. Not the LIST_FIELD, so
+    # capping never sheds it.
     next: list[str] = []
 
     def cap(self, budget: int, offset: int = 0):

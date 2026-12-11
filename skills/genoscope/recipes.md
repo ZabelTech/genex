@@ -16,11 +16,12 @@ For "what's interesting about my genome", "surprise me", or a first conversation
 2. `discover(lens='fun', limit=3)`. Open with something checkable and harmless; play it
    as a mini guessing game (see below) or simply tell two of them.
 3. `discover()`, the default `highlights` lens: a mixed deck of traits, rare genotypes,
-   pharmacogenes, good news and polygenic extremes, with every `serious` item held back
-   and counted in `notes`. Before telling each item, look at `direction` and the title.
-   Tell the rare, neutral or good ones with the five beats. If `notes` says serious
-   items were held back, mention that there are health-related findings and ask whether
-   they want them, rather than opening `discover(lens='risks')` unasked.
+   pharmacogenes, good news and polygenic extremes. It holds nothing back, so a
+   `serious` item can be on the page: read each insight's `sensitivity` before you tell
+   it. Look at `direction` and the title too. Tell the rare, neutral or good ones with
+   the five beats; for a `serious` one, say calmly that there are health-related
+   findings and ask whether they want them before going into it, rather than opening
+   with it.
 4. Offer the next steps in one line: good news, where they stand on polygenic scores,
    their ancestry story, deep ancestry, their pharmacogenes, or more traits. Let them
    choose.

@@ -1348,8 +1348,8 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
     # names): the caller asked for that one variant's findings in full, so it's the
     # uncapped escape hatch — never trimmed by the response-size cap, even when a
     # single finding's wikitext overflows the budget. A `genoset` query is the same kind
-    # of fetch over a genoset page, and D43's withheld pointer leads here, so the source
-    # text it promises must arrive whole rather than shed (D47).
+    # of fetch over a genoset page: a caller who names one rule asked for its source text,
+    # so it must arrive whole rather than shed (D47).
     if (rsid or genoset) and not _terms(keyword):
         out._cap_exempt = True
     return out
@@ -2949,14 +2949,15 @@ _SERIOUS_RSIDS = frozenset({"rs429358"})        # APOE e4 marker
 # catalogs name are compounds ("lung adenocarcinoma", "cholangiocarcinoma",
 # "glioblastoma", "multiple myeloma", "neuroblastoma", "osteosarcoma", "mesothelioma",
 # "malignant neoplasm"), and whole-word matching let every one of them through as `light`.
-# A deck built from real polygenic scores showed two cancers while holding back the third.
-# Substring matching also makes the old plural/possessive suffix machinery unnecessary and
-# fixes the documented "cancerous" false negative.
+# A deck built from real polygenic scores labelled two cancers `serious` and the third
+# `light`. Substring matching also makes the old plural/possessive suffix machinery
+# unnecessary and fixes the documented "cancerous" false negative.
 # D22 adds the severe recessive conditions a CARRIER finding names: `CFTR: Cystic fibrosis
 # carrier` and `HBB: Sickle cell trait carrier; 1 in 4 children affected if partner is a
-# carrier` both reached the default deck. Carrier status for a severe condition is
-# reproductive information with real consequences and belongs behind the same hold-back as
-# the condition itself.
+# carrier` both read as `light`. Carrier status for a severe condition is reproductive
+# information with real consequences and gets the same label as the condition itself.
+# (Both decisions were written when `highlights` dropped `serious` items; D49 removed
+# that, so what these keywords decide now is the LABEL, nothing else.)
 _SERIOUS_KEYWORDS = (
     # cancer, including every compound form measured in the catalogs
     "cancer", "carcinoma", "sarcoma", "tumor", "tumour", "lymphoma", "leukemia",
@@ -2981,9 +2982,10 @@ _SERIOUS_KEYWORDS = (
 # the text BEFORE matching, so "tumour necrosis factor levels" stays `health` while "lung
 # adenocarcinoma" becomes `serious`. Each entry is a REGEX, not a literal: the physiological
 # `stroke` measures are a family, and enumerating them one at a time is how the list goes
-# stale. Every exception here hides a real GWAS or SNPedia trait when it is missing (the
-# finding is shown as `serious` and so held out of the default deck), so the direction of
-# an error here is a lost light finding, not a leaked heavy one (D33).
+# stale. A missing exception mislabels a real GWAS or SNPedia trait as `serious`, so the
+# direction of an error here is a light finding told heavily, not a heavy one told lightly
+# (D33). It no longer hides anything: when D33 was written a `serious` label also kept the
+# finding out of the default deck, and D49 removed that.
 _SERIOUS_EXCEPTIONS = (
     # cytokine level and anti-TNF response traits, not cancer (D21)
     r"anti-tumou?r necrosis factor", r"tumou?r necrosis factor",
@@ -3002,214 +3004,6 @@ _SERIOUS_RE = re.compile("|".join(re.escape(k) for k in _SERIOUS_KEYWORDS),
 _SERIOUS_EXCEPTION_RE = re.compile("|".join(_SERIOUS_EXCEPTIONS), re.IGNORECASE)
 # ALS only as the uppercase word: case-insensitively it collides with ordinary words.
 _SERIOUS_ALS_RE = re.compile(r"\bALS\b")
-# D26/D32. Advice about a medicine in RENDERED text, from any source, whatever template
-# produced it. THREE independent clauses, because the first one alone let the plainest and
-# most dangerous form through: requiring a dose word near the verb meant "Avoid codeine"
-# and "Stop taking simvastatin" were shown verbatim.
-#
-#   1. an advice verb within four words of a DOSE word, either order
-#      ("Reduce warfarin dose", "the dose should be reduced");
-#   2. an advice verb within three words of a MEDICINE NAME, either order, whether or not
-#      a dose is mentioned ("Avoid codeine", "Stop taking simvastatin", "Reduce warfarin
-#      by half");
-#   3. a QUANTIFIED dose phrase on its own, whether or not it names a drug ("may require a
-#      higher dose", "Half the usual dose is recommended") — a dose word qualified by a
-#      quantity or a comparison is only ever said as an instruction.
-#
-# What the clauses must NOT catch is why none of them is just "an advice verb": "increased
-# risk", "decreased function", "increased drug clearance", "avoid alcohol" and "stop
-# smoking" are ordinary genetics and lifestyle wording, and withholding every one of them
-# would empty the deck and teach nobody anything. Each list below is pinned in a test
-# (D32), because an unpinned list is a list that drifts.
-_ADVICE_VERBS = ("reduc", "lower", "rais", "increas", "decreas", "adjust", "chang",
-                 "switch", "stop", "start", "discontinu", "avoid", "halv", "doubl",
-                 "titrat", "withhold", "omit", "tak", "us", "prescrib", "administer",
-                 "substitut", "replac", "requir", "need", "recommend", "consider",
-                 "begin", "cease", "limit", "restrict")
-_DOSE_WORDS = ("dose", "doses", "dosage", "dosing", "mg", "microgram", "micrograms",
-               "milligram", "milligrams", "prescription", "tablet", "tablets", "capsule",
-               "capsules", "infusion", "injection")
-# Clause 3's qualifiers: a dose word next to one of these is a prescribing instruction,
-# never a statement about biology.
-_DOSE_QUANTIFIERS = ("high", "low", "small", "larg", "great", "less", "lesser", "reduc",
-                     "increas", "standard", "usual", "normal", "initial", "starting",
-                     "maximum", "minimum", "half", "double", "alternative", "different",
-                     "full", "loading", "maintenance")
-# Clause 2's medicine names come from the shipped CPIC bundle itself (D32) — see
-# `_medicine_names` — so they cannot drift from the data. The bundle covers only the
-# eleven genes this server calls, so it does not know codeine, oxycodone or atenolol;
-# these INN stems cover the drug families it misses. They are MORPHEMES, not drug names:
-# every one of them is a World Health Organization International Nonproprietary Name stem
-# that is never an ordinary English word. `purine`, `pyrimidine` and `idine` are
-# deliberately ABSENT: they are biochemistry words, and including them would read
-# "thiopurine methyltransferase" (TPMT's own name, in the bundle's caveats) and "pyrimidine
-# metabolism" as drugs. `terol` (salbuterol, salmeterol) is absent for the same reason:
-# `cholesterol` ends in it, and hiding every cholesterol finding to catch an inhaler is
-# the wrong trade. Measured over every trait, panel, bundle, spec and fixture string
-# reachable offline (4,750 of them), plus 125 adversarial biochemistry words, these stems
-# match 41 words: the 28 bundle drug names that appear in the corpus, eight further genuine
-# medicines the bundle does not cover (atenolol, codeine, oxycodone, lidocaine,
-# benzocaine, procaine, bupivacaine, diazepam) and five bare morphemes quoted in the spec
-# and the tests (statin, prazole, coumarol, floxacin, azepam). Not one false positive.
-_MEDICINE_STEMS = ("statin", "prazole", "sartan", "pril", "olol", "mycin", "cillin",
-                   "cycline", "codone", "codeine", "morphine", "caine", "azepam",
-                   "zolam", "triptan", "gliptin", "glitazone", "coumarol", "coumarin",
-                   "platin", "rubicin", "taxel", "tinib", "ximab", "floxacin", "navir",
-                   "ciclovir", "citabine", "afil", "setron", "dipine",
-                   "solone", "onide", "profen", "oxib", "icam", "barbital", "phylline",
-                   "semide", "thiazide", "fibrate", "oxetine", "pramine", "traline",
-                   "talopram", "conazole", "parin")
-# D41. Words the stems match that are NOT medicines. Measured over 80 recreational,
-# dietary and biochemical substances: `cocaine` is the ONLY non-prescription substance any
-# stem reaches (through `caine`), and the four other `-caine` words it finds — lidocaine,
-# benzocaine, procaine, bupivacaine — are prescription local anaesthetics worth keeping.
-# So `caine` stays and cocaine is excluded by name. The filter exists to catch advice about
-# a MEDICINE: "avoid cocaine" is a statement about a recreational drug, of the same kind as
-# "avoid alcohol" and "stop smoking", which this filter deliberately passes.
-_NOT_MEDICINES = frozenset({"cocaine"})
-# A stem match shorter than this is not a drug name: `April` ends in the `pril` stem.
-# Six, not seven: over the 4,750 offline strings the two differ only by the bare class
-# nouns `statin` and `azepam`, which six catches and seven misses, and both are correct.
-_MEDICINE_MIN_LEN = 6
-_ADVICE_VERB = f"(?:{'|'.join(_ADVICE_VERBS)})\\w*"
-_DOSE_WORD = f"(?:{'|'.join(_DOSE_WORDS)})"
-_MEDICINE_STEM_RE = re.compile(r"\b[a-z]*(?:" + "|".join(_MEDICINE_STEMS) + r")\b",
-                               re.IGNORECASE)
-_MEDICINE_ADVICE_RE = re.compile(          # clauses 1 and 3
-    rf"\b{_ADVICE_VERB}(?:\W+\w+){{0,4}}\W+{_DOSE_WORD}\b"
-    rf"|\b{_DOSE_WORD}\b(?:\W+\w+){{0,4}}\W+{_ADVICE_VERB}"
-    rf"|\b(?:{'|'.join(_DOSE_QUANTIFIERS)})\w*(?:\W+\w+){{0,2}}\W+{_DOSE_WORD}\b",
-    re.IGNORECASE)
-# D41. Instruction versus description, measured against the REAL SNPedia vocabulary on
-# the deployment, where the three clauses above withheld four candidates and two of them
-# were plain risk statements a user should see:
-#
-#   rs1057910  "reduction in warfarin"               withhold — a dose change
-#   rs2279343  "Lower doses"                         withhold — a dose instruction
-#   rs4363657  "increased myopathy risk for statin"  SHOW — the SLCO1B1 association, one
-#                                                    of the most useful pgx facts there is
-#   rs16969968 "lower risk for cocaine"              SHOW — a risk statement
-#
-# A string that REPORTS — a risk, an association, a response, a level — and gives the
-# reader no instruction is not advice, whatever medicine or quantifier it names. The
-# offline corpus could not show this: the risk-statement idiom lives in the real catalog
-# vocabulary, not in a spec or a fixture, which is why it survived three rounds.
-#
-# The reporting idioms are the ones D41 names, and no more: inventing further ones here
-# would be guessing at a vocabulary that only the deployment can measure.
-_DESCRIPTIVE_RE = re.compile(r"\b(?:risks?|associat\w*|response to|levels? of)\b",
-                             re.IGNORECASE)
-# An instruction aimed at the reader overrides the reporting idiom ("Avoid codeine;
-# increased risk of respiratory depression" is still advice). One form counts: a
-# clause-opening IMPERATIVE — the bare verb form, which is what an English imperative is.
-# "Increased", "reduction" and "lowering" are inflected and so are not imperatives, which
-# is exactly how "increased myopathy risk" is told apart from "Reduce the dose". The
-# negative lookahead keeps "lower risk for cocaine" out: a verb whose object is a
-# reporting word is not an instruction either.
-#
-# D46 (owner) WITHDREW the second form, a dose word inside the matched phrase. Naming a
-# dose does not by itself make a sentence advice: "higher doses are associated with
-# increased myopathy risk" is a fact about a published association, and withholding it was
-# the conservative half D41 flagged for exactly this revisit. The withdrawal changes none
-# of the four measured verdicts (they are re-asserted in a test): "reduction in warfarin"
-# and "Lower doses" carry no reporting idiom at all, so the first clause of
-# `_reports_rather_than_instructs` already withholds them. What it DOES cost is measured
-# and recorded rather than patched around: an instruction that also reports and does not
-# open a clause in the bare verb form ("Patients at risk should take a lower dose") is now
-# shown. That limit is pinned by name in a test and tabled in the spec; the owner decides
-# whether the real catalog words anything that way.
-_IMPERATIVE_VERBS = ("avoid", "stop", "start", "take", "use", "reduce", "lower", "raise",
-                     "increase", "decrease", "halve", "double", "switch", "discontinue",
-                     "withhold", "omit", "adjust", "change", "titrate", "substitute",
-                     "replace", "limit", "restrict", "begin", "cease", "consider",
-                     "prescribe", "administer")
-_IMPERATIVE_RE = re.compile(
-    r"(?:^|[.;:!?])\W*(?:do\s+not\s+|don'?t\s+|never\s+|always\s+)?"
-    rf"(?:{'|'.join(_IMPERATIVE_VERBS)})\b"
-    r"(?!\W+(?:risks?|associat\w*|response|levels?)\b)", re.IGNORECASE)
-_MEDICINE_NAMES_CACHE = None    # frozenset of lowercase names; tests reset to None
-
-
-def _medicine_names() -> frozenset:
-    """D32. The medicine names clause 2 looks for, READ FROM THE SHIPPED CPIC BUNDLE's own
-    gene-drug pairs (`drugs[].drug`), never hand-typed: a hand-typed list drifts from the
-    data it claims to describe, and this one is checked by a test that derives it the same
-    way. 44 names in the bundle as shipped.
-
-    A bundle that cannot be read degrades to the empty set and is logged: clause 2 then
-    rests on `_MEDICINE_STEMS` alone and clauses 1 and 3 are unaffected, so the filter
-    gets weaker rather than failing the call. It must never raise — it runs on the way out
-    of every `discover`."""
-    global _MEDICINE_NAMES_CACHE
-    if _MEDICINE_NAMES_CACHE is not None:
-        return _MEDICINE_NAMES_CACHE
-    names: set = set()
-    try:
-        from . import pgx               # function-local: pgx imports .tools
-        for gd in pgx.load_bundle().genes.values():
-            for pair in gd.drugs:
-                drug = (pair.get("drug") or "").strip().lower()
-                if len(drug) > 2 and drug not in _NOT_MEDICINES:
-                    names.add(drug)
-    except Exception:                   # noqa: BLE001 — a filter must never fail a call
-        _log.exception("CPIC drug names unavailable; medicine filter uses stems only")
-    _MEDICINE_NAMES_CACHE = frozenset(names)
-    return _MEDICINE_NAMES_CACHE
-
-
-def _medicine_words(text) -> list:
-    """Every word of `text` that names a medicine: a bundle drug name, or a word of at
-    least `_MEDICINE_MIN_LEN` characters ending in an INN stem."""
-    low = text.lower()
-    found = [w for w in _medicine_names() if re.search(rf"\b{re.escape(w)}\b", low)]
-    found += [m.group(0) for m in _MEDICINE_STEM_RE.finditer(text)
-              if len(m.group(0)) >= _MEDICINE_MIN_LEN]
-    return sorted({w.lower() for w in found} - _NOT_MEDICINES)   # D41
-
-
-def _medicine_advice_text(*texts):
-    """The matched phrase when ANY of `texts` reads as advice about a medicine, else None.
-    The single entry point for both the candidate filter (before paging) and the insight
-    filter, so the two cannot diverge about the same item."""
-    for text in texts:
-        phrase = _medicine_advice_phrase(text)
-        if phrase:
-            return phrase
-    return None
-
-
-def _reports_rather_than_instructs(text) -> bool:
-    """D41. True when `text` REPORTS a risk, an association, a response or a level and
-    gives the reader no instruction, so the match is a description and not advice. See the
-    comment on `_DESCRIPTIVE_RE` for the four measured cases this exists for.
-
-    D46 (owner): naming a dose is no longer a veto, so a report that names one is shown.
-    The matched phrase was the only thing the withdrawn clause read, so it is no longer an
-    argument: the verdict now depends on the whole string and nothing else."""
-    if not _DESCRIPTIVE_RE.search(text):
-        return False                # nothing marks this as a report
-    return not _IMPERATIVE_RE.search(text)
-
-
-def _medicine_advice_phrase(text):
-    """The matched phrase when `text` reads as advice about a medicine, else None. Clause 2
-    is built per call because the medicine list is read from the bundle at run time; the
-    reporting test (D41/D46) is applied last, once some clause has matched."""
-    if not text:
-        return None
-    m = _MEDICINE_ADVICE_RE.search(text)          # clauses 1 and 3
-    if m is None:
-        names = _medicine_words(text)             # clause 2
-        if not names:
-            return None
-        alt = "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))
-        m = re.search(rf"\b{_ADVICE_VERB}(?:\W+\w+){{0,3}}\W+(?:{alt})\b"
-                      rf"|\b(?:{alt})\b(?:\W+\w+){{0,3}}\W+{_ADVICE_VERB}",
-                      text, re.IGNORECASE)
-        if m is None:
-            return None
-    phrase = m.group(0)
-    return None if _reports_rather_than_instructs(text) else phrase
 
 
 _ACMG_GENES_CACHE = None        # ((path, mtime), frozenset of symbols); tests reset to None
@@ -3770,11 +3564,6 @@ class _LensResult:
     # The GWAS mirror note (spec §1.3), kept OUT of `notes` so `highlights` can emit it
     # once even though two of its sources look the mirror up.
     gwas_note: str | None = None
-    # D42: the ids whose text read as medicine advice, so the SINGLE-LENS path can name
-    # them. The decks do not name them: `surprising` and `good_news` read the same
-    # candidates, so a note carrying ids would differ between the two sources and defeat
-    # `_deck_notes`'s de-duplication, printing the hold-back twice.
-    medicine_withheld_ids: list = field(default_factory=list)
     # D30: the IDS withheld below `min_evidence`, not just how many. `surprising` and
     # `good_news` grade the SAME SNPedia candidates, so summing the per-source counts
     # reported one rsID twice; the deck counts distinct ids instead. `None` means the
@@ -3861,12 +3650,6 @@ def _discover_genotype_lenses(lens, min_evidence, pop, has_pf, limit, offset):
     withheld = len(cands) - len(kept)
     kept_ids = {id(c) for c in kept}
     withheld_ids = [c.id for c in cands if id(c) not in kept_ids]
-    # D34: the medicine check runs HERE, before clumping, ordering and paging, so a
-    # withheld item neither shortens the page nor is counted in `total_matches`. It is
-    # deliberately after the min_evidence filter: an item below the bar is already out,
-    # and counting it twice would make the two notes disagree.
-    med_ids: list = []                                   # D42
-    kept = _withhold_medicine_candidates(kept, notes, "snpedia", med_ids)
     # One lead per clump (the lens's best, not the highest magnitude); genosets unclumped.
     geno = [c for c in kept if c.kind == "genotype"]
     _assign_clumps([c.finding for c in geno], blocks)
@@ -3912,8 +3695,7 @@ def _discover_genotype_lenses(lens, min_evidence, pop, has_pf, limit, offset):
             }[lens]
             _shortfall(notes, shortfall, f"no candidates for lens '{lens}': {reason}")
     return _LensResult(insights, total, withheld, notes, withheld_ids=withheld_ids,
-                       shortfall_notes=shortfall, medicine_withheld_ids=med_ids,
-                       gwas_note=gwas_note)
+                       shortfall_notes=shortfall, gwas_note=gwas_note)
 
 
 def _discover_prs(pop, min_evidence, limit, offset) -> _PrsResult:
@@ -3948,25 +3730,6 @@ def _discover_prs(pop, min_evidence, limit, offset) -> _PrsResult:
     withheld = [(f, k) for f, k in tails if _GRADE_ORDER[grade[f.score_id]] > bar]
     eligible.sort(key=lambda fk: (-abs(fk[0].percentile - 50),
                                   _GRADE_ORDER[grade[fk[0].score_id]], fk[0].score_id))
-    # D34: before `total` and before the slice. A polygenic insight renders its trait
-    # name and a percentile sentence, so only the trait text can carry advice.
-    med_ids: list = []                                           # D42
-    dropped_adv = [fk for fk in eligible
-                   if _medicine_advice_text(fk[0].trait_reported, fk[0].trait_efo)]
-    if dropped_adv:
-        for f, _k in dropped_adv:
-            _log.warning("withheld score %s: trait text reads as medicine advice",
-                         f.score_id)
-        eligible = [fk for fk in eligible if fk not in dropped_adv]
-        notes.append(_medicine_withhold_note(len(dropped_adv), {"pgs_catalog"}))
-        med_ids += [f.score_id for f, _k in dropped_adv]         # D42
-        if not eligible:
-            # D40. `base_rate` describes the evaluated set and survives an empty page in
-            # general (a tightened bar keeps it: see `test_afr_on_eur_only_panel_...`).
-            # This case is different: the filter has removed the very traits the base rate
-            # would be read against, and the response must not carry a lifetime risk for
-            # traits it has decided not to name.
-            base = None
     total = len(eligible)
     insights = []
     for f, k in eligible[offset:offset + limit]:
@@ -4032,8 +3795,7 @@ def _discover_prs(pop, min_evidence, limit, offset) -> _PrsResult:
             notes.append(n)
     return _PrsResult(insights, total, len(withheld), notes,
                       withheld_ids=[f.score_id for f, _ in withheld],
-                      shortfall_notes=shortfall, medicine_withheld_ids=med_ids,
-                      base_rate=base)
+                      shortfall_notes=shortfall, base_rate=base)
 
 
 # ─── pharmacogenomics as a discover source (claim-evidence spec §5; D14, D17) ─
@@ -4286,17 +4048,11 @@ def _discover_pgx(min_evidence) -> _LensResult:
     bar = _GRADE_ORDER[min_evidence]
     kept = sorted((i for i in cands if _GRADE_ORDER[i.evidence.grade] <= bar),
                   key=lambda i: (_GRADE_ORDER[i.evidence.grade], i.id))
-    # `withheld_below_evidence` is measured HERE, before the medicine filter, so the two
-    # reasons stay separate: an item the filter removes has its own note, and counting it
-    # under the evidence bar as well would make the two notes disagree about the same card
-    # (the same ordering as `_discover_genotype_lenses`).
     below_bar = [i.id for i in cands if _GRADE_ORDER[i.evidence.grade] > bar]
-    med_ids: list = []                                   # D42
-    kept = _withhold_medicine_advice(kept, notes, med_ids)  # D34, before the deck pages
     # total_matches is the count AFTER the min_evidence filter, as every other source
     # reports it (`total = len(ordered)` / `len(eligible)` / `len(ranked)`).
     return _LensResult(kept, len(kept), len(below_bar), notes,
-                       withheld_ids=below_bar, medicine_withheld_ids=med_ids)
+                       withheld_ids=below_bar)
 
 
 # ─── fun lens: curated traits panel (fun-traits spec) ────────────────────────
@@ -5281,11 +5037,6 @@ def _discover_fun(pop, gate_pop, min_evidence, limit, offset, only_ids=None,
     for m, e in evals:
         ranked.append(_model_insight(m, e, pop, in_corpus, retracted))
     ranked.sort(key=lambda x: x[0])
-    # D34: before `total` and before the slice.
-    med_ids: list = []                                   # D42
-    kept_ins = _withhold_medicine_advice([i for _, i, _ in ranked], notes, med_ids)
-    kept_set = {id(i) for i in kept_ins}
-    ranked = [r for r in ranked if id(r[1]) in kept_set]
     total = len(ranked)
     insights = [i for _, i, _ in ranked[offset:offset + limit]]
     n_assumed = sum(1 for _, _, assumed in ranked if assumed)
@@ -5302,7 +5053,7 @@ def _discover_fun(pop, gate_pop, min_evidence, limit, offset, only_ids=None,
         _shortfall(notes, shortfall,
                    "no candidates for lens 'fun': the panel has no valid entries")
     return _LensResult(insights, total, withheld, notes, shortfall_notes=shortfall,
-                       withheld_ids=withheld_ids, medicine_withheld_ids=med_ids)
+                       withheld_ids=withheld_ids)
 
 
 # ─── lens 'highlights' (the default) and lens 'actionable' (spec §6, §7) ─────
@@ -5314,7 +5065,6 @@ _HIGHLIGHTS_LIMIT = 8       # D8; every other lens keeps 5
 _LENS_LIMIT = 5
 _LOWER_GRADE = {"A": "B", "B": "C", "C": "D"}
 _ACTIONABLE_VALUES = ("discuss_with_clinician", "lifestyle")
-_RISKS_NEXT = "discover(lens='risks')"
 _CLINICAL_NEXT = "clinical_variants()"
 
 
@@ -5450,24 +5200,20 @@ def _round_robin(lists):
 
 
 def _discover_highlights(min_evidence, population, limit, offset) -> _DeckResult:
-    """The default lens (D13): a short, varied, LIGHT deck. Items whose `sensitivity` is
-    `serious` are held back and counted, so nothing about a heavy condition arrives
-    unasked, and the count plus a `next` say where to ask for them (D9)."""
+    """The default lens (D13): a short, varied deck, round-robin over the five sources.
+
+    D49 (owner) REMOVES the `serious` hold-back that D9 added.
+    The deck shows what its sources find, whatever each item's `sensitivity`; nothing is
+    dropped for being heavy, so there is no held-back count, no note about one and no
+    `next` pointing at where to see them.
+    `sensitivity` is still computed and reported on every insight (it is a label a caller
+    can sort or filter on, and it tells an assistant how to introduce an item), and the
+    `min_evidence` grade floor is unchanged."""
     pop, src, pop_notes, has_pf, gate_pop = _deck_prelude(population)
     results, unavailable = _deck_sources(_HIGHLIGHT_SOURCES, min_evidence, pop, has_pf,
                                          gate_pop)
-    held: set = set()
-    for r in results.values():
-        keep = []
-        for i in r.insights:
-            (held.add(i.id) if i.sensitivity == "serious" else keep.append(i))
-        r.insights = keep
     interleaved = _round_robin([results[n].insights for n in _HIGHLIGHT_SOURCES
                                 if n in results])
-    # `k` counts an id only when NO insight still in the deck carries it: a `serious`
-    # SNPedia insight for rs671 removed while the `light` panel twin is shown counts
-    # zero, so the deck never says an item was held back while showing it.
-    k = len(held - {i.id for i in interleaved})
     total = len(interleaved)
     page = interleaved[offset:offset + limit]
     w = _deck_withheld(results)
@@ -5482,10 +5228,6 @@ def _discover_highlights(min_evidence, population, limit, offset) -> _DeckResult
     if gwas:                      # once, though two sources look the mirror up
         notes.append(gwas)
     notes.append(_pgx_gap_note())  # D17, always: the gap is named, never a result
-    if k:
-        notes.append(f"{k} serious item(s) held back from this deck; "
-                     "discover(lens='risks') lists SNPedia risk findings and may not "
-                     "include all of them")
     truncated = [n for n in _HIGHLIGHT_SOURCES
                  if n in results and results[n].total_matches > _DECK_SOURCE_LIMIT]
     if truncated:
@@ -5493,13 +5235,12 @@ def _discover_highlights(min_evidence, population, limit, offset) -> _DeckResult
                      f"items; the deck covers the top {_DECK_SOURCE_LIMIT} of each source")
     if w:
         notes.append(_deck_withheld_note(w, min_evidence))
-    if total == 0 and k == 0 and w == 0 and not unavailable:
+    if total == 0 and w == 0 and not unavailable:
         notes.append("no candidates in any highlights source")
     prs = results.get("polygenic_extremes")
     base = (prs.base_rate if prs is not None
             and any(i.kind == "polygenic_score" for i in page) else None)
-    return _DeckResult(page, total, w, notes, [_RISKS_NEXT] if k else [], pop, src,
-                       base_rate=base)
+    return _DeckResult(page, total, w, notes, [], pop, src, base_rate=base)
 
 
 def _discover_actionable(min_evidence, population, limit, offset) -> _DeckResult:
@@ -5538,138 +5279,6 @@ def _discover_actionable(min_evidence, population, limit, offset) -> _DeckResult
     return _DeckResult(page, total, w, notes, [_CLINICAL_NEXT], pop, src)
 
 
-def _medicine_advice(ins) -> str | None:
-    """D26. The matched phrase when a RENDERED insight reads as advice about a medicine,
-    whatever produced it, else None. D14 is about what the person reads, not about which
-    template wrote it: a SNPedia summary saying "Reduce warfarin dose; stop if bleeding"
-    is medicine advice however faithfully it was copied, and it was being printed verbatim
-    in the same response that said VKORC1 is not covered.
-
-    Three clauses, in `_medicine_advice_phrase`: a verb near a dose word, a verb near a
-    MEDICINE NAME (D32 — the dose word was required before, so "Avoid codeine" and "Stop
-    taking simvastatin" passed), and a quantified dose phrase on its own. The CPIC template
-    check (`_PGX_FORBIDDEN_RE`) cannot be reused on free text, because "increased risk" and
-    "decreased function" are ordinary genetics wording that appears in most SNPedia
-    summaries; running it over every string would withhold almost the whole deck and teach
-    nobody anything."""
-    if ins.source == "cpic":
-        # The one exemption, and it is narrow (D32). The CPIC insight's `title`, `why` and
-        # `basis` come from the fixed templates of spec section 5, whose wording is
-        # governed by D14's own machine check (`_PGX_FORBIDDEN_RE` over the template text
-        # with the substituted values removed) — a stricter rule than this heuristic, and
-        # one that is tested. Those templates necessarily name drugs ("CPIC has prescribing
-        # guidance at A for clopidogrel") and necessarily name a prescriber ("raise it with
-        # a prescriber or pharmacist"), which is exactly what D14 asks them to do, so
-        # clause 2 fires on them and would delete the one insight the decision designed.
-        # Its CAVEATS are still scanned: they are copied verbatim from the bundle and are
-        # not template-checked, so they are free text like any other source's.
-        return _medicine_advice_text(*(ins.caveats or []))
-    return _medicine_advice_text(ins.title, ins.why, ins.outcome, ins.self_check,
-                                 *(ins.caveats or []))
-
-
-def _medicine_withhold_note(n, sources) -> str:
-    """D26. One note for the whole response: the count and the sources, never the phrase —
-    repeating a prescribing instruction to explain that it was withheld defeats the
-    point."""
-    return (f"{n} item(s) were withheld because the source text reads as "
-            f"advice about a medicine ({', '.join(sorted(sources))}); this server never "
-            "relays a prescribing instruction, and never rewords one to get around that")
-
-
-_MEDICINE_WITHHELD_IDS_MAX = 10     # the note names at most this many, then counts
-
-
-def _withheld_next(ids, lens) -> list[str]:
-    """D43. The call that REACHES the first withheld item, for `next`, so a client that
-    follows `next` mechanically gets there without reading the note's prose (D42).
-
-    The call has to suit the id, because `next` entries are copied and run: a polygenic
-    score is reached through `polygenic_scores`, and `query_findings(rsid=...)` would be
-    worse than nothing for one -- `_norm_rsid` reads the trailing digits of a score id and
-    would silently query an unrelated rsID. A genoset is reached through
-    `query_findings(genoset=...)`, the parameter D47 added for exactly this: `rsid='gs1'`
-    would have answered about rs1. A gene (the pharmacogenomics source) is not a site and
-    still yields no entry. Ids are taken in the note's order, so `next` names the note's
-    first site -- the first one with a route, which since D47 is the first one named
-    unless it is a gene."""
-    distinct = sorted(set(ids))
-    if not distinct:
-        return []
-    if lens == "polygenic_extremes":
-        return [f"polygenic_scores(score_id={distinct[0]!r})"]
-    for i in distinct:
-        if _FUN_RSID.fullmatch(i):
-            return [f"query_findings(rsid={i!r})"]
-        if _norm_genoset(i):                                         # D47
-            return [f"query_findings(genoset={i!r})"]
-    return []
-
-
-def _medicine_withheld_ids_note(ids, pointer=None) -> str:
-    """D42. Name the sites whose text was withheld, so a caller can ask about the finding
-    itself. The four withholdings measured on the deployment appeared only in the server
-    log, so a user could not tell that a finding at a site they had asked about existed at
-    all. Withholding the advice is right; hiding the existence of the finding is not, and
-    the tool this note names applies no filter of this kind.
-
-    D43: `pointer` is the same string `next` carries, so the prose and `next` can never
-    name different calls. With no pointer (a withheld pharmacogene, whose id is a gene
-    symbol and not a site) the note names the whole-genome query, which does reach it."""
-    # DISTINCT: two lenses can withhold the same candidate, and an id listed twice reads
-    # as two findings at two sites.
-    distinct = sorted(set(ids))
-    shown = distinct[:_MEDICINE_WITHHELD_IDS_MAX]
-    more = len(distinct) - len(shown)
-    return (f"the withheld item(s) are at {', '.join(shown)}"
-            + (f" and {more} more" if more > 0 else "")
-            + f"; {pointer or 'query_findings()'} reports the item and its source text "
-              "itself, with no medicine-advice filter")
-
-
-def _withhold_medicine_advice(insights, notes, ids=None) -> list:
-    """Drop the insights whose own rendered text reads as medicine advice and say so
-    (D26: withheld with a note, never silently reworded)."""
-    keep, dropped = [], []
-    for ins in insights:
-        phrase = _medicine_advice(ins)
-        if phrase is None:
-            keep.append(ins)
-        else:
-            dropped.append(ins)
-            _log.warning("withheld insight %s (%s): source text reads as medicine "
-                         "advice (%r)", ins.id, ins.source, phrase)
-    if dropped:
-        notes.append(_medicine_withhold_note(len(dropped),
-                                             {i.source for i in dropped}))
-        if ids is not None:
-            ids += [i.id for i in dropped]          # D42
-    return keep
-
-
-def _withhold_medicine_candidates(cands, notes, source, ids=None) -> list:
-    """D34. The same check over CANDIDATES, run before the lens orders and pages them, so
-    a withheld item neither shortens the page nor is counted in `total_matches`. Running it
-    after the slice left a 7-item page for `limit=8` while the response still said 8
-    matched. The strings scanned are the ones the candidate will render into `title` and
-    `why`, so this cannot disagree with `_medicine_advice` about the same item."""
-    keep, dropped = [], []
-    for c in cands:
-        phrase = _medicine_advice_text(getattr(c, "title", None),
-                                       getattr(c, "summary", None))
-        if phrase is None:
-            keep.append(c)
-        else:
-            dropped.append(c)
-            _log.warning("withheld candidate %s (%s): source text reads as medicine "
-                         "advice (%r)", getattr(c, "id", "?"), source, phrase)
-    if dropped:
-        notes.append(_medicine_withhold_note(len(dropped), {source}))
-        if ids is not None:
-            ids += [getattr(c, "id", "?") for c in dropped]      # D42
-    return keep
-
-
 def _discover(lens, min_evidence, population, limit, offset) -> DiscoverOut:
     """Blocking worker for `discover`; arguments are already validated/normalised."""
     if lens in ("highlights", "actionable"):
@@ -5688,9 +5297,6 @@ def _discover(lens, min_evidence, population, limit, offset) -> DiscoverOut:
                 f"lens {lens!r} cannot be built from it",
                 suggestion="rebuild or restore the catalog, or try "
                            "discover(lens='fun')") from e
-        # D34: the medicine check has already run inside every source, BEFORE each one
-        # ordered and paged its own list, so the deck's interleaved page cannot contain
-        # an unfiltered item and re-running it here would only shorten the page again.
         notes = list(d.notes)
         insights = d.insights
         base = d.base_rate if any(i.kind == "polygenic_score" for i in insights) else None
@@ -5717,19 +5323,14 @@ def _discover(lens, min_evidence, population, limit, offset) -> DiscoverOut:
             f"a data file this lens reads is unreadable ({type(e).__name__}); "
             f"lens {lens!r} cannot be built from it",
             suggestion="rebuild or restore the catalog, or try another lens") from e
-    lens_notes, nxt = list(r.notes), []
-    if r.medicine_withheld_ids:         # D42: single lenses name the sites, decks do not
-        nxt = _withheld_next(r.medicine_withheld_ids, lens)          # D43
-        lens_notes.append(_medicine_withheld_ids_note(
-            r.medicine_withheld_ids, nxt[0] if nxt else None))
+    lens_notes = list(r.notes)
     if r.gwas_note:                     # single lenses: after the lens's own notes
         lens_notes.append(r.gwas_note)
     all_notes = notes + lens_notes
-    insights = r.insights           # D34: filtered inside the lens, before it paged
     return DiscoverOut(
         total_matches=r.total_matches, lens=lens, population=pop, population_source=src,
         min_evidence=min_evidence, withheld_below_evidence=r.withheld_below_evidence,
-        insights=insights, base_rate=base, notes=all_notes, next=nxt)
+        insights=r.insights, base_rate=base, notes=all_notes, next=[])
 
 
 @mcp.tool()
@@ -5742,8 +5343,8 @@ async def discover(lens: str = "highlights", min_evidence: str = "B",
     (title, why, evidence grade, actionability, sensitivity, `next` drill-down calls).
     1-4s by lens. Examples: discover(); discover(lens='good_news');
     discover(lens='polygenic_extremes', min_evidence='C').
-    `lens` (default 'highlights'): highlights (mixed light deck, serious items held
-    back and counted in `notes`), actionable (items with a source-backed action),
+    `lens` (default 'highlights'): highlights (a mixed deck over all five sources;
+    read each item's `sensitivity`), actionable (items with a source-backed action),
     surprising, good_news, risks, polygenic_extremes, fun (curated checkable traits
     such as lactose or earwax type; each has a self_check question). `min_evidence`
     (default 'B') keeps grade A-D at or above it. `population` (EUR/EAS/AFR/SAS/AMR) is

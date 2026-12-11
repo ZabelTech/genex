@@ -59,7 +59,7 @@ def resolve_next(s):
 
 # ─── 1. the pure rules: actionability and sensitivity ────────────────────────
 class SensitivityTests(unittest.TestCase):
-    """`sensitivity` decides what the default deck is allowed to show unasked, so each
+    """`sensitivity` is the label that tells a caller how heavy a finding is, so each
     rule and the ORDER of the rules is pinned separately."""
 
     def test_acmg_gene_is_serious(self):
@@ -156,8 +156,9 @@ class SensitivityTests(unittest.TestCase):
 
     def test_the_keyword_and_exception_lists_are_pinned(self):
         """D21 asks for both lists to be pinned so neither can drift silently: adding a
-        keyword changes what the default deck hides, and removing an exception changes
-        what it hides wrongly. Both numbers and both contents are asserted."""
+        keyword makes more findings read `serious`, and removing an exception makes a
+        light trait read `serious` wrongly. Both numbers and both contents are
+        asserted."""
         self.assertEqual(len(set(tools._SERIOUS_KEYWORDS)),
                          len(tools._SERIOUS_KEYWORDS) - 1)   # "Huntington" twice
         self.assertEqual(sorted(set(tools._SERIOUS_KEYWORDS)), sorted({
@@ -188,8 +189,8 @@ class SensitivityTests(unittest.TestCase):
 
     def test_a_carrier_finding_for_a_severe_recessive_condition_is_serious(self):
         """D22, with the two titles the reviewer found in the default deck at slots 5
-        and 2 with no held-back note. Carrier status for a severe condition is
-        reproductive information with real consequences."""
+        and 2 labelled `light`. Carrier status for a severe condition is reproductive
+        information with real consequences, so it gets the condition's own label."""
         for title in ("CFTR: Cystic fibrosis carrier",
                       "HBB: Sickle cell trait carrier; 1 in 4 children affected if "
                       "partner is a carrier",
@@ -927,12 +928,13 @@ class DeckNoteTests(unittest.TestCase):
     def test_the_empty_deck_note_fires_only_when_nothing_at_all_happened(self):
         with stub_sources():
             self.assertIn("no candidates in any highlights source", self.deck().notes)
-        cases = {"all serious": stub_result([stub_insight("a", sensitivity="serious")]),
-                 "all withheld": stub_result([], withheld=2)}
-        for why, src in cases.items():
-            with stub_sources(surprising=src):
-                out = self.deck()
-            self.assertNotIn("no candidates in any highlights source", out.notes, why)
+        # A source that found something below the bar is not an empty deck: it has
+        # candidates, so "no candidates in any highlights source" would be false.
+        # (A `serious` source used to reach this state too; since the hold-back went it
+        # cannot — those items are on the page, so `total_matches` is non-zero.)
+        with stub_sources(surprising=stub_result([], withheld=2)):
+            out = self.deck()
+        self.assertNotIn("no candidates in any highlights source", out.notes)
 
     def test_an_out_of_range_offset_gives_an_empty_page_and_no_extra_note(self):
         """Paging past the end is not a shortfall: saying "no candidates" there would be
@@ -954,7 +956,11 @@ class DeckNoteTests(unittest.TestCase):
 
     def test_note_order_follows_step_eight(self):
         """The order is the reading order of the answer: what is missing, then what was
-        held back, then how to see more."""
+        cut, then how to see more. A reader who takes the notes in order must meet the
+        causes before the consequences, so the order is pinned rather than incidental.
+        Since D49 removed the `serious` hold-back the deck adds three notes of its
+        own, not four, and `sensitivity` no longer changes the list at all -- which is
+        why the source below is `serious` and the hold-back note is asserted ABSENT."""
         src = stub_result([stub_insight(f"a{i}", sensitivity="serious")
                            for i in range(26)], total=99, withheld=2,
                           notes=["a degrade note"], gwas_note=tools._gwas_absent_note())
@@ -966,10 +972,10 @@ class DeckNoteTests(unittest.TestCase):
         idx = [out.notes.index(n) for n in order]
         self.assertEqual(idx, sorted(idx), out.notes)
         rest = out.notes[idx[-1] + 1:]
-        self.assertEqual(len(rest), 3, rest)
-        self.assertTrue(rest[0].startswith("26 serious item(s) held back"), rest)
-        self.assertIn("more than 25 eligible items", rest[1])
-        self.assertIn("were withheld", rest[2])
+        self.assertEqual(len(rest), 2, rest)
+        self.assertIn("more than 25 eligible items", rest[0])
+        self.assertIn("were withheld", rest[1])
+        self.assertFalse([n for n in out.notes if "held back" in n], out.notes)
 
     def test_the_gwas_note_appears_once_though_two_sources_look_it_up(self):
         note = tools._gwas_absent_note()
@@ -994,8 +1000,11 @@ class DeckNoteTests(unittest.TestCase):
                             r"Metabolizer|Function|dose|your|you")
 
 
-class HeldBackTests(unittest.TestCase):
-    """D9. The default deck is what arrives unasked, so a heavy finding must not."""
+class SeriousItemsAreShownTests(unittest.TestCase):
+    """D49 withdrew D9's hold-back. The default deck shows what its sources find,
+    so a `serious` item arrives on the page carrying `sensitivity='serious'`, and no
+    response anywhere counts, notes or points at a held-back item. `sensitivity` is a
+    label for the caller to read, not a filter the server applies."""
 
     @classmethod
     def setUpClass(cls):
@@ -1012,40 +1021,40 @@ class HeldBackTests(unittest.TestCase):
         self.assertIsInstance(out, DiscoverOut, out)
         return out
 
-    def test_serious_items_are_left_out_counted_and_pointed_at(self):
+    def test_serious_items_are_shown_with_their_sensitivity(self):
+        """The withdrawn rule, inverted: these three used to come back as one insight
+        and a note counting the other two. All three are now on the page, each labelled,
+        and `total_matches` counts all three."""
         out = self.deck(surprising=stub_result(
             [stub_insight("a", sensitivity="serious"),
              stub_insight("b", sensitivity="serious"), stub_insight("c")]))
-        self.assertEqual([i.id for i in out.insights], ["c"])
-        self.assertEqual(out.total_matches, 1)
-        self.assertIn("2 serious item(s) held back from this deck; "
-                      "discover(lens='risks') lists SNPedia risk findings and may not "
-                      "include all of them", out.notes)
-        self.assertEqual(out.next, ["discover(lens='risks')"])
+        self.assertEqual([i.id for i in out.insights], ["a", "b", "c"])
+        self.assertEqual([i.sensitivity for i in out.insights],
+                         ["serious", "serious", "health"])
+        self.assertEqual(out.total_matches, 3)
 
-    def test_the_note_makes_no_per_source_claim(self):
-        """`risks` is a SNPedia lens, so it cannot list a held-back `fun` item or a
-        held-back `surprising` item whose repute is Good. The note is hedged for exactly
-        that reason; a note promising "risks shows them" would be false here."""
+    def test_no_note_and_no_pointer_mention_a_held_back_item(self):
+        """What a response may no longer contain. Asserted on a deck whose EVERY item is
+        `serious` across two different sources -- the state that produced the count, the
+        note and the `discover(lens='risks')` pointer -- so a reintroduced hold-back
+        fails here rather than passing on a fixture that never triggers it."""
         out = self.deck(
             fun=stub_result([stub_insight("t1", "curated_panel", sensitivity="serious")]),
             surprising=stub_result([stub_insight("g1", sensitivity="serious")]))
-        note = next(n for n in out.notes if "serious item(s) held back" in n)
-        self.assertTrue(note.startswith("2 serious item(s) held back from this deck;"))
-        self.assertIn("may not include all of them", note)
-        self.assertEqual(out.insights, [])
-        self.assertEqual(out.next, ["discover(lens='risks')"])
-
-    def test_next_is_empty_when_nothing_was_held_back(self):
-        out = self.deck(surprising=stub_result([stub_insight("c")]))
+        self.assertEqual(sorted(i.id for i in out.insights), ["g1", "t1"])
+        self.assertFalse([n for n in out.notes if "held back" in n], out.notes)
+        self.assertFalse([n for n in out.notes if "serious" in n], out.notes)
         self.assertEqual(out.next, [])
-        self.assertFalse([n for n in out.notes if "held back" in n])
 
-    def test_an_id_serious_in_two_sources_is_counted_once(self):
-        out = self.deck(
-            surprising=stub_result([stub_insight("dup", sensitivity="serious")]),
-            good_news=stub_result([stub_insight("dup", sensitivity="serious")]))
-        self.assertIn("1 serious item(s) held back", out.notes[-1])
+    def test_next_is_always_empty_on_the_default_deck(self):
+        """`highlights` had exactly one page-level `next` entry and it existed to reach
+        the held-back items; with nothing held back the deck offers nothing."""
+        for sources in ({"surprising": stub_result([stub_insight("c")])},
+                        {"surprising": stub_result(
+                            [stub_insight("c", sensitivity="serious")])},
+                        {}):
+            out = self.deck(**sources)
+            self.assertEqual(out.next, [], sources)
 
 
 _RS671 = ("12", 112241766, "G", "A", "0/1")
@@ -1069,8 +1078,10 @@ def twin_fixture():
 
 
 class TwinIdTests(unittest.TestCase):
-    """`k` must never say an item was held back while the deck is showing it: the same
-    rsID can be a `light` curated trait and a `serious` SNPedia finding."""
+    """The same rsID can be a `light` curated trait AND a `serious` SNPedia finding. The
+    deck shows it once -- the round-robin takes an id once and `fun` leads the source
+    order -- and with the hold-back gone that choice is made by source order alone, not
+    by dropping the heavier twin."""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -1080,7 +1091,7 @@ class TwinIdTests(unittest.TestCase):
         with twin_fixture():
             return build_world(os.path.join(self.tmp, name), **kw)
 
-    def test_the_panel_twin_is_shown_and_counts_zero(self):
+    def test_the_panel_twin_is_the_one_on_the_page_and_appears_once(self):
         with use(self.world("a", gwas=[_RS671_CARCINOMA])):
             out = run(discover(limit=25))
         twin = [i for i in out.insights if i.id == "rs671"]
@@ -1089,17 +1100,22 @@ class TwinIdTests(unittest.TestCase):
         self.assertFalse([n for n in out.notes if "held back" in n], out.notes)
         self.assertEqual(out.next, [])
 
-    def test_without_the_panel_twin_the_same_item_is_held_back_and_counted(self):
-        """The control for the test above: the SNPedia rs671 insight IS serious here, so
-        the zero count above is the twin rule and not a missing serious item."""
+    def test_without_the_panel_twin_the_serious_snpedia_item_is_shown(self):
+        """The control for the test above, and the proof that the `light` label on the
+        page is the twin rule and not a hidden serious item: drop `fun` from the deck
+        sources and the SNPedia rs671 insight -- `serious` through its carcinoma GWAS
+        trait -- is on the page, labelled, with no note and no pointer. Before D49 this
+        returned no rs671 at all and a held-back note."""
         with use(self.world("b", gwas=[_RS671_CARCINOMA])):
             with mock.patch.object(tools, "_ACTIONABLE_SOURCES", ("pharmacogenomics",)), \
                     mock.patch.object(tools, "_HIGHLIGHT_SOURCES",
                                       ("surprising", "good_news")):
                 out = run(discover(limit=25))
-        self.assertNotIn("rs671", [i.id for i in out.insights])
-        self.assertTrue([n for n in out.notes if "serious item(s) held back" in n])
-        self.assertEqual(out.next, ["discover(lens='risks')"])
+        shown = [i for i in out.insights if i.id == "rs671"]
+        self.assertEqual([(i.source, i.sensitivity) for i in shown],
+                         [("snpedia", "serious")], [i.id for i in out.insights])
+        self.assertFalse([n for n in out.notes if "held back" in n], out.notes)
+        self.assertEqual(out.next, [])
 
 
 class DeckPagingTests(unittest.TestCase):

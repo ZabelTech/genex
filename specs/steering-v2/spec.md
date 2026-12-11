@@ -433,8 +433,10 @@ silently.
 
 Bring the skill to the finished surface. Required changes:
 - Front-matter `description`: list all 11 tools; keep the trigger sentence.
-- Section 1: `discover` default `highlights` (mixed deck, serious items held back and
-  counted), limit 8 for highlights else 5, max 25; add `actionable`; keep the other lenses.
+- Section 1: `discover` default `highlights` (a mixed deck over all five sources, holding
+  nothing back; read each insight's `sensitivity` — D49 removed the `serious` hold-back
+  this line originally described), limit 8 for highlights else 5,
+  max 25; add `actionable`; keep the other lenses.
 - New short sections, each pointing to the limits instead of restating them at length:
   *Cost order* (cheap tools first), *The two gates* (clinical, sensitive genes; ask first),
   *Paging and the 50,000-character cap* (`truncated`, `truncation` offset,
@@ -458,7 +460,11 @@ Bring the skill to the finished surface. Required changes:
   appears in `SKILL.md` must be identical to the source fragment (section 6 test 10).
   A limit the skill paraphrases instead of quoting is not allowed to reuse the pinned
   wording partly; it either quotes the fragment exactly or points to the server
-  instructions.
+  instructions. **(Tightened after D49: the "or points to the server instructions"
+  branch is gone. With both filters removed the standing limits are the whole of what
+  stands between published source text and a reader, and `SKILL.md` is the surface a
+  client may load INSTEAD of the instructions, so its limits section must QUOTE every
+  fragment. The branch made deleting a limit from the skill a green change.)**
 - `recipes.md`: replace "`discover()` (lens `surprising`)" (~l.17; where the recipe wants
   rare genotypes keep `discover(lens='surprising')` explicitly, otherwise name the default
   `highlights`), rewrite the "Good news" recipe (~l.68-69, "Add 'judging by the kind of
@@ -592,10 +598,13 @@ Each test states in its docstring the failure it prevents (existing convention).
    sentence that passed only by that accident is reworded (section 2, correction 2), so there
    is no allow-list. The text "current clinical guidelines" and "drug-dosing guidance" do
    not occur. This is what fails on the old "Web search" clause.
-10. **Skill limits do not drift:** for each fragment in test 4 (and the three
-    `evidence.basis` prefixes), `SKILL.md` (normalised, case-insensitive) must contain
-    either that exact fragment, or the pointer phrase "server instructions" in the same
-    section as the topic (the implementer pins which header). It may not carry a
+10. **Skill limits do not drift:** for each fragment in test 4, plus "no dosing",
+    `SKILL.md`'s limits section (normalised, case-insensitive; the implementer pins which
+    header) must contain that exact fragment. **Tightened after D49**: the original rule
+    accepted the pointer phrase "server instructions" instead, which made deleting a
+    limit from the skill a green change, because the section carries that phrase anyway.
+    The three `evidence.basis` prefixes stay a whole-file check: they are vocabulary, not
+    limits, and `score-level:` is written in the grade table. It may not carry a
     reworded copy: the test also fails if `SKILL.md` contains "judging by the kind of
     studies" in a `_sentences` sentence that does not mention `paper-type proxy`, which is the
     one paraphrase this stream already knows is false. The same paraphrase check runs over
