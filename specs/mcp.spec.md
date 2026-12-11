@@ -358,16 +358,13 @@ The order of work the server's own `INSTRUCTIONS` asks for follows from that col
 
 | Lens | What it returns | Default limit | Grade kind | Held back |
 |---|---|---|---|---|
-| `highlights` (**default**) | a mixed light deck, round-robin over `fun`, `surprising`, `pharmacogenomics`, `good_news`, `polygenic_extremes` | 8 | mixed: read each insight's own `basis` prefix | every `serious` item; the distinct ids are counted in `notes`, and `next` offers `discover(lens='risks')` |
-| `actionable` | only items with a source-backed action: pharmacogenes, plus the three `_LIFESTYLE_PANEL_IDS` entries | 5 | `claim-level:` | no `serious` hold-back (D16: a caller asking for actionable items by name has asked for exactly these); items below `min_evidence` are still withheld and counted. `next` offers `clinical_variants()` unconditionally, without asking `clinvar.db` anything (D3) |
+| `highlights` (**default**) | a mixed deck, round-robin over `fun`, `surprising`, `pharmacogenomics`, `good_news`, `polygenic_extremes` | 8 | mixed: read each insight's own `basis` prefix | nothing on `sensitivity` (D49 removed D9's `serious` hold-back): items below `min_evidence` only, counted in `withheld_below_evidence`. `next` is always `[]` |
+| `actionable` | only items with a source-backed action: pharmacogenes, plus the three `_LIFESTYLE_PANEL_IDS` entries | 5 | `claim-level:` | nothing on `sensitivity` (D16, and since D49 no lens does); items below `min_evidence` are still withheld and counted. `next` offers `clinical_variants()` unconditionally, without asking `clinvar.db` anything (D3) |
 | `surprising` | genotypes rare in the person's ancestry | 5 | `paper-type proxy:` | — |
 | `good_news` | SNPedia genotypes and genosets rated Good, magnitude ≥ 1 | 5 | `paper-type proxy:` | — |
 | `risks` | SNPedia genotypes and genosets rated Bad | 5 | `paper-type proxy:` | — |
 | `polygenic_extremes` | scores in the tails, collapsed per trait, with `base_rate` | 5 | `score-level:` (B–D) | below `min_evidence`, counted in `withheld_below_evidence` |
 | `fun` | the curated panel: 16 single-SNP traits and 5 multi-site models, each with `outcome`, `self_check`, `category` | 5 | `claim-level:` | — |
-
-Every lens also withholds any item whose source text would read as advice about a
-medicine, and states the count in a note (D14/D26/D32).
 
 **The grade table.** A–D wording first, then what the grade rests on. The three kinds
 are keyed by the `evidence.basis` prefix (`tools.py` ~l.2839-2842), **not by lens**: a
@@ -500,8 +497,8 @@ Implementation notes:
 
     **`genoset='gs123'`** is a **by-id fetch** of that one rule: the snpedia and pmid legs
     are skipped (they are about carried genotypes at a site, which this query is not
-    asking for), and it is **cap-exempt** like a bare `rsid` fetch, because D43's withheld
-    pointer leads here and the source text it promises must arrive whole. The parameter is
+    asking for), and it is **cap-exempt** like a bare `rsid` fetch, because a caller who
+    names one rule asked for its source text and it must arrive whole. The parameter is
     **strict where `_norm_rsid` is permissive**, which is the whole reason it exists:
     `_norm_rsid('gs1')` is `rs1`, so a genoset routed through `rsid=` would return a
     confident answer about an unrelated variant (D45). So the value must be `gs` and
@@ -584,8 +581,9 @@ Implementation notes:
   Catalog score metadata). Every `Insight` also carries two required fields.
   **`actionability`** ∈ `none` | `lifestyle` | `discuss_with_clinician`: `none` means
   *this server reads no source that defines an action*, not that nothing can be done.
-  **`sensitivity`** ∈ `light` | `health` | `serious` drives what the default deck shows
-  unasked; it is a KEYWORD GUESS over the title, summary and GWAS traits plus two gene
+  **`sensitivity`** ∈ `light` | `health` | `serious` says how heavy the item is, as a
+  LABEL only (D49) — no lens drops an item on it, so it is what a caller sorts, filters or
+  phrases on; it is a KEYWORD GUESS over the title, summary and GWAS traits plus two gene
   lists (ACMG SF v3.3 and a fixed list), so it misclassifies in three ways: false
   positives (a light item whose title happens to contain "cancer"), false negatives (a
   serious item whose wording avoids every keyword — "haemochromatosis" and "coronary
@@ -601,12 +599,10 @@ Implementation notes:
   that never changes its grade, `basis` or `why`, and says nothing about which allele the
   person carries. Two new lenses: **`highlights`** (the default) round-robins at most 25
   items each from `fun`, `surprising`, `pharmacogenomics`, `good_news` and
-  `polygenic_extremes`, holds back every `serious` item, counts the distinct ids held
-  back that are not otherwise in the deck, and offers `discover(lens='risks')`;
+  `polygenic_extremes` and holds nothing back on `sensitivity`;
   **`actionable`** keeps only items with a source-backed action (pharmacogenes, and the
   three lifestyle panel entries `lactase_persistence`, `alcohol_flush_aldh2`,
-  `alcohol_flush_adh1b`), does NOT hold back `serious` items, and always offers
-  `clinical_variants()`. The **pharmacogenomics source** (`cpic`, `kind='pharmacogene'`)
+  `alcohol_flush_adh1b`) and always offers `clinical_variants()`. The **pharmacogenomics source** (`cpic`, `kind='pharmacogene'`)
   emits one insight per gene with a determined, non-normal, non-`Indeterminate` phenotype
   that has a CPIC level A or B pair, and never advises changing a medicine. **VKORC1 and
   CYP4F2 give no insight**: the shipped `pgx_panel.json` has no CPIC phenotype map for
@@ -614,29 +610,22 @@ Implementation notes:
   variant, and VKORC1/warfarin is a level A pair), so the phenotype is always null; both
   decks name that gap in a note and point at `pharmacogenomics(gene=...)`. `discover`
   never opens `clinvar.db` under any lens or parameter (D3), and has no
-  `include_clinical` parameter. **No source's text may read as advice about a medicine**
-  (D14/D26/D32): an advice verb beside a dose word OR beside a medicine name, or a dose
-  quantifier beside a dose word, withholds the item -- it is never reworded -- and the
-  count is stated in a note. **A string that REPORTS rather than instructs is not advice**
-  (D41): one that names a risk, an association, a response or a level and gives the reader
-  no imperative is shown, however many medicines it names, so the SLCO1B1 statin-myopathy
-  association reaches the page; a clause-opening imperative still withholds. **Naming a
-  dose is no longer a veto** (D46): "higher doses are associated with increased myopathy
-  risk" is a published association and is shown, while "reduction in warfarin" and "Lower
-  doses", which report nothing, are still withheld. A **single lens also names the rsIDs it
-  withheld** (D42) and **carries the call that
-  reaches the first of them in `next`** (D43) -- `query_findings(rsid=...)`, which applies
-  no such filter, `polygenic_scores(score_id=...)` for a withheld score, since
-  `query_findings` would silently read a score id's trailing digits as a different rsID,
-  or `query_findings(genoset=...)` for a withheld genoset (D47, which closed D44's gap);
-  only a gene symbol still has no pointer.
-  That is the only page-level `next` entry a lens may carry (D40, as amended). The decks
-  give the count only, with no ids in their notes or `next`, because their two SNPedia
-  lenses share candidates. Medicine names come from the shipped CPIC bundle's own drug
-  names plus a list of INN stems (`codeine` is in no bundle). The check runs inside each
-  source BEFORE it counts and pages (D34), so `total_matches` and the page agree; when it
-  removes the last polygenic item from a `polygenic_extremes` page, `base_rate` goes with
-  it (a tightened `min_evidence` does not drop it -- that case keeps the base rate).
+  `include_clinical` parameter. **No lens withholds a source's text for reading as advice
+  about a medicine** (D48, owner): `discover` reports published source text as what it is,
+  and the same sentence reads the same through `query_findings`, which never filtered it.
+  What protects the person is the standing limit on what the assistant may *say* — never
+  suggest starting, stopping or changing a medicine without a clinician or pharmacist —
+  which is steering text and is pinned by tests in two places. The two
+  `clinical_variants` opt-in gates and the `pharmacogenomics` CPIC framing are separate
+  and unaffected.
+  **The `serious` hold-back on `highlights` is also gone** (D49, owner): the
+  default deck shows what its sources find, whatever each item's `sensitivity`, so no
+  response carries a held-back count, a held-back note or a `discover(lens='risks')`
+  pointer. `sensitivity` stays on every insight as a label. The `min_evidence` grade
+  floor, the two clinical gates, `show_withheld_condition_names` and `min_stars` are
+  untouched by this; so is every standing limit in the model-facing text, which is now
+  the only thing shaping how a heavy finding is told. Only lens `actionable` carries a
+  page-level `next` entry; `highlights` and the five single lenses leave it empty (D40).
 
 - **genome_summary** — returns **`GenomeSummaryOut`** (no parameters): stored-row counts and
   kinds (`total` is rows, not carried variants; SNV/indel, het/hom, `hom_ref_rows`, Ti/Tv,

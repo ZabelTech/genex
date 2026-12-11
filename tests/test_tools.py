@@ -570,7 +570,7 @@ class ToolTests(unittest.TestCase):
         # claim-evidence D30: EVERY symbol is kept, joined with `/`. Keeping only the
         # first hid a serious gene listed second (dbSNP writes
         # `LOC100996442:100996442|BRCA1:672`), so `discover`'s sensitivity gene rule
-        # never saw the symbol that decides whether a finding is held back.
+        # never saw the symbol that decides how heavily a finding is labelled.
         self.assertEqual(b.gene_symbol("TAB2:23118|FOO:9"), "TAB2/FOO")
         self.assertEqual(b.gene_symbol("LOC100996442:100996442|BRCA1:672"),
                          "LOC100996442/BRCA1")

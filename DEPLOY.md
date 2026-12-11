@@ -48,31 +48,19 @@ files already, so they need no build.
 **Checks only real data can make.** Each of these found a defect during this
 release, which is why they are listed rather than assumed.
 
-1. **Re-measure the medicine filter against the real `snpedia.db`**, after any
-   change to it. Expected: `rs1057910` ("reduction in warfarin") and
-   `rs2279343` ("Lower doses") withheld; `rs4363657` ("increased myopathy risk
-   for statin") and `rs16969968` ("lower risk for cocaine") **shown** — all four
-   still hold after D46 withdrew the dose veto. The reporting-idiom list holds
-   only four idioms, so a fifth in the real vocabulary would over-block again,
-   and D46's cost (an instruction that also reports is now shown) can only be
-   measured here; both are detailed in the release notes below.
-2. **Follow the withheld pointer once**, for each id kind a real run produces: a
-   withholding lens should offer `query_findings(rsid='rs1057910')`, and for a
-   withheld genoset `query_findings(genoset='gs...')` (D47); run it and check the
-   finding comes back.
-3. **The serious-condition keyword check against the real `gwas.db`** — 143
+1. **The serious-condition keyword check against the real `gwas.db`** — 143
    matches over the 4,750 strings available offline, all correct there.
-4. **`clinical_variants` grades against the real ClinVar**, including that a
+2. **`clinical_variants` grades against the real ClinVar**, including that a
    condition naming a gated gene is withheld while its finding is kept.
-5. **A clinician's eye on the CYP3A5 line.** Its comparator is the modal allele
+3. **A clinician's eye on the CYP3A5 line.** Its comparator is the modal allele
    paired with itself, not the population-typical phenotype; it is the one gene
    whose behaviour the fix changed.
-6. **`lineage()`'s four sections** (verified once on the real genome: maternal
+4. **`lineage()`'s four sections** (verified once on the real genome: maternal
    H2a1c, paternal I-DF29, 5 of 13 archaic items carried, finer ancestry
    reporting itself not installed; 1.6 s warm).
-7. **The documented examples** in the docstrings, `skills/genoscope/SKILL.md`
+5. **The documented examples** in the docstrings, `skills/genoscope/SKILL.md`
    and `recipes.md`, run against the deployment.
-8. **The callable-track scan time** for finer ancestry on a real genome; the
+6. **The callable-track scan time** for finer ancestry on a real genome; the
    data document records it as not measured.
 
 ## 1. One-time setup
@@ -229,44 +217,14 @@ the old file keeps working until it is replaced.
 
 **Two checks that need the real catalogs** (they cannot be run on a machine with no data):
 
-- **Re-measure the medicine filter against the real `snpedia.db` after every change to
-  it.** This is not a one-off check. The first real-vocabulary run found four withholdings,
-  two of which were plain risk statements a user should see -- `rs4363657` "increased
-  myopathy risk for statin" (the SLCO1B1 association) and `rs16969968` "lower risk for
-  cocaine" -- and that class of error cannot be found offline: the risk-statement idiom
-  lives in the catalog vocabulary, not in a spec or a fixture. D41 separates instruction
-  from description and all four strings are now pinned as tests with their verdicts, but
-  the reporting-idiom list is deliberately only the four idioms D41 names, so a further
-  idiom in the real vocabulary would still over-block. Run `discover` across all seven
-  lenses and read every `advice about a medicine` note and the sites the single-lens note
-  now names: each one should be an instruction, not a report.
-- **D46 (owner) withdrew the dose veto, so this run has a second thing to look for.** A
-  sentence that reports a risk, an association, a response or a level is now shown even
-  when it names a dose ("higher doses are associated with increased myopathy risk" is a
-  published association). The four measured verdicts are unchanged and tested. What the
-  withdrawal costs is measured and recorded rather than patched around: an instruction
-  that ALSO reports and does not open a clause in the bare verb form is now shown --
-  "Patients at risk should take a lower dose", "The dose should be reduced in carriers at
-  risk of toxicity", "Half the usual dose is recommended for patients at risk of
-  bleeding", "Carriers need a lower warfarin dose; risk of bleeding". None of those forms
-  exists offline, so **grep the real catalog for them** (dose words near `should`,
-  `recommended`, `requires`, `need`) and report what you find: if the vocabulary words
-  prescribing advice that way, the owner has a rule to decide on. An instruction in the
-  bare verb form ("Reduce the warfarin dose", "Lower doses") is still withheld.
-- **Follow the withheld pointer once, on real data (D43).** When a single lens withholds,
-  its `next` now carries the call that reaches the first withheld item -- on the real
-  `snpedia.db` that should be `query_findings(rsid='rs1057910')` for the warfarin string.
-  Run that call and check the finding comes back. The offline fixtures prove the string is
-  built correctly; only the real catalog proves the id it names is one the real
-  `query_findings` can resolve. If a lens withholds a GENOSET, the pointer is now
-  `query_findings(genoset='gs...')` -- D47 (owner) closed D44's gap with a real parameter
-  -- so follow that one too, on a real genoset id, and check the rule and its page text
-  come back. Only a withheld pharmacogene (a gene symbol) still has no pointer.
-- Run the same seven lenses against the real `gwas.db` and grep for the serious hold-back
-  count. The serious-keyword exception list was measured over every trait string reachable
-  offline (4,750 of them), but the real GWAS Catalog and SNPedia vocabularies are far
-  larger: a false positive there silently withholds a real finding ("stroke volume" was one
-  such, now excepted).
+- Run the seven lenses against the real `gwas.db` and read the `sensitivity` each insight
+  carries. The serious-keyword exception list was measured over every trait string
+  reachable offline (4,750 of them), but the real GWAS Catalog and SNPedia vocabularies
+  are far larger, so a false positive there is likely ("stroke volume" was one such, now
+  excepted). Since D49 removed the `highlights` hold-back nothing is hidden by a
+  misclassification -- the deck shows the item either way -- but the label is what tells
+  an assistant how to phrase a finding, so a light item reading `serious` is still worth
+  excepting.
 - Have a clinician read the pharmacogene comparator line for **CYP3A5**. The comparator is
   the modal allele paired with itself, derived from the bundle's own CPIC frequencies; it
   gives the right answer for every shipped gene, but it is not the population-typical
@@ -276,9 +234,9 @@ the old file keeps working until it is replaced.
 **Rebuild `gene_lookup` after this release.** `build_gene_lookup.py` now records every
 dbSNP GENEINFO symbol for an rsID (joined with `/`), not just the first, so that a serious
 gene listed second — dbSNP writes `LOC100996442:100996442|BRCA1:672` — reaches
-`discover`'s hold-back rule. The already-seeded `data/snpedia.db` keeps the single-symbol
-values until the scan is re-run, so `discover` can still show a finding as `light` whose
-second gene is in the ACMG list. Re-run the dbSNP scan with the rest of the SNPedia build
+`discover`'s `sensitivity` rule. The already-seeded `data/snpedia.db` keeps the
+single-symbol values until the scan is re-run, so `discover` can still label a finding
+`light` whose second gene is in the ACMG list. Re-run the dbSNP scan with the rest of the SNPedia build
 (`build_gene_lookup.py --dbsnp ref/dbsnp_GRCh37_chr.vcf.gz --snpedia data/snpedia.db`,
 about 15-20 minutes) and re-seed `snpedia.db`. Nothing else depends on the format: both
 the `gene=` filter and the displayed gene read the same column, and readers split it on

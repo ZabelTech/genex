@@ -57,8 +57,9 @@ GOOD_BASE_PROMPT_MAX = 3800
 DESCRIPTIONS_TOTAL_MAX = 15300
 
 _SKILL_DIR = Path(__file__).resolve().parent.parent / "skills" / "genoscope"
-# The SKILL.md section that is allowed to point at the server instructions instead of
-# quoting a limit verbatim (steering-v2 §6 test 10).
+# The SKILL.md section that must QUOTE every standing limit (steering-v2 §6 test 10, as
+# tightened after D49). It was once allowed to point at the server instructions instead;
+# see `test_the_skill_quotes_every_limit_verbatim` for why that branch is gone.
 _SKILL_LIMITS_HEADER = "## 9. Limits, always"
 
 
@@ -128,7 +129,9 @@ LIMIT_FRAGMENTS = (
      "prompts._GOOD_BASE_PROMPT honesty rules",
      lambda: [prompts._GOOD_BASE_PROMPT]),
 )
-# D6: both full statements carry every fragment, plus the dosing rule itself.
+# D6: both full statements carry every fragment, plus the dosing rule itself. Since D49
+# the skill's own limits section is held to this same list (`SkillTextTests`), so all
+# three surfaces quote one source.
 BOTH_COPIES = tuple(f for f, _, _ in LIMIT_FRAGMENTS) + ("no dosing",)
 # Stated in INSTRUCTIONS only: the mechanics a client needs, not the honesty quotations.
 INSTRUCTIONS_ONLY = ("no_coverage", "not read", "no medical advice", "include_sensitive",
@@ -399,8 +402,9 @@ class InstructionSubstanceTests(unittest.TestCase):
 
 
 class LimitsPinnedTests(unittest.TestCase):
-    """D2 as amended by D6: the standing limits are written out in exactly two places,
-    and both are pinned to the constants the other streams own."""
+    """D2 as amended by D6: the standing limits are written out in full in exactly two
+    places, and both are pinned to the constants the other streams own. The skill
+    repeats them in its own section and is pinned to the same list (`SkillTextTests`)."""
 
     def test_every_quotation_still_matches_its_source(self):
         """Why: D4 asks for quotations, not paraphrases. If finer_ancestry or the
@@ -529,16 +533,40 @@ class NoDosingAdviceTests(unittest.TestCase):
 
 
 class SkillTextTests(unittest.TestCase):
-    def test_the_skill_quotes_the_limits_or_points_at_them(self):
-        """Why: the skill is a third surface, read only when invoked, and it is allowed
-        to repeat the limits in full. What it may not do is carry a half-reworded copy:
-        it either quotes the fragment the source owns, or points at the instructions."""
+    def test_the_skill_quotes_every_limit_verbatim(self):
+        """Why: the skill is the THIRD place the standing limits are written out, and the
+        one a client may load INSTEAD of the server instructions, so a limit missing here
+        can be a limit the model never sees.
+
+        This test used to accept "quotes the fragment OR points at the server
+        instructions", which made deleting a limit from SKILL.md a green change: §9 says
+        "The same text is in the server instructions", so the second branch held
+        whatever the first lost. That bypass was tolerable only while the
+        medicine-advice filter and the `serious` hold-back stood behind the text. D48
+        and D49 removed both, and D49 says the limits are now "the whole of what stands
+        between published text and a reader", so the branch is gone and §9 must quote
+        each fragment. `test_every_quotation_still_matches_its_source` ties every
+        fragment to the constant that owns it, so this pins the skill to the same source
+        as `INSTRUCTIONS` and `GoodBasePrompt`: one source, three copies, none able to
+        drift or vanish on its own."""
+        raw = _skill_files()["SKILL.md"]
+        self.assertIn(_SKILL_LIMITS_HEADER, raw,
+                      "SKILL.md has no limits section left to pin")
+        # The section itself, not the rest of the file: cut at the next `## ` heading, so
+        # a limit cannot be satisfied by a sentence that happens to sit in section 12.
+        section = _norm(raw.split(_SKILL_LIMITS_HEADER)[-1].split("\n## ")[0])
+        for frag in BOTH_COPIES:
+            self.assertTrue(_has(frag, section),
+                            f"SKILL.md {_SKILL_LIMITS_HEADER!r} is missing {frag!r}")
+
+    def test_the_skill_names_the_three_grade_kinds(self):
+        """Why: the `basis` prefixes are vocabulary, not standing limits, so each is
+        written where it is explained rather than in the limits section (`score-level:`
+        sits in the grade table). This stays a whole-file check, which is all it ever
+        was; only the limits above are held to the section."""
         skill = _norm(_skill_files()["SKILL.md"])
-        section = _norm(_skill_files()["SKILL.md"].split(_SKILL_LIMITS_HEADER)[-1])
-        for frag in [f for f, _, _ in LIMIT_FRAGMENTS] + list(_BASIS_PREFIXES):
-            self.assertTrue(_has(frag, skill) or _has("server instructions", section),
-                            f"SKILL.md neither quotes {frag!r} nor points at the "
-                            "server instructions")
+        for prefix in _BASIS_PREFIXES:
+            self.assertTrue(_has(prefix, skill), f"SKILL.md is missing {prefix!r}")
 
     def test_no_text_says_judging_by_the_studies_away_from_the_proxy_prefix(self):
         """Why: this is the one paraphrase already known to be false. Keyed to the lens

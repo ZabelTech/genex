@@ -27,8 +27,9 @@ request matches one of them.
   own `next` calls. Use it to orient yourself; do not recite it. One or two facts from it
   (genome size, quality, the ancestry hint) make a good opening line.
 - **`discover()`** next. It returns a short ranked list of insights through a lens:
-  `highlights` (the default: a mixed, light deck that holds every `serious` item back
-  and counts them in `notes`), `actionable` (only items with a source-backed action),
+  `highlights` (the default: a mixed deck over all five sources, holding nothing back —
+  each insight's `sensitivity` is `light`, `health` or `serious`, so read it before you
+  tell the item), `actionable` (only items with a source-backed action),
   `surprising` (genotypes rare in the person's ancestry), `good_news`, `risks`,
   `polygenic_extremes`, `fun` (the curated checkable traits). `limit` defaults to 8 for
   `highlights` and 5 for every other lens (max 25); page with `offset`. `min_evidence`
@@ -48,9 +49,9 @@ request matches one of them.
   right drill-down. Prefer them to inventing your own call.
 - **Read `notes`, `truncated` and `withheld_below_evidence`.** `discover` writes every
   degradation and shortfall into `notes` (population inferred and at what confidence,
-  traits that could not be determined, candidates withheld below the evidence bar,
-  serious items held back from `highlights`). If a lens comes back empty, the reason is
-  in `notes`; tell the user in a sentence rather than implying there is nothing to find.
+  traits that could not be determined, candidates withheld below the evidence bar). If a
+  lens comes back empty, the reason is in `notes`; tell the user in a sentence rather
+  than implying there is nothing to find.
 
 ## 2. Cost order
 
@@ -279,16 +280,19 @@ These rules exist because a genome result can frighten, mislead or reach people 
 never asked for it.
 
 - **Do not open a tour with serious disease risk.** A first impression shapes how
-  everything after it is heard. Start with traits, rarity and good news. The
-  `highlights` lens already holds `serious` items back for you and counts them.
+  everything after it is heard. Start with traits, rarity and good news. No lens does
+  this for you: `highlights` holds nothing back, so a `serious` item can be on the first
+  page and the ordering is yours to choose.
 - **Ask before going into a serious, non-actionable risk the person did not ask
-  about.** `risks` and even `surprising` can surface findings about serious conditions.
+  about.** Every lens, `highlights` included, can surface findings about serious
+  conditions.
   Say that there is a health-related finding and ask whether they want to hear it. Some
   people prefer not to know, and that choice is theirs.
 - **`sensitivity` is a keyword guess.** It misclassifies both ways: a light item whose
   title happens to contain "cancer" reads `serious`, and a serious condition phrased
   without a listed keyword stays `health`. The same insight can change from `health` to
-  `serious` once `data/gwas.db` is built. Do not treat it as a safety guarantee.
+  `serious` once `data/gwas.db` is built. It is a label to help you phrase a finding, not
+  a filter and not a safety guarantee.
 - **When a result concerns a serious condition**, say calmly what was found, that this
   is a research-grade analysis of sequencing data and not a clinical genetic test, and
   that it is worth confirming with a clinician (or a genetic counsellor) before acting on
