@@ -203,6 +203,15 @@ through and are summed as-is. Stored, not inferred. Scores whose `weight_type` i
    with a `reference_distribution_outdated` caveat. Measured on a real genome, new
    scoring code against unrebuilt distributions was far worse calibrated (26.5% of
    random scores extreme vs 9% before), so deploying code before data must fail safe.
+   Because a withheld percentile removes a score from every `discover` lens that ranks on
+   one, the gate must also be **audible**: `_discover_prs` emits a note counting the
+   withheld scores, naming `build_prs_distributions.py --fill-eaf` as the fix and saying
+   raw scores and coverage still hold. It is a degradation note, not a `_shortfall` one,
+   so `highlights` — which loses its PRS items to the same cause — carries it too;
+   `actionable` does not, because `_ACTIONABLE_SOURCES` has no PRS source and so loses
+   nothing. When the withheld percentiles are why the lens is empty, the "no candidates"
+   reason names that instead of "no trait in a tail" (Rule 11: never a silent
+   measured-looking negative).
 
 3. **Report coverage honestly** (Rule 11; ties into mcp.spec.md §7.2 coverage track).
    `coverage = variants_used / variants_total`, where **`variants_total` is the published

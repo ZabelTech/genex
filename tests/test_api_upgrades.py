@@ -587,8 +587,9 @@ class CollapseHelperTests(unittest.TestCase):
         self.assertEqual(self.collapse(discover_set(fs)), {"EFO_1": ("PGS1", 2)})
 
     def test_extras_do_not_change_the_kept_score_but_raise_k(self):
-        """A no-percentile and a homref_sensitive score are graded D, so a B member keeps
-        winning in both tools; K differs by exactly the two extras (documented)."""
+        """A no-percentile score is graded D and a homref_sensitive one C (registered in
+        `_PRS_CAVEAT_CAP`), so a B member keeps winning in both tools; K differs by
+        exactly the two extras (documented)."""
         fs = [rf("PGS5", cov=0.97), rf("PGS1", pct=None, cov=1.0,
                                       caveats=["no_reference_distribution"]),
               rf("PGS2", cov=1.0, caveats=["homref_sensitive"])]
@@ -602,6 +603,19 @@ class CollapseHelperTests(unittest.TestCase):
               rf("PGS2", efo="EFO_9", caveats=["homref_sensitive"]), rf("PGS3")]
         self.assertEqual(set(self.collapse(fs)), {"EFO_9", "EFO_1"})
         self.assertEqual(set(self.collapse(discover_set(fs))), {"EFO_1"})
+
+    def test_all_c_group_may_differ_now_that_homref_is_registered_at_c(self):
+        """The cost of capping `homref_sensitive` at C instead of leaving it to the
+        fail-closed D: in a trait group whose best discover member is C, an X-only
+        homref member is also C and can win on coverage. Spec 1.1's invariant therefore
+        holds for a B member, no longer for "a B or C member". Pinned so the narrowing is
+        a decision on record, not something a later reader has to rediscover. Both are C,
+        so neither reaches the default `min_evidence='B'` deck, and the kept factor still
+        carries `homref_sensitive` in `caveats`."""
+        fs = [rf("PGS1", cov=0.92, caveats=["low_coverage"]),
+              rf("PGS2", cov=0.99, caveats=["homref_sensitive"])]
+        self.assertEqual(self.collapse(fs), {"EFO_1": ("PGS2", 1)})
+        self.assertEqual(self.collapse(discover_set(fs)), {"EFO_1": ("PGS1", 0)})
 
     def test_all_d_group_may_differ_by_documented_divergence(self):
         """When every discover member is D, an extra D member with higher coverage wins in

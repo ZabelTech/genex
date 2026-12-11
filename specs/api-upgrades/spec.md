@@ -51,11 +51,22 @@ the single deliberate output change on existing fixtures (see 1.4 for the tests 
 **Invariant (precise).** The two tools feed different member sets to the helper: discover
 collapses only factors with a percentile that are not `homref_sensitive` (set E); `polygenic_scores`
 collapses every factor that survives `min_coverage`, adding no-percentile members and
-`homref_sensitive` members (set X). Both kinds of extra member carry a caveat outside
-`_PRS_KNOWN_CAVEATS` (`no_reference_distribution`, `homref_sensitive`), so `_grade_prs` gives them
-D. Therefore: (a) for every trait key discover evaluates, the kept score is identical in both
-tools whenever E has a B or C member for that key (an X member grades D and loses on grade);
-when every E member is also D, an X member can win on coverage or `score_id`, so the kept score
+`homref_sensitive` members (set X).
+
+> **Amended (prs-calibration merge).** Every caveat the code emits is now registered in
+> `tools._PRS_CAVEAT_CAP` with a grade cap, and the fail-closed D is reserved for a token
+> that is not ours. A no-percentile member (`no_reference_distribution`,
+> `reference_distribution_outdated`) still grades **D**; a `homref_sensitive` member now
+> grades **C**. So clause (a) below holds for a **B** member, not for "a B or C member":
+> in a key whose best E member is C, an X-only `homref_sensitive` member is also C and can
+> win on coverage. Both are C, so neither reaches the default `min_evidence='B'` deck, and
+> the kept factor still carries `homref_sensitive` in `caveats`. Pinned by
+> `test_api_upgrades.CollapseHelperTests.test_all_c_group_may_differ_now_that_homref_is_registered_at_c`.
+
+Therefore: (a) for every trait key discover evaluates, the kept score is identical in both
+tools whenever E has a B member for that key (an X member grades C or D and loses on grade);
+when every E member grades no better than the best X member, an X member can win on coverage or
+`score_id`, so the kept score
 may differ; this is accepted and stated, not hidden. (b) K (`other_scores_for_trait`) may exceed
 discover's count for the same key, because it also counts X members. (c) `polygenic_scores` may
 have trait keys discover never evaluates (all members in X). New caveats from 1.5 only lower
