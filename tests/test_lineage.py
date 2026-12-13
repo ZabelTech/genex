@@ -2124,8 +2124,12 @@ class ArchaicTests(_Base):
         L._reset_caches()
         self.assertEqual(len(L._load_archaic().items), 30)       # all admitted
         self.assertEqual(L._load_archaic().skipped, [])
-        out = self.arch(items, [])
-        shown = len(out.archaic.items)
+        # The shed is what is under test, so the budget is pinned here rather than
+        # inherited: these 30 items fit the 100k default, and the assertions below
+        # would stop exercising the shed at all.
+        with mock.patch.dict(os.environ, {"GENOSCOPE_MAX_RESPONSE_CHARS": "50000"}):
+            out = self.arch(items, [])
+            shown = len(out.archaic.items)
         self.assertLess(shown, 30)                               # shed to fit
         self.assertLessEqual(len(out.model_dump_json()), config.max_response_chars())
         self.assertTrue(out.truncated)
