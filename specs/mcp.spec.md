@@ -354,7 +354,8 @@ The order of work the server's own `INSTRUCTIONS` asks for follows from that col
 `genome_summary` once and early, then `discover`, then the specific tool.
 
 **The 7 `discover` lenses** (`tools._DISCOVER_LENSES`; default `limit` 8 for
-`highlights`, 5 otherwise, max 25, `min_evidence` default `'B'`):
+`highlights`, 5 otherwise, max 25, `min_evidence` default `'D'`, the floor — owner
+decision 2026-12-13, was `'B'`):
 
 | Lens | What it returns | Default limit | Grade kind | Held back |
 |---|---|---|---|---|
@@ -566,7 +567,7 @@ Implementation notes:
   named allele counts, exact allele matching including indels, an ancestry gate and an
   indel-evidence gate for ABO); a model with no outcome (non-determination) is still
   returned, after the results with a determinate outcome, with the reason; reference
-  genotypes assumed only on whole-genome-like uploads and flagged). `min_evidence` (default `B`) filters; what it
+  genotypes assumed only on whole-genome-like uploads and flagged). `min_evidence` (default `D`, the floor, since 2026-12-13) filters; what it
   withholds is counted (`withheld_below_evidence`) and explained in `notes`.
   `polygenic_extremes` collapses scores per trait, reports a **`base_rate`** (extremes are
   expected by chance) and flags percentile 0/100 as `outside_reference_range`. Missing
@@ -699,7 +700,8 @@ Implementation notes:
   status — A for 3-4 stars, B for 2, C for 1, capped at B when the record is
   `low_penetrance` — independent of `discover`'s publication-type proxy grades, and
   quoting the finding's own `review_status` so the two cannot drift apart. `min_stars`
-  (default 2) holds findings back and counts them with the call that shows them.
+  (default 1 since 2026-12-13, was 2) holds findings back and counts them with the call
+  that shows them; at the default nothing is held back by stars.
   `include_sensitive` (**default true since [[clinical-variants]] D29**) does the same for
   BRCA1/2 and the adult-onset neurodegeneration genes when a caller passes `false`; an
   ordinary call returns them. With the gate closed, no sensitive gene is

@@ -9,6 +9,16 @@ The owner can veto any of them later; D7 in particular is a product choice.
   for `min_evidence`. Reason: the product's promise is "proven in science";
   single-submitter claims are shown on request, not by default. Stars are printed on
   every finding.
+  - **Superseded 2026-12-13 by owner decision: the default is `min_stars=1`.** Every
+    review level a ClinVar record can carry is now shown, single-submitter records
+    included, and nothing is held back by stars unless the caller raises the bar. The
+    rest of D1 stands: the range is still 1–4, 0-star records are still never reported
+    at any setting, stars are still printed on every finding, and a caller who raises
+    the bar still gets the count and the call that shows what it held back. The same
+    decision put `discover`'s `min_evidence` on its floor (`'D'`) and
+    `polygenic_scores`'s `min_coverage` at `0.0`. Reason given: the person reads their
+    own genome and judges the evidence themselves; the server should not decide which
+    quality levels they may see.
 - **D2 (J2). Significance terms that count:** Pathogenic, Likely_pathogenic,
   Pathogenic/Likely_pathogenic, and their `low_penetrance` forms and combinations
   (so HFE C282Y is not dropped), with a visible `low_penetrance` flag. Suffix terms

@@ -162,8 +162,9 @@ The gate is not yours to open on the person's behalf.
    direct `gene=` query for one of them with a fixed note and no count, and withholds a
    condition name that names one of them.
 
-`min_stars` (default 2) is not a gate but a quality bar: it holds back single-submitter
-records and reports how many, with the call that shows them.
+`min_stars` (default 1) includes every review level, single-submitter records
+included. Raise it to hold those back; the response then reports how many were held and
+the call that shows them.
 
 ## 6. Evidence wording
 

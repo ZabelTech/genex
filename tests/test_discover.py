@@ -678,8 +678,10 @@ class DiscoverGenotypeTests(_WorldCase):
 
         `lens='surprising'` is now explicit: this is about that lens's rarity ordering,
         not about whatever the default deck happens to mix (the default is `highlights`).
+        `min_evidence='B'` is pinned: since 2026-12-13 the default admits every
+        grade, so the withholding this test is about only happens at an explicit bar.
         """
-        out = run(discover(lens="surprising"))
+        out = run(discover(lens="surprising", min_evidence="B"))
         self.assertIsInstance(out, DiscoverOut)
         self.assertEqual((out.population, out.population_source), ("EUR", "inferred"))
         self.assertTrue(any("inferred as EUR" in n and "confidence" in n for n in out.notes))
@@ -695,13 +697,16 @@ class DiscoverGenotypeTests(_WorldCase):
         self.assertEqual(top.title, "GENA (A;G): rare good thing")
         self.assertEqual(top.direction, "good")
 
-    def test_rs103_weak_evidence_withheld_by_default_and_explained(self):
-        """rs103 is rare (0.04) but cites only a review (grade C): withheld at the default
+    def test_rs103_weak_evidence_withheld_at_grade_b_and_explained(self):
+        """rs103 is rare (0.04) but cites only a review (grade C): withheld at
         min_evidence=B, counted, and the short page says why (never silently empty).
 
         Lens pinned: the withheld count and note are this lens's own (the `highlights`
-        deck computes its own count over five sources)."""
-        out = run(discover(lens="surprising"))
+        deck computes its own count over five sources).
+        `min_evidence='B'` is pinned: since 2026-12-13 the default admits every
+        grade, so the withholding this test is about only happens at an explicit bar.
+        """
+        out = run(discover(lens="surprising", min_evidence="B"))
         self.assertNotIn("rs103", self.ids(out))
         self.assertEqual(out.withheld_below_evidence, 1)
         self.assertIn("1 more candidates graded below B were withheld; "
@@ -712,16 +717,51 @@ class DiscoverGenotypeTests(_WorldCase):
         self.assertFalse(any("were withheld" in n for n in out_c.notes))
         self.assertEqual(self.by_id(out_c, "rs103").evidence.grade, "C")
 
+    def test_the_default_bar_withholds_nothing_and_says_nothing(self):
+        """Owner decision 2026-12-13: `min_evidence` defaults to 'D', the floor, so every
+        grade reaches the caller. rs103 (grade C) is the fixture's weakest candidate: on
+        the default call it is present, the withheld count is 0, and no note claims
+        anything was held back. This is the test that would fail if the default crept
+        back up."""
+        out = run(discover(lens="surprising", limit=25))
+        self.assertIn("rs103", self.ids(out))
+        self.assertEqual(out.withheld_below_evidence, 0)
+        self.assertFalse(any("were withheld" in n for n in out.notes))
+        self.assertEqual(self.ids(out), self.ids(run(discover(lens="surprising",
+                                                             min_evidence="D", limit=25))))
+
+    def test_the_default_good_news_page_keeps_every_grade(self):
+        """The weak candidates that `..._at_grade_b` asserts are withheld all come back on
+        the default call, and nothing is reported as held back. rs203 is the exception that
+        proves the rule: it is admitted (it joins rs201's LD clump, taking it from 2 members
+        to 3) but is not a page entry of its own, because clumping is not an evidence
+        filter."""
+        out = run(discover(lens="good_news", limit=25))
+        ids = self.ids(out)
+        for weak in ("rs108", "rs109", "rs110", "rs111", "gs2"):
+            self.assertIn(weak, ids)
+        self.assertNotIn("rs203", ids)
+        self.assertEqual(self.by_id(out, "rs201").clump_size, 3)
+        self.assertEqual(out.withheld_below_evidence, 0)
+        self.assertFalse(any("were withheld" in n for n in out.notes))
+
     def test_full_page_does_not_add_withheld_note(self):
-        """Lens pinned: a single lens suppresses its own withheld note on a full page."""
-        out = run(discover(lens="surprising", limit=1))
+        """Lens pinned: a single lens suppresses its own withheld note on a full page.
+        `min_evidence='B'` is pinned: since 2026-12-13 the default admits every
+        grade, so the withholding this test is about only happens at an explicit bar.
+        """
+        out = run(discover(lens="surprising", min_evidence="B", limit=1))
         self.assertEqual(len(out.insights), 1)
         self.assertEqual(out.withheld_below_evidence, 1)
         self.assertFalse(any("were withheld" in n for n in out.notes))
 
     def test_short_page_note_also_at_offset(self):
-        """Lens pinned: this lens's own paging and shortfall note."""
-        out = run(discover(lens="surprising", offset=3, limit=5))  # 1 of 4 left
+        """Lens pinned: this lens's own paging and shortfall note.
+        `min_evidence='B'` is pinned: since 2026-12-13 the default admits every
+        grade, so the withholding this test is about only happens at an explicit bar.
+        """
+        out = run(discover(lens="surprising", min_evidence="B", offset=3,
+                           limit=5))  # 1 of 4 left
         self.assertEqual(self.ids(out), ["rs106"])
         self.assertTrue(any("were withheld" in n for n in out.notes))
 
@@ -827,8 +867,11 @@ class DiscoverGenotypeTests(_WorldCase):
         self.assertEqual(out.insights[2].why,
                          "SNPedia rates this genotype combination Bad (magnitude 2.5).")
 
-    def test_default_good_news_withholds_weak_evidence(self):
-        out = run(discover(lens="good_news", limit=25))
+    def test_good_news_withholds_weak_evidence_at_grade_b(self):
+        """`min_evidence='B'` is pinned: since 2026-12-13 the default admits every
+        grade, so the withholding this test is about only happens at an explicit bar.
+        """
+        out = run(discover(lens="good_news", min_evidence="B", limit=25))
         ids = self.ids(out)
         for weak in ("rs203", "rs108", "rs109", "rs110", "rs111", "gs2"):
             self.assertNotIn(weak, ids)
@@ -853,8 +896,11 @@ class DiscoverGenotypeTests(_WorldCase):
         self.assertIn("correlated_with_2_other_findings", lead.caveats)
 
     def test_clump_counts_after_withholding(self):
-        """Withheld members never join a clump: at min_evidence B only rs201+rs202 remain."""
-        out = run(discover(lens="good_news", limit=25))
+        """Withheld members never join a clump: at min_evidence B only rs201+rs202 remain.
+        `min_evidence='B'` is pinned: since 2026-12-13 the default admits every
+        grade, so the withholding this test is about only happens at an explicit bar.
+        """
+        out = run(discover(lens="good_news", min_evidence="B", limit=25))
         self.assertEqual(self.by_id(out, "rs201").clump_size, 2)
 
     def test_paging_has_no_overlap_or_gap_and_interleaves_genosets(self):
@@ -880,8 +926,11 @@ class DiscoverGenotypeTests(_WorldCase):
         self.assertFalse(any("no candidates for lens" in n for n in beyond.notes))
 
     def test_out_of_range_page_still_reports_withheld(self):
-        """Lens pinned: a single lens's own withheld note survives an empty page."""
-        out = run(discover(lens="surprising", offset=50))
+        """Lens pinned: a single lens's own withheld note survives an empty page.
+        `min_evidence='B'` is pinned: since 2026-12-13 the default admits every
+        grade, so the withholding this test is about only happens at an explicit bar.
+        """
+        out = run(discover(lens="surprising", min_evidence="B", offset=50))
         self.assertEqual(out.insights, [])
         self.assertGreater(out.withheld_below_evidence, 0)
         self.assertTrue(any("were withheld" in n for n in out.notes))
@@ -1201,13 +1250,16 @@ class DiscoverDegradationTests(unittest.TestCase):
 class DiscoverPrsTests(_WorldCase):
     world_kwargs = {"prs": _PRS_FULL}
 
-    def test_default_call_ordering_and_fields(self):
-        out = run(discover(lens="polygenic_extremes"))
+    def test_call_ordering_and_fields_at_grade_b(self):
+        """`min_evidence='B'` is pinned: since 2026-12-13 the default admits every
+        grade, so the withholding this test is about only happens at an explicit bar.
+        """
+        out = run(discover(lens="polygenic_extremes", min_evidence="B"))
         self.assertEqual((out.population, out.population_source), ("EUR", "inferred"))
         # distance from 50 desc (100/0 tie 50; 99.9; 2; then 97/3/97 tie 47 by id; 96)
         self.assertEqual(self.ids(out), ["PGS030", "PGS031", "PGS032", "PGS100", "PGS010"])
         self.assertEqual(out.total_matches, 8)
-        full = run(discover(lens="polygenic_extremes", limit=25))
+        full = run(discover(lens="polygenic_extremes", min_evidence="B", limit=25))
         self.assertEqual(self.ids(full), ["PGS030", "PGS031", "PGS032", "PGS100", "PGS010",
                                           "PGS020", "PGS080", "PGS015"])
         for i in full.insights:
@@ -1237,21 +1289,31 @@ class DiscoverPrsTests(_WorldCase):
         b = run(discover(lens="polygenic_extremes", min_evidence="B")).base_rate
         d = run(discover(lens="polygenic_extremes", min_evidence="D"))
         self.assertEqual(b, d.base_rate)
-        default = run(discover(lens="polygenic_extremes"))
+        default = run(discover(lens="polygenic_extremes", min_evidence="B"))
         # PGS040 and PGS090 are low-coverage in-tail traits (C); many other scores are not
         # in a tail so they are not counted as withheld
         self.assertEqual(default.withheld_below_evidence, 2)
         self.assertEqual(d.withheld_below_evidence, 0)
         self.assertEqual(d.total_matches, default.total_matches + 2)
 
-    def test_withheld_note_generic_when_no_mismatch(self):
+    def test_the_default_bar_admits_the_low_coverage_scores(self):
+        """The two in-tail C scores that `min_evidence='B'` withholds are on the default
+        page, with nothing reported as held back (owner decision 2026-12-13)."""
         out = run(discover(lens="polygenic_extremes", limit=25))
+        self.assertEqual(out.withheld_below_evidence, 0)
+        self.assertFalse(any("were withheld" in n for n in out.notes))
+        for pgs in ("PGS040", "PGS090"):
+            self.assertIn(pgs, self.ids(out))
+
+    def test_withheld_note_generic_when_no_mismatch(self):
+        out = run(discover(lens="polygenic_extremes", min_evidence="B", limit=25))
         gen = "2 more candidates graded below B were withheld; pass min_evidence='C' to include them"
         self.assertEqual(out.notes.count(gen), 1)
         self.assertFalse(any("reference population mismatch" in n for n in out.notes))
         # a full page does not add the note
         self.assertFalse(any("were withheld" in n for n in
-                             run(discover(lens="polygenic_extremes", limit=1)).notes))
+                             run(discover(lens="polygenic_extremes", min_evidence="B",
+                                          limit=1)).notes))
 
     def test_trait_collapse_chosen_independently_of_percentile(self):
         """Trait One: PGS001 (pct 50) and PGS002 (pct 99), equal grade and coverage. The
@@ -1363,7 +1425,7 @@ class DiscoverPrsTests(_WorldCase):
         EUR and is flagged a reference-population mismatch (grade C), so the default call
         returns nothing, base_rate is unchanged vs min_evidence D, and the notes split the
         withheld traits into mismatch (Wm) and the rest (W - Wm)."""
-        out = run(discover(lens="polygenic_extremes", population="AFR"))
+        out = run(discover(lens="polygenic_extremes", population="AFR", min_evidence="B"))
         d = run(discover(lens="polygenic_extremes", population="AFR", min_evidence="D"))
         self.assertEqual((out.population, out.population_source), ("AFR", "caller"))
         self.assertEqual(out.insights, [])
@@ -1455,7 +1517,10 @@ class DiscoverPrsAllMismatchTests(_WorldCase):
     world_kwargs = {"prs": _PRS_MINI}
 
     def test_only_mismatch_note(self):
-        out = run(discover(lens="polygenic_extremes", population="AFR"))
+        """`min_evidence='B'` is pinned: since 2026-12-13 the default admits every
+        grade, so the withholding this test is about only happens at an explicit bar.
+        """
+        out = run(discover(lens="polygenic_extremes", population="AFR", min_evidence="B"))
         self.assertEqual(out.insights, [])
         self.assertEqual(out.withheld_below_evidence, 2)
         self.assertEqual(out.notes, [
@@ -1469,7 +1534,7 @@ class DiscoverPrsAllMismatchTests(_WorldCase):
     def test_notes_exist_once_on_both_layers(self):
         """`_discover_prs` owns the notes; `_discover` must not duplicate them."""
         inner = tools._discover_prs("AFR", "B", 5, 0)
-        outer = run(discover(lens="polygenic_extremes", population="AFR"))
+        outer = run(discover(lens="polygenic_extremes", population="AFR", min_evidence="B"))
         self.assertEqual(inner.notes, outer.notes)
         self.assertEqual(len(outer.notes), len(set(outer.notes)))
 

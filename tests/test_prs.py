@@ -157,9 +157,20 @@ class PrsToolTests(unittest.TestCase):
         self.assertAlmostEqual(f.raw_score, 2.0, places=6)  # G/G on opposite strand = 2
 
     def test_min_coverage_drops_low_coverage_score(self):
-        # default min_coverage=0.9; PGS_BETA coverage 0.667 -> dropped entirely
-        out = run(polygenic_scores(score_id="PGS_BETA"))
+        # min_coverage is passed explicitly: it defaults to 0.0 since 2026-12-13 (owner
+        # decision: every quality level is included unless the caller asks otherwise).
+        # PGS_BETA coverage 0.667 -> dropped entirely at 0.9.
+        out = run(polygenic_scores(score_id="PGS_BETA", min_coverage=0.9))
         self.assertEqual(out.total_matches, 0)
+
+    def test_the_default_coverage_keeps_a_low_coverage_score(self):
+        """The same score the 0.9 bar drops is returned on the default call, with its real
+        coverage, so the caller judges it instead of never seeing it. This is the test that
+        fails if the default bar creeps back up."""
+        out = run(polygenic_scores(score_id="PGS_BETA"))
+        self.assertEqual(out.total_matches, 1)
+        self.assertEqual([f.score_id for f in out.factors], ["PGS_BETA"])
+        self.assertAlmostEqual(out.factors[0].coverage, 0.667, places=2)
 
     def test_trait_matches_label_or_efo(self):
         """`trait` must match the human trait_reported label (case-insensitive substring),
@@ -1343,7 +1354,7 @@ class PrsResponseBudgetTests(unittest.TestCase):
         from mcp_server import config
         from mcp_server.tools import _cap_response
         budget = config.max_response_chars()
-        self.assertEqual(budget, 50000)
+        self.assertEqual(budget, 100000)
         out = PrsOut(total_matches=100,
                      factors=[self._widest_factor(i) for i in range(100)],
                      next=["infer_ancestry()", "discover(lens='polygenic_extremes')"],

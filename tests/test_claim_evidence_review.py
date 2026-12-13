@@ -1174,16 +1174,21 @@ class RealSourceDeckTests(unittest.TestCase):
         self.assertIsInstance(out, DiscoverOut, out)
         return out
 
-    def test_the_default_bar_reaches_every_source(self):
-        """The mutation D29 names: a deck that drops `min_evidence` on the floor. At the
-        default bar no item may be graded below B, from any source, and the same call at
-        'D' must show some — otherwise the assertion is vacuous."""
-        default = self.deck(limit=25)
-        self.assertTrue(default.insights)
-        self.assertEqual(default.min_evidence, "B")
-        for i in default.insights:
+    def test_the_callers_bar_reaches_every_source(self):
+        """The mutation D29 names: a deck that drops `min_evidence` on the floor. The bar
+        is passed explicitly because since 2026-12-13 the default IS the floor ('D', owner
+        decision): asserted against the default, this test could no longer tell a deck
+        that honoured the caller from one that ignored them. At 'B' no item may be graded
+        below B, from any source, and the same call at 'D' must show some — otherwise the
+        assertion is vacuous. The default's own value is pinned here too, so a default
+        that crept back above the floor fails this test."""
+        at_b = self.deck(min_evidence="B", limit=25)
+        self.assertTrue(at_b.insights)
+        self.assertEqual(at_b.min_evidence, "B")
+        for i in at_b.insights:
             self.assertIn(i.evidence.grade, ("A", "B", None), (i.id, i.source))
-        loose = self.deck(min_evidence="D", limit=25)
+        loose = self.deck(limit=25)
+        self.assertEqual(loose.min_evidence, "D")
         self.assertTrue([i for i in loose.insights
                          if i.evidence.grade in ("C", "D")],
                         "fixture must contain C/D items for this to mean anything")
@@ -1470,17 +1475,18 @@ class RealSourceDeckTests(unittest.TestCase):
         ids = [i.id for i in out.insights]
         self.assertEqual(sorted(ids), sorted(set(ids)), ids)
 
-    def test_the_actionable_lens_runs_its_real_sources_at_the_default_bar(self):
+    def test_the_actionable_lens_runs_its_real_sources_at_grade_b(self):
         """The grade assertion alone cannot fail here -- `actionable`'s two sources emit
         only A and B items -- so the bar is checked where it is observable: at
         `min_evidence='A'` the grade-B lifestyle entry must be WITHHELD and counted, and
-        at 'B' it must come back."""
+        at 'B' it must come back. 'B' is passed explicitly: the default is the floor
+        since 2026-12-13."""
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         with adh1b_fixture():        # determines the grade-B lifestyle entry
             paths = build_world(os.path.join(d, "a"), prs=_PRS_FULL)
         with use(paths):
-            out = run(discover(lens="actionable"))
+            out = run(discover(lens="actionable", min_evidence="B"))
             strict = run(discover(lens="actionable", min_evidence="A"))
         self.assertIsInstance(out, DiscoverOut, out)
         self.assertEqual(out.min_evidence, "B")

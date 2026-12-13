@@ -2068,7 +2068,7 @@ def _polygenic_scores(topics, score_id, trait, min_coverage, population,
 @tool_guard
 async def polygenic_scores(topics: list[str] | str | None = None,
                            score_id: str | None = None, trait: str | None = None,
-                           min_coverage: float = 0.9, population: str | None = None,
+                           min_coverage: float = 0.0, population: str | None = None,
                            order_by: str = "percentile_then_coverage",
                            limit: int = 25, offset: int = 0,
                            best_per_trait: bool = False) -> PrsOut | ErrorOut:
@@ -2085,7 +2085,7 @@ async def polygenic_scores(topics: list[str] | str | None = None,
     Parameters, default none unless said: `topics` (a string or list; values from
     `genome://prs/topics` or `list_vocabulary`), `score_id`, `trait` (an EFO id like
     EFO_0001645, or a label like 'height'), `population` (EUR/EAS/AFR/SAS/AMR, from
-    `infer_ancestry`; picks the panel), `min_coverage` 0.9 (drops sparser scores),
+    `infer_ancestry`; picks the panel), `min_coverage` 0.0 (raise to drop sparse),
     `order_by` 'percentile_then_coverage' (default), 'coverage_desc' or 'trait',
     `limit` 25 (clamped 1-100) with `offset` 0, `best_per_trait` false (true keeps the
     best-graded score per trait).
@@ -3679,7 +3679,11 @@ def _withheld_note(n, min_evidence) -> str:
     """D30: the suggested bar is the NEXT LOWER grade, not a hard-coded 'C'. At
     min_evidence='A' the old text told the caller to pass 'C', skipping 'B'; at 'C' it
     suggested 'C', which changes nothing. 'D' admits nothing below it, so no caller ever
-    reaches this with 'D' (every grade is A-D and a null grade is never filtered)."""
+    reaches this with 'D' (every grade is A-D and a null grade is never filtered), which
+    is why 'D' -- now the default -- has no entry. Should a source report one anyway,
+    give the count alone: suggesting the bar already in force would be no advice."""
+    if min_evidence == "D":
+        return f"{n} more candidates were withheld"
     return (f"{n} more candidates graded below {min_evidence} were withheld; "
             f"pass min_evidence='{_LOWER_GRADE[min_evidence]}' to include them")
 
@@ -5267,6 +5271,9 @@ def _deck_withheld(results) -> int:
 
 
 def _deck_withheld_note(w, min_evidence) -> str:
+    """At 'D' the count stands alone -- see `_withheld_note`."""
+    if min_evidence == "D":
+        return f"{w} more candidate(s) were withheld"
     return (f"{w} more candidate(s) graded below {min_evidence} were withheld; pass "
             f"min_evidence='{_LOWER_GRADE[min_evidence]}' to include them")
 
@@ -5503,7 +5510,7 @@ def _discover(lens, min_evidence, population, limit, offset) -> DiscoverOut:
 
 @mcp.tool()
 @tool_guard
-async def discover(lens: str = "highlights", min_evidence: str = "B",
+async def discover(lens: str = "highlights", min_evidence: str = "D",
                    population: str | None = None, limit: int | None = None,
                    offset: int = 0) -> DiscoverOut | ErrorOut:
     """Use when the user asks what is interesting, surprising, good or notable about
@@ -5515,7 +5522,7 @@ async def discover(lens: str = "highlights", min_evidence: str = "B",
     read each item's `sensitivity`), actionable (items with a source-backed action),
     surprising, good_news, risks, polygenic_extremes, fun (curated checkable traits
     such as lactose or earwax type; each has a self_check question). `min_evidence`
-    (default 'B') keeps grade A-D at or above it. `population` (EUR/EAS/AFR/SAS/AMR) is
+    (default 'D') keeps grade A-D at or above it. `population` (EUR/EAS/AFR/SAS/AMR) is
     inferred when omitted. `limit` (8 for highlights, else 5; max 25) + `offset` 0 page.
     Rules: `evidence.basis` starts claim-level: (grade is the claim's own),
     paper-type proxy: (a PROXY from cited paper types) or score-level:. Read extremes

@@ -284,7 +284,7 @@ _PAGE_RE = re.compile(r"offset=\d+\)$")
 # every string here is built from the caller's NON-default arguments, so the value now
 # worth echoing is `include_sensitive=False` (the caller closing the gate), and the call
 # that opens it again is the default call with that argument dropped.
-_DEFAULTS = {"gene": None, "acmg_only": False, "min_stars": 2, "include_sensitive": True,
+_DEFAULTS = {"gene": None, "acmg_only": False, "min_stars": 1, "include_sensitive": True,
              "show_withheld_condition_names": False}
 
 
@@ -1058,7 +1058,7 @@ def _validate(min_stars, gene, acmg_only, include_sensitive,
     return gene_raw or None
 
 
-def _clinical_variants(min_stars=2, gene=None, acmg_only=False, include_sensitive=True,
+def _clinical_variants(min_stars=1, gene=None, acmg_only=False, include_sensitive=True,
                        show_withheld_condition_names=False,
                        limit=10, offset=0) -> ClinicalVariantsOut:
     gene_raw = _validate(min_stars, gene, acmg_only, include_sensitive,
@@ -1219,7 +1219,7 @@ def _clinical_variants(min_stars=2, gene=None, acmg_only=False, include_sensitiv
 
 @mcp.tool()
 @tool_guard
-async def clinical_variants(min_stars: int = 2, gene: str | None = None,
+async def clinical_variants(min_stars: int = 1, gene: str | None = None,
                             acmg_only: bool = False, include_sensitive: bool = True,
                             show_withheld_condition_names: bool = False,
                             limit: int = 10,
@@ -1233,7 +1233,7 @@ async def clinical_variants(min_stars: int = 2, gene: str | None = None,
     Each finding's `grade`/`basis` rest on ClinVar's review status, not on discover's
     grades. Every response has the ClinVar release, a research-grade `statement`,
     `cannot_see` and `held_back` counts with the call that shows each.
-    Parameters: `min_stars` 2 (integer 1-4; holds back single-submitter records), `gene`
+    Parameters: `min_stars` 1 (integer 1-4; raise to hide single-submitter), `gene`
     (none; one gene), `acmg_only` false (true keeps ACMG-list genes),
     `include_sensitive` true (false hides BRCA1/2 and neurodegeneration genes, counted
     only if unfiltered), `show_withheld_condition_names` false (true unredacts a

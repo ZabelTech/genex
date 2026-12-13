@@ -314,6 +314,10 @@ class ToolContractTests(unittest.TestCase):
                     "list_vocabulary.kind (no default)",
                     "list_vocabulary.offset (zero default)",
                     "pharmacogenomics.gene (no default)",
+                    # 0.0 since 2026-12-13 (owner decision: no quality floor by
+                    # default); a zero default cannot be checked by regex, so the
+                    # docstring's "0.0" is pinned by test_tool_descriptions_* instead.
+                    "polygenic_scores.min_coverage (zero default)",
                     "polygenic_scores.offset (zero default)",
                     "polygenic_scores.population (no default)",
                     "polygenic_scores.score_id (no default)",

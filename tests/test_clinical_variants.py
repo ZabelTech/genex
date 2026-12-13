@@ -931,8 +931,14 @@ class MiscPureTests(unittest.TestCase):
             ["gene", "acmg_only", "min_stars", "include_sensitive",
              "show_withheld_condition_names"]))
         self.assertIs(base["include_sensitive"], True)          # D29
+        self.assertEqual(base["min_stars"], 1)                  # 2026-12-13: the floor
+        # The star bar sits on the floor by default, so the call that shows what a raised
+        # bar held back writes nothing about stars -- naming min_stars=1 would be naming
+        # the default. A caller who raised the bar is handed the plain default call back.
         self.assertEqual(held_back_call(base, {"min_stars": 1}),
-                         "clinical_variants(min_stars=1)")
+                         "clinical_variants()")
+        self.assertEqual(held_back_call(dict(base, min_stars=3), {"min_stars": 1}),
+                         "clinical_variants()")
         # the open default writes nothing about the gate, in either direction
         self.assertEqual(held_back_call(base, {"include_sensitive": True}),
                          "clinical_variants()")
@@ -940,33 +946,31 @@ class MiscPureTests(unittest.TestCase):
         # the call that shows the hidden findings is the plain default call
         shut = dict(base, include_sensitive=False)
         self.assertEqual(held_back_call(shut, {"min_stars": 1}),
-                         "clinical_variants(min_stars=1, include_sensitive=False)")
+                         "clinical_variants(include_sensitive=False)")
         self.assertEqual(held_back_call(shut, {"include_sensitive": True}),
                          "clinical_variants()")
         hfe = dict(shut, gene="HFE", min_stars=3)
         self.assertEqual(held_back_call(hfe, {"min_stars": 1}),
-                         "clinical_variants(gene='HFE', min_stars=1, "
-                         "include_sensitive=False)")
+                         "clinical_variants(gene='HFE', include_sensitive=False)")
         self.assertEqual(held_back_call(hfe, {"include_sensitive": True}),
                          "clinical_variants(gene='HFE', min_stars=3)")
         acmg = dict(shut, acmg_only=True)
         self.assertEqual(held_back_call(acmg, {"min_stars": 1}),
-                         "clinical_variants(acmg_only=True, min_stars=1, "
-                         "include_sensitive=False)")
+                         "clinical_variants(acmg_only=True, include_sensitive=False)")
         self.assertEqual(held_back_call(acmg, {"include_sensitive": True}),
                          "clinical_variants(acmg_only=True)")
         self.assertEqual(page_call(dict(base, gene="HFE"), 5, 5),
                          "clinical_variants(gene='HFE', limit=5, offset=5)")
         self.assertEqual(page_call(base, 10, 10), "clinical_variants(offset=10)")
-        self.assertEqual(page_call(dict(base, min_stars=1, include_sensitive=False), 10, 10),
-                         "clinical_variants(min_stars=1, include_sensitive=False, offset=10)")
+        self.assertEqual(page_call(dict(base, min_stars=2, include_sensitive=False), 10, 10),
+                         "clinical_variants(min_stars=2, include_sensitive=False, offset=10)")
         # D28: the narrow opt-in is written last, so every example above is unchanged by
         # it, and a response built with it points at calls that keep it. Since D29 that
         # opt-in only does anything on a gate-closed call, so that is the caller shown
         # here -- and the sensitive call drops both the gate and nothing else.
         narrow = dict(shut, show_withheld_condition_names=True)
         self.assertEqual(held_back_call(narrow, {"min_stars": 1}),
-                         "clinical_variants(min_stars=1, include_sensitive=False, "
+                         "clinical_variants(include_sensitive=False, "
                          "show_withheld_condition_names=True)")
         self.assertEqual(held_back_call(narrow, {"include_sensitive": True}),
                          "clinical_variants(show_withheld_condition_names=True)")
@@ -1094,16 +1098,20 @@ class MainWorldTests(_World):
         the most actionable, best-supported findings first. **This is the gate-open side:
         the default since D29.** The person who asked for their clinical findings gets
         the BRCA2 finding, not a count of it, so nothing about the sensitive genes is
-        held back, counted or mentioned; only the star bar holds anything back (D1)."""
-        out = call(self.W, limit=25)
+        held back, counted or mentioned; only the star bar holds anything back (D1).
+        min_stars=2 is pinned: the default is the floor (1) since 2026-12-13, and W_ORDER is the
+        14 findings at or above two stars."""
+        out = call(self.W, min_stars=2, limit=25)
         self.assertIs(out.filters.include_sensitive, True)
         self.assertEqual([f.genes[0].symbol for f in out.findings], W_ORDER)
         self.assertEqual(out.total_matches, 14)
         self.assertEqual(out.held_back.below_min_stars, 1)
         self.assertEqual(out.held_back.sensitive_genes, 0)
-        self.assertEqual(out.held_back.below_min_stars_call, "clinical_variants(min_stars=1)")
+        # the floor is the default, so the call that shows what the raised bar held back
+        # is the plain default call: it drops min_stars instead of naming it (2026-12-13)
+        self.assertEqual(out.held_back.below_min_stars_call, "clinical_variants()")
         self.assertIsNone(out.held_back.sensitive_genes_call)
-        self.assertEqual(out.next, ["clinical_variants(min_stars=1)"])
+        self.assertEqual(out.next, ["clinical_variants()"])
         # none of the gate's notes may appear on an ordinary call, and no note or call
         # string may tell the caller to pass a parameter that is already the default
         for note in (clinical.SENSITIVE_NOTE.format(n=1),
@@ -1117,24 +1125,41 @@ class MainWorldTests(_World):
         self.assertEqual(out.acmg.reportable_findings, 2)   # APC and BRCA2
         self.assertIsNone(out.sex_check)
 
+    def test_the_default_star_bar_is_the_floor_and_holds_nothing_back(self):
+        """Owner decision 2026-12-13: `min_stars` defaults to 1, the lowest review level
+        ClinVar assigns, so no record is held back for having a single submitter. RECD is
+        this world's one-star finding: on the default call it is shown, nothing is counted
+        below the bar, and no note or call string offers a lower one -- there is none to
+        offer. 0-star records are a separate matter and stay out at every setting
+        (test_zero_star_never_mentioned). This is the test that fails if the bar creeps
+        back up."""
+        out = call(self.W, limit=25)
+        self.assertEqual(out.filters.min_stars, 1)
+        self.assertIn("RECD", [f.genes[0].symbol for f in out.findings])
+        self.assertEqual(one(out, "RECD").stars, 1)
+        self.assertEqual(out.total_matches, len(W_ORDER) + 1)
+        self.assertEqual(out.held_back.below_min_stars, 0)
+        self.assertIsNone(out.held_back.below_min_stars_call)
+        self.assertFalse([s for s in out.notes + out.next if "min_stars" in s])
+
     def test_the_gate_closed_view_order_and_held_back(self):
         """Why: the other side of D29. `include_sensitive=False` must still do everything
         the old default did -- hide the BRCA2 finding, count it, name the call that shows
         it -- so a client that wants those genes left out of a conversation still can.
         The call it names is now the plain default call, because opening the gate means
-        dropping the argument rather than adding one."""
-        out = call(self.W, include_sensitive=False, limit=25)
+        dropping the argument rather than adding one. min_stars=2 is pinned: the default is the floor (1) since 2026-12-13."""
+        out = call(self.W, min_stars=2, include_sensitive=False, limit=25)
         self.assertIs(out.filters.include_sensitive, False)
         self.assertEqual([f.genes[0].symbol for f in out.findings], W_ORDER_GATE_SHUT)
         self.assertEqual(out.total_matches, 13)
         self.assertEqual(out.held_back.below_min_stars, 1)
         self.assertEqual(out.held_back.sensitive_genes, 1)
         self.assertEqual(out.held_back.below_min_stars_call,
-                         "clinical_variants(min_stars=1, include_sensitive=False)")
-        self.assertEqual(out.held_back.sensitive_genes_call, "clinical_variants()")
-        self.assertEqual(out.next, ["clinical_variants(min_stars=1, "
-                                    "include_sensitive=False)",
-                                    "clinical_variants()"])
+                         "clinical_variants(include_sensitive=False)")
+        self.assertEqual(out.held_back.sensitive_genes_call,
+                         "clinical_variants(min_stars=2)")
+        self.assertEqual(out.next, ["clinical_variants(include_sensitive=False)",
+                                    "clinical_variants(min_stars=2)"])
         self.assertIn(clinical.SENSITIVE_NOTE.format(n=1), out.notes)
         self.assertEqual(out.acmg.reportable_findings, 1)   # APC only; BRCA2 is hidden
         self.assertIsNone(out.sex_check)
@@ -1300,9 +1325,9 @@ class MainWorldTests(_World):
                           out.held_back.sensitive_genes), (0, 0, 0))
         # with the gate open (the default) the zero-findings note has no "outside the
         # genes that carry a second opt-in" clause to add: nothing was left out
-        self.assertIn("no matching P/LP ClinVar variants at >= 2 stars", out.notes)
+        self.assertIn("no matching P/LP ClinVar variants at >= 1 stars", out.notes)
         shut = call(self.W, gene="RECZ", include_sensitive=False)
-        self.assertIn("no matching P/LP ClinVar variants at >= 2 stars outside the genes "
+        self.assertIn("no matching P/LP ClinVar variants at >= 1 stars outside the genes "
                       "that carry a second opt-in", shut.notes)
 
     def test_condition_not_specified(self):
@@ -1334,15 +1359,16 @@ class MainWorldTests(_World):
 
     def test_zero_findings_with_held_back_never_reads_as_none(self):
         """Why: spec test 19. "Nothing found" when findings sit behind a gate would be a
-        false all-clear."""
-        out = call(self.W, gene="RECD")
+        false all-clear. min_stars=2 is pinned: the default is the floor (1) since 2026-12-13: RECD is a one-star finding, so at the
+        default it is shown rather than held back and there is no gate to test."""
+        out = call(self.W, gene="RECD", min_stars=2)
         self.assertEqual(out.total_matches, 0)
         self.assertEqual(out.held_back.below_min_stars, 1)
         text = " ".join(out.notes).lower()
         self.assertNotIn("no matching", text)
         self.assertNotIn("none", text)
         self.assertIn("this is not a negative result", text)
-        self.assertEqual(out.next, ["clinical_variants(gene='RECD', min_stars=1)"])
+        self.assertEqual(out.next, ["clinical_variants(gene='RECD')"])
 
     def test_paging_has_no_overlap_or_gap(self):
         """Why: spec test 16/26. Following the paging `next` call must give every finding
@@ -1408,7 +1434,7 @@ class MainWorldTests(_World):
         out = call(self.W, gene="NOPE")
         self.assertEqual(out.findings, [])
         self.assertIn("no ClinVar P/LP records for gene NOPE in this catalog", out.notes)
-        self.assertEqual(call(self.W, gene="   ").total_matches, 14)
+        self.assertEqual(call(self.W, gene="   ", min_stars=2).total_matches, 14)
         self.assertIsNone(call(self.W, gene="   ").filters.gene)
 
     def test_lower_case_gene_through_the_pipeline(self):
@@ -1416,7 +1442,7 @@ class MainWorldTests(_World):
         caller's own spelling."""
         out = call(self.W, gene="hfe", min_stars=3)
         self.assertEqual(out.held_back.below_min_stars, 1)
-        self.assertEqual(out.next, ["clinical_variants(gene='hfe', min_stars=1)"])
+        self.assertEqual(out.next, ["clinical_variants(gene='hfe')"])
         self.assertEqual(out.filters.gene, "hfe")
 
     def test_no_call_note_is_global(self):
@@ -1564,7 +1590,7 @@ class AcmgDegradedTests(_World):
             clinical._ACMG_CACHE = None
             with mock.patch.object(clinical, "ACMG_PATH", path), \
                     self.assertLogs("genoscope.acmg", "ERROR"):
-                out = call(self.W, limit=25)
+                out = call(self.W, min_stars=2, limit=25)
                 err = call(self.W, acmg_only=True)
             self.assertEqual(out.total_matches, 14)
             self.assertIsNone(out.acmg)
@@ -1619,7 +1645,10 @@ class SmallWorldTests(_World):
                   ("chr2", 2100, None, "G", "A", "0/1", 5, 50)]
         gencc = [_ar("RECC", "MONDO:0000103"), _ar("MUTYH", "MONDO:0012041"),
                  _ar("RECL", "MONDO:0000104")]
-        out = call(self.world(genome, recs, gencc, "two"), limit=25)
+        # min_stars=2 is pinned: RECL's partner has one star, and
+        # "partner_below_min_stars" is only reachable above the floor (default 1 since
+        # 2026-12-13).
+        out = call(self.world(genome, recs, gencc, "two"), min_stars=2, limit=25)
         recc = by_gene(out, "RECC")
         self.assertEqual([f.interpretation for f in recc], ["two_variants_phase_unknown"] * 2)
         self.assertEqual(recc[0].same_gene_partners, [recc[1].clinvar.variation_id])
@@ -1791,10 +1820,10 @@ class SmallWorldTests(_World):
         w = self.world([("chr13", 32900000, None, "C", "T", "0/1")],
                        [rec(13, 32900000, 1, "C", "T", gene="BRCA2:675", stars=1)],
                        [g("RECA")], "sens1")
-        out = call(w, include_sensitive=False)
+        out = call(w, min_stars=2, include_sensitive=False)
         self.assertEqual((out.held_back.sensitive_genes, out.held_back.below_min_stars),
                          (1, 0))
-        opened = call(w)
+        opened = call(w, min_stars=2)
         self.assertEqual((opened.held_back.sensitive_genes,
                           opened.held_back.below_min_stars), (0, 1))
         self.assertEqual(one(call(w, min_stars=1), "BRCA2").stars, 1)
@@ -1901,7 +1930,7 @@ class SexChromosomeTests(_World):
         w = self.world([("chrX", _X, None, "G", "A", "1/1")],
                        [rec("X", _X, 1, "G", "A", gene="XLG:1", stars=1)],
                        X_GENCC, "x_held", sex="male")
-        out = call(w)
+        out = call(w, min_stars=2)      # the finding has one star; the floor shows it
         self.assertEqual(out.findings, [])
         self.assertEqual(out.held_back.below_min_stars, 1)
         self.assertEqual(out.sex_check.inferred, "male")
@@ -2088,7 +2117,7 @@ class ReviewFixTests(_World):
             self.assertEqual(sum(n.startswith(D18_SENTENCE[:40]) for n in a.notes), 1, kw)
         out = call(with_hidden, gene="SOD1-DT", min_stars=1, **shut)
         self.assertIn(D18_SENTENCE.format(
-            call="clinical_variants(gene='SOD1-DT', min_stars=1)"), out.notes)
+            call="clinical_variants(gene='SOD1-DT')"), out.notes)
         self.assertEqual([f.clinvar.variation_id for f in out.findings], [9002])
         # the unfiltered query is the one place the hidden findings are counted; the
         # hidden no-call site (BRCA2) is not counted as a no-call either
@@ -2096,8 +2125,10 @@ class ReviewFixTests(_World):
         self.assertEqual(out.held_back.sensitive_genes, 4)
         self.assertFalse(any("no-call" in n for n in out.notes))
         self.assertEqual(call(without, **shut).held_back.sensitive_genes, 0)
-        # the review repro: BRCA1 + SOD1 + LRRK2 het, acmg_only used to count 1 (BRCA1)
-        out = call(with_hidden, acmg_only=True, **shut)
+        # the review repro: BRCA1 + SOD1 + LRRK2 het, acmg_only used to count 1 (BRCA1).
+        # min_stars=2: HFE's record has one star, and at the floor (the default since
+        # 2026-12-13) it joins the page and buries the single-finding assertion.
+        out = call(with_hidden, acmg_only=True, min_stars=2, **shut)
         self.assertEqual([f.genes[0].symbol for f in out.findings], ["APC"])
         self.assertEqual(out.held_back.sensitive_genes, 0)
         # the open default: the filtered answers now differ between the two worlds,
@@ -2491,7 +2522,10 @@ def mask_condition_names(out):
 
 
 _D28_ECHO = re.compile(r", show_withheld_condition_names=True"
-                       r"|show_withheld_condition_names=True, ")
+                       r"|show_withheld_condition_names=True, "
+                       # since 2026-12-13 min_stars=1 is the default and is dropped from
+                       # call strings, so the flag can be the only argument left
+                       r"|show_withheld_condition_names=True")
 
 
 _LONG_NAME = ("BRCA2-related hereditary predisposition to breast, ovarian, pancreatic "
@@ -2644,15 +2678,17 @@ class NarrowConditionNameOptInTests(_World):
         (D29: opening it means dropping `include_sensitive=False`, not adding a `True`)."""
         w, _ = self.worlds()
         shut = {"include_sensitive": False}
-        out = call(w, show_withheld_condition_names=True, **shut)
+        # min_stars=2: at the floor (the default since 2026-12-13) nothing is held back
+        # by stars at all, so there would be no below_min_stars_call to echo the option in
+        out = call(w, min_stars=2, show_withheld_condition_names=True, **shut)
         self.assertEqual(out.held_back.below_min_stars_call,
-                         "clinical_variants(min_stars=1, include_sensitive=False, "
+                         "clinical_variants(include_sensitive=False, "
                          "show_withheld_condition_names=True)")
         self.assertEqual(out.held_back.sensitive_genes_call,
-                         "clinical_variants(show_withheld_condition_names=True)")
+                         "clinical_variants(min_stars=2, "
+                         "show_withheld_condition_names=True)")
         paged = call(w, min_stars=1, limit=2, show_withheld_condition_names=True, **shut)
-        self.assertEqual(paged.next[-1], "clinical_variants(min_stars=1, "
-                                         "include_sensitive=False, "
+        self.assertEqual(paged.next[-1], "clinical_variants(include_sensitive=False, "
                                          "show_withheld_condition_names=True, limit=2, "
                                          "offset=2)")
         rest = call(w, min_stars=1, limit=2, show_withheld_condition_names=True, offset=2,
@@ -2668,7 +2704,13 @@ class NarrowConditionNameOptInTests(_World):
         can be much longer, so the page can only grow. Measured, not reasoned about: a
         full page of long withheld names must still come back as a response within
         `config.max_response_chars()` -- shed and marked if it has to be, never a
-        response_too_large where the redacted call answered."""
+        response_too_large where the redacted call answered.
+
+        The cap is pinned at 50,000 -- the figure this fixture's 26 long-named findings
+        were sized against. The default rose to 100,000 on 2026-12-13, at which the whole
+        page fits and nothing sheds, so against the default the shed and paging
+        assertions below would stop measuring anything. The default's own value is pinned
+        by test_steering_text."""
         recs, rows = [], []
         for i in range(26):
             names = "|".join(_LONG_NAME.format(i=f"{i}.{j}").replace(" ", "_")
@@ -2679,11 +2721,13 @@ class NarrowConditionNameOptInTests(_World):
         w = self.world(rows, recs, [], "d28_long")
         # the gate is closed on both calls, because that is where the redaction this
         # measures exists at all (D29); the open-gate worst case is the test below
-        plain = call(w, limit=25, include_sensitive=False)
-        out = call(w, limit=25, include_sensitive=False,
-                   show_withheld_condition_names=True)
-        with use(w):
-            cap = config.max_response_chars()
+        env = mock.patch.dict(os.environ, {"GENOSCOPE_MAX_RESPONSE_CHARS": "50000"})
+        with env:
+            plain = call(w, limit=25, include_sensitive=False)
+            out = call(w, limit=25, include_sensitive=False,
+                       show_withheld_condition_names=True)
+            with use(w):
+                cap = config.max_response_chars()
         self.assertEqual(cap, 50_000)
         self.assertIsInstance(out, clinical.ClinicalVariantsOut)
         self.assertLessEqual(len(out.model_dump_json()), cap)
@@ -2694,8 +2738,9 @@ class NarrowConditionNameOptInTests(_World):
         self.assertGreater(plain.returned, out.returned)
         self.assertTrue(out.truncated)
         self.assertIn(f"offset={out.returned}", out.truncation)
-        rest = call(w, limit=25, offset=out.returned, include_sensitive=False,
-                    show_withheld_condition_names=True)
+        with env:
+            rest = call(w, limit=25, offset=out.returned, include_sensitive=False,
+                        show_withheld_condition_names=True)
         self.assertLessEqual(len(rest.model_dump_json()), cap)
         self.assertEqual(len({f.id for f in out.findings + rest.findings}),
                          out.returned + rest.returned)
@@ -2721,7 +2766,7 @@ class NarrowConditionNameOptInTests(_World):
         w = self.world(rows, recs, [], "d29_long")
         with use(w):
             cap = config.max_response_chars()
-        self.assertEqual(cap, 50_000)
+        self.assertEqual(cap, 100_000)
         out = call(w, limit=25)                         # the default: gate open
         self.assertIsInstance(out, clinical.ClinicalVariantsOut)
         self.assertLessEqual(len(out.model_dump_json()), cap)

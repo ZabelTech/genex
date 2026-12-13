@@ -874,7 +874,7 @@ class DeckNoteTests(unittest.TestCase):
                                      "pass min_evidence='C' to include them",
                                      "no candidates for lens 'surprising'"])
         with stub_sources(surprising=src):
-            out = self.deck()
+            out = self.deck(min_evidence="B")     # the default is the floor since 2026-12-13
         self.assertNotIn("no candidates for lens 'surprising'", out.notes)
         self.assertEqual([n for n in out.notes if "withheld" in n],
                          ["4 more candidate(s) graded below B were withheld; pass "
@@ -896,7 +896,20 @@ class DeckNoteTests(unittest.TestCase):
         src = stub_result([], withheld=3, shortfall=["ignored"])
         with stub_sources(fun=src):
             self.assertIn("3 more candidate(s) graded below B were withheld; pass "
-                          "min_evidence='C' to include them", self.deck().notes)
+                          "min_evidence='C' to include them",
+                          self.deck(min_evidence="B").notes)
+
+    def test_the_deck_withheld_note_at_the_floor_offers_no_bar_to_pass(self):
+        """At 'D' -- the default since 2026-12-13 -- nothing lies below the bar, so no real
+        source can report a withheld item (see the real-source test below). Should one ever
+        do so, the note gives the count alone: "pass min_evidence='D'" would be advice to
+        pass the bar already in force, and a stale next-lower-grade lookup would raise a
+        KeyError instead."""
+        src = stub_result([], withheld=3, shortfall=["ignored"])
+        with stub_sources(fun=src):
+            notes = self.deck().notes
+        self.assertIn("3 more candidate(s) were withheld", notes)
+        self.assertFalse(any("min_evidence=" in n and "withheld" in n for n in notes))
 
     def test_no_withheld_note_at_grade_d_because_nothing_lies_below_it(self):
         """Run against the REAL sources, not a stub: the claim is that no source can
