@@ -97,7 +97,7 @@ from this repo). Refresh tokens are **on in prod** via `GENOSCOPE_AS_REFRESH_ENA
 in `fly.toml`'s `[env]`: the access token is short-lived (1h) and the client renews it
 silently with a 30-day refresh token instead of re-running the browser login. The source
 default is off, so local runs and the hermetic tests are unaffected. Tune with
-`GENOSCOPE_AS_ACCESS_TTL` (default 3600s) and `GENOSCOPE_AS_REFRESH_TTL` (default 30d).
+`GENOSCOPE_AS_ACCESS_TTL` (default 1 year) and `GENOSCOPE_AS_REFRESH_TTL` (default 30d).
 
 ## 3. Seed the volume (one-time, ~29 GB)
 
