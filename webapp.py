@@ -852,9 +852,38 @@ def _read_log_tail(job_dir: Path) -> str:
     return "\n".join(lines[-LOG_TAIL_LINES:])
 
 
+def _public_base_url(request: Request) -> str:
+    """The origin as a browser sees it, e.g. `https://host`.
+
+    uvicorn runs without --proxy-headers (Dockerfile CMD), so behind Fly's TLS proxy the
+    ASGI scheme is plain `http` while the browser spoke HTTPS. Trust `X-Forwarded-Proto`
+    for the scheme and the `Host` header for the authority, falling back to the request's
+    own view when the headers are absent (a direct local run).
+    """
+    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme)
+    proto = proto.split(",")[0].strip() or "https"
+    host = request.headers.get("host") or request.url.netloc
+    return f"{proto}://{host}"
+
+
 @app.get("/", response_class=HTMLResponse)
 def index(request: Request):
     return TEMPLATES.TemplateResponse("index.html", {"request": request})
+
+
+@app.get("/connect", response_class=HTMLResponse)
+def connect(request: Request):
+    """How to point an AI assistant at this genome: the MCP address and the steps.
+
+    The upload UI links here once a job reaches `done`, so the moment the pipeline
+    finishes the person is told the thing they built is reachable and how. The address
+    is rendered rather than typed into the template because it differs per deployment,
+    and because the `/mcp` suffix is load-bearing: without it a client cannot discover
+    the resource to request a token for.
+    """
+    return TEMPLATES.TemplateResponse(
+        "connect.html",
+        {"request": request, "mcp_url": f"{_public_base_url(request)}/mcp"})
 
 
 @app.get("/health")
