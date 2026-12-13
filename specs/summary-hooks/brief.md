@@ -49,7 +49,7 @@ A review of all model-facing text and results found:
 - `Finding.content` for SNPedia findings is raw MediaWiki wikitext (`_wikitext`,
   tools.py:62): templates such as `{{Rsnum|...}}` and `{{ population diversity ...}}`,
   `[[links]]`, `{{PMID|123|OA=1}}`. The model has to translate it, and it costs
-  response budget (`max_response_chars`, default 50,000).
+  response budget (`max_response_chars`, default 100,000).
 - A new session has no cheap "what is in this genome" call. A user faces a blank chat
   box; an agent's first call is a guess.
 

@@ -135,7 +135,7 @@ LIMIT_FRAGMENTS = (
 BOTH_COPIES = tuple(f for f, _, _ in LIMIT_FRAGMENTS) + ("no dosing",)
 # Stated in INSTRUCTIONS only: the mechanics a client needs, not the honesty quotations.
 INSTRUCTIONS_ONLY = ("no_coverage", "not read", "no medical advice", "include_sensitive",
-                     "clinical_variants", "50,000", "truncated", "response_too_large",
+                     "clinical_variants", "100,000", "truncated", "response_too_large",
                      "claim-level:", "paper-type proxy:", "score-level:")
 _PROXY_WORDING = "judging by the kind of studies cited"
 _BASIS_PREFIXES = ("claim-level:", "paper-type proxy:", "score-level:")
@@ -442,13 +442,13 @@ class LimitsPinnedTests(unittest.TestCase):
                         "the proxy wording is not in the same sentence as its prefix")
 
     def test_the_cap_number_is_the_configured_default(self):
-        """Why: the paging sentence quotes 50,000. If the default moves, the text sends
+        """Why: the paging sentence quotes 100,000. If the default moves, the text sends
         clients looking for a boundary that is no longer there."""
         env = {k: v for k, v in os.environ.items()
                if k != "GENOSCOPE_MAX_RESPONSE_CHARS"}
         with mock.patch.dict(os.environ, env, clear=True):
-            self.assertEqual(config.max_response_chars(), 50_000)
-        self.assertIn("50,000", app.INSTRUCTIONS)
+            self.assertEqual(config.max_response_chars(), 100_000)
+        self.assertIn("100,000", app.INSTRUCTIONS)
 
     def test_the_sensitive_gate_names_the_genes_the_code_holds_back(self):
         """Why: INSTRUCTIONS tells a client that `include_sensitive=False` withholds

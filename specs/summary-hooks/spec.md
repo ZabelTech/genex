@@ -51,7 +51,7 @@ clients drop server `instructions`), and until now results steer only on errors.
 - Tools are `@mcp.tool()` over `@tool_guard` (tools.py:112), blocking SQLite work via
   `asyncio.to_thread`, errors via `GenoscopeError` -> `ErrorOut`. List outputs subclass
   `Capped` (schemas.py:21) and are trimmed by `_cap_response` to `max_response_chars`
-  (default 50,000). `usage.record` reads `total_matches`/`LIST_FIELD` generically, so a new
+  (default 100,000). `usage.record` reads `total_matches`/`LIST_FIELD` generically, so a new
   non-`Capped` model is logged with `result=None` (as `AncestryOut` is today); no change to
   `usage.py` is needed.
 - No in-process caching exists in `mcp_server/` (only the `_LIFTOVER` chain cache in

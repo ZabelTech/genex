@@ -30,7 +30,7 @@ INSTRUCTIONS = (
     "Gate: clinical_variants returns disease-causing ClinVar variants; call it only "
     "when the person asks. include_sensitive=False withholds BRCA1/2 and the adult-onset "
     "neurodegeneration genes.\n"
-    "Paging: over 50,000 characters a response is cut, truncated set and a note naming "
+    "Paging: over 100,000 characters a response is cut, truncated set and a note naming "
     "the offset to continue from; one oversized item returns response_too_large. Page "
     "with limit and offset (max_results for search_literature).\n"
     "Tell three to five findings, not a list: what they carry; how common it is in "

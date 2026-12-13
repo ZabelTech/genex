@@ -396,7 +396,7 @@ was re-checked against `mcp_server/traits_panel.json` and holds (every `traits` 
 | the sensitive-genes gate — **withdrawn as a default by [[clinical-variants]] D29**; `include_sensitive` now defaults to `True`, so this row describes a caller's option, not an opt-in the person must give | it is open unless the caller passes `include_sensitive=False` | the caller, on behalf of a person who says they would rather not see those genes; nothing is asked a second time | with `include_sensitive=False`: findings in BRCA1/2 and the adult-onset neurodegeneration genes are hidden; counted in `held_back.sensitive_genes` only on an unfiltered query; a direct `gene=` query for one returns `SENSITIVE_GENE_QUERY_NOTE` and no count; a condition name that names such a gene is withheld (D26), and `show_withheld_condition_names=True` shows that name alone, without opening this gate (D28) |
 
 Response cap: `config.max_response_chars()` = `$GENOSCOPE_MAX_RESPONSE_CHARS`, default
-**50,000** characters of serialized JSON, with three outcomes.
+**100,000** characters of serialized JSON, with three outcomes.
 
 | Outcome | When | Tools |
 |---|---|---|

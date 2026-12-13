@@ -64,7 +64,8 @@ Two decisions shape it (both settled — see Decisions): the over-budget behavio
 exact **by-id lookups are exempt** from the cap and serve as the full-content escape
 hatch the hard error points to.
 
-- **The measure.** `MAX_RESPONSE_CHARS = 50_000`, the length of the serialized
+- **The measure.** `MAX_RESPONSE_CHARS = 100_000` (50_000 as shipped; raised
+  2026-12-13 by owner decision), the length of the serialized
   result — `len(model.model_dump_json())` for the Out models, `len(text)` for the
   `region` JSON string. Characters of the emitted JSON (the unit the user asked for;
   ≈ 12–16k tokens). Override via `GENOSCOPE_MAX_RESPONSE_CHARS`, read once in

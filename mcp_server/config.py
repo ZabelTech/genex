@@ -323,14 +323,15 @@ def as_client_id_allowlist() -> set[str]:
 
 def max_response_chars() -> int:
     """Ceiling on a tool response's serialized JSON length (response-size-limit
-    spec). $GENOSCOPE_MAX_RESPONSE_CHARS, else 50_000. Resolved per call so a test or
-    operator can retune it without a restart. A non-integer value degrades to the
-    default rather than crashing the tool edge."""
+    spec). $GENOSCOPE_MAX_RESPONSE_CHARS, else 100_000 (raised from 50_000 by owner
+    decision, 2026-12-13). Resolved per call so a test or operator can retune it without
+    a restart. A non-integer value degrades to the default rather than crashing the tool
+    edge."""
     v = os.environ.get("GENOSCOPE_MAX_RESPONSE_CHARS")
     try:
-        return int(v) if v else 50_000
+        return int(v) if v else 100_000
     except ValueError:
-        return 50_000
+        return 100_000
 
 
 def usage_log_path() -> str | None:
