@@ -159,7 +159,8 @@ def fetch_cpic(f: Fetcher) -> dict:
             "cpic_gene_result.json"),
         "pairs": f.json(cpic_url("pair_view", f"genesymbol=in.({genes})"), "cpic_pair_view.json"),
         "recommendations": f.json(cpic_url(
-            "recommendation_view", "select=drugname,lookupkey,classification,population"),
+            "recommendation_view", "select=drugname,lookupkey,classification,population,"
+            "drugrecommendation,implications"),
             "cpic_recommendation_view.json"),
         "release": f.json(CPIC_RELEASE_URL, "cpic_release_latest.json"),
     }
@@ -432,6 +433,37 @@ def classification_for(gene: str, drug: str, lookup: str, recs: list[dict]):
     return cl, []
 
 
+def recommendation_text_for(gene: str, drug: str, lookup: str, recs: list[dict]):
+    """-> (recommendation map, implication map), keyed like the classification map
+    (phenotype key -> population -> text): CPIC's own wording of what to do for that
+    phenotype and of what the phenotype means for the drug. Empty where CPIC gives no
+    text. Only single-gene rows, as `classification_for` (a multi-gene row's text is
+    about a combination this tool does not call)."""
+    rec: dict = {}
+    imp: dict = {}
+    for r in recs:
+        key = r.get("lookupkey") or {}
+        if r.get("drugname") != drug or set(key) != {gene}:
+            continue
+        k = str(key[gene]).strip()
+        if lookup == "activity_score" and is_numeric(k):
+            k = canonical_score(k)
+        pop = str(r.get("population") or "general").strip()
+        implication = r.get("implications")
+        if isinstance(implication, dict):
+            implication = implication.get(gene)
+        for out, val, what in ((rec, r.get("drugrecommendation"), "recommendation"),
+                               (imp, implication, "implication")):
+            val = " ".join(str(val or "").split())
+            if not val or val.lower() == "n/a":
+                continue
+            prev = out.setdefault(k, {}).get(pop)
+            if prev is not None and prev != val:
+                raise BuildError(f"{gene} x {drug}: conflicting {what} for {k}/{pop}")
+            out[k][pop] = val
+    return rec, imp
+
+
 def build_drugs(gene: str, lookup: str, pairs: list[dict], recs: list[dict]) -> list[dict]:
     out = []
     for p in sorted(filter_pairs(pairs), key=lambda p: p["drugname"]):
@@ -443,6 +475,11 @@ def build_drugs(gene: str, lookup: str, pairs: list[dict], recs: list[dict]) -> 
              "other_genes": others}
         if cl:
             d["classification"] = cl
+            rec, imp = recommendation_text_for(gene, p["drugname"], lookup, recs)
+            if rec:
+                d["recommendation"] = rec
+            if imp:
+                d["implication"] = imp
         out.append(d)
     return out
 

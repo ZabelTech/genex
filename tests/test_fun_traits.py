@@ -1141,7 +1141,7 @@ class DocstringTests(unittest.TestCase):
         # appear so a caller can tell the three kinds of grade apart (claim-evidence §3).
         for prefix in ("claim-level:", "paper-type proxy:", "score-level:"):
             self.assertIn(prefix, d)
-        self.assertLess(len(d), 1500)
+        self.assertLess(len(d), 2000)
 
 
 if __name__ == "__main__":

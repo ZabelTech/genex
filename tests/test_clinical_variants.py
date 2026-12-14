@@ -1532,7 +1532,7 @@ class MainWorldTests(_World):
         tools = {t.name: t for t in run(mcp.list_tools())}
         d = tools["clinical_variants"].description
         self.assertTrue(" ".join(d.split()).startswith("Use when"))
-        self.assertLessEqual(len(" ".join(d.split())), 1500)
+        self.assertLessEqual(len(" ".join(d.split())), 2000)
         self.assertEqual(set(tools["clinical_variants"].inputSchema["properties"]),
                          {"min_stars", "gene", "acmg_only", "include_sensitive",
                           "show_withheld_condition_names", "limit", "offset"})
@@ -2925,4 +2925,4 @@ class ClaimGradeTests(_World):
         d = " ".join(clinical_variants.__doc__.split())
         self.assertIn("Each finding's `grade`/`basis` rest on ClinVar's review status, "
                       "not on discover's grades.", d)
-        self.assertLess(len(d), 1500)
+        self.assertLess(len(d), 2000)

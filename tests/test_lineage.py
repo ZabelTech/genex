@@ -2686,7 +2686,7 @@ class ToolTests(_Base):
         self.assertIn("lineage", tools_)
         d = " ".join(tools_["lineage"].description.split())
         self.assertTrue(d.startswith("Use when"))
-        self.assertLessEqual(len(d), 1500)
+        self.assertLessEqual(len(d), 2000)
         for m in re.finditer(r"\b([a-z][a-z_]*)\(([^()]*)\)", d):
             self.assertIn(m.group(1), tools_, m.group(0))
         for word in ("percentage", "one line of descent", "sub-branches", "available"):

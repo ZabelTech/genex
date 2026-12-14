@@ -793,6 +793,11 @@ class DeckShapeTests(unittest.TestCase):
             default = run(discover())
             explicit = run(discover(lens="highlights", limit=8))
         self.assertEqual(default.lens, "highlights")
+        # `more_results` echoes the call it was given, so it is the one field that
+        # differs: each names its own next page, at the same offset.
+        self.assertIn("Next page: discover(offset=8).", default.more_results)
+        self.assertIn("Next page: discover(limit=8, offset=8).", explicit.more_results)
+        default.more_results = explicit.more_results = None
         self.assertEqual(default.model_dump_json(), explicit.model_dump_json())
 
     def test_default_limit_is_eight_for_highlights_and_five_elsewhere(self):

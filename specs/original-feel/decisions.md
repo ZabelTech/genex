@@ -121,3 +121,37 @@ Binding. These amend `specs/steering-v2` and supersede the parts of it noted bel
   suffix, traits-v2's blood-group sentence and claim-evidence D14 (the prescriber
   clause in `why`). `tests/test_steering_text.py::NoDisclaimerTests` and
   `tests/test_clinical_variants.py::NoDisclaimerTests` fail if one returns.
+
+- **O11 (owner: "where does this limit come from, can you raise it?").** The length
+  ceilings on steering text are this project's own (steering-v2), not a client or
+  protocol limit. Raised: 5,000 characters each for `INSTRUCTIONS` and `GoodBasePrompt`
+  (were 4,400 and 4,300), 2,000 per tool description (was 1,500; 1,900 for
+  `query_findings`), 18,000 for the eleven descriptions together (was 15,300). They stay
+  ceilings so growth is a decision. The verification rounds show the full instructions
+  reach the model: every answer followed rules that sit in their last paragraph.
+
+- **O12 (owner: "also return the recommendation text itself for pharmacogenetics").**
+  A drug pair now carries `recommendation` (CPIC's own text for the called phenotype,
+  dosing included) and `implication` (what the phenotype does to the drug), beside
+  `classification`. Shaped like `classification`: one value for one phenotype, a map by
+  phenotype when several are possible, a map by population inside either when CPIC
+  words them differently. `build_pgx_data.py` reads `drugrecommendation` and
+  `implications` from CPIC's `recommendation_view`; only single-gene rows are used, as
+  for `classification`. The shipped bundle was rebuilt on 2026-12-14 against CPIC
+  1.62.0: the gene bodies are identical to the 1.61.0 bundle apart from the two new
+  fields. Before this the tool returned a strength label and a link, so every dose in
+  an answer came from a web lookup and a client without search had none to give.
+
+- **O13 (owner: "if there are more and not all have paged it should highlight it to
+  the user").** Checked: of the six tools that page with `offset`, only
+  `clinical_variants` and `list_vocabulary` named the call for the next page; `discover`,
+  `query_findings`, `polygenic_scores` and `search_literature` returned `total_matches`
+  and nothing else (on the test genome `discover()` returned 8 of 84 and
+  `discover(lens='risks')` 5 of 229 with no hint). Now the tool edge sets
+  `more_results` on every paged response that is not the whole list: the range
+  returned, how many were left, the exact call for the next page, and the instruction
+  to page on or tell the person how many were left out. It is computed from the list
+  actually returned, so it agrees with `truncation` when the size cap shortened the
+  page. `next` is not changed. The briefings, the skill and each paged tool's
+  description point at the field.
+

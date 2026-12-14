@@ -471,8 +471,9 @@ class CarriedGenotypesRegressionTests(_WorldCase):
         self.assertNotIn("gq", Finding.model_fields)
         self.assertIn("call", Finding.model_fields)
         self.assertEqual(set(FindingsOut.model_fields),
-                         {"truncated", "truncation", "total_matches", "findings",
-                          "clumped", "retracted_excluded", "suggestion", "next"})
+                         {"truncated", "truncation", "more_results", "total_matches",
+                          "findings", "clumped", "retracted_excluded", "suggestion",
+                          "next"})
 
     def test_pairs_carry_the_matched_genome_row_by_position(self):
         """The helper hands back the genome row that matched (ACTN3 keyed rs1857733425
@@ -1054,7 +1055,7 @@ class DiscoverEnvelopeTests(_WorldCase):
         for ex in ("discover()", "discover(lens='good_news')",
                    "discover(lens='polygenic_extremes', min_evidence='C')"):
             self.assertIn(ex, d)
-        self.assertLess(len(d), 1500)
+        self.assertLess(len(d), 2000)
         # "not medical advice" was dropped from this description (steering-v2 D2): the
         # disclaimer belongs where it is sent every session (app.INSTRUCTIONS, line 1,
         # pinned by test_steering_text) and `discover`'s own response never carried it,

@@ -232,9 +232,10 @@ def pharmacy_prep() -> str:
         "(copy number and hybrid alleles are invisible in these calls), G6PD, HLA-A and "
         "HLA-B among them. A normal result in the panel says nothing about "
         "them.\n"
-        "5. For drug pairs, give the drug, CPIC's level, the guideline link and what "
-        "CPIC's guideline recommends for their phenotype, dosing guidance included, "
-        "attributed to CPIC; `classification` is the strength of that recommendation. "
+        "5. For drug pairs, give the drug, CPIC's level, the guideline link and the "
+        "`recommendation` as returned: it is CPIC's own text for their phenotype, "
+        "dosing guidance included. `implication` says what the phenotype does to the "
+        "drug; `classification` is the strength of the recommendation. "
         "List the affected medicines, the adjustment the guideline recommends for each, "
         "and the drug interactions.\n"
         f"{_LIMITS_POINTER}"
@@ -322,7 +323,11 @@ specific, pharmacogenomics for medicines, lineage for deep ancestry, \
 clinical_variants whenever a question bears on disease risk, cancer or carrier \
 status, and \
 list_vocabulary when you cannot read this server's resources. Follow the `next` calls \
-results offer.
+results offer. If a result has `more_results`, it is one page of a longer list and \
+names the call for the next page. When the person asks for all, every, a full, \
+complete, exhaustive or comprehensive answer, fetch every page before you answer. \
+Otherwise page until you have what the question needs, and tell the person how many \
+results you left unread.
 
 ## Telling a finding
 Answer every question as a report: key finding first, then a titled section per theme \

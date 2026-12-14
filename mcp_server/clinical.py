@@ -1226,7 +1226,8 @@ async def clinical_variants(min_stars: int = 1, gene: str | None = None,
     (none; one gene), `acmg_only` false (true keeps ACMG-list genes),
     `include_sensitive` true (false hides BRCA1/2 and neurodegeneration genes, counted
     only if unfiltered), `show_withheld_condition_names` false (true unredacts a
-    withheld condition name, nothing else), `limit` 10 (1-25) with `offset` 0.
+    withheld condition name, nothing else), `limit` 10 (1-25) with `offset` 0;
+    `more_results` gives the next call.
     Failures: `min_stars`, `limit` and `offset` are validated, never clamped: out of
     range is an error. A missing catalog is a not_found error with the build command.
     A missing finding was not detected by this method: `cannot_see` lists what it

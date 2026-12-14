@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import bisect
 import functools
+import inspect
 import json
 import logging
 import math
@@ -139,12 +140,14 @@ def tool_guard(fn):
     """The tool edge. Converts a raised GenoscopeError into a structured ErrorOut
     (never raise across the MCP boundary), then enforces the response-size cap on the
     success payload (response-size-limit spec)."""
+    sig = inspect.signature(fn)
+
     @functools.wraps(fn)
     async def wrapper(*a, **k):
         t0 = time.perf_counter()
         try:
             result = await fn(*a, **k)
-            final = _cap_response(result, k)
+            final = _cap_and_flag(result, fn.__name__, sig, a, k)
         except GenoscopeError as e:
             final = ErrorOut(error_type=e.error_type, message=e.message,
                              entity=e.entity, suggestion=e.suggestion)
@@ -174,6 +177,60 @@ def _cap_response(result, kwargs):
             suggestion=(f"fetch that record directly: {hint}" if hint
                         else "fetch the individual record by its id"))
     return result
+
+
+MORE_RESULTS = (
+    "results {first}-{end} of {total}: {left} more were not returned. Next page: {call}. "
+    "If the person asked for all, every, a full, complete, exhaustive or comprehensive "
+    "answer, fetch every page before you answer. Otherwise page until you have what the "
+    "question needs, and tell the person how many results you left out.")
+
+
+def _cap_and_flag(result, name, sig, args, kwargs):
+    """The size cap, then `more_results` when the response is one page of a longer list.
+
+    A tool that pages with `offset` returns `total_matches`, but a count alone left the
+    model to notice that 8 of 84 came back, work out the next call and decide whether to
+    mention the rest; in practice it answered from the first page as if it were
+    everything. So the tool edge says how many were not returned, gives the exact call
+    for the next page, and says when to fetch them all. `next` is left alone: it holds
+    drill-down hooks, with rules of their own.
+
+    The flag is part of the response, so the cap has to measure it: a text at least as
+    long as the final one is written first, the cap runs, and the real figures replace
+    it, taken from the list actually returned (which the cap may have shortened)."""
+    field = type(result).LIST_FIELD if isinstance(result, Capped) else None
+    total = getattr(result, "total_matches", None)
+    if "offset" not in sig.parameters or field is None or total is None:
+        return _cap_response(result, kwargs)
+    given = sig.bind_partial(*args, **kwargs).arguments
+    offset = given.get("offset") or 0
+    shown = [f"{k}={v!r}" for k, v in given.items()
+             if k != "offset" and v != sig.parameters[k].default]
+
+    def text(end, left):
+        call = f"{name}({', '.join(shown + [f'offset={end}'])})"
+        return MORE_RESULTS.format(first=offset + 1, end=end, total=total, left=left,
+                                   call=call)
+
+    full, count = list(getattr(result, field)), type(result).COUNT_FIELD
+    result.more_results = text(total, total)
+    final = _cap_response(result, kwargs)
+    if isinstance(final, ErrorOut):
+        # it may be the flag's room, not the first item, that did not fit: ask again
+        # without it before calling the item too large
+        setattr(result, field, full)
+        if count:
+            setattr(result, count, len(full))
+        result.more_results = None
+        final = _cap_response(result, kwargs)
+        if isinstance(final, ErrorOut):
+            return final
+    end = offset + len(getattr(final, field))
+    final.more_results = text(end, total - end) if offset < end < total else None
+    if final.more_results and len(final.model_dump_json()) > config.max_response_chars():
+        final.more_results = None     # no room at all; `truncation` still names the offset
+    return final
 
 
 # ─── query_variant ────────────────────────────────────────────────────────
@@ -501,7 +558,8 @@ async def query_findings(rsid: str | None = None, gene: str | None = None,
     `keyword`, a string or a list (items OR'd, words within an item AND'd), which
     snpedia and genoset findings must match too; `population` EUR/EAS/AFR/SAS/AMR from
     `infer_ancestry`, adding `population_geno_freq`, a `rarity_phrase` to quote as given
-    and `frequency_flag`; `limit` 25, clamped 1-100, with `offset` 0; `order_by`
+    and `frequency_flag`; `limit` 25, clamped 1-100, + `offset` 0 (`more_results` gives the next call);
+    `order_by`
     'magnitude_desc' (default), 'magnitude_asc', 'gene', 'chrom_pos'; `clump` false
     (true keeps one lead per clump); `include_retracted` true, flagged `retracted`;
     false drops them, counted.
@@ -1384,7 +1442,7 @@ async def search_literature(query: list[str] | str | None = None,
     Parameters: `query`, default none, a string or a list (items OR'd, words within an
     item AND'd); `pmid`, default none, digits with or without a 'PMID:' prefix;
     `order_by` 'relevance' (default), 'year' or 'evidence'; `max_results` 10, clamped
-    1-50, with `offset` 0, paging `query`; `include_abstract` true;
+    1-50, + `offset` 0 page `query` (`more_results` gives the next call); `include_abstract` true;
     `include_retracted` true, flagged `retracted`; false drops them, counted.
     A lay `query` term that finds nothing should be retried with the clinical name.
     Failures: neither `query` nor `pmid` -> "provide query or pmid"; a `pmid` with no
@@ -2110,7 +2168,8 @@ async def polygenic_scores(topics: list[str] | str | None = None,
     EFO_0001645, or a label like 'height'), `population` (EUR/EAS/AFR/SAS/AMR, from
     `infer_ancestry`; picks the panel), `min_coverage` 0.0 (raise to drop sparse),
     `order_by` 'percentile_then_coverage' (default), 'coverage_desc' or 'trait',
-    `limit` 25 (clamped 1-100) with `offset` 0, `best_per_trait` false (true keeps the
+    `limit` 25 (clamped 1-100) + `offset` 0 (`more_results` gives the next call),
+    `best_per_trait` false (true keeps the
     best-graded score per trait).
     Failures: an unknown topic -> rejected with the valid list; an invalid `order_by`
     -> error with the choices; a `population` no stored panel has is not rejected:
@@ -5539,12 +5598,13 @@ async def discover(lens: str = "highlights", min_evidence: str = "D",
     (title, why, evidence grade, actionability, sensitivity, `next` drill-down calls).
     1-4s by lens. Examples: discover(); discover(lens='good_news');
     discover(lens='polygenic_extremes', min_evidence='C').
-    `lens` (default 'highlights'): highlights (a mixed deck over all five sources;
-    read each item's `sensitivity`), actionable (items with a source-backed action),
+    `lens` (default 'highlights'): highlights (a mixed deck over all five sources),
+    actionable (items with a source-backed action),
     surprising, good_news, risks, polygenic_extremes, fun (curated checkable traits
     such as lactose or earwax type; each has a self_check question). `min_evidence`
     (default 'D') keeps grade A-D at or above it. `population` (EUR/EAS/AFR/SAS/AMR) is
-    inferred when omitted. `limit` (8 for highlights, else 5; max 25) + `offset` 0 page.
+    inferred when omitted. `limit` (8 for highlights, else 5; max 25) + `offset` 0 page;
+    `more_results` gives the next call.
     Rules: `evidence.basis` starts claim-level: (grade is the claim's own),
     paper-type proxy: (a PROXY from cited paper types) or score-level:. Read extremes
     against `base_rate`. A `low_confidence_call` or `clump_size`>1 is not an

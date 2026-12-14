@@ -52,13 +52,17 @@ _PROMPT_TOOLS = {
 # the always-on text cost about 1,400 and 400 characters (measured 4,330 and 4,231),
 # which the owner accepted. Still a ceiling, so further growth is a decision and not
 # drift.
-INSTRUCTIONS_MAX = 4400
-GOOD_BASE_PROMPT_MAX = 4300
+# Raised again 2026-12-14 at the owner's request (original-feel O11): the ceilings are
+# this project's own, not a client or protocol limit, and the owner prefers complete
+# steering to short steering. 5,000 each; 2,000 per tool description; 18,000 in total.
+INSTRUCTIONS_MAX = 5000
+GOOD_BASE_PROMPT_MAX = 5000
+TOOL_DESCRIPTION_MAX = 2000
 # Sum of the 11 whitespace-normalised descriptions. The pre-stream total was 14,200;
 # documenting every parameter's default, range and failure (steering-v2 §3 rule 4) cost
 # more than the slack available, so the ceiling is the measured figure rounded up and
 # the overrun is a named follow-up, not a silent raise.
-DESCRIPTIONS_TOTAL_MAX = 15300
+DESCRIPTIONS_TOTAL_MAX = 18000
 
 _SKILL_DIR = Path(__file__).resolve().parent.parent / "skills" / "genoscope"
 # The SKILL.md section that must QUOTE every standing limit (steering-v2 §6 test 10, as
@@ -357,8 +361,7 @@ class LengthBudgetTests(unittest.TestCase):
         """Why: every description is loaded into context on every turn; long ones crowd
         out the conversation and bury the rules that matter."""
         for name, t in _tools().items():
-            budget = 1900 if name == "query_findings" else 1500
-            self.assertLessEqual(len(_norm(t.description)), budget, name)
+            self.assertLessEqual(len(_norm(t.description)), TOOL_DESCRIPTION_MAX, name)
 
     def test_all_tool_descriptions_together_within_budget(self):
         """Why: the per-tool ceilings do not bound `list_tools`, which ships every

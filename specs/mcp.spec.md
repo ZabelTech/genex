@@ -401,6 +401,7 @@ Response cap: `config.max_response_chars()` = `$GENOSCOPE_MAX_RESPONSE_CHARS`, d
 
 | Outcome | When | Tools |
 |---|---|---|
+| `more_results` naming how many matches were left and the exact next-page call (`specs/original-feel` O13) | the returned list is shorter than `total_matches`, whether by `limit` or by the cap; set at the tool edge, so no paged tool can omit it | every tool with an `offset` parameter: `discover`, `query_findings`, `polygenic_scores`, `search_literature`, `clinical_variants`, `list_vocabulary` |
 | `truncated: true` + `truncation` naming the resume `offset` | a `Capped` list response is over budget, so trailing items are shed | `query_variant`, `query_findings`, `search_literature`, `polygenic_scores`, `discover`, `clinical_variants`, `list_vocabulary`; `pharmacogenomics` sheds genes and names the `pharmacogenomics(gene=…)` calls instead of an offset; `lineage` drops archaic items with a note (`LIST_FIELD` is None, so the base shed is a no-op) |
 | `error_type="response_too_large"` | even one item will not fit inline | any `Capped` tool; `lineage` when no archaic item is left to drop |
 | cap-exempt, returned whole | an exact by-id fetch the caller asked for | `search_literature(pmid=…)`, and `query_findings(rsid=…)` or `query_findings(genoset=…)` with no `keyword` |
@@ -652,8 +653,10 @@ Implementation notes:
   `null` plus a note when not built; stored stats are stale when `variant_freq` was
   rebuilt since).
 - **pharmacogenomics** — `pharmacogenomics(gene=None)` (module `mcp_server/pgx.py`)
-  returns **`PgxOut`** (`genes`, `not_callable`, `bundle`, `genome`, `disclaimer`,
-  `notes`, `next`; capped on `genes`, the truncation note names the omitted genes and
+  returns **`PgxOut`** (`genes`, `not_callable`, `bundle`, `genome`,
+  `notes`, `next`; no `disclaimer` since `specs/original-feel` O10, and each drug pair
+  carries CPIC's `recommendation` and `implication` text beside `classification`
+  since O12; capped on `genes`, the truncation note names the omitted genes and
   the `pharmacogenomics(gene=...)` calls that fetch them). Diplotype genes CYP2C19,
   CYP2C9, TPMT, NUDT15, SLCO1B1, CYP3A5, UGT1A1 return every diplotype consistent with
   the unphased calls, scored by PharmCAT's own rule (dense reference row, CYP2C19 `*1`
@@ -808,8 +811,8 @@ because the web chat frontend reaches the model through it and never sees
 `instructions`.
 
 **Server `instructions` (implemented).** The FastMCP instance (`app.py`) sets an
-`instructions` string — **4,169 characters** as measured, with a 4,400-character test
-ceiling (raised from 3,000 by `specs/original-feel` O8) — returned to the host at `initialize`
+`instructions` string — **4,508 characters** as measured, with a 5,000-character test
+ceiling (raised from 3,000 by `specs/original-feel` O8 and O11) — returned to the host at `initialize`
 and *optionally* injected into the model's system prompt. In priority order (D3) it
 says: whose genome this is and that it is information, not medical advice; **the order
 of work** (`genome_summary`, then `discover()`, then the specific tool, following each
@@ -1046,7 +1049,9 @@ All build-gating decisions are resolved. **v1 is implemented** (`mcp_server/`,
    total of the 11 descriptions is **15,210** characters against the pre-stream
    14,200: documenting every parameter's default, range and failure cost more than
    the slack, so the ceiling is the measured figure rounded to 15,300 and the overrun
-   is a named follow-up (`specs/steering-v2/spec.md`, "Follow-ups").
+   is a named follow-up (`specs/steering-v2/spec.md`, "Follow-ups"). **Raised
+   2026-12-14 by owner decision (`specs/original-feel` O11):** 18,000 in total, 2,000
+   per description, 5,000 each for `instructions` and `GoodBasePrompt`.
 
 Most of §17 (external tools, report resource) stays **out of v1**; the local PRS path
 (`polygenic_scores` + percentile from a 1000G-built distribution) shipped post-v1

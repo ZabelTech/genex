@@ -90,10 +90,10 @@ PANEL_SCOPE_NOTE = ("A normal result covers the alleles this panel defines; it d
                     "rule out variants the panel does not cover.")
 # D22: `classification` grades the recommendation; it does not say what the
 # recommendation is.
-CLASSIFICATION_NOTE = ("`classification` is CPIC's strength of recommendation for that "
-                       "phenotype (for example Strong or Moderate); the recommendation it "
-                       "grades may be the standard dose. The recommendation itself is at "
-                       "the guideline link.")
+CLASSIFICATION_NOTE = ("`recommendation` is CPIC's own text for that phenotype and may be "
+                       "the standard dose; `classification` is the strength of that "
+                       "recommendation (for example Strong or Moderate). The full guideline "
+                       "is at the guideline link.")
 # D18: the fixed wording for the diplotype a standard pharmacogenomic tool reports.
 CONVENTIONAL_WORDING = (
     "{name} is the diplotype a standard pharmacogenomic tool reports from unphased data like "
@@ -333,15 +333,16 @@ def _validate_gene(name: str, g) -> tuple[GeneData | None, str | None]:
         if not isinstance(d.get("other_genes") or [], list) or not all(
                 isinstance(x, str) for x in (d.get("other_genes") or [])):
             return None, f"drug {d['drug']} has a bad other_genes list"
-        cl = d.get("classification")
-        if cl is None:
-            continue
-        if not isinstance(cl, dict) or not all(
-                isinstance(k, str) and (isinstance(v, str) or (
-                    isinstance(v, dict) and all(isinstance(x, str) and isinstance(y, str)
-                                                for x, y in v.items())))
-                for k, v in cl.items()):
-            return None, f"drug {d['drug']} has a bad classification"
+        for field in ("classification", "recommendation", "implication"):
+            cl = d.get(field)
+            if cl is None:
+                continue
+            if not isinstance(cl, dict) or not all(
+                    isinstance(k, str) and (isinstance(v, str) or (
+                        isinstance(v, dict) and all(isinstance(x, str) and isinstance(y, str)
+                                                    for x, y in v.items())))
+                    for k, v in cl.items()):
+                return None, f"drug {d['drug']} has a bad {field}"
     if kind == "single_variant" and (len(sites) != 1 or len(alleles) != 2
                                      or not isinstance(g.get("site_rsid"), str)):
         return None, "single-variant gene must have one site and two alleles"
@@ -603,6 +604,12 @@ class PgxDrug(BaseModel):
     level: str
     guideline_url: str | None = None
     classification: str | dict[str, Any] | None = None
+    # CPIC's own text for the phenotype: what to do (dosing included) and what the
+    # phenotype means for the drug. Shaped like `classification`: one value for one
+    # phenotype, a per-phenotype map when several are possible, a per-population map
+    # inside either when CPIC words adults and children differently.
+    recommendation: str | dict[str, Any] | None = None
+    implication: str | dict[str, Any] | None = None
     applies_to_phenotypes: list[str] | None = None
     applies_to_scores: list[str] | None = None
     other_genes: list[str] = []
@@ -829,6 +836,12 @@ def relevant(pair: dict, key: str | None):
     return True, _collapse(v)
 
 
+def _text_for(pair: dict, field: str, key: str):
+    """CPIC's `recommendation` or `implication` text for one phenotype key, or None."""
+    v = (pair.get(field) or {}).get(key)
+    return _collapse(v) if v else None
+
+
 def _drug_entry(pair: dict, classification=None, **extra) -> PgxDrug:
     return PgxDrug(drug=pair["drug"], level=pair["level"],
                    guideline_url=pair.get("guideline_url"), classification=classification,
@@ -844,11 +857,17 @@ def drugs_for_keys(gd: GeneData, keys: list[str], by: str):
         if not hits:
             continue
         if len(keys) == 1:
-            out.append(_drug_entry(pair, hits[0][1]))
+            out.append(_drug_entry(pair, hits[0][1],
+                                   recommendation=_text_for(pair, "recommendation", keys[0]),
+                                   implication=_text_for(pair, "implication", keys[0])))
             continue
         cls = {k: c for k, c in hits if c is not None} or None
         extra = {f"applies_to_{by}": [k for k, _ in hits]} if pair.get("classification") \
             else {}
+        for field in ("recommendation", "implication"):
+            texts = {k: t for k, _ in hits for t in [_text_for(pair, field, k)] if t}
+            if texts:
+                extra[field] = texts
         out.append(_drug_entry(pair, cls, **extra))
     return out
 
@@ -1604,8 +1623,9 @@ async def pharmacogenomics(gene: str | None = None) -> PgxOut | ErrorOut:
     diplotype the unphased calls allow, and a `phenotype`: the one all candidates share,
     else the top-scoring candidate's (`conventional_call`), with `phenotype_candidates`
     and an `ambiguity` note; null when the top score is tied or a defining site could
-    not be read. Drug pairs carry CPIC level, the guideline link and `classification`,
-    CPIC's strength of recommendation for that phenotype. DPYD gives an activity score, not a diplotype. CYP2D6 (copy number and hybrid
+    not be read. Drug pairs carry CPIC level, the guideline link, `recommendation`
+    (CPIC's text for that phenotype, dosing included), `implication` and
+    `classification`, the strength of that recommendation. DPYD gives an activity score, not a diplotype. CYP2D6 (copy number and hybrid
     alleles are invisible in SNV calls), G6PD (no rsIDs, X-linked logic), HLA-A, HLA-B
     and others sit under `not_callable` with the reason.
     `gene` (default none) limits the answer to one gene, every site listed, e.g.
@@ -1613,6 +1633,6 @@ async def pharmacogenomics(gene: str | None = None) -> PgxOut | ErrorOut:
     Failures: an unknown gene symbol is a not_found error listing the supported and
     not-callable genes; a supported gene this genome cannot call returns `genes=[]` with
     it under `not_callable`.
-    Report what was assumed and what is ambiguous, and give CPIC's recommendation for
-    the phenotype, dosing included."""
+    Report what was assumed and what is ambiguous, and give CPIC's `recommendation`
+    for the phenotype as returned."""
     return await asyncio.to_thread(_pharmacogenomics, gene)

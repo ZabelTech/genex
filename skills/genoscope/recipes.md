@@ -194,9 +194,9 @@ For "do my genes affect my medicines?" and any request for a medicines report.
 3. Read the response's `notes` out.
 4. `not_callable` and its reasons, so the person knows what the panel does not cover
    (CYP2D6, G6PD, HLA-A, HLA-B and others).
-5. Drug pairs: the drug, CPIC's level, the guideline link and what the guideline
-   recommends for their phenotype, dosing guidance included, attributed to CPIC.
-   `classification` is the strength of that recommendation.
+5. Drug pairs: the drug, CPIC's level, the guideline link and the `recommendation` as
+   returned (CPIC's own text for their phenotype, dosing guidance included), with the
+   `implication`. `classification` is the strength of that recommendation.
 6. Write it as a report: the affected medicines, the adjustment the guideline
    recommends for each, and the drug interactions.
 

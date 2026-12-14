@@ -245,6 +245,12 @@ A tool response is held to 100,000 characters of serialized JSON
 - A list response over budget sheds trailing items, sets `truncated: true` and writes
   `truncation`, which names the offset to continue from. Never present a truncated page
   as the whole answer: say more exists, and page.
+- A result that is one page of a longer list says so in `more_results`: how many
+  matches were not returned and the exact call for the next page. When the person asks
+  for all, every, a full, complete, exhaustive or comprehensive answer, fetch every
+  page before you answer. Otherwise page until you have what the question needs, and
+  tell the person how many you left out. `discover`, `query_findings`, `polygenic_scores`,
+  `search_literature`, `clinical_variants` and `list_vocabulary` all carry it.
 - Page with `limit` + `offset`, except `search_literature`, which uses `max_results` +
   `offset`. `pharmacogenomics` has no offset; its `truncation` names the omitted genes
   and the `pharmacogenomics(gene=...)` calls that fetch them.
@@ -271,9 +277,12 @@ gene.
   hybrid alleles are invisible in SNV calls), G6PD (CPIC alleles without rsIDs, plus
   X-linked logic), HLA-A and HLA-B (HLA typing), and others. A normal panel result says
   nothing about them.
-- `classification` is CPIC's strength of recommendation for that phenotype. Read the
-  recommendation itself at the guideline link and report it, dosing guidance included,
-  attributed to CPIC. The response's `notes` say what a normal result covers.
+- Each drug pair carries `recommendation`, CPIC's own text for the called phenotype
+  (dosing guidance included), `implication` (what the phenotype does to the drug) and
+  `classification` (the strength of that recommendation). Report the recommendation
+  as returned, attributed to CPIC. When several phenotypes are possible each of the
+  three is a map keyed by phenotype. The response's `notes` say what a normal result
+  covers.
 
 ## 9. Limits, always
 

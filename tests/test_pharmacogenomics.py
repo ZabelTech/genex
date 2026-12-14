@@ -429,6 +429,41 @@ class Cyp2c9Tests(PgxCase):
                              "CYP2C9"]["drugs"]].index("celecoxib")]["classification"]["1.0"][
                              "general"])
 
+    def test_the_drug_pair_carries_cpics_own_recommendation_for_the_called_phenotype(self):
+        """Why: the owner asked for the recommendation text itself. Without it the model
+        has only a strength label and a link, so on a client with no web search it has no
+        dosing to give, and with one it has to go looking. The text is the one CPIC wrote
+        for THIS phenotype (activity score 1.0), not the normal metabolizer's, and it
+        comes with what the phenotype does to the drug."""
+        g = self.gene([row("CYP2C9", "rs1057910", "0/1")], gene="CYP2C9")
+        raw = next(x for x in RAW["genes"]["CYP2C9"]["drugs"] if x["drug"] == "celecoxib")
+        cel = next(d for d in g.drugs if d.drug == "celecoxib")
+        self.assertEqual(cel.recommendation, raw["recommendation"]["1.0"]["general"])
+        self.assertEqual(cel.implication, raw["implication"]["1.0"]["general"])
+        self.assertIn("lowest recommended starting dose", cel.recommendation)
+        self.assertNotEqual(cel.recommendation, raw["recommendation"]["2.0"]["general"])
+        normal = self.gene([], gene="CYP2C9")
+        self.assertEqual(next(d for d in normal.drugs if d.drug == "celecoxib").recommendation,
+                         raw["recommendation"]["2.0"]["general"])
+
+    def test_several_possible_phenotypes_give_the_recommendation_per_phenotype(self):
+        """Why: when the calls do not single out one phenotype the drug list spans the
+        candidates, and one recommendation would silently be the wrong one for the
+        others. Each text must stay under the key it belongs to, like `classification`."""
+        pair = {"drug": "x", "level": "A", "classification": {"1.0": {"general": "Moderate"},
+                                                              "2.0": {"general": "Strong"}},
+                "recommendation": {"1.0": {"general": "lower dose"},
+                                   "2.0": {"general": "standard dose"}},
+                "implication": {"1.0": {"general": "reduced metabolism"}}}
+        gd = mock.Mock(drugs=[pair])
+        (d,) = pgx.drugs_for_keys(gd, ["1.0", "2.0"], "scores")
+        self.assertEqual(d.recommendation, {"1.0": "lower dose", "2.0": "standard dose"})
+        self.assertEqual(d.implication, {"1.0": "reduced metabolism"})
+        self.assertEqual(d.applies_to_scores, ["1.0", "2.0"])
+        (one,) = pgx.drugs_for_keys(gd, ["1.0"], "scores")
+        self.assertEqual((one.recommendation, one.implication),
+                         ("lower dose", "reduced metabolism"))
+
     def test_candidates_with_different_scores_union_drugs(self):
         """Why: one phenotype can span several activity scores whose recommendations
         differ; the drug list must cover every candidate score and say so (test-local
@@ -721,7 +756,11 @@ class UndeterminedNamingTests(PgxCase):
 class SingleVariantTests(PgxCase):
     def test_measured_heterozygotes(self):
         """Why: VKORC1 and CYP4F2 have no CPIC phenotype (warfarin uses genotypes
-        directly) and must say so; ABCG2 has one; no dose is invented."""
+        directly) and must say so; ABCG2 has one; no dose is invented. Since the owner
+        asked for CPIC's recommendation text in the response, a dose figure may appear,
+        but only inside a drug pair's `recommendation` or `implication`, which are CPIC's
+        words: everything this tool writes itself still carries none, and warfarin, which
+        has no per-phenotype recommendation, gets no text at all."""
         out = self.call([row("VKORC1", "rs9923231", "0/1"), row("ABCG2", "rs2231142", "0/1"),
                          row("CYP4F2", "rs2108622", "0/1")])
         got = {g.gene: g for g in out.genes}
@@ -734,11 +773,16 @@ class SingleVariantTests(PgxCase):
         self.assertIsNone(got["CYP4F2"].phenotype)
         self.assertEqual(got["CYP4F2"].allele_labels,
                          ["rs2108622 reference (C)", "rs2108622 variant (T)"])
-        text = out.model_dump_json().lower()
+        own = out.model_copy(deep=True)
+        for g in own.genes:
+            for d in g.drugs:
+                d.recommendation = d.implication = None
+        text = own.model_dump_json().lower()
         for word in (" mg", "dose of", "dosing:"):
             self.assertNotIn(word, text)
         warf = next(d for d in v.drugs if d.drug == "warfarin")
         self.assertIsNone(warf.classification)
+        self.assertIsNone(warf.recommendation)
         self.assertTrue(warf.guideline_url)
 
     def test_undetermined_single_site(self):
@@ -994,7 +1038,7 @@ class ResponseShapeTests(PgxCase):
         t = {x.name: x for x in run(mcp.list_tools())}["pharmacogenomics"]
         d = " ".join(t.description.split())
         self.assertTrue(d.startswith("Use when"))
-        self.assertLessEqual(len(d), 1500)
+        self.assertLessEqual(len(d), 2000)
         self.assertIn("CYP2D6", d)
 
 
@@ -1217,6 +1261,36 @@ class BuildScriptTests(unittest.TestCase):
         drugs = bpd.build_drugs("CYP2C19", "function_pair", pairs, [])
         self.assertEqual([(d["drug"], d["guideline_url"]) for d in drugs],
                          [("a", None), ("d", None)])
+
+    def test_recommendation_text_is_keyed_like_the_classification(self):
+        """Why: the server looks the text up with the same phenotype key it uses for the
+        classification ("1.5", not CPIC's "1.50"), so a key that is spelled differently
+        is a recommendation that never reaches the person. A multi-gene row's text is
+        about a combination this tool does not call, so it is left out; "n/a" is CPIC's
+        blank, not a recommendation; two different texts for one key are a build error,
+        never a silent pick."""
+        recs = [{"drugname": "x", "lookupkey": {"CYP2C9": "1.50"}, "population": "general ",
+                 "drugrecommendation": "Start at  half\nthe dose.",
+                 "implications": {"CYP2C9": "Reduced metabolism"}},
+                {"drugname": "x", "lookupkey": {"CYP2C9": "2"}, "population": "general",
+                 "drugrecommendation": "n/a", "implications": "Normal metabolism"},
+                {"drugname": "x", "lookupkey": {"CYP2C9": "1", "HLA-B": "neg"},
+                 "population": "general", "drugrecommendation": "combined advice",
+                 "implications": "combined"}]
+        rec, imp = bpd.recommendation_text_for("CYP2C9", "x", "activity_score", recs)
+        self.assertEqual(rec, {"1.5": {"general": "Start at half the dose."}})
+        self.assertEqual(imp, {"1.5": {"general": "Reduced metabolism"},
+                               "2.0": {"general": "Normal metabolism"}})
+        clash = recs[:1] + [dict(recs[0], drugrecommendation="Something else.")]
+        with self.assertRaises(bpd.BuildError):
+            bpd.recommendation_text_for("CYP2C9", "x", "activity_score", clash)
+
+    def test_every_classified_pair_in_the_shipped_bundle_has_its_text(self):
+        """Why: a pair with a strength label and no recommendation is the gap this change
+        closes; the shipped bundle must not have one."""
+        missing = [(g, d["drug"]) for g, e in RAW["genes"].items() for d in e["drugs"]
+                   if d.get("classification") and not d.get("recommendation")]
+        self.assertEqual(missing, [])
 
     def test_phenotype_gaps(self):
         alleles = {"*1": {"function": "Normal function"}, "*2": {"function": "No function"}}
@@ -1755,7 +1829,8 @@ class WordingConstantTests(PgxCase):
         the explanation the label reads as "change this medicine"."""
         out = self.call()
         self.assertIn(pgx.CLASSIFICATION_NOTE, out.notes)
-        self.assertIn("strength of recommendation", pgx.CLASSIFICATION_NOTE)
+        self.assertIn("strength of that recommendation", pgx.CLASSIFICATION_NOTE)
+        self.assertIn("`recommendation` is CPIC's own text", pgx.CLASSIFICATION_NOTE)
         self.assertIn("standard dose", pgx.CLASSIFICATION_NOTE)
         self.assertIn("guideline link", pgx.CLASSIFICATION_NOTE)
         for gene in ("CYP2C19", "CYP3A5"):
@@ -1783,7 +1858,8 @@ class WordingConstantTests(PgxCase):
         phenotype, dosing included, as fact; the description must ask for that and must
         not route it through a prescriber or call the data research-grade."""
         d = " ".join(pharmacogenomics.__doc__.split())
-        self.assertIn("give CPIC's recommendation for the phenotype, dosing included", d)
+        self.assertIn("`recommendation` (CPIC's text for that phenotype, dosing included)", d)
+        self.assertIn("give CPIC's `recommendation` for the phenotype as returned", d)
         self.assertFalse(hasattr(pgx, "NEVER_ADVISE"))
         for gone in ("never suggest", "prescriber", "not a clinical test", "research-grade",
                      "never an instruction"):

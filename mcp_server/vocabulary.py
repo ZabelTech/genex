@@ -144,7 +144,7 @@ async def list_vocabulary(kind: str, contains: str | None = None, limit: int = 5
     `traits`, most scores first) or 'mesh' (entries carry `ui`, `n` documents and
     `major_n`, most frequent first). `contains` (default none) is a case-insensitive
     substring filter; for topics it also matches the trait labels. `limit` 50 (clamped
-    1-200) with `offset` 0 page the filtered list.
+    1-200) with `offset` 0 page the filtered list; `more_results` gives the next call.
     Failures: a missing `kind`, or any value but those two, is a structured error listing
     the choices; a database file that was never built is a `not_found` error, while a
     built file with no table is an empty result plus a note."""

@@ -13,6 +13,7 @@ import ast
 import asyncio
 import json
 import os
+import pathlib
 import re
 import shutil
 import sqlite3
@@ -1065,6 +1066,113 @@ class NextHookTests(_LitCase):
             tools._PANEL_PATH, tools._PANEL_CACHE = prev, None
         self.assertNotIn("discover(lens='fun')", out.next)
         self.assertEqual(out.next[:2], ["discover()", "discover(lens='good_news')"])
+
+
+class MoreResultsTests(_LitCase):
+    """Why: every paged tool returned `total_matches`, but nothing in the response said
+    "this is page one, here is the call for page two". The owner saw answers built from
+    the first page as if it were the whole list, so the tool edge now says so in
+    `more_results`, and tells the model to mention what it did not read."""
+
+    def test_a_partial_page_names_what_is_left_and_the_exact_next_call(self):
+        out = run(query_findings(limit=2))
+        self.assertGreater(out.total_matches, 2)
+        left = out.total_matches - 2
+        self.assertIn(f"results 1-2 of {out.total_matches}: {left} more were not returned",
+                      out.more_results)
+        self.assertIn("Next page: query_findings(limit=2, offset=2).", out.more_results)
+        self.assertIn("tell the person how many results you left out", out.more_results)
+
+    def test_the_flag_says_when_every_page_must_be_fetched(self):
+        """Why: the owner's rule. A person who asks for "all", "every", an "exhaustive" or
+        a "comprehensive" answer is owed every result, not the first page and a count, so
+        the flag itself, both briefings and the skill say to fetch every page then."""
+        out = run(query_findings(limit=2))
+        skill = (pathlib.Path(tools.__file__).parent.parent / "skills" / "genoscope"
+                 / "SKILL.md").read_text(encoding="utf-8")
+        from mcp_server import app, prompts
+        for where, text in (("more_results", out.more_results),
+                            ("INSTRUCTIONS", app.INSTRUCTIONS),
+                            ("GoodBasePrompt", prompts._GOOD_BASE_PROMPT),
+                            ("SKILL.md", skill)):
+            text = " ".join(text.replace("\\\n", "").split())
+            for word in ("all", "every", "exhaustive", "comprehensive"):
+                self.assertRegex(text, rf"asks?(ed)? for [^.]*\b{word}\b", (where, word))
+            self.assertIn("fetch every page before you answer", text, where)
+            if where != "more_results":
+                self.assertIn("more_results", text, where)
+
+    def test_the_named_call_really_is_the_next_page(self):
+        """Why: a next call that overlaps or skips is worse than none. Following it must
+        give exactly the items the unpaged list has after the first page."""
+        whole = run(query_findings(limit=100))
+        first = run(query_findings(limit=2))
+        call = re.search(r"Next page: (.*?\))\.", first.more_results).group(1)
+        second = _exec_hook(call)
+        self.assertEqual([f.id for f in first.findings + second.findings],
+                         [f.id for f in whole.findings[:4]])
+        self.assertIn("results 3-4 of", second.more_results)
+
+    def test_the_call_repeats_the_filters_that_were_given_and_only_those(self):
+        """Why: page two of a filtered query without the filter is a different list; a
+        call that spells out all fourteen defaults is noise the model has to parse."""
+        out = run(query_findings(keyword="snp", limit=1, order_by="magnitude_desc"))
+        if out.total_matches > 1:
+            self.assertIn("Next page: query_findings(keyword='snp', limit=1, offset=1).",
+                          out.more_results)
+
+    def test_a_complete_answer_and_an_empty_page_carry_no_flag(self):
+        whole = run(query_findings(limit=100))
+        self.assertEqual(len(whole.findings), whole.total_matches)
+        self.assertIsNone(whole.more_results)
+        self.assertIsNone(run(query_findings(limit=100, offset=1000)).more_results)
+        self.assertIsNone(run(query_findings(rsid="rs101")).more_results)
+
+    def test_the_last_page_carries_no_flag(self):
+        whole = run(query_findings(limit=100))
+        last = run(query_findings(limit=2, offset=whole.total_matches - 1))
+        self.assertEqual(len(last.findings), 1)
+        self.assertIsNone(last.more_results)
+
+    def test_a_page_the_size_cap_shortened_is_flagged_from_what_was_kept(self):
+        """Why: the cap drops trailing items after the tool chose its page, so the flag
+        must count what was actually returned, agree with the truncation note about the
+        offset, and still leave the response inside the cap it was measured against."""
+        full = run(query_findings(limit=100))
+        cap = len(full.model_dump_json()) // 3
+        with budget(cap):
+            capped = run(query_findings(limit=100))
+        kept = len(capped.findings)
+        self.assertTrue(capped.truncated)
+        self.assertLess(kept, len(full.findings))
+        self.assertIn(f"continue from offset={kept}", capped.truncation)
+        self.assertIn(f"results 1-{kept} of {full.total_matches}", capped.more_results)
+        self.assertIn(f"Next page: query_findings(limit=100, offset={kept}).",
+                      capped.more_results)
+        self.assertLessEqual(len(capped.model_dump_json()), cap)
+
+    def test_every_tool_that_pages_is_flagged_and_the_others_are_not(self):
+        """Why: the flag is written at the tool edge precisely so that no paged tool can
+        be forgotten. A tool with an `offset` parameter and a `total_matches` gets it;
+        `search_literature` pages with max_results, and its call must say so."""
+        self.fts()
+        lit = run(search_literature(query="zebrafishword", max_results=1))
+        if lit.total_matches > 1:
+            self.assertIn("Next page: search_literature(query='zebrafishword', "
+                          "max_results=1, offset=1).", lit.more_results)
+        prs = run(polygenic_scores(limit=1))
+        if prs.total_matches > 1:
+            self.assertIn("Next page: polygenic_scores(limit=1, offset=1).", prs.more_results)
+        self.assertIsNone(run(query_variant(rsid="rs101")).more_results)   # no offset
+        paged = {t.name for t in run(mcp.list_tools())
+                 if "offset" in t.inputSchema["properties"]}
+        self.assertEqual(paged, {"discover", "query_findings", "polygenic_scores",
+                                 "search_literature", "clinical_variants",
+                                 "list_vocabulary"})
+        for t in run(mcp.list_tools()):
+            if t.name in paged:
+                self.assertIn("more_results", json.dumps(t.outputSchema), t.name)
+                self.assertIn("more_results", t.description, t.name)
 
 
 class HookFailureTests(_LitCase):

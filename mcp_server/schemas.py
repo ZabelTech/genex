@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import ClassVar
 
-from pydantic import BaseModel, PrivateAttr
+from pydantic import BaseModel, Field, PrivateAttr
 
 
 class ErrorOut(BaseModel):
@@ -31,6 +31,13 @@ class Capped(BaseModel):
 
     truncated: bool = False
     truncation: str | None = None
+    # Set by the tool edge when the response is one page of a longer list: how many
+    # matches were not returned and the exact call for the next page. None when the
+    # response holds every match (or the tool does not page).
+    more_results: str | None = Field(
+        default=None,
+        description="Set when this response is one page of a longer list: how many "
+                    "matches were not returned and the exact call for the next page.")
 
     LIST_FIELD: ClassVar[str | None] = None
     COUNT_FIELD: ClassVar[str | None] = None
