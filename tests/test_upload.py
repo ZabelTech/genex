@@ -10,6 +10,7 @@ pytest is not installed in this env, so this also runs standalone:
     .venv/bin/python tests/test_upload.py
 """
 import gzip
+import re
 import shutil
 import subprocess
 import sys
@@ -225,6 +226,37 @@ def test_valid_gzip_passes_validation():
         shutil.rmtree(job, ignore_errors=True)
         with webapp._jobs_lock:
             webapp._jobs.pop(job_id, None)
+
+
+def test_upload_page_offers_only_the_vcf_picker():
+    """The owner removed the optional coverage box from the upload page: the form
+    takes one file, the VCF. The /upload endpoint still accepts a `coverage` part
+    (test_coverage_track_saved_where_pipeline_finds_it) for scripted uploads; only the
+    page stopped offering it, so nothing on it should mention coverage."""
+    r = TestClient(webapp.app).get("/")
+    assert r.status_code == 200, r.status_code
+    assert r.text.count('type="file"') == 1, "upload page has more than one file input"
+    assert 'id="file"' in r.text
+    assert "coverage" not in r.text.lower()
+
+
+def test_connect_page_has_a_tab_per_assistant_with_the_mcp_address():
+    """/connect shows a tab each for Claude, ChatGPT and Gemini, Claude selected
+    first, and every tab carries this deployment's own MCP address (rendered from the
+    request, never hard-coded): whichever assistant the person picks, the address
+    to paste, `/mcp` suffix included, is right there."""
+    r = TestClient(webapp.app).get(
+        "/connect", headers={"host": "genome.example", "x-forwarded-proto": "https"})
+    assert r.status_code == 200, r.status_code
+    html, url = r.text, "https://genome.example/mcp"
+    tabs = re.findall(r'<button[^>]*role="tab"[^>]*>([^<]+)</button>', html)
+    assert tabs == ["Claude", "ChatGPT", "Gemini"], tabs
+    assert re.search(r'id="tab-claude"[^>]*aria-selected="true"', html)
+    panels = re.split(r'<div role="tabpanel" id="panel-', html)[1:]
+    assert [p.split('"', 1)[0] for p in panels] == ["claude", "chatgpt", "gemini"]
+    for p in panels:
+        body = p.split("<h2>", 1)[0]  # the last panel ends at the next section
+        assert url in body, f"MCP address missing from panel {p.split(chr(34), 1)[0]}"
 
 
 if __name__ == "__main__":
