@@ -80,4 +80,23 @@ Answers containing a caution phrase:
 | "not a diagnosis" | 0 | 1 | 0 |
 | "don't start, stop or change a medicine" | 0 | 1 | 0 |
 
-Not yet measured: the effect of O12 and O13 on answers (round 3).
+Round 3, after O11 to O13 (commit 49ebe98), same six questions:
+
+| Question | Characters | Tables | Sections | Partial pages the model was shown | Calls it made with an offset | Said how much it left unread |
+|---|---|---|---|---|---|---|
+| Athletic | 12,176 | 5 | 10 | 12 | 5 | no |
+| Ancestry | 7,350 | 5 | 9 | 0 | 0 | nothing to say |
+| Top 20 actionable | 10,864 | 3 | 6 | 11 | 3 | yes, with counts per list |
+| Alcohol | 8,273 | 5 | 7 | 2 | 0 | yes ("258 of the 260") |
+| Pharmacogenomics | 13,221 | 7 | 12 | 2 | 0 | yes ("132 of 137") |
+| Cancer | 15,951 | 13 | 19 | 16 | 13 | yes, in its own section |
+
+In round 2 no answer said anything about unread results and only two questions paged
+at all. All six round 3 answers kept Sources, the what-else section and three
+follow-ups. The pharmacogenomics answer made 19 web calls where round 2 made 28, the
+recommendation text now being in the tool response.
+
+Caution phrases in round 3: one answer (pharmacogenomics) opened with "research-grade
+and not confirmed in a clinical lab". No server text contains those words and no tool
+returned them; it is the model's own. One answer (cancer) says "show any non-healing or
+changing lesion to a clinician" inside a screening table. The other four have none.
