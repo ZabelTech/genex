@@ -61,6 +61,7 @@ WORK_PHASES = [
     ("annotate", "Annotate rsIDs"),
     ("build_db", "Build database"),
     ("callable", "Callable regions"),
+    ("catalogs", "Prepare catalogs"),
     ("prs_precompute", "PRS precompute"),
     ("pmids", "Find PubMed IDs"),
     ("metadata", "PubMed metadata"),
@@ -670,11 +671,19 @@ def _run_job_body(job_id: str, input_path: Path) -> None:
         # lookup instead of the multi-million-row prs_models scan that hangs at query time.
         # Exit 2 -> skipped when no PRS catalog (data/prs.db) is built; a failure never
         # fails the job — the annotation result written above already stands.
+        # 5a'. Catalog prerequisites the box can build for itself (best-effort; exit 2 ->
+        # skipped when both are already there). Two deployments in a row shipped without
+        # them because they were manual DEPLOY §0 steps: a seeded snpedia.db with no
+        # `genoset_attrs` (every genoset finding silently absent) and no prepared 1000
+        # Genomes sites file (build_allele_freq exits 2, so the genome gets no population
+        # frequencies). Runs before both steps that depend on it.
+        _safe_step(job_id, "catalogs", log_path, job_dir, log, "prepare_catalogs.py")
         _safe_step(job_id, "prs_precompute", log_path, job_dir, log,
                    "build_prs_precomputed.py", "--genome", "result.sqlite")
         # 5b'. allele frequencies (best-effort; exit 2 -> skipped when the 1000 Genomes
         # reference file is not prepared on this machine). Before 5c so the stored
-        # summary stats can include the frequency counts.
+        # summary stats can include the frequency counts. `catalogs` above is what
+        # keeps this from skipping on a volume where nobody ran setup.sh by hand.
         _safe_step(job_id, "allele_freq", log_path, job_dir, log,
                    "build_allele_freq.py", "--genome", "result.sqlite")
         # 5c. genome_summary variant statistics (best-effort; tool falls back to a live scan).

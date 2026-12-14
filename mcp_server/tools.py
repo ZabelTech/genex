@@ -496,7 +496,7 @@ async def query_findings(rsid: str | None = None, gene: str | None = None,
     variant cites: id=PMID, `variant_id`, `evidence_tier` 1-4, `evidence_label`).
     `content` is plain text, `total_matches` the full count; results carry `next`.
     Parameters, default none unless said: `rsid` (one variant; a bare rsID query is
-    by-id, exempt from the cap); `gene` (dbSNP symbol); `chrom`; `genoset` ('gs12', that
+    by-id, exempt from the cap); `gene` (dbSNP symbol); `chrom`; `genoset` ('gs123', that
     rule alone, by-id); `min_magnitude`/`max_magnitude`; `repute` ('Good' or 'Bad');
     `keyword`, a string or a list (items OR'd, words within an item AND'd), which
     snpedia and genoset findings must match too; `population` EUR/EAS/AFR/SAS/AMR from
