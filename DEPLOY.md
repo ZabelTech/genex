@@ -33,17 +33,17 @@ files already, so they need no build.
 | 1 | `build_clinvar.py --download --download-gencc` | `data/clinvar.db` | ~130 MB |
 | 2 | `build_prs_performance.py --src-dir <PGS metadata>` | `data/prs_performance.db` | 3.3 MB; EBI FTP refuses connections intermittently, so use `curl --retry 8 --retry-all-errors --retry-connrefused` |
 | 3 | `build_gwas.py --download` | `data/gwas.db` | compare `pairs`, `rsids` and `rows_no_pmid` against the previous build: the count should **fall**, because the UK Biobank cohort check now recognises six more spellings |
-| 4 | `build_finer_ancestry.py all --work <dir outside the repo> --ld-regions none` | `data/finer_ancestry.db` | 14.4 GiB download, 4–6 h, ~20 GB free, plus 1–2 h for the second partition. **Needs a machine named by the owner.** Until it runs, `lineage()`'s finer-ancestry section reports itself not installed |
+| 4 | `build_finer_ancestry.py all --work <dir outside the repo> --ld-regions none` | `data/finer_ancestry.db` | 14.4 GiB download and ~20 GB free for the work dir; **the database itself is 4.3 MB** (20,000 markers, 26 populations, 13 groups). 6 h 17 m measured end to end on rz1 2026-12-13, the `clustered_dropout` measure stage being 7,461 s of it. **Needs a machine named by the owner.** Until it runs, `lineage()`'s finer-ancestry section reports itself not installed |
 | 5 | `build_gene_lookup.py --dbsnp ref/dbsnp_GRCh37_chr.vcf.gz --snpedia data/snpedia.db` | updates `snpedia.db` | 15–20 min dbSNP scan. **Until this runs**, `gene_lookup` keeps one symbol per variant, so a finding whose *second* gene is on the ACMG list can still be shown as light |
 
 **On the box, after the volume is seeded.**
 
 | # | Step | Cost |
 |---|---|---|
-| 6 | `setup.sh` step 6: prepare the 1000 Genomes sites file | 3 m 44 s measured on rz; 841 MB + index |
-| 7 | `build_allele_freq.py --genome uploads/<id>/result.sqlite`, per genome | 4 m 38 s measured; the genome file grows 486 MB → 761 MB |
-| 8 | `build_genome_summary.py --genome uploads/<id>/result.sqlite`, per genome | **not optional in practice**: without it `genome_summary` takes 20.7 s on a real genome instead of well under a second, and `lineage` pays a bounded probe instead of the stored statistics |
-| 9 | `build_mesh.py`, per genome corpus | a corpus built before this script has no `ui` column; the MeSH vocabulary lists without it, but the term ids are null |
+| 6 | `setup.sh` step 6: prepare the 1000 Genomes sites file | 3 m 44 s measured on rz; 5 m 46 s on rz2 including the 1.4 GB download (`FREQ_ONLY=1 bash setup.sh`). Output 881 MB + 2.2 MB index. Delete the `*.raw.vcf.gz` afterwards — it is not needed again |
+| 7 | `build_allele_freq.py --genome uploads/<id>/result.sqlite`, per genome | 4 m 38 s measured; 3 m 47 s on rz2 (4,870,614 rows, 4,072,980 with a frequency, 797,622 not in the sites file). The genome file grows 486 MB → 761 MB (504 → 779 MB on rz2) |
+| 8 | `build_genome_summary.py --genome uploads/<id>/result.sqlite`, per genome | **not optional in practice**: without it `genome_summary` takes 20.7 s on a real genome, and `lineage` pays a bounded probe instead of the stored statistics. 29 s to run on rz2. The "well under a second" this used to claim did **not** hold there: with a valid cache (`meta.genome_summary_stats`, row_count matching `variants` exactly) the tool still answers in **2.8 s warm**, so the remaining cost is in the other sections, not the variant scan |
+| 9 | `build_mesh.py`, per genome corpus | a corpus built before this script has no `ui` column; the MeSH vocabulary lists without it, but the term ids are null. 5 m 1 s on rz2: 1,741,486 rows over 126,357 of 157,706 articles (80.1% with at least one descriptor), all carrying a UI |
 
 **Checks only real data can make.** Each of these found a defect during this
 release, which is why they are listed rather than assumed.
@@ -56,12 +56,15 @@ release, which is why they are listed rather than assumed.
    paired with itself, not the population-typical phenotype; it is the one gene
    whose behaviour the fix changed.
 4. **`lineage()`'s four sections** (verified once on the real genome: maternal
-   H2a1c, paternal I-DF29, 5 of 13 archaic items carried, finer ancestry
-   reporting itself not installed; 1.6 s warm).
+   H2a1c, paternal I-DF29, 5 of 13 archaic items carried; 1.6 s warm). Finer
+   ancestry reported itself not installed until 2026-12-14; with the catalog in
+   place it places this genome in group **CEU+GBR at confidence 0.933** using
+   19,532 of 20,000 markers, and `lineage()` answers in 2.2 s.
 5. **The documented examples** in the docstrings, `skills/genoscope/SKILL.md`
    and `recipes.md`, run against the deployment.
-6. **The callable-track scan time** for finer ancestry on a real genome; the
-   data document records it as not measured.
+6. **The callable-track scan time** for finer ancestry on a real genome: measured
+   2026-12-14 on rz2 at **~1 s** (975-1000 ms over two runs, 19,532 markers used,
+   468 missed). The data document still records it as not measured.
 
 ## 1. One-time setup
 
@@ -341,7 +344,8 @@ What runs **automatically**:
   mosdepth/BED one. It then precomputes every PRS (`build_prs_precomputed.py`).
 - **Deploy / prs.db swap.** At startup, and whenever a `polygenic_scores` query
   finds the served genome's precompute stale, a background
-  `build_prs_precomputed.py --if-stale` rebuilds it (~30 min for 2.7k scores). It
+  `build_prs_precomputed.py --if-stale` rebuilds it (112 min measured on rz2 for 2.7k
+  scores, not the ~30 min this used to say). It
   is serialised with the pipeline by a lock file. Its log is
   `uploads/<id>/prs_refresh.log`.
 - **Scale-to-zero.** While a pipeline job or refresh runs, the app requests its own
