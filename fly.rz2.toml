@@ -1,0 +1,52 @@
+# Fly.io config — full genoscope app (webapp + /upload + /mcp), single always-on
+# machine. public-mcp-deploy.spec.md §3. Rename `app` and pick `primary_region`
+# before first deploy. Secrets (auth + NCBI) are set via `fly secrets`, see DEPLOY.md.
+app = "genoscope-rz2"
+primary_region = "fra"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  # Issue refresh tokens so the Claude client renews silently instead of re-running the
+  # full browser login each time the access token lapses. The access token's default
+  # became 1 year on 2026-12-13 (owner decision, config.as_access_ttl); the refresh token
+  # lasts 30d (as_refresh_ttl), static/non-rotating, and is the real re-login interval.
+  GENOSCOPE_AS_REFRESH_ENABLED = "1"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # Single machine, scale-to-zero when idle: the performance-4x box costs ~$120/month
+  # always-on, and after the initial annotation the app only serves sporadic MCP/web
+  # requests. The proxy wakes the machine on the next request (a few seconds' delay).
+  #
+  # The proxy stops the machine once no requests arrive, even while a multi-hour
+  # annotation or PRS refresh runs in the background (spec §3). The app handles this
+  # itself: while such work runs it requests its own /health through the proxy every
+  # minute (mcp_server/prs_refresh.py keep_awake), so no manual --autostop=off is needed.
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+
+  # /health is the only unauthenticated, side-effect-free route (spec §1).
+  [[http_service.checks]]
+    method = "GET"
+    path = "/health"
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "30s"
+
+# Annotation (bcftools norm/annotate) is CPU-heavy and multi-hour — size for a real
+# pass, not the slim plan's small box (spec §3). Tune up if jobs are slow.
+[[vm]]
+  cpu_kind = "performance"
+  cpus = 4
+  memory = "8gb"
+
+# Reference + corpus (read-only in practice) and the writable uploads/ live here.
+# Create with: fly volumes create genoscope_data --size 80 --region fra
+# (~36 GB static + headroom for uploads and full-text bundles — spec §2/§7).
+[mounts]
+  source = "genoscope_data"
+  destination = "/data"

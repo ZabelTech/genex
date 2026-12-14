@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import ClassVar
 
-from pydantic import BaseModel, PrivateAttr
+from pydantic import BaseModel, Field, PrivateAttr
 
 
 class ErrorOut(BaseModel):
@@ -31,6 +31,13 @@ class Capped(BaseModel):
 
     truncated: bool = False
     truncation: str | None = None
+    # Set by the tool edge when the response is one page of a longer list: how many
+    # matches were not returned and the exact call for the next page. None when the
+    # response holds every match (or the tool does not page).
+    more_results: str | None = Field(
+        default=None,
+        description="Set when this response is one page of a longer list: how many "
+                    "matches were not returned and the exact call for the next page.")
 
     LIST_FIELD: ClassVar[str | None] = None
     COUNT_FIELD: ClassVar[str | None] = None
@@ -82,6 +89,19 @@ class Capped(BaseModel):
 
 
 # ─── query_variant ────────────────────────────────────────────────────────
+class FrequencyOut(BaseModel):
+    """1000 Genomes phase 3 allele frequency of a stored variant, or why there is none.
+    All eight keys are always present; unused ones are null."""
+    status: str                     # seen|not_seen|no_reference|not_in_genome|not_built
+    af: float | None = None
+    ac: int | None = None
+    an: int | None = None
+    band: str | None = None         # common|low_frequency|rare|very_rare (by global af)
+    populations: dict[str, float] | None = None   # AFR/AMR/EAS/EUR/SAS, non-null only
+    source: str | None = None
+    note: str | None = None
+
+
 class VariantOut(BaseModel):
     chrom: str
     pos: int
@@ -93,6 +113,7 @@ class VariantOut(BaseModel):
     dp: int | None = None
     qual: float | None = None
     filter: str | None = None
+    frequency: FrequencyOut | None = None
 
 
 class VariantsOut(Capped):
@@ -111,13 +132,22 @@ class VariantsOut(Capped):
     # was lifted to the genome's GRCh37 before lookup (else null).
     query_build: str = "GRCh37"
     lifted_from: str | None = None
+    # Follow-up calls (summary-hooks spec 2.1): at most three, only for sources present.
+    next: list[str] = []
 
 
 # ─── query_findings ───────────────────────────────────────────────────────
+class CallQuality(BaseModel):        # genotype insights and snpedia findings
+    dp: int | None = None
+    gq: int | None = None
+    filter: str | None = None
+    low_confidence: bool
+
+
 class Finding(BaseModel):
     """A generic finding (mcp.spec.md §8). `type` discriminates the source:
       - "snpedia": a genotype you carry that SNPedia annotates. id=rsid;
-        summary=genotype blurb; content=the SNPedia page wikitext; pmids=papers the
+        summary=genotype blurb; content=the SNPedia page prose as plain text; pmids=papers the
         page cites; magnitude/repute populated.
       - "pmid": a paper (cited by a variant you carry) whose title/abstract matched
         the keyword. id=PMID; summary=paper title; content=the abstract; pmids=papers
@@ -127,7 +157,7 @@ class Finding(BaseModel):
     id: str                            # rsid (snpedia) | PMID (pmid)
 
     summary: str | None = None         # genotype blurb | paper title
-    content: str | None = None         # full SNPedia wikitext | full abstract
+    content: str | None = None         # plain-text SNPedia page prose | full abstract
     pmids: list[str] | None = None     # papers cited BY this source
 
     # Linked variant context (optional; the carried variant this finding is about).
@@ -147,6 +177,7 @@ class Finding(BaseModel):
     # genotype is rare/absent there, i.e. a European-derived odds ratio may not transfer.
     population: str | None = None          # the superpopulation these refer to
     population_geno_freq: float | None = None
+    rarity_phrase: str | None = None       # plain-words rarity of population_geno_freq (> 0)
     frequency_flag: str | None = None      # "rare_in_population" | "absent_in_population"
 
     # Paper evidence metadata (type=pmid only; null for snpedia).
@@ -158,6 +189,11 @@ class Finding(BaseModel):
     # weighs — NOT a hidden multiplier (evidence-tier.spec.md §3). None when the
     # build hasn't run (column absent) — graceful degradation, no fabricated tier.
     evidence_tier: int | None = None
+    evidence_label: str | None = None      # plain-words label of evidence_tier
+    # type='pmid' only: whether the corpus marks the cited paper retracted. Carried for
+    # the same reason as Article.retracted -- since 2026-12-14 these are returned rather
+    # than dropped, so the label must come with them. None when the column is absent.
+    retracted: bool | None = None
 
     # LD clumping (mcp.spec.md §7.2; snpedia findings only — odds ratios that share a
     # clump_id are correlated and must not be multiplied). clump=True collapses each
@@ -166,6 +202,10 @@ class Finding(BaseModel):
     clump_size: int = 1
     clump_members: list[str] | None = None
     clump_note: str | None = None
+
+    # Call confidence of the matched genome row (snpedia findings only; null for pmid and
+    # genoset). Same model and thresholds as discover's `Insight.call`.
+    call: CallQuality | None = None
 
     def by_id_hint(self) -> str | None:
         """The by-id retrieval call for this finding, named in the hard-error
@@ -190,6 +230,7 @@ class FindingsOut(Capped):
     # In-band nudge on a zero-result keyword search: the corpus indexes formal MeSH
     # vocabulary, so a lay term may need reformulating (see mesh-entry-expansion.spec).
     suggestion: str | None = None
+    next: list[str] = []
 
 
 # ─── infer_ancestry (ancestry-frequencies.spec) ─────────────────────────────
@@ -205,6 +246,7 @@ class AncestryOut(BaseModel):
     markers_used: int
     posteriors: dict[str, float] = {}
     note: str | None = None
+    next: list[str] = []
 
 
 # ─── search_literature ─────────────────────────────────────────────────────
@@ -225,6 +267,14 @@ class Article(BaseModel):
     # Intrinsic evidence strength from <PublicationType> (1..4; see Finding).
     # None when the build hasn't populated the column (graceful degradation).
     evidence_tier: int | None = None
+    evidence_label: str | None = None
+    # Whether the corpus marks this paper retracted. Since `include_retracted` defaults
+    # to true (owner decision 2026-12-14) a retracted paper is returned rather than
+    # dropped, so the label has to travel with it: `retracted_excluded` goes to 0
+    # exactly when they are included, and an unmarked retraction would be served with a
+    # title, an abstract and an `evidence_tier` saying how strong the evidence is.
+    # None when build_pubtypes.py has not added the column (graceful degradation).
+    retracted: bool | None = None
 
     def by_id_hint(self) -> str:
         """The by-id retrieval call for this article, named in the hard-error
@@ -245,9 +295,34 @@ class LiteratureOut(Capped):
     # In-band nudge on a zero-result query: reformulate a lay term to formal MeSH
     # vocabulary and retry (see mesh-entry-expansion.spec).
     suggestion: str | None = None
+    next: list[str] = []
 
 
 # ─── polygenic_scores ([[prs-scoring]]) ─────────────────────────────────────
+class PrsHeadline(BaseModel):
+    """One PGS Catalog evaluation picked as the representative. The metric label is the
+    Catalog's own, verbatim; values are not comparable across scores (many are
+    covariate-adjusted, OR/HR/Beta carry no unit)."""
+    metric: str | None = None
+    estimate: float | None = None
+    ci_lower: float | None = None
+    ci_upper: float | None = None
+    n: int | None = None
+    ancestry: str | None = None
+    external: bool = False
+    pmid: str | None = None
+
+
+class PrsValidation(BaseModel):
+    """Published evaluations of a score (PGS Catalog performance metadata)."""
+    evaluations: int
+    external_evaluations: int
+    ancestries: list[str]
+    matches_population: bool | None = None   # null when the person's population is unknown
+    headline: PrsHeadline | None = None
+    note: str
+
+
 class RiskFactor(BaseModel):
     """One published PGS Catalog score evaluated against this genome. `raw_score` is
     `Σ wᵢ·dosageᵢ` over the model's variants (OR/HR weights summed in log space). The
@@ -274,10 +349,284 @@ class RiskFactor(BaseModel):
     caveats: list[str] = []            # "low_coverage", "no_reference_distribution",
     # "palindromic", or "homref_sensitive" (an extreme percentile that may be a hom-ref-
     # assumption artifact: a reference-allele-dominated score on a genome with no coverage
-    # track, so uncalled sites are assumed hom-ref rather than imputed)
+    # track, so uncalled sites are assumed hom-ref rather than imputed), or
+    # "platform_sensitive" (an extreme percentile on a score whose effect allele is the
+    # reference allele at >=95% of sites: effectively an ALT-allele count, sensitive to
+    # calling differences between the user's platform and the low-coverage reference
+    # panel — treat as uncertain; the percentile itself is not altered), or
+    # "reference_distribution_outdated" (prs.db's distributions were built by older
+    # scoring code; the percentile is withheld until they are rebuilt), or (only when the
+    # PGS Catalog performance data is built) "no_published_evaluation" /
+    # "not_evaluated_in_population" (the person's superpopulation was never evaluated).
+    # Every token here is registered in tools._PRS_CAVEAT_CAP with the grade cap its
+    # meaning justifies: at most C where the published evidence is weak or this genome's
+    # reading of the score is unreliable, no cap for "palindromic", and D for the two that
+    # leave no percentile at all. A token NOT in that table is graded D, fail closed —
+    # that net is for a caveat from data or from unclassified code, never for one this
+    # server writes.
+    validation: PrsValidation | None = None   # null when performance data is not built
+    # best_per_trait=True only: how many other scores share this score's trait key
+    other_scores_for_trait: int | None = None
 
 
 class PrsOut(Capped):
     LIST_FIELD: ClassVar[str | None] = "factors"  # response-size-limit spec
     total_matches: int
     factors: list[RiskFactor]
+    next: list[str] = []
+    notes: list[str] = []
+
+
+# ─── genome_summary (summary-hooks spec) ────────────────────────────────────
+class SummarySubject(BaseModel):
+    name: str | None = None
+    sex: str | None = None
+    age: str | None = None
+    line: str                       # deterministic: present parts joined by ", "
+
+
+class VariantCounts(BaseModel):
+    total: int                      # stored rows (includes 0/0 rows), not a carried-variant count
+    snv: int                        # ref and alt both a single base in {A,C,G,T}, case-insensitive
+    indel_other: int                # every other row (indels, MNPs, symbolic alleles, '*', '.', N)
+    heterozygous: int               # gt in 0/1, 1/0, 0|1, 1|0
+    homozygous_alt: int             # gt in 1/1, 1|1
+    hom_ref_rows: int               # gt in 0/0, 0|0 (stored rows that are neither het nor hom-alt)
+    other_gt: int                   # total - heterozygous - homozygous_alt - hom_ref_rows
+    haploid: int                    # single-allele gt (subset of other_gt)
+    transitions: int
+    transversions: int
+    ti_tv: float | None             # transitions / transversions over SNVs; null if 0 tv; round(x, 3)
+    autosomes: int
+    chr_x: int
+    chr_y: int
+    chr_m: int
+    other_contigs: int
+    no_rsid: int                    # rsid null or '' or '.'
+    no_rsid_note: str
+
+
+class SexCheck(BaseModel):
+    recorded: str | None            # meta subject_sex as stored
+    inferred: str | None            # "male" | "female" | "undetermined"; null if no X data
+    x_het_ratio: float | None       # round(x, 3)
+    y_calls: int                    # non-PAR chrY rows
+    x_haploid_calls: int            # non-PAR chrX single-allele rows
+    consistent: bool | None
+    note: str
+
+
+class CallQualityStats(BaseModel):
+    mean_dp: float | None
+    mean_gq: float | None
+    rows_with_dp: int
+    rows_with_gq: int
+
+
+class CoverageSummary(BaseModel):
+    available: bool                 # callable_regions present
+    callable_bases: int | None = None
+    low_or_no_coverage_bases: int | None = None
+    fraction_callable: float | None = None
+    note: str
+
+
+class SnpediaCounts(BaseModel):
+    genotypes_carried: int
+    good: int
+    bad: int
+    other_repute: int
+    magnitude_ge_1: int
+    genosets_firing: int | None     # null when genoset tables absent
+
+
+class AncestrySummary(BaseModel):
+    superpopulation: str | None
+    confidence: float | None
+    markers_used: int
+
+
+class AnnotationSummary(BaseModel):
+    snpedia: SnpediaCounts | None
+    polygenic_scores_evaluated: int | None
+    literature_articles: int | None
+    ancestry: AncestrySummary | None
+
+
+class BandCounts(BaseModel):
+    common: int                     # af >= 5%
+    low_frequency: int              # 1% <= af < 5%
+    rare: int                       # 0.1% <= af < 1%
+    very_rare: int                  # af < 0.1%, including AC=0 records
+    not_seen: int                   # contig covered by the reference set, no record
+    no_reference: int               # contig not covered (chrM, decoys)
+    ac_zero: int                    # subset of very_rare listed with AC=0 (global view only)
+
+
+class FrequencyBands(BaseModel):
+    snv: BandCounts
+    indel_other: BandCounts
+
+
+class FrequencyPopulation(BaseModel):
+    superpopulation: str
+    confidence: float | None
+    bands: FrequencyBands
+
+
+class FrequencySummary(BaseModel):
+    source: str
+    samples: int
+    built_at: str | None
+    wording: str                    # how to say "not seen" (never "novel")
+    rows: int                       # equals variants.total
+    overall: FrequencyBands
+    population: FrequencyPopulation | None
+    notes: list[str] = []           # the indel caveat
+
+
+class GenomeSummaryOut(BaseModel):
+    subject: SummarySubject | None
+    genome_build: str = "GRCh37"
+    variants: VariantCounts
+    sex_check: SexCheck
+    call_quality: CallQualityStats
+    coverage: CoverageSummary
+    annotation: AnnotationSummary
+    frequency: FrequencySummary | None = None   # null when allele frequencies are not built
+    notes: list[str] = []           # every degradation (Rule 11)
+    next: list[str] = []
+
+
+# ─── discover (insight-discover spec) ───────────────────────────────────────
+class Rarity(BaseModel):
+    population: str                  # EUR/EAS/AFR/SAS/AMR
+    genotype_freq: float | None      # 0..1; null for PRS
+    phrase: str                      # deterministic rarity phrase
+
+
+class GwasStatement(BaseModel):
+    """One replicated GWAS Catalog association for an rsID a SNPedia insight is about
+    (claim-evidence spec §1-§2). It is a SEPARATE statement beside the insight's own
+    grade: `grade` is always "B" and says nothing about the SNPedia summary it sits
+    next to. The mirror stores only pairs with >= 2 distinct publications at p < 5e-8,
+    at least one of them not a UK-Biobank-only report; "distinct publications" counts
+    reports, not independent samples (consortium re-analyses share cohorts). The
+    reported risk allele and the direction of effect are deliberately not used, so this
+    never says which of the person's alleles raises anything."""
+    trait: str                  # EFO/MONDO label from the mirror
+    efo_id: str                 # bare ontology id, e.g. MONDO_0005148
+    publications: int           # distinct PMIDs at p < 5e-8 (>= 2)
+    best_p: str                 # the P-VALUE text of the most significant row, e.g. "7E-45"
+    grade: str                  # always "B" — a replicated association, never A
+    basis: str                  # begins "claim-level: GWAS Catalog ..."
+    release: str                # YYYY-MM-DD of the catalog release the mirror was built from
+
+
+class Evidence(BaseModel):
+    grade: str | None                # "A".."D"; null only when tier data is unavailable
+    basis: str                       # exactly what the grade rests on
+    pmids: list[str] = []            # non-retracted cited PMIDs present in the local corpus;
+                                     # lens "fun": curated PMIDs kept whether or not in the corpus,
+                                     # only corpus-marked-retracted ones removed
+    # Replicated GWAS Catalog associations for this insight's rsID (SNPedia genotype
+    # insights only; empty for genosets, curated panel entries, polygenic scores,
+    # pharmacogene insights, and whenever data/gwas.db is not built). Each is its own
+    # claim-level statement and never changes `grade`, `basis`, `why` or the ranking.
+    associations: list[GwasStatement] = []
+
+
+class Insight(BaseModel):
+    id: str                          # rsid | gsNNN | PGS score id | gene symbol
+    kind: str                        # "genotype" | "genoset" | "polygenic_score" | "trait"
+                                     # | "pharmacogene"
+    source: str                      # "snpedia" | "pgs_catalog" | "curated_panel" | "cpic"
+    title: str
+    why: str                         # deterministic one-liner: why this surfaced
+    gene: str | None = None
+    genotype: str | None = None      # SNPedia "(A;G)" form; null for genoset/PRS
+    direction: str | None = None     # "good" | "bad" | "unknown"; null for PRS
+    magnitude: float | None = None   # SNPedia magnitude
+    percentile: float | None = None  # PRS
+    raw_score: float | None = None   # PRS
+    rarity: Rarity | None = None
+    evidence: Evidence
+    # Whether a source this server reads defines something to do about the item
+    # (claim-evidence spec §4.1). Required, so no construction site can forget it.
+    #   "prescribing" — a pharmacogene insight: CPIC has prescribing guidance
+    #     for a listed drug.
+    #   "lifestyle" — one of the three curated panel entries whose outcome is about a
+    #     daily choice (lactase persistence, the two alcohol-flush variants).
+    #   "none" — NO SOURCE-BACKED ACTION, which is not the same as "nothing can be done":
+    #     SNPedia, the PGS Catalog and the GWAS Catalog carry no action data at all, so a
+    #     real lifestyle lever (say an HFE or MTHFR claim) also reads as "none" here.
+    actionability: str
+    # How heavy the item is, as a LABEL a caller can sort, filter or phrase on (spec
+    # §4.2). No lens drops an item on it: D49 removed the `highlights` hold-back,
+    # so the default deck shows what its sources find and this field is how a caller
+    # tells a heavy item from a light one. One of
+    # "light" (a curated panel or lineage item), "health" (the default), "serious" (an
+    # ACMG SF or other high-stakes gene, rs429358, or a keyword in the title, the SNPedia
+    # summary or an attached GWAS trait). Required.
+    #
+    # It is a gene-list-and-keyword guess and MISCLASSIFIES in three known ways:
+    #   - false positives: a protective or neutral finding that merely mentions "cancer"
+    #     is `serious`;
+    #   - false negatives: a condition phrased without a listed keyword or gene
+    #     ("neurodegenerative", "haemochromatosis", "coronary artery disease") stays
+    #     `health`. Keywords match as case-insensitive SUBSTRINGS (claim-evidence D21),
+    #     so compounds ARE caught -- "lung adenocarcinoma", "glioma", "cystic fibrosis
+    #     carrier" -- with a short exception list for "tumour/tumor necrosis factor";
+    #   - a SNPedia insight whose attached GWAS statement names a keyword trait is
+    #     `serious` even when the SNPedia sentence is not about that trait (a pigmentation
+    #     variant whose GWAS traits include a carcinoma), so a light finding can carry a
+    #     heavy label. Nothing is hidden by it; it only reads conservatively.
+    # Because the GWAS trait text exists only once data/gwas.db is built, the same insight
+    # can be `health` without the mirror and `serious` with it.
+    sensitivity: str
+    call: CallQuality | None = None  # null for genoset and PRS (not assessed)
+    caveats: list[str] = []
+    clump_size: int = 1
+    next: list[str] = []             # drill-down calls, as strings
+    outcome: str | None = None       # lens "fun": the sentence for the user's genotype class
+    self_check: str | None = None    # lens "fun": a question the user can answer from their own life
+    category: str | None = None      # lens "fun": panel category
+
+    def by_id_hint(self) -> str | None:
+        return self.next[0] if self.next else None
+
+
+class BaseRate(BaseModel):           # polygenic_extremes only
+    traits_evaluated: int
+    traits_in_tails: int
+    expected_in_tails: float
+    tail_percent: float
+    statement: str
+
+
+class DiscoverOut(Capped):
+    LIST_FIELD: ClassVar[str | None] = "insights"
+    total_matches: int               # eligible insights after clumping/collapse, before paging
+    lens: str
+    population: str | None           # population actually used for rarity / PRS reference
+    population_source: str | None    # "caller" | "inferred" | None
+    min_evidence: str
+    withheld_below_evidence: int     # lens-eligible but graded below min_evidence
+    insights: list[Insight]
+    base_rate: BaseRate | None = None
+    notes: list[str] = []            # degradations and shortfall explanations (Rule 11)
+    # Follow-up calls for the response as a whole (not the per-insight `next`): only
+    # lens 'actionable' carries one, `clinical_variants()`, unconditionally (D3). Every
+    # other lens, 'highlights' included, leaves this empty. Not the LIST_FIELD, so
+    # capping never sheds it.
+    next: list[str] = []
+
+    def cap(self, budget: int, offset: int = 0):
+        """Shed trailing insights like the base class, then drop `base_rate` if no
+        polygenic insight survived (claim-evidence D30). `base_rate` exists to be read
+        AGAINST the extreme percentiles on the page; left behind alone it is a statement
+        about scores the response no longer shows."""
+        out = super().cap(budget, offset)
+        if not any(i.kind == "polygenic_score" for i in self.insights):
+            self.base_rate = None
+        return out

@@ -12,7 +12,7 @@ disagree, **this spec wins** — it folds in the review fixes.
 |---|----------|-------------|
 | D1 | **FastMCP** (`mcp.server.fastmcp.FastMCP`), not the low-level `Server`. | Schemas are derived from Pydantic models / type hints, not hand-written JSON (see §6). |
 | D2 | **Mounted into the existing FastAPI/uvicorn webapp — same process.** | One uvicorn serves both the VCF webapp and the MCP endpoint; MCP tools share the web app's event loop (see §3, §12, §15). |
-| D3 | **Latest stable `mcp` (1.27.x).** | Coexists with the webapp's FastAPI/Starlette **only with a `starlette<0.47` guard** (see §4). |
+| D3 | **`mcp` 1.30+ on the 1.x line (`<2`).** | Coexists with the webapp's FastAPI/Starlette **only with a `starlette<0.47` guard** (see §4). |
 | D4 | **Degrade gracefully when a data source is absent.** | The `/opt/genoscope/*` DBs are not present in dev; every tool returns a structured `not_found`/empty result instead of crashing. No PRS distribution-drift machinery for v1 — percentile is simply `null` when the distribution is missing. |
 | D5 | **New code lives under `mcp/`** (per request) — ⚠ see §5 naming caveat. | |
 | D6 | Caching **never stores error payloads**; a per-host **async rate throttle** is added (the design doc had TTL caching only). | §11. |
@@ -73,7 +73,7 @@ not a medical device. (Full out-of-scope list: §17.)
 Added to `requirements.txt` (installed and verified in `.venv`):
 
 ```
-mcp==1.27.*
+mcp>=1.30,<2
 diskcache>=5.6
 httpx>=0.28          # also pulled transitively by mcp
 pyliftover>=0.4      # optional: only the query_variant/region build="GRCh38" path
@@ -83,7 +83,7 @@ pyliftover>=0.4      # optional: only the query_variant/region build="GRCh38" pa
 **Compatibility note (verified by dry-run).** A bare `pip install mcp` upgrades
 `starlette 0.46 → 1.2`, which violates `fastapi==0.115.*` (`starlette<0.47`) and
 would break the webapp. With the `fastapi==0.115.*` pin present in
-`requirements.txt`, `pip` keeps `starlette` at 0.46 and installs `mcp 1.27.2` +
+`requirements.txt`, `pip` keeps `starlette` at 0.46 and installs `mcp 1.30.0` +
 `sse-starlette 3.0.3` cleanly — **none of fastapi/starlette/pydantic/uvicorn/anyio
 change.** Always install via `pip install -r requirements.txt` (which carries the
 fastapi pin), never a bare `pip install mcp`.
@@ -110,7 +110,7 @@ mcp_server/
 ├── schemas.py         # Pydantic OUTPUT models (→ outputSchema / structuredContent)
 ├── tools.py           # query_variant, query_findings, search_literature
 ├── resources.py       # genome:// variants / findings / region / literature (§9)
-└── prompts.py         # genome_overview, variant_briefing
+└── prompts.py         # menu prompts: genome_overview, surprise_me, fun_traits, … (§10)
 build_snpedia_db.py     # builds data/snpedia.db (+ genotype_attrs w/ orientation)
 build_gene_lookup.py    # builds gene_lookup(rsid,gene) + snpedia_loci into data/snpedia.db from dbSNP
 build_callable_regions.py  # ingests a coverage/callability BED -> genome callable_regions (§7.2)
@@ -168,7 +168,10 @@ chosen run's `result.sqlite`). Full-text papers, if a future tool needs them,
 likewise stay where the pipeline wrote them: `uploads/<job_id>/fulltext/` (+
 `manifest.sqlite`). `data/prs.db` (PGS weights + topics + 1000G reference
 distributions) backs the local `polygenic_scores` tool ([[prs-scoring]]); a score with
-no built distribution returns percentile `null`.
+no built distribution returns percentile `null`. `data/prs_performance.db` (PGS Catalog
+published evaluations per score, built by `build_prs_performance.py`; a separate file so
+prs.db and its `catalog_sig` stay untouched) fills `RiskFactor.validation`; absent, the
+field is `null` and a `notes` line says so ([[api-upgrades]]).
 
 ### 7.2 Local sources mapped to session files
 
@@ -178,6 +181,9 @@ no built distribution returns percentile `null`.
 | `snpedia_db` | `SNPEDIA_DB` | `data/snpedia.db` (from `snpedia_mirror.sql.gz`) | schema is `snpedia_pages/variants/genotypes/references`, **not** the doc's `snps(content,…)` — `query_findings` adapts |
 | `pubmed_db` | `PUBMED_DB` | `data/pubmed.sqlite` | metadata + abstracts — backs the local `search_literature` (§8) |
 | `prs` | `PRS_DB` | `data/prs.db` (built by `build_prs_models.py` + `build_prs_distributions.py`) | PGS Catalog weights + topics + 1000G reference distributions — backs `polygenic_scores` ([[prs-scoring]]) |
+| `prs_performance` | `PRS_PERF_DB` | `data/prs_performance.db` (built by `build_prs_performance.py` from the PGS Catalog bulk metadata CSVs) | one row per published evaluation (ancestry, sample size, headline metric, external-or-not); optional, read-only — backs `RiskFactor.validation` and the validation part of the polygenic grade |
+| `gwas` | `GWAS_DB` | `data/gwas.db` (built by `build_gwas.py` from the GWAS Catalog associations + studies + EFO map) | replicated (rsID, EFO) pairs only — rule R2: ≥2 distinct PMIDs at p<5e-8 with ≥1 not UK Biobank; optional, read-only — backs `Evidence.associations` on `discover`'s SNPedia genotype insights ([[claim-evidence]]). **`clinvar.db` is deliberately NOT a `discover` source** (claim-evidence D3): ClinVar-derived content reaches the person only through `clinical_variants` |
+| `finer_ancestry` | `FINER_ANCESTRY_DB` | `data/finer_ancestry.db` (built by `build_finer_ancestry.py` from the 1000 Genomes phase 3 VCFs, the strict mask and the sample panel, via `finer_ancestry_study.py`) | reference allele frequencies and measured accuracy only, nothing person-specific; optional, read-only — backs `lineage().finer_ancestry`, which reports `available: false` with its reason when the file is absent (`mcp_server/FINER_ANCESTRY_DATA.md`) |
 | `reports` | `REPORTS_DIR` | absent | out of scope (§17) |
 
 Connections: `?mode=ro` URI, `check_same_thread=False`, `row_factory=sqlite3.Row`,
@@ -221,7 +227,15 @@ approach fixes that. Covered by FP/FN unit tests.
 **sole** gene source. `build_gene_lookup.py` scans the dbSNP cache once
 (`bcftools -i 'ID=@list'` filtered to the 74,722 `genotype_attrs` rsIDs, ~15-20 min)
 and writes `gene_lookup(rsid, gene)` into `data/snpedia.db` from the authoritative
-`GENEINFO=SYMBOL:GENEID|…` field. `query_findings` resolves `gene` by a single JOIN
+`GENEINFO=SYMBOL:GENEID|…` field — **every symbol of that field, joined with `/`**
+(claim-evidence D30; de-duplicated, at most four). Keeping only the first hid a serious
+gene listed second: dbSNP writes `LOC100996442:100996442|BRCA1:672` for a variant in an
+overlapping locus, so `discover`'s `sensitivity` gene rule, which is what holds a BRCA1
+finding out of the default deck, never saw the symbol that mattered. Readers split the
+value on non-alphanumerics, so a composite is matched symbol by symbol and displays like
+the curated panel's `HERC2/OCA2`. Takes effect on the next
+`build_gene_lookup.py` run; the existing `snpedia.db` keeps single symbols until then.
+`query_findings` resolves `gene` by a single JOIN
 — **the same source for both the gene filter and the displayed gene**, so they
 can't diverge. `gene` is null where dbSNP assigns none (e.g. intergenic), and when
 the table isn't built a `gene=` filter returns a structured `not_found`. No
@@ -317,15 +331,135 @@ v1 ships only the tools answerable from **local session data** (§7). Every tool
 that needs an **external API** or **data we don't have** is deferred to §17; the
 caching/throttle/`httpx` scaffolding is still built so they drop in later.
 
-| # | Tool | Source | Cache | Status |
-|---|------|--------|-------|--------|
-| 1 | `query_variant` | `result.sqlite` | none | ready (variants present) |
-| 2 | `query_findings` | `result.sqlite` × `snpedia.db` | none | live match + attribute extract (§7.2); also the by-id SNPedia page retrieval (was `search_snpedia`) |
-| 3 | `search_literature` | `data/pubmed.sqlite` | none | local — our downloaded PubMed metadata |
-| 4 | `polygenic_scores` | `result.sqlite` × `data/prs.db` | none | ranked PGS Catalog risk factors over the genome ([[prs-scoring]]); topic filter validated against `genome://prs/topics` |
+### At a glance (the finished surface)
+
+**The 11 tools.** Cost is the measured median on the real deployment (`genoscope-rz`);
+"gated" means the tool or an argument needs the person's explicit ask.
+
+| Tool | Module | Sources | Cost | Use it for | Gated |
+|---|---|---|---|---|---|
+| `genome_summary` | `tools.py` | `result.sqlite` × `snpedia.db` × `pubmed.sqlite` × `prs.db`; stored stats in `meta` | ms from stored stats, **20.7 s** on a live scan | the opening overview, and `next` calls to make | no |
+| `discover` | `tools.py` | `result.sqlite` × `snpedia.db` × `pubmed.sqlite` × `prs.db` × `gwas.db` × `pgx_panel.json` (**never** `clinvar.db`) | **1.2–3.7 s**, by lens | "what is interesting about my genome", through seven lenses | no |
+| `query_variant` | `tools.py` | `result.sqlite` (+ `variant_freq`, `callable_regions`) | **0.00 s** | the raw call at one rsID or position | no |
+| `query_findings` | `tools.py` | `result.sqlite` × `snpedia.db` × `pubmed.sqlite` | **6.17 s** | annotated genotypes by rsID, gene, chrom or keyword; one genoset by id; the by-id SNPedia page | no |
+| `infer_ancestry` | `tools.py` | `result.sqlite` × `snpedia.db` (HapMap frequencies) | **1.13 s** | the superpopulation hint other tools take as `population=` | no |
+| `search_literature` | `tools.py` | `data/pubmed.sqlite` (+ full-text manifest) | **0.74 s** | one paper by PMID, or the local full-text search | no |
+| `polygenic_scores` | `tools.py` | `result.sqlite` × `data/prs.db` (+ `prs_performance.db`) | **0.80 s** | published PGS Catalog scores for a trait, score or topic | no |
+| `pharmacogenomics` | `pgx.py` | `result.sqlite` × `mcp_server/pgx_panel.json` | **0.02 s** | CPIC diplotypes, phenotypes and drug pairs for 11 genes | no |
+| `lineage` | `lineage.py` | `result.sqlite` × `lineage_mt.json` / `lineage_y.json` / `archaic_panel.json` / `finer_ancestry.db` | **1.77 s** | deep ancestry: haplogroups, archaic alleles, closest reference groups (see "Lineage (deep ancestry)" below) | no |
+| `clinical_variants` | `clinical.py` | `result.sqlite` × `data/clinvar.db` × `acmg_sf.json` | not measured | ClinVar pathogenic / likely pathogenic findings, ACMG SF v3.3 status | **yes (both gates)** |
+| `list_vocabulary` | `vocabulary.py` | `data/prs.db` / `data/pubmed.sqlite` | **0.02 s** | the PRS-topic and MeSH words, for clients that cannot read resources | no |
+
+The order of work the server's own `INSTRUCTIONS` asks for follows from that column:
+`genome_summary` once and early, then `discover`, then the specific tool.
+
+**The 7 `discover` lenses** (`tools._DISCOVER_LENSES`; default `limit` 8 for
+`highlights`, 5 otherwise, max 25, `min_evidence` default `'D'`, the floor — owner
+decision 2026-12-13, was `'B'`):
+
+| Lens | What it returns | Default limit | Grade kind | Held back |
+|---|---|---|---|---|
+| `highlights` (**default**) | a mixed deck, round-robin over `fun`, `surprising`, `pharmacogenomics`, `good_news`, `polygenic_extremes` | 8 | mixed: read each insight's own `basis` prefix | nothing on `sensitivity` (D49 removed D9's `serious` hold-back): items below `min_evidence` only, counted in `withheld_below_evidence`. `next` is always `[]` |
+| `actionable` | only items with a source-backed action: pharmacogenes, plus the three `_LIFESTYLE_PANEL_IDS` entries | 5 | `claim-level:` | nothing on `sensitivity` (D16, and since D49 no lens does); items below `min_evidence` are still withheld and counted. `next` offers `clinical_variants()` unconditionally, without asking `clinvar.db` anything (D3) |
+| `surprising` | genotypes rare in the person's ancestry | 5 | `paper-type proxy:` | — |
+| `good_news` | SNPedia genotypes and genosets rated Good, magnitude ≥ 1 | 5 | `paper-type proxy:` | — |
+| `risks` | SNPedia genotypes and genosets rated Bad | 5 | `paper-type proxy:` | — |
+| `polygenic_extremes` | scores in the tails, collapsed per trait, with `base_rate` | 5 | `score-level:` (B–D) | below `min_evidence`, counted in `withheld_below_evidence` |
+| `fun` | the curated panel: 16 single-SNP traits and 5 multi-site models, each with `outcome`, `self_check`, `category` | 5 | `claim-level:` | — |
+
+**The grade table.** A–D wording first, then what the grade rests on. The three kinds
+are keyed by the `evidence.basis` prefix (`tools.py` ~l.2839-2842), **not by lens**: a
+lens can carry a mix, so the rule is per insight.
+
+| grade | say |
+|---|---|
+| A | "well established" |
+| B | "good evidence" |
+| C | "early or mixed evidence" |
+| D, or none | "unverified, treat as trivia" |
+
+| `basis` prefix | Source | Where it appears | What the grade rests on |
+|---|---|---|---|
+| `claim-level:` | the curated traits panel, CPIC pharmacogenomics statements, GWAS Catalog statements; ClinVar in `clinical_variants` (`clinical.py` ~l.933-949) | `fun`, `actionable`, and wherever those statements surface; `clinical_variants`' own `grade`/`basis` | the claim itself was judged: curated replication and mechanism, a CPIC level, a replicated GWAS pair, or ClinVar's review status (A for 3–4 stars, B for 2, C for 1, capped at B on `low_penetrance`) |
+| `paper-type proxy:` | SNPedia genotypes and genosets, including the degraded path | `surprising`, `good_news`, `risks`, and such insights inside `highlights` / `actionable` | the **type** of papers the SNPedia page cites. It does NOT judge whether the claim is right, and grade A is common under it; say "judging by the kind of studies cited" |
+| `score-level:` | PGS Catalog scores | `polygenic_extremes`, `polygenic_scores` (B–D, never A) | the score's published validation (`_prs_basis`: evaluation count and ancestries, or "no published evaluation" / "no validation metric stored"), its coverage, its caveats and reference-panel ancestry match |
+
+Literature is separate: `evidence_tier` 1–4 and `evidence_label` describe a **paper's
+type**, not a grade for any claim. The statement "the curated panel admits A and B only"
+was re-checked against `mcp_server/traits_panel.json` and holds (every `traits` and
+`models` entry grades A or B).
+
+**Gates, the cap and the standing limits.**
+
+| Gate | What opens it | Who decides | Closed behaviour |
+|---|---|---|---|
+| the clinical gate | calling `clinical_variants` at all | the person asks for clinically classified variants; no other tool reads `clinvar.db` under any lens or parameter (D3), and there is no `include_clinical` parameter anywhere | ClinVar findings simply never appear |
+| the sensitive-genes gate — **withdrawn as a default by [[clinical-variants]] D29**; `include_sensitive` now defaults to `True`, so this row describes a caller's option, not an opt-in the person must give | it is open unless the caller passes `include_sensitive=False` | the caller, on behalf of a person who says they would rather not see those genes; nothing is asked a second time | with `include_sensitive=False`: findings in BRCA1/2 and the adult-onset neurodegeneration genes are hidden; counted in `held_back.sensitive_genes` only on an unfiltered query; a direct `gene=` query for one returns `SENSITIVE_GENE_QUERY_NOTE` and no count; a condition name that names such a gene is withheld (D26), and `show_withheld_condition_names=True` shows that name alone, without opening this gate (D28) |
+
+Response cap: `config.max_response_chars()` = `$GENOSCOPE_MAX_RESPONSE_CHARS`, default
+**100,000** characters of serialized JSON, with three outcomes.
+
+| Outcome | When | Tools |
+|---|---|---|
+| `more_results` naming how many matches were left and the exact next-page call (`specs/original-feel` O13) | the returned list is shorter than `total_matches`, whether by `limit` or by the cap; set at the tool edge, so no paged tool can omit it | every tool with an `offset` parameter: `discover`, `query_findings`, `polygenic_scores`, `search_literature`, `clinical_variants`, `list_vocabulary` |
+| `truncated: true` + `truncation` naming the resume `offset` | a `Capped` list response is over budget, so trailing items are shed | `query_variant`, `query_findings`, `search_literature`, `polygenic_scores`, `discover`, `clinical_variants`, `list_vocabulary`; `pharmacogenomics` sheds genes and names the `pharmacogenomics(gene=…)` calls instead of an offset; `lineage` drops archaic items with a note (`LIST_FIELD` is None, so the base shed is a no-op) |
+| `error_type="response_too_large"` | even one item will not fit inline | any `Capped` tool; `lineage` when no archaic item is left to drop |
+| cap-exempt, returned whole | an exact by-id fetch the caller asked for | `search_literature(pmid=…)`, and `query_findings(rsid=…)` or `query_findings(genoset=…)` with no `keyword` |
+| never truncated | not a `Capped` list response | `genome_summary`, `infer_ancestry` |
+
+**Amended 2026-12-14 by owner decision (`specs/original-feel` O10): every disclaimer and
+hedge is removed from the steering and from tool output; the rows below are the
+quality descriptions that remain.** Standing limits, with the constant each quotation comes from. `tests/test_steering_text.py`
+asserts each fragment both in its source and in **both** full statements
+(`app.INSTRUCTIONS` and `prompts._GOOD_BASE_PROMPT`), per D6.
+
+| Limit | Quoted fragment | Source |
+|---|---|---|
+| informational, not medical advice | "not medical advice" and "healthcare provider" (the original Genome Explorer's own disclaimer). **Replaced 2026-12-14 by owner decision** (`specs/original-feel` O7): the former row, "no medical advice, no dosing" quoted from `pgx.NEVER_ADVISE`, is withdrawn with that constant | written in each full statement |
+| predicted blood group | "predicted from DNA, not measured" | the four non-`indeterminate` `abo_blood_group` outcome sentences in `mcp_server/traits_panel.json` |
+| ancestry is similarity | "genetic similarity to a reference set" | `finer_ancestry.A_PREFIX` |
+| what the reference lacks | "no samples from large parts of the world" | `finer_ancestry.B_REGIONS` |
+| what a placement means | "closest to the 1000 Genomes reference samples" | `finer_ancestry.CLAUSE_PLACED` |
+| an absent call is an assumption | "an assumed reference genotype is a likely answer, not a measured one" | `prompts._GOOD_BASE_PROMPT` ("Honesty rules") |
+
+Also stated in `INSTRUCTIONS` only, because they are mechanics rather than quotations:
+`no_coverage` means the site was **not read**; a polygenic percentile is **not a
+diagnosis**, read against `base_rate`; do not multiply odds ratios sharing a `clump_id`;
+a haplogroup is one line of descent; research-grade results are not clinical tests, and
+a missing finding is never reassurance.
 
 Implementation notes:
 
+- **list_vocabulary** (`mcp_server/vocabulary.py`) — `list_vocabulary(kind, contains=None,
+  limit=50, offset=0)`; `kind` is `prs_topics` or `mesh` (anything else is a structured
+  error naming both). Returns `VocabularyOut` (`Capped`, list field `entries`):
+  `kind`, `total_matches` (after `contains`, before paging), `entries` (`name` plus, per
+  kind, `score_count`/`traits` or `ui`/`n`/`major_n`; other fields null), `notes`,
+  `next`. Same entries and order as the resources; `contains` is a case-insensitive
+  substring (topics also match their trait labels); `limit` clamps to 1..200, `offset`
+  to >= 0; paging runs on the full filtered list, then the response cap applies.
+  `next` holds the paging call (when more remain; `contains`/`limit` only when set /
+  non-default) and, for `prs_topics`, `polygenic_scores(topics=['<first topic>'])`. A
+  missing database file is the usual `not_found` error; a missing table is an empty
+  result with the resources' note.
+- **polygenic_scores additions** ([[api-upgrades]]) — `best_per_trait` (default false)
+  keeps one score per trait key (the key and tie-break `discover`'s `polygenic_extremes`
+  lens uses, one shared helper): the best grade, then highest coverage, then lowest
+  `score_id`; collapse happens before `order_by` and paging, `total_matches` counts
+  collapsed results, and kept scores carry `other_scores_for_trait` (K). `PrsOut` gains
+  `notes`. `RiskFactor.validation` (`PrsValidation`: `evaluations`,
+  `external_evaluations`, `ancestries`, `matches_population`, one `headline` evaluation
+  with the Catalog's metric label verbatim, `note`) comes from `prs_performance.db`.
+  With performance data present and the person's superpopulation known, a score with
+  no evaluation in it gets caveat `not_evaluated_in_population`, and a score with no
+  evaluation at all `no_published_evaluation`; each caps the grade at C. Metric values
+  never set a grade. `discover(lens='polygenic_extremes')` grades the same way and
+  repeats the "performance data not built" note when the file is absent.
+- **query_findings `call`** — each `snpedia` finding carries `call`
+  (`CallQuality`: `dp`, `gq`, `filter`, `low_confidence`) from the matched genome row,
+  with the same thresholds as `discover` (`dp` < 10, `gq` < 20, or a non-PASS filter);
+  `dp`/`gq` are null on a genome without those columns. `pmid` and `genoset` findings
+  have `call` null.
 - **query_variant** — returns **`VariantsOut`** (a `total_matches` + `variants`
   list, PASS-first; usually one). `(chrom,pos)`/rsID can match several rows at
   multiallelic sites, so all are returned. On an **rsID miss**, fall back to the
@@ -338,7 +472,11 @@ Implementation notes:
   build-independent and never lifted (`query_build`/`lifted_from` record provenance).
   A no-variant lookup is disambiguated against the `callable_regions` track
   (`status`/`region_mean_dp` — §7.2). The `genome://variants/{rsid}` resource follows
-  this payload.
+  this payload. Every record carries a **`frequency`** object (allele-frequencies spec):
+  the 1000 Genomes phase 3 global and AFR/AMR/EAS/EUR/SAS allele frequency from the
+  genome's `variant_freq` table (`build_allele_freq.py`), or a `status` of `not_seen`
+  (contig covered, variant absent), `no_reference` (contig not covered, e.g. chrM) or
+  `not_built`; "not seen" is never "novel".
 - **query_findings** — returns generic **`Finding`** objects with a **`type`**
   discriminator (`schemas.py`):
   - **`type="snpedia"`** — a genotype you carry that SNPedia annotates. Built by the
@@ -355,6 +493,30 @@ Implementation notes:
     that's a SNPedia effect-size concept). Anchored to the citing variant via
     **`variant_id`** (the highest-magnitude one). `pmids` (this paper's own reference
     list) is **deferred** until reference extraction (a follow-up) — null for now.
+  - **`type="genoset"`** — a SNPedia boolean rule (`genoset_attrs.criteria`) over several
+    of the person's genotypes that **fires**. `id`=`gs<digits>`, `content`=the genoset
+    page as plain text, `pmids`=the page's citations. Because it spans several variants it
+    appears in a **whole-genome** query (no `rsid`/`gene`/`chrom`) — or on its own, named
+    by **`genoset`** (D47).
+
+    **`genoset='gs123'`** is a **by-id fetch** of that one rule: the snpedia and pmid legs
+    are skipped (they are about carried genotypes at a site, which this query is not
+    asking for), and it is **cap-exempt** like a bare `rsid` fetch, because a caller who
+    names one rule asked for its source text and it must arrive whole. The parameter is
+    **strict where `_norm_rsid` is permissive**, which is the whole reason it exists:
+    `_norm_rsid('gs1')` is `rs1`, so a genoset routed through `rsid=` would return a
+    confident answer about an unrelated variant (D45). So the value must be `gs` and
+    digits entire — case-free, leading zeros dropped — and **bare digits are refused**
+    too, since a pasted rsID's digits would otherwise resolve to a real but unrelated
+    genoset. `magnitude`/`repute`/`keyword` still filter the named genoset (they describe
+    the rule itself); `rsid`/`gene`/`chrom` are **refused beside it** rather than one of
+    them silently dropped, because a single-site filter and a multi-variant rule cannot
+    both be honoured. Failures, each a structured error (`-> FindingsOut | ErrorOut`): a
+    malformed id or a site filter beside it → `error`; an id the catalog does not carry,
+    or carries with no criteria → `not_found` naming which; a missing `genoset_attrs`
+    table → `not_found` (the treatment `gene` gets when `gene_lookup` is absent). A
+    genoset that **is** in the catalog and does not fire is an empty result, not an error:
+    the rule exists and simply is not true of this genome.
 
   Without `keyword`, only snpedia findings are returned. **With `keyword` you get
   both** — snpedia findings whose own annotation (summary or page) matches, **plus**
@@ -391,6 +553,211 @@ Implementation notes:
   `max_results` (≤50) + `offset`, ordered newest-first with `pmid` as a tiebreaker
   (total/stable).
 
+- **discover** — returns **`DiscoverOut`** (`insights: list[Insight]`, ranked by the
+  server; `lens` ∈ `highlights` (**default**) | `actionable` | `surprising` | `good_news`
+  | `risks` | `polygenic_extremes` | `fun`; default `limit` 8 for `highlights`, 5
+  otherwise, max 25, paged by `limit`/`offset`). One shared **`Insight`** envelope for
+  SNPedia genotypes, genosets, PGS scores and pharmacogenes: `title`, `why`, ancestry **`rarity`**
+  (HapMap `pop_freq`, population inferred when omitted), **`evidence`** (an A-D grade whose
+  kind is named by the `basis` prefix — see the grade table above; a publication-type proxy
+  for SNPedia insights only — with an exact `basis` string and the non-retracted
+  in-corpus `pmids`), **`call`** quality (`dp`/`gq`/`filter`, `low_confidence`), `caveats`,
+  `clump_size` and `next` drill-down calls; three optional fields (`outcome`, `self_check`,
+  `category`) are set only by lens `fun` ([[fun-traits]]: a curated panel in
+  `mcp_server/traits_panel.json`, claim-level grades, `kind='trait'`,
+  `source='curated_panel'`; the panel, schema version 2, holds single-SNP traits and
+  multi-site `models` ([[traits-v2]]: lookup, summed-threshold and any-allele rules over
+  named allele counts, exact allele matching including indels, an ancestry gate and an
+  indel-evidence gate for ABO); a model with no outcome (non-determination) is still
+  returned, after the results with a determinate outcome, with the reason; reference
+  genotypes assumed only on whole-genome-like uploads and flagged). `min_evidence` (default `D`, the floor, since 2026-12-13) filters; what it
+  withholds is counted (`withheld_below_evidence`) and explained in `notes`.
+  `polygenic_extremes` collapses scores per trait, reports a **`base_rate`** (extremes are
+  expected by chance) and flags percentile 0/100 as `outside_reference_range`. Missing
+  sources degrade with a note (null grade / null rarity), except `prs.db` for
+  `polygenic_extremes`, which fails loud. Built on `_carried_genotypes` (extracted from
+  `_query_findings`); local data only.
+
+  **Claim-evidence ([[claim-evidence]]).** `evidence.basis` now begins with the evidence
+  LEVEL instead of carrying a separate field: `claim-level: ` (the grade is the claim's
+  own — curated panel, CPIC, a GWAS statement), `paper-type proxy: ` (the A-D proxy built
+  from cited publication types — SNPedia genotypes and genosets) or `score-level: ` (PGS
+  Catalog score metadata). Every `Insight` also carries two required fields.
+  **`actionability`** ∈ `none` | `lifestyle` | `prescribing`: `none` means
+  *this server reads no source that defines an action*, not that nothing can be done.
+  **`sensitivity`** ∈ `light` | `health` | `serious` says how heavy the item is, as a
+  LABEL only (D49) — no lens drops an item on it, so it is what a caller sorts, filters or
+  phrases on; it is a KEYWORD GUESS over the title, summary and GWAS traits plus two gene
+  lists (ACMG SF v3.3 and a fixed list), so it misclassifies in three ways: false
+  positives (a light item whose title happens to contain "cancer"), false negatives (a
+  serious item whose wording avoids every keyword — "haemochromatosis" and "coronary
+  artery disease" are not in the list), and a *change over time*: building `data/gwas.db`
+  can flip a SNPedia insight from `health` to `serious`, because a catalog trait keyword
+  counts. Keywords match as case-insensitive SUBSTRINGS with a short exception list, so
+  compounds are caught ("lung adenocarcinoma", "glioma", "cystic fibrosis carrier") while
+  "tumour necrosis factor levels" is not; whole-word matching let every compound through
+  as light.
+  An `Insight` from a SNPedia genotype may carry up to three **`evidence.associations`**
+  (`GwasStatement`: EFO trait, `efo_id`, distinct `publications`, `best_p`, always grade
+  **`B`**, `basis`, catalog `release`) — a SEPARATE statement beside the SNPedia claim
+  that never changes its grade, `basis` or `why`, and says nothing about which allele the
+  person carries. Two new lenses: **`highlights`** (the default) round-robins at most 25
+  items each from `fun`, `surprising`, `pharmacogenomics`, `good_news` and
+  `polygenic_extremes` and holds nothing back on `sensitivity`;
+  **`actionable`** keeps only items with a source-backed action (pharmacogenes, and the
+  three lifestyle panel entries `lactase_persistence`, `alcohol_flush_aldh2`,
+  `alcohol_flush_adh1b`) and always offers `clinical_variants()`. The **pharmacogenomics source** (`cpic`, `kind='pharmacogene'`)
+  emits one insight per gene with a determined, non-normal, non-`Indeterminate` phenotype
+  that has a CPIC level A or B pair, and never advises changing a medicine. **VKORC1 and
+  CYP4F2 give no insight**: the shipped `pgx_panel.json` has no CPIC phenotype map for
+  either (they are single-variant genes whose CPIC guidance is written against the
+  variant, and VKORC1/warfarin is a level A pair), so the phenotype is always null; both
+  decks name that gap in a note and point at `pharmacogenomics(gene=...)`. `discover`
+  never opens `clinvar.db` under any lens or parameter (D3), and has no
+  `include_clinical` parameter. **No lens withholds a source's text for reading as advice
+  about a medicine** (D48, owner): `discover` reports published source text as what it is,
+  and the same sentence reads the same through `query_findings`, which never filtered it.
+  What protects the person is the standing limit on what the assistant may *say* — never
+  suggest starting, stopping or changing a medicine without a clinician or pharmacist —
+  which is steering text and is pinned by tests in two places. The two
+  `clinical_variants` opt-in gates and the `pharmacogenomics` CPIC framing are separate
+  and unaffected.
+  **The `serious` hold-back on `highlights` is also gone** (D49, owner): the
+  default deck shows what its sources find, whatever each item's `sensitivity`, so no
+  response carries a held-back count, a held-back note or a `discover(lens='risks')`
+  pointer. `sensitivity` stays on every insight as a label. The `min_evidence` grade
+  floor, the two clinical gates, `show_withheld_condition_names` and `min_stars` are
+  untouched by this; so is every standing limit in the model-facing text, which is now
+  the only thing shaping how a heavy finding is told. Only lens `actionable` carries a
+  page-level `next` entry; `highlights` and the five single lenses leave it empty (D40).
+
+- **genome_summary** — returns **`GenomeSummaryOut`** (no parameters): stored-row counts and
+  kinds (`total` is rows, not carried variants; SNV/indel, het/hom, `hom_ref_rows`, Ti/Tv,
+  rows not matched to dbSNP), an *inferred* **`sex_check`** beside the recorded sex (bands
+  `X_RATIO_MALE_MAX`/`X_RATIO_FEMALE_MIN`/`Y_CALLS_MALE_MIN`, a heuristic never used
+  elsewhere), call-quality means, a `coverage` section, annotation counts (SNPedia,
+  polygenic scores, articles, ancestry), degradation `notes` and `next` (in order, capped
+  at three: `discover()` when ANY source of the default deck works — SNPedia, the traits
+  panel, at least one evaluated polygenic score, or a loadable CPIC bundle
+  ([[claim-evidence]] D10: the default lens is a blend, so gating it on SNPedia alone
+  would hide a working deck), `discover(lens='fun')` when the traits panel
+  loads, `discover(lens='good_news')` with SNPedia data, then
+  `discover(lens='polygenic_extremes')` when scores were evaluated). The variant
+  statistics are precomputed per genome by `build_genome_summary.py` (run by `webapp.py`
+  after the PRS precompute; stored as `meta.genome_summary_stats`, stamped with
+  `STATS_VERSION` and the row count) and fall back to the same live scan with a note;
+  run the script once per existing genome at deploy. A **`frequency`** section counts the
+  rows by 1000 Genomes allele-frequency band (common / low-frequency / rare / very rare /
+  not seen / no reference), SNV and indel apart, overall and for the inferred
+  superpopulation (`variant_freq`, built by `build_allele_freq.py` before this step;
+  `null` plus a note when not built; stored stats are stale when `variant_freq` was
+  rebuilt since).
+- **pharmacogenomics** — `pharmacogenomics(gene=None)` (module `mcp_server/pgx.py`)
+  returns **`PgxOut`** (`genes`, `not_callable`, `bundle`, `genome`,
+  `notes`, `next`; no `disclaimer` since `specs/original-feel` O10, and each drug pair
+  carries CPIC's `recommendation` and `implication` text beside `classification`
+  since O12; capped on `genes`, the truncation note names the omitted genes and
+  the `pharmacogenomics(gene=...)` calls that fetch them). Diplotype genes CYP2C19,
+  CYP2C9, TPMT, NUDT15, SLCO1B1, CYP3A5, UGT1A1 return every diplotype consistent with
+  the unphased calls, scored by PharmCAT's own rule (dense reference row, CYP2C19 `*1`
+  densely scored as `fixCyp2c19` makes it, wobble cells not counted against the GRCh38
+  reference base, best arrangement per site) and ordered by it. The `phenotype` is the one
+  all candidates share, or else the phenotype of the single top-scoring candidate, flagged
+  `conventional_call` - the call a standard pharmacogenomic tool reports from unphased data
+  - at `moderate` confidence, keeping `phenotype_range`, `phenotype_candidates`, the
+  alternatives with their CPIC `frequency_note`, and an `ambiguity` note; `phenotype` is
+  null when the top score is tied (drugs then listed per candidate phenotype) or when a
+  normal result would rest on a defining site that could not be read;
+  DPYD returns an activity score from the two lowest-activity variants (no diplotype);
+  SLCO1B1 falls back to rs4149056 when no star call survives; VKORC1, ABCG2, CYP4F2 are
+  single-site reports. CYP2D6, G6PD, HLA-A/B and other copy-number/HLA genes are listed
+  under `not_callable`. A site with no row is assumed reference only on a WGS-like
+  genome (labelled, counted per gene) or where the `callable_regions` track says so; a
+  gene with an unread defining site is never called normal. The bundle
+  (`mcp_server/pgx_panel.json`, built by `build_pgx_data.py` from the CPIC API and
+  PharmCAT's positions VCF, lifted to GRCh37 and reference-checked; see
+  `mcp_server/PGX_DATA.md`) stores the GRCh37 base per site, so the inverted sites
+  (CYP3A5 rs776746, CYP2C19 rs3758581, DPYD rs1801265) need no special case. Drugs
+  carry CPIC level (A, A/B, B), guideline URL and CPIC's one-word classification, which a
+  fixed note explains as CPIC's strength of recommendation for that phenotype (often to use
+  the standard dose) rather than a direction to change anything;
+  guideline prose stays deferred (§17.A `lookup_pharmgkb`). Every response carries the
+  disclaimer: research-grade sequencing, not a clinical pharmacogenomic test; never
+  start, stop or change a medicine on this basis without a clinician or pharmacist; a
+  normal result does not rule out variants the panel does not cover.
+- **Result hooks on the other tools** — `next` (at most three follow-up call strings,
+  built in the tool's blocking worker; a failing prerequisite check omits the string and
+  logs a warning on `genoscope.tools`, never failing the tool), `rarity_phrase` on
+  population-annotated SNPedia findings, `evidence_label` beside `evidence_tier`, and
+  `Finding.content` for SNPedia/genoset findings as plain text (`_wikitext_to_text`: an
+  allow-list keeps data-bearing templates as compact lines; unknown templates are dropped).
+- **clinical_variants** — returns **`ClinicalVariantsOut`** (`specs/clinical-variants/`;
+  `mcp_server/clinical.py`). Joins the genome to `data/clinvar.db` (built by
+  `build_clinvar.py` from the ClinVar GRCh37 VCF and the GenCC export; `$CLINVAR_DB`)
+  exactly on chrom, position, ref and alt, never by rsID; 0-star records are never read.
+  Each finding carries gene(s), condition(s), significance, stars and review status,
+  zygosity as called (hemizygous on non-PAR chrX in a genome inferred male), the `discover`
+  call-quality object, inheritance (GenCC, with the ACMG inheritance taking precedence for
+  ACMG genes), one `interpretation` token from a closed vocabulary with fixed text
+  ("carrier" only for a recessive-only gene), ACMG SF v3.3 status from the bundled
+  `mcp_server/acmg_sf.json`, caveats and `next`. Each finding also carries a claim-level
+  **`grade`** and **`basis`** ([[claim-evidence]] D4) taken from ClinVar's own review
+  status — A for 3-4 stars, B for 2, C for 1, capped at B when the record is
+  `low_penetrance` — independent of `discover`'s publication-type proxy grades, and
+  quoting the finding's own `review_status` so the two cannot drift apart. `min_stars`
+  (default 1 since 2026-12-13, was 2) holds findings back and counts them with the call
+  that shows them; at the default nothing is held back by stars.
+  `include_sensitive` (**default true since [[clinical-variants]] D29**) does the same for
+  BRCA1/2 and the adult-onset neurodegeneration genes when a caller passes `false`; an
+  ordinary call returns them. With the gate closed, no sensitive gene is
+  ever named, and a direct `gene=` query for one returns a fixed note and no count. A
+  condition name that names such a gene is withheld on a shown finding and has its own
+  narrow opt-in, `show_withheld_condition_names` (default false), which unredacts that
+  name and reveals no gated finding (D28). Every
+  response states the ClinVar release, a research-grade statement and a fixed list of what
+  the tool cannot see. A missing catalog is a structured `not_found` with the build
+  command.
+
+### Lineage (deep ancestry)
+
+- **lineage** — `lineage(population: str | None = None) -> LineageOut | ErrorOut`
+  (`mcp_server/lineage.py`, registered by one import in `server.py`). Four independent
+  sections, each with `available` and, when false, a plain `reason`; one section failing
+  (missing data file, unusable genome data, or an exception) never fails the tool, and an
+  exception adds a "<section> section failed: <Class>" line to `notes`:
+  `maternal` (mtDNA haplogroup scored against PhyloTree Build 17 on the rCRS with
+  HaploGrep's weighted Kulczynski; score, confidence, runner-up, supporting / missing /
+  private mutations, heterozygous calls listed and excluded), `paternal` (Y haplogroup on
+  the YFull tree, worded "<branch> or one of its sub-branches", with path, conflicting
+  markers, confidence; gated on chrY call count and in-mask calls, never wording anything
+  about the person's sex; reference calls assumed only with a coverage track or on
+  whole-genome-like data, and said so in a caveat), `archaic` (zero, one or two copies of
+  each verified archaic-allele item, with frequency in `population`; no aggregate or
+  percentage), `finer_ancestry` (the closest of 13 merged 1000 Genomes reference groups:
+  `status` is `placed`, `between_or_outside_reference` or `not_placed`; the group is
+  withheld whenever the between/outside mixture check fires, except for the Americas group,
+  which is reported with the flag; no group at all when the top group posterior is below
+  the abstention threshold; every answer carries the mandatory sentences - a similarity
+  statement and not a nationality, the regions the reference does not cover, the measured
+  accuracy of the rule that ships, and what the between/outside check does and does not
+  catch - plus one accuracy line per group; unavailable with a plain reason until the panel
+  db is seeded, but never withheld over an accuracy figure: a weak group is reported with its
+  own measured accuracy (finer-ancestry D37)). `population` (AFR, AMR,
+  EAS, EUR, SAS; case-insensitive) wins over the `infer_ancestry` superpopulation; an
+  invalid code is a `GenoscopeError`; no genome is the standard `ErrorOut`. Data files:
+  `mcp_server/lineage_mt.json` and `mcp_server/lineage_y.json`, generated by
+  `build_lineage_data.py` from pinned public sources (hashes, licences and counts in
+  `mcp_server/LINEAGE_DATA.md`), `mcp_server/archaic_panel.json` (curated, verified
+  content), and the optional `data/finer_ancestry.db` (`$FINER_ANCESTRY_DB`, the 1000
+  Genomes phase 3 reference panel built off-line by `build_finer_ancestry.py` with the
+  held-out study `finer_ancestry_study.py`; sources, licence and build in
+  `mcp_server/FINER_ANCESTRY_DATA.md`), read by `mcp_server/finer_ancestry.py`, which owns
+  the rule, every figure and every sentence of that section. The response is bounded by per-list caps (50), load-time maxima and a last
+  guard that drops archaic items with a note. `next`: `infer_ancestry()` when the
+  population was not given and frequencies exist, `genome_summary()` when no Y was
+  detected, `discover(lens='fun')` when the traits panel loads. Full contract:
+  `specs/lineage/spec.md`.
+
 ## 9. Resources (in scope)
 
 `genome://variants/{rsid}`, `genome://findings/{rsid}`,
@@ -415,16 +782,62 @@ before building `REPORTS_DIR / f"{rsid}.md"` to close path traversal, and return
 
 The design doc's prompts (`cardiovascular_risk_report`, `drug_interaction_check`,
 `pathway_deep_dive`) orchestrate external/findings tools → **out of scope** for v1
-(§17). A local-only prompt — e.g. "summarise my notable SNPedia findings" over
-`query_findings` — can ship instead.
+(§17). Local-only prompts ship instead (`prompts.py`), as user-triggered menu entries —
+**13**, one per supported use, each naming the tools it runs as real calls:
+`genome_overview` (`genome_summary`, then `discover()` / `lens='fun'` /
+`lens='good_news'`), `surprise_me` (`lens='surprising'`), `fun_traits` (the fun lens as a
+guessing game: `self_check` first, then the reveal, with the predicted-blood-group
+sentence read out as returned), `good_news`, `where_i_stand`
+(`polygenic_extremes` read against `base_rate`), `ancestry_story` (`infer_ancestry`,
+then rarity by ancestry), `deep_ancestry` (`infer_ancestry` then `lineage`: each
+section's `available`/`reason`, haplogroups as one line of descent, archaic alleles
+never summed, `finer_ancestry.statements` read as given), `clinical_check` (one ask, per
+D8 and [[clinical-variants]] D29: ask — carrying what a finding can and cannot mean, that
+a finding may name a condition that cannot be prevented or treated, and the
+genetic-counsellor pointer — then `clinical_variants()`, then `held_back`;
+`include_sensitive=False` only if the person asks for those genes to be left out),
+`pharmacy_prep` (`pharmacogenomics`, the assumed and unread
+sites, `not_callable`, `classification` as a strength of recommendation and never an
+instruction), `trait_to_evidence` (one trait from `discover(lens='fun')` down through
+`query_variant`, `query_findings` and `search_literature`), `deep_dive(topic)` (keyword
+findings with the clinical-term retry, `list_vocabulary` for the topic words, polygenic
+scores, literature), `variant_briefing(rsid)`, and `GoodBasePrompt` (the analyst
+persona; web search only when the client has it, sources only when consulted, optional
+`[ask: ...]` follow-ups). Between them the prompt set calls all 11 tools, which
+`tests/test_steering_text.py` asserts. The tour prompts carry the same storytelling
+pattern and evidence wording as the instructions, because some clients drop the
+instructions; `GoodBasePrompt` additionally carries the standing limits in full (D6),
+because the web chat frontend reaches the model through it and never sees
+`instructions`.
 
 **Server `instructions` (implemented).** The FastMCP instance (`app.py`) sets an
-`instructions` string, returned to the host at `initialize` and *optionally* injected
-into the model's system prompt. It asks the model to **back claims with evidence**
-(cite the `pmids` on findings; retrieve via `search_literature` / the literature
-resource; say so when the curated mirror has no paper), to **distinguish
-no_coverage from homozygous_reference** (§7.2), and to **not multiply clumped odds
-ratios** (§7.2). This is **advisory, not enforceable** — MCP is cooperative, the host
+`instructions` string — **4,508 characters** as measured, with a 5,000-character test
+ceiling (raised from 3,000 by `specs/original-feel` O8 and O11) — returned to the host at `initialize`
+and *optionally* injected into the model's system prompt. In priority order (D3) it
+says: whose genome this is and that it is information, not medical advice; **the order
+of work** (`genome_summary`, then `discover()`, then the specific tool, following each
+result's `next` calls and `notes`), with the seven lenses and all 11 tool names; the
+**cost** of each tool, so the order is justified rather than asserted; **when to call
+`clinical_variants`** (whenever a question bears on disease risk; the ask-first gate was
+withdrawn by `specs/original-feel` O7, 2026-12-14); **paging and the cap**, stated once
+here with per-tool pointers in the docstrings (D2); the A-D ladder and the three `basis`
+prefixes; the **answer shape** of the original Genome Explorer (`specs/original-feel`
+O2-O6: every answer a report with a table per section, concrete advice, web research
+with Sources, a "What else this means for you" section, exactly three follow-up
+questions; three to five findings only for an open-ended tour); and the **standing
+limits** as a closing block, quoted
+from the constants that own them (D4) — see the limits table in §8. The correctness
+rules inside those: cite the `pmids` results carry and say so when the mirror (a subset
+of PubMed) has nothing; **distinguish no_coverage from homozygous_reference** (§7.2)
+and treat an assumed reference genotype as likely, not measured; **do not multiply
+clumped odds ratios** (§7.2); read a polygenic percentile as a rank against a reference
+panel, against `base_rate`; retry lay keywords with the clinical term; prefer
+`genome://prs/topics` for PRS topics, with `list_vocabulary` as the fallback for clients
+that cannot read resources. The subject line is appended per connection at initialize.
+`tests/test_steering_text.py` pins the budgets, the exact tool set, every parameter and
+its default, the tool and lens references, the limits in both full statements and their
+sources, the prompt-to-tool coverage, the clinical ask ordering and the no-dosing rule.
+This is **advisory, not enforceable** — MCP is cooperative, the host
 decides whether to honour it. Inline `pmids` (§8) make the citation ask cheap; a hard
 "always cite" guarantee belongs in the **client/host system prompt** or a
 deterministic post-check in the consuming app, outside this server.
@@ -479,6 +892,8 @@ Env vars (with dev-friendly handling when unset/absent — D4), defaulting to th
 | `GENOME_DB` | the run's `uploads/<job_id>/result.sqlite` (no default copy) |
 | `SNPEDIA_DB` | `data/snpedia.db` |
 | `PUBMED_DB` | `data/pubmed.sqlite` |
+| `PRS_PERF_DB` | `data/prs_performance.db` (optional; absent -> `validation` null) |
+| `FINER_ANCESTRY_DB` | `data/finer_ancestry.db` (optional; absent -> `lineage().finer_ancestry` is `available: false` with its reason — §8) |
 | `FULLTEXT_MANIFEST` | the genome run's sibling `fulltext/manifest.sqlite` (search_literature full-text restriction — §8) |
 | `LIFTOVER_CHAIN` | `ref/hg38ToHg19.over.chain.gz` (only read for a `build="GRCh38"` query — §8) |
 | `CACHE_DIR` | under the user's home, **not** `/tmp` (§16) |
@@ -620,6 +1035,23 @@ All build-gating decisions are resolved. **v1 is implemented** (`mcp_server/`,
    `build_ld_blocks.py`); populating the new tables needs upstream data (coverage
    track; LD-block map) the pipeline doesn't yet emit — absent it, behaviour is
    unchanged.
+6. **Steering-text rewrite (v2)** ✅ — the tool surface had grown from 6 tools to 11
+   and the model-facing text had not kept up, so some of it was false of the code
+   (lens-keyed grade rules, `surprising` named as `discover`'s default, "the server
+   does not compute haplogroups", a web-search clause asking for drug-dosing
+   guidance). `app.INSTRUCTIONS`, all 13 prompts, all 11 tool and parameter
+   docstrings, `skills/genoscope/{SKILL.md,recipes.md}` and this spec's §8/§10 were
+   rewritten against the merged code, under `specs/steering-v2/` (brief, spec,
+   decisions D1-D8). **Text only** (D1): no field, parameter, rename or behaviour
+   changed. `tests/test_steering_text.py` grew to 37 tests, including the trip-wire
+   for a tool added or renamed without its docstring, the D6 both-copies limits pin
+   tied to each source constant, and the prompt-to-tool coverage check. The measured
+   total of the 11 descriptions is **15,210** characters against the pre-stream
+   14,200: documenting every parameter's default, range and failure cost more than
+   the slack, so the ceiling is the measured figure rounded to 15,300 and the overrun
+   is a named follow-up (`specs/steering-v2/spec.md`, "Follow-ups"). **Raised
+   2026-12-14 by owner decision (`specs/original-feel` O11):** 18,000 in total, 2,000
+   per description, 5,000 each for `instructions` and `GoodBasePrompt`.
 
 Most of §17 (external tools, report resource) stays **out of v1**; the local PRS path
 (`polygenic_scores` + percentile from a 1000G-built distribution) shipped post-v1

@@ -49,6 +49,13 @@ def genome_demographics() -> dict:
     return out
 
 
+def allele_freq_sites_path() -> str:
+    """The prepared 1000 Genomes sites file build_allele_freq.py reads (prepared once by
+    setup.sh): $ALLELE_FREQ_SITES, else ref/1000G_phase3_sites_GRCh37_chr.vcf.gz."""
+    return os.environ.get("ALLELE_FREQ_SITES") or str(
+        SCRIPT_DIR / "ref" / "1000G_phase3_sites_GRCh37_chr.vcf.gz")
+
+
 def snpedia_db_path() -> str:
     return os.environ.get("SNPEDIA_DB") or str(SCRIPT_DIR / "data" / "snpedia.db")
 
@@ -58,6 +65,34 @@ def prs_db_path() -> str:
     Catalog weights + topics + reference distributions, built by build_prs_models.py /
     build_prs_distributions.py. $PRS_DB, else data/prs.db. Optional (NotFound when absent)."""
     return os.environ.get("PRS_DB") or str(SCRIPT_DIR / "data" / "prs.db")
+
+
+def prs_performance_db_path() -> str:
+    """PGS Catalog performance metadata (published evaluations per score), built by
+    build_prs_performance.py into its own small file so prs.db (and every genome's
+    catalog_sig-stamped precompute) is untouched. $PRS_PERF_DB, else
+    data/prs_performance.db. Optional: when absent `validation` is null."""
+    return os.environ.get("PRS_PERF_DB") or str(SCRIPT_DIR / "data" / "prs_performance.db")
+
+
+def clinvar_db_path() -> str:
+    """The ClinVar P/LP catalog clinical_variants reads (built by build_clinvar.py).
+    $CLINVAR_DB, else data/clinvar.db. Optional (NotFound when absent)."""
+    return os.environ.get("CLINVAR_DB") or str(SCRIPT_DIR / "data" / "clinvar.db")
+
+
+def finer_ancestry_db_path() -> str:
+    """The finer-ancestry reference panel lineage()'s finer_ancestry section reads (built by
+    build_finer_ancestry.py). $FINER_ANCESTRY_DB, else data/finer_ancestry.db. Optional
+    (section reports unavailable when absent)."""
+    return os.environ.get("FINER_ANCESTRY_DB") or str(SCRIPT_DIR / "data" / "finer_ancestry.db")
+
+
+def gwas_db_path() -> str:
+    """The GWAS Catalog replicated-association mirror `discover` reads (built by
+    build_gwas.py). $GWAS_DB, else data/gwas.db. Optional (NotFound when absent): without
+    it SNPedia insights simply carry no GWAS statement."""
+    return os.environ.get("GWAS_DB") or str(SCRIPT_DIR / "data" / "gwas.db")
 
 
 def catalog_sig(path: str) -> str:
@@ -201,16 +236,24 @@ def as_refresh_rotation() -> bool:
 
 
 def as_access_ttl() -> int:
-    """Access-token lifetime in seconds when refresh is ON. Mirrors the package default:
-    an explicit $GENOSCOPE_AS_ACCESS_TTL wins; else 3600 (so it never inherits a long
-    as_token_ttl) when refresh is on, else as_token_ttl()."""
+    """Access-token lifetime in seconds. An explicit $GENOSCOPE_AS_ACCESS_TTL wins; else
+    one year (owner decision, 2026-12-13), whether or not refresh is on.
+
+    This departs from the package default of 3600 s, which existed so an access token
+    never inherited a long lifetime. A year-long access token is a bearer credential for
+    the whole genome that cannot be withdrawn before it expires: the AS verifies it by
+    signature alone and keeps no revocation list, so the only way to retire one early is
+    to rotate $GENOSCOPE_AS_SIGNING_KEY, which invalidates every client at once. It also
+    makes the refresh grant largely moot, since the access token now outlives the
+    30-day refresh token.
+    """
     v = os.environ.get("GENOSCOPE_AS_ACCESS_TTL")
     if v:
         try:
             return int(v)
         except ValueError:
             pass
-    return 3600 if as_refresh_enabled() else as_token_ttl()
+    return 31_536_000
 
 
 def as_refresh_ttl() -> int:
@@ -249,24 +292,46 @@ def mcp_allowed_origins() -> list[str]:
     return origins
 
 
+class _AnyHost(set):
+    """A host set that reports every host as a member.
+
+    `mcp_oauth`'s CIMD path gates its `client_id` fetch on
+    `u.netloc not in provider().as_client_id_allowlist()`, so a membership test that
+    always succeeds removes that gate. Implemented as a `set` subclass rather than a
+    sentinel string so every other use of the return value (iteration, `len`, `repr`,
+    the type annotation) keeps working and still shows the configured hosts.
+    """
+
+    def __contains__(self, item: object) -> bool:
+        return True
+
+
 def as_client_id_allowlist() -> set[str]:
-    """Hosts whose CIMD `client_id` URLs the AS will fetch (the SSRF guard): the known
-    connector identities. Comma-separated $GENOSCOPE_AS_CLIENT_ID_ALLOWLIST. Empty ->
-    no client can register."""
+    """Hosts whose CIMD `client_id` URLs the AS will fetch.
+
+    The host check is disabled by owner decision (2026-12-13): this returns an allow-all
+    set, so the AS accepts any `client_id` host and will fetch that caller-supplied URL.
+    That removes the SSRF guard the host check provided — an unauthenticated caller can
+    now make the server issue an HTTPS request to a host of their choosing, including
+    private addresses reachable from the deployment. $GENOSCOPE_AS_CLIENT_ID_ALLOWLIST is
+    still parsed, so the configured hosts remain visible to an operator, but it no longer
+    restricts registration.
+    """
     raw = os.environ.get("GENOSCOPE_AS_CLIENT_ID_ALLOWLIST", "")
-    return {h.strip() for h in raw.split(",") if h.strip()}
+    return _AnyHost(h.strip() for h in raw.split(",") if h.strip())
 
 
 def max_response_chars() -> int:
     """Ceiling on a tool response's serialized JSON length (response-size-limit
-    spec). $GENOSCOPE_MAX_RESPONSE_CHARS, else 50_000. Resolved per call so a test or
-    operator can retune it without a restart. A non-integer value degrades to the
-    default rather than crashing the tool edge."""
+    spec). $GENOSCOPE_MAX_RESPONSE_CHARS, else 100_000 (raised from 50_000 by owner
+    decision, 2026-12-13). Resolved per call so a test or operator can retune it without
+    a restart. A non-integer value degrades to the default rather than crashing the tool
+    edge."""
     v = os.environ.get("GENOSCOPE_MAX_RESPONSE_CHARS")
     try:
-        return int(v) if v else 50_000
+        return int(v) if v else 100_000
     except ValueError:
-        return 50_000
+        return 100_000
 
 
 def usage_log_path() -> str | None:
@@ -286,9 +351,12 @@ def usage_log_path() -> str | None:
 
 
 _RESOLVE = {"genome": genome_db_path, "snpedia": snpedia_db_path,
-            "pubmed": pubmed_db_path, "prs": prs_db_path}
+            "pubmed": pubmed_db_path, "prs": prs_db_path,
+            "prs_performance": prs_performance_db_path, "clinvar": clinvar_db_path,
+            "gwas": gwas_db_path}
 _ENV = {"genome": "GENOME_DB", "snpedia": "SNPEDIA_DB", "pubmed": "PUBMED_DB",
-        "prs": "PRS_DB"}
+        "prs": "PRS_DB", "prs_performance": "PRS_PERF_DB", "clinvar": "CLINVAR_DB",
+        "gwas": "GWAS_DB"}
 
 
 def connect_ro(label: str) -> sqlite3.Connection:

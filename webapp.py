@@ -28,7 +28,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import FastAPI, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
 from starlette.requests import Request
@@ -61,6 +61,7 @@ WORK_PHASES = [
     ("annotate", "Annotate rsIDs"),
     ("build_db", "Build database"),
     ("callable", "Callable regions"),
+    ("catalogs", "Prepare catalogs"),
     ("prs_precompute", "PRS precompute"),
     ("pmids", "Find PubMed IDs"),
     ("metadata", "PubMed metadata"),
@@ -176,7 +177,7 @@ def _coverage_track(job_dir: Path) -> Path | None:
     CallableLoci/gVCF-derived), used to build the genome's callable_regions track. A
     variant-only VCF carries no depth, so this is absent for most uploads; when present
     it lets PRS scoring tell hom-ref from no-coverage (see build_callable_regions.py)."""
-    for name in ("coverage.bed", "callable.bed"):
+    for name in ("coverage.bed", "callable.bed", "coverage.bed.gz", "callable.bed.gz"):
         if (job_dir / name).is_file():
             return job_dir / name
     cands = list(job_dir.glob("*.coverage.bed")) + list(job_dir.glob("*.callable.bed"))
@@ -518,6 +519,13 @@ def _run_literature(job_id: str, job_dir: Path, log_path: Path, log,
 
 # ─── Worker ───────────────────────────────────────────────────────────────
 def run_job(job_id: str, input_path: Path) -> None:
+    # Fly's proxy stops an auto_stop machine when no requests arrive, even mid-pipeline;
+    # keep_awake pings our own /health through the proxy until the job ends (no-op off Fly).
+    with keep_awake():
+        _run_job_body(job_id, input_path)
+
+
+def _run_job_body(job_id: str, input_path: Path) -> None:
     job_dir = _job_dir(job_id)
     log_path = job_dir / "run.log"
     _set(job_id, state="running", phase="preparing", started=time.time())
@@ -646,23 +654,41 @@ def run_job(job_id: str, input_path: Path) -> None:
         # with the upload, ingest it into result.sqlite BEFORE precompute so PRS scoring
         # can tell hom-ref from no-coverage at uncalled sites (else uncalled in-panel
         # sites are assumed hom-ref, which skews effect==ref scores). Variant-only VCFs
-        # carry no depth, so this is skipped for most uploads.
+        # carry no reference blocks, so without an uploaded track the track is estimated
+        # from the VCF's own per-site depth (estimate_callable_regions.py; exit 2 ->
+        # skipped when the VCF has no FORMAT/DP, i.e. uncalled sites stay hom-ref).
         cov = _coverage_track(job_dir)
         if cov is not None:
             _safe_step(job_id, "callable", log_path, job_dir, log,
                        "build_callable_regions.py", cov.name, "--genome", "result.sqlite")
         else:
-            log("callable: no coverage track bundled -> skipped "
-                "(uncalled in-panel sites scored as hom-ref)")
-            _finish_phase(job_id, "callable", "skipped")
+            _safe_step(job_id, "callable", log_path, job_dir, log,
+                       "estimate_callable_regions.py", input_path.name,
+                       "--genome", "result.sqlite")
 
         # 5b. PRS precompute (best-effort): score every catalog PRS against this genome
         # once, writing prs_precomputed into result.sqlite, so polygenic_scores is a keyed
         # lookup instead of the multi-million-row prs_models scan that hangs at query time.
         # Exit 2 -> skipped when no PRS catalog (data/prs.db) is built; a failure never
         # fails the job — the annotation result written above already stands.
+        # 5a'. Catalog prerequisites the box can build for itself (best-effort; exit 2 ->
+        # skipped when both are already there). Two deployments in a row shipped without
+        # them because they were manual DEPLOY §0 steps: a seeded snpedia.db with no
+        # `genoset_attrs` (every genoset finding silently absent) and no prepared 1000
+        # Genomes sites file (build_allele_freq exits 2, so the genome gets no population
+        # frequencies). Runs before both steps that depend on it.
+        _safe_step(job_id, "catalogs", log_path, job_dir, log, "prepare_catalogs.py")
         _safe_step(job_id, "prs_precompute", log_path, job_dir, log,
                    "build_prs_precomputed.py", "--genome", "result.sqlite")
+        # 5b'. allele frequencies (best-effort; exit 2 -> skipped when the 1000 Genomes
+        # reference file is not prepared on this machine). Before 5c so the stored
+        # summary stats can include the frequency counts. `catalogs` above is what
+        # keeps this from skipping on a volume where nobody ran setup.sh by hand.
+        _safe_step(job_id, "allele_freq", log_path, job_dir, log,
+                   "build_allele_freq.py", "--genome", "result.sqlite")
+        # 5c. genome_summary variant statistics (best-effort; tool falls back to a live scan).
+        _safe_step(job_id, "genome_summary", log_path, job_dir, log,
+                   "build_genome_summary.py", "--genome", "result.sqlite")
 
         # 6. Literature pipeline (best-effort): rsID -> PMID -> metadata -> full
         # text. annotate_vcf.sh keeps its intermediate in a tmpdir, so there's
@@ -704,6 +730,7 @@ def _recover_jobs_from_disk() -> None:
 from mcp_server import auth as mcp_auth  # noqa: E402
 from mcp_server import auth_server as mcp_auth_server  # noqa: E402
 from mcp_server.server import mcp as genoscope_mcp  # noqa: E402
+from mcp_server.prs_refresh import keep_awake, refresh_prs_precompute  # noqa: E402
 
 _mcp_app = genoscope_mcp.streamable_http_app()
 
@@ -711,6 +738,9 @@ _mcp_app = genoscope_mcp.streamable_http_app()
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     _recover_jobs_from_disk()
+    # After a deploy (scoring-code change) or a prs.db swap the served genome's PRS
+    # precompute is stale: rebuild it in the background (no-op when fresh / no prs.db).
+    refresh_prs_precompute()
     async with genoscope_mcp.session_manager.run():
         yield
 
@@ -831,9 +861,38 @@ def _read_log_tail(job_dir: Path) -> str:
     return "\n".join(lines[-LOG_TAIL_LINES:])
 
 
+def _public_base_url(request: Request) -> str:
+    """The origin as a browser sees it, e.g. `https://host`.
+
+    uvicorn runs without --proxy-headers (Dockerfile CMD), so behind Fly's TLS proxy the
+    ASGI scheme is plain `http` while the browser spoke HTTPS. Trust `X-Forwarded-Proto`
+    for the scheme and the `Host` header for the authority, falling back to the request's
+    own view when the headers are absent (a direct local run).
+    """
+    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme)
+    proto = proto.split(",")[0].strip() or "https"
+    host = request.headers.get("host") or request.url.netloc
+    return f"{proto}://{host}"
+
+
 @app.get("/", response_class=HTMLResponse)
 def index(request: Request):
     return TEMPLATES.TemplateResponse("index.html", {"request": request})
+
+
+@app.get("/connect", response_class=HTMLResponse)
+def connect(request: Request):
+    """How to point an AI assistant at this genome: the MCP address and the steps.
+
+    The upload UI links here once a job reaches `done`, so the moment the pipeline
+    finishes the person is told the thing they built is reachable and how. The address
+    is rendered rather than typed into the template because it differs per deployment,
+    and because the `/mcp` suffix is load-bearing: without it a client cannot discover
+    the resource to request a token for.
+    """
+    return TEMPLATES.TemplateResponse(
+        "connect.html",
+        {"request": request, "mcp_url": f"{_public_base_url(request)}/mcp"})
 
 
 @app.get("/health")
@@ -867,8 +926,30 @@ def _clean_demographics(name: str | None, sex: str | None,
     return demo
 
 
+async def _save_upload(file: UploadFile, job_dir: Path, stem: str, what: str) -> Path:
+    """Stream an upload to job_dir/<stem>[.gz], enforcing the size limit. Routed by
+    content, not filename: a gzip magic-byte prefix means gzip whatever the
+    extension. Raises HTTPException (the caller removes job_dir)."""
+    first = await file.read(CHUNK)
+    if not first:
+        raise HTTPException(400, f"uploaded {what} is empty")
+    is_gz = first[:2] == b"\x1f\x8b"
+    path = job_dir / (f"{stem}.gz" if is_gz else stem)
+    size = 0
+    with open(path, "wb") as out:
+        chunk = first
+        while chunk:
+            size += len(chunk)
+            if size > MAX_UPLOAD_BYTES:
+                raise HTTPException(413, f"{what} upload exceeds 500 MB limit")
+            out.write(chunk)
+            chunk = await file.read(CHUNK)
+    return path
+
+
 @app.post("/upload", status_code=202)
 async def upload(file: UploadFile,
+                 coverage: UploadFile | None = File(None),
                  name: str | None = Form(None),
                  sex: str | None = Form(None),
                  age: str | None = Form(None)):
@@ -881,27 +962,16 @@ async def upload(file: UploadFile,
     job_dir = _job_dir(job_id)
     job_dir.mkdir(parents=True)
 
-    # Route by content, not by filename: a gzip magic-byte prefix means gzip
-    # whatever the extension (so a VCF named sample.gz / sample.txt / no
-    # extension is still accepted). bcftools is the final VCF validator either
-    # way; the filename is kept only for display + download naming.
-    first = await file.read(CHUNK)
-    if not first:
-        shutil.rmtree(job_dir, ignore_errors=True)
-        raise HTTPException(400, "uploaded file is empty")
-    is_gz = first[:2] == b"\x1f\x8b"
-    input_path = job_dir / ("input.vcf.gz" if is_gz else "input.vcf")
-
-    size = 0
+    # bcftools is the final VCF validator either way (so a VCF named sample.gz /
+    # sample.txt / no extension is still accepted); the filename is kept only for
+    # display + download naming.
     try:
-        with open(input_path, "wb") as out:
-            chunk = first
-            while chunk:
-                size += len(chunk)
-                if size > MAX_UPLOAD_BYTES:
-                    raise HTTPException(413, "upload exceeds 500 MB limit")
-                out.write(chunk)
-                chunk = await file.read(CHUNK)
+        input_path = await _save_upload(file, job_dir, "input.vcf", "file")
+        # Optional coverage/callability BED (e.g. mosdepth --quantize output): saved
+        # as callable.bed[.gz] so the pipeline's `callable` phase ingests it before
+        # PRS precompute (see _coverage_track, build_callable_regions.py).
+        if coverage is not None and coverage.filename:
+            await _save_upload(coverage, job_dir, "callable.bed", "coverage file")
     except HTTPException:
         shutil.rmtree(job_dir, ignore_errors=True)
         raise

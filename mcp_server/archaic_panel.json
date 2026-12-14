@@ -1,0 +1,606 @@
+{
+  "schema_version": 1,
+  "panel_version": "2026-12-10",
+  "build": "GRCh37",
+  "notes": "Maintainer note. Source: specs/lineage/archaic.verified.json (independent verification dated 2026-12-10; record in specs/lineage/archaic_verification.md). Inclusion rule (decisions D6, D11): only items with verdict keep or keep_corrected ship, one item per haplotype, verified primary tag first in snps; hold and drop items are not included. Sites, alleles, frequencies (1000 Genomes phase 3 superpopulations, archaic allele at the primary tag) and PMIDs are copied from the verified file; sentence and caveats are shortened from its text without adding facts; everything else is in each item's curator_note, which is never emitted. informative_populations is the four non-African superpopulations for every item: all kept tag alleles are at about 0.02 or less in AFR, where per the verified notes a carrier most likely has the allele through recent non-African ancestry. No count or proportion of archaic ancestry is stated anywhere.",
+  "items": [
+    {
+      "id": "chr3_covid_haplotype",
+      "title": "Neanderthal stretch on chromosome 3 (studied during COVID-19)",
+      "source": "neanderthal",
+      "gene": "LZTFL1 / SLC6A20 / CCR9 / CXCR6 region",
+      "snps": [
+        {
+          "rsid": "rs10490770",
+          "chrom": "3",
+          "pos": 45864732,
+          "ref": "T",
+          "alt": "C",
+          "strand": "+",
+          "archaic_allele": "alt"
+        },
+        {
+          "rsid": "rs35044562",
+          "chrom": "3",
+          "pos": 45909024,
+          "ref": "A",
+          "alt": "G",
+          "strand": "+",
+          "archaic_allele": "alt"
+        }
+      ],
+      "sentence": "The allele marks a stretch of chromosome 3 inherited from Neanderthals; in large studies from the COVID-19 pandemic, carriers who caught the virus needed hospital care somewhat more often than non-carriers.",
+      "frequency": {
+        "AFR": 0.0038,
+        "AMR": 0.0432,
+        "EAS": 0.005,
+        "EUR": 0.0805,
+        "SAS": 0.2955
+      },
+      "informative_populations": [
+        "AMR",
+        "EAS",
+        "EUR",
+        "SAS"
+      ],
+      "evidence": {
+        "archaic_origin": "strong",
+        "phenotype": "strong",
+        "pmids": [
+          "32998156",
+          "33593941",
+          "34237774",
+          "34597274",
+          "35193979"
+        ]
+      },
+      "caveats": [
+        "The association comes from cohorts of the first pandemic years; it is a statistical tendency that says little about any one person."
+      ],
+      "curator_note": "Verdict: keep_corrected. Region: chr3:45,859,651-45,909,024 (LZTFL1 / SLC6A20 / CCR9 / CXCR6 region). Genotype at the primary tag per copies: 0 = ref/ref (no row in a variant-only genome); 1 = ref/alt; 2 = alt/alt. Second tag shipped (fallback only, first tag decides): rs35044562 3:45909024 A>G, archaic allele G; freq AFR 0.0038 AMR 0.0447 EAS 0.005 EUR 0.0795 SAS 0.2955; Index SNP of Zeberg & Paabo 2020; r2 = 1.00 with the primary tag in CEU and GIH, 0.98 in BEB. Same item, never count separately. Effect strength (verified): replicated: several COVID-19 Host Genetics Initiative meta-analyses and independent cohorts; one study each for the age pattern and for the lower HIV risk. Effect size (not user-facing): Per copy about 1.6 times the odds of hospitalisation and about 1.9 times the odds of critical illness (HGI 2021, rs10490770-C). One study also found carriers had about 27% lower risk of HIV infection. Origin basis: Dedicated haplotype and phylogenetic analysis against the Vindija 33.19, Altai and Chagyrskaya Neanderthal genomes (Zeberg & Paabo 2020): the 49.4 kb core haplotype (r2 > 0.98) forms a clade with the Neanderthals and is closest to Vindija; origin from the common ancestor excluded (P = 0.0009). rs10490770 is the tag the same authors use for this haplotype in their 2021 paper. Archaic genotypes checked: rs10490770: Vindija C/C, Altai C/C, Denisova T/T. rs35044562: Vindija G/G, Altai G/G, Denisova A/A. PMIDs origin: 32998156, 33593941; effect: 32998156, 34237774, 34597274, 35193979. Verified limit (full text): The association comes from cohorts of the first pandemic years; it is a statistical tendency that says little about any one person and is no basis for medical decisions. Verified caveats (full text; the shipped caveats are shortened from these and from the limit): Sensitive item: keep the wording calm. Do not present it as a personal risk estimate, and do not add advice about vaccination, treatment or behaviour. | The tag stands for the haplotype with r2 >= 0.98 outside Africa; longer versions of the Neanderthal segment exist in some carriers (up to 334 kb), so the tag shows the core stretch, not its full extent. | The allele is very rare in East Asia and in African-ancestry populations (about 0.4-0.5%) and common in South Asia (about 30%). | The same stretch was associated with a lower risk of HIV infection in one study, a reminder that such variants are not simply good or bad. Verification history: Site, alleles and frequencies confirmed. Candidates 1 and 2 are one haplotype (r2 = 1.0): merged, rs10490770 kept as primary because it is the lead SNP of the large HGI 2021 analysis and the tag used by Zeberg & Paabo 2021. Added the effect-size sources (PMID 34237774, 34597274); PMID 33593941 supports the tag choice only, not the risk claim. Wording rewritten to be calm. Mapping: origin strong: dedicated haplotype/phylogenetic study with a formal test, both tag alleles homozygous in Vindija and Altai. phenotype strong: verified 'replicated' (several meta-analyses). Sentence leaves out the effect sizes, the age pattern and the HIV finding. Second tag rs35044562 ships as fallback (r2 0.98-1.00, Neanderthal allele seen directly)."
+    },
+    {
+      "id": "oas_haplotype",
+      "title": "Neanderthal version of the OAS antiviral genes (chromosome 12)",
+      "source": "neanderthal",
+      "gene": "OAS1 / OAS3 / OAS2",
+      "snps": [
+        {
+          "rsid": "rs1156361",
+          "chrom": "12",
+          "pos": 113375983,
+          "ref": "T",
+          "alt": "C",
+          "strand": "+",
+          "archaic_allele": "ref"
+        }
+      ],
+      "sentence": "The allele marks a Neanderthal stretch spanning the OAS genes, which help cells detect and fight certain viruses; in pandemic-era studies, carriers were slightly less likely to become severely ill with COVID-19.",
+      "frequency": {
+        "AFR": 0.0113,
+        "AMR": 0.2277,
+        "EAS": 0.252,
+        "EUR": 0.3668,
+        "SAS": 0.2843
+      },
+      "informative_populations": [
+        "AMR",
+        "EAS",
+        "EUR",
+        "SAS"
+      ],
+      "evidence": {
+        "archaic_origin": "strong",
+        "phenotype": "strong",
+        "pmids": [
+          "33593941",
+          "23315957",
+          "35027740",
+          "34237774",
+          "33633408"
+        ]
+      },
+      "caveats": [
+        "A modest shift in the odds seen across large cohorts; it does not make any one person protected.",
+        "The reference genome carries the Neanderthal allele here: in a file that lists only differences from the reference, no entry at this site counts as two copies, assuming the site was sequenced.",
+        "In people of African ancestry the tag allele is rare, and the more active form of the OAS1 enzyme that this stretch carries is common without any Neanderthal ancestry; the item says little there."
+      ],
+      "curator_note": "Verdict: keep_corrected. Region: chr12:113,350,796-113,425,679 (OAS1 / OAS3 / OAS2). Genotype at the primary tag per copies: 0 = alt/alt; 1 = ref/alt; 2 = ref/ref (no row in a variant-only genome). Verified tag NOT shipped: rs10735079 12:113380008 G>A, archaic allele G, other alt alleles at site: C; freq AFR 0.1884 AMR 0.2435 EAS 0.252 EUR 0.3638 SAS 0.2832; GenOMICC index SNP used by Zeberg & Paabo 2021; r2 = 0.96 (CEU) to 1.00 (CHB) with the primary tag. The GRCh37 reference also carries the Neanderthal allele here. Verified tag NOT shipped: rs10774671 12:113357193 G>A, archaic allele G, other alt alleles at site: C; freq AFR 0.6399 AMR 0.2738 EAS 0.255 EUR 0.3519 SAS 0.2904; OAS1 splice-acceptor variant, the likely functional variant. NOT a tag of Neanderthal origin: G is the ancestral allele and is common in Africa (0.64) independently of Neanderthals. Informative only together with the primary tag. Effect strength (verified): replicated: GenOMICC, COVID-19 Host Genetics Initiative and a trans-ancestry fine-mapping study. Effect size (not user-facing): Per copy about 22% lower odds of needing intensive care in the first study (OR 0.78); the larger later analyses give a smaller effect, about 8% lower odds of hospitalisation (OR 0.92) and about 17% lower odds of critical illness. Origin basis: Dedicated haplotype and phylogenetic analysis against three Neanderthal genomes (Zeberg & Paabo 2021); 34 of 35 called alleles on the protective haplotype match Neanderthals. The paper names rs1156361 as its tag: a derived, Neanderthal-like allele with r2 = 0.99 to the index SNP in Eurasia. An earlier study (Mendez 2013) had already described the OAS haplotype as introgressed. Archaic genotypes checked: rs1156361: Vindija T/T, Altai T/T, Denisova C/C. rs10735079: Vindija G/G, Altai G/G, Denisova A/A. rs10774671: G/G in all three. PMIDs origin: 33593941, 23315957; effect: 33593941, 35027740, 34237774, 33633408. Verified limit (full text): A modest shift in the odds seen across large cohorts; it does not make any one person protected. Verified caveats (full text; the shipped caveats are shortened from these and from the limit): THE GRCh37 REFERENCE CARRIES THE NEANDERTHAL ALLELE (T) at the tag. In a variant-only genome: no row = two copies (an assumption that the site was sequenced), ref/alt = one copy, alt/alt (C/C) = none. This is the only item in the panel with that inversion. | In 1000 Genomes about 4% of chromosomes with the tag allele do not carry the OAS1 splice allele rs10774671-G (recombinants), and Zeberg & Paabo describe partly Neanderthal recombinant haplotypes. | In people of African ancestry the active OAS1 form (rs10774671-G) is common without any Neanderthal ancestry, and the tag allele is rare (about 1%); the item says little there. | Sensitive item: describe it as a tendency, not as protection. Verification history: CORRECTION: the candidate table lists rs1156361 as REF C / ALT T and states that the archaic allele is the GRCh37 ALT everywhere except row 4. The GRCh37 reference base is T (Ensembl, UCSC and the archaic VCF REF column agree), so the reference carries the Neanderthal allele and the outcome keys invert. Candidate 4 (rs10774671) is the same haplotype and is not a marker of archaic origin by itself: merged as a non-tag. Effect size widened to include the smaller later estimates. Mapping: archaic_allele is ref (GRCh37 T). origin strong: dedicated haplotype/phylogenetic study, tag named by the paper, T/T in Vindija and Altai. phenotype strong: verified 'replicated' (three sources), effect small. 'RNA viruses' written as 'certain viruses'; the older/more active OAS1 form appears only in a caveat. No second tag ships: rs10735079-G is at 0.19 in AFR (not a tag there) and rs10774671 is verified as not a tag."
+    },
+    {
+      "id": "pgr_v660l",
+      "title": "Neanderthal progesterone receptor (PGR)",
+      "source": "neanderthal",
+      "gene": "PGR",
+      "snps": [
+        {
+          "rsid": "rs1042838",
+          "chrom": "11",
+          "pos": 100933412,
+          "ref": "C",
+          "alt": "A",
+          "strand": "+",
+          "archaic_allele": "alt"
+        }
+      ],
+      "sentence": "The allele marks the Neanderthal version of the progesterone receptor gene, which responds to a hormone important in pregnancy; one large British study linked it to slightly less bleeding in early pregnancy and to having more sisters.",
+      "frequency": {
+        "AFR": 0.0061,
+        "AMR": 0.1369,
+        "EAS": 0.0099,
+        "EUR": 0.1789,
+        "SAS": 0.0665
+      },
+      "informative_populations": [
+        "AMR",
+        "EAS",
+        "EUR",
+        "SAS"
+      ],
+      "evidence": {
+        "archaic_origin": "moderate",
+        "phenotype": "weak",
+        "pmids": [
+          "32437543"
+        ]
+      },
+      "caveats": [
+        "The pregnancy-related findings come from a single study with modest statistical support, and older, smaller studies linked the same variant to preterm birth, so the picture is not settled.",
+        "The findings concern pregnancy in women and family size across many people; they are not a prediction about anyone's pregnancies."
+      ],
+      "curator_note": "Verdict: keep_corrected. Region: PGR, chr11:100,877,202-100,933,412. Genotype at the primary tag per copies: 0 = ref/ref (no row in a variant-only genome); 1 = ref/alt; 2 = alt/alt. Primary tag site has other rare alt alleles (G); a row with one of them is undetermined. Verified tag NOT shipped: rs1042839 11:100922202 G>A, archaic allele A; freq AFR 0.0061 AMR 0.1354 EAS 0.0099 EUR 0.1789 SAS 0.0613; Synonymous H770H on the same haplotype; r2 = 0.97-0.98. Polymorphic among Neanderthals (Altai heterozygous, Vindija without it). Effect strength (verified): single study for the pregnancy-related findings (one of three results only nominally significant); the higher gene expression is well supported; older, smaller studies linked the same variant to preterm birth. Effect size (not user-facing): Small: odds ratio 0.83 for bleeding in early pregnancy; odds ratio 0.85 for reported miscarriage (not significant after correction); slightly more sisters. Origin basis: Zeberg, Kelso & Paabo 2020: V660L lies on a 56 kb haplotype defined by 28 Neanderthal-specific alleles absent from 108 Yoruba; the substitution \"appears fixed in Neandertals\". Incomplete lineage sorting rejected at P = 0.02 only, which is weaker than for the other strong items. Archaic genotypes checked: rs1042838: Vindija A/A, Altai A/A, Denisova C/C. PMIDs origin: 32437543; effect: 32437543. Verified limit (full text): The pregnancy-related findings come from a single study with modest statistical support, and older, smaller studies linked the same variant to preterm birth, so the picture is not settled. Verified caveats (full text; the shipped caveats are shortened from these and from the limit): Sensitive topic (pregnancy): do not present it as a prediction about anyone's pregnancies. Do not use the miscarriage figure in user-facing text; it did not survive correction for multiple testing. | The findings concern pregnancy in women and family size; they say nothing specific about a male carrier beyond the gene-expression effect. | The variant is also known in older literature as part of the \"PROGINS\" haplotype; its Alu insertion is not fully linked to V660L (r2 = 0.72) and is not tested here. | The site has a second, rare alternate allele (G); a row with that allele is undetermined. Verification history: Site, allele and frequencies confirmed; all three checked archaic genotypes agree with the paper. Strength downgraded from the candidate's \"weak-moderate\" wording to an explicit single-study label, the non-significant miscarriage result removed from the user-facing sentence, and the conflicting preterm-birth literature added as the limit. Mapping: origin moderate (conservative): dedicated study, but the verifier notes the test against incomplete lineage sorting is weaker (P = 0.02). phenotype weak: single study, one result only nominal. Sentence leaves out the higher receptor expression and never mentions the miscarriage figure. rs1042839 not shipped: polymorphic among Neanderthals (Altai heterozygous, Vindija without it)."
+    },
+    {
+      "id": "scn9a_nav17",
+      "title": "Neanderthal pain-signal channel (SCN9A / Nav1.7)",
+      "source": "neanderthal",
+      "gene": "SCN9A",
+      "snps": [
+        {
+          "rsid": "rs12478318",
+          "chrom": "2",
+          "pos": 167133540,
+          "ref": "T",
+          "alt": "G",
+          "strand": "+",
+          "archaic_allele": "alt"
+        },
+        {
+          "rsid": "rs4369876",
+          "chrom": "2",
+          "pos": 167129256,
+          "ref": "C",
+          "alt": "A",
+          "strand": "+",
+          "archaic_allele": "alt"
+        }
+      ],
+      "sentence": "The allele marks the Neanderthal version of Nav1.7, a channel that nerve cells use to pass on pain signals; carriers tended to report more pain in a British study and to feel a pin-prick sooner on sensitised skin in a Colombian study.",
+      "frequency": {
+        "AFR": 0.003,
+        "AMR": 0.1282,
+        "EAS": 0.0605,
+        "EUR": 0.0,
+        "SAS": 0.0133
+      },
+      "informative_populations": [
+        "AMR",
+        "EAS",
+        "EUR",
+        "SAS"
+      ],
+      "evidence": {
+        "archaic_origin": "strong",
+        "phenotype": "moderate",
+        "pmids": [
+          "32707058",
+          "37816865"
+        ]
+      },
+      "caveats": [
+        "Few carriers were available in the British study, and only one of six pain measures differed in the Colombian study.",
+        "The tag marks two of the three Neanderthal changes in this channel; the third is more common, can occur without the other two and is not tested here, so a result of none does not exclude it."
+      ],
+      "curator_note": "Verdict: keep_corrected. Region: SCN9A, chr2:167.05-167.14 Mb. Genotype at the primary tag per copies: 0 = ref/ref (no row in a variant-only genome); 1 = ref/alt; 2 = alt/alt. Second tag shipped (fallback only, first tag decides): rs4369876 2:167129256 C>A, archaic allele A, other alt alleles at site: T; freq AFR 0.003 AMR 0.1268 EAS 0.0605 EUR 0.0 SAS 0.0133; V991L; inherited together with the primary tag (r2 = 0.97-1.00). Same item. Verified tag NOT shipped: rs3750904 2:167055393 T>C, archaic allele C; freq AFR 0.003 AMR 0.2622 EAS 0.1359 EUR 0.0 SAS 0.0051; D1908G, the third substitution. Only partly linked (r2 = 0.2-0.3): about 3 in 4 chromosomes with the primary tag also carry it, and it is more common alone. Also present in the Denisovan genome. Report it as extra detail, not as a separate item. Effect strength (verified): moderate: laboratory electrophysiology, one questionnaire association in UK Biobank with few carriers, and one experimental study in 1,623 Colombians (one of six pain measures). Effect size (not user-facing): Small and not well quantified; in the Colombian study the effect was detectable only for pin-prick pain after sensitisation. Origin basis: Zeberg et al. 2020 identified the three substitutions as Neanderthal-derived and introgressed; Faux et al. 2023 mapped Neanderthal introgression tracts of about 123 kb covering all three positions on Native American chromosomes. Archaic genotypes checked: rs12478318: Vindija G/G, Altai G/G, Denisova T/T. rs4369876: Vindija A/A, Altai A/A, Denisova C/C. rs3750904: C/C in Vindija, Altai and Denisova. PMIDs origin: 32707058, 37816865; effect: 32707058, 37816865. Verified limit (full text): Few carriers were available in the British study, only one of six pain measures differed in the Colombian study, and the tag marks two of the three Neanderthal changes. Verified caveats (full text; the shipped caveats are shortened from these and from the limit): Essentially absent in Europeans (0 in 1000 Genomes EUR) and in Africa; found mainly in people with Native American ancestry (about 13% in AMR, up to about 29% on Native American chromosomes) and in East Asia (about 6%). | A result of \"none\" at the tag does not exclude carrying D1908G alone (rs3750904-C), which is more common and also sits on a Neanderthal segment. | Full text of Zeberg et al. 2020 could not be retrieved; its UK Biobank result is taken from the abstract and from the description in Faux et al. 2023. Verification history: All three sites, alleles and frequencies confirmed; the three candidates are one item. Primary tag chosen as M932L (with V991L it defines the Neanderthal-specific pair); D1908G kept as a secondary tag with an explicit note that it is only partly linked and is shared with the Denisovan genome. Mapping: origin strong: two dedicated studies, mapped introgression tracts, tag alleles homozygous in Vindija and Altai. phenotype moderate: verified label 'moderate'. Sentence leaves out the laboratory finding (channel stays active longer). Second tag rs4369876 (V991L, r2 0.97-1.00) ships as fallback; rs3750904 (D1908G) does not: only partly linked (r2 0.2-0.3) and shared with the Denisovan."
+    },
+    {
+      "id": "slc16a11_haplotype",
+      "title": "Neanderthal stretch at SLC16A11, common in the Americas",
+      "source": "neanderthal",
+      "gene": "SLC16A11 / SLC16A13",
+      "snps": [
+        {
+          "rsid": "rs75493593",
+          "chrom": "17",
+          "pos": 6945087,
+          "ref": "G",
+          "alt": "T",
+          "strand": "+",
+          "archaic_allele": "alt"
+        }
+      ],
+      "sentence": "The allele marks a Neanderthal stretch around the SLC16A11 gene that is common in people with Native American ancestry; in studies of Mexican and other Latin American populations it goes with modestly higher odds of type 2 diabetes.",
+      "frequency": {
+        "AFR": 0.003,
+        "AMR": 0.2421,
+        "EAS": 0.1002,
+        "EUR": 0.0169,
+        "SAS": 0.0041
+      },
+      "informative_populations": [
+        "AMR",
+        "EAS",
+        "EUR",
+        "SAS"
+      ],
+      "evidence": {
+        "archaic_origin": "strong",
+        "phenotype": "strong",
+        "pmids": [
+          "24390345",
+          "24476815"
+        ]
+      },
+      "caveats": [
+        "Measured mainly in Mexican and Latin American cohorts; a modest shift in the odds, one small factor among many, that cannot say whether any one person will or will not develop diabetes."
+      ],
+      "curator_note": "Verdict: keep_corrected. Region: SLC16A11 / SLC16A13, chr17:6.94-6.95 Mb. Genotype at the primary tag per copies: 0 = ref/ref (no row in a variant-only genome); 1 = ref/alt; 2 = alt/alt. Primary tag site has other rare alt alleles (C); a row with one of them is undetermined. Verified tag NOT shipped: rs117767867 17:6946330 C>T, archaic allele T; freq AFR 0.003 AMR 0.2421 EAS 0.0972 EUR 0.0169 SAS 0.0041; V113I, the candidate's tag and the \"tag for risk haplotype\" in the SIGMA paper; r2 = 0.96 (MXL) to 1.00 (CHB) with the primary tag. This site is filtered out of the public archaic genotype files, so its archaic allele could not be checked directly. Effect strength (verified): replicated: genome-wide discovery in 8,214 Mexicans and Latin Americans, replicated in independent samples. Effect size (not user-facing): About 1.2 to 1.3 times the odds of type 2 diabetes per copy (OR 1.29 discovery, 1.20 replication). Origin basis: SIGMA 2014: the Altai Neanderthal is homozygous for the five-SNP risk haplotype including all four missense changes; over 73 kb the risk haplotype forms a clade with the Neanderthal sequence and is longer than expected without recent admixture (P = 3.9e-5). Sankararaman 2014 lists rs75493593-T and rs117767867-T among alleles likely introduced by Neanderthal gene flow. Archaic genotypes checked: rs75493593: Altai T/T, Vindija G/G, Denisova G/G. rs117767867: no row in any of the three files (site filtered). Neighbouring haplotype SNPs rs13342692 and rs13342232: Altai and Vindija homozygous for the haplotype allele. PMIDs origin: 24390345, 24476815; effect: 24390345. Verified limit (full text): Measured mainly in Mexican and Latin American cohorts; a modest shift in the odds that cannot say whether any one person will or will not develop diabetes. Verified caveats (full text; the shipped caveats are shortened from these and from the limit): Sensitive item (disease association): keep the wording calm and do not attach advice. If a calm sentence cannot be shown in the product, hold this item rather than rephrase it more strongly. | Frequencies: about 24% in AMR (about 50% on Native American chromosomes), about 10% in East Asia, under 2% in Europe, near zero in Africa and South Asia. | Do not use rs13342232 or rs13342692 as tags: their haplotype alleles are at about 38% in Africa on a different, non-Neanderthal haplotype. | The Vindija Neanderthal does not carry the tag allele; the match is to the Altai Neanderthal. | The site has a second, rare alternate allele (C); a row with that allele is undetermined. Verification history: Candidate tag rs117767867 confirmed for site, allele and frequency, but its archaic allele cannot be checked in the public archaic genotype files. Primary tag changed to rs75493593 (P443T, same haplotype, r2 0.96-1.00), whose Neanderthal allele is directly visible in the Altai genome and which the SIGMA paper used for its replication odds ratios. Wording rewritten to be calm. Mapping: origin strong: dedicated study (clade with the Neanderthal sequence, formal test), tag T/T in Altai. phenotype strong: verified 'replicated'. Sentence leaves out the per-copy odds. rs117767867 not shipped: its archaic allele could not be checked in the archaic genotype files."
+    },
+    {
+      "id": "tlr_cluster",
+      "title": "Archaic-like immune-sensor genes (TLR6-TLR1-TLR10)",
+      "source": "archaic_unspecified",
+      "gene": "TLR10 / TLR1 / TLR6",
+      "snps": [
+        {
+          "rsid": "rs4129009",
+          "chrom": "4",
+          "pos": 38774889,
+          "ref": "T",
+          "alt": "C",
+          "strand": "+",
+          "archaic_allele": "alt"
+        }
+      ],
+      "sentence": "The allele marks a Neanderthal-like version of three immune-sensor genes that help detect bacteria and fungi; in studies it goes with lower rates of the stomach bacterium Helicobacter pylori and a slightly greater tendency to allergies.",
+      "frequency": {
+        "AFR": 0.0106,
+        "AMR": 0.1398,
+        "EAS": 0.2688,
+        "EUR": 0.2068,
+        "SAS": 0.1472
+      },
+      "informative_populations": [
+        "AMR",
+        "EAS",
+        "EUR",
+        "SAS"
+      ],
+      "evidence": {
+        "archaic_origin": "moderate",
+        "phenotype": "weak",
+        "pmids": [
+          "26748514",
+          "26748513",
+          "23652523",
+          "23817569"
+        ]
+      },
+      "caveats": [
+        "Each association rests on a single genome-wide study and was measured for the whole stretch rather than for this tag.",
+        "Many Neanderthal-like copies of this region do not carry the tag, so a result of none does not rule out carrying one."
+      ],
+      "curator_note": "Verdict: keep_corrected. Region: TLR10 / TLR1 / TLR6, chr4:38.77-38.86 Mb. Genotype at the primary tag per copies: 0 = ref/ref (no row in a variant-only genome); 1 = ref/alt; 2 = alt/alt. Primary tag site has other rare alt alleles (A/G); a row with one of them is undetermined. Effect strength (verified): moderate: the archaic origin rests on a dedicated haplotype study; each health-related association comes from one genome-wide study, read at the level of the whole haplotype rather than this SNP. Effect size (not user-facing): Not quantified for the tag itself. The lead SNP of the H. pylori study (rs10004195, whose minor allele is carried by 97% of chromosomes with the tag) had odds ratio 0.70. Origin basis: Dannemann, Andres & Kelso 2016: three archaic-like core haplotypes at this locus (III and IV Neanderthal-like, VII Denisovan-like), largely absent from Africa and with low diversity. The paper states that the C allele of rs4129009 \"is predominantly found on Neandertal-like core haplotype III (707 out of 741 C carrier haplotypes)\". Deschamps 2016 independently reports the cluster among the genes with the highest Neanderthal ancestry. Archaic genotypes checked: rs4129009: Vindija C/T (heterozygous), Altai T/T, Denisova T/T. PMIDs origin: 26748514, 26748513; effect: 26748514, 23652523, 23817569. Verified limit (full text): Each association rests on a single genome-wide study read at the level of the whole haplotype, and many Neanderthal-like copies of this region do not carry the tag. Verified caveats (full text; the shipped caveats are shortened from these and from the limit): The tag is one-directional: about 95% of chromosomes carrying C are on the Neanderthal-like haplotype, but that haplotype is more common than the tag (11-51% across non-African populations against 14-27% for the tag), so \"none\" does not rule it out. | The published abstract of Dannemann 2016 carries a correction: the archaic alleles go with increased, not reduced, microbial resistance. | The site has other rare alternate alleles (A, G); a row with one of those is undetermined. Verification history: Site, allele (TLR10 Ile775Val), frequencies and the paper's statement confirmed. Added that the tag marks only part of the archaic haplotypes and only in one direction, that the Altai Neanderthal does not carry the tag allele, and the two source GWAS (PMID 23652523, 23817569). The candidate's \"TLR expression, allergy and H. pylori\" claim stands at haplotype level. Mapping: origin moderate (conservative): the haplotype has a dedicated study, but the tag is one-directional, heterozygous in Vindija and absent from Altai. phenotype weak (conservative; verified label 'moderate' mixes origin and effect): each association is one genome-wide study at haplotype level, not quantified for the tag. Sentence leaves out 'parasites' and the higher gene activity. Orchestrator: source set to archaic_unspecified (not neanderthal) because the tag allele is absent in the Altai Neanderthal and heterozygous in Vindija, so the status line must not say Neanderthal-origin. Orchestrator (D25): title changed from the verified file's \"Neanderthal immune-sensor genes (TLR6-TLR1-TLR10)\" to \"Archaic-like immune-sensor genes (TLR6-TLR1-TLR10)\", for the same reason as the source field (D14). specs/lineage/archaic.verified.json still holds the original title; a rebuild from it must not silently restore it."
+    },
+    {
+      "id": "tbx15_wars2",
+      "title": "Denisovan-like stretch near TBX15 and WARS2",
+      "source": "denisovan",
+      "gene": "TBX15 / WARS2",
+      "snps": [
+        {
+          "rsid": "rs10923726",
+          "chrom": "1",
+          "pos": 119557151,
+          "ref": "A",
+          "alt": "G",
+          "strand": "+",
+          "archaic_allele": "alt"
+        }
+      ],
+      "sentence": "The allele marks a stretch near the TBX15 and WARS2 genes that closely matches the Denisovan genome; it is very common in Native Americans and East Asians, apparently favoured by natural selection, and its effect on a person is unknown.",
+      "frequency": {
+        "AFR": 0.0106,
+        "AMR": 0.451,
+        "EAS": 0.4732,
+        "EUR": 0.1928,
+        "SAS": 0.1176
+      },
+      "informative_populations": [
+        "AMR",
+        "EAS",
+        "EUR",
+        "SAS"
+      ],
+      "evidence": {
+        "archaic_origin": "strong",
+        "phenotype": "none",
+        "pmids": [
+          "28007980",
+          "26383953"
+        ]
+      },
+      "caveats": [
+        "The evidence concerns population history and gene activity; no effect on any individual trait has been established.",
+        "Denisovan-like: the source was a population related to, not identical with, the sequenced Denisovan."
+      ],
+      "curator_note": "Verdict: keep_corrected. Region: TBX15 / WARS2, chr1:119.55-119.58 Mb. Genotype at the primary tag per copies: 0 = ref/ref (no row in a variant-only genome); 1 = ref/alt; 2 = alt/alt. Primary tag site has other rare alt alleles (T); a row with one of them is undetermined. Verified tag NOT shipped: rs2298080 1:119570095 G>A, archaic allele A, other alt alleles at site: C/T; freq AFR 0.0106 AMR 0.4539 EAS 0.4643 EUR 0.1928 SAS 0.1166; The marker used by Racimo et al. 2017 for the selected haplotype; r2 = 0.96-1.00 with the primary tag. Weaker as evidence of Denisovan origin: the allele is ancestral and shared by Neanderthals and the Denisovan. Effect strength (verified): replicated for the selection signal (two studies); no established effect on any personal trait. Effect size (not user-facing): None established. In European data the introgressed alleles show a weak association with body-fat distribution (P < 1e-5) that disappears after accounting for the main signal in the region. Origin basis: Racimo et al. 2017: dedicated haplotype analysis; the selected haplotype is \"closely related to the sequence in the Denisovan genome\" and was likely introgressed from a Denisovan-related population. Table 1 of the paper lists rs10923726 with the selected allele G, homozygous in the Denisovan and absent from the Altai and Vindija Neanderthals. Archaic genotypes checked: rs10923726: Denisova G/G, Altai A/A, Vindija A/A. rs2298080: A/A in all three. PMIDs origin: 28007980; effect: 28007980, 26383953. Verified limit (full text): The evidence concerns population history and gene activity; no effect on any individual trait has been established. Verified caveats (full text; the shipped caveats are shortened from these and from the limit): This is a heritage item, not a trait item: the outcome sentences deliberately make no personal prediction. | \"Denisovan-like\": the source was a population related to, not identical with, the sequenced Denisovan; at six sites the introgressed stretch differs from that genome. | Frequencies: about 45-47% in AMR and EAS, 19% in EUR, 12% in SAS, about 1% in AFR. | The site has another rare alternate allele (T); a row with that allele is undetermined. Verification history: CORRECTION: candidate 12 (rs12030972-A) is not carried by the Denisovan or by either Neanderthal. The research table misread Racimo Table 1: the \"2\" belongs to the column for HG00436, a present-day person homozygous for the haplotype; the Denisovan count is 0, and the Denisovan genotype file shows G/G. Candidate 11 (rs2298080-A) is carried by all three archaic genomes but is the ancestral allele. Primary tag replaced by rs10923726-G, a derived allele from the same table that is present in the Denisovan genome only. The claim is restricted to selection and gene expression. Mapping: source denisovan as verified (Denisovan-like). origin strong: dedicated haplotype study, tag G/G in the Denisovan only. phenotype none: no established effect on any personal trait. Sentence leaves out the Greenlandic Inuit frequency and the gene-activity change. rs2298080 not shipped: ancestral allele shared by Neanderthals and the Denisovan."
+    },
+    {
+      "id": "bnc2_tanning",
+      "title": "Neanderthal skin variant in BNC2 (tanning and sunburn)",
+      "source": "neanderthal",
+      "gene": "BNC2",
+      "snps": [
+        {
+          "rsid": "rs10962612",
+          "chrom": "9",
+          "pos": 16804167,
+          "ref": "T",
+          "alt": "G",
+          "strand": "+",
+          "archaic_allele": "alt"
+        }
+      ],
+      "sentence": "The allele marks a Neanderthal stretch in BNC2, a gene active in skin, that most Europeans carry; in British studies, carriers tanned a little less easily and reported slightly more sunburns in childhood.",
+      "frequency": {
+        "AFR": 0.0234,
+        "AMR": 0.353,
+        "EAS": 0.0,
+        "EUR": 0.7266,
+        "SAS": 0.1759
+      },
+      "informative_populations": [
+        "AMR",
+        "EAS",
+        "EUR",
+        "SAS"
+      ],
+      "evidence": {
+        "archaic_origin": "moderate",
+        "phenotype": "moderate",
+        "pmids": [
+          "28985494",
+          "24476815",
+          "24476670",
+          "29739929"
+        ]
+      },
+      "caveats": [
+        "The effect is small, was measured in people of European ancestry, and not every Neanderthal had this version (one of the two genomes checked did not)."
+      ],
+      "curator_note": "Verdict: keep_corrected. Region: BNC2, chr9:16,720,122-16,804,167. Genotype at the primary tag per copies: 0 = ref/ref (no row in a variant-only genome); 1 = ref/alt; 2 = alt/alt. Primary tag site has other rare alt alleles (A/C); a row with one of them is undetermined. Effect strength (verified): replicated: UK Biobank interim data (Dannemann & Kelso 2017) and a tanning study of 176,678 Europeans (Visconti 2018) at the same SNP; the two overlap in UK Biobank participants. Effect size (not user-facing): Small; per-copy effect on tanning response of about 0.1 in the units of the tanning study. Origin basis: Introgression maps (Sankararaman 2014 shows the BNC2 Neanderthal haplotype; Vernot & Akey 2014 identified it) and Dannemann & Kelso 2017, who define archaic alleles as those carried by the Altai Neanderthal, fixed for the other allele in Yoruba, and lying on inferred introgressed haplotypes (test against incomplete lineage sorting FDR = 1.6e-12). Archaic genotypes checked: rs10962612: Altai G/G, Vindija T/T, Denisova T/T. PMIDs origin: 28985494, 24476815, 24476670; effect: 28985494, 29739929. Verified limit (full text): The effect is small, was measured in people of European ancestry, and not every Neanderthal had this version (one of the two genomes checked did not). Verified caveats (full text; the shipped caveats are shortened from these and from the limit): The allele is at about 73% in Europe, 35% in AMR, 18% in South Asia, 2% in Africa and absent in East Asia. | The site has other rare alternate alleles (A, C); a row with one of those is undetermined. Verification history: DIRECTION RESOLVED. The research file marked the direction unverified and guessed from the GWAS Catalog that the archaic allele tans more easily. The paper states that the archaic allele is \"associated with increased incidence of childhood sunburn and poor tanning\", and the GWAS Catalog entry (Visconti 2018) gives the non-archaic allele T a decrease in \"low tan response\", which is the same direction. The archaic allele G was inferred from frequency in the candidate table; confirmed directly in the Altai genome. Mapping: origin moderate (conservative): introgression maps plus the Dannemann & Kelso scan, no dedicated locus study; Altai G/G, Vindija T/T. phenotype moderate: verified 'replicated', but the two studies overlap in UK Biobank participants. Direction as verified: poorer tanning, more childhood sunburn."
+    },
+    {
+      "id": "bnc2_second_haplotype",
+      "title": "Second Neanderthal stretch next to BNC2 (skin tone)",
+      "source": "neanderthal",
+      "gene": "near BNC2",
+      "snps": [
+        {
+          "rsid": "rs62543578",
+          "chrom": "9",
+          "pos": 16904635,
+          "ref": "C",
+          "alt": "G",
+          "strand": "+",
+          "archaic_allele": "alt"
+        }
+      ],
+      "sentence": "The allele marks a second, separate Neanderthal stretch next to BNC2, a gene active in skin; in a British study, carriers had, on average, a slightly darker skin tone.",
+      "frequency": {
+        "AFR": 0.0083,
+        "AMR": 0.0893,
+        "EAS": 0.0,
+        "EUR": 0.1879,
+        "SAS": 0.046
+      },
+      "informative_populations": [
+        "AMR",
+        "EAS",
+        "EUR",
+        "SAS"
+      ],
+      "evidence": {
+        "archaic_origin": "moderate",
+        "phenotype": "weak",
+        "pmids": [
+          "28985494"
+        ]
+      },
+      "caveats": [
+        "Single study. The stretch never occurs on the same chromosome as a nearby, well-known skin-lightening variant, so the link may reflect that variant's absence rather than an effect of Neanderthal DNA.",
+        "Independent of the other BNC2 item (tanning and sunburn)."
+      ],
+      "curator_note": "Verdict: keep_corrected. Region: near BNC2, chr9:16,891,561-16,915,874. Genotype at the primary tag per copies: 0 = ref/ref (no row in a variant-only genome); 1 = ref/alt; 2 = alt/alt. Effect strength (verified): single study (UK Biobank interim data, p = 1.6e-14); direction consistent with replicated skin-pigmentation signals at the same locus. Effect size (not user-facing): Small; no per-copy figure published. Origin basis: Dannemann & Kelso 2017 (archaic allele carried by the Altai Neanderthal, absent in Yoruba, on an inferred introgressed haplotype; incomplete-lineage-sorting test FDR = 0.001). Archaic genotypes checked: rs62543578: Vindija G/G, Altai G/G, Denisova C/C. PMIDs origin: 28985494; effect: 28985494. Verified limit (full text): Single study; the stretch never occurs on the same chromosome as a nearby, well-known skin-lightening variant, which may explain much of the association. Verified caveats (full text; the shipped caveats are shortened from these and from the limit): In 1000 Genomes none of the 307 chromosomes with the tag allele carries rs12350739-A, the allele at this locus associated with lighter, more sun-sensitive skin in several genome-wide studies; the \"darker\" association may therefore be an absence of that allele rather than an effect of Neanderthal DNA. | Independent of the first BNC2 item (no linkage between the two tags in CEU). | Absent in East Asia; about 19% in Europe. Verification history: Archaic allele (inferred from frequency in the candidate table) confirmed directly in both Neanderthal genomes; site and frequencies confirmed. Strength labelled single study and the linkage caveat added. Mapping: origin moderate: one scan-based study (Dannemann & Kelso 2017). phenotype weak: single study, association possibly explained by a neighbouring variant."
+    },
+    {
+      "id": "mc1r_region_haplotype",
+      "title": "Neanderthal stretch around the MC1R pigment gene",
+      "source": "neanderthal",
+      "gene": "SPIRE2 / TCF25 / MC1R / TUBB3 / FANCA",
+      "snps": [
+        {
+          "rsid": "rs62052168",
+          "chrom": "16",
+          "pos": 89947203,
+          "ref": "G",
+          "alt": "A",
+          "strand": "+",
+          "archaic_allele": "alt"
+        }
+      ],
+      "sentence": "The allele marks a Neanderthal stretch of chromosome 16 that includes MC1R, the gene behind red hair; the stretch does not carry the red-hair variants, and in a British study its carriers were less often red-haired.",
+      "frequency": {
+        "AFR": 0.0045,
+        "AMR": 0.0245,
+        "EAS": 0.2857,
+        "EUR": 0.0686,
+        "SAS": 0.0184
+      },
+      "informative_populations": [
+        "AMR",
+        "EAS",
+        "EUR",
+        "SAS"
+      ],
+      "evidence": {
+        "archaic_origin": "moderate",
+        "phenotype": "weak",
+        "pmids": [
+          "28985494",
+          "24916031"
+        ]
+      },
+      "caveats": [
+        "The association probably reflects what the stretch lacks (the red-hair variants) rather than anything it does, and it says nothing where red hair is rare anyway.",
+        "The MC1R change Val92Met, which this stretch nearly always carries in people today, is absent from the three archaic genomes checked, so it is not treated as a Neanderthal variant here."
+      ],
+      "curator_note": "Verdict: keep_corrected. Region: chr16:89,813,988-90,008,296 (SPIRE2, TCF25, MC1R, TUBB3, FANCA). Genotype at the primary tag per copies: 0 = ref/ref (no row in a variant-only genome); 1 = ref/alt; 2 = alt/alt. Effect strength (verified): single study, statistically very strong (p = 3.7e-202), but best explained by what the stretch lacks rather than by an effect of its own. Effect size (not user-facing): Not published as a per-copy figure. Origin basis: Dannemann & Kelso 2017: introgressed haplotype of 71 archaic SNPs (incomplete-lineage-sorting test FDR = 1.8e-9), tag rs62052168. Ding et al. 2014 independently inferred Neanderthal introgression of the MC1R haplotypes that carry Val92Met. Archaic genotypes checked: rs62052168: Vindija A/A, Altai A/A, Denisova G/G. MC1R Val92Met (rs2228479): G/G, that is no Val92Met, in Vindija, Altai and Denisova. PMIDs origin: 28985494, 24916031; effect: 28985494. Verified limit (full text): The association probably reflects what the stretch lacks (the red-hair variants) rather than anything it does, and it says nothing where red hair is rare anyway. Verified caveats (full text; the shipped caveats are shortened from these and from the limit): Do NOT describe MC1R Val92Met (rs2228479) as a variant Neanderthals carried. In present-day people the stretch nearly always carries it (r2 = 1.00 CEU, 0.94 CHB, 0.86 JPT), but none of the three archaic genomes checked has it; it may have arisen on the stretch later or been rare among Neanderthals. | Dannemann & Kelso 2017 report that the sequenced Neanderthals carry none of the variants that cause red hair in people today. | In 1000 Genomes none of the 398 chromosomes with the tag allele carries the red-hair variants R151C (rs1805007) or R160W (rs1805008). | Frequencies: about 29% in East Asia, 7% in Europe, 2% in AMR and SAS. Verification history: Candidates 16 and 26 are one haplotype. Candidate 26 (MC1R Val92Met as the archaic allele) is not supported: the allele is absent from the Altai, Vindija and Denisova genotype calls, so the item is tagged by rs62052168 (carried by both Neanderthals) and Val92Met is mentioned only as a caveat. No published rebuttal of Ding 2014 was found; the correction rests on the genotype files. The candidate claim \"associated with natural hair colour\" is made specific: under-represented among red-haired people. Mapping: origin moderate: scan-based (Dannemann & Kelso 2017) plus Ding 2014, whose Val92Met attribution the genotype files do not support. phenotype weak: single study, best explained by what the stretch lacks. Val92Met is never described as archaic; the East Asian frequency is left out of the sentence."
+    },
+    {
+      "id": "slc24a4_hair",
+      "title": "Neanderthal stretch in SLC24A4 (hair colour)",
+      "source": "neanderthal",
+      "gene": "SLC24A4",
+      "snps": [
+        {
+          "rsid": "rs77004437",
+          "chrom": "14",
+          "pos": 92793206,
+          "ref": "C",
+          "alt": "T",
+          "strand": "+",
+          "archaic_allele": "alt"
+        }
+      ],
+      "sentence": "The allele marks a Neanderthal stretch in SLC24A4, a pigment gene; in a British study, carriers more often had darker hair.",
+      "frequency": {
+        "AFR": 0.0045,
+        "AMR": 0.0951,
+        "EAS": 0.0437,
+        "EUR": 0.1044,
+        "SAS": 0.0419
+      },
+      "informative_populations": [
+        "AMR",
+        "EAS",
+        "EUR",
+        "SAS"
+      ],
+      "evidence": {
+        "archaic_origin": "moderate",
+        "phenotype": "weak",
+        "pmids": [
+          "28985494"
+        ]
+      },
+      "caveats": [
+        "Single study in people of British ancestry. The stretch never occurs on the same chromosome as a common blond-hair variant in the same gene, which may account for the association."
+      ],
+      "curator_note": "Verdict: keep_corrected. Region: SLC24A4, chr14:92,767,097-92,801,297. Genotype at the primary tag per copies: 0 = ref/ref (no row in a variant-only genome); 1 = ref/alt; 2 = alt/alt. Effect strength (verified): single study (UK Biobank interim data, p = 4.6e-21); direction consistent with a replicated hair-colour variant in the same gene. Effect size (not user-facing): Small; no per-copy figure published. Origin basis: Dannemann & Kelso 2017 (archaic allele carried by the Altai Neanderthal, absent in Yoruba, on an inferred introgressed haplotype). The test against incomplete lineage sorting is the weakest of the kept items (FDR = 0.008). Archaic genotypes checked: rs77004437: Vindija T/T, Altai T/T, Denisova C/C. PMIDs origin: 28985494; effect: 28985494. Verified limit (full text): Single study; the stretch never occurs on the same chromosome as a common blond-hair variant in the same gene, which may account for the association. Verified caveats (full text; the shipped caveats are shortened from these and from the limit): In 1000 Genomes none of the 262 chromosomes with the tag allele carries rs12896399-T, the well-replicated blond-hair allele of SLC24A4 (Sulem 2007, PMID 17952075); the \"darker hair\" association may be an absence of that allele rather than an effect of Neanderthal DNA. | Measured in people of British ancestry; about 10% in Europe and AMR, 4% in East and South Asia. Verification history: Archaic allele (inferred from frequency in the candidate table) confirmed directly in both Neanderthal genomes; site and frequencies confirmed. Direction (\"darker hair\") taken from the paper text and added; strength labelled single study and the linkage caveat added. Mapping: origin moderate: scan-based, weakest incomplete-lineage-sorting test of the kept items. phenotype weak: single study, possibly explained by a neighbouring variant."
+    },
+    {
+      "id": "asb1_chronotype",
+      "title": "Neanderthal stretch near ASB1 (evening preference)",
+      "source": "neanderthal",
+      "gene": "ASB1",
+      "snps": [
+        {
+          "rsid": "rs75804782",
+          "chrom": "2",
+          "pos": 239316043,
+          "ref": "T",
+          "alt": "C",
+          "strand": "+",
+          "archaic_allele": "alt"
+        }
+      ],
+      "sentence": "The allele marks a Neanderthal stretch near the ASB1 gene; in large questionnaire studies, carriers were slightly more likely to describe themselves as evening people.",
+      "frequency": {
+        "AFR": 0.003,
+        "AMR": 0.0461,
+        "EAS": 0.0496,
+        "EUR": 0.1272,
+        "SAS": 0.046
+      },
+      "informative_populations": [
+        "AMR",
+        "EAS",
+        "EUR",
+        "SAS"
+      ],
+      "evidence": {
+        "archaic_origin": "moderate",
+        "phenotype": "moderate",
+        "pmids": [
+          "28985494",
+          "27494321",
+          "26835600"
+        ]
+      },
+      "caveats": [
+        "The shift is small, and whether someone is a morning or an evening person depends on many genes, age and daily routine.",
+        "A later survey found that the strongest Neanderthal-derived effects on morning or evening preference point towards morningness; this stretch is an exception, not a rule about Neanderthals."
+      ],
+      "curator_note": "Verdict: keep. Region: ASB1, chr2:239,316,043-239,470,654. Genotype at the primary tag per copies: 0 = ref/ref (no row in a variant-only genome); 1 = ref/alt; 2 = alt/alt. Effect strength (verified): replicated: UK Biobank (Dannemann & Kelso 2017; Jones 2016 at the same SNP) and, as reported by Dannemann & Kelso, the 23andMe study of Hu 2016 (p = 4.4e-9). Effect size (not user-facing): Small: each copy goes with roughly 8% lower odds of being a morning person (odds ratio 1.09 for the non-archaic allele, Jones 2016). Origin basis: Dannemann & Kelso 2017 (archaic allele carried by the Altai Neanderthal, absent in Yoruba, on an inferred introgressed haplotype; incomplete-lineage-sorting test FDR < 2.2e-22). The paper names the alleles: archaic C, modern human T. Archaic genotypes checked: rs75804782: Vindija C/C, Altai C/C, Denisova T/T. PMIDs origin: 28985494; effect: 28985494, 27494321, 26835600. Verified limit (full text): The shift is small, and whether someone is a morning or an evening person depends on many genes, age and daily routine. Verified caveats (full text; the shipped caveats are shortened from these and from the limit): A later survey (Velazquez-Arcelay 2023, PMID 38095367) found that the strongest Neanderthal-derived effects on chronotype point towards morningness; this stretch is an exception, so do not generalise it to \"Neanderthals were night owls\". | The direction of effect in the 23andMe study was not checked directly; it is reported through Dannemann & Kelso 2017. | About 13% in Europe, 5% in AMR, EAS and SAS. Verification history: Site, frequencies, archaic allele (stated in the paper and confirmed in both Neanderthal genomes) and direction confirmed; replication sources and an effect size added. No correction to the candidate's data. Mapping: origin moderate (conservative): scan-based (Dannemann & Kelso 2017), no dedicated locus study, although the test is very strong. phenotype moderate (conservative): verified 'replicated', but the direction in the 23andMe study was not checked directly."
+    },
+    {
+      "id": "dbh_smoking",
+      "title": "Neanderthal variant near DBH (smoking habits)",
+      "source": "neanderthal",
+      "gene": "near DBH",
+      "snps": [
+        {
+          "rsid": "rs3025343",
+          "chrom": "9",
+          "pos": 136478355,
+          "ref": "G",
+          "alt": "A",
+          "strand": "+",
+          "archaic_allele": "alt"
+        }
+      ],
+      "sentence": "The allele sits near DBH, a gene involved in the brain's dopamine chemistry; in large studies of smoking habits, carriers who smoke tended to smoke a little more and to quit a little less readily.",
+      "frequency": {
+        "AFR": 0.0076,
+        "AMR": 0.0793,
+        "EAS": 0.002,
+        "EUR": 0.0915,
+        "SAS": 0.0164
+      },
+      "informative_populations": [
+        "AMR",
+        "EAS",
+        "EUR",
+        "SAS"
+      ],
+      "evidence": {
+        "archaic_origin": "moderate",
+        "phenotype": "moderate",
+        "pmids": [
+          "24476815",
+          "20418890",
+          "30679032",
+          "30617275",
+          "36477530"
+        ]
+      },
+      "caveats": [
+        "A very small effect, visible only across hundreds of thousands of people; it says nothing useful about any one person's habits and is not a prediction that anyone will start smoking.",
+        "The Neanderthal origin rests on a genome-wide map of Neanderthal DNA rather than a dedicated study of this stretch."
+      ],
+      "curator_note": "Verdict: keep_corrected. Region: near DBH, chr9:136.48 Mb. Genotype at the primary tag per copies: 0 = ref/ref (no row in a variant-only genome); 1 = ref/alt; 2 = alt/alt. Effect strength (verified): replicated: several large genome-wide studies of smoking behaviour; the archaic origin rests on an introgression map rather than a dedicated haplotype study. Effect size (not user-facing): Very small: in the original study the non-archaic allele went with 1.12 times the odds of having quit smoking. Origin basis: Sankararaman 2014, Extended Data Table 2: rs3025343 (9:136,478,355), derived allele A, listed among alleles likely introduced by Neanderthal gene flow that overlap published associations (8.4% in Europeans, 0% in East Asians). Archaic genotypes checked: rs3025343: Vindija A/A, Altai A/A, Denisova G/G. PMIDs origin: 24476815; effect: 20418890, 30679032, 30617275, 36477530. Verified limit (full text): A very small effect, visible only across hundreds of thousands of people; it says nothing useful about any one person's habits. Verified caveats (full text; the shipped caveats are shortened from these and from the limit): The effect only has meaning for people who smoke; it is not a prediction that anyone will start. | Origin evidence is one tier weaker than for the haplotype-studied items: map-based, with the allele confirmed in both Neanderthal genomes and nearly absent in Africa (0.8%). | The later smoking studies were identified through the GWAS Catalog and their PubMed records; their full texts were not read. Verification history: Site, allele and frequencies confirmed; allele stated in Sankararaman 2014 and carried by both Neanderthal genomes. The candidate gave no direction: added (archaic A goes with heavier smoking and less quitting) together with the association studies; PMID 24476815 supports the origin only. Mapping: origin moderate: map-based, one tier weaker per the verifier. phenotype moderate (conservative): verified 'replicated', but the later studies' full texts were not read and the effect is very small."
+    }
+  ]
+}

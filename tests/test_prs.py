@@ -17,7 +17,12 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import time
 import unittest
+from contextlib import closing
+from unittest import mock
+
+import numpy as np
 
 import build_prs_distributions
 import build_prs_models
@@ -55,6 +60,14 @@ def _build_genome(path):
     c.commit(); c.close()
 
 
+def _stamp_current(c):
+    """Mark a fixture prs.db's distributions as built by the current scoring code
+    (what build_prs_distributions --fill-eaf writes); unstamped ones are withheld."""
+    from mcp_server.tools import _PRS_SCORING_VERSION
+    c.execute("INSERT OR REPLACE INTO prs_meta VALUES ('distributions_version', ?)",
+              (str(_PRS_SCORING_VERSION),))
+
+
 def _build_prs(path):
     """prs.db via the shared SCHEMA + direct inserts (full control over the numbers)."""
     c = sqlite3.connect(path)
@@ -85,6 +98,7 @@ def _build_prs(path):
     # EUR reference distribution for PGS_BETA only (lattice 0..9, n=10).
     c.execute("INSERT INTO prs_distributions VALUES (?,?,?,?,?)",
               ("PGS_BETA", "EUR", json.dumps([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]), "1000G", 10))
+    _stamp_current(c)
     c.commit(); c.close()
 
 
@@ -143,9 +157,20 @@ class PrsToolTests(unittest.TestCase):
         self.assertAlmostEqual(f.raw_score, 2.0, places=6)  # G/G on opposite strand = 2
 
     def test_min_coverage_drops_low_coverage_score(self):
-        # default min_coverage=0.9; PGS_BETA coverage 0.667 -> dropped entirely
-        out = run(polygenic_scores(score_id="PGS_BETA"))
+        # min_coverage is passed explicitly: it defaults to 0.0 since 2026-12-13 (owner
+        # decision: every quality level is included unless the caller asks otherwise).
+        # PGS_BETA coverage 0.667 -> dropped entirely at 0.9.
+        out = run(polygenic_scores(score_id="PGS_BETA", min_coverage=0.9))
         self.assertEqual(out.total_matches, 0)
+
+    def test_the_default_coverage_keeps_a_low_coverage_score(self):
+        """The same score the 0.9 bar drops is returned on the default call, with its real
+        coverage, so the caller judges it instead of never seeing it. This is the test that
+        fails if the default bar creeps back up."""
+        out = run(polygenic_scores(score_id="PGS_BETA"))
+        self.assertEqual(out.total_matches, 1)
+        self.assertEqual([f.score_id for f in out.factors], ["PGS_BETA"])
+        self.assertAlmostEqual(out.factors[0].coverage, 0.667, places=2)
 
     def test_trait_matches_label_or_efo(self):
         """`trait` must match the human trait_reported label (case-insensitive substring),
@@ -358,12 +383,23 @@ class PrsBuildTests(unittest.TestCase):
             prev_g, prev_p = os.environ.get("GENOME_DB"), os.environ.get("PRS_DB")
             os.environ["GENOME_DB"], os.environ["PRS_DB"] = genome, db
             try:
+                # A plain build imputes NULL frequencies at 0 (the genome side uses the
+                # panel's): not stamped current -> percentile withheld, with the reason.
+                f = run(polygenic_scores(score_id="PGS_TEST", min_coverage=0.0,
+                                         population="EUR")).factors[0]
+                self.assertIsNone(f.percentile)
+                self.assertIn("reference_distribution_outdated", f.caveats)
+
+                build_prs_distributions.build(db, vcf, samples, "1000G", 1, True,
+                                              fill_eaf=True)
+                _precompute(genome, db)                # prs.db changed -> new signature
                 out = run(polygenic_scores(score_id="PGS_TEST", min_coverage=0.0,
                                            population="EUR"))
                 f = out.factors[0]
                 self.assertAlmostEqual(f.raw_score, 2.9, places=6)
                 self.assertEqual(f.reference_population, "EUR")
                 self.assertIsNotNone(f.percentile)
+                self.assertNotIn("reference_distribution_outdated", f.caveats)
                 self.assertEqual(f.topics, ["Cardiovascular disease"])
             finally:
                 for k, v in (("GENOME_DB", prev_g), ("PRS_DB", prev_p)):
@@ -540,6 +576,7 @@ class PrsBuildTests(unittest.TestCase):
                 ("PGS_RR", "1", 600, "A", "G", 1.0, 0.5, "A")])
             c.execute("INSERT INTO prs_distributions VALUES('PGS_RR','EUR',?,'1000G',10)",
                       (json.dumps([0] * 10),))
+            _stamp_current(c)
             c.commit(); c.close()
             genome = os.path.join(tmp, "genome.db"); _build_genome(genome)  # no callable track
             _precompute(genome, prs)
@@ -550,6 +587,59 @@ class PrsBuildTests(unittest.TestCase):
                                          population="EUR")).factors[0]
                 self.assertEqual(f.percentile, 100.0)
                 self.assertIn("homref_sensitive", f.caveats)
+            finally:
+                for k, v in (("GENOME_DB", prev_g), ("PRS_DB", prev_p)):
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_platform_sensitive_caveat_marks_ref_dominated_extremes(self):
+        """A score whose effect allele is the ref allele almost everywhere is effectively
+        an ALT-allele count, which systematic platform-vs-low-coverage-panel calling
+        differences push to the extremes (seen on a real 30x WGS). Such an extreme must be
+        flagged 'platform_sensitive' EVEN WITH a coverage track (the homref_sensitive
+        caveat doesn't fire then), while its percentile is left exactly as computed. A
+        mid-range ref-dominated score and an extreme non-ref-dominated score are not
+        flagged — the caveat marks uncertainty, it must not blanket-tag a score class."""
+        with tempfile.TemporaryDirectory() as tmp:
+            prs = os.path.join(tmp, "prs.db")
+            c = sqlite3.connect(prs); build_prs_models.create_schema(c)
+            rows = []
+            for sid, ea, oa in (("PGS_RD", "A", "G"), ("PGS_RM", "A", "G"),
+                                ("PGS_AX", "G", "A")):
+                c.execute("INSERT INTO prs_scores VALUES (?,?,?,'beta',2,'GRCh37',NULL)",
+                          (sid, sid, "EFO_" + sid))
+                rows += [(sid, "1", 500, ea, oa, 1.0, 0.5, "A"),
+                         (sid, "1", 600, ea, oa, 1.0, 0.5, "A")]
+            c.executemany("INSERT INTO prs_models VALUES (?,?,?,?,?,?,?,?)", rows)
+            # uncalled callable sites -> hom-ref A/A: RD/RM raw 4.0, AX raw 0.0
+            for sid, lat in (("PGS_RD", [0] * 10),          # 4.0 above all -> pct 100
+                             ("PGS_RM", list(range(10))),   # 4.0 mid -> pct 50
+                             ("PGS_AX", [1] * 10)):         # 0.0 below all -> pct 0
+                c.execute("INSERT INTO prs_distributions VALUES(?,'EUR',?,'1000G',10)",
+                          (sid, json.dumps(lat)))
+            _stamp_current(c)
+            c.commit(); c.close()
+            genome = os.path.join(tmp, "genome.db"); _build_genome(genome)
+            g = sqlite3.connect(genome)
+            g.executescript("CREATE TABLE callable_regions(chrom TEXT,start INTEGER,end "
+                            "INTEGER,status TEXT,mean_dp REAL,PRIMARY KEY(chrom,start));"
+                            "INSERT INTO callable_regions VALUES('1',400,700,'callable',30);")
+            g.commit(); g.close()
+            _precompute(genome, prs)
+            prev_g, prev_p = os.environ.get("GENOME_DB"), os.environ.get("PRS_DB")
+            os.environ["GENOME_DB"], os.environ["PRS_DB"] = genome, prs
+            try:
+                f = {x.score_id: x for x in run(polygenic_scores(
+                    trait="PGS_", min_coverage=0.0, population="EUR")).factors}
+                self.assertEqual(f["PGS_RD"].percentile, 100.0)   # left as it is
+                self.assertIn("platform_sensitive", f["PGS_RD"].caveats)
+                self.assertNotIn("homref_sensitive", f["PGS_RD"].caveats)  # track present
+                self.assertEqual(f["PGS_RM"].percentile, 50.0)
+                self.assertNotIn("platform_sensitive", f["PGS_RM"].caveats)
+                self.assertEqual(f["PGS_AX"].percentile, 0.0)
+                self.assertNotIn("platform_sensitive", f["PGS_AX"].caveats)
             finally:
                 for k, v in (("GENOME_DB", prev_g), ("PRS_DB", prev_p)):
                     if v is None:
@@ -570,9 +660,14 @@ class PrsBuildTests(unittest.TestCase):
             prev_g, prev_p = os.environ.get("GENOME_DB"), os.environ.get("PRS_DB")
             os.environ["GENOME_DB"], os.environ["PRS_DB"] = genome, db
             try:
-                e = run(polygenic_scores(score_id="PGS_TEST", min_coverage=0.0))
+                # ...and it starts the background re-precompute (self-healing after a
+                # deploy / prs.db swap) and says so.
+                with mock.patch("mcp_server.prs_refresh.refresh_prs_precompute",
+                                return_value=True) as refresh:
+                    e = run(polygenic_scores(score_id="PGS_TEST", min_coverage=0.0))
+                refresh.assert_called_once()
                 self.assertIsInstance(e, ErrorOut)
-                self.assertIn("precompute", (e.suggestion or "").lower())
+                self.assertIn("background precompute", (e.suggestion or "").lower())
             finally:
                 for k, v in (("GENOME_DB", prev_g), ("PRS_DB", prev_p)):
                     if v is None:
@@ -620,6 +715,668 @@ class PrsBuildTests(unittest.TestCase):
                 for a, b in zip(single[k], par[k]):
                     self.assertAlmostEqual(a, b, places=6)
             self.assertEqual(single_refs, par_refs)       # ref_allele populated the same
+
+
+def _rec(ref, alt, gt):
+    """One genome call as _score_models reads it from by_pos."""
+    return {"ref": ref, "alt": alt, "gt": gt}
+
+
+def _model(pos, ea, oa, ref, freq=0.3, w=1.0):
+    return {"chrom": "1", "pos": pos, "effect_allele": ea, "other_allele": oa,
+            "weight": w, "effect_allele_freq": freq, "ref_allele": ref}
+
+
+_EAF_VCF = ("##fileformat=VCFv4.2\n"
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\tS3\tS4\n"
+            "1\t100\t.\tA\tG\t.\t.\t.\tGT\t1|1\t0|1\t0|0\t1|1\n"
+            "1\t300\t.\tC\tT\t.\t.\t.\tGT\t0|1\t.|.\t1|1\t0|0\n")
+
+
+def _eaf_panel(tmp):
+    vcf_path, samples = os.path.join(tmp, "panel.vcf"), os.path.join(tmp, "s.panel")
+    with open(vcf_path, "w") as fh:
+        fh.write(_EAF_VCF)
+    with open(samples, "w") as fh:
+        fh.write(_SAMPLES)
+    return vcf_path, samples
+
+
+def _eaf_db(db):
+    c = sqlite3.connect(db); build_prs_models.create_schema(c)
+    c.executemany("INSERT INTO prs_scores VALUES (?,?,?,?,?,?,?)", [
+        ("PGS_E", "E", "EFO_E", "beta", 1, "GRCh37", None),
+        ("PGS_E2", "E2", "EFO_E2", "beta", 1, "GRCh37", None),
+        ("PGS_K", "K", "EFO_K", "beta", 2, "GRCh37", None)])
+    c.executemany("INSERT INTO prs_models VALUES (?,?,?,?,?,?,?,?)", [
+        # 1:300 T dosages S1..S4 = 1, missing, 2, 0 -> panel EAF 3/6 = 0.5
+        ("PGS_E", "1", 300, "T", None, 1.0, None, None),
+        ("PGS_E2", "1", 300, "T", None, 2.0, None, None),  # shares the site
+        ("PGS_K", "1", 100, "G", "A", 1.0, 0.2, None),      # catalog freq kept
+        ("PGS_K", "1", 999, "A", "G", 1.0, None, None)])    # not in panel
+    c.commit(); c.close()
+    return db
+
+
+def _eaf_state(db):
+    """({(score,pos): panel_eaf}, {(score,pop): lattice}); panel_eaf None when the column
+    doesn't exist yet (no --fill-eaf run)."""
+    c = sqlite3.connect(db)
+    has = "panel_eaf" in {r[1] for r in c.execute("PRAGMA table_info(prs_models)")}
+    f = {(r[0], r[1]): r[2] for r in c.execute(
+        "SELECT score_id,pos," + ("panel_eaf" if has else "NULL") + " FROM prs_models")}
+    d = {(r[0], r[1]): json.loads(r[2]) for r in c.execute(
+        "SELECT score_id,reference_population,stats_json FROM prs_distributions")}
+    c.close()
+    return f, d
+
+
+class PrsAlleleMatchingTests(unittest.TestCase):
+    """PGS Catalog rows whose other_allele is a multi-allelic set ('C/A') or missing used
+    to match nothing, and _score_models then scored the genome hom-ref at a site it HAD
+    called — Factor V Leiden (1:169519049, effect T / other 'C/A' / ref T, genome C/C)
+    got dosage 2 instead of 0 while the panel imputed 0, pinning the score at the 100th
+    percentile. These tests pin the matching rules and the genome/panel parity."""
+
+    def test_multiallelic_other_same_strand(self):
+        from mcp_server.tools import _effect_dosage
+        # The Factor V row: the genome's C/C must count 0 copies of T, not be unmatched.
+        self.assertEqual(_effect_dosage(["C", "C"], "T", "C/A")[0], 0)
+        self.assertEqual(_effect_dosage(["T", "C"], "T", "C/A")[0], 1)
+        self.assertEqual(_effect_dosage(["T", "T"], "T", "C,A")[0], 2)  # ',' form too
+        # T vs A in the set -> strand can't be resolved by complement: flagged, and a
+        # T/T call is scored on the reported strand (never flipped to A/A = dosage 0).
+        self.assertEqual(_effect_dosage(["T", "T"], "T", "C/A"), (2, True))
+        # An allele outside {effect} ∪ others (and not a clean flip) is unmatchable.
+        self.assertIsNone(_effect_dosage(["G", "T"], "T", "C/A")[0])
+
+    def test_multiallelic_other_opposite_strand(self):
+        from mcp_server.tools import _effect_dosage
+        # effect G, others {A,T}: complement(G)=C is not in the set -> not palindromic.
+        # A C/T call can only be the model's G/A on the other strand -> 1 copy of G.
+        self.assertEqual(_effect_dosage(["C", "T"], "G", "A/T"), (1, False))
+        self.assertEqual(_effect_dosage(["C", "C"], "G", "A/T"), (2, False))
+        # Palindromic set: no opposite-strand guess (T/T vs effect A, others {T,G} is
+        # same-strand 0; but G/... flipped calls are refused rather than guessed).
+        self.assertIsNone(_effect_dosage(["C", "C"], "A", "T/G")[0])
+
+    def test_missing_other_never_guesses_across_strands(self):
+        from mcp_server.tools import _effect_dosage
+        for other in (None, ""):
+            self.assertEqual(_effect_dosage(["T", "C"], "T", other), (1, False))  # present
+            self.assertEqual(_effect_dosage(["T", "T"], "T", other), (2, False))
+            # neither T nor its complement A: zero copies on either strand
+            self.assertEqual(_effect_dosage(["C", "G"], "T", other), (0, False))
+            # A could be T on the opposite strand -> ambiguous, caller imputes
+            self.assertEqual(_effect_dosage(["A", "A"], "T", other), (None, False))
+            self.assertEqual(_effect_dosage(["A", "G"], "T", other), (None, False))
+            # an indel record at a SNP site says nothing about the SNP
+            self.assertEqual(_effect_dosage(["TA", "T"], "T", other), (None, False))
+        # other == effect ('A'/'A', PGS000348) carries no information -> the missing rule:
+        # a C/C genome has no A on either strand -> 0 (it used to be unmatched -> hom-ref 2)
+        for other in ("A", "A/A", "A/C"):
+            self.assertEqual(_effect_dosage(["C", "C"], "A", other)[0], 0)
+        self.assertIsNone(_effect_dosage(["T", "T"], "A", "A")[0])   # maybe A flipped
+
+    def test_indel_model_never_matches_snv_record_and_vice_versa(self):
+        """PGS000164 1:236104542: effect G / other GC (an insertion) counted the G of a
+        genome C>G SNV call (dosage 2) while the panel imputed. The record's own REF/ALT
+        decide its kind; a kind mismatch is no match (both sides then impute)."""
+        from mcp_server.tools import _effect_dosage
+        self.assertIsNone(_effect_dosage(["G", "G"], "G", "GC", ("C", "G"))[0])
+        self.assertEqual(_effect_dosage(["G", "GC"], "G", "GC", ("G", "GC"))[0], 1)
+        self.assertEqual(_effect_dosage(["GC", "GC"], "G", "GC", ("G", "GC"))[0], 0)
+        # SNV model at an indel record: the anchor base G is not the SNP's G
+        self.assertIsNone(_effect_dosage(["G", "G"], "G", "C", ("G", "GC"))[0])
+        self.assertIsNone(_effect_dosage(["G", "G"], "G", None, ("G", "GC"))[0])
+        # a SNV record still matches a SNV model (multi-allelic SNV record too)
+        self.assertEqual(_effect_dosage(["G", "G"], "G", "C", ("C", "G"))[0], 2)
+        self.assertEqual(_effect_dosage(["C", "T"], "T", "C", ("C", "G,T"))[0], 1)
+
+    def test_single_other_unchanged(self):
+        """Regression guard: the ordinary single-allele cases keep their old answers."""
+        from mcp_server.tools import _effect_dosage
+        self.assertEqual(_effect_dosage(["A", "G"], "G", "A"), (1, False))
+        self.assertEqual(_effect_dosage(["C", "A"], "G", "A"), (None, False))  # mixed
+        self.assertEqual(_effect_dosage(["C", "C"], "G", "T"), (2, False))    # flip
+        self.assertEqual(_effect_dosage(["A", "A"], "A", "T"), (2, True))     # palindrome
+        self.assertEqual(_effect_dosage(["T", "T"], "A", "T"), (0, True))
+
+    def test_called_but_unmatchable_site_is_imputed_not_homref(self):
+        from mcp_server.tools import _score_models
+        # Factor V: effect T == ref T; genome REF T ALT C GT 1/1 (C/C). Now matched -> 0.
+        fv = [_model(169519049, "T", "C/A", "T", freq=None)]
+        by_pos = {("1", 169519049): [_rec("T", "C", "1/1")]}
+        raw, used, _, _, _ = _score_models(fv, by_pos, "beta")
+        self.assertEqual((raw, used), (0.0, 1))        # was 2.0 (hom-ref T/T)
+        # A call the model can't interpret (G/G at an effect-T/other-C site) must NOT
+        # fall back to hom-ref (dosage 2 here): the genome called something -> impute.
+        m = [_model(500, "T", "C", "T", freq=0.3)]
+        for rec in (_rec("T", "G", "0/1"),       # T/G: neither strand of T/C
+                    _rec("T", "G", "./."),       # no-call record
+                    _rec("TA", "T", "0/1")):     # indel record at the SNP position
+            raw, used, _, _, _ = _score_models(m, {("1", 500): [rec]}, "beta")
+            self.assertAlmostEqual(raw, 0.6, msg=rec)   # 2*0.3, not hom-ref 2.0
+            self.assertEqual(used, 0, msg=rec)
+        # ...while a site the genome has NO record for is still the omitted hom-ref.
+        raw, used, _, _, _ = _score_models(m, {}, "beta")
+        self.assertEqual((raw, used), (2.0, 1))
+        # PGS000348-like: other == effect == ref A, genome C/C -> 0, not hom-ref 2.
+        raw, used, _, _, _ = _score_models([_model(128485038, "A", "A", "A")],
+                                           {("1", 128485038): [_rec("A", "C", "1/1")]},
+                                           "beta")
+        self.assertEqual((raw, used), (0.0, 1))
+        # PGS000164-like: insertion model at a genome SNV call C>G 1/1 -> imputed, not 2.
+        raw, used, _, _, _ = _score_models([_model(236104542, "G", "GC", "C")],
+                                           {("1", 236104542): [_rec("C", "G", "1/1")]},
+                                           "beta")
+        self.assertAlmostEqual(raw, 0.6); self.assertEqual(used, 0)
+
+    def test_panel_vector_path_matches_genome_scalar_path(self):
+        """Every panel sample scored by the vectorised builder must get exactly the raw
+        score _score_models gives a genome with that sample's calls — including the
+        multi-allelic / missing other_allele rows and missing genotypes (both sides
+        impute). If the genome side asserted hom-ref at a called site, or the panel's
+        fast path keyed on a literal {effect, other} pair, these would diverge."""
+        from mcp_server.tools import _score_models
+        vcf = [  # (pos, REF, ALT, gts for 5 samples)
+            (500, "T", "C", ["1|1", "0|1", "0|0", ".|.", "1|1"]),    # Factor V-like
+            (600, "A", "G", ["0|1", "1|1", "0|0", "0|1", ".|."]),    # NULL other
+            (700, "A", "G", ["0|0", "0|1", "1|1", "1|1", "0|0"]),    # NULL other, T: ambig
+            (800, "C", "T", ["0|1", "1|1", "0|0", "0|0", "1|0"]),    # multi other, flip
+            (900, "A", "G", ["0|1", "0|0", "1|1", "0|1", "0|1"]),    # plain biallelic
+            (1000, "A", "G,C", ["0|2", "2|2", "1|2", "0|0", ".|."]),  # multi-allelic site
+            (1100, "C", "G", ["1|1", "0|1", "0|0", "1|1", "0|1"]),   # SNV vs indel model
+            (1200, "G", "GC", ["0|0", "0|1", "1|1", "0|0", "0|1"]),  # indel vs SNV model
+            (1300, "G", "GC", ["0|0", "0|1", "1|1", "0|0", "0|1"]),  # indel vs indel model
+            (1400, "A", "C", ["1|1", "0|1", "0|0", "1|1", "0|0"]),   # other == effect
+        ]
+        models = [
+            _model(500, "T", "C/A", "T", w=1.0),
+            _model(600, "G", None, "A", w=0.5),
+            _model(700, "T", None, "A", w=0.7),
+            _model(800, "G", "A/T", "C", w=1.3),
+            _model(900, "G", "A", "A", w=-0.4),
+            _model(1000, "C", "A/G", "A", w=0.9),
+            _model(1100, "G", "GC", "C", w=1.1),
+            _model(1200, "G", "C", "G", w=0.6),
+            _model(1300, "GC", "G", "G", w=0.8),
+            _model(1400, "A", "A", "A", w=1.7),
+        ]
+        positions = {("1", p) for p, *_ in vcf}
+        sites = {}
+        for pos, ref, alt, gts in vcf:
+            k, v = build_prs_distributions._parse_site(
+                ["1", str(pos), ".", ref, alt, ".", ".", ".", "GT", *gts], positions)
+            sites[k] = v
+        raw = build_prs_distributions._accumulate(
+            (("1", m["pos"], m["effect_allele"], m["other_allele"], m["weight"],
+              m["effect_allele_freq"]) for m in models),
+            "beta", np.zeros(5), sites)
+        for i in range(5):
+            by_pos = {("1", pos): [_rec(ref, alt, gts[i].replace("|", "/"))]
+                      for pos, ref, alt, gts in vcf}
+            self.assertAlmostEqual(raw[i], _score_models(models, by_pos, "beta")[0],
+                                   places=9, msg=f"sample {i}")
+        # Factor V-like site alone: sample 0 is C/C -> 0 copies of T (was imputed 0.6
+        # on the panel and hom-ref 2 on the genome before the fix).
+        fv = build_prs_distributions._bi_eff("T", "C/A", "T", "C",
+                                             sites[("1", 500)][3], 9.0)
+        self.assertEqual(list(fv), [0.0, 1.0, 2.0, 9.0, 0.0])
+        # insertion model at the SNV record: every sample imputed, never the SNV's G
+        self.assertEqual(list(build_prs_distributions._bi_eff(
+            "G", "GC", "C", "G", sites[("1", 1100)][3], 9.0)), [9.0] * 5)
+
+    def test_fill_eaf_imputes_and_persists_panel_frequency(self):
+        """effect_allele_freq is NULL for most catalog rows, so missing genotypes (panel)
+        and no-coverage sites (genome) were both imputed at dosage 0. --fill-eaf imputes
+        at the panel's effect-allele frequency and persists it (panel_eaf), so the genome
+        side uses the SAME number; a catalog-supplied frequency is never overwritten."""
+        with tempfile.TemporaryDirectory() as tmp:
+            vcf_path, samples = _eaf_panel(tmp)
+            make_db = lambda name: _eaf_db(os.path.join(tmp, name))  # noqa: E731
+            state = _eaf_state
+            off = make_db("off.db")
+            build_prs_distributions.build(off, vcf_path, samples, "1000G", 1, True)
+            f, d = state(off)
+            self.assertIsNone(f[("PGS_E", 300)])            # flag off: nothing persisted
+            self.assertEqual(d[("PGS_E", "EUR")], [0.0, 1.0])   # S2 missing -> 0
+
+            on = make_db("on.db")
+            c = build_prs_distributions.build(on, vcf_path, samples, "1000G", 1, True,
+                                              fill_eaf=True)
+            f, d = state(on)
+            self.assertAlmostEqual(f[("PGS_E", 300)], 0.5)
+            self.assertAlmostEqual(f[("PGS_E2", 300)], 0.5)  # every score at the site
+            self.assertIsNone(f[("PGS_K", 100)])   # catalog freq present -> no panel value
+            self.assertIsNone(f[("PGS_K", 999)])             # no panel data -> stays NULL
+            con = sqlite3.connect(on)
+            self.assertEqual(con.execute("SELECT effect_allele_freq FROM prs_models WHERE "
+                                         "score_id='PGS_K' AND pos=100").fetchone()[0], 0.2)
+            con.close()                                       # catalog value untouched
+            self.assertEqual(d[("PGS_E", "EUR")], [1.0, 1.0])   # S2 imputed 2*0.5
+            self.assertEqual(c["eaf_filled"], 1)
+
+            # Genome side: rows read the way build_prs_precomputed reads them (catalog
+            # freq, else panel_eaf) impute a no-coverage 1:300 at the same 2*0.5.
+            from mcp_server.tools import _score_models, _prs_freq_expr
+            con = sqlite3.connect(on); con.row_factory = sqlite3.Row
+            rows = con.execute(f"SELECT chrom,pos,effect_allele,other_allele,weight,"
+                               f"{_prs_freq_expr(con)} AS effect_allele_freq,ref_allele "
+                               "FROM prs_models WHERE score_id='PGS_E'").fetchall()
+            con.close()
+            self.assertAlmostEqual(
+                _score_models(rows, {}, "beta", lambda nc, pos: False)[0], 1.0)
+
+    def test_fill_eaf_rebuild_refreshes_panel_values_only(self):
+        """Why panel_eaf is its own column: a later rebuild (new/changed panel) must
+        replace panel-derived frequencies — including clearing one for a site no longer
+        in the panel, which the genome side would otherwise keep imputing with — while
+        catalog-supplied frequencies are never touched."""
+        with tempfile.TemporaryDirectory() as tmp:
+            vcf_path, samples = _eaf_panel(tmp)
+            db = _eaf_db(os.path.join(tmp, "p.db"))
+            build_prs_distributions.build(db, vcf_path, samples, "1000G", 1, True,
+                                          fill_eaf=True)
+            self.assertAlmostEqual(_eaf_state(db)[0][("PGS_E", 300)], 0.5)
+            # new panel: 1:300 now all T/T -> 1.0; 1:100 gone from the panel
+            with open(vcf_path, "w") as fh:
+                fh.write(_EAF_VCF.split("1\t100\t")[0]
+                         + "1\t300\t.\tC\tT\t.\t.\t.\tGT\t1|1\t1|1\t1|1\t1|1\n")
+            c = sqlite3.connect(db)
+            c.execute("UPDATE prs_models SET panel_eaf=0.7 WHERE score_id='PGS_K' AND pos=999")
+            c.commit(); c.close()                      # simulate a stale panel value
+            build_prs_distributions.build(db, vcf_path, samples, "1000G", 1, True,
+                                          fill_eaf=True)
+            f, _ = _eaf_state(db)
+            self.assertAlmostEqual(f[("PGS_E", 300)], 1.0)   # refreshed, not kept
+            self.assertIsNone(f[("PGS_K", 999)])             # stale value cleared
+            c = sqlite3.connect(db)
+            self.assertEqual(c.execute("SELECT effect_allele_freq FROM prs_models WHERE "
+                                       "score_id='PGS_K' AND pos=100").fetchone()[0], 0.2)
+            c.close()
+
+    def test_only_a_fill_eaf_build_stamps_distributions_current(self):
+        """Percentiles are served only from distributions stamped with the current
+        scoring version: a plain build (imputing NULL frequencies at 0, unlike the genome
+        side) must not stamp; a --fill-eaf build must; and an interrupted fill run must
+        not leave an old stamp behind."""
+        from mcp_server.tools import _prs_distributions_current
+        with tempfile.TemporaryDirectory() as tmp:
+            vcf_path, samples = _eaf_panel(tmp)
+            db = _eaf_db(os.path.join(tmp, "p.db"))
+            build_prs_distributions.build(db, vcf_path, samples, "1000G", 1, True)
+            c = sqlite3.connect(db)
+            self.assertFalse(_prs_distributions_current(c))
+            c.close()
+            build_prs_distributions.build(db, vcf_path, samples, "1000G", 1, True,
+                                          fill_eaf=True)
+            c = sqlite3.connect(db)
+            self.assertTrue(_prs_distributions_current(c))
+            c.close()
+            with mock.patch.object(build_prs_distributions, "_persist_eaf",
+                                   side_effect=RuntimeError("disk full")):
+                with self.assertRaises(RuntimeError):
+                    build_prs_distributions.build(db, vcf_path, samples, "1000G", 1,
+                                                  True, fill_eaf=True)
+            c = sqlite3.connect(db)
+            self.assertFalse(_prs_distributions_current(c))   # stamp dropped up front
+            c.close()
+
+    def test_a_catalog_built_before_prs_meta_existed_is_not_current(self):
+        """The fail-safe that actually fires on a rollout: every deployed prs.db predates
+        the `prs_meta` table, so the gate must read a MISSING table as "not current", not
+        raise. Untested until now, which left the one branch the first deploy takes to
+        chance."""
+        from mcp_server.tools import _prs_distributions_current
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "old.db")
+            c = sqlite3.connect(db)
+            build_prs_models.create_schema(c)
+            c.execute("DROP TABLE prs_meta")         # the pre-prs_meta catalog shape
+            c.commit()
+            self.assertFalse(_prs_distributions_current(c))
+            c.close()
+
+    @unittest.skipUnless(shutil.which("bcftools"), "bcftools required for region reads")
+    def test_fill_eaf_parallel_matches_single_threaded(self):
+        """The worker path (EAFs returned per region, streamed via a temp file, then
+        persisted) must fill exactly what the single-threaded build does."""
+        with tempfile.TemporaryDirectory() as tmp:
+            plain, samples = _eaf_panel(tmp)
+            vcf = plain + ".gz"
+            subprocess.run(["bcftools", "view", "-Oz", "-o", vcf, plain], check=True)
+            subprocess.run(["bcftools", "index", "-t", vcf], check=True)
+            single = _eaf_db(os.path.join(tmp, "single.db"))
+            build_prs_distributions.build(single, vcf, samples, "1000G", 1, True,
+                                          fill_eaf=True)
+            par = _eaf_db(os.path.join(tmp, "par.db"))
+            c = build_prs_distributions.build_parallel(par, vcf, samples, "1000G", 1,
+                                                       True, 2, fill_eaf=True)
+            self.assertEqual(c["eaf_filled"], 1)
+            self.assertEqual(_eaf_state(single), _eaf_state(par))
+            self.assertAlmostEqual(_eaf_state(par)[0][("PGS_E2", 300)], 0.5)
+
+    def test_fill_eaf_requires_population_and_force(self):
+        """Without one population's panel the frequency isn't the agreed (EUR) one, and
+        without --force kept distributions would disagree with the persisted values."""
+        args = ["--prs-db", "x.db", "--panel", "p.vcf", "--samples", "s", "--fill-eaf"]
+        self.assertEqual(build_prs_distributions.main(args + ["--force"]), 2)
+        self.assertEqual(build_prs_distributions.main(args + ["--population", "EUR"]), 2)
+
+    def test_precompute_from_older_scoring_code_is_stale(self):
+        """Raw scores changed with the scoring code, but prs.db didn't: a precompute
+        stamped with the bare catalog sig (pre-versioning) must not be served."""
+        from mcp_server import config
+        with tempfile.TemporaryDirectory() as tmp:
+            prs = os.path.join(tmp, "prs.db"); _build_prs(prs)
+            genome = os.path.join(tmp, "genome.db"); _build_genome(genome)
+            _precompute(genome, prs)
+            g = sqlite3.connect(genome)
+            g.execute("UPDATE prs_precomputed SET catalog_sig=?", (config.catalog_sig(prs),))
+            g.commit(); g.close()
+            prev_g, prev_p = os.environ.get("GENOME_DB"), os.environ.get("PRS_DB")
+            os.environ["GENOME_DB"], os.environ["PRS_DB"] = genome, prs
+            try:
+                with mock.patch("mcp_server.prs_refresh.refresh_prs_precompute",
+                                return_value=False):
+                    e = run(polygenic_scores(score_id="PGS_BETA", min_coverage=0.0))
+                self.assertIsInstance(e, ErrorOut)
+                self.assertIn("build_prs_precomputed", (e.suggestion or ""))
+            finally:
+                for k, v in (("GENOME_DB", prev_g), ("PRS_DB", prev_p)):
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+
+
+class PrsAutoRefreshTests(unittest.TestCase):
+    """After a deploy (scoring version bump) or a prs.db swap every stored precompute is
+    stale; nobody should have to run build_prs_precomputed.py by hand. And on a
+    scale-to-zero Fly machine background work must hold the machine awake, or the proxy
+    stops it mid-job."""
+
+    def _dbs(self, tmp):
+        prs = os.path.join(tmp, "prs.db"); _build_prs(prs)
+        genome = os.path.join(tmp, "genome.db"); _build_genome(genome)
+        return genome, prs
+
+    def test_stale_genome_is_refreshed_in_background(self):
+        from mcp_server import prs_refresh
+        with tempfile.TemporaryDirectory() as tmp:
+            genome, prs = self._dbs(tmp)
+            self.assertFalse(prs_refresh.precompute_fresh(genome, prs))   # never computed
+            self.assertTrue(prs_refresh.refresh_prs_precompute(genome, prs))
+            prs_refresh._refreshing[genome].join(timeout=120)
+            self.assertTrue(prs_refresh.precompute_fresh(genome, prs))
+            self.assertFalse(prs_refresh.refresh_prs_precompute(genome, prs))  # fresh: no-op
+            # a scoring-code change makes it stale again
+            with mock.patch("mcp_server.tools._PRS_SCORING_VERSION", 999):
+                self.assertFalse(prs_refresh.precompute_fresh(genome, prs))
+
+    def test_if_stale_skips_fresh_precompute(self):
+        """The refresh path must not redo ~30 min of work another run (e.g. the upload
+        pipeline's step) just finished — it waits on the lock, then re-checks."""
+        with tempfile.TemporaryDirectory() as tmp:
+            genome, prs = self._dbs(tmp)
+            _precompute(genome, prs)
+            with mock.patch.object(build_prs_precomputed, "_precompute") as redo:
+                rc = build_prs_precomputed.main(["--genome", genome, "--prs", prs,
+                                                 "--if-stale"])
+            self.assertEqual(rc, 0)
+            redo.assert_not_called()
+
+    def test_keep_awake_pings_only_while_work_runs(self):
+        from mcp_server import prs_refresh
+        env = {"GENOSCOPE_KEEPAWAKE_URL": "http://example.invalid/health",
+               "GENOSCOPE_KEEPAWAKE_INTERVAL": "0.05"}
+        with mock.patch.dict(os.environ, env), \
+                mock.patch("urllib.request.urlopen") as ping:
+            with prs_refresh.keep_awake():
+                with prs_refresh.keep_awake():          # re-entrant (job + refresh)
+                    for _ in range(100):
+                        if ping.call_count >= 2:
+                            break
+                        time.sleep(0.02)
+            self.assertGreaterEqual(ping.call_count, 2)
+            for _ in range(100):                        # loop exits after the last block
+                if prs_refresh._awake_thread is None:
+                    break
+                time.sleep(0.02)
+            self.assertIsNone(prs_refresh._awake_thread)
+            ping.assert_called_with("http://example.invalid/health", timeout=10)
+
+    def test_keep_awake_is_a_no_op_off_fly(self):
+        from mcp_server import prs_refresh
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("FLY_APP_NAME", "GENOSCOPE_KEEPAWAKE_URL")}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch("urllib.request.urlopen") as ping:
+            with prs_refresh.keep_awake():
+                pass
+        ping.assert_not_called()
+        self.assertIsNone(prs_refresh._awake_thread)
+
+
+def _emitted_prs_caveats():
+    """The caveat tokens `_polygenic_scores` can attach to a RiskFactor, read out of the
+    SOURCE rather than typed here: every string literal appended to a `caveats` list in
+    that function. Returns (tokens, appends, literal_appends): the two counts let the
+    caller check the scan actually read every append, so an append of a COMPUTED token
+    cannot slip through unseen. No count and no token is written out here — a hand-typed
+    list is exactly the thing that goes stale when someone adds a caveat."""
+    import ast
+    import inspect
+
+    from mcp_server import tools
+    src = inspect.getsource(tools)
+    fn = next(n for n in ast.walk(ast.parse(src))
+              if isinstance(n, ast.FunctionDef) and n.name == "_polygenic_scores")
+    tokens, appends, literal_appends = set(), 0, 0
+    for node in ast.walk(fn):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "append"):
+            continue
+        target = node.func.value          # `caveats` or `f.caveats`
+        if (target.id if isinstance(target, ast.Name)
+                else getattr(target, "attr", None)) != "caveats":
+            continue
+        appends += 1
+        literals = {a.value for a in node.args
+                    if isinstance(a, ast.Constant) and isinstance(a.value, str)}
+        literal_appends += bool(literals)
+        tokens |= literals
+    return tokens, appends, literal_appends
+
+
+class PrsCaveatRegistrationTests(unittest.TestCase):
+    """`_grade_prs` grades an unclassified caveat D and `_prs_basis` calls it
+    "unrecognised ... fail closed". That net is for a token from data or from code nobody
+    has classified — a token our own code writes is known by definition, so reaching the
+    net with one of ours is a registration bug, and the message is then false about a
+    string this repo wrote. These tests make adding a caveat without a grade decision a
+    test failure instead of a silent D."""
+
+    def test_every_emitted_caveat_is_registered(self):
+        from mcp_server.tools import _PRS_CAVEAT_CAP
+        tokens, appends, literal_appends = _emitted_prs_caveats()
+        self.assertTrue(tokens, "the scan found no caveats.append() at all — it has "
+                                "stopped reading the function it is meant to audit")
+        self.assertEqual(literal_appends, appends,
+                         "a caveat is appended as a computed value, so this scan cannot "
+                         "see its token; register it by hand and relax this check")
+        self.assertEqual(tokens, set(_PRS_CAVEAT_CAP),
+                         "_PRS_CAVEAT_CAP must hold exactly the tokens "
+                         "_polygenic_scores emits: decide a grade cap for a new one, or "
+                         "drop the stale entry")
+
+    def test_caps_are_from_the_grade_vocabulary(self):
+        """A cap is "C", "D" or None (no cap, B reachable). "A" is unreachable for a PGS
+        score and "B" would be written as None, so either would be a typo."""
+        from mcp_server.tools import _PRS_CAVEAT_CAP
+        self.assertTrue(set(_PRS_CAVEAT_CAP.values()) <= {"C", "D", None},
+                        _PRS_CAVEAT_CAP)
+
+    def test_grade_table_for_the_registered_tokens(self):
+        """Why each cap: the two artifact flags say this genome's READING of the score is
+        unreliable, the same kind of statement `low_coverage` makes, so they cap at C like
+        it (and so they are reachable at min_evidence='C' instead of only 'D'). The two
+        percentile-absent tokens stay D: the grade is also the collapse key, and at B a
+        score with no percentile would outrank an interpretable one."""
+        from mcp_server.tools import _grade_prs as g
+        self.assertEqual(g(["homref_sensitive"], None), "C")
+        self.assertEqual(g(["platform_sensitive"], None), "C")
+        self.assertEqual(g(["platform_sensitive", "palindromic"], None), "C")
+        self.assertEqual(g(["no_reference_distribution"], None), "D")
+        self.assertEqual(g(["reference_distribution_outdated"], None), "D")
+        # an unclassified token still wins over any cap
+        self.assertEqual(g(["platform_sensitive", "not_in_the_table"], None), "D")
+        self.assertEqual(g([], None), "B")              # unchanged baseline
+
+    def test_basis_no_longer_calls_our_own_token_unrecognised(self):
+        """The bug this registration fixes: `platform_sensitive` is the only new token
+        that can reach an insight (percentile present, not dropped like
+        `homref_sensitive`), and its basis claimed the server did not recognise a string
+        the server itself had written."""
+        from mcp_server.tools import _prs_basis
+        s = _prs_basis(0.97, ["platform_sensitive"], None)
+        self.assertNotIn("unrecognised", s)
+        self.assertEqual(s, "published PGS Catalog score; coverage 0.97; "
+                            "no validation metric stored")
+        self.assertIn("unrecognised caveat 'from_the_data'",
+                      _prs_basis(0.97, ["from_the_data"], None))   # the net still works
+
+
+class PrsPrecomputeSignatureTests(unittest.TestCase):
+    """One signature, every reader. `build_prs_precomputed` stamps
+    `_prs_precompute_sig` (catalog + scoring version) and BOTH readers — the
+    `polygenic_scores` query and `genome_summary`/`infer_ancestry`'s `next` hint via
+    `_has_precomputed_prs` — must ask with the same string. They once did not: the hint
+    compared against a bare `config.catalog_sig`, a comparison that can never be true
+    against a stamped row, so the hint vanished on every genome and no test noticed."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        cls.genome = os.path.join(cls.tmp, "genome.db")
+        cls.prs = os.path.join(cls.tmp, "prs.db")
+        _build_genome(cls.genome)
+        _build_prs(cls.prs)
+        _precompute(cls.genome, cls.prs)
+        cls._prev = {k: os.environ.get(k) for k in ("GENOME_DB", "PRS_DB")}
+        os.environ["GENOME_DB"], os.environ["PRS_DB"] = cls.genome, cls.prs
+
+    @classmethod
+    def tearDownClass(cls):
+        for k, v in cls._prev.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def stored_sigs(self):
+        with closing(sqlite3.connect(self.genome)) as c:
+            return {r[0] for r in c.execute(
+                "SELECT DISTINCT catalog_sig FROM prs_precomputed")}
+
+    def test_the_writer_stamps_the_shared_signature(self):
+        from mcp_server.tools import _prs_precompute_sig
+        self.assertEqual(self.stored_sigs(), {_prs_precompute_sig(self.prs)})
+
+    def test_a_bare_catalog_sig_never_matches_a_stamped_row(self):
+        """Why the drift was invisible: the two formats differ only by a suffix, so a
+        reader using the wrong one gets zero rows instead of an error."""
+        from mcp_server import config
+        bare = config.catalog_sig(self.prs)
+        self.assertNotIn(bare, self.stored_sigs())
+        self.assertTrue(next(iter(self.stored_sigs())).startswith(bare + ":v"))
+
+    def test_both_readers_see_this_genome_as_precomputed(self):
+        """The exact assertion that was false: a genome `polygenic_scores` can serve must
+        also be `precomputed` to the `next`-hint reader."""
+        from mcp_server.tools import _has_precomputed_prs
+        self.assertIsInstance(run(polygenic_scores(score_id="PGS_BETA",
+                                                   min_coverage=0.0)), PrsOut)
+        self.assertTrue(_has_precomputed_prs())
+
+    def test_both_readers_go_stale_together_on_a_version_bump(self):
+        """The anti-drift guarantee: one helper feeds both readers, so a scoring-version
+        change invalidates them in lock step. If a reader built its own signature, this
+        is where the two would disagree."""
+        from mcp_server import tools
+        from mcp_server.tools import _has_precomputed_prs
+        with mock.patch.object(tools, "_PRS_SCORING_VERSION", 9999), \
+                mock.patch("mcp_server.prs_refresh.refresh_prs_precompute",
+                           return_value=False):
+            self.assertFalse(_has_precomputed_prs())
+            self.assertIsInstance(run(polygenic_scores(score_id="PGS_BETA",
+                                                       min_coverage=0.0)), ErrorOut)
+        self.assertTrue(_has_precomputed_prs())        # restored with the version
+
+
+class PrsResponseBudgetTests(unittest.TestCase):
+    """`PrsOut` is a `Capped` model, so `_cap_response` must keep even the widest possible
+    response inside `config.max_response_chars()`. Pinned here because the two caveat
+    tokens this spec adds (`platform_sensitive`, `reference_distribution_outdated`, the
+    longest names in the set) widen every factor, and `validation` widens it further: a
+    single factor that no longer fits would turn a normal query into a
+    `response_too_large` hard error instead of a shed page."""
+
+    @staticmethod
+    def _widest_factor(i):
+        from mcp_server.schemas import PrsHeadline, PrsValidation, RiskFactor
+        anc = ["AFR", "AMR", "EAS", "EUR", "SAS", "not reported"]
+        return RiskFactor(
+            score_id=f"PGS{i:06d}", trait_reported="x" * 200,
+            trait_efo=",".join(f"EFO_{j:07d}" for j in range(8)),
+            topics=[f"topic {j}" for j in range(12)], weight_type="OR",
+            raw_score=-1.234567, variants_used=1234567, variants_mapped=1234567,
+            variants_total=1234567, coverage=0.9123, percentile=99.9,
+            reference_population="EUR", ancestry_flag="reference_population_mismatch",
+            # every token the tool can emit, longest first
+            caveats=["reference_distribution_outdated", "not_evaluated_in_population",
+                     "no_reference_distribution", "no_published_evaluation",
+                     "platform_sensitive", "homref_sensitive", "low_coverage",
+                     "palindromic"],
+            validation=PrsValidation(
+                evaluations=99, external_evaluations=98, ancestries=anc,
+                matches_population=False,
+                headline=PrsHeadline(metric="AUROC (covariate-adjusted)", estimate=0.812,
+                                     ci_lower=0.801, ci_upper=0.823, n=123456,
+                                     ancestry="European", external=True, pmid="12345678"),
+                note=f"evaluated only in {', '.join(anc)} samples; none in EUR"),
+            other_scores_for_trait=42)
+
+    def test_widest_response_stays_inside_the_cap(self):
+        from mcp_server import config
+        from mcp_server.tools import _cap_response
+        budget = config.max_response_chars()
+        self.assertEqual(budget, 100000)
+        out = PrsOut(total_matches=100,
+                     factors=[self._widest_factor(i) for i in range(100)],
+                     next=["infer_ancestry()", "discover(lens='polygenic_extremes')"],
+                     notes=["results collapsed to one score per trait (the best-graded, "
+                            "then highest coverage); call without best_per_trait for "
+                            "every score of a trait (see other_scores_for_trait)"])
+        capped = _cap_response(out, {"offset": 0})
+        self.assertIsInstance(capped, PrsOut)      # never a response_too_large error
+        self.assertLessEqual(len(capped.model_dump_json()), budget)
+        self.assertTrue(capped.truncated)          # shed, not hard-errored
+        self.assertGreater(len(capped.factors), 0)
+
+    def test_one_widest_factor_fits_whole(self):
+        """The limit case `cap()` cannot shed its way out of: a page of one."""
+        from mcp_server import config
+        from mcp_server.tools import _cap_response
+        out = PrsOut(total_matches=1, factors=[self._widest_factor(0)])
+        capped = _cap_response(out, {"offset": 0})
+        self.assertIsInstance(capped, PrsOut)
+        self.assertFalse(capped.truncated)
+        self.assertLessEqual(len(capped.model_dump_json()),
+                             config.max_response_chars())
 
 
 if __name__ == "__main__":

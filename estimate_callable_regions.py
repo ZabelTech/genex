@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Estimate a genome's `callable_regions` track from its own VCF, when no real
+coverage track (mosdepth/GATK/gVCF, see build_callable_regions.py) was uploaded.
+
+A variants-only VCF has no reference blocks, so it can't say which stretches between
+calls were sequenced. But a DeepVariant VCF reports read depth (FORMAT/DP) at every
+candidate site — PASS variants and RefCall/LowQual sites alike, roughly one every few
+hundred bp on a 30x genome. If two neighbouring candidate sites are both well covered
+and close together, the stretch between them was almost certainly read too. So:
+
+  * the stretch between consecutive DP-carrying records on a chromosome, at most
+    --max-gap bp apart, is `callable` if both ends have DP >= --callable-min-dp,
+    `low_coverage` if both have DP >= --low-min-dp, else `no_coverage`;
+  * a gap wider than --max-gap is left untracked (no row), which PRS scoring treats
+    as no-data (mean-imputed) rather than asserting hom-ref.
+
+Leaving a gap untracked is NOT free: where the gaps fall depends on the genome's own
+variants, so stretches without candidate sites are mostly covered hom-ref deserts.
+Mean-imputing them drops real hom-ref signal and shrinks scores toward the panel mean
+(on a 30x DeepVariant WGS, max-gap 1000 left >half the genome untracked; from ~20kb
+the callable total plateaus at ~2.7Gb, i.e. only genuine gaps remain). Hence the
+20kb default. Run on the RAW upload (before PASS filtering) so RefCall sites
+contribute their depth.
+
+  estimate_callable_regions.py input.vcf.gz --genome result.sqlite
+
+Writes the estimated BED next to the genome (callable.estimated.bed) and ingests it
+via build_callable_regions.build. Exit 2 (skipped) when the VCF carries no
+FORMAT/DP. Stdlib only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import os
+import sys
+
+import build_callable_regions as bcr
+
+
+def _open(path: str):
+    with open(path, "rb") as probe:
+        is_gz = probe.read(2) == b"\x1f\x8b"
+    return gzip.open(path, "rt") if is_gz else open(path)
+
+
+def _sites(vcf_path: str):
+    """Yield (chrom, pos, dp) for every record with a numeric FORMAT/DP (first
+    sample), in file order. Raises LookupError if the header defines no FORMAT/DP."""
+    has_dp = False
+    with _open(vcf_path) as fh:
+        for line in fh:
+            if line.startswith("#"):
+                if line.startswith("##FORMAT=<ID=DP,"):
+                    has_dp = True
+                elif line.startswith("#CHROM") and not has_dp:
+                    raise LookupError("VCF header defines no FORMAT/DP")
+                continue
+            parts = line.rstrip("\n").split("\t", 10)
+            if len(parts) < 10:
+                continue
+            keys = parts[8].split(":")
+            if "DP" not in keys:
+                continue
+            vals = parts[9].split(":")
+            i = keys.index("DP")
+            if i >= len(vals) or not vals[i].isdigit():
+                continue
+            yield parts[0], int(parts[1]), int(vals[i])
+
+
+def estimate(vcf_path: str, max_gap: int = 20000, callable_min: float = 10.0,
+             low_min: float = 1.0):
+    """Yield merged BED rows (chrom, start0, end, status, mean_dp). Each segment
+    between consecutive sites a, b (<= max_gap apart) covers 1-based a..b-1, i.e.
+    BED [a-1, b-1); a run is closed through its last site. Adjacent segments of the
+    same status merge; mean_dp is the length-weighted mean of endpoint depths."""
+    run = None  # [chrom, start0, end, status, dp_len_sum]
+
+    def flush():
+        if run is not None and run[2] > run[1]:
+            yield (run[0], run[1], run[2], run[3], round(run[4] / (run[2] - run[1]), 1))
+
+    prev = None
+    for chrom, pos, dp in _sites(vcf_path):
+        if prev is not None and prev[0] == chrom and 0 <= pos - prev[1] <= max_gap:
+            if pos == prev[1]:
+                prev = (chrom, pos, min(dp, prev[2]))
+                continue
+            st = bcr.classify(min(dp, prev[2]), callable_min, low_min)
+            seg_len = pos - prev[1]
+            seg_dp = (dp + prev[2]) / 2 * seg_len
+            if run is not None and run[0] == chrom and run[3] == st and run[2] == prev[1] - 1:
+                run[2] = pos - 1
+                run[4] += seg_dp
+            else:
+                yield from flush()
+                run = [chrom, prev[1] - 1, pos - 1, st, seg_dp]
+        else:
+            # Gap too wide (or new chromosome): close the open run through its last site.
+            if run is not None and prev is not None and run[2] == prev[1] - 1:
+                run[2] += 1
+                run[4] += prev[2]
+            yield from flush()
+            run = None
+        prev = (chrom, pos, dp)
+    if run is not None and prev is not None and run[2] == prev[1] - 1:
+        run[2] += 1
+        run[4] += prev[2]
+    yield from flush()
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Estimate callable_regions from a VCF's "
+                                 "per-site depth and ingest it.")
+    ap.add_argument("vcf", help="the raw uploaded VCF (plain or gzipped)")
+    ap.add_argument("--genome", required=True, help="the run's result.sqlite")
+    ap.add_argument("--max-gap", type=int, default=20000,
+                    help="widest gap (bp) between sites still assumed read (default 20000)")
+    ap.add_argument("--callable-min-dp", type=float, default=10.0)
+    ap.add_argument("--low-min-dp", type=float, default=1.0)
+    args = ap.parse_args(argv)
+    for p in (args.vcf, args.genome):
+        if not os.path.exists(p):
+            print(f"ERROR: not found: {p}", file=sys.stderr)
+            return 1
+    bed = os.path.join(os.path.dirname(os.path.abspath(args.genome)),
+                       "callable.estimated.bed")
+    try:
+        with open(bed, "w") as out:
+            for row in estimate(args.vcf, args.max_gap, args.callable_min_dp,
+                                args.low_min_dp):
+                out.write("\t".join(map(str, row)) + "\n")
+    except LookupError as e:
+        print(f"skipped: {e} -> cannot estimate coverage", file=sys.stderr)
+        os.remove(bed)
+        return 2
+    n = bcr.build(bed, args.genome, args.callable_min_dp, args.low_min_dp)
+    print(f"Done: {n:,} estimated callable_regions rows -> {args.genome}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

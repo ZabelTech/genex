@@ -39,11 +39,28 @@ DBSNP = "ref/dbsnp_GRCh37_chr.vcf.gz"
 SNPEDIA = "data/snpedia.db"
 
 
+MAX_SYMBOLS = 4
+
+
 def gene_symbol(geneinfo_value: str) -> str | None:
-    """First gene symbol from a GENEINFO field value (`SYMBOL:ID|…`), or None."""
+    """EVERY gene symbol from a GENEINFO field value (`SYMBOL:ID|…`), joined with `/` in
+    file order, duplicates removed, at most `MAX_SYMBOLS`; or None.
+
+    Keeping only the first symbol (the behaviour before claim-evidence D30) hid a serious
+    gene listed second: dbSNP writes `LOC100996442:100996442|BRCA1:672` for variants in an
+    overlapping locus, so `discover`'s `sensitivity` gene rule — which is what holds a
+    BRCA1 finding out of the default deck — never saw the symbol that matters. Downstream
+    readers split this on non-alphanumerics (`tools._gene_tokens`), so a composite value
+    is matched symbol by symbol and the same convention as the curated panel's
+    `HERC2/OCA2` is used for display."""
     if not geneinfo_value or geneinfo_value == ".":
         return None
-    return geneinfo_value.split("|")[0].split(":")[0] or None
+    syms = []
+    for part in geneinfo_value.split("|"):
+        sym = part.split(":")[0].strip()
+        if sym and sym not in syms:
+            syms.append(sym)
+    return "/".join(syms[:MAX_SYMBOLS]) or None
 
 
 def main(argv: list[str] | None = None) -> int:

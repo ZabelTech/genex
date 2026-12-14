@@ -117,17 +117,22 @@ class RefreshWiringTests(unittest.TestCase):
             self.assertEqual(p.as_access_ttl(), 1800)
             self.assertEqual(p.as_refresh_ttl(), 86_400)
 
-    def test_refresh_defaults_off_and_access_ttl_footgun_guard(self):
-        # When refresh is ON, the access TTL must NOT inherit a long as_token_ttl (it falls
-        # to 3600); when OFF it does. This is the guard that keeps access tokens short.
+    def test_refresh_defaults_off_and_access_ttl_is_a_year(self):
+        # The access TTL used to fall to 3600 whenever refresh was on, so a token could
+        # never inherit a long as_token_ttl. The owner reversed that (2026-12-13): the
+        # default is one year, refresh on or off, and as_token_ttl is no longer inherited.
+        # Refresh's own defaults are unchanged and still asserted here.
         with env(GENOSCOPE_AS_REFRESH_ENABLED=None, GENOSCOPE_AS_ACCESS_TTL=None,
                  GENOSCOPE_AS_REFRESH_TTL=None, GENOSCOPE_AS_TOKEN_TTL="604800"):
             self.assertFalse(config.as_refresh_enabled())
             self.assertEqual(config.as_refresh_ttl(), 2_592_000)
-            self.assertEqual(config.as_access_ttl(), 604_800)   # refresh off → inherits
+            self.assertEqual(config.as_access_ttl(), 31_536_000)
         with env(GENOSCOPE_AS_REFRESH_ENABLED="1", GENOSCOPE_AS_ACCESS_TTL=None,
                  GENOSCOPE_AS_TOKEN_TTL="604800"):
-            self.assertEqual(config.as_access_ttl(), 3600)       # refresh on → short, guarded
+            self.assertEqual(config.as_access_ttl(), 31_536_000)
+        # An explicit value still wins, which is the way back to a short token.
+        with env(GENOSCOPE_AS_REFRESH_ENABLED="1", GENOSCOPE_AS_ACCESS_TTL="3600"):
+            self.assertEqual(config.as_access_ttl(), 3600)
 
     def test_advertised_grant_types_include_refresh_when_enabled(self):
         # The AS metadata must advertise refresh_token once enabled, or clients won't try to

@@ -126,6 +126,16 @@ are a biased subset; the full-corpus counts above supersede that estimate.)
    - **Retraction is a default hard filter:** `WHERE retracted = 0` in literature and
      pmid-finding retrieval, with the excluded count surfaced (never silently
      dropped — CLAUDE.md Rule 11), and an opt-in to include for citation-chasing.
+     - **Superseded 2026-12-14 by owner decision: `include_retracted` defaults to
+       `True`.** Retracted papers are returned rather than filtered, on the same
+       reasoning as the quality floors (the person judges the evidence themselves).
+       The filter remains available as `include_retracted=False`, and the excluded
+       count is still surfaced when it is used. Because `retracted_excluded` goes to 0
+       exactly when they are included, the label had to move onto the record itself:
+       `Article.retracted` and the type='pmid' `Finding.retracted` are now populated
+       (null when the column is absent, which means "cannot say", never "clean"). This
+       is what keeps Rule 11 satisfied — without it a withdrawn paper would be served
+       with a title, an abstract and an `evidence_tier` and nothing to mark it.
 
 ## Relationship to other specs
 

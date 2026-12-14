@@ -409,6 +409,83 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(rows[0], ("5", 1000, 2000, "callable", 40.0))
         self.assertEqual(rows[1][3], "no_coverage")
 
+    def test_estimate_callable_regions_from_vcf_depth(self):
+        # The estimate asserts "sequenced" (-> hom-ref at uncalled PRS sites) between
+        # well-covered candidate sites up to --max-gap apart. A multi-kb stretch without
+        # candidate sites is normally a covered hom-ref desert: leaving it untracked
+        # mean-imputes real hom-ref genotypes and shrinks scores toward the panel mean
+        # (seen on a real 30x WGS), so the default must bridge it. Only a gap wider
+        # than --max-gap stays untracked, as does any stretch with a low-depth end.
+        import estimate_callable_regions as ecr
+        from mcp_server.tools import _build_callable_lookup
+        vcf = os.path.join(self.tmp, "est.vcf")
+        hdr = ("##fileformat=VCFv4.2\n##FORMAT=<ID=DP,Number=1,Type=Integer,"
+               "Description=\"Read depth\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\t"
+               "FILTER\tINFO\tFORMAT\tS\n")
+        rec = "chr7\t{}\t.\tA\tG\t50\t{}\t.\tGT:DP\t{}:{}\n"
+        with open(vcf, "w") as fh:
+            fh.write(hdr
+                     + rec.format(100, "PASS", "0/1", 30)
+                     + rec.format(600, "RefCall", "0/0", 25)    # 500bp: callable
+                     + rec.format(900, "PASS", "0/1", 4)        # low depth end
+                     + rec.format(1200, "PASS", "0/1", 30)
+                     + rec.format(9400, "PASS", "1/1", 30)      # 8.2kb hom-ref desert
+                     + rec.format(40000, "PASS", "0/1", 30)     # 30.6kb gap: untracked
+                     + rec.format(40300, "PASS", "0/1", 30))
+        db = os.path.join(self.tmp, "est.db")
+        sqlite3.connect(db).close()
+        self.assertEqual(ecr.main([vcf, "--genome", db]), 0)
+        con = sqlite3.connect(db)
+        rows = con.execute("SELECT chrom,start,end,status FROM callable_regions "
+                           "ORDER BY start").fetchall()
+        ca = _build_callable_lookup(con)
+        con.close()
+        self.assertEqual(rows, [("chr7", 100, 599, "callable"),
+                                ("chr7", 600, 1199, "low_coverage"),
+                                ("chr7", 1200, 9400, "callable"),
+                                ("chr7", 40000, 40300, "callable")])
+        self.assertTrue(ca("7", 350))        # between two DP>=10 sites 500bp apart
+        self.assertFalse(ca("7", 750))       # one end only DP 4 -> not asserted
+        self.assertTrue(ca("7", 5000))       # hom-ref desert between covered sites
+        self.assertFalse(ca("7", 20000))     # inside the >max-gap stretch -> untracked
+        self.assertTrue(ca("7", 9400))       # a run includes its last site
+        self.assertTrue(ca("7", 40300))
+
+    def test_estimate_callable_regions_skips_without_depth(self):
+        # No FORMAT/DP (e.g. a genotyping-array export) -> exit 2, the pipeline's
+        # "skipped", and no track is written (scoring keeps the hom-ref default).
+        import estimate_callable_regions as ecr
+        vcf = os.path.join(self.tmp, "nodp.vcf")
+        with open(vcf, "w") as fh:
+            fh.write("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\t"
+                     "FILTER\tINFO\tFORMAT\tS\nchr1\t5\t.\tA\tG\t50\tPASS\t.\tGT\t0/1\n")
+        db = os.path.join(self.tmp, "nodp.db")
+        sqlite3.connect(db).close()
+        self.assertEqual(ecr.main([vcf, "--genome", db]), 2)
+        con = sqlite3.connect(db)
+        self.assertEqual(con.execute("SELECT count(*) FROM sqlite_master WHERE "
+                                     "name='callable_regions'").fetchone()[0], 0)
+        con.close()
+
+    def test_build_callable_regions_mosdepth_quantized_gz(self):
+        # mosdepth --quantize output (gzipped, 4 cols with a status label instead of a
+        # depth) is what the upload form asks for; it must ingest as-is, not fail on
+        # float("callable").
+        import gzip
+        import build_callable_regions as bc
+        bed = os.path.join(self.tmp, "out.quantized.bed.gz")
+        with gzip.open(bed, "wt") as fh:
+            fh.write("5\t0\t999\tno_coverage\n5\t999\t2000\tcallable\n"
+                     "5\t2000\t2100\tlow_coverage\n")
+        db = os.path.join(self.tmp, "covq.db")
+        self.assertEqual(bc.build(bed, db), 3)
+        con = sqlite3.connect(db)
+        rows = con.execute("SELECT chrom,start,end,status,mean_dp FROM "
+                           "callable_regions ORDER BY start").fetchall()
+        con.close()
+        self.assertEqual(rows[1], ("5", 1000, 2000, "callable", None))
+        self.assertEqual([r[3] for r in rows], ["no_coverage", "callable", "low_coverage"])
+
     # ── build-aware lookups + liftover (mcp.spec.md §8) ──
     def test_build_default_grch37_unchanged(self):
         # Default build is the genome's GRCh37: no liftover, provenance echoes it.
@@ -567,7 +644,16 @@ class ToolTests(unittest.TestCase):
 
     def test_gene_symbol_parser(self):
         import build_gene_lookup as b
-        self.assertEqual(b.gene_symbol("TAB2:23118|FOO:9"), "TAB2")
+        # claim-evidence D30: EVERY symbol is kept, joined with `/`. Keeping only the
+        # first hid a serious gene listed second (dbSNP writes
+        # `LOC100996442:100996442|BRCA1:672`), so `discover`'s sensitivity gene rule
+        # never saw the symbol that decides how heavily a finding is labelled.
+        self.assertEqual(b.gene_symbol("TAB2:23118|FOO:9"), "TAB2/FOO")
+        self.assertEqual(b.gene_symbol("LOC100996442:100996442|BRCA1:672"),
+                         "LOC100996442/BRCA1")
+        self.assertEqual(b.gene_symbol("DUP:1|DUP:2"), "DUP")      # de-duplicated
+        self.assertEqual(b.gene_symbol("|".join(f"G{i}:{i}" for i in range(9))),
+                         "G0/G1/G2/G3")                            # capped at four
         self.assertIsNone(b.gene_symbol("."))
         self.assertIsNone(b.gene_symbol(""))
 
@@ -592,8 +678,11 @@ class ToolTests(unittest.TestCase):
 
     def test_findings_keyword_emits_snpedia_and_pmid(self):
         # 'oxytocin' is in rs53576's wikitext (snpedia finding) AND in the title of a
-        # paper SNPedia cites for it (pmid finding) — both are returned.
-        f = run(query_findings(keyword="oxytocin"))
+        # paper SNPedia cites for it (pmid finding) — both are returned. The retracted
+        # paper is filtered out explicitly: it matches this keyword too, and since
+        # 2026-12-14 the default keeps it, which would make this a three-finding query
+        # about something other than the two kinds it is named for.
+        f = run(query_findings(keyword="oxytocin", include_retracted=False))
         self.assertEqual(f.total_matches, 2)
         by_type = {x.type: x for x in f.findings}
         self.assertEqual(by_type["snpedia"].id, "rs53576")
@@ -628,11 +717,23 @@ class ToolTests(unittest.TestCase):
 
     def test_findings_pmid_excludes_retracted_by_default(self):
         # 'retractme' is in a retracted cited paper's abstract (pmid 200), and in no
-        # genotype summary/wikitext -> the only candidate finding is that pmid. The
-        # default filter drops it and surfaces the count (Rule 11 / spec §3), so the
-        # result is empty but the exclusion is visible.
-        f = run(query_findings(keyword="retractme"))
+        # genotype summary/wikitext -> the only candidate finding is that pmid. Asking
+        # for the filter drops it and surfaces the count (Rule 11 / spec §3), so the
+        # result is empty but the exclusion is visible. Passed explicitly: the default
+        # became include_retracted=True on 2026-12-14.
+        f = run(query_findings(keyword="retractme", include_retracted=False))
         self.assertEqual((f.total_matches, f.retracted_excluded), (0, 1))
+
+    def test_findings_pmid_returns_retracted_by_default_and_flags_it(self):
+        """Owner decision 2026-12-14: retracted papers are returned rather than dropped.
+        The flag is the whole safety of that: `retracted_excluded` goes to 0 exactly when
+        they are included, so without `retracted` on the finding itself a retracted paper
+        would arrive with a title, an abstract and an `evidence_tier` saying how strong
+        the evidence is, and nothing saying it had been withdrawn."""
+        f = run(query_findings(keyword="retractme"))
+        self.assertEqual((f.total_matches, f.retracted_excluded), (1, 0))
+        self.assertEqual(f.findings[0].id, "200")
+        self.assertIs(f.findings[0].retracted, True)
 
     def test_findings_pmid_include_retracted_opt_in(self):
         # The opt-in returns the retracted pmid finding with its tier, count back to 0.
@@ -656,8 +757,10 @@ class ToolTests(unittest.TestCase):
     # ── search_literature (local PubMed) ──
     def test_literature(self):
         # 'oxytocin' matches 123 (full text cached) and 20724662 (not cached); the
-        # full-text restriction keeps only 123.
-        r = run(search_literature(query="oxytocin"))
+        # full-text restriction keeps only 123. Retracted papers are filtered out
+        # explicitly: the retracted one is cached and matches, and the default has kept
+        # it since 2026-12-14 -- this test is about the full-text restriction.
+        r = run(search_literature(query="oxytocin", include_retracted=False))
         self.assertIsInstance(r, LiteratureOut)
         self.assertEqual(r.total_matches, 1)
         a = r.articles[0]
@@ -730,11 +833,30 @@ class ToolTests(unittest.TestCase):
 
     def test_literature_excludes_retracted_by_default(self):
         # 'retractme' matches only pmid 200 (a retracted, full-text-cached paper).
-        # Default: excluded from results, surfaced as retracted_excluded (NOT a
-        # silent drop — Rule 11 / spec §3).
-        r = run(search_literature(query="retractme"))
+        # With the filter asked for: excluded from results, surfaced as
+        # retracted_excluded (NOT a silent drop — Rule 11 / spec §3). Passed explicitly
+        # since the default became include_retracted=True on 2026-12-14.
+        r = run(search_literature(query="retractme", include_retracted=False))
         self.assertEqual((r.total_matches, r.returned), (0, 0))
         self.assertEqual(r.retracted_excluded, 1)
+
+    def test_literature_returns_retracted_by_default_and_flags_it(self):
+        """The counterpart of the filtered case: the paper comes back, nothing is counted
+        as excluded, and `retracted` is true on the article so a reader can tell. See
+        test_findings_pmid_returns_retracted_by_default_and_flags_it for why the flag
+        carries the whole weight here."""
+        r = run(search_literature(query="retractme"))
+        self.assertEqual((r.total_matches, r.returned), (1, 1))
+        self.assertEqual(r.retracted_excluded, 0)
+        self.assertEqual(r.articles[0].pmid, "200")
+        self.assertIs(r.articles[0].retracted, True)
+
+    def test_a_paper_that_was_not_retracted_is_flagged_false_not_null(self):
+        """The flag must distinguish "known not retracted" from "the corpus cannot say":
+        a null would otherwise be read as a clean paper. This fixture has the column, so
+        an ordinary paper is False."""
+        r = run(search_literature(query="receptor"))
+        self.assertIs(r.articles[0].retracted, False)
 
     def test_literature_include_retracted_opt_in(self):
         # The escape hatch returns the retracted paper and zeroes the excluded count.

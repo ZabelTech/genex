@@ -6,7 +6,8 @@ python-multipart>=0.0.7
 # genoscope-mcp, mounted into the webapp (mcp_server/). The fastapi==0.115.* pin
 # above transitively holds starlette <0.47, so installing mcp here will NOT
 # upgrade starlette out from under FastAPI (a bare `pip install mcp` would).
-mcp==1.27.*
+# Upper bound <2: 2.x removes mcp.server.fastmcp (renamed MCPServer); a bare `pip install mcp` now resolves to 2.x.
+mcp>=1.30,<2
 
 # Shared OAuth 2.1 auth (public-mcp-auth.spec.md / self-hosted-oauth-as.spec.md): the
 # resource-server gate + self-hosted authorization server now live in the standalone,

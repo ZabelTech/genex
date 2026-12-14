@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""Precompute the whole-genome variant statistics behind the `genome_summary` tool for ONE
+genome, so the tool reads them with a keyed lookup instead of a ~12 s scan of every
+variant row (summary-hooks spec 1.7). Stores one JSON value in the genome's `meta` table
+under `genome_summary_stats`, stamped with STATS_VERSION and the row count so a later
+change to the statistics (or a rewritten genome) invalidates it; the tool then falls back
+to the same live computation (`mcp_server.tools._variant_stats`, single implementation).
+
+Exit codes follow build_prs_precomputed.py (webapp.py `_safe_step`): 0 written,
+1 genome not found, 2 nothing to do (no `variants` table).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sqlite3
+import sys
+import time
+from contextlib import closing
+
+from mcp_server import config
+from mcp_server.tools import _has_table, _variant_stats
+
+KEY = "genome_summary_stats"
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--genome", help="genome DB (default: config genome)")
+    args = ap.parse_args(argv)
+
+    path = args.genome or config.genome_db_path()
+    if not path or not os.path.exists(path):
+        print(f"genome DB not found: {path!r}", file=sys.stderr)
+        return 1
+    t0 = time.time()
+    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as gn:
+        gn.row_factory = sqlite3.Row
+        if not _has_table(gn, "variants"):
+            print(f"no variants table in {path!r} — nothing to summarise")
+            return 2
+        stats = _variant_stats(gn)
+    with closing(sqlite3.connect(path)) as out:
+        with out:  # one short write transaction
+            out.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+            out.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                        (KEY, json.dumps(stats)))
+    print(f"wrote {KEY} ({stats['row_count']:,} rows, {len(stats['chroms'])} contigs) "
+          f"-> {path} in {time.time() - t0:.1f}s")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

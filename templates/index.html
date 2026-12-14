@@ -80,6 +80,10 @@ compressed max.</p>
   <div id="stepper"></div>
   <div id="total-elapsed"></div>
   <p id="message"></p>
+  <div class="banner ok" id="ready" hidden>
+    <strong>Your genome is ready.</strong>
+    <a href="/connect">Connect an AI assistant &rarr;</a>
+  </div>
   <div class="downloads" id="downloads"></div>
   <p class="muted log-label">Pipeline log</p>
   <pre id="log">(waiting for log…)</pre>
@@ -94,6 +98,7 @@ const stepperEl = document.getElementById('stepper');
 const totalElapsedEl = document.getElementById('total-elapsed');
 const messageEl = document.getElementById('message');
 const downloadsEl = document.getElementById('downloads');
+const readyEl = document.getElementById('ready');
 const logEl = document.getElementById('log');
 
 let pollTimer = null;   // fetches /status
@@ -219,6 +224,10 @@ function render() {
   if (running && (current.phases || []).length > 0) msg = '';
   messageEl.textContent = msg;
   messageEl.className = current.state === 'error' ? 'error' : '';
+  // The connect link is the point of the whole pipeline, so it appears the moment the
+  // job lands. render() also covers the reset on a new upload, since the state leaves
+  // 'done' before the next render.
+  readyEl.hidden = current.state !== 'done';
   renderDownloads(current.job_id, current.downloads);
 }
 
@@ -322,6 +331,7 @@ document.getElementById('clean-btn').addEventListener('click', async () => {
   stopTimers();
   current = null;
   resultBox.hidden = true;
+  readyEl.hidden = true;
   downloadsEl.innerHTML = '';
   logEl.textContent = '(waiting for log…)';
   for (const id of ['file', 'name', 'sex', 'age'])

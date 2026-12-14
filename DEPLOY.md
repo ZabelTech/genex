@@ -16,6 +16,57 @@ mounted at `/data`; the app's `ref/`, `data/`, `uploads/` are symlinks into it
 is **not** downloaded on the server and **not** baked into the image — you push
 the already-built local artifacts onto the volume once (step 3).
 
+## 0. This release, in order
+
+The insight-surface release added five catalogs and two per-genome backfills.
+Every step below has its own section later in this file with the details; this
+is the order and what it costs. Nothing here is optional unless marked: a
+missing catalog does not break the server, but the tool that needs it reports
+itself unavailable, which is the honest outcome and not the intended one.
+
+**Built off the box** (needs disk and network; then seeded onto the volume as
+in step 3). The repo carries the pharmacogenomics bundle and the lineage data
+files already, so they need no build.
+
+| # | Build | Output | Cost |
+|---|---|---|---|
+| 1 | `build_clinvar.py --download --download-gencc` | `data/clinvar.db` | ~130 MB |
+| 2 | `build_prs_performance.py --src-dir <PGS metadata>` | `data/prs_performance.db` | 3.3 MB; EBI FTP refuses connections intermittently, so use `curl --retry 8 --retry-all-errors --retry-connrefused` |
+| 3 | `build_gwas.py --download` | `data/gwas.db` | compare `pairs`, `rsids` and `rows_no_pmid` against the previous build: the count should **fall**, because the UK Biobank cohort check now recognises six more spellings |
+| 4 | `build_finer_ancestry.py all --work <dir outside the repo> --ld-regions none` | `data/finer_ancestry.db` | 14.4 GiB download and ~20 GB free for the work dir; **the database itself is 4.3 MB** (20,000 markers, 26 populations, 13 groups). 6 h 17 m measured end to end on rz1 2026-12-13, the `clustered_dropout` measure stage being 7,461 s of it. **Needs a machine named by the owner.** Until it runs, `lineage()`'s finer-ancestry section reports itself not installed |
+| 5 | `build_gene_lookup.py --dbsnp ref/dbsnp_GRCh37_chr.vcf.gz --snpedia data/snpedia.db` | updates `snpedia.db` | 15–20 min dbSNP scan. **Until this runs**, `gene_lookup` keeps one symbol per variant, so a finding whose *second* gene is on the ACMG list can still be shown as light |
+| 5b | **Automatic since 2026-12-14** — `prepare_catalogs.py`, run as the `catalogs` phase of every genome job. Manually: `python3 prepare_catalogs.py --skip-sites` | adds `genoset_attrs` to `snpedia.db` | seconds; reads `snpedia_pages` in the same file, no network. **Check `genoset_attrs` exists before shipping**: rz2's seeded `snpedia.db` had every other table but this one, so `query_findings(genoset=…)` errored with "genoset table not built" and `query_findings()` silently returned no genoset findings at all — on the rz2 genome that hid three real ones (gs144, gs191 impaired NSAID drug metabolism, gs325). Deriving it on a copy and `mv`-ing the result in avoids writing the live file, which `derive_genosets` does with `journal_mode=OFF`. 284 genosets parsed, 262 with criteria |
+
+**On the box, after the volume is seeded.**
+
+| # | Step | Cost |
+|---|---|---|
+| 6 | **Automatic since 2026-12-14** — the same `catalogs` phase prepares this before `build_allele_freq.py` runs. Manually: `FREQ_ONLY=1 bash setup.sh` | the prepared 1000 Genomes sites file | 3 m 44 s measured on rz; 5 m 46 s on rz2 including the 1.4 GB download. Output 881 MB + 2.2 MB index; the raw download is deleted afterwards. **Without it `build_allele_freq.py` exits 2 and the genome silently gets no population frequencies** — that is what happened to the 2026-12-12 rz2 upload, and why this is no longer a step anyone has to remember |
+| 7 | `build_allele_freq.py --genome uploads/<id>/result.sqlite`, per genome | 4 m 38 s measured; 3 m 47 s on rz2 (4,870,614 rows, 4,072,980 with a frequency, 797,622 not in the sites file). The genome file grows 486 MB → 761 MB (504 → 779 MB on rz2) |
+| 8 | `build_genome_summary.py --genome uploads/<id>/result.sqlite`, per genome | **not optional in practice**: without it `genome_summary` takes 20.7 s on a real genome, and `lineage` pays a bounded probe instead of the stored statistics. 29 s to run on rz2. The "well under a second" this used to claim did **not** hold there: with a valid cache (`meta.genome_summary_stats`, row_count matching `variants` exactly) the tool still answers in **2.8 s warm**, so the remaining cost is in the other sections, not the variant scan |
+| 9 | `build_mesh.py` — **a backfill, not a per-genome step** | Only for a corpus built before `mesh.ui` existed: `pmid_metadata.py` populates `mesh(pmid, descriptor, major, ui)` on ingest, adds the column to older corpora and rebuilds `mesh_fts` itself, so a **fresh genome needs nothing here**. (This row used to read "per genome corpus", which is wrong and cost a needless 5-minute re-derive on rz2 — 1,741,486 rows over 126,357 of 157,706 articles, 80.1% with at least one descriptor.) Run it only when `select count(*) from mesh where ui is null` is non-zero |
+
+**Checks only real data can make.** Each of these found a defect during this
+release, which is why they are listed rather than assumed.
+
+1. **The serious-condition keyword check against the real `gwas.db`** — 143
+   matches over the 4,750 strings available offline, all correct there.
+2. **`clinical_variants` grades against the real ClinVar**, including that a
+   condition naming a gated gene is withheld while its finding is kept.
+3. **A clinician's eye on the CYP3A5 line.** Its comparator is the modal allele
+   paired with itself, not the population-typical phenotype; it is the one gene
+   whose behaviour the fix changed.
+4. **`lineage()`'s four sections** (verified once on the real genome: maternal
+   H2a1c, paternal I-DF29, 5 of 13 archaic items carried; 1.6 s warm). Finer
+   ancestry reported itself not installed until 2026-12-14; with the catalog in
+   place it places this genome in group **CEU+GBR at confidence 0.933** using
+   19,532 of 20,000 markers, and `lineage()` answers in 2.2 s.
+5. **The documented examples** in the docstrings, `skills/genoscope/SKILL.md`
+   and `recipes.md`, run against the deployment.
+6. **The callable-track scan time** for finer ancestry on a real genome: measured
+   2026-12-14 on rz2 at **~1 s** (975-1000 ms over two runs, 19,532 markers used,
+   468 missed). The data document still records it as not measured.
+
 ## 1. One-time setup
 
 ```sh
@@ -50,7 +101,7 @@ from this repo). Refresh tokens are **on in prod** via `GENOSCOPE_AS_REFRESH_ENA
 in `fly.toml`'s `[env]`: the access token is short-lived (1h) and the client renews it
 silently with a 30-day refresh token instead of re-running the browser login. The source
 default is off, so local runs and the hermetic tests are unaffected. Tune with
-`GENOSCOPE_AS_ACCESS_TTL` (default 3600s) and `GENOSCOPE_AS_REFRESH_TTL` (default 30d).
+`GENOSCOPE_AS_ACCESS_TTL` (default 1 year) and `GENOSCOPE_AS_REFRESH_TTL` (default 30d).
 
 ## 3. Seed the volume (one-time, ~29 GB)
 
@@ -96,6 +147,111 @@ Seed the **built** query DBs (`snpedia.db` with its `evidence_tier`/`retracted`
 columns + `snpedia_fts` index) — a pre-build copy silently runs degraded
 (spec §2).
 
+**ClinVar catalog (`clinical_variants`).** Build `data/clinvar.db` locally from public
+data (the ClinVar GRCh37 VCF, about 200 MB, and the GenCC export, both downloaded to a
+temporary directory), then seed it like `snpedia.db`. The file is public data and
+contains nothing about any person. Refresh by rebuilding and re-seeding; there are no
+automatic updates.
+
+```sh
+python build_clinvar.py --download --download-gencc     # writes data/clinvar.db
+gzip -k data/clinvar.db
+fly ssh sftp shell <<'EOF'
+put data/clinvar.db.gz                /data/data/
+EOF
+fly ssh console -C 'sh -lc "cd /data/data && gunzip -f clinvar.db.gz"'
+```
+
+**Finer-ancestry reference panel (`lineage().finer_ancestry`).** Build
+`data/finer_ancestry.db` locally from public data (the 1000 Genomes phase 3 genotype VCFs,
+14.4 GiB downloaded to a directory outside the repo, plus the strict accessibility mask and
+the sample panel), then seed it like `clinvar.db`. The build needs `bcftools` and `tabix`
+on PATH, about 20 GB free, 4 GB of RAM and roughly 3-6 hours, so it is **not** run on Fly
+and not in the Dockerfile. The result holds reference allele frequencies and measured
+accuracy figures only — nothing about any person. The panel is optional: without it the
+`finer_ancestry` section of `lineage` says `available: false` with the reason that it is
+not installed, and every other section works exactly as before
+(`mcp_server/FINER_ANCESTRY_DATA.md`).
+
+```sh
+python build_finer_ancestry.py all --work /some/dir/outside/the/repo --ld-regions none
+gzip -k data/finer_ancestry.db
+fly ssh sftp shell <<'EOF'
+put data/finer_ancestry.db.gz         /data/data/
+EOF
+fly ssh console -C 'sh -lc "cd /data/data && gunzip -f finer_ancestry.db.gz"'
+fly machine restart <id>
+```
+
+`FINER_ANCESTRY_DB` needs no setting in `fly.toml`: the default `data/finer_ancestry.db`
+resolves through the `/app/data -> /data/data` symlink, as the other catalogs do. After
+seeding, check the section answers: the server logs one `genoscope.finer_ancestry` line per
+call with the outcome, the markers used and the elapsed milliseconds. A weak group is no
+reason for the section to go quiet: since finer-ancestry D37 there is no accuracy floor, and
+every group's measured accuracy is published in the response caveats instead. If the section
+is unavailable, the reason names a data or genome cause (panel not installed, unreadable or
+incomplete, not whole-genome data, too few usable markers) — read it as given.
+
+**GWAS Catalog mirror (`discover`).** Build `data/gwas.db` locally from public data (the
+GWAS Catalog associations, studies and EFO-mapping files, downloaded to a temporary
+directory; the 756 MB associations member is streamed out of the zip, not extracted),
+then seed it like `clinvar.db`. The result is about 9 MB and holds only replicated
+(rsID, trait) pairs — no weights, no genomes, nothing about any person. Refresh by
+rebuilding and re-seeding; the catalog releases roughly every two weeks and there are no
+automatic updates. The mirror is optional: without it `discover` works exactly as before
+and says so in a note, so a stale or missing file degrades rather than breaks.
+
+```sh
+python build_gwas.py --download         # writes data/gwas.db
+gzip -k data/gwas.db
+fly ssh sftp shell <<'EOF'
+put data/gwas.db.gz                   /data/data/
+EOF
+fly ssh console -C 'sh -lc "cd /data/data && gunzip -f gwas.db.gz"'
+```
+
+**Rebuild `gwas.db` after this release, and compare the counts.** `_is_ukb_cohort` now
+recognises six more spellings of the same cohort (`UKB_PPP`, `UKBB_EUR`, `UKB2`, `UK-BB`,
+`U.K. Biobank`, `the UK Biobank`), each of which previously counted as an independent
+cohort and so let rule R2 claim a replication it had not shown. A rebuild will therefore
+report FEWER replicated pairs than the seeded mirror holds. That is the fix working, not a
+regression: compare the new `pairs`, `rsids` and `rows_no_pmid` counts against the old
+build report, and expect the pair count to fall. The mirror degrades rather than breaks, so
+the old file keeps working until it is replaced.
+
+**Two checks that need the real catalogs** (they cannot be run on a machine with no data):
+
+- Run the seven lenses against the real `gwas.db` and read the `sensitivity` each insight
+  carries. The serious-keyword exception list was measured over every trait string
+  reachable offline (4,750 of them), but the real GWAS Catalog and SNPedia vocabularies
+  are far larger, so a false positive there is likely ("stroke volume" was one such, now
+  excepted). Since D49 removed the `highlights` hold-back nothing is hidden by a
+  misclassification -- the deck shows the item either way -- but the label is what tells
+  an assistant how to phrase a finding, so a light item reading `serious` is still worth
+  excepting.
+- Have a clinician read the pharmacogene comparator line for **CYP3A5**. The comparator is
+  the modal allele paired with itself, derived from the bundle's own CPIC frequencies; it
+  gives the right answer for every shipped gene, but it is not the population-typical
+  phenotype and a bundle refresh that moves one allele frequency can change which genomes
+  get a card.
+
+**Rebuild `gene_lookup` after this release.** `build_gene_lookup.py` now records every
+dbSNP GENEINFO symbol for an rsID (joined with `/`), not just the first, so that a serious
+gene listed second — dbSNP writes `LOC100996442:100996442|BRCA1:672` — reaches
+`discover`'s `sensitivity` rule. The already-seeded `data/snpedia.db` keeps the
+single-symbol values until the scan is re-run, so `discover` can still label a finding
+`light` whose second gene is in the ACMG list. Re-run the dbSNP scan with the rest of the SNPedia build
+(`build_gene_lookup.py --dbsnp ref/dbsnp_GRCh37_chr.vcf.gz --snpedia data/snpedia.db`,
+about 15-20 minutes) and re-seed `snpedia.db`. Nothing else depends on the format: both
+the `gene=` filter and the displayed gene read the same column, and readers split it on
+non-alphanumerics.
+
+No `GWAS_DB` setting is needed in `fly.toml`, the `Dockerfile` or `entrypoint.sh`: none
+of them sets `CLINVAR_DB`, `SNPEDIA_DB` or the other catalog variables either. The
+default `data/gwas.db` resolves through the `/app/data -> /data/data` symlink and
+`entrypoint.sh` already re-chowns `/data/data`. `GWAS_DB` is an override for tests and
+local runs only.
+
 **Resumability — `sftp put` is not resumable.** If the connection drops mid-file
 (most painful on the 26 GB dbSNP), `put` restarts that file from zero. Mitigate:
 
@@ -107,6 +263,56 @@ columns + `snpedia_fts` index) — a pre-build copy silently runs degraded
 - No-image-change fallback: `split -b 5G ref/dbsnp_GRCh37_chr.vcf.gz part_`,
   `put` the parts (re-`put` only a failed part), then
   `cat part_* > dbsnp_GRCh37_chr.vcf.gz` on the box.
+
+### Allele frequencies (1000 Genomes): seed and backfill
+
+`build_allele_freq.py` joins every genome against a prepared 1000 Genomes phase 3 sites
+file, `ref/1000G_phase3_sites_GRCh37_chr.vcf.gz` (+ `.tbi`, about 1 GB). Without it the
+ingest step logs `allele_freq: exit 2 -> skipped` and every consumer reports `not_built`.
+`.dockerignore` excludes `ref/` and `*.vcf.gz`, so the file never ships in the image; on
+Fly `ref/` is a symlink into the `/data` volume.
+
+(a) Seed the file: either run the new `setup.sh` step on the box (it needs `bcftools`; it
+downloads the 1.46 GB EBI file and also runs on a machine whose dbSNP cache already
+exists), or copy a prepared file, in the style of the seeding above:
+
+```sh
+fly ssh sftp shell <<'EOF'
+put ref/1000G_phase3_sites_GRCh37_chr.vcf.gz      /data/ref/
+put ref/1000G_phase3_sites_GRCh37_chr.vcf.gz.tbi  /data/ref/
+EOF
+fly machine restart <id>     # entrypoint re-chowns /data/ref
+```
+
+(b) Backfill existing genomes (until then they report `not_built`). For each
+`uploads/<id>/result.sqlite`:
+
+```sh
+python build_allele_freq.py --genome uploads/<id>/result.sqlite     # about 2 minutes
+python build_genome_summary.py --genome uploads/<id>/result.sqlite  # plus the stats scan
+```
+
+Run the backfill of a live genome while the server is idle: the build streams the file
+without holding a lock, but its final table swap takes the write lock for about 10 to 30
+seconds, and MCP tool calls on that genome in that window can fail with `database is
+locked`. It needs about 600 MB of free disk next to the genome (the staging file, removed
+afterwards, plus a rollback journal about the size of the old table during the swap) and
+about 400 MB of memory (measured 359 MB for a 403,000-row contig). Rerunning `build_allele_freq.py` without rerunning `build_genome_summary.py`
+makes `genome_summary` use its slow live path (about 12 s) until the second script runs.
+
+If a backfill is interrupted (killed, machine restart), rerun `build_allele_freq.py` for
+that genome before anything else: a kill during the swap leaves `result.sqlite-journal`,
+and until SQLite rolls it back every read-only open of that genome (every MCP tool) fails
+with "attempt to write a readonly database". The script's first step opens the genome
+read-write once, which performs the rollback and leaves the old table intact.
+
+(c) `ALLELE_FREQ_SITES=<path>` overrides the sites file location (a named path that is
+missing makes the build fail with exit 1; a missing default path is "skipped", exit 2).
+
+(d) `setup.sh` overrides: `FREQ_ONLY=1` runs only this step (no reference prep, no dbSNP,
+no `samtools` check); `FREQ_RAW=<bgzip VCF>` (with its `.tbi`) uses a local copy instead
+of the download and skips the size check; `FREQ_REF=<fasta>` is the reference for `norm`
+(uncompressed or bgzip, not plain gzip); `FREQ_OUT=<path>` is the output file.
 
 ## 4. End-to-end verify (spec §5.3)
 
@@ -129,6 +335,47 @@ genome-sibling resolution (`config.pubmed_db_path`) — no manual step. Verify
 afterwards by calling `search_literature` and confirming it returns ranked hits.
 Note: metadata fetching is windowed to bound memory (`pmid_metadata.py`); an
 unbounded earlier version OOM-killed the 8 GB host at whole-genome scale.
+
+## PRS catalog rollout (prs-scoring spec)
+
+What runs **automatically**:
+
+- **New upload.** The pipeline estimates a coverage track from the VCF's own depth
+  (`estimate_callable_regions.py`, 20 kb gap default), or ingests an uploaded
+  mosdepth/BED one. It then precomputes every PRS (`build_prs_precomputed.py`).
+- **Deploy / prs.db swap.** At startup, and whenever a `polygenic_scores` query
+  finds the served genome's precompute stale, a background
+  `build_prs_precomputed.py --if-stale` rebuilds it (112 min measured on rz2 for 2.7k
+  scores, not the ~30 min this used to say). It
+  is serialised with the pipeline by a lock file. Its log is
+  `uploads/<id>/prs_refresh.log`.
+- **Scale-to-zero.** While a pipeline job or refresh runs, the app requests its own
+  public `/health` every minute through the Fly proxy (`mcp_server/prs_refresh.py`
+  `keep_awake`). This stops `auto_stop_machines` from halting the job. No manual
+  `--autostop=off` is needed. The URL is `https://$FLY_APP_NAME.fly.dev/health`;
+  override it with `GENOSCOPE_KEEPAWAKE_URL`.
+
+**Manual and off-box (heavy):** rebuilding the reference distributions. It needs
+the 1000G panel and hours of CPU, so it runs on a build box (e.g. rz1, which keeps
+the EUR panel under `/srv/genex/panel`), never on Fly:
+
+```sh
+python build_prs_distributions.py --prs-db prs.db --panel eur.vcf.gz \
+    --samples data/1000g_large/samples.panel --population EUR --force --fill-eaf --jobs 8
+```
+
+`--fill-eaf` stores the panel's effect-allele frequencies in
+`prs_models.panel_eaf`, a separate column that never touches catalog values. It
+also backfills `ref_allele`, rebuilds every distribution, and stamps
+`prs_meta.distributions_version`. Then copy `prs.db` to `/data/data/prs.db` with a
+resumable transfer (see §3) and `fly machine restart <id>`. The startup refresh
+then re-precomputes the served genome by itself.
+
+Deploy order does not matter. Code whose scoring version doesn't match prs.db's
+stamp **withholds percentiles** (`reference_distribution_outdated` caveat) instead of
+serving miscalibrated ones. Raw scores keep working once the automatic refresh has
+run. Never use an incremental precompute that reuses old rows (the old off-repo
+`/data/build_inc.py` on genoscope-rz): it would bypass the scoring-version check.
 
 ## 5. Connect (spec §5.4)
 
