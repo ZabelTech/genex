@@ -678,8 +678,11 @@ class ToolTests(unittest.TestCase):
 
     def test_findings_keyword_emits_snpedia_and_pmid(self):
         # 'oxytocin' is in rs53576's wikitext (snpedia finding) AND in the title of a
-        # paper SNPedia cites for it (pmid finding) — both are returned.
-        f = run(query_findings(keyword="oxytocin"))
+        # paper SNPedia cites for it (pmid finding) — both are returned. The retracted
+        # paper is filtered out explicitly: it matches this keyword too, and since
+        # 2026-12-14 the default keeps it, which would make this a three-finding query
+        # about something other than the two kinds it is named for.
+        f = run(query_findings(keyword="oxytocin", include_retracted=False))
         self.assertEqual(f.total_matches, 2)
         by_type = {x.type: x for x in f.findings}
         self.assertEqual(by_type["snpedia"].id, "rs53576")
@@ -714,11 +717,23 @@ class ToolTests(unittest.TestCase):
 
     def test_findings_pmid_excludes_retracted_by_default(self):
         # 'retractme' is in a retracted cited paper's abstract (pmid 200), and in no
-        # genotype summary/wikitext -> the only candidate finding is that pmid. The
-        # default filter drops it and surfaces the count (Rule 11 / spec §3), so the
-        # result is empty but the exclusion is visible.
-        f = run(query_findings(keyword="retractme"))
+        # genotype summary/wikitext -> the only candidate finding is that pmid. Asking
+        # for the filter drops it and surfaces the count (Rule 11 / spec §3), so the
+        # result is empty but the exclusion is visible. Passed explicitly: the default
+        # became include_retracted=True on 2026-12-14.
+        f = run(query_findings(keyword="retractme", include_retracted=False))
         self.assertEqual((f.total_matches, f.retracted_excluded), (0, 1))
+
+    def test_findings_pmid_returns_retracted_by_default_and_flags_it(self):
+        """Owner decision 2026-12-14: retracted papers are returned rather than dropped.
+        The flag is the whole safety of that: `retracted_excluded` goes to 0 exactly when
+        they are included, so without `retracted` on the finding itself a retracted paper
+        would arrive with a title, an abstract and an `evidence_tier` saying how strong
+        the evidence is, and nothing saying it had been withdrawn."""
+        f = run(query_findings(keyword="retractme"))
+        self.assertEqual((f.total_matches, f.retracted_excluded), (1, 0))
+        self.assertEqual(f.findings[0].id, "200")
+        self.assertIs(f.findings[0].retracted, True)
 
     def test_findings_pmid_include_retracted_opt_in(self):
         # The opt-in returns the retracted pmid finding with its tier, count back to 0.
@@ -742,8 +757,10 @@ class ToolTests(unittest.TestCase):
     # ── search_literature (local PubMed) ──
     def test_literature(self):
         # 'oxytocin' matches 123 (full text cached) and 20724662 (not cached); the
-        # full-text restriction keeps only 123.
-        r = run(search_literature(query="oxytocin"))
+        # full-text restriction keeps only 123. Retracted papers are filtered out
+        # explicitly: the retracted one is cached and matches, and the default has kept
+        # it since 2026-12-14 -- this test is about the full-text restriction.
+        r = run(search_literature(query="oxytocin", include_retracted=False))
         self.assertIsInstance(r, LiteratureOut)
         self.assertEqual(r.total_matches, 1)
         a = r.articles[0]
@@ -816,11 +833,30 @@ class ToolTests(unittest.TestCase):
 
     def test_literature_excludes_retracted_by_default(self):
         # 'retractme' matches only pmid 200 (a retracted, full-text-cached paper).
-        # Default: excluded from results, surfaced as retracted_excluded (NOT a
-        # silent drop — Rule 11 / spec §3).
-        r = run(search_literature(query="retractme"))
+        # With the filter asked for: excluded from results, surfaced as
+        # retracted_excluded (NOT a silent drop — Rule 11 / spec §3). Passed explicitly
+        # since the default became include_retracted=True on 2026-12-14.
+        r = run(search_literature(query="retractme", include_retracted=False))
         self.assertEqual((r.total_matches, r.returned), (0, 0))
         self.assertEqual(r.retracted_excluded, 1)
+
+    def test_literature_returns_retracted_by_default_and_flags_it(self):
+        """The counterpart of the filtered case: the paper comes back, nothing is counted
+        as excluded, and `retracted` is true on the article so a reader can tell. See
+        test_findings_pmid_returns_retracted_by_default_and_flags_it for why the flag
+        carries the whole weight here."""
+        r = run(search_literature(query="retractme"))
+        self.assertEqual((r.total_matches, r.returned), (1, 1))
+        self.assertEqual(r.retracted_excluded, 0)
+        self.assertEqual(r.articles[0].pmid, "200")
+        self.assertIs(r.articles[0].retracted, True)
+
+    def test_a_paper_that_was_not_retracted_is_flagged_false_not_null(self):
+        """The flag must distinguish "known not retracted" from "the corpus cannot say":
+        a null would otherwise be read as a clean paper. This fixture has the column, so
+        an ordinary paper is False."""
+        r = run(search_literature(query="receptor"))
+        self.assertIs(r.articles[0].retracted, False)
 
     def test_literature_include_retracted_opt_in(self):
         # The escape hatch returns the retracted paper and zeroes the excluded count.

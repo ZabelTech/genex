@@ -196,6 +196,14 @@ pharmacogenes and scores, so read each insight's own prefix rather than the lens
 meta-analysis, systematic review or guideline"). Describe a paper with its
 `evidence_label`; it describes the paper's type, not a grade for any claim.
 
+**Check `retracted` before you cite.** Retracted papers are returned by default
+(`include_retracted` is true), so they arrive looking like any other result -- title,
+abstract, `evidence_tier` and all. Each carries `retracted`: true means the paper has
+been withdrawn, and you must say so if you mention it at all, never cite it as support;
+false means it has not been; null means the corpus cannot say, which is not the same as
+clean. Pass `include_retracted=False` to leave them out, and they are counted in
+`retracted_excluded` instead.
+
 Cite PMIDs that results carry (`evidence.pmids`, `pmids`, `pmid`); one is usually
 enough. Never invent or recall a PMID from memory. If no PMID is attached, say nothing
 about citations rather than supplying one.

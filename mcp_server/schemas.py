@@ -183,6 +183,10 @@ class Finding(BaseModel):
     # build hasn't run (column absent) — graceful degradation, no fabricated tier.
     evidence_tier: int | None = None
     evidence_label: str | None = None      # plain-words label of evidence_tier
+    # type='pmid' only: whether the corpus marks the cited paper retracted. Carried for
+    # the same reason as Article.retracted -- since 2026-12-14 these are returned rather
+    # than dropped, so the label must come with them. None when the column is absent.
+    retracted: bool | None = None
 
     # LD clumping (mcp.spec.md §7.2; snpedia findings only — odds ratios that share a
     # clump_id are correlated and must not be multiplied). clump=True collapses each
@@ -257,6 +261,13 @@ class Article(BaseModel):
     # None when the build hasn't populated the column (graceful degradation).
     evidence_tier: int | None = None
     evidence_label: str | None = None
+    # Whether the corpus marks this paper retracted. Since `include_retracted` defaults
+    # to true (owner decision 2026-12-14) a retracted paper is returned rather than
+    # dropped, so the label has to travel with it: `retracted_excluded` goes to 0
+    # exactly when they are included, and an unmarked retraction would be served with a
+    # title, an abstract and an `evidence_tier` saying how strong the evidence is.
+    # None when build_pubtypes.py has not added the column (graceful degradation).
+    retracted: bool | None = None
 
     def by_id_hint(self) -> str:
         """The by-id retrieval call for this article, named in the hard-error

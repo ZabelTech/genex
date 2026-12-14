@@ -482,7 +482,7 @@ async def query_findings(rsid: str | None = None, gene: str | None = None,
                          limit: int = 25, offset: int = 0,
                          order_by: str = "magnitude_desc",
                          clump: bool = False,
-                         include_retracted: bool = False,
+                         include_retracted: bool = True,
                          population: str | None = None,
                          genoset: str | None = None) -> FindingsOut | ErrorOut:
     """Use when you want the person's annotated genotypes for an rsID, gene, chromosome,
@@ -503,8 +503,8 @@ async def query_findings(rsid: str | None = None, gene: str | None = None,
     `infer_ancestry`, adding `population_geno_freq`, a `rarity_phrase` to quote as given
     and `frequency_flag`; `limit` 25, clamped 1-100, with `offset` 0; `order_by`
     'magnitude_desc' (default), 'magnitude_asc', 'gene', 'chrom_pos'; `clump` false
-    (true keeps one lead per clump); `include_retracted` false, `retracted_excluded`
-    counts those dropped.
+    (true keeps one lead per clump); `include_retracted` true, flagged `retracted`;
+    false drops them, counted.
     Keyword terms are MeSH (`genome://mesh`); retry a lay term with the clinical name.
     Limits, clumping included, are in the server instructions.
     Failures: invalid `order_by` -> the choices; a bad, unknown or site-filtered
@@ -714,7 +714,7 @@ def _mesh_match_pmids(pm, keyword) -> set | None:
     return None
 
 
-def _pmid_findings(carried, keyword, include_retracted=False):
+def _pmid_findings(carried, keyword, include_retracted=True):
     """type='pmid' findings: papers cited by the user's carried variants whose title
     or abstract matches `keyword` — OR whose MeSH descriptors match it (curated-
     vocabulary recall, mesh-enrichment spec; `_mesh_match_pmids`). Each is anchored
@@ -722,8 +722,9 @@ def _pmid_findings(carried, keyword, include_retracted=False):
     the abstract; year/journal/
     pub_types/evidence_tier carry the evidence signal. `pmids` (this paper's own
     reference list) is deferred until reference extraction (mcp.spec.md §8) — null
-    for now. Retracted papers are excluded by default (include_retracted to keep
-    them). `keyword` is str | list[str]: list items OR'd, whitespace within an item
+    for now. Retracted papers are returned by default and flagged `retracted`
+    (include_retracted=False drops them and counts them instead). `keyword` is
+    str | list[str]: list items OR'd, whitespace within an item
     AND (MeSH) / a substring (title/abstract). Returns (findings, retracted_excluded)."""
     terms = _terms(keyword)
     if not carried or not terms:
@@ -791,7 +792,8 @@ def _pmid_findings(carried, keyword, include_retracted=False):
                         continue
                     meta[str(r["pmid"])] = (
                         r["title"], r["abstract"], r["year"], r["journal"],
-                        r["evidence_tier"] if has_tier else None)
+                        r["evidence_tier"] if has_tier else None,
+                        _row_retracted(r))
             if meta and _has_table(pm, "pub_types"):
                 matched = sorted(meta)
                 for i in range(0, len(matched), 900):
@@ -803,14 +805,15 @@ def _pmid_findings(carried, keyword, include_retracted=False):
         return [], 0
     out = []
     for pmid in sorted(meta):
-        title, abstract, year, journal, tier = meta[pmid]
+        title, abstract, year, journal, tier, retracted = meta[pmid]
         a = max((anchor[r] for r in cited[pmid]),
                 key=lambda f: (f.magnitude or 0.0))
         out.append(Finding(
             type="pmid", id=pmid, variant_id=a.id, summary=title, content=abstract,
             pmids=None, gene=a.gene, chrom=a.chrom, pos=a.pos, genotype=a.genotype,
             year=year, journal=journal, pub_types=ptypes.get(pmid) or None,
-            evidence_tier=tier, evidence_label=_tier_label(tier)))
+            evidence_tier=tier, evidence_label=_tier_label(tier),
+            retracted=retracted))
     return out, retracted_excluded
 
 
@@ -1278,7 +1281,7 @@ def _carried_genotypes(rsid, gene, chrom, min_mag, max_mag, repute):
 
 def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
                     limit, offset, order_by, clump=False,
-                    include_retracted=False, population=None,
+                    include_retracted=True, population=None,
                     genoset=None) -> FindingsOut:
     if genoset:
         # D47: a by-id genoset fetch. The snpedia and pmid legs are about carried
@@ -1365,7 +1368,7 @@ async def search_literature(query: list[str] | str | None = None,
                             max_results: int = 10,
                             include_abstract: bool = True, pmid: str | None = None,
                             offset: int = 0,
-                            include_retracted: bool = False,
+                            include_retracted: bool = True,
                             order_by: str = "relevance") -> LiteratureOut | ErrorOut:
     """Use when you need the paper behind a claim: fetch a PMID a result cites, or
     search the local literature on a topic. Local only, about a second; the mirror is a
@@ -1382,7 +1385,7 @@ async def search_literature(query: list[str] | str | None = None,
     item AND'd); `pmid`, default none, digits with or without a 'PMID:' prefix;
     `order_by` 'relevance' (default), 'year' or 'evidence'; `max_results` 10, clamped
     1-50, with `offset` 0, paging `query`; `include_abstract` true;
-    `include_retracted` false, `retracted_excluded` counting those dropped.
+    `include_retracted` true, flagged `retracted`; false drops them, counted.
     A lay `query` term that finds nothing should be retried with the clinical name.
     Failures: neither `query` nor `pmid` -> "provide query or pmid"; a `pmid` with no
     digits -> error with an example; an invalid `order_by` -> error listing the choices;
@@ -1410,12 +1413,27 @@ async def search_literature(query: list[str] | str | None = None,
 _ART_COLS = "pmid,title,abstract,journal,year,doi,pmcid"
 
 
+def _row_retracted(r):
+    """True/False when the corpus marks retraction, None when build_pubtypes.py has
+    not added the column -- the same graceful degradation `evidence_tier` uses. The
+    caller must not read a missing column as "not retracted": that is the one
+    reading that would state the opposite of what is known."""
+    try:
+        v = r["retracted"]
+    except (IndexError, KeyError):
+        return None
+    return None if v is None else bool(v)
+
+
 def _art_cols(pm) -> str:
     """`_ART_COLS` plus `evidence_tier` when build_pubtypes.py has added it (so the
     field flows through), or the base list otherwise — keeps the SELECT valid on a
     pre-build DB."""
-    return (_ART_COLS + ",evidence_tier"
+    cols = (_ART_COLS + ",evidence_tier"
             if _has_columns(pm, "articles", "evidence_tier") else _ART_COLS)
+    if _has_columns(pm, "articles", "retracted"):
+        cols += ",retracted"
+    return cols
 
 
 def _evidence_tier(pm, r):
@@ -1443,7 +1461,8 @@ def _article_from_row(pm, r, include_abstract, score=None,
         has_fulltext=bool(r["pmcid"]),
         abstract=r["abstract"] if include_abstract else None,
         score=score, evidence_tier=evidence_tier,
-        evidence_label=_tier_label(evidence_tier))
+        evidence_label=_tier_label(evidence_tier),
+        retracted=_row_retracted(r))
 
 
 def _fetch_article(pmid, include_abstract) -> LiteratureOut:
@@ -1469,7 +1488,7 @@ def _fetch_article(pmid, include_abstract) -> LiteratureOut:
 
 def _search_literature(query, max_results, offset, include_abstract,
                        order_by="relevance",
-                       include_retracted=False) -> LiteratureOut:
+                       include_retracted=True) -> LiteratureOut:
     with closing(config.connect_ro("pubmed")) as pm:
         # Restrict to papers whose full text is actually CACHED (manifest
         # status='downloaded'). Without a reachable manifest, no paper qualifies as
@@ -1544,6 +1563,10 @@ def _search_literature_fts(pm, query, max_results, offset, include_abstract,
     mesh_on = _has_table(pm, "mesh_fts")
     has_tier = _has_columns(pm, "articles", "evidence_tier")
     tier_sel = "a.evidence_tier AS evidence_tier" if has_tier else "NULL AS evidence_tier"
+    # Selected, not inferred: `include_retracted` defaults to true, so a returned paper
+    # has to carry its own label. NULL when the column is absent -- "cannot say", which
+    # is not the same as "not retracted".
+    ret_sel = "a.retracted AS retracted" if has_ret else "NULL AS retracted"
     # Candidate = text hit (LEFT JOIN matched -> t.rowid not null) OR MeSH hit.
     cand = "t.rowid IS NOT NULL"
     mesh_p = []
@@ -1573,7 +1596,7 @@ def _search_literature_fts(pm, query, max_results, offset, include_abstract,
                 [match, *mesh_p]).fetchone()[0]
         rows = pm.execute(
             f"SELECT {', '.join('a.' + c for c in _ART_COLS.split(','))}, "
-            f"t.score AS score, {tier_sel} FROM articles a {sel_join} "
+            f"t.score AS score, {tier_sel}, {ret_sel} FROM articles a {sel_join} "
             f"WHERE ({cand}){ft}{ret} ORDER BY {order} LIMIT ? OFFSET ?",
             [BM25_TITLE_W, BM25_ABSTRACT_W, match, *mesh_p,
              max_results, offset]).fetchall()
