@@ -1078,7 +1078,7 @@ class MoreResultsTests(_LitCase):
         out = run(query_findings(limit=2))
         self.assertGreater(out.total_matches, 2)
         left = out.total_matches - 2
-        self.assertIn(f"results 1-2 of {out.total_matches}: {left} more were not returned",
+        self.assertIn(f"results 1-2 of {out.total_matches}: {left} more not returned",
                       out.more_results)
         self.assertIn("Next page: query_findings(limit=2, offset=2).", out.more_results)
         self.assertIn("tell the person how many results you left out", out.more_results)

@@ -180,7 +180,7 @@ def _cap_response(result, kwargs):
 
 
 MORE_RESULTS = (
-    "results {first}-{end} of {total}: {left} more were not returned. Next page: {call}. "
+    "results {first}-{end} of {total}: {left} more not returned. Next page: {call}. "
     "If the person asked for all, every, a full, complete, exhaustive or comprehensive "
     "answer, fetch every page before you answer. Otherwise page until you have what the "
     "question needs, and tell the person how many results you left out.")
