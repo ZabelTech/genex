@@ -356,3 +356,8 @@ escalations that change what the owner gets; the orchestrator settles them here.
   text stand. With both filters gone those limits are the whole of what stands between
   published text and a reader, so they are held to a stricter standard than before, not
   a looser one (see the skill-pinning follow-up).
+
+- **Superseded in part 2026-12-14 by owner decision (`specs/original-feel` O10).** Every
+  disclaimer, referral and hedge this spec required in tool output is removed; the
+  descriptions of data quality stay. `specs/original-feel/decisions.md` O10 lists what
+  changed here.

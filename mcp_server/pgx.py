@@ -83,20 +83,17 @@ PHENOTYPE_ORDER = (
 UNDETERMINED = ("not_covered", "no_call", "conflicting", "unexpected_allele", "ref_mismatch")
 _NO_RECOMMENDATION = "No Recommendation"
 
-# D23: the disclaimer lives here, not in the bundle, so a corrupt or edited bundle
-# cannot blank it. build_pgx_data.py imports DISCLAIMER. The response still carries it:
-# it is the tool's own statement to the person. The separate never-advise clause that
-# steered the MODEL away from recommendations was withdrawn by the owner
-# (specs/original-feel O7, 2026-12-14): the model now reports CPIC's recommendation.
-DISCLAIMER = ("This is research-grade sequencing, not a clinical pharmacogenomic test. Never "
-              "start, stop or change a medicine on this basis without a clinician or "
-              "pharmacist. A normal result does not rule out variants this panel does not "
-              "cover.")
-# D22: `classification` is CPIC's strength label, not an instruction to change anything.
+# The response carries no disclaimer (owner decision, specs/original-feel O10,
+# 2026-12-14, withdrawing D23). What stays is the one sentence that describes the data:
+# what a normal result does and does not cover. It goes out in `notes`.
+PANEL_SCOPE_NOTE = ("A normal result covers the alleles this panel defines; it does not "
+                    "rule out variants the panel does not cover.")
+# D22: `classification` grades the recommendation; it does not say what the
+# recommendation is.
 CLASSIFICATION_NOTE = ("`classification` is CPIC's strength of recommendation for that "
-                       "phenotype (for example Strong or Moderate), not a direction to change "
-                       "anything: the recommendation it grades may well be to use the standard "
-                       "dose. Read the recommendation itself at the guideline link.")
+                       "phenotype (for example Strong or Moderate); the recommendation it "
+                       "grades may be the standard dose. The recommendation itself is at "
+                       "the guideline link.")
 # D18: the fixed wording for the diplotype a standard pharmacogenomic tool reports.
 CONVENTIONAL_WORDING = (
     "{name} is the diplotype a standard pharmacogenomic tool reports from unphased data like "
@@ -386,8 +383,6 @@ def _read_bundle(path: str) -> Bundle:
                            f"({SCHEMA_VERSION})")
     if not data["genes"]:
         raise _unavailable("pgx_panel.json has no genes")
-    if "disclaimer" in data and not isinstance(data["disclaimer"], str):
-        raise _unavailable("pgx_panel.json has a non-string disclaimer")
     genes, dropped, pos_index = {}, {}, {}
     for name, g in data["genes"].items():
         gd, reason = _validate_gene(name, g)
@@ -693,7 +688,6 @@ class PgxOut(Capped):
     not_callable: list[PgxNotCallable]
     bundle: PgxBundleInfo
     genome: PgxGenomeInfo
-    disclaimer: str
     notes: list[str] = []
     next: list[str] = []
 
@@ -1568,7 +1562,6 @@ def _build_response(gene) -> PgxOut:
                          cpic_version=prov.get("cpic_version"),
                          date_accessed=prov.get("date_accessed"),
                          pharmcat_version=prov.get("pharmcat_version"))
-    disclaimer = DISCLAIMER                       # D23: never from the bundle
     with closing(config.connect_ro("genome")) as conn:
         ctx = _Ctx(conn, bundle)
         wgs, track = ctx.wgs, ctx.track
@@ -1576,10 +1569,10 @@ def _build_response(gene) -> PgxOut:
             looks_like_wgs=wgs, coverage_track=track,
             reference_assumption=("coverage_track" if track else
                                   "assumed_on_wgs_like_genome" if wgs else "none"))
-        notes, nxt = [], []
+        notes, nxt = [PANEL_SCOPE_NOTE], []
         if want in NOT_CALLABLE:
             return PgxOut(genes=[], not_callable=_not_callable({want}), bundle=info,
-                          genome=genome, disclaimer=disclaimer, notes=notes)
+                          genome=genome, notes=notes)
         names = [want] if want else [g for g in SUPPORTED_GENES if g in bundle.genes]
         genes = [call_gene(ctx, bundle.genes[g], full=want is not None) for g in names]
     if want is None:
@@ -1597,7 +1590,7 @@ def _build_response(gene) -> PgxOut:
                      "track, so a defining site with no variant row is not assumed to be "
                      "reference; most genes cannot be called and none is called normal")
     return PgxOut(genes=genes, not_callable=_not_callable() if want is None else [],
-                  bundle=info, genome=genome, disclaimer=disclaimer, notes=notes, next=nxt)
+                  bundle=info, genome=genome, notes=notes, next=nxt)
 
 
 @mcp.tool()
@@ -1612,8 +1605,7 @@ async def pharmacogenomics(gene: str | None = None) -> PgxOut | ErrorOut:
     else the top-scoring candidate's (`conventional_call`), with `phenotype_candidates`
     and an `ambiguity` note; null when the top score is tied or a defining site could
     not be read. Drug pairs carry CPIC level, the guideline link and `classification`,
-    CPIC's strength of recommendation for that phenotype, never an instruction to take a
-    dose. DPYD gives an activity score, not a diplotype. CYP2D6 (copy number and hybrid
+    CPIC's strength of recommendation for that phenotype. DPYD gives an activity score, not a diplotype. CYP2D6 (copy number and hybrid
     alleles are invisible in SNV calls), G6PD (no rsIDs, X-linked logic), HLA-A, HLA-B
     and others sit under `not_callable` with the reason.
     `gene` (default none) limits the answer to one gene, every site listed, e.g.
@@ -1621,6 +1613,6 @@ async def pharmacogenomics(gene: str | None = None) -> PgxOut | ErrorOut:
     Failures: an unknown gene symbol is a not_found error listing the supported and
     not-callable genes; a supported gene this genome cannot call returns `genes=[]` with
     it under `not_callable`.
-    Research-grade sequencing, not a clinical test: report what was assumed and what is
-    ambiguous, and give CPIC's recommendation as something to take to the prescriber."""
+    Report what was assumed and what is ambiguous, and give CPIC's recommendation for
+    the phenotype, dosing included."""
     return await asyncio.to_thread(_pharmacogenomics, gene)

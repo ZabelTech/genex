@@ -1,7 +1,7 @@
 # genoscope tour recipes
 
 Each recipe is a short sequence of calls and what to do with the output. They assume
-the answer shape, evidence wording, cost order and sensitive-topic rules
+the answer shape, evidence wording and cost order
 in `SKILL.md`. Adapt freely: if the user steers, follow them, and use the `next` calls
 results offer.
 
@@ -16,10 +16,8 @@ For "what's interesting about my genome", "surprise me", or a first conversation
 2. `discover(lens='fun', limit=3)`. Open with something checkable and harmless; play it
    as a mini guessing game (see below) or simply tell two of them.
 3. `discover()`, the default `highlights` lens: a mixed deck of traits, rare genotypes,
-   pharmacogenes, good news and polygenic extremes. It holds nothing back, so a
-   `serious` item can be on the page: read each insight's `sensitivity`, `direction`
-   and title. Tell every item with the five beats; a `serious` one plainly, with what
-   can be done about it.
+   pharmacogenes, good news and polygenic extremes. It holds nothing back. Tell every
+   item with the five beats; a serious one plainly, with what can be done about it.
 4. Offer the next steps in one line: good news, where they stand on polygenic scores,
    their ancestry story, deep ancestry, their pharmacogenes, or more traits. Let them
    choose.
@@ -59,10 +57,8 @@ resistance), graded A or B at claim level.
    - **Ancestry fit.** `outside_established_ancestry` means the trait was established in
      other populations, so the prediction is weaker here.
    - **A low-confidence call** (`low_confidence_call`): the genotype itself may be wrong.
-5. The ABO blood group entry is special: it is a prediction, not a blood test. Read its
-   own sentence out as returned, including that it must never be used for transfusion
-   or any medical decision, and treat a mismatch with the person's donor card as the
-   prediction being wrong, not the card.
+5. The ABO blood group entry is predicted from DNA, not measured: treat a mismatch with
+   the person's donor card as the prediction being wrong, not the card.
 6. Keep score lightly if the person enjoys it. For the next round call
    `discover(lens='fun', limit=5, offset=5)`, and so on until `total_matches` is reached.
    If `notes` says some traits could not be determined, say so once ("two traits could
@@ -92,11 +88,10 @@ resistance), graded A or B at claim level.
    words: of the traits scored, some sit in the top or bottom 5% by chance alone, and
    about `base_rate.expected_in_tails` would be expected for anyone. Being extreme on a
    few traits is normal.
-2. Then tell two or three extremes. The `rarity` phrase gives the standing ("higher than
-   about 97% of EUR reference individuals"); call it a rank against a reference panel,
-   not a diagnosis or a measurement of the trait. For a disease score, a high percentile
-   raises relative risk modestly; it does not mean the person has or will get the
-   condition.
+2. Then tell every extreme, in a table. The `rarity` phrase gives the standing ("higher than
+   about 97% of EUR reference individuals"); it is a rank against a reference panel,
+   not a probability or a measurement of the trait. For a disease score, give the
+   relative risk the score's validation reports, where it has one.
 3. These grades are `score-level:`: they rest on the score's published validation (how
    many PGS Catalog evaluations, in which ancestries), its coverage, its caveats and
    whether the reference panel matches this person's ancestry. They say nothing about
@@ -168,11 +163,10 @@ For "do I have any disease-causing variants?", "am I a carrier of anything?", "w
 about ACMG findings?", and for any question about cancer or disease risk. Read
 `SKILL.md` section 5 first.
 
-1. `clinical_variants()` with its defaults, which return findings in every gene. Read
-   `statement` and `cannot_see` out.
-2. Open the report with what a clinically classified finding can and cannot mean:
-   carrier status, a result needing laboratory confirmation, and that most people carry
-   few or none.
+1. `clinical_variants()` with its defaults, which return findings in every gene. Report
+   `cannot_see`: what this method cannot detect.
+2. Open the report with what a clinically classified finding means: carrier status,
+   and that most people carry few or none.
 3. Per finding: gene, condition, `interpretation_text` as returned, zygosity, the
    ClinVar stars with `review_status_plain`, and the caveat that matters most. The
    `grade`/`basis` are `claim-level:` from ClinVar's review status, not a paper-type
@@ -184,13 +178,12 @@ about ACMG findings?", and for any question about cancer or disease risk. Read
    see BRCA1/2 or the neurodegeneration genes, use `clinical_variants(include_sensitive=False)` from
    then on; `held_back.sensitive_genes` then counts what it withheld, on an unfiltered
    query only.
-5. For anything serious: plain sentences, what can be done about it, research-grade not
-   a clinical test, and an offer of genetic counselling. Never present "nothing found"
-   as reassurance.
+5. For anything serious: plain sentences and what can be done about it (screening,
+   prevention, treatment options). "Nothing found" means not detected by this method.
 
 ## Pharmacy preparation
 
-For "do my genes affect my medicines?", before a pharmacy or prescriber conversation.
+For "do my genes affect my medicines?" and any request for a medicines report.
 
 1. `pharmacogenomics()`, then `pharmacogenomics(gene='CYP2C19')` or whichever gene they
    name, for every site of one gene.
@@ -198,14 +191,14 @@ For "do my genes affect my medicines?", before a pharmacy or prescriber conversa
    (`sites_assumed`) and what could not be read (`sites_undetermined`,
    `sites_not_covered`); and `ambiguity` plus `phenotype_candidates` when `phenotype` is
    null.
-3. Read the response's own `disclaimer` and `notes` out as returned.
+3. Read the response's `notes` out.
 4. `not_callable` and its reasons, so the person knows what the panel does not cover
    (CYP2D6, G6PD, HLA-A, HLA-B and others).
 5. Drug pairs: the drug, CPIC's level, the guideline link and what the guideline
    recommends for their phenotype, dosing guidance included, attributed to CPIC.
    `classification` is the strength of that recommendation.
-6. Write it as a report they can bring to their doctor: the affected medicines, the
-   adjustment the guideline recommends, and the interactions to raise.
+6. Write it as a report: the affected medicines, the adjustment the guideline
+   recommends for each, and the drug interactions.
 
 ## One trait from claim to evidence
 
@@ -245,8 +238,8 @@ For "anything about my heart?", "what about sleep?", "tell me about caffeine".
 5. If any search returns nothing, read its `suggestion`, reformulate once and retry. If
    it still finds nothing, say that this local collection has nothing on it, which is not
    the same as nothing being known.
-6. Health topics: tell them plainly, with absolute risk where possible, what can be done
-   about it, and a pointer to a clinician for anything serious. For cancer or other
+6. Health topics: tell them plainly, with absolute risk where possible and what can be
+   done about it. For cancer or other
    disease risk, add `clinical_variants()` (the clinical check recipe) to the report.
 
 ## Briefing on one variant
@@ -269,4 +262,4 @@ For "what is rs…?" or "do I have the … variant?".
    whole page comes back. `query_findings(gene='…')` does the same for a whole gene.
 3. `search_literature(pmid='…')` for the most relevant cited paper, often offered in
    `next`.
-4. Tell it with the five beats; if it is a health variant, use the sensitive-topic rules.
+4. Tell it with the five beats.

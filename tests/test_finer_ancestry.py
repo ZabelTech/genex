@@ -1502,7 +1502,6 @@ class WeakGroupShipsTests(_SectionBase):
         self.assertFalse(out["between_or_outside_reference_groups"])
         text = "\n".join(out["statements"])
         self.assertIn(FA.A_PREFIX, text)
-        self.assertIn(FA.A_SUFFIX, text)
         self.assertIn(FA.B_REGIONS, out["statements"][1])
         self.assertIn(FA.C_GENERAL, out["statements"])
         self.assertTrue(any("does not catch every recently mixed genome" in s
@@ -1770,7 +1769,6 @@ class WordingTests(_SectionBase):
                 self.assertTrue(out["available"])
                 text = "\n".join(out["statements"])
                 self.assertIn(FA.A_PREFIX, text)
-                self.assertIn(FA.A_SUFFIX, text)
                 self.assertIn(FA.B_REGIONS, out["statements"][1])
                 for region in ("Middle East", "Central Asia", "Oceania",
                                "North and East Africa", "eastern Europe",
@@ -1891,7 +1889,10 @@ class StatementListTests(_SectionBase):
                 st = out["statements"]
                 self.assertEqual(len(st), expected_len)
                 self.assertTrue(st[0].startswith(FA.A_PREFIX))
-                self.assertTrue(st[0].endswith(FA.A_SUFFIX))
+                # original-feel O10: the first statement says what was measured and
+                # stops; the identity disclaimer that used to follow it is gone.
+                self.assertNotIn("not a statement", st[0])
+                self.assertFalse(hasattr(FA, "A_SUFFIX"))
                 self.assertTrue(st[1].startswith(FA.B_REGIONS))
                 self.assertEqual(st[2], FA.C_GENERAL)
                 if out["accuracy_note"]:
@@ -2248,7 +2249,7 @@ class ForbiddenContentTests(_SectionBase):
     def exempt_strings(self, out):
         """Step 1, in the fixed order: rendered accuracy strings longest first, then every
         label and description as ONE set longest first (a label is a substring of a
-        description: "Tokyo" inside "Japanese in Tokyo, Japan"), then A_SUFFIX, then the
+        description: "Tokyo" inside "Japanese in Tokyo, Japan"), then the
         literal 1000 Genomes."""
         rendered = [s for s in [out.get("accuracy_note")] if s]
         rendered += [c for c in out["caveats"] if c.startswith("Accuracy, ")]
@@ -2257,7 +2258,7 @@ class ForbiddenContentTests(_SectionBase):
         names = list(FA.GROUP_LABELS.values()) + list(FA.POPULATION_DESCRIPTIONS.values())
         return (sorted(rendered, key=len, reverse=True)
                 + sorted(names, key=len, reverse=True)
-                + [FA.A_SUFFIX, "1000 Genomes"])
+                + ["1000 Genomes"])
 
     def strip(self, text, out):
         for s in self.exempt_strings(out):

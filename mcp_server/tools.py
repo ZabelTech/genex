@@ -2115,7 +2115,7 @@ async def polygenic_scores(topics: list[str] | str | None = None,
     Failures: an unknown topic -> rejected with the valid list; an invalid `order_by`
     -> error with the choices; a `population` no stored panel has is not rejected:
     the most populated panel is used and `ancestry_flag` marks it. A percentile is a
-    rank, not a diagnosis."""
+    rank in the panel."""
     if order_by not in _PRS_ORDER:
         raise GenoscopeError(f"invalid order_by; choose one of {list(_PRS_ORDER)}")
     if isinstance(topics, str):
@@ -3092,7 +3092,7 @@ _SCORE_PREFIX = "score-level: "     # polygenic score (the score's published val
 _BASIS_PREFIXES = (_CLAIM_PREFIX, _PROXY_PREFIX, _SCORE_PREFIX)
 
 # ── actionability (spec §4.1) ────────────────────────────────────────────────
-_ACTIONABILITIES = ("none", "lifestyle", "discuss_with_clinician")
+_ACTIONABILITIES = ("none", "lifestyle", "prescribing")
 # Matched on the PANEL ENTRY id (traits_panel.json `id`), not on Insight.id: two of the
 # three are single-SNP traits whose insight id is the rsID (rs671, rs1229984). A code-side
 # list, because a new JSON key would have to loosen the strict panel key check (D6).
@@ -3220,7 +3220,7 @@ def _actionability(source, panel_id=None) -> str:
     """Whether a source this server reads defines something to do (spec §4.1). `panel_id`
     is the traits_panel.json entry id, not `Insight.id`."""
     if source == "cpic":
-        return "discuss_with_clinician"
+        return "prescribing"
     if source == "curated_panel" and panel_id in _LIFESTYLE_PANEL_IDS:
         return "lifestyle"
     return "none"
@@ -4013,12 +4013,10 @@ _PGX_TITLE = "{gene}: {phenotype}"
 # D24: the level is stated PER DRUG. The old template put the best level on every drug in
 # the list, so "guidance (level A) for amitriptyline, brivaracetam, citalopram ..." was
 # false for each level-B drug in it, and `basis` repeated the same claim.
-_PGX_WHY = ("{phenotype} for {gene}; CPIC has prescribing guidance at {levels}; raise it "
-            "with a prescriber or pharmacist before or when one of them is prescribed")
+_PGX_WHY = "{phenotype} for {gene}; CPIC has prescribing guidance at {levels}"
 _PGX_BASIS = ("CPIC guidance for {n} gene-drug pair(s) ({counts}); grades the guideline, "
               "not this genotype call")
 _PGX_PLACEHOLDERS = ("{gene}", "{phenotype}", "{levels}", "{counts}", "{n}")
-_PGX_NOT_A_PRESCRIPTION = "this is not a prescribing instruction"
 # D23(b): said on the insight itself, not only in the response notes.
 _PGX_OTHER_GENE_RE = re.compile(r"; see the ([^;]*?) result in this response")
 _PGX_ASSUMED_CAVEAT = ("phenotype_from_assumed_reference: no site of this gene was "
@@ -4175,10 +4173,10 @@ def _pgx_insight(g, bundle, pgx) -> Insight | None:
         return None
     best = min((d.level for d in pairs), key=lambda v: _PGX_LEVEL_RANK[v])
     title = _PGX_TITLE.format(gene=g.gene, phenotype=g.phenotype)
-    caveats = [f"call_confidence:{g.confidence}", _PGX_NOT_A_PRESCRIPTION]
+    caveats = [f"call_confidence:{g.confidence}"]
     # D23(b). A phenotype resting ENTIRELY on assumed-reference sites is an inference from
     # the absence of rows, not a measurement: it never carries grade A and never carries
-    # `discuss_with_clinician`, because a card that invites a conversation with a
+    # `prescribing`, because a card that invites a conversation with a
     # prescriber must rest on something the sequencing actually saw.
     assumed_only = g.sites_measured == 0 and g.sites_assumed > 0
     grade = "B" if (assumed_only or best != "A") else "A"
@@ -5259,7 +5257,7 @@ _DECK_SOURCE_LIMIT = 25     # each source is cut here BEFORE the deck is built (
 _HIGHLIGHTS_LIMIT = 8       # D8; every other lens keeps 5
 _LENS_LIMIT = 5
 _LOWER_GRADE = {"A": "B", "B": "C", "C": "D"}
-_ACTIONABLE_VALUES = ("discuss_with_clinician", "lifestyle")
+_ACTIONABLE_VALUES = ("prescribing", "lifestyle")
 _CLINICAL_NEXT = "clinical_variants()"
 
 

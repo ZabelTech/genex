@@ -63,3 +63,8 @@ Taken by the orchestrator on the research's and the verifier's judgement calls
   bounded in both validators (`pos < 2**31`), and no code path in the lens may raise
   out of a worker thread: the undetermined-reason lookup falls back to a fixed token
   instead of a bare `next()`. (Review findings 2 and 7.)
+
+- **Superseded in part 2026-12-14 by owner decision (`specs/original-feel` O10).** Every
+  disclaimer, referral and hedge this spec required in tool output is removed; the
+  descriptions of data quality stay. `specs/original-feel/decisions.md` O10 lists what
+  changed here.

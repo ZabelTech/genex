@@ -669,13 +669,14 @@ class InterpretationTests(unittest.TestCase):
             self.assertNotIn("carrier", t.lower(), t)
 
 
-# ─── D25: fixed safety texts, copied from spec.md as literals ────────────────
+# ─── D25: fixed texts, copied from spec.md as literals ───────────────────────
+# original-feel O10 (owner, 2026-12-14) removed every disclaimer and hedge from them:
+# "research-grade", "confirm in a clinical laboratory", "not a diagnosis", "discuss
+# with a genetic professional" and the counselling offer. What is left describes the
+# data. `NoDisclaimerTests` below fails if one comes back.
 _LIT_STATEMENT = (
-    "ClinVar release {date}. These are research-grade sequencing results, matched to "
-    "ClinVar's pathogenic and likely pathogenic variants. They have not been "
-    "confirmed by a clinical laboratory and must be confirmed in one, with a genetic "
-    "professional, before any medical decision. This is not a diagnosis, and not "
-    "population screening.")
+    "ClinVar release {date}. Whole-genome sequencing calls matched by position and "
+    "alleles to ClinVar's pathogenic and likely pathogenic variants.")
 _LIT_CANNOT_SEE = [
     ("Copy-number and structural variants (deletions or duplications of whole exons "
      "or genes)."),
@@ -684,40 +685,35 @@ _LIT_CANNOT_SEE = [
      "this version (factor V Leiden is the best-known example)."),
     ("Regions that short reads call poorly (for example the CFTR poly-T region, the "
      "homopolymer and pseudogene regions)."),
-    ("Absence of a finding is not a clean bill of health: variants ClinVar has not "
-     "classified, classified as uncertain or conflicting, or that are not yet known "
-     "are not shown."),
+    ("Variants ClinVar has not classified, classified as uncertain or conflicting, or "
+     "that are not yet known are not shown."),
 ]
 _LIT_INTERPRETATION = [
     ("ClinVar records this variant as pathogenic with low penetrance: many people who "
      "have it never develop the condition. The number of copies and the modes of "
-     "inheritance are listed beside it. This is not a prediction that a condition "
-     "will develop."),
+     "inheritance are listed beside it."),
     ("This is a variant in mitochondrial DNA, which is inherited from the mother. How "
      "many of the mitochondrial copies carry it (heteroplasmy) was not measured."),
     ("Only one X chromosome copy is present at this position. For a variant linked to "
-     "an X-linked condition, one copy is usually enough for the condition to show. "
-     "This is not a diagnosis."),
+     "an X-linked condition, one copy is usually enough for the condition to show."),
     ("A single copy of a variant on the X chromosome, linked to an X-linked "
      "condition. In a person with two X chromosomes, expression varies and can be "
      "absent or mild; a single copy in a person with one X chromosome is unexpected "
-     "and the call should be rechecked. This is not a diagnosis."),
+     "and the call should be rechecked."),
     ("Two different pathogenic or likely pathogenic variants were found in this gene. "
      "They could be on the same copy of the gene or on different copies, and "
      "short-read data cannot tell which. Only if they are on different copies is the "
      "person likely to be affected by a recessive condition."),
     ("Two copies (or the only X copy) of a variant ClinVar links to a recessive or "
-     "X-linked condition. This is consistent with the condition being present. It is "
-     "not a diagnosis."),
+     "X-linked condition. This is consistent with the condition being present."),
     ("One copy is enough to be associated with the condition. Whether, when and how "
      "severely it shows (penetrance) varies from person to person."),
     ("A carrier finding: one copy of a variant linked to a recessive condition, in a "
      "gene with no dominant condition recorded. A single copy usually causes no "
-     "condition. It matters for family planning. Confirm in a clinical laboratory."),
+     "condition. It matters for family planning."),
     ("This gene is linked to both recessive and dominant conditions, so a single copy "
      "may have no effect or may be relevant to health; these data cannot tell which. "
-     "The modes of inheritance are listed beside the finding. Discuss with a genetic "
-     "professional."),
+     "The modes of inheritance are listed beside the finding."),
     ("The modes of inheritance found for this gene (listed beside the finding, if "
      "any) do not allow a reading of this call: none are recorded, or they are ones "
      "this tool does not interpret, or they do not say which one applies to this "
@@ -727,7 +723,7 @@ _LIT_INTERPRETATION = [
 _LIT_SENTENCES = {
     "low_confidence_call": (
         "The call has weak support (low read depth, low genotype quality or a failed "
-        "filter); confirm it before anything else."),
+        "filter)."),
     "low_penetrance": (
         "ClinVar marks this variant as low penetrance: many people who have it never "
         "develop the condition."),
@@ -752,8 +748,8 @@ _LIT_SENTENCES = {
         "shown as a finding; it still counts for the two-variant reading and its "
         "ClinVar id is listed."),
     "partner_call_low_confidence": (
-        "The other variant in this gene has a low-confidence call; confirm it before "
-        "reading the two together."),
+        "The other variant in this gene has a low-confidence call, so the two-variant "
+        "reading is uncertain."),
     "single_submitter": (
         "A single submitter classified this variant using published criteria (1 "
         "star); one claim is weaker evidence than several labs agreeing."),
@@ -788,15 +784,15 @@ _LIT_ROW_TOKENS = ["risk_allele_low_penetrance", "mitochondrial_variant",
                    "single_variant_recessive_or_dominant_unclear",
                    "inheritance_not_determined"]
 _LIT_SENSITIVE_NOTE = (
-    "{n} finding(s) in genes that carry a second opt-in were not shown. Some of these "
-    "conditions have no effective prevention or treatment; consider whether you want to "
-    "know before including them. A genetic counsellor can help.")
+    "{n} finding(s) in genes that carry a second opt-in were not shown.")
 _LIT_SENSITIVE_GENE_QUERY_NOTE = (
-    "Findings in this gene are shown only with include_sensitive=True. Some conditions "
-    "in this group have no effective prevention or treatment; consider whether you want "
-    "to know before including them. A genetic counsellor can help.")
-_LIT_DOCSTRING = ("a finding must be confirmed in a clinical laboratory, with a genetic "
-                  "professional, before any decision")
+    "Findings in this gene are shown only with include_sensitive=True.")
+_LIT_DOCSTRING = ("A missing finding was not detected by this method: `cannot_see` "
+                  "lists what it misses.")
+# The phrases O10 removed. Matched case-insensitively against every fixed text.
+_DISCLAIMERS = ("research-grade", "clinical laborator", "not a diagnosis", "diagnos",
+                "medical decision", "genetic professional", "counsel", "clean bill",
+                "want to know", "confirm it", "reassur")
 
 
 class FixedTextLiteralTests(unittest.TestCase):
@@ -826,10 +822,43 @@ class FixedTextLiteralTests(unittest.TestCase):
         self.assertEqual(clinical.SENSITIVE_NOTE, _LIT_SENSITIVE_NOTE)
         self.assertEqual(clinical.SENSITIVE_GENE_QUERY_NOTE, _LIT_SENSITIVE_GENE_QUERY_NOTE)
 
-    def test_docstring_says_confirm_in_a_clinical_lab(self):
+    def test_docstring_says_what_a_missing_finding_means(self):
+        """Why: the one fact about the method a caller must not lose: "nothing returned"
+        is "not detected by this method", and `cannot_see` says what it misses."""
         tools = {t.name: t for t in run(mcp.list_tools())}
         self.assertIn(_LIT_DOCSTRING,
                       " ".join(tools["clinical_variants"].description.split()))
+
+
+class NoDisclaimerTests(unittest.TestCase):
+    """original-feel O10: the owner asked for every disclaimer and hedge to go, from the
+    tool's output as well as its description, keeping only descriptions of the data. A
+    later edit that puts one back would silently restore the cautious tone."""
+
+    def _texts(self):
+        tools = {t.name: t for t in run(mcp.list_tools())}
+        yield "docstring", tools["clinical_variants"].description
+        yield "STATEMENT", clinical.STATEMENT
+        for i, t in enumerate(CANNOT_SEE):
+            yield f"CANNOT_SEE[{i}]", t
+        for k, t in {**INTERPRETATION_TEXT, **CAVEAT_TEXT, **RULE_NOTES}.items():
+            yield k, t or ""
+        for name in ("SENSITIVE_NOTE", "SENSITIVE_GENE_QUERY_NOTE", "FILTERED_SENSITIVE_NOTE",
+                     "NO_CONSEQUENCE_NOTE", "RECESSIVE_CONDITION_NOTE"):
+            yield name, getattr(clinical, name)
+
+    def test_no_fixed_text_carries_a_disclaimer(self):
+        for where, text in self._texts():
+            for phrase in _DISCLAIMERS:
+                self.assertNotIn(phrase, text.lower(), f"{where} says {phrase!r}")
+
+    def test_what_describes_the_data_is_still_said(self):
+        """Why: removing the hedges must not remove the quality descriptions the owner
+        asked to keep: what the method cannot detect, and how weak a call is."""
+        self.assertEqual(len(CANNOT_SEE), 5)
+        self.assertIn("low read depth", CAVEAT_TEXT["low_confidence_call"])
+        self.assertIn("low penetrance", INTERPRETATION_TEXT["risk_allele_low_penetrance"])
+        self.assertIn("uncertain", CAVEAT_TEXT["partner_call_low_confidence"])
 
 
 class GenotypeTests(unittest.TestCase):
@@ -1342,7 +1371,7 @@ class MainWorldTests(_World):
         self.assertNotIn("condition_not_specified", g_.caveats)
 
     def test_fixed_texts_on_every_success_path(self):
-        """Why: spec test 18. The research-grade statement, the cannot-see list, the
+        """Why: spec test 18. The statement, the cannot-see list, the
         release and the citation must travel with every answer, even an empty one."""
         for kw in ({}, {"gene": "NOPE"}, {"gene": "RECD"}, {"gene": "BRCA2"},
                    {"gene": "BRCA2", "include_sensitive": False},   # D14's fixed answer

@@ -225,8 +225,8 @@ class SensitivityTests(unittest.TestCase):
 
 
 class ActionabilityTests(unittest.TestCase):
-    def test_pharmacogene_insight_is_discuss_with_clinician(self):
-        self.assertEqual(tools._actionability("cpic"), "discuss_with_clinician")
+    def test_pharmacogene_insight_is_prescribing(self):
+        self.assertEqual(tools._actionability("cpic"), "prescribing")
 
     def test_the_three_lifestyle_panel_ids(self):
         for pid in ("lactase_persistence", "alcohol_flush_aldh2", "alcohol_flush_adh1b"):
@@ -508,8 +508,7 @@ def pgene(gene, phenotype, drugs=(), *, candidates=None, confidence="high",
 def pgx_out(*genes):
     return pgx.PgxOut(genes=list(genes), not_callable=[], bundle=pgx.PgxBundleInfo(),
                       genome=pgx.PgxGenomeInfo(looks_like_wgs=True, coverage_track=False,
-                                               reference_assumption="none"),
-                      disclaimer=pgx.DISCLAIMER)
+                                               reference_assumption="none"))
 
 
 @contextmanager
@@ -651,7 +650,7 @@ class PgxSourceTests(unittest.TestCase):
     def test_the_drug_list_is_alphabetical_and_capped_at_five(self):
         drugs = [pdrug(n, "A") for n in ("g", "f", "e", "d", "c", "b", "a")]
         i = self.only(pgene("CYP2C19", "Poor Metabolizer", drugs))
-        self.assertIn("at A for a, b, c, d, e and 2 more;", i.why)
+        self.assertTrue(i.why.endswith("at A for a, b, c, d, e and 2 more"))
 
     def test_ranking_is_grade_then_gene_and_min_evidence_withholds(self):
         genes = [pgene("TPMT", "Poor Metabolizer", [pdrug("x", "B")]),
@@ -667,9 +666,7 @@ class PgxSourceTests(unittest.TestCase):
     def test_caveats_carry_the_call_confidence_and_the_genes_own_caveats(self):
         i = self.only(pgene("CYP2C19", "Poor Metabolizer", [pdrug("x", "A")],
                             confidence="moderate", caveats=["a bundle caveat"]))
-        self.assertEqual(i.caveats, ["call_confidence:moderate",
-                                     "this is not a prescribing instruction",
-                                     "a bundle caveat"])
+        self.assertEqual(i.caveats, ["call_confidence:moderate", "a bundle caveat"])
 
     def test_a_bundle_error_propagates_rather_than_producing_a_partial_insight(self):
         with mock.patch.object(pgx, "_pharmacogenomics",
@@ -707,22 +704,29 @@ class PgxSourceTests(unittest.TestCase):
         bare = self._strip(bad, *tools._PGX_PLACEHOLDERS)
         self.assertEqual(tools._PGX_FORBIDDEN_RE.findall(bare), ["increase", "dose"])
 
-    def test_d_why_names_the_prescriber_and_when_to_raise_it(self):
+    def test_d_why_says_what_cpic_has_and_refers_nobody_anywhere(self):
+        """Why: original-feel O10 (owner). `why` states the fact (the phenotype, and that
+        CPIC has prescribing guidance at a level for a drug) and no longer tells the
+        person to raise it with a prescriber or pharmacist."""
         i = self.only(pgene("CYP2C19", "Poor Metabolizer", [pdrug("clopidogrel", "A")]))
-        self.assertIn("prescriber or pharmacist", i.why)
-        self.assertIn("before or when one of them is prescribed", i.why)
-        self.assertIn("CPIC has prescribing guidance", i.why)
+        self.assertEqual(i.why, "Poor Metabolizer for CYP2C19; CPIC has prescribing "
+                                "guidance at A for clopidogrel")
+        for gone in ("prescriber", "pharmacist", "raise it"):
+            self.assertNotIn(gone, i.why)
 
-    def test_e_the_insight_says_it_is_not_a_prescribing_instruction(self):
+    def test_e_the_caveats_describe_the_call_and_carry_no_disclaimer(self):
+        """Why: O10. A caveat is a statement about data quality (how confident the call
+        is); "this is not a prescribing instruction" was a disclaimer and is gone."""
         i = self.only(pgene("CYP2C19", "Poor Metabolizer", [pdrug("clopidogrel", "A")]))
-        self.assertIn("this is not a prescribing instruction", i.caveats)
+        self.assertTrue(i.caveats[0].startswith("call_confidence:"))
+        self.assertFalse([c for c in i.caveats if "prescribing instruction" in c])
 
     def test_the_fields_a_pharmacogene_insight_leaves_null(self):
         i = self.only(pgene("CYP2C19", "Poor Metabolizer", [pdrug("clopidogrel", "A")]))
         self.assertEqual((i.call, i.rarity, i.direction, i.magnitude, i.genotype),
                          (None, None, None, None, None))
         self.assertEqual((i.actionability, i.sensitivity),
-                         ("discuss_with_clinician", "health"))
+                         ("prescribing", "health"))
         self.assertEqual(i.next, ['pharmacogenomics(gene="CYP2C19")'])
         self.assertEqual(i.evidence.associations, [])
 
@@ -740,7 +744,7 @@ class PgxSourceTests(unittest.TestCase):
             name, res = resolve_next(i.next[0])
         self.assertEqual(name, "pharmacogenomics")
         self.assertIsInstance(res, dict)
-        self.assertIn("error" if res.get("error") else "disclaimer", res)
+        self.assertIn("error" if res.get("error") else "genes", res)
 
 
 # ─── 5. the `highlights` deck (spec §6; D8, D9, D13) ─────────────────────────
@@ -1267,7 +1271,7 @@ class ActionableTests(unittest.TestCase):
             out = self.act(paths, min_evidence="D", limit=25)
         self.assertEqual([(i.id, i.actionability, i.evidence.grade)
                           for i in out.insights],
-                         [("CYP2C19", "discuss_with_clinician", "B"),
+                         [("CYP2C19", "prescribing", "B"),
                           ("rs1229984", "lifestyle", "B")])
 
     def test_grade_breaks_ties_within_a_band(self):
@@ -1291,7 +1295,7 @@ class ActionableTests(unittest.TestCase):
 
     def test_only_the_two_actionability_values_reach_the_lens(self):
         self.assertEqual(tools._ACTIONABLE_VALUES,
-                         ("discuss_with_clinician", "lifestyle"))
+                         ("prescribing", "lifestyle"))
         out = self.act(self.world("m"), min_evidence="D", limit=25)
         self.assertTrue(out.insights)
         for i in out.insights:

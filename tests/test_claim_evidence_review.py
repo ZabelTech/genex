@@ -54,7 +54,7 @@ def wgs_world(path, *, pgx_rows=(("CYP2C19", "rs4244285", "1/1"),
     `_looks_like_wgs` is false, every pharmacogene comes back `not_determined`, and that
     deck slot, its evidence bar and its share of the withheld count could not be seen at
     all. The default rows make CYP2C19 `*2/*2` Poor Metabolizer with ONE MEASURED site, so
-    the card is grade A and `discuss_with_clinician` rather than the assumed-reference
+    the card is grade A and `prescribing` rather than the assumed-reference
     form of D23(b)."""
     paths = build_world(path, **kw)
     c = sqlite3.connect(paths["genome"])
@@ -212,7 +212,7 @@ class Cyp3a5InversionTests(PgxCase):
         with pgx_genes(gene(1, 6)):
             measured = tools._discover_pgx("D").insights[0]
         self.assertEqual((measured.evidence.grade, measured.actionability),
-                         ("A", "discuss_with_clinician"))
+                         ("A", "prescribing"))
         self.assertNotIn(tools._PGX_ASSUMED_CAVEAT, measured.caveats)
 
     def test_an_assumed_only_insight_cannot_reach_the_actionable_lens(self):
@@ -1345,7 +1345,7 @@ class RealSourceDeckTests(unittest.TestCase):
         cpic = [i for i in out.insights if i.source == "cpic"]
         self.assertEqual([i.id for i in cpic], ["CYP2C19"], [i.id for i in out.insights])
         self.assertEqual((cpic[0].evidence.grade, cpic[0].actionability),
-                         ("A", "discuss_with_clinician"))
+                         ("A", "prescribing"))
         self.assertEqual(cpic[0].kind, "pharmacogene")
         # it survives the strictest bar, and the deck's own position for it is third
         strict = self.deck(min_evidence="A", limit=25)

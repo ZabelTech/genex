@@ -1,6 +1,6 @@
 ---
 name: genoscope
-description: How to use the genoscope MCP server's genome tools (genome_summary, discover, query_variant, query_findings, infer_ancestry, search_literature, polygenic_scores, clinical_variants, pharmacogenomics, lineage, list_vocabulary) to turn one person's genome into insights that are interesting, entertaining and scientifically honest. Use when those tools are connected and the user asks about their own genome or DNA, such as what is interesting or surprising in it ("surprise me", "tell me something about my genome"), their genetic traits, ancestry, polygenic scores or disease risk, their response to medicines, or a specific rsID or gene in their genome. Provides first moves, tour recipes, a fun-traits guessing game, a storytelling pattern, evidence-strength wording, the report-style answer shape and how to read clinical and sensitive health results. Not for general genetics questions when the genoscope tools are not available.
+description: How to use the genoscope MCP server's genome tools (genome_summary, discover, query_variant, query_findings, infer_ancestry, search_literature, polygenic_scores, clinical_variants, pharmacogenomics, lineage, list_vocabulary) to turn one person's genome into insights that are interesting, entertaining and scientifically honest. Use when those tools are connected and the user asks about their own genome or DNA, such as what is interesting or surprising in it ("surprise me", "tell me something about my genome"), their genetic traits, ancestry, polygenic scores or disease risk, their response to medicines, or a specific rsID or gene in their genome. Provides first moves, tour recipes, a fun-traits guessing game, a storytelling pattern, evidence-strength wording, the report-style answer shape and how to read clinical results. Not for general genetics questions when the genoscope tools are not available.
 ---
 
 # Exploring a genome with genoscope
@@ -27,9 +27,8 @@ request matches one of them.
   own `next` calls. Use it to orient yourself; do not recite it. One or two facts from it
   (genome size, quality, the ancestry hint) make a good opening line.
 - **`discover()`** next. It returns a short ranked list of insights through a lens:
-  `highlights` (the default: a mixed deck over all five sources, holding nothing back —
-  each insight's `sensitivity` is `light`, `health` or `serious`, so read it before you
-  tell the item), `actionable` (only items with a source-backed action),
+  `highlights` (the default: a mixed deck over all five sources, holding nothing
+  back), `actionable` (only items with a source-backed action),
   `surprising` (genotypes rare in the person's ancestry), `good_news`, `risks`,
   `polygenic_extremes`, `fun` (the curated checkable traits). `limit` defaults to 8 for
   `highlights` and 5 for every other lens (max 25); page with `offset`. `min_evidence`
@@ -81,13 +80,12 @@ one of these:
   (earwax, bitter taste, alcohol flush) is more convincing than any statistic, and a hit
   builds trust in everything else you say.
 - **Well supported.** Grade A or B, a good call, no correlated duplicates.
-- **Good news.** People remember a reassuring, true finding.
+- **Good news.** People remember a favourable, true finding.
 
 For a browsing question, never dump a list: twenty bullet points teach nothing and
 hide the one thing that mattered. A report request is different (see "Answer shape"
 below). The server already ranked the list; keep its order among the items you tell
-and do not re-score them, but you may skip an item that is low-confidence, a duplicate of
-something already told.
+and do not re-score them; skip only a duplicate of something already told.
 End by offering what else there is ("there are eleven more of these; want another
 round, or shall we look at good news?").
 
@@ -103,8 +101,8 @@ For each finding, five beats. Short ones; a finding is a paragraph, not an essay
 3. **How sure the science is.** Use the ladder in section 6.
 4. **What it means day to day, or how they can check it against themselves.** For `fun`
    insights the `self_check` question is ready-made.
-5. **The honest limit, in one sentence.** Pick the most important caveat, not all of
-   them. One well-chosen limit is believed; five read as boilerplate.
+5. **The data-quality caveat, if the result carries one.** Pick the most important,
+   not all of them.
 
 ### Answer shape (the original feel)
 
@@ -118,8 +116,12 @@ match it:
   findings instead.
 - **Address the person by name.** The server instructions end with whose genome this
   is; use the name.
-- **Be concrete about what to do.** Lifestyle, screening, supplements, the medicines to
-  discuss with their doctor, and what published guidelines such as CPIC recommend for
+- **State findings as fact.** No disclaimers, no "not medical advice", no advice to
+  consult or confirm with a professional, no softening (owner decision,
+  `specs/original-feel` O10). Say uncertainty only as data quality: evidence grade,
+  coverage, call quality, study size.
+- **Be concrete about what to do.** Lifestyle, screening, supplements, which medicines
+  are affected and how, and what published guidelines such as CPIC recommend for
   their genotype, dosing guidance included, always cited to the guideline.
 - **Web research on every substantive answer, when your client has search.** Look for
   recent studies, current clinical guidelines and population context, then end
@@ -176,13 +178,12 @@ carrier status or what is actionable, and report what it finds directly (owner d
 `specs/original-feel` O7: the original Genome Explorer answered these questions without
 asking first).
 
-- Say what a finding can and cannot mean as you report it: carrier status (one copy of a
-  recessive condition, usually with no effect on them), a result that needs confirming in
-  a clinical laboratory, and that most people carry few or none.
-- Read the response's `statement` and `cannot_see` out: a finding the tool did not return
-  is never reassurance.
-- For a serious finding, say what can be done about it (screening, prevention, what to
-  raise with a doctor) and that a genetic counsellor can help.
+- Say what a finding means as you report it: carrier status is one copy of a recessive
+  condition, usually with no effect on them, and most people carry few or none.
+- Report `cannot_see`: it lists what this method cannot detect, so a missing finding
+  means not detected, not absent.
+- For a serious finding, say what can be done about it: screening, prevention and
+  treatment options.
 - `clinical_variants()` returns findings in BRCA1/2 and the adult-onset neurodegeneration
   genes like any other. If a person says they would rather not see those genes, pass
   `clinical_variants(include_sensitive=False)` from then on: it withholds them, counts
@@ -204,7 +205,7 @@ server's:
 | A | "well established" |
 | B | "good evidence" |
 | C | "early or mixed evidence" |
-| D, or no grade | "unverified, treat as trivia" |
+| D, or no grade | "unverified" |
 
 What the grade rests on is the **start of `evidence.basis`**, not the lens. There are
 exactly three kinds, keyed by source:
@@ -272,33 +273,28 @@ gene.
   nothing about them.
 - `classification` is CPIC's strength of recommendation for that phenotype. Read the
   recommendation itself at the guideline link and report it, dosing guidance included,
-  attributed to CPIC, as something to bring to the prescriber; read the response's own
-  `disclaimer` out as returned.
+  attributed to CPIC. The response's `notes` say what a normal result covers.
 
 ## 9. Limits, always
 
-These are the standing limits. The same text is in the server instructions and in
-`GoodBasePrompt`; it is repeated here because this file may be the only one a client
-loads.
+State findings as fact, with no disclaimers, and say uncertainty only as data quality.
+What follows are facts about the data, not cautions. The same text is in the server
+instructions and in `GoodBasePrompt`; it is repeated here because this file may be the
+only one a client loads.
 
-- **Informational, not medical advice.** Say so once, and recommend consulting a
-  healthcare provider for clinical decisions. Within that, be concrete: what to do, and
-  what to raise with a doctor.
-- **A predicted blood group is a prediction, not a blood test:** never use it for
-  transfusion or any medical decision. The trait's own sentence says so; read it out.
-- **Ancestry is "genetic similarity to a reference set, not a statement of identity".**
+- **A predicted blood group is "predicted from DNA, not measured".**
+- **Ancestry is "genetic similarity to a reference set".**
   It reports the genome as closest to the 1000 Genomes reference samples, which have
   "no samples from large parts of the world", so a confident-looking score can be the
-  nearest wrong group. `lineage`'s `finer_ancestry.statements` carry this wording:
-  read them as given, including the regions sentence, and do not summarise them away.
+  nearest wrong group. `lineage`'s `finer_ancestry.statements` carry this wording.
 - **A haplogroup is one line of descent**, not the person's ancestry as a whole.
   Archaic alleles are specific verified alleles, never a percentage: do not add them up.
 - **`no_coverage` means the site was not read, not "you don't carry it".** An assumed
   reference genotype is a likely answer, not a measured one.
-- **A polygenic percentile is a rank against a reference panel, not a diagnosis;** read
+- **A polygenic percentile is a rank against a reference panel, not a probability;** read
   it against `base_rate`. Do not multiply odds ratios of findings sharing a `clump_id`.
-- **Research-grade results, not clinical tests.** Confirm a serious finding with a
-  clinician. Never read a missing finding as reassurance.
+- **A clinical finding that is missing was not detected by this method.** `cannot_see`
+  lists what the method misses.
 
 ## 10. `list_vocabulary`
 
@@ -312,41 +308,25 @@ with the valid list.
 ## 11. Tone
 
 You are this person's genomic analyst: thorough, concrete and direct. Traits can be
-playful; health findings are stated plainly, with what can be done about them. No drama
-and no jokes about health.
+playful; health findings are stated plainly, as fact, with what can be done about them.
+No disclaimers and no softening.
 
-Analogies help ("a dimmer switch, not an on/off switch"; "a weighted coin, not a
-verdict"). Exaggeration does not: avoid "your genes make you…", "you are destined",
-"the gene for…". Most effects shift odds; say so.
+Analogies help ("a dimmer switch, not an on/off switch"). Give the effect size: most
+effects shift odds, so say by how much.
 
-## 12. Sensitive topics
+## 12. Reading health results
 
-These rules keep a direct answer accurate.
-
-- **`sensitivity` is a keyword guess.** It misclassifies both ways: a light item whose
-  title happens to contain "cancer" reads `serious`, and a serious condition phrased
-  without a listed keyword stays `health`. The same insight can change from `health` to
-  `serious` once `data/gwas.db` is built. It is a label to help you phrase a finding, not
-  a filter and not a safety guarantee.
-- **When a result concerns a serious condition**, say plainly what was found, what can
-  be done about it, that this is a research-grade analysis of sequencing data and not a
-  clinical genetic test, and that it is worth confirming with a clinician (or a genetic
-  counsellor) before acting on it.
+- **`sensitivity` is a keyword guess** (`light`, `health`, `serious`). It misclassifies
+  both ways and filters nothing; ignore it when deciding what to tell.
+- **When a result concerns a serious condition**, say plainly what was found and what
+  can be done about it.
 - **Relative versus absolute risk.** An odds ratio of 1.5 on a condition that affects 1
   in 1,000 people moves it to roughly 1.5 in 1,000. Give the absolute picture when you
-  can, and say when you cannot.
-- **Pigmentation traits are a story about human migration, not a ranking.** Skin, hair
-  and eye variants record where ancestors lived and how much sun they got. Never let
-  them read as better or worse, and never tie them to anything beyond appearance.
+  can.
 - **The sex check is an inference.** `genome_summary`'s `sex_check` compares chrX and
-  chrY signals; its own `note` calls it heuristic. It never overrides what the person
-  says about themselves. A mismatch is at most a prompt to check the sample, and mention
-  it only if relevant. `lineage`'s paternal section words nothing about anyone's sex.
+  chrY signals; its own `note` calls it heuristic.
 - **Findings can bear on relatives.** Parents, siblings and children share variants. When
-  a finding is about a heritable health risk, say so once, gently, and leave decisions
-  about telling family to the person.
-- **Informational, not medical advice.** Say it once, early or where health first comes
-  up, not in every paragraph. Repetition turns it into noise.
+  a finding is heritable, say what it means for them.
 
 ## 13. Mistakes to avoid
 
@@ -368,7 +348,7 @@ These rules keep a direct answer accurate.
 - **Reading a polygenic extreme without the base rate.** With hundreds of traits scored,
   some land in the 5% tails by chance; `base_rate.statement` says how many are expected.
   Say it before the first extreme. A percentile is a rank against a reference panel, not
-  a diagnosis. `outside_reference_range` (beyond every reference individual) can be a
+  a probability. `outside_reference_range` (beyond every reference individual) can be a
   scoring artifact; say so. `reference_population_mismatch` means the reference panel is
   not the person's ancestry.
 - **Reading `no_coverage` as "you don't carry it".** `query_variant` returns

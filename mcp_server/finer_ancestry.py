@@ -345,9 +345,7 @@ SECTION_FIELDS = ("available", "reason", "caveats", "method", "resolution",
 FINER_SECTION_MAX_CHARS = 9500
 
 # ── wording (spec section 7; every number is filled from the db) ──────────────────────
-A_PREFIX = ("This is genetic similarity to a reference set, not a statement of identity: ")
-A_SUFFIX = (" It is not a statement about nationality, ethnicity, or where anyone's "
-            "family is from.")
+A_PREFIX = "This is genetic similarity to a reference set: "
 CLAUSE_PLACED = ("this genome is closest to the 1000 Genomes reference samples from "
                  "{label}.")
 CLAUSE_WITHHELD = ("this genome does not sit closest to any single group of the "
@@ -761,7 +759,7 @@ def decide(scored, panel, *, counts, has_track):
         out["accuracy"] = _accuracy_block(panel, group)
         out["accuracy_note"] = _figure_sentence(panel, group)
         clause = (CLAUSE_FLAGGED_AMERICAS if flagged_reported else CLAUSE_PLACED)
-        statements = [A_PREFIX + clause.format(label=label) + A_SUFFIX,
+        statements = [A_PREFIX + clause.format(label=label),
                       _gap_statement(panel), C_GENERAL, out["accuracy_note"]]
         if not flag:
             statements.append(_admix_qualifier(meta))
@@ -778,12 +776,12 @@ def decide(scored, panel, *, counts, has_track):
         out["status"] = "between_or_outside_reference"
         out["closest_mixture"] = mixture
         out["status_reason"] = WITHHELD_SENTENCE.format(**pair)
-        out["statements"] = [A_PREFIX + CLAUSE_WITHHELD + A_SUFFIX,
+        out["statements"] = [A_PREFIX + CLAUSE_WITHHELD,
                              _gap_statement(panel), C_GENERAL, out["status_reason"]]
     else:
         out["status"] = "not_placed"
         out["status_reason"] = NOT_PLACED_REASON
-        out["statements"] = [A_PREFIX + CLAUSE_NOT_PLACED + A_SUFFIX,
+        out["statements"] = [A_PREFIX + CLAUSE_NOT_PLACED,
                              _gap_statement(panel), C_GENERAL,
                              _admix_qualifier(meta)]
     return out

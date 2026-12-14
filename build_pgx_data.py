@@ -35,7 +35,7 @@ import urllib.request
 from decimal import Decimal
 
 from mcp_server import config
-from mcp_server.pgx import (DISCLAIMER, SINGLE_VARIANT_GENES, SUPPORTED_DIPLOTYPE_GENES,
+from mcp_server.pgx import (SINGLE_VARIANT_GENES, SUPPORTED_DIPLOTYPE_GENES,
                             SUPPORTED_GENES, canonical_score, function_key, is_numeric,
                             trim_min)
 
@@ -852,7 +852,7 @@ def assemble_header(genes: dict, cpic_release: dict, date_accessed: str,
             "single_variant_dropped_sites": dict(sorted(sv_sites.items()))}
     b = {"schema_version": SCHEMA_VERSION,
          "panel_version": f"cpic-{cpic_ver}+pharmcat-{pharmcat_version}",
-         "provenance": prov, "disclaimer": DISCLAIMER, "genes": genes}
+         "provenance": prov, "genes": genes}
     b["counts"] = count_body(genes, prov)
     return b
 

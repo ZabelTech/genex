@@ -115,3 +115,8 @@ Taken by the orchestrator on the research's judgement calls.
 - **D24. The build knows which sites may be reference-is-variant**: an allow-list
   (CYP2C19 rs3758581, CYP3A5 rs776746, DPYD rs1801265); any other inverted site
   fails the build.
+
+- **Superseded in part 2026-12-14 by owner decision (`specs/original-feel` O10).** Every
+  disclaimer, referral and hedge this spec required in tool output is removed; the
+  descriptions of data quality stay. `specs/original-feel/decisions.md` O10 lists what
+  changed here.

@@ -7,6 +7,11 @@
   response must carry a disclaimer it already carries today (pharmacogenomics, predicted
   blood group, clinical findings). Duplicated boilerplate in every docstring would eat
   the budget and get stale.
+  **Superseded in part 2026-12-14 by owner decision (`specs/original-feel` O7):** the
+  "no medical advice, no dosing" and never-advise limits are withdrawn; the model
+  gives concrete recommendations and reports published dosing guidelines, attributed.
+  The limits that are facts about the data (blood group, ancestry, assumed reference)
+  stay, and stay quoted.
 - **D3. `INSTRUCTIONS` names the order to work in** (`genome_summary` -> `discover` ->
   the specific tool), because the measured cost differences are large (milliseconds for
   the panel tools, seconds for literature and the live summary) and a model that starts
@@ -48,3 +53,8 @@
   used to, including that a finding may name a condition with no effective prevention or
   treatment. Consequently `specs/steering-v2/spec.md` §6 test 6f, its §5 prompt summary
   and its quoted `INSTRUCTIONS` "Gates" block describe a gate that no longer exists.
+  **Withdrawn 2026-12-14 by owner decision (`specs/original-feel` O7):** the first ask
+  goes too. `clinical_check` calls `clinical_variants` directly and opens its report with
+  what the question used to say; `prompts.ASK_BEFORE_CLINICAL` is removed.
+  **Superseded further 2026-12-14 (`specs/original-feel` O10):** every disclaimer and
+  hedge is removed; the quoted limits that remain are quality descriptions only.

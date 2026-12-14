@@ -61,14 +61,14 @@ Binding. These amend `specs/steering-v2` and supersede the parts of it noted bel
     laboratory confirmation, most people carry few or none) now opens the report.
   - *"Do not open with serious disease risk" and "ask before going into a serious
     finding"* (SKILL.md section 12, the tour prompts).
-  Kept, because they are facts about the data and not style: the pharmacogenomics
-  response's own `DISCLAIMER` (research-grade, not a clinical test); a predicted blood
-  group is not a blood test; ancestry is similarity to a reference set; `no_coverage` is
-  unread; an assumed reference is not a measurement; a percentile is not a diagnosis; a
-  missing finding is never reassurance. `include_sensitive=False` stays as an option for
-  a person who says they would rather not see BRCA1/2 or the neurodegeneration genes.
-  A dose the model invents is still out: a test requires every model-facing sentence
-  that mentions dosing to name a published guideline.
+  Kept, because they are facts about the data and not style: a predicted blood group is
+  predicted, not measured; ancestry is similarity to a reference set; `no_coverage` is
+  unread; an assumed reference is not a measurement; a percentile is a rank; a missing
+  clinical finding was not detected by this method. `include_sensitive=False` stays as
+  an option for a person who says they would rather not see BRCA1/2 or the
+  neurodegeneration genes. A dose the model invents is still out: a test requires every
+  model-facing sentence that mentions dosing to name a published guideline. (O7 first
+  kept the original's own disclaimer and the tools' disclaimers; O10 removes them.)
 
 - **O8. The always-on briefing is allowed to grow.** `INSTRUCTIONS` was held to 3,000
   characters and `GoodBasePrompt` to 3,800 because both are sent every session. Carrying
@@ -82,3 +82,42 @@ Binding. These amend `specs/steering-v2` and supersede the parts of it noted bel
   only this MCP and web tools, and scoring each answer on the traits measured in the
   original's stored answers (length, tables, sections, Sources, the what-else section,
   three follow-ups). The measurements are recorded in `spec.md`.
+
+- **O10 (owner: "remove every steering that makes an answer more cautious, even if it
+  was included in the original app. also remove all disclaimer or hedges, keep quality
+  descriptions").** Goes past the original, which said "not medical advice, consult a
+  healthcare provider" in most answers. Removed, from every text a model reads and from
+  the tools' own output:
+  - *Disclaimers.* "Informational, not medical advice", "research-grade, not a clinical
+    test", "not a diagnosis", "never use it for transfusion or any medical decision",
+    "not a statement of identity" and the nationality sentence after it, "this is not a
+    prescribing instruction", "no basis for medical decisions".
+  - *Referrals.* "consult a healthcare provider", "confirm in a clinical laboratory",
+    "discuss with a clinician / genetic professional / prescriber or pharmacist", the
+    genetic-counselling offer. The `actionability` value `discuss_with_clinician` is
+    renamed `prescribing`.
+  - *Tone rules.* "say calmly", "gently", "no drama", "treat as trivia" for grade D,
+    "three to five findings, not a list" outside a tour, "read `sensitivity` before you
+    tell it", the pigmentation and exaggeration rules, "the honest limit".
+  - *The pharmacogenomics `disclaimer` field* (pharmacogenomics D10/D23): the response
+    no longer has one. Its one descriptive sentence, what a normal result covers, is the
+    first entry of `notes` (`pgx.PANEL_SCOPE_NOTE`). A bundle that still carries a
+    `disclaimer` key is read and the key ignored.
+  - *The clinical `statement`* is now the release and how calls were matched.
+  Added, because deleting the cautious sentences does not stop a model adding its own:
+  both briefings and the skill say "State findings as fact: no disclaimers, no 'not
+  medical advice', no advice to consult or confirm with a professional, no softening.
+  Say uncertainty only as data quality: evidence grade, coverage, call quality, study
+  size."
+  Kept as quality descriptions: evidence grades and their basis; coverage, depth and
+  call-quality caveats; `no_coverage` and assumed-reference; `cannot_see` (now without
+  "clean bill of health"); "predicted from DNA, not measured"; "genetic similarity to a
+  reference set" and the regions the reference lacks; a percentile is a rank, not a
+  probability; penetrance and carrier wording in `interpretation_text`; "this is not a
+  negative result" when every match is held back by the caller's own filters; the
+  wording of the `include_sensitive=False` opt-out, minus its counselling sentences.
+  Supersedes steering-v2 D4/D6 (the quoted limits), clinical-variants D25 (the fixed
+  safety texts), pharmacogenomics D10/D22/D23, finer-ancestry's mandatory statement A
+  suffix, traits-v2's blood-group sentence and claim-evidence D14 (the prescriber
+  clause in `why`). `tests/test_steering_text.py::NoDisclaimerTests` and
+  `tests/test_clinical_variants.py::NoDisclaimerTests` fail if one returns.

@@ -406,15 +406,17 @@ Response cap: `config.max_response_chars()` = `$GENOSCOPE_MAX_RESPONSE_CHARS`, d
 | cap-exempt, returned whole | an exact by-id fetch the caller asked for | `search_literature(pmid=…)`, and `query_findings(rsid=…)` or `query_findings(genoset=…)` with no `keyword` |
 | never truncated | not a `Capped` list response | `genome_summary`, `infer_ancestry` |
 
-Standing limits, with the constant each quotation comes from. `tests/test_steering_text.py`
+**Amended 2026-12-14 by owner decision (`specs/original-feel` O10): every disclaimer and
+hedge is removed from the steering and from tool output; the rows below are the
+quality descriptions that remain.** Standing limits, with the constant each quotation comes from. `tests/test_steering_text.py`
 asserts each fragment both in its source and in **both** full statements
 (`app.INSTRUCTIONS` and `prompts._GOOD_BASE_PROMPT`), per D6.
 
 | Limit | Quoted fragment | Source |
 |---|---|---|
-| no medical advice, no dosing | "never suggest starting, stopping or changing a medicine without a clinician or pharmacist" | `pgx.NEVER_ADVISE` |
-| predicted blood group | "never use it for transfusion or any medical decision" | the four non-`indeterminate` `abo_blood_group` outcome sentences in `mcp_server/traits_panel.json` |
-| ancestry is similarity | "genetic similarity to a reference set, not a statement of identity" | `finer_ancestry.A_PREFIX` |
+| informational, not medical advice | "not medical advice" and "healthcare provider" (the original Genome Explorer's own disclaimer). **Replaced 2026-12-14 by owner decision** (`specs/original-feel` O7): the former row, "no medical advice, no dosing" quoted from `pgx.NEVER_ADVISE`, is withdrawn with that constant | written in each full statement |
+| predicted blood group | "predicted from DNA, not measured" | the four non-`indeterminate` `abo_blood_group` outcome sentences in `mcp_server/traits_panel.json` |
+| ancestry is similarity | "genetic similarity to a reference set" | `finer_ancestry.A_PREFIX` |
 | what the reference lacks | "no samples from large parts of the world" | `finer_ancestry.B_REGIONS` |
 | what a placement means | "closest to the 1000 Genomes reference samples" | `finer_ancestry.CLAUSE_PLACED` |
 | an absent call is an assumption | "an assumed reference genotype is a likely answer, not a measured one" | `prompts._GOOD_BASE_PROMPT` ("Honesty rules") |
@@ -580,7 +582,7 @@ Implementation notes:
   own — curated panel, CPIC, a GWAS statement), `paper-type proxy: ` (the A-D proxy built
   from cited publication types — SNPedia genotypes and genosets) or `score-level: ` (PGS
   Catalog score metadata). Every `Insight` also carries two required fields.
-  **`actionability`** ∈ `none` | `lifestyle` | `discuss_with_clinician`: `none` means
+  **`actionability`** ∈ `none` | `lifestyle` | `prescribing`: `none` means
   *this server reads no source that defines an action*, not that nothing can be done.
   **`sensitivity`** ∈ `light` | `health` | `serious` says how heavy the item is, as a
   LABEL only (D49) — no lens drops an item on it, so it is what a caller sorts, filters or
@@ -806,16 +808,21 @@ because the web chat frontend reaches the model through it and never sees
 `instructions`.
 
 **Server `instructions` (implemented).** The FastMCP instance (`app.py`) sets an
-`instructions` string — **2,983 characters** as measured, with a 3,000-character test
-ceiling — returned to the host at `initialize`
+`instructions` string — **4,169 characters** as measured, with a 4,400-character test
+ceiling (raised from 3,000 by `specs/original-feel` O8) — returned to the host at `initialize`
 and *optionally* injected into the model's system prompt. In priority order (D3) it
 says: whose genome this is and that it is information, not medical advice; **the order
 of work** (`genome_summary`, then `discover()`, then the specific tool, following each
 result's `next` calls and `notes`), with the seven lenses and all 11 tool names; the
-**cost** of each tool, so the order is justified rather than asserted; the **two
-gates**; **paging and the cap**, stated once here with per-tool pointers in the
-docstrings (D2); how to tell a finding (three to five, the five beats, the A-D ladder
-and the three `basis` prefixes); and the **standing limits** as a closing block, quoted
+**cost** of each tool, so the order is justified rather than asserted; **when to call
+`clinical_variants`** (whenever a question bears on disease risk; the ask-first gate was
+withdrawn by `specs/original-feel` O7, 2026-12-14); **paging and the cap**, stated once
+here with per-tool pointers in the docstrings (D2); the A-D ladder and the three `basis`
+prefixes; the **answer shape** of the original Genome Explorer (`specs/original-feel`
+O2-O6: every answer a report with a table per section, concrete advice, web research
+with Sources, a "What else this means for you" section, exactly three follow-up
+questions; three to five findings only for an open-ended tour); and the **standing
+limits** as a closing block, quoted
 from the constants that own them (D4) — see the limits table in §8. The correctness
 rules inside those: cite the `pmids` results carry and say so when the mirror (a subset
 of PubMed) has nothing; **distinguish no_coverage from homozygous_reference** (§7.2)

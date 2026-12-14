@@ -167,3 +167,16 @@ The owner can veto any of them later; D7 in particular is a product choice.
   told that a clinical finding may name a condition with no effective prevention or
   treatment**, so that ask has to carry what the withdrawn second ask used to, and the
   text must be honest that a client which never loads the prompts never asks at all.
+
+- **Superseded 2026-12-14 by owner decision (`specs/original-feel` O7).** The remaining
+  opt-in is withdrawn: the tool description no longer says "use when, and only when, the
+  person asks", and the `clinical_check` prompt no longer asks before its first call.
+  `clinical_variants` is called whenever a question bears on disease risk, cancer,
+  carrier status or what is actionable. D29's reasoning that "the prompt's single ask is
+  the only place a person is told" a finding may have no prevention no longer holds;
+  what that ask said now opens the report. `include_sensitive=False` is unchanged.
+
+- **Superseded 2026-12-14 by owner decision (`specs/original-feel` O10).** D25's fixed
+  safety texts lose their disclaimers and referrals (research-grade, laboratory
+  confirmation, "not a diagnosis", genetic professional, counselling). The texts stay
+  fixed and pinned, in their new wording.

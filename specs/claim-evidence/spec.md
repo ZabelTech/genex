@@ -238,7 +238,7 @@ contents are given in sections 6 and 7; every string in it is a call that resolv
 fails at test time rather than silently):
 
 ```python
-    actionability: str   # "none" | "lifestyle" | "discuss_with_clinician"
+    actionability: str   # "none" | "lifestyle" | "prescribing"
     sensitivity: str     # "light" | "health" | "serious"
 ```
 
@@ -290,7 +290,7 @@ both fields.
 
 | Insight | Value |
 |---|---|
-| pharmacogene insight (section 5) | `discuss_with_clinician` |
+| pharmacogene insight (section 5) | `prescribing` |
 | curated panel entry with id `lactase_persistence`, `alcohol_flush_aldh2` or `alcohol_flush_adh1b` | `lifestyle` (list in code; no new panel key; `_FUN_TRAIT_KEYS` untouched) |
 | any other panel entry, SNPedia genotype or genoset, polygenic score | `none` |
 
@@ -547,7 +547,7 @@ call (the existing worker; no new genome work) and builds at most one insight pe
 | `evidence.basis` | `"claim-level: CPIC guidance for {n} gene-drug pair(s) ({counts}); grades the guideline, not this genotype call"`, where `{counts}` names the count at each level best-first (`2 at level A, 1 at level B`) rather than repeating the best level (D24). |
 | `caveats` | `"call_confidence:{g.confidence}"`, plus the gene's own `g.caveats` verbatim (de-duplicated) |
 | `call`, `rarity`, `direction`, `magnitude` | `null` |
-| `actionability` / `sensitivity` | `discuss_with_clinician`, or **`none` when the phenotype rests entirely on assumed-reference sites** (D23(b)) / section 4.2 (gene in ACMG list gives `serious`, else `health`) |
+| `actionability` / `sensitivity` | `prescribing`, or **`none` when the phenotype rests entirely on assumed-reference sites** (D23(b)) / section 4.2 (gene in ACMG list gives `serious`, else `health`) |
 | `next` | `["pharmacogenomics(gene=\"{gene}\")"]` |
 
 **Phenotype from assumed reference only (D23(b)).** When `g.sites_measured == 0` and
@@ -769,9 +769,9 @@ and the notes explaining why; it is not an error.
 
 ## 7. `lens='actionable'`
 
-Contains only insights with `actionability` in {`discuss_with_clinician`, `lifestyle`}.
-Sources: `pharmacogenomics` (all `discuss_with_clinician`) and `fun` (only the three
-`lifestyle` panel ids). Order: all `discuss_with_clinician` items, then all `lifestyle`
+Contains only insights with `actionability` in {`prescribing`, `lifestyle`}.
+Sources: `pharmacogenomics` (all `prescribing`) and `fun` (only the three
+`lifestyle` panel ids). Order: all `prescribing` items, then all `lifestyle`
 items; within a band by grade (A first) and then the source's own order. The `fun`
 source is read unpaged (all panel entries, not one 25-item page). A source error, including the fun panel's `unavailable` result, becomes
 one `"{source} source unavailable: ..."` note, as in `highlights`; undetermined panel

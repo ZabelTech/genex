@@ -32,8 +32,9 @@ VERIFIED = os.path.join(ROOT, "specs", "traits-v2", "panel.verified.json")
 with open(tf.SHIPPED, encoding="utf-8") as _fh:
     SHIP = json.load(_fh)                         # the shipped file, parsed once, never edited
 SHIP_MODELS = {m["id"]: m for m in SHIP["models"]}
-NOT_A_BLOOD_TEST = ("This is a prediction, not a blood test: never use it for transfusion "
-                    "or any medical decision.")
+# original-feel O10 (owner, 2026-12-14): the sentence says how the result was obtained
+# and no longer tells the person what not to do with it.
+NOT_A_BLOOD_TEST = "This is predicted from DNA, not measured."
 NO_INDEL = "Not determined: this upload does not show small-insertion/deletion calls."
 
 # verified-file id -> shipped id (fixed here, the shipped panel is not consulted)
@@ -997,13 +998,16 @@ class ShippedPanelV2Tests(unittest.TestCase):
         self.assertIn("more likely", t["outcomes"]["hom_ref"]["label"])
 
     def test_abo_literals_and_sentences(self):
-        """Why: the four ABO coordinates and the not-a-blood-test line are safety-critical."""
+        """Why: the four ABO coordinates decide the answer, and every predicted outcome
+        must say it was predicted from DNA and not measured, without a disclaimer."""
         m = next(m for m in self.panel.models if m["id"] == "abo_blood_group")
         self.assertEqual([(s["chrom"], s["pos"], s["ref"], s["alt"]) for s in m["sites"]],
                          list(ABO_SITES))
         for key, o in m["outcomes"].items():
             if not o.get("indeterminate"):
                 self.assertIn(NOT_A_BLOOD_TEST, o["sentence"], key)
+                self.assertNotIn("transfusion", o["sentence"], key)
+                self.assertNotIn("medical decision", o["sentence"], key)
         self.assertEqual(m["category"], "blood_group")
 
 

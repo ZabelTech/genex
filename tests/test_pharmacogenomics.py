@@ -925,14 +925,19 @@ class ArgumentAndErrorTests(PgxCase):
 
 # ─── 14. disclaimer, size, truncation, steering ──────────────────────────────
 class ResponseShapeTests(PgxCase):
-    def test_disclaimer_once_with_three_clauses(self):
-        """Why: D10; the warning must be present, at top level only."""
+    def test_no_disclaimer_only_the_panel_scope(self):
+        """Why: original-feel O10 withdrew D10/D23. The response carries no disclaimer
+        field and no "ask a clinician" wording; what stays, once, is the sentence that
+        describes the data: what a normal result does and does not cover."""
         out = self.call()
         text = out.model_dump_json()
-        self.assertEqual(text.count(out.disclaimer), 1)
-        for clause in ("not a clinical pharmacogenomic test", "clinician or pharmacist",
-                       "does not rule out variants"):
-            self.assertIn(clause, out.disclaimer)
+        self.assertNotIn("disclaimer", text)
+        self.assertEqual(text.count(pgx.PANEL_SCOPE_NOTE), 1)
+        self.assertIn(pgx.PANEL_SCOPE_NOTE, out.notes)
+        self.assertIn("does not rule out variants", pgx.PANEL_SCOPE_NOTE)
+        for gone in ("clinician", "pharmacist", "prescriber", "research-grade",
+                     "not a clinical", "never start"):
+            self.assertNotIn(gone, text.lower())
 
     def test_responses_fit_the_cap(self):
         """Why: an over-cap response is truncated or refused; the default answers must fit."""
@@ -991,7 +996,6 @@ class ResponseShapeTests(PgxCase):
         self.assertTrue(d.startswith("Use when"))
         self.assertLessEqual(len(d), 1500)
         self.assertIn("CYP2D6", d)
-        self.assertIn("not a clinical test", d)
 
 
 # ─── bundle integrity ────────────────────────────────────────────────────────
@@ -1098,7 +1102,7 @@ class BundleIntegrityTests(unittest.TestCase):
         self.assertEqual(bpd.integrity_failures(RAW), [])
         p = RAW["provenance"]
         self.assertTrue(p["cpic_version"] and p["date_accessed"] and p["pharmcat_version"])
-        self.assertEqual(RAW["disclaimer"], bpd.DISCLAIMER)
+        self.assertNotIn("disclaimer", RAW)      # original-feel O10
         listed = sum(1 for s in p["skipped_alleles"] if s["reason"] != "structural")
         self.assertEqual(RAW["counts"]["skipped_alleles"], listed)
         per_gene = sorted((g, s["allele"]) for g, e in RAW["genes"].items()
@@ -1766,37 +1770,24 @@ class WordingConstantTests(PgxCase):
         self.assertNotIn("affected drug", text)
         self.assertNotIn("affected", " ".join(pharmacogenomics.__doc__.split()).lower())
 
-    def test_disclaimer_comes_from_the_code_not_the_bundle(self):
-        """Why: D23. A bundle that blanks or rewrites the disclaimer must not silence it."""
-        self.local_bundle(lambda b: b.update(disclaimer=""))
-        out = self.call()
-        self.assertEqual(out.disclaimer, pgx.DISCLAIMER)
+    def test_a_bundle_cannot_bring_a_disclaimer_back(self):
+        """Why: original-feel O10. A bundle built before the change still has a
+        `disclaimer` key; whatever it holds must not reach the response."""
         self.local_bundle(lambda b: b.update(disclaimer="ask your dealer"))
         out = self.call()
-        self.assertEqual(out.disclaimer, pgx.DISCLAIMER)
         self.assertNotIn("dealer", out.model_dump_json())
-        for clause in ("not a clinical pharmacogenomic test",
-                       "Never start, stop or change a medicine on this basis without a "
-                       "clinician or pharmacist", "does not rule out variants"):
-            self.assertIn(clause, pgx.DISCLAIMER)
+        self.assertFalse(hasattr(pgx, "DISCLAIMER"))
 
-    def test_non_string_disclaimer_is_rejected(self):
-        """Why: a type-corrupt disclaimer means a corrupt bundle; say so structurally."""
-        self.local_bundle(lambda b: b.update(disclaimer=5))
-        self.make_genome()
-        self.assertEqual(self.call_mcp({})["error_type"], "not_available")
-
-    def test_docstring_routes_the_recommendation_to_the_prescriber(self):
-        """Why: original-feel O7 withdrew the clause that told the model never to advise.
-        The model now reports CPIC's recommendation, so the description has to say what
-        to do with it (take it to the prescriber) and must not still carry the withdrawn
-        instruction, or the tool and the server briefing contradict each other. The
-        response's own DISCLAIMER is separate and unchanged (the test above)."""
+    def test_docstring_asks_for_the_recommendation_itself(self):
+        """Why: original-feel O7 and O10. The model reports CPIC's recommendation for the
+        phenotype, dosing included, as fact; the description must ask for that and must
+        not route it through a prescriber or call the data research-grade."""
         d = " ".join(pharmacogenomics.__doc__.split())
-        self.assertIn("CPIC's recommendation as something to take to the prescriber", d)
-        self.assertNotIn("never suggest", d)
+        self.assertIn("give CPIC's recommendation for the phenotype, dosing included", d)
         self.assertFalse(hasattr(pgx, "NEVER_ADVISE"))
-        self.assertIn("not a clinical test", d)
+        for gone in ("never suggest", "prescriber", "not a clinical test", "research-grade",
+                     "never an instruction"):
+            self.assertNotIn(gone, d.lower())
         self.assertIn("X-linked", d)                      # G6PD's real reason (D3)
         self.assertNotIn("HLA typing would be needed", d)
         self.assertIn("X-linked", pgx.NOT_CALLABLE["G6PD"])

@@ -546,9 +546,8 @@ class Insight(BaseModel):
     evidence: Evidence
     # Whether a source this server reads defines something to do about the item
     # (claim-evidence spec §4.1). Required, so no construction site can forget it.
-    #   "discuss_with_clinician" — a pharmacogene insight: CPIC has prescribing guidance
-    #     for a listed drug. It is a reason to raise the gene with a prescriber or
-    #     pharmacist, never an instruction to change a medicine.
+    #   "prescribing" — a pharmacogene insight: CPIC has prescribing guidance
+    #     for a listed drug.
     #   "lifestyle" — one of the three curated panel entries whose outcome is about a
     #     daily choice (lactase persistence, the two alcohol-flush variants).
     #   "none" — NO SOURCE-BACKED ACTION, which is not the same as "nothing can be done":

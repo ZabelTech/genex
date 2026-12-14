@@ -757,7 +757,7 @@
   "models": [
     {
       "id": "abo_blood_group",
-      "title": "ABO blood group (predicted, not a blood test)",
+      "title": "ABO blood group (predicted from DNA)",
       "category": "blood_group",
       "gene": "ABO",
       "sites": [
@@ -1098,19 +1098,19 @@
       "outcomes": {
         "O": {
           "label": "Blood group O (predicted)",
-          "sentence": "No working A or B version of the ABO gene was found in your genome, which predicts blood group O. This is a prediction, not a blood test: never use it for transfusion or any medical decision."
+          "sentence": "No working A or B version of the ABO gene was found in your genome, which predicts blood group O. This is predicted from DNA, not measured."
         },
         "A": {
           "label": "Blood group A (predicted)",
-          "sentence": "Your genome shows at least one A-type ABO copy and no B-type copy, which predicts blood group A. This is a prediction, not a blood test: never use it for transfusion or any medical decision."
+          "sentence": "Your genome shows at least one A-type ABO copy and no B-type copy, which predicts blood group A. This is predicted from DNA, not measured."
         },
         "B": {
           "label": "Blood group B (predicted)",
-          "sentence": "Your genome shows at least one B-type ABO copy and no A-type copy, which predicts blood group B. This is a prediction, not a blood test: never use it for transfusion or any medical decision."
+          "sentence": "Your genome shows at least one B-type ABO copy and no A-type copy, which predicts blood group B. This is predicted from DNA, not measured."
         },
         "AB": {
           "label": "Blood group AB (predicted)",
-          "sentence": "Your genome shows one A-type and one B-type ABO copy, which predicts blood group AB. This is a prediction, not a blood test: never use it for transfusion or any medical decision."
+          "sentence": "Your genome shows one A-type and one B-type ABO copy, which predicts blood group AB. This is predicted from DNA, not measured."
         },
         "indeterminate": {
           "label": "Blood group not predictable",
@@ -1142,7 +1142,7 @@
         "EUR"
       ],
       "caveats": [
-        "Predicted from DNA, not measured: never use it for transfusion, transplant, pregnancy care or any other medical decision; only a laboratory blood test counts.",
+        "Predicted from DNA, not measured.",
         "A result of group O means that no A or B version was seen. If the sequencing missed the one-letter insertion that marks A and B copies, a person of group A would wrongly be shown as O.",
         "Weak subgroups (A3, Ax, Bw and others) are predicted as plain A or B, and a few rare A versions that barely work type as O in the laboratory; A2 is reported as A.",
         "Rare versions (cis-AB, hybrid versions, O versions without the usual deletion) give a wrong or undetermined result; in gene-based typing studies about 1 person in 200 to 600 disagreed with the laboratory blood group.",

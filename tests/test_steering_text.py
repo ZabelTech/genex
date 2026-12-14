@@ -119,13 +119,13 @@ def _blood_group_sentences():
 # honesty rules of the other streams are QUOTED; the test ties each quotation to the
 # constant it came from, so rewording the source breaks the build instead of drifting.
 LIMIT_FRAGMENTS = (
-    ("genetic similarity to a reference set, not a statement of identity",
+    ("genetic similarity to a reference set",
      "finer_ancestry.A_PREFIX", lambda: [finer_ancestry.A_PREFIX]),
     ("no samples from large parts of the world",
      "finer_ancestry.B_REGIONS", lambda: [finer_ancestry.B_REGIONS]),
     ("closest to the 1000 Genomes reference samples",
      "finer_ancestry.CLAUSE_PLACED", lambda: [finer_ancestry.CLAUSE_PLACED]),
-    ("never use it for transfusion or any medical decision",
+    ("predicted from DNA, not measured",
      "traits_panel.json abo_blood_group outcomes", _blood_group_sentences),
     ("an assumed reference genotype is a likely answer, not a measured one",
      "prompts._GOOD_BASE_PROMPT honesty rules",
@@ -134,12 +134,13 @@ LIMIT_FRAGMENTS = (
 # D6: both full statements carry every fragment, plus the dosing rule itself. Since D49
 # the skill's own limits section is held to this same list (`SkillTextTests`), so all
 # three surfaces quote one source.
-# original-feel O7 (owner, 2026-12-14) withdrew "no dosing" and the never-advise clause;
-# what every copy carries instead is the original Genome Explorer's own disclaimer.
+# original-feel O7 withdrew "no dosing" and the never-advise clause; O10 (owner,
+# 2026-12-14) withdrew every disclaimer, the original app's own included. What every
+# copy carries instead is the instruction to state findings as fact.
 BOTH_COPIES = tuple(f for f, _, _ in LIMIT_FRAGMENTS) + (
-    "not medical advice", "healthcare provider")
+    "State findings as fact", "no disclaimers", "only as data quality")
 # Stated in INSTRUCTIONS only: the mechanics a client needs, not the honesty quotations.
-INSTRUCTIONS_ONLY = ("no_coverage", "not read", "include_sensitive",
+INSTRUCTIONS_ONLY = ("no_coverage", "not read", "cannot_see",
                      "clinical_variants", "100,000", "truncated", "response_too_large",
                      "claim-level:", "paper-type proxy:", "score-level:")
 _PROXY_WORDING = "judging by the kind of studies cited"
@@ -372,10 +373,10 @@ class LengthBudgetTests(unittest.TestCase):
 class InstructionSubstanceTests(unittest.TestCase):
     def test_instructions_keep_the_hard_rules(self):
         """Why: each rule prevents a real error (missing data read as a negative result,
-        correlated odds ratios multiplied, a percentile read as a diagnosis, uncited or
+        correlated odds ratios multiplied, a percentile read as a probability, uncited or
         invented evidence, lay terms that find nothing, invented PRS topics)."""
         text = app.INSTRUCTIONS
-        for term in ("no_coverage", "assumed reference", "clump_id", "not a diagnosis",
+        for term in ("no_coverage", "assumed reference", "clump_id", "not a probability",
                      "base_rate", "PMIDs", "subset of PubMed", "clinical name",
                      "genome://prs/topics"):
             self.assertIn(term, text)
@@ -386,8 +387,8 @@ class InstructionSubstanceTests(unittest.TestCase):
         text = app.INSTRUCTIONS
         for term in ("genome_summary", "discover()", "`next`", "three to five",
                      "well established", "good evidence", "early or mixed evidence",
-                     "treat as trivia", "judging by the kind of studies cited",
-                     "evidence_label", "not medical advice"):
+                     "D or none unverified", "judging by the kind of studies cited",
+                     "evidence_label"):
             self.assertIn(term, text)
         self.assertNotIn("flashy", text)   # invited overclaiming
 
@@ -459,15 +460,18 @@ class LimitsPinnedTests(unittest.TestCase):
             self.assertEqual(config.max_response_chars(), 100_000)
         self.assertIn("100,000", app.INSTRUCTIONS)
 
-    def test_the_sensitive_gate_names_the_genes_the_code_holds_back(self):
-        """Why: INSTRUCTIONS tells a client that `include_sensitive=False` withholds
-        BRCA1/2 and the adult-onset neurodegeneration genes. Since D29 that is an option
-        a caller takes rather than a default, but the sentence is just as falsifiable: if
-        the code's list no longer holds those genes, the text promises a withholding that
+    def test_the_opt_out_names_the_genes_the_code_holds_back(self):
+        """Why: the `clinical_variants` description tells a client that
+        `include_sensitive=False` hides BRCA1/2 and the neurodegeneration genes. It is an
+        option a caller takes (D29), and original-feel O10 took its mention out of
+        INSTRUCTIONS, but the sentence is just as falsifiable where it remains: if the
+        code's list no longer holds those genes, the text promises a withholding that
         does not happen."""
         for gene in ("BRCA1", "BRCA2"):
             self.assertIn(gene, clinical.SENSITIVE_GENES)
-        self.assertIn("BRCA1/2", app.INSTRUCTIONS)
+        d = _norm(_tools()["clinical_variants"].description)
+        self.assertIn("`include_sensitive` true (false hides BRCA1/2", d)
+        self.assertNotIn("include_sensitive", app.INSTRUCTIONS)
 
 
 class PromptCoverageTests(unittest.TestCase):
@@ -504,12 +508,13 @@ class PromptCoverageTests(unittest.TestCase):
 
     def test_clinical_check_still_says_what_a_finding_means_and_honours_an_opt_out(self):
         """Why: removing the question must not remove what it told the person. The report
-        still has to say what a clinical finding can and cannot mean (carrier status,
-        laboratory confirmation), never read silence as reassurance, say what can be
-        done, offer counselling, and keep the one opt-out a person can ask for."""
+        still has to say what a clinical finding means (carrier status), what the method
+        cannot detect, and what can be done, and keep the one opt-out a person can ask
+        for. original-feel O10 took out the laboratory-confirmation and counselling
+        lines; `NoDisclaimerTests` keeps them out."""
         text = _render("clinical_check")
-        for carried in ("carrier status", "clinical laboratory", "never reassurance",
-                        "what can be done", "genetic counsellor", "BRCA1/2",
+        for carried in ("carrier status", "`cannot_see`", "not detected, not absent",
+                        "what can be done", "treatment options", "BRCA1/2",
                         "clinical_variants(include_sensitive=False)"):
             self.assertIn(carried, text, f"clinical_check no longer says {carried!r}")
         first = _CALL.search(text[text.index("clinical_variants("):])
@@ -645,12 +650,11 @@ class OriginalFeelTests(unittest.TestCase):
 
     def test_both_briefings_ask_for_concrete_actionable_advice(self):
         """Why: O7. The original told people what to do (lifestyle, screening,
-        supplements, medicines to discuss with their doctor); the restrained text only
-        described. Each of those must be named, or the answer drifts back to
-        description."""
+        supplements, medicines); the restrained text only described. Each of those must
+        be named, or the answer drifts back to description."""
         for where, t in self._both().items():
             for term in ("Be concrete about what to do", "lifestyle", "screening",
-                         "supplements", "discuss with their doctor"):
+                         "supplements", "which medicines are affected and how"):
                 self.assertIn(term, t, f"{where} is missing {term!r}")
 
     def test_no_briefing_still_gates_or_softens_a_health_answer(self):
@@ -707,13 +711,75 @@ class OriginalFeelTests(unittest.TestCase):
             self.assertIn(term, section, f"SKILL.md answer shape is missing {term!r}")
 
     def test_restoring_the_feel_kept_the_limits_that_are_facts_about_the_data(self):
-        """Why: O7 withdrew the behavioural restraints, not the facts. A predicted blood
-        group is still not a blood test, ancestry is still similarity to a reference set,
+        """Why: O7 and O10 withdrew the restraints and disclaimers, not the facts. A blood
+        group is still predicted and not measured, ancestry is still similarity to a reference set,
         an assumed reference is still not a measurement. If an edit to the answer-shape
         text displaced one of those, this is the test that says so."""
         for where, t in self._both().items():
             for frag in BOTH_COPIES:
                 self.assertTrue(_has(frag, t), f"{where} lost the limit {frag!r}")
+
+
+class NoDisclaimerTests(unittest.TestCase):
+    """original-feel O10 (owner, 2026-12-14): "remove every steering that makes an answer
+    more cautious, even if it was included in the original app. also remove all
+    disclaimer or hedges, keep quality descriptions". So no model-facing text may ask for
+    a disclaimer, a referral or a softer tone, and both briefings must ask for the
+    opposite. The quality descriptions that stay are pinned by `LimitsPinnedTests`."""
+
+    GONE = (
+        "not medical advice", "medical advice", "healthcare provider", "medical decision",
+        "clinician", "pharmacist", "prescriber", "their doctor", "a doctor", "counsel",
+        "research-grade", "not a clinical test", "clinical genetic test", "clinical laborator", "not a diagnosis",
+        "reassur", "calm", "gently", "treat as trivia", "disclaimer` ", "transfusion",
+        "not a statement of identity", "not a blood test", "honest limit", "no drama",
+        "sensitive-topic", "before acting", "worth confirming", "worth discussing",
+        "story about human migration",
+    )
+    # The two briefings and the skill name the banned phrases in order to forbid them.
+    ALLOWED = ("no 'not medical advice'", 'no "not medical advice"')
+
+    def _texts(self):
+        texts = dict(_all_texts())
+        texts.update({f"skill:{k}": v for k, v in _skill_files().items()})
+        return texts
+
+    def test_no_text_a_model_reads_asks_for_caution(self):
+        for where, text in self._texts().items():
+            t = _norm(text).lower()
+            for ok in self.ALLOWED:
+                t = t.replace(ok, "")
+            for gone in self.GONE:
+                self.assertNotIn(gone, t, f"{where} still says {gone!r}")
+
+    def test_both_briefings_ask_for_findings_as_fact(self):
+        """Why: deleting the cautious sentences is not enough, because a model adds a
+        disclaimer on its own. The briefing has to say not to, and to put uncertainty
+        where the owner wants it: in the data-quality description."""
+        for where, t in (("INSTRUCTIONS", app.INSTRUCTIONS),
+                         ("GoodBasePrompt", prompts._GOOD_BASE_PROMPT)):
+            t = _norm(t)
+            for term in ("State findings as fact", "no disclaimers",
+                         "no advice to consult or confirm with a professional",
+                         "no softening", "only as data quality", "evidence grade",
+                         "coverage", "call quality"):
+                self.assertIn(term, t, f"{where} is missing {term!r}")
+
+    def test_the_tool_output_carries_no_disclaimer(self):
+        """Why: a tool result is read by the model as closely as its briefing. The fixed
+        texts the tools return must describe the data and nothing else."""
+        fixed = {"pgx.PANEL_SCOPE_NOTE": pgx.PANEL_SCOPE_NOTE,
+                 "pgx.CLASSIFICATION_NOTE": pgx.CLASSIFICATION_NOTE,
+                 "tools._PGX_WHY": tools._PGX_WHY,
+                 "clinical.STATEMENT": clinical.STATEMENT,
+                 "finer_ancestry.A_PREFIX": finer_ancestry.A_PREFIX}
+        fixed.update({f"blood group {i}": s_ for i, s_ in enumerate(_blood_group_sentences())})
+        for where, text in fixed.items():
+            for gone in self.GONE:
+                self.assertNotIn(gone, text.lower(), f"{where} still says {gone!r}")
+        self.assertFalse(hasattr(pgx, "DISCLAIMER"))
+        self.assertNotIn("disclaimer", pgx.PgxOut.model_fields)
+        self.assertNotIn("discuss_with_clinician", tools._ACTIONABILITIES)
 
 
 class SubjectLineTests(unittest.TestCase):

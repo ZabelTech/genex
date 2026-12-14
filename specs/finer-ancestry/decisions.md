@@ -274,3 +274,8 @@ escalations that change what the owner gets; the orchestrator settles them here.
   *adopting a finer partition*, which is a question about which partition to ship and not
   about hiding a result from the person it describes. The 3-chromosome trial build, whose
   weakest group measured 87.5% and was withheld, must now ship that number instead.
+
+- **Superseded in part 2026-12-14 by owner decision (`specs/original-feel` O10).** Every
+  disclaimer, referral and hedge this spec required in tool output is removed; the
+  descriptions of data quality stay. `specs/original-feel/decisions.md` O10 lists what
+  changed here.
