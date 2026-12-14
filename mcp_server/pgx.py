@@ -83,14 +83,15 @@ PHENOTYPE_ORDER = (
 UNDETERMINED = ("not_covered", "no_call", "conflicting", "unexpected_allele", "ref_mismatch")
 _NO_RECOMMENDATION = "No Recommendation"
 
-# D23: the disclaimer and the never-advise clause live here, not in the bundle, so a
-# corrupt or edited bundle cannot blank them. build_pgx_data.py imports DISCLAIMER.
+# D23: the disclaimer lives here, not in the bundle, so a corrupt or edited bundle
+# cannot blank it. build_pgx_data.py imports DISCLAIMER. The response still carries it:
+# it is the tool's own statement to the person. The separate never-advise clause that
+# steered the MODEL away from recommendations was withdrawn by the owner
+# (specs/original-feel O7, 2026-12-14): the model now reports CPIC's recommendation.
 DISCLAIMER = ("This is research-grade sequencing, not a clinical pharmacogenomic test. Never "
               "start, stop or change a medicine on this basis without a clinician or "
               "pharmacist. A normal result does not rule out variants this panel does not "
               "cover.")
-NEVER_ADVISE = ("never suggest starting, stopping or changing a medicine without a clinician "
-                "or pharmacist")
 # D22: `classification` is CPIC's strength label, not an instruction to change anything.
 CLASSIFICATION_NOTE = ("`classification` is CPIC's strength of recommendation for that "
                        "phenotype (for example Strong or Moderate), not a direction to change "
@@ -1620,7 +1621,6 @@ async def pharmacogenomics(gene: str | None = None) -> PgxOut | ErrorOut:
     Failures: an unknown gene symbol is a not_found error listing the supported and
     not-callable genes; a supported gene this genome cannot call returns `genes=[]` with
     it under `not_callable`.
-    Research-grade sequencing, not a clinical test: never suggest starting, stopping or
-    changing a medicine without a clinician or pharmacist; report what was assumed and
-    what is ambiguous."""
+    Research-grade sequencing, not a clinical test: report what was assumed and what is
+    ambiguous, and give CPIC's recommendation as something to take to the prescriber."""
     return await asyncio.to_thread(_pharmacogenomics, gene)

@@ -47,9 +47,13 @@ _PROMPT_TOOLS = {
 }
 
 # Measured ceilings. INSTRUCTIONS is sent every session; GoodBasePrompt is the only
-# other place the standing limits are written out in full (D6).
-INSTRUCTIONS_MAX = 3000
-GOOD_BASE_PROMPT_MAX = 3800
+# other place the standing limits are written out in full (D6). Raised from 3,000 and
+# 3,800 by original-feel O8: carrying the original Genome Explorer's answer shape in
+# the always-on text cost about 1,400 and 400 characters (measured 4,330 and 4,231),
+# which the owner accepted. Still a ceiling, so further growth is a decision and not
+# drift.
+INSTRUCTIONS_MAX = 4400
+GOOD_BASE_PROMPT_MAX = 4300
 # Sum of the 11 whitespace-normalised descriptions. The pre-stream total was 14,200;
 # documenting every parameter's default, range and failure (steering-v2 §3 rule 4) cost
 # more than the slack available, so the ceiling is the measured figure rounded up and
@@ -121,8 +125,6 @@ LIMIT_FRAGMENTS = (
      "finer_ancestry.B_REGIONS", lambda: [finer_ancestry.B_REGIONS]),
     ("closest to the 1000 Genomes reference samples",
      "finer_ancestry.CLAUSE_PLACED", lambda: [finer_ancestry.CLAUSE_PLACED]),
-    ("never suggest starting, stopping or changing a medicine without a clinician or "
-     "pharmacist", "pgx.NEVER_ADVISE", lambda: [pgx.NEVER_ADVISE]),
     ("never use it for transfusion or any medical decision",
      "traits_panel.json abo_blood_group outcomes", _blood_group_sentences),
     ("an assumed reference genotype is a likely answer, not a measured one",
@@ -132,9 +134,12 @@ LIMIT_FRAGMENTS = (
 # D6: both full statements carry every fragment, plus the dosing rule itself. Since D49
 # the skill's own limits section is held to this same list (`SkillTextTests`), so all
 # three surfaces quote one source.
-BOTH_COPIES = tuple(f for f, _, _ in LIMIT_FRAGMENTS) + ("no dosing",)
+# original-feel O7 (owner, 2026-12-14) withdrew "no dosing" and the never-advise clause;
+# what every copy carries instead is the original Genome Explorer's own disclaimer.
+BOTH_COPIES = tuple(f for f, _, _ in LIMIT_FRAGMENTS) + (
+    "not medical advice", "healthcare provider")
 # Stated in INSTRUCTIONS only: the mechanics a client needs, not the honesty quotations.
-INSTRUCTIONS_ONLY = ("no_coverage", "not read", "no medical advice", "include_sensitive",
+INSTRUCTIONS_ONLY = ("no_coverage", "not read", "include_sensitive",
                      "clinical_variants", "100,000", "truncated", "response_too_large",
                      "claim-level:", "paper-type proxy:", "score-level:")
 _PROXY_WORDING = "judging by the kind of studies cited"
@@ -485,73 +490,64 @@ class PromptCoverageTests(unittest.TestCase):
         self.assertEqual(named, EXPECTED_TOOLS,
                          f"no prompt calls {sorted(EXPECTED_TOOLS - named)}")
 
-    def test_clinical_check_asks_before_it_looks(self):
-        """Why: D8. Picking a prompt from a menu is not the same as asking to see
-        clinical findings; a host can invoke a prompt unchosen and a click can be
-        accidental. The question must come before the first call, and that first call
-        must not open the second gate."""
+    def test_clinical_check_reports_directly(self):
+        """Why: original-feel O7 withdrew D8. The original Genome Explorer answered a
+        question about disease-causing variants by answering it; a prompt that first asks
+        "do you want me to look?" is the friction the owner asked to remove. So the prompt
+        must reach its first `clinical_variants(` call without putting a question to the
+        person, and the withdrawn constant must be gone rather than merely unused."""
         text = _render("clinical_check")
+        before = text[:text.index("clinical_variants(")]
+        self.assertNotIn("?", before, "the prompt still asks before it looks")
+        self.assertNotIn("Ask first", text)
+        self.assertFalse(hasattr(prompts, "ASK_BEFORE_CLINICAL"))
+
+    def test_clinical_check_still_says_what_a_finding_means_and_honours_an_opt_out(self):
+        """Why: removing the question must not remove what it told the person. The report
+        still has to say what a clinical finding can and cannot mean (carrier status,
+        laboratory confirmation), never read silence as reassurance, say what can be
+        done, offer counselling, and keep the one opt-out a person can ask for."""
+        text = _render("clinical_check")
+        for carried in ("carrier status", "clinical laboratory", "never reassurance",
+                        "what can be done", "genetic counsellor", "BRCA1/2",
+                        "clinical_variants(include_sensitive=False)"):
+            self.assertIn(carried, text, f"clinical_check no longer says {carried!r}")
         first = _CALL.search(text[text.index("clinical_variants("):])
-        i = text.index("clinical_variants(")
-        self.assertIn(prompts.ASK_BEFORE_CLINICAL, text)
-        self.assertLess(text.index(prompts.ASK_BEFORE_CLINICAL), i,
-                        "the first clinical_variants( call precedes the question")
         self.assertNotIn("include_sensitive", first.group(0),
-                         "the first call opens the sensitive gate unasked")
-
-    def test_the_single_ask_carries_what_the_withdrawn_second_ask_used_to(self):
-        """Why: D29. The second gate is gone, so there is no second question and no
-        `include_sensitive=True` to put behind one — the prompt must not offer either,
-        or it tells a model to pass a parameter that is already the default.
-
-        What the withdrawn ask carried is the part that must not vanish with it: with the
-        gate open, this single question is the only place a person is told that a clinical
-        finding may name a condition with no effective prevention or treatment. It must
-        say so, name the genes that is true of, and point at a genetic counsellor, all
-        before the first call (D8's ordering, pinned by the test above)."""
-        text = _render("clinical_check")
-        first_call = text.index("clinical_variants(")
-        self.assertNotIn("include_sensitive=True", text)
-        self.assertIsNone(re.search(r"include_sensitive\s*=\s*True", text))
-        ask = text.index(prompts.ASK_BEFORE_CLINICAL)
-        for carried in ("cannot be prevented or treated", "BRCA1/2",
-                        "adult-onset neurodegeneration", "genetic counsellor"):
-            at = text.find(carried)
-            self.assertNotEqual(at, -1, f"the single ask no longer says {carried!r}")
-            self.assertGreater(at, ask, carried)
-            self.assertLess(at, first_call,
-                            f"{carried!r} comes after the first clinical_variants( call")
-        # the gate survives as something a caller may choose, so the prompt still has to
-        # know how to honour "I would rather not see those"
-        self.assertIn("clinical_variants(include_sensitive=False)", text)
-        self.assertGreater(text.index("clinical_variants(include_sensitive=False)"),
-                           first_call)
+                         "the first call should be the plain default")
 
 
-class NoDosingAdviceTests(unittest.TestCase):
-    def test_no_model_facing_sentence_invites_dosing(self):
-        """Why: a dose word in steering text is an invitation. The server may say a
-        pharmacogene matters; it may never put a number or a change on a medicine. The
-        sentence that used to pass this check only through the "not" inside "phenotype"
-        is reworded, and polygenic "dosage" is now "effect-allele count", so no
-        allow-list is needed."""
+class DosingIsSourcedTests(unittest.TestCase):
+    """original-feel O7: the owner restored the original app's behaviour of reporting
+    recommended dose adjustments. What must not come back with it is a dose the MODEL made
+    up: a number on a medicine is only ever a published guideline's, reported as such."""
+
+    def test_every_dose_sentence_names_its_source_or_negates(self):
+        """Why: a bare "suggest a dose" in steering text invites an invented one. Every
+        model-facing sentence that uses a dose word must either tie it to a published
+        guideline (CPIC) or be a negation/description ("never an instruction to take a
+        dose")."""
         dose = re.compile(r"\bdos(e|es|ing|age)\b", re.I)
-        allowed = ("never", "no dosing", "not", "without")
+        anchors = ("guideline", "guidelines", "CPIC", "never", "not")
         texts = dict(_all_texts())
         texts.update({f"skill:{k}": v for k, v in _skill_files().items()})
+        seen = 0
         for where, text in texts.items():
-            for s in _sentences(text):
-                if not dose.search(s):
+            for s_ in _sentences(text):
+                if not dose.search(s_):
                     continue
-                self.assertTrue(any(_has(w, s) for w in allowed),
-                                f"{where}: {s!r}")
+                seen += 1
+                self.assertTrue(any(_has(w, s_) for w in anchors), f"{where}: {s_!r}")
+        self.assertGreater(seen, 0, "no text mentions dosing at all; O7 is not carried")
 
-    def test_the_web_search_clause_no_longer_asks_for_dosing_guidance(self):
-        """Why: GoodBasePrompt used to send the model looking for "drug-dosing guidance
-        for a pharmacogene", which is exactly what the standing limit forbids."""
-        for where, text in _all_texts().items():
-            self.assertNotIn("current clinical guidelines", text, where)
-            self.assertNotIn("drug-dosing guidance", text, where)
+    def test_both_briefings_point_at_published_guidelines_for_dosing(self):
+        """Why: the original's report "to bring to my doctor" included recommended dosage
+        adjustments. Both full briefings must say where those come from."""
+        for where, t in (("INSTRUCTIONS", app.INSTRUCTIONS),
+                         ("GoodBasePrompt", prompts._GOOD_BASE_PROMPT)):
+            carriers = [x for x in _sentences(t) if re.search(r"\bdosing\b", x)]
+            self.assertTrue(carriers, f"{where} no longer mentions dosing guidelines")
+            self.assertTrue(all(_has("CPIC", x) for x in carriers), where)
 
 
 class SkillTextTests(unittest.TestCase):
@@ -611,6 +607,113 @@ class SkillTextTests(unittest.TestCase):
         self.assertNotRegex(skill, r"`surprising` \(the default")
         for name in EXPECTED_TOOLS:
             self.assertIn(name, skill, f"SKILL.md does not mention {name}")
+
+
+class OriginalFeelTests(unittest.TestCase):
+    """original-feel O1-O6: the owner prefers how the original Genome Explorer answered.
+    Across its 82 stored answers it gave a table in 74, a web Sources section in 74,
+    three clickable follow-ups in 58 and a "what you didn't think to ask" section in 48.
+    These tests pin that shape into BOTH full briefings, because a client reaches the
+    model through only one of them: INSTRUCTIONS on MCP hosts, GoodBasePrompt on the web
+    chat (D6). A behaviour written on one path only is a behaviour half the clients lose."""
+
+    def _both(self):
+        return {"INSTRUCTIONS": _norm(app.INSTRUCTIONS),
+                "GoodBasePrompt": _norm(prompts._GOOD_BASE_PROMPT)}
+
+    def test_both_briefings_match_breadth_to_the_ask(self):
+        """Why: O2. Unconditional "three to five" made a request for a full report come
+        back as a short story. A report request must get a sectioned answer with tables;
+        a browsing question still gets three to five. Both halves must be present, or one
+        kind of question is answered in the wrong shape."""
+        for where, t in self._both().items():
+            self.assertIn("three to five", t, where)
+            self.assertIn("every question as a report", t, where)
+            self.assertIn("markdown table", t, where)
+            self.assertIn("Your genotype", t, where)
+            self.assertIn("not a sample", t, where)
+
+    def test_both_briefings_ask_for_web_research_on_every_substantive_answer(self):
+        """Why: O3. The original searched the web on every reply and listed its sources;
+        "if your client has it" alone let the model skip it. It must stay conditional on
+        the client having search (a mandatory call fails without one), so the sentence
+        names search, every substantive answer, and Sources."""
+        for where, t in self._both().items():
+            self.assertTrue(_has("web search", t), where)
+            self.assertIn("every substantive answer", t, where)
+            self.assertIn("Sources", t, where)
+
+    def test_both_briefings_ask_for_concrete_actionable_advice(self):
+        """Why: O7. The original told people what to do (lifestyle, screening,
+        supplements, medicines to discuss with their doctor); the restrained text only
+        described. Each of those must be named, or the answer drifts back to
+        description."""
+        for where, t in self._both().items():
+            for term in ("Be concrete about what to do", "lifestyle", "screening",
+                         "supplements", "discuss with their doctor"):
+                self.assertIn(term, t, f"{where} is missing {term!r}")
+
+    def test_no_briefing_still_gates_or_softens_a_health_answer(self):
+        """Why: O7. These are the exact sentences the owner asked to remove; a later edit
+        that reintroduces one silently restores the behaviour they disliked."""
+        texts = dict(_all_texts())
+        texts.update({f"skill:{k}": v for k, v in _skill_files().items()})
+        for where, text in texts.items():
+            t = _norm(text)
+            for gone in ("only when the person asks", "and only when", "no dosing",
+                         "open with serious disease risk", "lead with serious disease risk",
+                         "open a tour with serious", "Ask before going into",
+                         "never suggest starting"):
+                self.assertNotIn(gone.lower(), t.lower(), f"{where} still says {gone!r}")
+
+    def test_both_briefings_add_the_what_else_section(self):
+        """Why: O4. The section the original closed nearly half its answers with is the
+        one that surfaces what a person did not know to ask; it must be named, so it is
+        recognisable, and bounded, so it does not become a second list."""
+        for where, t in self._both().items():
+            self.assertIn("What else this means for you", t, where)
+            self.assertIn("one to three", t, where)
+
+    def test_both_briefings_end_with_exactly_three_clickable_follow_ups(self):
+        """Why: O5. The original always ended with exactly three [ask: ...] questions its
+        frontend made clickable. "Two or three" drifts to two; the count and the exact
+        token the frontend parses are both pinned."""
+        for where, t in self._both().items():
+            self.assertIn("exactly three", t, where)
+            self.assertIn("You might also want to ask:", t, where)
+        # MCP hosts print the brackets raw, so only the web-chat briefing asks for them
+        self.assertIn("[ask: question]", prompts._GOOD_BASE_PROMPT)
+        self.assertNotIn("[ask:", app.INSTRUCTIONS)
+
+    def test_both_briefings_address_the_person_by_name(self):
+        """Why: O6. The server already appends whose genome it is at initialize; without
+        this sentence the model has the name and does not use it."""
+        for where, t in self._both().items():
+            self.assertIn("by name", t, where)
+
+    def test_the_skill_carries_the_same_answer_shape(self):
+        """Why: the skill may be the only text a client loads, so it repeats the shape;
+        and it must say the limits still apply, or a reader takes "comprehensive" as
+        licence to drop them."""
+        skill = _skill_files()["SKILL.md"]
+        self.assertIn("### Answer shape (the original feel)", skill)
+        section = _norm(skill.split("### Answer shape (the original feel)")[1]
+                        .split("### Worked example")[0])
+        for term in ("Answer every question as a report", "markdown table", "Your genotype",
+                     "by name", "Be concrete about what to do", "every substantive answer",
+                     "Sources", "What else this means for you", "one to three",
+                     "Exactly three", "You might also want to ask:", "[ask: question]",
+                     "limits in section 9"):
+            self.assertIn(term, section, f"SKILL.md answer shape is missing {term!r}")
+
+    def test_restoring_the_feel_kept_the_limits_that_are_facts_about_the_data(self):
+        """Why: O7 withdrew the behavioural restraints, not the facts. A predicted blood
+        group is still not a blood test, ancestry is still similarity to a reference set,
+        an assumed reference is still not a measurement. If an edit to the answer-shape
+        text displaced one of those, this is the test that says so."""
+        for where, t in self._both().items():
+            for frag in BOTH_COPIES:
+                self.assertTrue(_has(frag, t), f"{where} lost the limit {frag!r}")
 
 
 class SubjectLineTests(unittest.TestCase):

@@ -1224,8 +1224,8 @@ async def clinical_variants(min_stars: int = 1, gene: str | None = None,
                             show_withheld_condition_names: bool = False,
                             limit: int = 10,
                             offset: int = 0) -> ClinicalVariantsOut | ErrorOut:
-    """Use when, and only when, the person asks about disease-causing or clinically
-    classified variants, carrier status or ACMG secondary findings. Returns the ClinVar
+    """Use when a question bears on disease-causing or clinically classified variants,
+    cancer or other disease risk, carrier status or ACMG findings. Returns the ClinVar
     pathogenic / likely pathogenic variants found (matched by position and alleles, so
     some have no rsID), each with gene, condition, stars, `review_status_plain`,
     zygosity, call quality, inheritance, `interpretation` with `interpretation_text`,

@@ -1786,11 +1786,16 @@ class WordingConstantTests(PgxCase):
         self.make_genome()
         self.assertEqual(self.call_mcp({})["error_type"], "not_available")
 
-    def test_docstring_keeps_the_never_advise_clause(self):
-        """Why: D23 pins the steering text too: the tool description must keep telling the
-        model never to advise a change without a clinician."""
+    def test_docstring_routes_the_recommendation_to_the_prescriber(self):
+        """Why: original-feel O7 withdrew the clause that told the model never to advise.
+        The model now reports CPIC's recommendation, so the description has to say what
+        to do with it (take it to the prescriber) and must not still carry the withdrawn
+        instruction, or the tool and the server briefing contradict each other. The
+        response's own DISCLAIMER is separate and unchanged (the test above)."""
         d = " ".join(pharmacogenomics.__doc__.split())
-        self.assertIn(pgx.NEVER_ADVISE, d)
+        self.assertIn("CPIC's recommendation as something to take to the prescriber", d)
+        self.assertNotIn("never suggest", d)
+        self.assertFalse(hasattr(pgx, "NEVER_ADVISE"))
         self.assertIn("not a clinical test", d)
         self.assertIn("X-linked", d)                      # G6PD's real reason (D3)
         self.assertNotIn("HLA typing would be needed", d)

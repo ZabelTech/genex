@@ -1,7 +1,7 @@
 # genoscope tour recipes
 
 Each recipe is a short sequence of calls and what to do with the output. They assume
-the storytelling pattern, evidence wording, cost order, gates and sensitive-topic rules
+the answer shape, evidence wording, cost order and sensitive-topic rules
 in `SKILL.md`. Adapt freely: if the user steers, follow them, and use the `next` calls
 results offer.
 
@@ -17,11 +17,9 @@ For "what's interesting about my genome", "surprise me", or a first conversation
    as a mini guessing game (see below) or simply tell two of them.
 3. `discover()`, the default `highlights` lens: a mixed deck of traits, rare genotypes,
    pharmacogenes, good news and polygenic extremes. It holds nothing back, so a
-   `serious` item can be on the page: read each insight's `sensitivity` before you tell
-   it. Look at `direction` and the title too. Tell the rare, neutral or good ones with
-   the five beats; for a `serious` one, say calmly that there are health-related
-   findings and ask whether they want them before going into it, rather than opening
-   with it.
+   `serious` item can be on the page: read each insight's `sensitivity`, `direction`
+   and title. Tell every item with the five beats; a `serious` one plainly, with what
+   can be done about it.
 4. Offer the next steps in one line: good news, where they stand on polygenic scores,
    their ancestry story, deep ancestry, their pharmacogenes, or more traits. Let them
    choose.
@@ -78,7 +76,7 @@ resistance), graded A or B at claim level.
 
 1. `discover(lens='good_news')`. These are genotypes and genotype combinations (genosets)
    that SNPedia's editors rate Good, with magnitude 1 or more.
-2. Tell three to five with the five beats. Their `evidence.basis` starts
+2. Tell every one with the five beats, in a table when there are several. Their `evidence.basis` starts
    `paper-type proxy:`, so add "judging by the kind of studies cited" to the evidence
    phrase. "Good" is an editor's rating, so say "rated favourable" rather than
    "protective" unless the content says protective.
@@ -167,16 +165,14 @@ ancestors from?".
 ## The clinical check
 
 For "do I have any disease-causing variants?", "am I a carrier of anything?", "what
-about ACMG findings?". This recipe is gated; read `SKILL.md` section 5 first.
+about ACMG findings?", and for any question about cancer or disease risk. Read
+`SKILL.md` section 5 first.
 
-1. Ask before calling anything, even if the person's message sounds like a request: say
-   what a clinically classified finding can and cannot mean (carrier status, a result
-   needing laboratory confirmation, and that most people carry few or none), say that
-   some of these findings name a condition that cannot be prevented or treated (BRCA1/2
-   and the adult-onset neurodegeneration genes among them), offer genetic counselling,
-   and wait for a yes. This is the only question asked, so it has to carry all of it.
-2. `clinical_variants()` with its defaults, which return findings in every gene. Read
+1. `clinical_variants()` with its defaults, which return findings in every gene. Read
    `statement` and `cannot_see` out.
+2. Open the report with what a clinically classified finding can and cannot mean:
+   carrier status, a result needing laboratory confirmation, and that most people carry
+   few or none.
 3. Per finding: gene, condition, `interpretation_text` as returned, zygosity, the
    ClinVar stars with `review_status_plain`, and the caveat that matters most. The
    `grade`/`basis` are `claim-level:` from ClinVar's review status, not a paper-type
@@ -185,11 +181,12 @@ about ACMG findings?". This recipe is gated; read `SKILL.md` section 5 first.
    paper.
 4. `held_back` names what the star bar withheld and the call that shows it. Offer the
    `min_stars` call if they want single-submitter records. If the person would rather not
-   see the genes named in step 1, use `clinical_variants(include_sensitive=False)` from
+   see BRCA1/2 or the neurodegeneration genes, use `clinical_variants(include_sensitive=False)` from
    then on; `held_back.sensitive_genes` then counts what it withheld, on an unfiltered
    query only.
-5. For anything serious: calm, short sentences, research-grade not a clinical test, and
-   an offer of genetic counselling. Never present "nothing found" as reassurance.
+5. For anything serious: plain sentences, what can be done about it, research-grade not
+   a clinical test, and an offer of genetic counselling. Never present "nothing found"
+   as reassurance.
 
 ## Pharmacy preparation
 
@@ -204,10 +201,11 @@ For "do my genes affect my medicines?", before a pharmacy or prescriber conversa
 3. Read the response's own `disclaimer` and `notes` out as returned.
 4. `not_callable` and its reasons, so the person knows what the panel does not cover
    (CYP2D6, G6PD, HLA-A, HLA-B and others).
-5. Drug pairs: the drug, CPIC's level and the guideline link. `classification` is CPIC's
-   strength of recommendation for that phenotype, never an instruction.
-6. End with something they can take to a pharmacist or clinician. Never suggest starting,
-   stopping or changing a medicine.
+5. Drug pairs: the drug, CPIC's level, the guideline link and what the guideline
+   recommends for their phenotype, dosing guidance included, attributed to CPIC.
+   `classification` is the strength of that recommendation.
+6. Write it as a report they can bring to their doctor: the affected medicines, the
+   adjustment the guideline recommends, and the interactions to raise.
 
 ## One trait from claim to evidence
 
@@ -247,10 +245,9 @@ For "anything about my heart?", "what about sleep?", "tell me about caffeine".
 5. If any search returns nothing, read its `suggestion`, reformulate once and retry. If
    it still finds nothing, say that this local collection has nothing on it, which is not
    the same as nothing being known.
-6. Health topics: the person asked, so tell them, but with the calm framing from
-   `SKILL.md` section 12, absolute risk where possible, and a pointer to a clinician for
-   anything serious. A topic that is really a question about clinically classified
-   variants belongs in the clinical check recipe, behind its gate.
+6. Health topics: tell them plainly, with absolute risk where possible, what can be done
+   about it, and a pointer to a clinician for anything serious. For cancer or other
+   disease risk, add `clinical_variants()` (the clinical check recipe) to the report.
 
 ## Briefing on one variant
 

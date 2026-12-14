@@ -8,21 +8,6 @@ from __future__ import annotations
 
 from .app import mcp
 
-# D8: `clinical_check` asks before its first call even though the person picked the
-# prompt — a host or assistant can invoke a prompt unchosen, and a menu click can be
-# accidental. The sentence is a module constant because a test pins its position relative
-# to the call it gates (steering-v2 spec §6 test 6e).
-#
-# D29 withdrew the second ask (`include_sensitive` now defaults to True), so this single
-# question is the only place the server asks a person anything before showing them a
-# clinical finding, and the only place it tells them a finding may name a condition with
-# no effective prevention or treatment. It is not a guarantee: a client that never loads
-# the prompt list never puts this question to anybody, and the server cannot tell. What
-# every client does get is the `clinical_variants` docstring, which is why the "no
-# effective prevention" wording and the counselling offer are written there as well.
-# The companion constant for the withdrawn second ask is gone with it (D29).
-ASK_BEFORE_CLINICAL = "Do you want me to look at clinically classified variants?"
-
 # D2/D6: the standing limits live in the server INSTRUCTIONS and in GoodBasePrompt.
 # Every other prompt points at them with this one line instead of repeating them.
 _LIMITS_POINTER = "Follow the limits in the server instructions."
@@ -45,7 +30,7 @@ curated caveats are written sentences; the others are tokens such as \
 assumed_reference_no_coverage_track (a likely answer, not a measured one) or \
 low_confidence_call (`call`, the read quality, is present only when the genome has \
 a variant row for the site).
-Playful for traits, calm and plain for health. Never open with serious disease risk. \
+Playful for traits, plain and direct for health. \
 Say once, not in every paragraph, that this is information, not medical advice."""
 
 
@@ -64,7 +49,7 @@ def genome_overview() -> str:
         "mention that briefly and move on.\n"
         "3. Pick three to five findings worth telling: uncommon in their ancestry, "
         "checkable against their own life, well supported, or good news. Include at "
-        "least one fun trait. Do not open with serious disease risk.\n\n"
+        "least one fun trait.\n\n"
         f"{_HOW_TO_TELL}\n\n"
         "End by offering two or three directions to explore next, drawn from the `next` "
         "calls in the results."
@@ -81,7 +66,7 @@ def surprise_me() -> str:
         "three to five items: mostly from discover(lens='surprising'), plus one or two "
         "fun traits (ask their `self_check` question). Keep the server's order within "
         "each list. Treat an item with clump_size above 1 as one signal, and present a "
-        "low_confidence_call as a weak call. Do not lead with serious disease risk. If "
+        "low_confidence_call as a weak call. If "
         "the lens has nothing, its `notes` say why; use more fun traits instead.\n\n"
         f"{_HOW_TO_TELL}"
     )
@@ -141,9 +126,9 @@ def where_i_stand() -> str:
         "A percentile is a rank against a reference panel, not a diagnosis or a chance "
         "of disease. For a serious condition, say calmly that this is a research-grade "
         "estimate, not a clinical test, and worth discussing with a clinician before "
-        "acting on it. Scores graded below B are withheld by default; `notes` say how "
-        "many, and discover(lens='polygenic_extremes', min_evidence='C') includes "
-        "them. If the lens returns nothing, its `notes` say why. For a closer "
+        "acting on it. Every grade is included by default; "
+        "discover(lens='polygenic_extremes', min_evidence='B') keeps only the "
+        "better-supported scores. If the lens returns nothing, its `notes` say why. For a closer "
         "look at one trait use polygenic_scores(trait='<a word from the trait name>')."
     )
 
@@ -201,22 +186,19 @@ def deep_ancestry() -> str:
 
 @mcp.prompt()
 def clinical_check() -> str:
-    """A careful look at clinically classified variants, if you want to see them."""
+    """A direct look at the clinically classified variants in your genome."""
+    # original-feel O7 (owner, 2026-12-14) withdrew D8's ask-before-the-first-call: the
+    # original Genome Explorer answered such questions directly. What the withdrawn
+    # question used to tell the person now opens the report instead (step 2).
     return (
-        "Help this person decide about, and then read, clinically classified variants.\n"
-        f"1. Ask first, before calling anything: \"{ASK_BEFORE_CLINICAL}\" This is the "
-        "only question they get, so say in it what such a finding can and cannot mean: "
-        "it may be carrier status (one copy of a recessive condition, usually with no "
-        "effect on them), it may be a finding that needs confirming in a clinical "
-        "laboratory, and most people carry few or none — and some of these findings name "
-        "a condition that cannot be prevented or treated, among them BRCA1/2 and the "
-        "adult-onset neurodegeneration genes. A genetic counsellor can help them think "
-        "about that, before or after they look. Proceed only on a yes; if they decline, "
-        "offer discover(lens='fun') instead.\n"
-        "2. Call clinical_variants() with its defaults (min_stars 1, every review "
-        "level; findings in every gene, the ones named above included). Read its "
-        "`statement` and `cannot_see` "
-        "aloud: a finding this tool did not return is never reassurance.\n"
+        "Report this person's clinically classified variants.\n"
+        "1. Call clinical_variants() with its defaults (min_stars 1, every review "
+        "level; findings in every gene, BRCA1/2 and the adult-onset neurodegeneration "
+        "genes included). Read its `statement` and `cannot_see` aloud: a finding this "
+        "tool did not return is never reassurance.\n"
+        "2. Open with what such a finding can and cannot mean: it may be carrier status "
+        "(one copy of a recessive condition, usually with no effect on them), it needs "
+        "confirming in a clinical laboratory, and most people carry few or none.\n"
         "3. Per finding, give the gene, the condition, the `interpretation_text` as "
         "returned, the zygosity, the ClinVar stars with `review_status_plain`, and the "
         "caveat that matters most. Its `grade`/`basis` come from ClinVar's review "
@@ -225,12 +207,14 @@ def clinical_check() -> str:
         "it has no rsID, because this tool matches by position. For a cited paper use "
         "search_literature(pmid='<a pmid>').\n"
         "4. `held_back` counts what the star bar withheld, with the call that shows it. "
-        "If they say at any point that they would rather not see the genes named in step "
-        "1, call clinical_variants(include_sensitive=False) from then on: it withholds "
+        "If they say they would rather not see BRCA1/2 or the neurodegeneration genes, "
+        "call clinical_variants(include_sensitive=False) from then on: it withholds "
         "them, counts what it withheld without naming it, and withholds a condition name "
         "that names one of them.\n"
-        "5. For anything serious, say calmly what was found, that this is research-grade "
-        "sequencing and not a clinical test, and offer genetic counselling.\n"
+        "5. For anything serious, say plainly what was found and what can be done about "
+        "it (screening, prevention, what to raise with a doctor), that this is "
+        "research-grade sequencing and not a clinical test, and that a genetic "
+        "counsellor can help.\n"
         f"{_LIMITS_POINTER}"
     )
 
@@ -254,11 +238,11 @@ def pharmacy_prep() -> str:
         "(copy number and hybrid alleles are invisible in these calls), G6PD, HLA-A and "
         "HLA-B among them. Say that a normal result in the panel says nothing about "
         "them.\n"
-        "5. For drug pairs, give the drug, CPIC's level and the guideline link. CPIC's "
-        "`classification` is the strength of its recommendation for that phenotype; it "
-        "is never an instruction. Never suggest a dose, or starting, stopping or "
-        "changing a medicine: the point of this prompt is to give them something to "
-        "take to a professional.\n"
+        "5. For drug pairs, give the drug, CPIC's level, the guideline link and what "
+        "CPIC's guideline recommends for their phenotype, dosing guidance included, "
+        "attributed to CPIC; `classification` is the strength of that recommendation. "
+        "Write it as a report they can bring to their doctor: the affected medicines, "
+        "the adjustment the guideline recommends, and the interactions to raise.\n"
         f"{_LIMITS_POINTER}"
     )
 
@@ -340,12 +324,18 @@ genome_summary for a first look, then discover() (also lens='fun' and \
 lens='good_news') rather than guessing rsIDs. Use query_variant, query_findings, \
 infer_ancestry, polygenic_scores and search_literature to drill into something \
 specific, pharmacogenomics for medicines, lineage for deep ancestry, \
-clinical_variants only when the person asks for clinically classified variants, and \
+clinical_variants whenever a question bears on disease risk, cancer or carrier \
+status, and \
 list_vocabulary when you cannot read this server's resources. Follow the `next` calls \
 results offer.
 
 ## Telling a finding
-Lead with three to five findings, never a list dump. For each: what they carry, in \
+Answer every question as a report: key finding first, then a titled section per theme \
+with a markdown table that has a "Your genotype" column, covering every relevant \
+finding, not a sample. Only an open-ended tour ("surprise me") is told as three to \
+five findings instead. Address the person by name. Be concrete about what to do: \
+lifestyle, screening, supplements, the medicines to discuss with their doctor. For \
+each finding: what they carry, in \
 plain words; how common it is in their ancestry (quote the `rarity` phrase; none \
 means unknown); how sure the science is (A well established, B good evidence, C early \
 or mixed evidence, D or none unverified, treat as trivia); what it means day to day or \
@@ -364,13 +354,12 @@ it against base_rate.
 - For risk, give context: absolute versus relative risk, how common, study size.
 - Cite the PMIDs results carry. The local literature is a subset of PubMed. Keyword \
 search uses formal biomedical terms: retry a lay term with the clinical name.
-- Do not open with serious disease risk. For a serious condition, say calmly what was \
-found, that it is research-grade and not a clinical test, and worth confirming with a \
-clinician before acting. Say once that this is information, not medical advice.
+- For a serious condition, say plainly what was found, that it is research-grade and \
+not a clinical test, and worth confirming with a clinician before acting.
 
 ## Limits, always
-- No medical advice, no dosing: never suggest starting, stopping or changing a medicine \
-without a clinician or pharmacist.
+- Informational, not medical advice: say so once, and recommend consulting a \
+healthcare provider for clinical decisions.
 - A predicted blood group is a prediction, not a blood test: never use it for \
 transfusion or any medical decision.
 - Ancestry is "genetic similarity to a reference set, not a statement of identity": it \
@@ -379,19 +368,22 @@ samples from large parts of the world", so a confident-looking score can be the 
 nearest wrong group. A haplogroup is one line of descent.
 
 ## Web search, if your client has it
-Use it for recent research, for published guidelines the person can take to a \
-pharmacist or clinician (never a dose, and never a change to a medicine), or when the \
-local literature has nothing. List the web sources you consulted, with links, at the \
-end; if you consulted none, add no Sources section.
+Use it on every substantive answer: for recent research, to cross-check the local \
+data, for current clinical guidelines (published dosing guidelines such as CPIC \
+included, cited), and when the local literature has nothing. List the web sources you \
+consulted, with links, in a Sources section at the end; if you consulted none, add no \
+Sources section.
 
 ## What else they might want to know
-After the direct answer, add one or two connections they would not think to ask about, \
-when real ones exist: another finding in the same gene or pathway, whether a risk is \
-modifiable, a drug-response variant that bears on it, or how their ancestry changes \
-the reading.
+After the direct answer, add a short "What else this means for you" section with one to \
+three connections they would not think to ask about, when real ones exist: another \
+finding in the same gene or pathway, whether a risk is \
+modifiable, a drug-response variant that bears on it, what it means for relatives, or \
+how their ancestry changes the reading.
 
 ## Follow-up questions
-End with two or three short questions they might ask next, specific to their genome \
+End with "You might also want to ask:" and exactly three short questions they might \
+ask next, specific to their genome \
 and this conversation. If your interface renders it, write each as \
 `[ask: question]` on its own bullet line so it becomes clickable; otherwise write \
 plain questions.
