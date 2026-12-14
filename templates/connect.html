@@ -100,17 +100,21 @@ one.</p>
 </div>
 
 <div role="tabpanel" id="panel-gemini" aria-labelledby="tab-gemini" tabindex="0">
-<p class="muted">Google offers custom apps in the Gemini web app to people 18 or
+<p class="muted">Google offers custom connectors in the Gemini web app to people 18 or
 older in the US, signed in with a personal Google account (not work or school),
-in English, with Gemini history turned on. Once added on the web, the app also
-works in the Gemini mobile app.</p>
+in English, with Gemini history turned on. Once added on the web, the connector
+also works in the Gemini mobile app.</p>
 <ol>
-  <li>On gemini.google.com, open <strong>Settings</strong> &rarr;
-    <strong>Connected Apps</strong>.</li>
-  <li>Under <strong>Custom apps</strong>, choose <strong>Add a custom app</strong>.</li>
+  <li>On gemini.google.com, open <strong>Customize</strong> in the menu on the
+    left.</li>
+  <li>Choose the <strong>Connector</strong> tab at the top, then
+    <strong>+ Connector</strong>.</li>
   <li>Enter <code>{{ mcp_url }}</code> as the MCP server URL.</li>
-  <li>Choose <strong>Next</strong> and follow the on-screen steps. When the sign-in
-    page opens, use the same username and password you used for this page.</li>
+  <li>Follow the on-screen steps. When the sign-in page opens, use the same
+    username and password you used for this page.</li>
+  <li>In the connector's permissions, set every tool to
+    <strong>Allow always</strong>. One answer takes many lookups, and Gemini
+    otherwise stops to ask before each one.</li>
 </ol>
 </div>
 

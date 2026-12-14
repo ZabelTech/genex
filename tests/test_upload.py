@@ -257,6 +257,11 @@ def test_connect_page_has_a_tab_per_assistant_with_the_mcp_address():
     for p in panels:
         body = p.split("<h2>", 1)[0]  # the last panel ends at the next section
         assert url in body, f"MCP address missing from panel {p.split(chr(34), 1)[0]}"
+    # The Gemini steps are the owner's own, from connecting it: Google's help page names
+    # a different menu path, and without "Allow always" Gemini asks before every lookup.
+    gemini = panels[2].split("<h2>", 1)[0]
+    for step in ("Customize", "+ Connector", "Allow always"):
+        assert step in gemini, f"Gemini tab lost the step {step!r}"
 
 
 if __name__ == "__main__":
