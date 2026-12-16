@@ -35,8 +35,7 @@ from mcp_server.tools import (_norm_chrom, _score_models, _build_callable_lookup
                                _prs_precompute_sig, _prs_freq_expr)
 
 SCHEMA = """
-DROP TABLE IF EXISTS prs_precomputed;            -- full rebuild each run (also migrates an
-CREATE TABLE prs_precomputed (                   -- older schema that lacked ref_frac)
+CREATE TABLE prs_precomputed (
     score_id        TEXT PRIMARY KEY,
     raw_score       REAL    NOT NULL,
     variants_used   INTEGER NOT NULL,
@@ -44,7 +43,7 @@ CREATE TABLE prs_precomputed (                   -- older schema that lacked ref
     palindromic     INTEGER NOT NULL,
     ref_frac        REAL    NOT NULL,  -- effect==ref fraction over in-panel sites; the tool
                                        -- flags 'homref_sensitive' on coverage-less genomes
-    catalog_sig     TEXT    NOT NULL   -- (size:mtime:vN) of the prs.db + scoring code
+    catalog_sig     TEXT    NOT NULL   -- (size:mtime:vN:coverageK) of prs.db + scoring code
 );                                     -- version; the tool ignores rows whose sig differs
 """
 
@@ -86,6 +85,16 @@ def main(argv=None) -> int:
             lock.close()
 
 
+def _coverage_revision(conn: sqlite3.Connection) -> str | None:
+    """A missing revision is valid for old genomes and genomes without a track."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND "
+                        "name='callable_regions_meta'").fetchone():
+        return None
+    row = conn.execute("SELECT value FROM callable_regions_meta "
+                       "WHERE key='revision'").fetchone()
+    return row[0] if row else None
+
+
 def _precompute(genome_path: str, prs_path: str) -> int:
     sig = _prs_precompute_sig(prs_path)
     t0 = time.time()
@@ -101,6 +110,10 @@ def _precompute(genome_path: str, prs_path: str) -> int:
         for v in gn.execute("SELECT chrom, pos, ref, alt, gt FROM variants"):
             by_pos.setdefault((_norm_chrom(v["chrom"]), int(v["pos"])), []).append(v)
             n += 1
+        # Capture the revision and the intervals in one snapshot. Release the
+        # read lock before the long scoring pass so coverage can still change.
+        gn.execute("BEGIN")
+        revision = _coverage_revision(gn)
         callable_at = _build_callable_lookup(gn)
     print(f"loaded {n:,} genome calls -> {len(by_pos):,} positions "
           f"in {time.time() - t0:.0f}s "
@@ -126,12 +139,18 @@ def _precompute(genome_path: str, prs_path: str) -> int:
                 print(f"  scored {i}/{len(scores)}  "
                       f"last={s['score_id']} used={used}/{mapped}", flush=True)
 
-    # 3) replace the genome's precompute atomically (stale-sig rows go too).
-    with closing(sqlite3.connect(genome_path)) as out:
-        out.executescript(SCHEMA)
+    # 3) Serialize the revision check and publication with coverage replacement.
+    # executescript would implicitly commit before doing the schema change.
+    with closing(sqlite3.connect(genome_path, timeout=120)) as out, out:
+        out.execute("BEGIN IMMEDIATE")
+        if _coverage_revision(out) != revision:
+            print("Coverage changed during scoring. Discarding stale scores, retry "
+                  "with the updated track.", file=sys.stderr)
+            return 1
+        out.execute("DROP TABLE IF EXISTS prs_precomputed")
+        out.execute(SCHEMA)
         out.executemany(
             "INSERT INTO prs_precomputed VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
-        out.commit()
     print(f"wrote {len(rows)} precomputed scores -> {genome_path} "
           f"in {time.time() - t0:.0f}s total", flush=True)
     return 0

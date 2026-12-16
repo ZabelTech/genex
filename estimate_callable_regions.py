@@ -25,37 +25,32 @@ contribute their depth.
   estimate_callable_regions.py input.vcf.gz --genome result.sqlite
 
 Writes the estimated BED next to the genome (callable.estimated.bed) and ingests it
-via build_callable_regions.build. Exit 2 (skipped) when the VCF carries no
-FORMAT/DP. Stdlib only.
+via build_callable_regions.build. The database marks the track as estimated and
+masks failed genotypes, even when the VCF carries no depth. Exit 2 if there is
+neither usable depth nor a filtered site. Stdlib only.
 """
 
 from __future__ import annotations
 
 import argparse
-import gzip
 import os
 import sys
+import tempfile
 
 import build_callable_regions as bcr
 
 
-def _open(path: str):
-    with open(path, "rb") as probe:
-        is_gz = probe.read(2) == b"\x1f\x8b"
-    return gzip.open(path, "rt") if is_gz else open(path)
-
-
 def _sites(vcf_path: str):
     """Yield (chrom, pos, dp) for every record with a numeric FORMAT/DP (first
-    sample), in file order. Raises LookupError if the header defines no FORMAT/DP."""
+    sample), in file order. A VCF without FORMAT/DP yields no intervals."""
     has_dp = False
-    with _open(vcf_path) as fh:
+    with bcr._open(vcf_path) as fh:
         for line in fh:
             if line.startswith("#"):
                 if line.startswith("##FORMAT=<ID=DP,"):
                     has_dp = True
                 elif line.startswith("#CHROM") and not has_dp:
-                    raise LookupError("VCF header defines no FORMAT/DP")
+                    return
                 continue
             parts = line.rstrip("\n").split("\t", 10)
             if len(parts) < 10:
@@ -127,16 +122,23 @@ def main(argv: list[str] | None = None) -> int:
             return 1
     bed = os.path.join(os.path.dirname(os.path.abspath(args.genome)),
                        "callable.estimated.bed")
+    # Do not publish a partial sidecar or overwrite an older track on a parsing error.
+    out = tempfile.NamedTemporaryFile("w", dir=os.path.dirname(bed), delete=False)
+    tmp = out.name
     try:
-        with open(bed, "w") as out:
+        with out:
             for row in estimate(args.vcf, args.max_gap, args.callable_min_dp,
                                 args.low_min_dp):
                 out.write("\t".join(map(str, row)) + "\n")
-    except LookupError as e:
-        print(f"skipped: {e} -> cannot estimate coverage", file=sys.stderr)
-        os.remove(bed)
-        return 2
-    n = bcr.build(bed, args.genome, args.callable_min_dp, args.low_min_dp)
+        n = bcr.build(tmp, args.genome, args.callable_min_dp, args.low_min_dp,
+                      vcf_path=args.vcf, estimated=True)
+        if not n:
+            print("skipped: no usable depth or filtered calls", file=sys.stderr)
+            return 2
+        os.replace(tmp, bed)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
     print(f"Done: {n:,} estimated callable_regions rows -> {args.genome}", file=sys.stderr)
     return 0
 

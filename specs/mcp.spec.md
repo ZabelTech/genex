@@ -270,21 +270,32 @@ row), and a true multiallelic site legitimately yields more than one row — hen
 allele-matches every genome row at the site (StabilizedOrientation), so it needs
 no `ref`/`alt` and is unchanged.
 
-**Coverage track — `callable_regions` (implemented).** A variants-only VCF can't
-distinguish three cases `query_variant` collapsed into one `not_found`: the site
-wasn't sequenced, the genome is **homozygous reference** (such sites aren't emitted),
-or it genuinely isn't a variant — and the first two are clinically opposite. An
-**optional** genome-side `callable_regions(chrom, start, end, status, mean_dp)` table
-(1-based inclusive intervals; `status` ∈ callable | low_coverage | no_coverage)
-disambiguates: on a no-variant lookup, a site inside a `callable` interval →
-`homozygous_reference` (+`region_mean_dp`); inside a low/no-coverage interval →
-`no_coverage`; an absent table or an uncovered site stays `not_found` (never a
-fabricated negative). `VariantsOut` carries `status` + `region_mean_dp`.
-`build_callable_regions.py` ingests a coverage/callability BED (0-based half-open →
-1-based inclusive) into the run's `result.sqlite`. The upstream coverage source
-(mosdepth / GATK CallableLoci over the BAM, or a gVCF's non-variant blocks) is the
-operator's to supply — the VCF pipeline doesn't yet emit it; absent it, behaviour is
-unchanged.
+**Coverage track — `callable_regions` (implemented).** When there is no
+corresponding variant, `query_variant` reports the evidence at the requested
+position. An incompatible record at an rsID's position blocks a reference
+inference. Lookup accepts both bare and chr-prefixed contig names, including
+mitochondrial aliases. The returned variant retains its stored chromosome label.
+
+| Evidence | Status | Interpretation |
+|---|---|---|
+| Callable interval in a supplied BED | `homozygous_reference` | Reference inferred from coverage and absence of an ALT call |
+| Callable interval estimated from VCF depth | `estimated_coverage` | Unknown genotype |
+| Excluded raw call | `filtered` | Unknown genotype even at high depth |
+| Shallow or unread interval | `no_coverage` | Unknown genotype |
+| No matching interval or no track | `not_found` | Unknown genotype |
+
+`region_mean_dp` describes an interval when depth is available. The pipeline
+passes the single-sample raw VCF to either coverage builder. Failed and missing
+calls are masked at their original positions, including sites outside a BED.
+A DeepVariant RefCall with an explicit reference genotype contributes depth.
+`build_callable_regions.py` converts BED coordinates to 1-based inclusive
+intervals. A successful replacement updates the track, provenance and revision
+in one transaction and invalidates precomputed genome scores. Empty, malformed
+and overlapping supplied tracks leave the previous data intact.
+
+The upload becomes eligible for automatic selection only when the worker
+publishes it. The newest publication wins regardless of subsequent score refreshes.
+An explicit `GENOME_DB` still selects a database directly.
 
 **LD blocks — `ld_blocks` (implemented).** Several `query_findings` matches in one LD
 block (e.g. the HLA region) are correlated — their odds ratios must **not** be
@@ -502,13 +513,10 @@ Implementation notes:
     **`genoset='gs123'`** is a **by-id fetch** of that one rule: the snpedia and pmid legs
     are skipped (they are about carried genotypes at a site, which this query is not
     asking for), and it is **cap-exempt** like a bare `rsid` fetch, because a caller who
-    names one rule asked for its source text and it must arrive whole. The parameter is
-    **strict where `_norm_rsid` is permissive**, which is the whole reason it exists:
-    `_norm_rsid('gs1')` is `rs1`, so a genoset routed through `rsid=` would return a
-    confident answer about an unrelated variant (D45). So the value must be `gs` and
-    digits entire — case-free, leading zeros dropped — and **bare digits are refused**
-    too, since a pasted rsID's digits would otherwise resolve to a real but unrelated
-    genoset. `magnitude`/`repute`/`keyword` still filter the named genoset (they describe
+    names one rule asked for its source text and it must arrive whole. The public
+    `rsid` parameter accepts ASCII digits with an optional case-insensitive `rs`
+    prefix. The `genoset` parameter requires `gs` and digits (case-insensitive,
+    leading zeros dropped). Neither accepts an ID from the other namespace. `magnitude`/`repute`/`keyword` still filter the named genoset (they describe
     the rule itself); `rsid`/`gene`/`chrom` are **refused beside it** rather than one of
     them silently dropped, because a single-site filter and a multi-variant rule cannot
     both be honoured. Failures, each a structured error (`-> FindingsOut | ErrorOut`): a
@@ -516,7 +524,10 @@ Implementation notes:
     or carries with no criteria → `not_found` naming which; a missing `genoset_attrs`
     table → `not_found` (the treatment `gene` gets when `gene_lookup` is absent). A
     genoset that **is** in the catalog and does not fire is an empty result, not an error:
-    the rule exists and simply is not true of this genome.
+    the rule may be false or lack sufficient evidence. Missing, ambiguous and
+    unread genotypes evaluate to unknown, as do missing or cyclic rule references.
+    Negating unknown yields unknown. AND, OR and threshold rules can still
+    resolve when their known inputs determine the answer. Only true rules fire.
 
   Without `keyword`, only snpedia findings are returned. **With `keyword` you get
   both** — snpedia findings whose own annotation (summary or page) matches, **plus**

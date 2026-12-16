@@ -481,7 +481,8 @@ def _match_alt(R: str, A: str, site: dict) -> str | None:
 
 def classify_row(R: str, A: str, site: dict, others) -> tuple[str, str | None]:
     """-> (kind, alt) with kind 'match' | 'ignore' | 'ref_mismatch' | 'unexpected_allele';
-    `alt` is the site allele a matching row's ALT stands for (ref37 for a placeholder).
+    `alt` is the site allele a matching row's ALT stands for. A placeholder lets
+    a reference row match here, but resolve_site rejects a selected placeholder.
     First applicable rule wins (spec "Site resolution", rules a-f)."""
     ref37 = site["ref37"]
     alt = _match_alt(R, A, site)
@@ -539,6 +540,8 @@ def resolve_site(ctx: _Ctx, site: dict) -> SiteCall:
                 return SiteCall(site, call="no_call", has_row=True)
             for x in got:
                 x = x.upper()
+                if x in _PLACEHOLDER_ALTS:
+                    return SiteCall(site, call="unexpected_allele", has_row=True)
                 mapped = ref37 if x == R else (alt if x == A else None)
                 if mapped is None:
                     return SiteCall(site, call="unexpected_allele", has_row=True)
@@ -559,10 +562,14 @@ def resolve_site(ctx: _Ctx, site: dict) -> SiteCall:
     c, p = site["chrom"], site["pos37"]
     if ctx.track:                                     # the coverage track decides
         st = _callable_status(ctx.conn, [(c, p), (f"chr{c}", p)])
+        if st and st[0] == "filtered":
+            return SiteCall(site, call="no_call")
         if st and st[0] == "homozygous_reference":
             q = "low_confidence" if site.get("repeat") else "ok"
             return SiteCall(site, genotype=(ref37, ref37), call="measured", quality=q)
-        return SiteCall(site, call="not_covered")
+        # Interpolated depth can support the WGS assumption below, never a measurement.
+        if not st or st[0] != "estimated_coverage":
+            return SiteCall(site, call="not_covered")
     if not ctx.wgs:
         return SiteCall(site, call="not_covered")
     return SiteCall(site, genotype=(ref37, ref37), call="assumed_reference")
@@ -921,8 +928,7 @@ def _standard_caveats(gd: GeneData, calls, bundle: Bundle) -> list[str]:
     if n_ass:
         cav.append(f"{n_ass} of {len(calls)} defining sites have no variant call and are "
                    "assumed to match the GRCh37 reference because this genome looks like a "
-                   "whole genome with no coverage track; this assumption is not confirmed "
-                   "from the raw calls")
+                   "whole genome. The raw calls do not confirm this assumption.")
     for i, c in enumerate(calls):
         s = c.site
         if s.get("inverted") and c.genotype and s["ref37"] in c.genotype:
@@ -1276,10 +1282,11 @@ def _score_sort(k: str):
     return (0, Decimal(k)) if is_numeric(k) else (1, Decimal(0))
 
 
-def _no_measured_row(calls) -> bool:
-    """D20: no determined defining site has a row in the genome, so the result rests on
-    assumed reference (or on the coverage track) alone."""
-    return not any(c.has_row and not c.undetermined for c in calls)
+def _supports_high_confidence(calls) -> bool:
+    """Require direct evidence (D20). A reference row also needs adequate quality:
+    it can rule out alleles or even define one at an inverted site."""
+    measured = [c for c in calls if c.has_row and c.call == "measured"]
+    return bool(measured) and all(c.quality == "ok" for c in measured)
 
 
 def _diplotype_confidence(calls, cands, phenotype) -> str:
@@ -1287,8 +1294,7 @@ def _diplotype_confidence(calls, cands, phenotype) -> str:
         return "not_determined"
     if any(c.undetermined for c in calls) or phenotype is None:
         return "low"
-    if (len(cands) > 1 or _no_measured_row(calls)
-            or any(c.contributing and c.quality == "low_confidence" for c in calls)):
+    if len(cands) > 1 or not _supports_high_confidence(calls):
         return "moderate"
     return "high"
 
@@ -1469,8 +1475,7 @@ def call_dpyd(gd: GeneData, calls, bundle: Bundle, full: bool) -> PgxGene:
     out.caveats = cav + _other_gene_caveats(out.drugs)
     if crit or out.phenotype is None:
         out.confidence = "low"
-    elif (het_nonnormal >= 2 or _no_measured_row(calls)
-          or any(c.contributing and c.quality == "low_confidence" for c in calls)):
+    elif het_nonnormal >= 2 or not _supports_high_confidence(calls):
         out.confidence = "moderate"
     else:
         out.confidence = "high"
@@ -1527,11 +1532,7 @@ def call_single_variant(gd: GeneData, calls, bundle: Bundle, full: bool) -> PgxG
     if not out.drugs:
         out.drugs_note = "no CPIC level A or B drug pair applies to this result"
     out.caveats = cav + _other_gene_caveats(out.drugs)
-    if (c.call == "assumed_reference" or c.quality == "low_confidence"
-            or _no_measured_row(calls)):              # D20
-        out.confidence = "moderate"
-    else:
-        out.confidence = "high"
+    out.confidence = "high" if _supports_high_confidence(calls) else "moderate"
     return out
 
 
@@ -1539,10 +1540,15 @@ def call_single_variant(gd: GeneData, calls, bundle: Bundle, full: bool) -> PgxG
 def call_gene(ctx: _Ctx, gd: GeneData, full: bool) -> PgxGene:
     calls = [resolve_site(ctx, s) for s in gd.sites]
     if gd.kind == "single_variant":
-        return call_single_variant(gd, calls, ctx.bundle, full)
-    if gd.name == "DPYD":
-        return call_dpyd(gd, calls, ctx.bundle, full)
-    return call_diplotype_gene(gd, calls, ctx.bundle, full)
+        out = call_single_variant(gd, calls, ctx.bundle, full)
+    elif gd.name == "DPYD":
+        out = call_dpyd(gd, calls, ctx.bundle, full)
+    else:
+        out = call_diplotype_gene(gd, calls, ctx.bundle, full)
+    if ctx.track and out.sites_assumed:
+        out.caveats.append("The assumed sites have estimated coverage from nearby depths. "
+                           "That estimate cannot confirm their genotypes.")
+    return out
 
 
 def _not_callable(names=None) -> list[PgxNotCallable]:

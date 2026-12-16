@@ -10,6 +10,7 @@ positions); this phase only builds prs.db. Reuses build_prs_models's tested pars
 """
 import csv, os, shutil, sys, threading, time, urllib.request
 import sqlite3
+from contextlib import closing
 import build_prs_models as bm
 
 # All paths/limits are env-configurable so a second instance can target the internal disk
@@ -104,21 +105,40 @@ def downloader(pid):
     log(f"  download failed {pid}: {err}")
 
 
+def _completed_markers():
+    """Requeue legacy metadata-only scores even if a retry wrote a done marker."""
+    done = set(os.listdir(DONE))
+    if done and os.path.exists(DB):
+        with closing(sqlite3.connect(DB, timeout=60)) as conn:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                            "AND name='prs_scores'").fetchone():
+                recorded = {r[0] for r in conn.execute("SELECT score_id FROM prs_scores")}
+                for sid in (recorded & done) - bm.complete_scores(conn):
+                    os.unlink(os.path.join(DONE, sid))
+                    done.remove(sid)
+    return done
+
+
 def ingester():
-    """Single DB-owning thread: ingest each ready file, then delete it + mark done."""
-    conn = sqlite3.connect(DB, timeout=60)   # wait out transient locks rather than crash
+    """Single DB-owning thread: only retire files after the score is committed."""
+    with closing(sqlite3.connect(DB, timeout=60)) as conn:
+        _ingest_ready(conn)
+
+
+def _ingest_ready(conn):
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
                         "AND name='prs_scores'").fetchone():
         bm.create_schema(conn)
         conn.executescript(bm._INDEXES)            # maintained during inserts: steady growth,
         conn.commit()                              # no end-of-build index spike on the tight disk
-    existing = {r[0] for r in conn.execute("SELECT score_id FROM prs_scores")}
+    existing = bm.complete_scores(conn)
     cats = bm._load_categories(CATS)
+    deferred = set()
     while not stop.is_set():
         if free_gb() < MIN_FREE_GB:
             log(f"DISK LIMIT: {free_gb():.1f}GB free < {MIN_FREE_GB}GB — stopping ingest")
             stop.set(); break
-        ready = [f for f in os.listdir(SCORES) if f.endswith(".txt.gz")]
+        ready = [f for f in os.listdir(SCORES) if f.endswith(".txt.gz") and f not in deferred]
         if not ready:
             if done_downloading.is_set():
                 break
@@ -133,54 +153,41 @@ def ingester():
                 log(f"  defer {fname}: {type(e).__name__}")
                 with _lock:
                     stat["deferred"] += 1
+                deferred.add(fname)
+                pending.release()
                 continue
             sid = meta.get("pgs_id") or fname.split("_")[0]
             try:
-                _insert(conn, sid, meta, variants, cats, existing)
-            except sqlite3.OperationalError as e:  # disk full mid-write
+                complete = _insert(conn, sid, meta, variants, cats, existing)
+            except sqlite3.Error as e:  # transaction rolled back, leave the input for retry
                 log(f"SQLITE STOP at {sid}: {e}")
                 stop.set(); break
-            os.unlink(path)                        # stream-and-delete
-            open(os.path.join(DONE, sid), "w").close()
+            if complete:
+                open(os.path.join(DONE, sid), "w").close()
+                os.unlink(path)                    # stream-and-delete
+            else:
+                deferred.add(fname)
             pending.release()
             if VAR_BUDGET and stat["variants"] >= VAR_BUDGET:
                 log(f"VARIANT BUDGET reached: {stat['variants']:,} >= {VAR_BUDGET:,} "
                     f"after {stat['ingested']} scores — stopping")
                 stop.set(); break
-    try:
-        conn.commit()
-    finally:
-        conn.close()
 
 
 def _insert(conn, sid, meta, variants, cats, existing):
     if sid in existing:
-        return
+        return True
     wtype = bm._WEIGHT_CANON.get((meta.get("weight_type") or "").strip().lower())
     if wtype is None or not variants:
         with _lock:
             stat["skipped"] += 1
-        existing.add(sid)
-        return
-    try:
-        vnum = int(meta.get("variants_number") or len(variants))
-    except ValueError:
-        vnum = len(variants)
-    efos = bm._efos(meta)
-    conn.execute("INSERT OR REPLACE INTO prs_scores VALUES (?,?,?,?,?,?,?)",
-                 (sid, meta.get("trait_reported"), ",".join(efos), wtype, vnum,
-                  meta.get("genome_build"), meta.get("ancestry_distribution")))
-    topics = sorted({t for e in efos for t in cats.get(e, [])})
-    conn.executemany("INSERT OR IGNORE INTO prs_score_topics VALUES (?,?)",
-                     [(sid, t) for t in topics])
-    conn.executemany("INSERT OR REPLACE INTO prs_models VALUES (?,?,?,?,?,?,?,?)",
-                     [(sid, v["chrom"], v["pos"], v["effect_allele"], v["other_allele"],
-                       v["weight"], v["freq"], None) for v in variants])
-    conn.commit()
+        return False
+    bm.insert_score(conn, sid, meta, variants, cats, wtype)
     existing.add(sid)
     with _lock:
         stat["ingested"] += 1
         stat["variants"] += len(variants)
+    return True
 
 
 def reporter(total):
@@ -201,7 +208,7 @@ def main():
     os.makedirs(DONE, exist_ok=True)
     manifest = load_manifest()
     total = len(manifest)
-    done = {f for f in os.listdir(DONE)}
+    done = _completed_markers()
     todo = [pid for pid, _ in manifest if pid not in done]
     log(f"START: {total} ingestible scores ({len(done)} already done), "
         f"{sum(nv for _, nv in manifest):,} variants target, {free_gb():.0f}GB free")

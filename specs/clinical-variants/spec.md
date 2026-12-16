@@ -243,17 +243,17 @@ contains nothing about any person.
     false. ClinVar's `MC` field labels SO:0001587 as `nonsense`; `stop_gained` is kept as a
     synonym. The sets are confirmed against real data in the real-data run (below).
   - `two_plp_variants`: AR genes (MUTYH, CASQ2, TRDN, BTD, CYP27A1, GAA, RPE65, ATP7B).
-    Met iff the finding is homozygous, or the same gene has a same-gene partner (distinct
-    `(chrom,pos,ref,alt)`, defined under the interpretation table; a duplicate-location
-    record is not one) (>= 1 star) called heterozygous or homozygous in the genome (phase
-    unknown is accepted, per the ACMG footnote); else false.
+    Met iff the finding is homozygous, or a heterozygous or half-called finding has a
+    same-gene partner as defined below. Unknown phase is accepted. A haploid autosomal
+    call cannot establish two copies or participate in a pair.
   - `xl_any_plp`: GLA, OTC. Met for hemizygous, homozygous and heterozygous.
   - `xl_not_single_het`: ABCD1. Met iff hemizygous, homozygous, or the same gene has
     a same-gene partner; a single heterozygote is false.
   - `specific_variant_homozygous`: HFE, with a `variant` object `{"rsid": "rs1800562",
     "chrom": "chr6", "pos": 26093141, "ref": "G", "alt": "A", "hgvs":
     "NM_000410.3:c.845G>A"}`. Met iff the finding is that variant (by chrom, pos, ref,
-    alt) and homozygous; a heterozygous C282Y is false. **The coordinates are written
+    alt) and homozygous. A single ALT index (`1`) and a heterozygous C282Y are both
+    false. **The coordinates are written
     from memory of GRCh37 and must be confirmed against the real build (the record must
     exist in the built catalog with significance `Pathogenic/Pathogenic,_low_penetrance`);
     the implementation reports the check in its hand-back.**
@@ -431,7 +431,8 @@ Each finding has exactly one `interpretation` token and a fixed `interpretation_
 wins. Row 10 has no predicate (catch-all), so the table is total.
 
 Terms. `chrom class`: `X` = non-PAR chrX; `Mt` = chrM; `A` = everything else (autosomes,
-PAR, chrY). Zygosity classes: `D` = `homozygous`, `hemizygous`, `haploid`; `S` =
+PAR, chrY). For interpretation, `D` = `homozygous`, `hemizygous`. A `haploid`
+call qualifies for the separate X and mitochondrial rules but is outside `D`. `S` =
 `heterozygous`, `half_call`. `M`, `G` as in step 8. `partner` as below. `M_dom` is true
 iff (`M` non-empty and `M ⊆ {AD, SD}`) or (`M` empty and `G` non-empty and `G ⊆ {AD,
 SD}`). `mixed` is true iff `AR ∈ G` and `G ∩ {AD, SD}` is non-empty (this is the single
@@ -455,7 +456,7 @@ The sex check affects only the zygosity string (step 6: male `1/1`/`1` on `X` be
 What lands in row 10 (enumerated, so the text below is true for all of it): `G` empty
 (no GenCC row, no ACMG entry); `G` made only of modes this tool does not turn into a
 reading (`XL` off the non-PAR X, `MT` on a nuclear gene, `DG`, `YL`, or combinations such
-as `{XL, AR}` with no `AD`/`SD`) when no earlier row applies; `half_call` on a
+as `{XL, AR}` with no `AD`/`SD`) when no earlier row applies; `half_call` or `haploid` on a
 recessive-only gene; a heterozygous call on `X` with `M ⊆ {AR}` (no `XL`); a class `D`
 call (two copies, or the only X copy) whose `M` has no `AR` and which is not `M_dom`,
 including a homozygous call in a mixed gene when the matched condition gave no `AR` (for
@@ -507,8 +508,9 @@ Fixed `interpretation_text` constants (tests assert these strings exactly):
   finding in the same gene (any gene of the record) that differs from the finding in
   **`(chrom, pos, ref, alt)`** (not merely `variation_id`; duplicate-location records are
   merged by step 4 and are never partners), with `stars >= 1` (regardless of `min_stars`,
-  regardless of call quality) and any ALT-carrying zygosity (`heterozygous`, `homozygous`,
-  `hemizygous`, `haploid`, `half_call`). Partners are listed in `same_gene_partners`
+  regardless of call quality) and any ALT-carrying zygosity, except that a class `A`
+  `haploid` finding is excluded from both sides of the pairing. Its ploidy does not
+  support interpreting the pair. Partners are listed in `same_gene_partners`
   (variation ids, the primary id of a merged finding). A partner held back by `min_stars`
   still counts and its id is listed, with caveat `partner_below_min_stars`. Partner
   low-confidence calls count and add `partner_call_low_confidence`.
@@ -610,7 +612,7 @@ Sort key, ascending, fully deterministic:
 1. ACMG reportable first: `acmg_reportable` (any gene with `acmg_rule_met is True`)
    descending.
 2. `stars` descending.
-3. Zygosity: class `D` (`homozygous`, `hemizygous`, `haploid`) before class `S`
+3. Zygosity: for ordering only, `homozygous`, `hemizygous`, `haploid` before class `S`
    (`heterozygous`, `half_call`; `half_call` sorts with `heterozygous`).
 4. Call quality: findings without `low_confidence_call` before those with.
 5. Tie-breakers for stable paging: gene symbol (first gene; a finding with no gene sorts as the empty string, so first),

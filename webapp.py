@@ -24,7 +24,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -34,6 +34,7 @@ from fastapi.templating import Jinja2Templates
 from starlette.requests import Request
 
 import ncbi_eutils as ncbi
+from mcp_server import config
 
 # ─── Paths / config ───────────────────────────────────────────────────────
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -107,6 +108,14 @@ def format_tags(header: list[str]) -> set[str]:
     return tags
 
 
+def _require_one_sample(header: list[str]) -> None:
+    """bcftools [%GT] concatenates all samples. Every step must see just one."""
+    columns = next((line.split("\t") for line in header if line.startswith("#CHROM\t")), [])
+    samples = columns[9:]
+    if len(samples) != 1 or not samples[0].strip():
+        raise ValueError(f"expected exactly one VCF sample, found {len(samples)}")
+
+
 def dbsnp_ready(build: str, style: str) -> bool:
     """True iff the exact cache annotate_rsids.sh needs exists and is indexed."""
     if build.startswith("UNKNOWN"):
@@ -172,6 +181,16 @@ def _result_db(job_dir: Path) -> Path:
     return job_dir / "result.sqlite"
 
 
+def _publish_result(job_dir: Path) -> None:
+    """One SQLite commit makes a complete job visible to every reader."""
+    uri = _result_db(job_dir).resolve().as_uri() + "?mode=rw"
+    with closing(sqlite3.connect(uri, uri=True)) as db, db:
+        updated = db.execute("UPDATE meta SET value=? WHERE key='published_ns' AND value='pending'",
+                             (str(time.time_ns()),))
+        if updated.rowcount != 1:
+            raise RuntimeError("expected a pending result before publication")
+
+
 def _coverage_track(job_dir: Path) -> Path | None:
     """An optional coverage/callability BED bundled with the upload (mosdepth/GATK
     CallableLoci/gVCF-derived), used to build the genome's callable_regions track. A
@@ -190,15 +209,20 @@ def _orig_stem(job_id: str) -> str:
     return re.sub(r"\.vcf(\.gz)?$", "", name, flags=re.IGNORECASE) or "result"
 
 
+def _publication_time(job_dir: Path) -> int | None:
+    try:
+        return config.upload_published_ns(_result_db(job_dir))
+    except (sqlite3.Error, OSError) as exc:
+        raise HTTPException(503, "Result temporarily unavailable. Please retry.") from exc
+
+
 def _is_done(job_id: str) -> bool:
     """Whether the job has finished successfully. Mirrors the /status download
     gate so direct GETs can't fetch a still-being-written result.sqlite/VCF."""
     j = _get(job_id)
-    if j is not None:
-        return j.get("state") == "done"
-    # Not in the registry (e.g. server restarted): complete only if the result
-    # DB — the last artifact written — is present on disk.
-    return _result_db(_job_dir(job_id)).is_file()
+    if j is not None and j.get("state") != "done":
+        return False
+    return _publication_time(_job_dir(job_id)) is not None
 
 
 # Downloadable artifacts: key -> (job-dir filename | None=special, media type,
@@ -266,6 +290,43 @@ def parse_to_sqlite(vcf: Path, db_path: Path, meta: dict,
     each batch flush (and once at the end) so callers can publish live progress.
     """
     header = _header_lines(vcf)
+    _require_one_sample(header)
+    # Keep both the previous file and the uploads/*/result.sqlite selector
+    # insulated from a partial build, including failures at proc.wait().
+    with tempfile.TemporaryDirectory(dir=db_path.parent, prefix=".parse-") as tmp:
+        staged = Path(tmp) / db_path.name
+        counts = _write_variants(vcf, staged, meta, header, progress_cb)
+        staged.replace(db_path)
+        return counts
+
+
+@contextmanager
+def _query_lines(vcf: Path, fmt: str):
+    # A stderr pipe could fill up while we stream stdout. Collect it separately
+    # and read it only after waiting for the exit status.
+    with tempfile.TemporaryFile() as errors:
+        proc = subprocess.Popen(
+            ["bcftools", "query", "-f", fmt, str(vcf)],
+            stdout=subprocess.PIPE, stderr=errors, text=True,
+        )
+        assert proc.stdout is not None
+        try:
+            yield proc.stdout
+        except BaseException:
+            # A malformed row or SQLite error can end iteration before EOF.
+            proc.kill()
+            raise
+        finally:
+            proc.stdout.close()
+            rc = proc.wait()
+        if rc != 0:
+            errors.seek(0)
+            err = errors.read().decode(errors="replace").strip()
+            raise RuntimeError(f"bcftools query failed (rc={rc}): {err}")
+
+
+def _write_variants(vcf: Path, db_path: Path, meta: dict, header: list[str],
+                    progress_cb) -> tuple[int, int]:
     present = format_tags(header)
     have_dp = "DP" in present
     have_gq = "GQ" in present
@@ -275,8 +336,6 @@ def parse_to_sqlite(vcf: Path, db_path: Path, meta: dict,
            + (r"\t[%GQ]" if have_gq else "")
            + r"\n")
 
-    if db_path.exists():
-        db_path.unlink()
     conn = sqlite3.connect(str(db_path))
     try:
         conn.execute("PRAGMA journal_mode=MEMORY")
@@ -284,18 +343,9 @@ def parse_to_sqlite(vcf: Path, db_path: Path, meta: dict,
         conn.executescript(DDL)
 
         total = with_rsid = 0
-        # stderr -> temp file, not a pipe: we only read it on error (after the
-        # stdout loop), so a PIPE could fill its ~64 KB buffer on a chatty VCF
-        # and deadlock the child while we wait on stdout.
-        stderr_tmp = tempfile.TemporaryFile()
-        try:
-            proc = subprocess.Popen(
-                ["bcftools", "query", "-f", fmt, str(vcf)],
-                stdout=subprocess.PIPE, stderr=stderr_tmp, text=True,
-            )
+        with _query_lines(vcf, fmt) as lines:
             batch: list[tuple] = []
-            assert proc.stdout is not None
-            for line in proc.stdout:
+            for line in lines:
                 line = line.rstrip("\n")
                 if not line:
                     continue
@@ -327,14 +377,6 @@ def parse_to_sqlite(vcf: Path, db_path: Path, meta: dict,
                     " VALUES (?,?,?,?,?,?,?,?,?,?,?)", batch)
             if progress_cb:
                 progress_cb(total)
-
-            rc = proc.wait()
-            if rc != 0:
-                stderr_tmp.seek(0)
-                err = stderr_tmp.read().decode(errors="replace").strip()
-                raise RuntimeError(f"bcftools query failed (rc={rc}): {err}")
-        finally:
-            stderr_tmp.close()
 
         rate = (with_rsid / total * 100) if total else 0.0
         meta_rows = {
@@ -468,7 +510,11 @@ def _run_literature(job_id: str, job_dir: Path, log_path: Path, log,
                     with_rsid: int) -> str:
     """Run rsID->PMID->metadata->full-text after annotation. Best-effort: each
     step records its own phase outcome and the job still finishes 'done'."""
-    if with_rsid <= 0:
+    # The SNPedia loci catalog is distinct from its rsID->PMID mapping. Pass
+    # it in either mode to include allele-compatible IDs at the same locus.
+    loci = Path(config.snpedia_db_path()).resolve()
+    loci_args = ["--loci-db", str(loci)] if loci.is_file() else []
+    if with_rsid <= 0 and not loci_args:
         for ph in ("pmids", "metadata", "fulltext"):
             _finish_phase(job_id, ph, "skipped")
         log("No rsIDs annotated — skipping literature pipeline.")
@@ -485,13 +531,10 @@ def _run_literature(job_id: str, job_dir: Path, log_path: Path, log,
     if local_args:
         srcs = ", ".join(p.name for p in (LITVAR_DB, SNPEDIA_DB) if p.is_file())
         log(f"pmids: local join against {srcs} (no NCBI calls)")
-        pmids = _safe_step(job_id, "pmids", log_path, job_dir, log,
-                           LIT_SCRIPTS["pmids"], "--from-sqlite", "result.sqlite",
-                           *local_args, "-o", "pmids.tsv")
-    else:
-        pmids = _safe_step(job_id, "pmids", log_path, job_dir, log,
-                           LIT_SCRIPTS["pmids"], "--from-sqlite", "result.sqlite",
-                           "--source", "dbsnp", "-o", "pmids.tsv")
+    source_args = local_args or ["--source", "dbsnp"]
+    pmids = _safe_step(job_id, "pmids", log_path, job_dir, log,
+                       LIT_SCRIPTS["pmids"], "--from-sqlite", "result.sqlite",
+                       *source_args, *loci_args, "-o", "pmids.tsv")
     if pmids != "done":
         for ph in ("metadata", "fulltext"):
             _finish_phase(job_id, ph, "skipped")
@@ -570,6 +613,7 @@ def _run_job_body(job_id: str, input_path: Path) -> None:
             finish(state="error", message=msg)
             return
 
+        _require_one_sample(header)
         # 3. Run the existing pipeline (writes <base>.rsid.vcf.gz).
         # Stream stdout line-by-line so we can detect phase markers and capture
         # the post-normalization variant count live, while still teeing to run.log.
@@ -588,8 +632,8 @@ def _run_job_body(job_id: str, input_path: Path) -> None:
         watchdog = threading.Timer(PIPELINE_TIMEOUT, _kill_on_timeout)
         watchdog.start()
         try:
-            with open(log_path, "a") as logfh:
-                assert proc.stdout is not None
+            assert proc.stdout is not None
+            with proc.stdout, open(log_path, "a") as logfh:
                 for line in proc.stdout:
                     logfh.write(line)
                     logfh.flush()
@@ -637,6 +681,7 @@ def _run_job_body(job_id: str, input_path: Path) -> None:
             "chr_style": style,
             "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "pipeline_exit_code": str(rc),
+            "published_ns": "pending",
         }
         # Subject demographics captured at upload (optional) -> result.sqlite meta,
         # where the MCP server reads them for its description (config.genome_demographics).
@@ -650,21 +695,21 @@ def _run_job_body(job_id: str, input_path: Path) -> None:
         for ph in ("normalize", "annotate", "build_db"):
             _finish_phase(job_id, ph, "done")
 
-        # 5a. Callable-regions (best-effort): if a coverage/callability BED was bundled
-        # with the upload, ingest it into result.sqlite BEFORE precompute so PRS scoring
-        # can tell hom-ref from no-coverage at uncalled sites (else uncalled in-panel
-        # sites are assumed hom-ref, which skews effect==ref scores). Variant-only VCFs
-        # carry no reference blocks, so without an uploaded track the track is estimated
-        # from the VCF's own per-site depth (estimate_callable_regions.py; exit 2 ->
-        # skipped when the VCF has no FORMAT/DP, i.e. uncalled sites stay hom-ref).
+        # 5a. Both coverage paths need the original VCF to mask filtered calls.
+        # Only the estimator may skip (no usable depth or filtered calls).
         cov = _coverage_track(job_dir)
         if cov is not None:
-            _safe_step(job_id, "callable", log_path, job_dir, log,
-                       "build_callable_regions.py", cov.name, "--genome", "result.sqlite")
+            outcome = _safe_step(job_id, "callable", log_path, job_dir, log,
+                                 "build_callable_regions.py", cov.name, "--genome",
+                                 "result.sqlite", "--vcf", input_path.name)
+            if outcome != "done":
+                raise RuntimeError("could not ingest the supplied coverage track; see run.log")
         else:
-            _safe_step(job_id, "callable", log_path, job_dir, log,
-                       "estimate_callable_regions.py", input_path.name,
-                       "--genome", "result.sqlite")
+            outcome = _safe_step(job_id, "callable", log_path, job_dir, log,
+                                 "estimate_callable_regions.py", input_path.name,
+                                 "--genome", "result.sqlite")
+            if outcome == "failed":
+                raise RuntimeError("could not estimate coverage; see run.log")
 
         # 5b. PRS precompute (best-effort): score every catalog PRS against this genome
         # once, writing prs_precomputed into result.sqlite, so polygenic_scores is a keyed
@@ -705,6 +750,7 @@ def _run_job_body(job_id: str, input_path: Path) -> None:
             msg += " " + soft_warning
         if lit:
             msg += " " + lit
+        _publish_result(job_dir)
         finish(state="done", phase="done", message=msg)
     except Exception as e:  # noqa: BLE001 — fail loud, never leave 'running'
         log(f"ERROR: {e}")
@@ -718,9 +764,13 @@ def _recover_jobs_from_disk() -> None:
     for d in UPLOADS.iterdir():
         if not d.is_dir() or d.name in _jobs:
             continue
-        if _result_db(d).is_file():
+        try:
+            published = config.upload_published_ns(_result_db(d))
+        except (sqlite3.Error, OSError):
+            continue  # transient lock: allow status/download to retry on demand
+        if published is not None:
             _set(d.name, state="done", message="(recovered from disk)")
-        elif (d / "run.log").is_file():
+        elif _result_db(d).is_file() or (d / "run.log").is_file():
             _set(d.name, state="error", message="(incomplete; recovered from disk)")
 
 
@@ -988,9 +1038,11 @@ def status(job_id: str):
     j = _get(job_id)
     if j is None and not job_dir.is_dir():
         raise HTTPException(404, "unknown job")
-    if j is None:  # known on disk but not in registry
-        j = {"state": "done" if _result_db(job_dir).is_file() else "error",
+    if j is None:
+        j = {"state": "done" if _is_done(job_id) else "error",
              "message": "(recovered from disk)"}
+    elif j.get("state") == "done" and not _is_done(job_id):
+        j.update(state="error", message="Published result unavailable")
 
     state = j.get("state", "unknown")
     # Only offer downloads once the job is done — outputs are written
@@ -1015,14 +1067,26 @@ def status(job_id: str):
 
 @app.get("/current")
 def current():
-    """The most recent job, so the page can reattach on load (running or done).
-    'Most recent' = newest job dir by mtime. Returns {"job_id": null} if none."""
-    job_id = None
-    if UPLOADS.is_dir():
-        dirs = [d for d in UPLOADS.iterdir() if d.is_dir()]
-        if dirs:
-            job_id = max(dirs, key=lambda d: d.stat().st_mtime).name
-    return {"job_id": job_id}
+    """Reattach to the newest job, including newer running or failed uploads.
+
+    Rank completed jobs like MCP. Background cache writes touch the directory,
+    so use the original input for jobs without a publication timestamp.
+    """
+    jobs = []
+    for d in UPLOADS.glob("*"):
+        if not d.is_dir():
+            continue
+        stamp = _publication_time(d)
+        if stamp is None:
+            for name in ("input.vcf", "input.vcf.gz", "run.log"):
+                try:
+                    stamp = (d / name).stat().st_mtime_ns
+                    break
+                except FileNotFoundError:
+                    continue
+        if stamp is not None:
+            jobs.append((stamp, d.name))
+    return {"job_id": max(jobs, default=(0, None))[1]}
 
 
 @app.post("/clean")

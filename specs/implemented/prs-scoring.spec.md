@@ -229,7 +229,12 @@ through and are summed as-is. Stored, not inferred. Scores whose `weight_type` i
 
 4. **Percentile from the reference distribution.** With `prs_distributions` populated
    (step 5, in scope), map the raw score to a percentile by binary search over the
-   matching `(score_id, reference_population)` quantile lattice. Because the user's score
+   matching `(score_id, reference_population)` quantile lattice. The percentile
+   counts each strictly lower sample plus half of each tie, divided by the number
+   of lattice entries and multiplied by 100. A constant panel tied with the sample
+   gives 50. Only scores strictly below its minimum or above its maximum give
+   0 or 100. For in-range ranks, round to one decimal within 0.1–99.9. Empty
+   panels provide no percentile. Because the user's score
    and every panel score are computed over the **same mapped variant set with the same
    mean-imputation**, the percentile is **comparable** — no partial-vs-full bias;
    coverage stays a separate reliability signal. **Ancestry picks the reference**: pass
@@ -239,6 +244,9 @@ through and are summed as-is. Stored, not inferred. Scores whose `weight_type` i
    `population`, default to the score's majority development ancestry and say so. A score
    with **no** distribution row (panel coverage gap) returns `percentile=null` with
    `no_reference_distribution` — never a fabricated percentile.
+   When the coverage track was estimated from the variant file, mark scores
+   with `estimated_coverage` and cap their discovery grade at C. Interpolated
+   depth can leave gaps in the evidence for individual sites.
    An extreme percentile (≤1 or ≥99) on a **reference-allele-dominated** score (effect
    allele == REF at ≥95% of in-panel sites, `ref_frac` in `prs_precomputed`) carries a
    `platform_sensitive` caveat, with or without a coverage track; the percentile itself
@@ -372,10 +380,21 @@ Rule 6.)
   `weight_type`, `trait_reported`, `trait_efo`) → one `prs_scores` row; map each
   `trait_efo` to its PGS `trait_category` → `prs_score_topics` rows (many-to-many). Parse
   the body columns (`hm_chr`, `hm_pos`, `effect_allele`, `other_allele`, `effect_weight`,
-  `allelefrequency_effect`) → `prs_models` rows. Drop body rows whose harmonisation code
-  is an `hm_match_*` failure; **skip whole scores** whose
+  `allelefrequency_effect`) → `prs_models` rows. Harmonised files require both
+  target coordinates, with no row-level fallback to the original build. Native
+  files must declare GRCh37 or hg19. Report discarded rows by score and retain
+  the published total for coverage, falling back to the input row count.
+  **Skip whole scores** whose
   `weight_type ∉ {beta, OR, HR, log(OR), ln(OR), log(HR)}` (logged). `variants_number` is
   stored as published (the coverage denominator).
+- **Safe resume.** Both importers commit metadata, topic links and weights in
+  one transaction per score. They name the model columns so imports also work
+  after `--fill-eaf` adds `panel_eaf`. A score with no weights is incomplete even
+  if a legacy done marker exists. Reload these scores from their source files.
+  For catalogs built with the former cross-build fallback, rebuild from the
+  original harmonised files, then regenerate the panel distributions and genome
+  precomputes. Incremental mode cannot identify incorrect coordinates in already
+  imported models.
 - **Indexes:** `prs_models(chrom,pos)` (the query-time join) and `prs_score_topics(topic)`
   (the resource + filter).
 - **CLI:** `--scores-dir DIR`, `-o/--output data/prs.db`, `--force`.
@@ -416,8 +435,12 @@ lookup.
   `prs_precomputed(score_id, raw_score, variants_used, variants_mapped, palindromic,
   catalog_sig)` **into the genome DB** so a new upload (new genome) has no precompute and
   is recomputed; `catalog_sig` = `tools._prs_precompute_sig(prs.db)` =
-  `"size:mtime:vN"` (`config.catalog_sig` + `_PRS_SCORING_VERSION`) so a rebuilt catalog
-  **or a scoring-code change** (bump the version) invalidates stale rows.
+  `"size:mtime:vN:coverageK"` (catalog signature, shared scoring version and
+  genome coverage version). A change in the coverage code invalidates genome
+  scores independently of the unmodified reference panel. Replacing a coverage
+  track drops the old scores in the same transaction. The precompute captures
+  the track revision together with the intervals, then checks the revision again
+  under a write lock before publishing. A changed revision aborts publication.
 - **Query-time policy (skip-misses, degrade gracefully):** the tool reads only rows whose
   `catalog_sig` matches the served `prs.db`. A score with no fresh precompute is **skipped**
   (not scored live — the live scan is gone); but if matched scores exist and *none* are

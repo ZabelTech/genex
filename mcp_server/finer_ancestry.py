@@ -28,6 +28,7 @@ from pydantic import BaseModel
 
 from . import config
 from . import tools
+from .coverage import coverage_source
 
 _log = logging.getLogger("genoscope.finer_ancestry")
 _GT_SPLIT = re.compile(r"[/|]")
@@ -430,6 +431,8 @@ CAVEAT_FLOOR_EXPERIMENT = ("A genome is scored only if at least {min_usable_frac
 CAVEAT_NO_TRACK = ("This genome has no coverage information, so a marker with no stored "
                    "variant was read as matching the reference; a poorly covered region "
                    "would be misread.")
+CAVEAT_ESTIMATED = ("Coverage was estimated from VCF depth. Missing variants within "
+                    "these intervals were assumed to match the reference.")
 GROUP_ACCURACY_LINE = ("Accuracy, {label}: {placed} of {n} held-out samples were given a "
                        "group answer and {top1} of those were correct (95% CI {lo}-{hi}).")
 
@@ -912,6 +915,8 @@ def compute(gn, *, looks_wgs, has_track):
             markers_in_panel=total, markers_used=used, markers_missed=missed)
     out = decide(score(dos, panel), panel, counts=(total, used, missed),
                  has_track=has_track)
+    if has_track and coverage_source(gn) == "estimated":
+        out["caveats"].append(CAVEAT_ESTIMATED)
     _log.info("finer ancestry: %s, %d of %d markers used, %d ms", out["status"], used,
               total, round((time.monotonic() - started) * MS_PER_SECOND))
     return out

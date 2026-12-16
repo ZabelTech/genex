@@ -1725,6 +1725,15 @@ class MarkerReadingTests(_SectionBase):
         self.assertEqual(out["markers_missed"], on_three)
         self.assertNotIn(FA.CAVEAT_NO_TRACK, out["caveats"])
 
+    def test_estimated_coverage_discloses_reference_assumption(self):
+        self.panel()
+        track = [(f"chr{i}", 1, 10 ** 9, "callable") for i in (1, 2, 3)]
+        with open(os.path.join(self.tmp, "callable.estimated.bed"), "w"):
+            pass
+        out = self.section([0] * N_FIXTURE_MARKERS, callable_rows=track, name="result.sqlite")
+        self.assertIn(FA.CAVEAT_ESTIMATED, out["caveats"])
+        self.assertNotIn(FA.CAVEAT_NO_TRACK, out["caveats"])
+
     def test_a_low_coverage_interval_is_not_callable(self):
         self.panel()
         markers = fixture_markers()

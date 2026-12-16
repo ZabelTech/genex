@@ -123,8 +123,8 @@ class VariantsOut(Capped):
     # Coverage disambiguation (mcp.spec.md §7.2): "variant" when matches are
     # present; on a no-variant lookup the callable_regions track resolves it to
     # "homozygous_reference" (callable, matches the reference) or "no_coverage" (the
-    # site wasn't reliably sequenced — we don't know). Absent track / uncovered site
-    # stays a not_found error, never a fabricated negative.
+    # site wasn't reliably sequenced). "filtered" and "estimated_coverage" also
+    # leave the genotype unresolved. An uncovered site stays a not_found error.
     status: str = "variant"
     region_mean_dp: float | None = None
     # Build provenance (mcp.spec.md §8): query_build echoes the requested
@@ -347,9 +347,9 @@ class RiskFactor(BaseModel):
     reference_population: str | None = None
     ancestry_flag: str | None = None   # "reference_population_mismatch" when applicable
     caveats: list[str] = []            # "low_coverage", "no_reference_distribution",
-    # "palindromic", or "homref_sensitive" (an extreme percentile that may be a hom-ref-
-    # assumption artifact: a reference-allele-dominated score on a genome with no coverage
-    # track, so uncalled sites are assumed hom-ref rather than imputed), or
+    # "estimated_coverage" (interpolated depth), "palindromic", or "homref_sensitive"
+    # (an extreme percentile that may reflect assumed reference genotypes when
+    # coverage is absent or estimated), or
     # "platform_sensitive" (an extreme percentile on a score whose effect allele is the
     # reference allele at >=95% of sites: effectively an ALT-allele count, sensitive to
     # calling differences between the user's platform and the low-coverage reference

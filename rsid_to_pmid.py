@@ -38,6 +38,7 @@ import urllib.error
 import urllib.parse
 
 import ncbi_eutils as ncbi
+from mcp_server.coverage import chrom_aliases
 
 LITVAR = "https://www.ncbi.nlm.nih.gov/research/litvar2-api"
 USER_AGENT = "rsid_to_pmid/1.0 (+https://github.com/; stdlib urllib)"
@@ -87,9 +88,19 @@ def colocated_rsids(genome_path: str, loci_db_path: str) -> list[str]:
         if not conn.execute("SELECT 1 FROM loci.sqlite_master WHERE type='table' "
                             "AND name='snpedia_loci'").fetchone():
             return []
+        # Expand only the catalog's distinct chromosome labels. Keep v.chrom
+        # and v.pos bare so each alias can use the genome's (chrom,pos) index.
+        labels = conn.execute("SELECT DISTINCT chrom FROM loci.snpedia_loci "
+                              "WHERE chrom IS NOT NULL").fetchall()
+        conn.execute("CREATE TEMP TABLE chrom_names (label TEXT, alias TEXT, "
+                     "PRIMARY KEY(label, alias)) WITHOUT ROWID")
+        conn.executemany("INSERT INTO chrom_names VALUES (?,?)",
+                         ((name, alias) for (name,) in labels
+                          for alias in {name, *chrom_aliases(name)}))
         rows = conn.execute(
             "SELECT DISTINCT sl.rsid FROM loci.snpedia_loci sl "
-            "WHERE EXISTS (SELECT 1 FROM variants v WHERE v.chrom=sl.chrom "
+            "WHERE EXISTS (SELECT 1 FROM chrom_names n JOIN variants v ON v.chrom=n.alias "
+            "  WHERE n.label=sl.chrom "
             "  AND v.pos=sl.pos AND v.ref=sl.ref "
             "  AND instr(','||sl.alt||',', ','||v.alt||',')>0) "
             "AND NOT EXISTS (SELECT 1 FROM variants v2 WHERE v2.rsid=sl.rsid)"
@@ -333,11 +344,6 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: could not read rsIDs: {e}", file=sys.stderr)
         return 2
     rsids, skipped = normalize(raw)
-    if not rsids:
-        print("ERROR: no valid rsIDs to query "
-              f"({skipped} unparseable token(s)).", file=sys.stderr)
-        return 2
-
     # Position-aware expansion: add canonical SNPedia rsIDs the genome carries at a
     # locus but keys under a different (co-located/merged) rsID, which the rsID-keyed
     # read above misses (ACTN3-style). Their PMIDs then flow through either mode.
@@ -352,6 +358,12 @@ def main(argv: list[str] | None = None) -> int:
         rsids.extend(added)
         print(f"Position-aware: +{len(added)} co-located canonical rsID(s) "
               f"from snpedia_loci.", file=sys.stderr)
+
+    # A genome without any stored IDs can still have catalog matches by locus.
+    if not rsids:
+        print("ERROR: no valid rsIDs to query "
+              f"({skipped} unparseable token(s)).", file=sys.stderr)
+        return 2
 
     # Local-join mode: resolve against prebuilt index(es), no NCBI calls. LitVar
     # (text-mined) and SNPedia (curated) can be combined; write_tsv unions and

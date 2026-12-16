@@ -615,7 +615,7 @@ class PrsBuildTests(unittest.TestCase):
             c.executemany("INSERT INTO prs_models VALUES (?,?,?,?,?,?,?,?)", rows)
             # uncalled callable sites -> hom-ref A/A: RD/RM raw 4.0, AX raw 0.0
             for sid, lat in (("PGS_RD", [0] * 10),          # 4.0 above all -> pct 100
-                             ("PGS_RM", list(range(10))),   # 4.0 mid -> pct 50
+                             ("PGS_RM", list(range(10))),   # 4 below + half of 1 tie -> pct 45
                              ("PGS_AX", [1] * 10)):         # 0.0 below all -> pct 0
                 c.execute("INSERT INTO prs_distributions VALUES(?,'EUR',?,'1000G',10)",
                           (sid, json.dumps(lat)))
@@ -636,7 +636,7 @@ class PrsBuildTests(unittest.TestCase):
                 self.assertEqual(f["PGS_RD"].percentile, 100.0)   # left as it is
                 self.assertIn("platform_sensitive", f["PGS_RD"].caveats)
                 self.assertNotIn("homref_sensitive", f["PGS_RD"].caveats)  # track present
-                self.assertEqual(f["PGS_RM"].percentile, 50.0)
+                self.assertEqual(f["PGS_RM"].percentile, 45.0)
                 self.assertNotIn("platform_sensitive", f["PGS_RM"].caveats)
                 self.assertEqual(f["PGS_AX"].percentile, 0.0)
                 self.assertNotIn("platform_sensitive", f["PGS_AX"].caveats)

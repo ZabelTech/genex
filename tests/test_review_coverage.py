@@ -1,0 +1,128 @@
+"""Atomicity and interval consistency of the coverage import."""
+import os
+import sqlite3
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
+
+import build_callable_regions as coverage
+import estimate_callable_regions as estimator
+from mcp_server import tools
+from mcp_server.coverage import coverage_source
+from mcp_server.errors import NotFound
+
+
+class CoverageReview(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.bed, self.db = root / "in.bed", root / "genome.db"
+
+    def load(self, text):
+        self.bed.write_text(text)
+        return coverage.build(self.bed, self.db)
+
+    def test_r19_invalid_replacement_preserves_old_track(self):
+        self.load("1\t0\t50\tcallable\n")
+        with self.assertRaises(ValueError):
+            self.load("1\t0\t10\tno_coverage\ninvalid\n")
+        with closing(sqlite3.connect(self.db)) as con:
+            rows = con.execute("SELECT start,end,status FROM callable_regions").fetchall()
+        self.assertEqual(rows, [(1, 50, "callable")])
+
+    def test_r19_nested_intervals_cannot_disagree_across_tools(self):
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            self.load("1\t0\t100\tcallable\n1\t20\t30\tcallable\n")
+
+    def test_r19_invalid_replacement_keeps_cache_and_revision(self):
+        self.load("1\t0\t3\t40\n")
+        db = self.enterContext(closing(sqlite3.connect(self.db)))
+        revision = "SELECT value FROM callable_regions_meta WHERE key='revision'"
+        old = db.execute(revision).fetchone()
+        db.execute("CREATE TABLE prs_precomputed(score)")
+        with db:
+            db.execute("INSERT INTO prs_precomputed VALUES (42)")
+        for bad in ("", "1\t0\t3\tNaN\n", "1\t0\t3\t-1\n", "1\t-1\t1\t3\n",
+                    "1\t0\t0\t3\n", "1\t0\t8\t0\nchr1\t2\t3\t4\n",
+                    "MT\t0\t2\t30\nchrM\t0\t2\t30\n"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.load(bad)
+            self.assertEqual(db.execute(revision).fetchone(), old)
+            self.assertEqual(db.execute("SELECT score FROM prs_precomputed").fetchone(), (42,))
+            self.assertEqual(tools._callable_status(db, [("chr1", 1)])[1], 40)
+        self.load("chr1\t0\t3\t0\n")
+        self.assertNotEqual(db.execute(revision).fetchone(), old)
+        self.assertFalse(tools._has_table(db, "prs_precomputed"))
+
+    def raw_without_depth(self):
+        raw = self.db.with_suffix(".vcf")
+        calls = [(1, "LowQual", "0/1"), (2, "PASS", "./."), (3, "PASS", "0|."),
+                 (4, "RefCall", "0/0"), (5, "PASS", "0/1"), (8, "LowQual", "1/1")]
+        raw.write_text("##fileformat=VCFv4.2\n"
+                       "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS\n"
+                       + "".join(f"chr1\t{p}\t.\tA\tG\t.\t{f}\t.\tGT\t{g}\n"
+                                 for p, f, g in calls))
+        return raw
+
+    def test_r01_masks_survive_depthless_input_gaps_and_bed_refresh(self):
+        raw = self.raw_without_depth()
+        self.db.touch()
+        self.assertEqual(estimator.main([str(raw), "--genome", str(self.db)]), 0)
+        db = self.enterContext(closing(sqlite3.connect(self.db)))
+        self.assertEqual(coverage_source(db), "estimated")
+        self.assertIsNone(tools._callable_status(db, [("1", 4)]))
+        self.bed.write_text("1\t0\t6\t30\n")
+        for source in (raw, None):
+            coverage.build(self.bed, self.db, vcf_path=source)
+            self.assertEqual(coverage_source(db), "provided")
+            lookup = tools._build_callable_lookup(db)
+            for p in (1, 2, 3, 8):
+                self.assertEqual(tools._callable_status(db, [("chr1", p)]), ("filtered", None))
+                self.assertFalse(lookup("1", p))
+            self.assertEqual(tools._callable_status(db, [("1", 4)]), ("homozygous_reference", 30))
+            self.assertTrue(lookup("1", 4))
+            self.assertIsNone(tools._callable_status(db, [("1", 7)]))
+
+    def test_r01_sidecar_provenance(self):
+        sidecar = self.db.with_name("callable.estimated.bed")
+        sidecar.write_text("1\t0\t9\t30\n")
+        for name, source in [("result.sqlite", "estimated"), ("other.db", "legacy")]:
+            with closing(sqlite3.connect(self.db.with_name(name))) as db:
+                self.assertEqual(coverage_source(db), source)
+        with self.assertRaisesRegex(ValueError, "raw VCF"):
+            coverage.build(sidecar, self.db)
+        coverage.build(sidecar, self.db, vcf_path=self.raw_without_depth())
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(tools._callable_status(db, [("1", 4)]), ("estimated_coverage", 30))
+            self.assertEqual(tools._callable_status(db, [("1", 2)]), ("filtered", None))
+
+    def test_r08_occupied_locus_never_inferred_reference(self):
+        self.load("1\t0\t20\t30\n")
+        with closing(sqlite3.connect(self.db)) as db:
+            db.executescript("""
+                CREATE TABLE variants(chrom,pos,rsid,ref,alt,gt,gq,dp,qual,filter);
+                INSERT INTO variants VALUES ('chr1',10,'rs10','A','T','0/1',40,30,99,'PASS');
+            """)
+        with patch.dict(os.environ, GENOME_DB=str(self.db)), patch.object(
+                tools, "_snpedia_loci", return_value=[("1", 10, "A", "G")]) as loci:
+            with self.assertRaises(NotFound):
+                tools._query_variant("rs20", None, None)
+            loci.return_value = [("1", 10, "A", "T")]
+            observed = tools._query_variant("rs30", None, None)
+            self.assertEqual((observed.variants[0].rsid, observed.variants[0].chrom),
+                             ("rs10", "chr1"))
+
+    def test_r08_adjacent_mitochondrial_aliases(self):
+        self.load("MT\t5\t10\t30\nchrM\t0\t5\t30\nM\t10\t20\t0\n")
+        with closing(sqlite3.connect(self.db)) as db:
+            lookup = tools._build_callable_lookup(db)
+            for pos in (1, 5, 6, 10, 11, 20):
+                for name in ("M", "MT", "chrM", "chrMT"):
+                    status, _ = tools._callable_status(db, [(name, pos)])
+                    self.assertEqual(status == "homozygous_reference", pos <= 10)
+                    self.assertEqual(lookup("MT", pos), pos <= 10)
+
+
+if __name__ == "__main__":
+    unittest.main()

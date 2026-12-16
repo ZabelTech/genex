@@ -336,6 +336,36 @@ afterwards by calling `search_literature` and confirming it returns ranked hits.
 Note: metadata fetching is windowed to bound memory (`pmid_metadata.py`); an
 unbounded earlier version OOM-killed the 8 GB host at whole-genome scale.
 
+## Upgrading existing uploads and score catalogs
+
+A code deployment cannot recover filtered records from a PASS-only database
+or identify incorrect coordinates already imported into a score catalog.
+Keep the previous files until verification. Stage rebuilt files separately.
+
+1. For a catalog built with the old coordinate fallback, ingest the original
+   GRCh37-harmonised PGS files into a fresh database with `build_prs_models.py`,
+   preserving the category map. Check the skipped scores and dropped rows.
+   Incremental mode retains existing models. Rebuild the reference distributions
+   with `--force --fill-eaf` as described below before switching catalogs.
+2. Reprocess each affected upload from its original single-sample VCF and the
+   matching BED, if supplied. This also repeats literature harvesting using
+   `--loci-db` when the SNPedia catalog is installed. For a coverage-only
+   backfill on a staged copy, use one of the following commands with the same
+   raw input as the genome. The estimated BED alone lacks the excluded calls.
+
+   ```sh
+   python build_callable_regions.py coverage.bed --vcf raw.vcf.gz --genome result.sqlite
+   python estimate_callable_regions.py raw.vcf.gz --genome result.sqlite
+   ```
+
+3. Check `callable_regions_meta` for the expected source and inspect known
+   filtered positions when the input contains any. An estimator exit of 2
+   means there was neither usable depth nor an exclusion to write. A successful
+   replacement invalidates genome scores. Run `build_prs_precomputed.py --genome
+   result.sqlite --prs prs.db` against the rebuilt catalog, or allow the
+   automatic refresh below. Verify the active upload and score freshness.
+   Legacy jobs without the raw input cannot be fully backfilled.
+
 ## PRS catalog rollout (prs-scoring spec)
 
 What runs **automatically**:

@@ -19,9 +19,11 @@ import time
 from contextlib import closing
 from dataclasses import dataclass, field
 from decimal import ROUND_HALF_UP, Decimal
+from itertools import pairwise
 
 from . import config, frequencies, usage
 from .app import mcp
+from .coverage import chrom_aliases, chrom_key, coverage_source
 from .errors import GenoscopeError, NotFound
 from .schemas import (AncestryOut, AncestrySummary, AnnotationSummary, Article, BaseRate,
                       CallQuality, CallQualityStats, Capped, CoverageSummary, DiscoverOut,
@@ -50,6 +52,21 @@ def _norm_rsid(v) -> str | None:
     return f"rs{int(m.group(1))}" if m else None
 
 
+def _public_rsid(value: str) -> str:
+    """Only catalog text may use the suffix search in _norm_rsid."""
+    raw = str(value).strip()
+    match = _RSID.fullmatch(raw) if raw.isascii() else None
+    if match:
+        try:
+            return f"rs{int(match.group(1))}"
+        except ValueError:  # Python's integer conversion limit
+            pass
+    raise GenoscopeError(
+        f"invalid rsid {value!r}; expected digits with an optional 'rs' prefix",
+        suggestion="Use rsid='rs123', query_findings(genoset='gs123') for a rule, "
+                   "or query_variant(chrom='1', pos=123) for a coordinate.")
+
+
 _GENOSET = re.compile(r"gs(\d+)", re.IGNORECASE)
 
 
@@ -72,8 +89,7 @@ def _norm_chrom(c) -> str:
     """Canonical chromosome key — drop a leading 'chr'. The genome stores 'chr1'
     but PGS/1000G-derived tables (prs_models) store '1'; normalize both sides so a
     position join matches regardless of prefix style."""
-    c = str(c)
-    return c[3:] if c.lower().startswith("chr") else c
+    return chrom_key(c)
 
 
 def _norm_pmid(v) -> str | None:
@@ -244,14 +260,15 @@ async def query_variant(rsid: str | None = None, chrom: str | None = None,
     Returns every matching record (usually one), PASS rows first: ref/alt, genotype
     (`gt`), depth (`dp`), genotype quality (`gq`), `qual`, `filter`, a `frequency`
     object and `next` calls. A position can hold several co-located records; an rsID
-    miss retries at the rsID's GRCh37 position, keeping allele-compatible rows. With no
-    variant stored and the coverage track over the site, `status` says which case it is,
-    with `region_mean_dp`: `homozygous_reference` (read, matches the reference) or
-    `no_coverage` (not reliably read; never report this as "you don't carry it").
+    miss retries at its GRCh37 position with compatible alleles. Without a variant,
+    `status` and `region_mean_dp` distinguish `homozygous_reference` from `no_coverage`,
+    `filtered` (failed call) and `estimated_coverage` (interpolated depth). The last
+    three leave the genotype unknown.
     `frequency` holds the 1000 Genomes allele frequency overall and by superpopulation,
     or a status of `not_seen`, `no_reference` (contig not covered, e.g. chrM) or
     `not_built`; unseen is not proof of a new variant.
-    Parameters: `rsid`, or both `chrom` and `pos` (1-based); all three default to none.
+    Parameters: `rsid` (digits, optional 'rs' prefix), or both `chrom` and `pos` (1-based);
+    all three default to none.
     `build` (default 'GRCh37', the genome's own build) is the build of a supplied
     chrom/pos; 'GRCh38' is lifted to GRCh37 first and `lifted_from` records the input.
     rsIDs are never lifted.
@@ -259,6 +276,8 @@ async def query_variant(rsid: str | None = None, chrom: str | None = None,
     No record and no coverage track -> `not_found`, which is not proof of absence
     either. An unmappable GRCh38 coordinate -> `not_found`, never a wrong-build hit.
     Limits are in the server instructions."""
+    if rsid is not None:
+        rsid = _public_rsid(rsid)
     if not rsid and not (chrom and pos is not None):
         raise GenoscopeError(
             "provide either rsid, or both chrom and pos",
@@ -387,26 +406,36 @@ def _allele_compatible(g_ref, g_alt, records) -> bool:
 
 
 def _callable_status(conn, sites):
-    """Resolve a no-variant lookup to a coverage status via the genome's optional
-    `callable_regions` track (mcp.spec.md §7.2), or None if the table is
-    absent or no interval covers any of `sites` (an iterable of (chrom, pos)).
-    A 'callable' interval means the genome was sequenced here and matches the
-    reference -> ('homozygous_reference', mean_dp); a low/no-coverage interval ->
-    ('no_coverage', mean_dp) (the site wasn't reliably read). Intervals are 1-based
-    inclusive (the builder converts 0-based half-open BED). Returns the first hit,
-    preferring a 'callable' interval when several overlap."""
+    """Distinguish a confirmed reference, estimated depth and an excluded site.
+
+    Uploaded intervals are validated across aliases, so only the most recent start
+    for each spelling can cover a position. Legacy databases may contain overlaps.
+    """
     if not _has_table(conn, "callable_regions"):
         return None
-    for ch, p in sites:
-        row = conn.execute(
-            "SELECT status, mean_dp FROM callable_regions "
-            "WHERE chrom=? AND ? BETWEEN start AND end "
-            "ORDER BY (status='callable') DESC LIMIT 1",
-            (str(ch), int(p))).fetchone()
-        if row:
-            st = ("homozygous_reference" if row["status"] == "callable"
-                  else "no_coverage")
-            return (st, row["mean_dp"])
+    source = coverage_source(conn)
+    indexed = _has_table(conn, "callable_regions_meta")
+    for ch, p in dict.fromkeys((chrom_key(c), int(pos)) for c, pos in sites):
+        for name in chrom_aliases(ch):
+            if indexed:
+                row = conn.execute(
+                    "SELECT status,mean_dp,end FROM callable_regions "
+                    "WHERE chrom=? AND start<=? ORDER BY start DESC LIMIT 1", (name, p)).fetchone()
+                if row and row[2] < p:
+                    continue
+            else:
+                row = conn.execute(
+                    "SELECT status,mean_dp FROM callable_regions "
+                    "WHERE chrom=? AND ? BETWEEN start AND end "
+                    "ORDER BY (status='callable') DESC LIMIT 1", (name, p)).fetchone()
+            if row:
+                if row[0] == "filtered":
+                    return "filtered", None
+                if row[0] != "callable":
+                    return "no_coverage", row[1]
+                if source == "estimated":
+                    return "estimated_coverage", row[1]
+                return "homozygous_reference", row[1]
     return None
 
 
@@ -473,6 +502,13 @@ def _query_variant(rsid, chrom, pos, build="GRCh37") -> VariantsOut:
         lifted_from = f"GRCh38 {chrom}:{pos}"  # record the input before we overwrite it
         chrom, pos = _lift_to_grch37(chrom, pos)
     cols = "chrom,pos,rsid,ref,alt,gt,gq,dp,qual,filter"
+
+    def at_position(conn, ch, p):
+        names = chrom_aliases(ch)
+        marks = ",".join("?" for _ in names)
+        return conn.execute(f"SELECT {cols} FROM variants WHERE chrom IN ({marks}) AND pos=?",
+                            (*names, int(p))).fetchall()
+
     cover = None
     with closing(config.connect_ro("genome")) as c:
         if rsid:
@@ -483,20 +519,20 @@ def _query_variant(rsid, chrom, pos, build="GRCh37") -> VariantsOut:
             if not rows:  # rsID miss: recover via the rsID's GRCh37 locus (the
                 by_loc = {}  # genome may key a co-located rsID here). Group dbSNP
                 for ch, p, ref, alt in _snpedia_loci(ent):  # records by position,
-                    by_loc.setdefault((str(ch), int(p)), []).append((ref, alt))
+                    by_loc.setdefault((chrom_key(ch), int(p)), []).append((ref, alt))
                 rows = []  # then keep only genome rows whose alleles match this
                 for (ch, p), recs in by_loc.items():  # rsID — drops co-located
-                    cand = c.execute(  # decoys with different alleles.
-                        f"SELECT {cols} FROM variants WHERE chrom=? AND pos=?",
-                        (ch, p)).fetchall()
+                    cand = at_position(c, ch, p)
                     rows += [v for v in cand
                              if _allele_compatible(v["ref"], v["alt"], recs)]
-                sites = list(by_loc.keys())  # candidate positions for coverage check
+                    # A different ALT at this position rules out inferring a
+                    # reference genotype from coverage alone.
+                    if not cand:
+                        sites.append((ch, p))
         else:
             ent = f"{chrom}:{pos}"
             sites = [(str(chrom), int(pos))]
-            rows = c.execute(f"SELECT {cols} FROM variants WHERE chrom=? AND pos=?",
-                             (str(chrom), int(pos))).fetchall()
+            rows = at_position(c, chrom, pos)
         if not rows:  # no ALT call here — is the site callable (hom-ref) or unread?
             cover = _callable_status(c, sites)
         else:
@@ -552,7 +588,7 @@ async def query_findings(rsid: str | None = None, gene: str | None = None,
     rsid/gene/chrom); and, with `keyword`, "pmid" (a matching paper a carried
     variant cites: id=PMID, `variant_id`, `evidence_tier` 1-4, `evidence_label`).
     `content` is plain text, `total_matches` the full count; results carry `next`.
-    Parameters, default none unless said: `rsid` (one variant; a bare rsID query is
+    Parameters, default none unless said: `rsid` (digits, optional 'rs' prefix; a bare rsID query is
     by-id, exempt from the cap); `gene` (dbSNP symbol); `chrom`; `genoset` ('gs123', that
     rule alone, by-id); `min_magnitude`/`max_magnitude`; `repute` ('Good' or 'Bad');
     `keyword`, a string or a list (items OR'd, words within an item AND'd), which
@@ -571,6 +607,8 @@ async def query_findings(rsid: str | None = None, gene: str | None = None,
     fields, neither rejected."""
     if order_by not in _ORDER:
         raise GenoscopeError(f"invalid order_by; choose one of {list(_ORDER)}")
+    if rsid is not None:
+        rsid = _public_rsid(rsid)
     gs = None
     if genoset is not None:
         # D47. Strict, and refused rather than reinterpreted beside a site filter: both
@@ -972,64 +1010,73 @@ def _allele_carried(user, allele, orientation) -> bool:
     return a in [x.upper() for x in user]
 
 
-def _eval_node(node, alleles, orient, gcrit, cache, stack) -> bool:
+def _eval_node(node, alleles, orient, gcrit, cache, stack) -> bool | None:
+    """None means undetermined. Only a known mismatch can satisfy a negation."""
     kind = node[0]
     if kind == "op":
         op, args = node[1], node[2]
+        if not args:
+            return None
         if op == "not":
-            return not _eval_node(args[0], alleles, orient, gcrit, cache, stack)
+            if len(args) != 1:
+                return None
+            value = _eval_node(args[0], alleles, orient, gcrit, cache, stack)
+            return None if value is None else not value
         vals = [_eval_node(a, alleles, orient, gcrit, cache, stack) for a in args]
-        if op == "and":
-            return all(vals)
-        if op == "or":
-            return any(vals)
-        if op == "atleast":              # >= N of the listed sub-expressions true
-            return sum(1 for v in vals if v) >= (node[3] or 0)
-        return False
+        # AND and OR are threshold rules too. Unknown votes matter only if
+        # they could change the result.
+        threshold = {"and": len(vals), "or": 1, "atleast": node[3]}[op]
+        yes = vals.count(True)
+        if yes >= threshold:
+            return True
+        if yes + vals.count(None) < threshold:
+            return False
+        return None
     if kind == "geno":
         _, rsid, a1, a2 = node
         u = alleles.get(rsid)
-        return bool(u) and _alleles_match(u, a1, a2, orient.get(rsid))
+        return _alleles_match(u, a1, a2, orient.get(rsid)) if u else None
     if kind == "allele":
         _, rsid, a = node
         u = alleles.get(rsid)
-        return bool(u) and _allele_carried(u, a, orient.get(rsid))
+        return _allele_carried(u, a, orient.get(rsid)) if u else None
     if kind == "gs":
         return _gs_fires(node[1], alleles, orient, gcrit, cache, stack)
-    return False
+    return None
 
 
-def _gs_fires(gs, alleles, orient, gcrit, cache, stack) -> bool:
-    """Whether genoset `gs` fires for the user's genotypes. Memoised; a missing
-    criteria or a reference cycle counts as not-fired (never raises)."""
+def _gs_fires(gs, alleles, orient, gcrit, cache, stack) -> bool | None:
+    """Preserve unknown results through nested rules, including reference cycles."""
     if gs in cache:
         return cache[gs]
     crit = gcrit.get(gs)
     if not crit or gs in stack:
-        cache[gs] = False
-        return False
+        return None
     stack.add(gs)
     try:
         node, _ = _parse_criteria(crit)
-        res = bool(_eval_node(node, alleles, orient, gcrit, cache, stack))
+        res = _eval_node(node, alleles, orient, gcrit, cache, stack)
     except (ValueError, IndexError):
-        res = False
-    stack.discard(gs)
-    cache[gs] = res
+        res = None
+    finally:
+        stack.discard(gs)
+    # A nested cycle can resolve once its parent is decided by another branch.
+    if res is not None or not stack:
+        cache[gs] = res
     return res
 
 
 def _genoset_findings(min_mag, max_mag, repute, keyword, genoset=None) -> list:
     """type='genoset' Findings for SNPedia genosets that FIRE against the genome —
-    boolean rules (`genoset_attrs.criteria`) over the user's genotypes, looked up by
-    rsID. Filtered by magnitude/repute and (by summary) keyword. [] when genoset_attrs
+    boolean rules (`genoset_attrs.criteria`) over the same resolved genotypes as
+    SNPedia findings. Filtered by magnitude/repute and (by summary) keyword. [] when genoset_attrs
     isn't built. Content + cited PMIDs are attached later, for the paged set only.
 
     D47: `genoset` (an already-canonical `gs123`) evaluates that ONE rule instead of all
     of them, and an id the catalog does not carry is a loud `NotFound` rather than an
     empty page — an explicit by-id fetch that answers "nothing" for a typo is the kind of
     silence Rule 11 forbids. A rule that is in the catalog and does not fire still
-    returns []: the rule exists, it simply is not true of this genome. The criteria map
+    returns []: the rule exists, but is false or undetermined. The criteria map
     is NOT pruned to the one id, because a genoset's criteria may reference other
     genosets and pruning would make a nested rule silently false."""
     with closing(config.connect_ro("snpedia")) as sn:
@@ -1055,20 +1102,15 @@ def _genoset_findings(min_mag, max_mag, repute, keyword, genoset=None) -> list:
         attrs = {r["genoset"]: r for r in rows}
         orient = {r["rsid"]: r["orientation"] for r in
                   sn.execute("SELECT DISTINCT rsid,orientation FROM genotype_attrs")}
-    # The genome genotypes the criteria reference (by rsID).
+    # Resolve co-located aliases and split rows exactly as for direct findings.
     rsids = {r for c in gcrit.values()
              for r in (_norm_rsid(x) for x in re.findall(r"rs\d+", c, re.I)) if r}
     alleles = {}  # rsid -> [allele, allele] (the user's plus-strand genotype)
     try:
-        with closing(config.connect_ro("genome")) as gn:
-            rl = sorted(rsids)
-            for i in range(0, len(rl), 900):
-                ch = rl[i:i + 900]; ph = ",".join("?" * len(ch))
-                for v in gn.execute(f"SELECT rsid,ref,alt,gt FROM variants "
-                                    f"WHERE rsid IN ({ph})", ch):
-                    al = _gt_alleles(v["gt"], v["ref"], v["alt"])
-                    if al and len(al) == 2:
-                        alleles[v["rsid"]] = al
+        for rsid, v in _resolved_genotypes(rsids).items():
+            al = _gt_alleles(v["gt"], v["ref"], v["alt"])
+            if al and len(al) == 2:
+                alleles[rsid] = al
     except GenoscopeError:
         if genoset:
             raise      # D47: a by-id fetch must not read "no genome" as "it did not fire"
@@ -1076,7 +1118,7 @@ def _genoset_findings(min_mag, max_mag, repute, keyword, genoset=None) -> list:
     terms = _terms(keyword)
     cache, out = {}, []
     for gs in ([genoset] if genoset else gcrit):
-        if not _gs_fires(gs, alleles, orient, gcrit, cache, set()):
+        if _gs_fires(gs, alleles, orient, gcrit, cache, set()) is not True:
             continue
         a = attrs[gs]
         mag = a["magnitude"]
@@ -1135,22 +1177,18 @@ _ANCESTRY_MIN_MARKERS = 20      # below this, report "uncertain" (Rule 11)
 _FREQ_EPS = 0.005              # floor for log-likelihood / "absent" genotypes
 
 
-def _user_plus_genotypes(rsids):
-    """rsid -> the user's plus-strand genotype as a sorted 'A;G' key, for the given
-    rsIDs, from the genome (by rsID). Missing/ no-call rsIDs are omitted."""
-    out = {}
+def _resolved_genotypes(rsids, *, ambiguous=None):
+    """Catalog rsID -> matched genome row, shared by findings, ancestry and genosets."""
+    from .loci import resolve_rows
     if not rsids:
-        return out
-    with closing(config.connect_ro("genome")) as gn:
-        rl = sorted(rsids)
-        for i in range(0, len(rl), 900):
-            ch = rl[i:i + 900]; ph = ",".join("?" * len(ch))
-            for v in gn.execute(f"SELECT rsid,ref,alt,gt FROM variants "
-                                f"WHERE rsid IN ({ph})", ch):
-                al = _gt_alleles(v["gt"], v["ref"], v["alt"])
-                if al and len(al) == 2:
-                    out[v["rsid"]] = ";".join(sorted(x.upper() for x in al))
-    return out
+        return {}
+    with closing(config.connect_ro("snpedia")) as sn, closing(config.connect_ro("genome")) as gn:
+        return resolve_rows(sn, gn, rsids, _gt_alleles, _low_confidence, ambiguous)
+
+
+def _user_plus_genotypes(rsids):
+    """Canonical rsID -> sorted plus-strand genotype. Omit unresolved calls."""
+    return {rs: _plus_genotype(row) for rs, row in _resolved_genotypes(rsids).items()}
 
 
 def _score_ancestry(user_genos, freq) -> AncestryOut:
@@ -1201,28 +1239,27 @@ def _infer_ancestry() -> AncestryOut:
     return _score_ancestry(_user_plus_genotypes(set(freq)), freq)
 
 
-def _attach_population_freq(snpedia_findings, population):
+def _attach_population_freq(pairs, population):
     """Annotate snpedia findings with the user's genotype frequency in `population`
     (a superpopulation: EUR/EAS/AFR/SAS/AMR) and a frequency_flag when it's rare/
     absent there. Uses the genome's plus-strand genotype at each finding's position,
     matched to plus-strand `pop_freq`. No-ops when pop_freq is absent."""
     pop = (population or "").upper()
-    if not snpedia_findings or pop not in _SUPERPOPS:
+    if not pairs or pop not in _SUPERPOPS:
         return
-    geno = _user_plus_genotypes([f.id for f in snpedia_findings])
     with closing(config.connect_ro("snpedia")) as sn:
         if not _has_table(sn, "pop_freq"):
             return
-        rsids = [f.id for f in snpedia_findings]
+        rsids = [f.id for f, _ in pairs]
         freq = {}  # rsid -> {genotype -> af}
         for i in range(0, len(rsids), 900):
             ch = rsids[i:i + 900]; ph = ",".join("?" * len(ch))
             for r in sn.execute("SELECT rsid,genotype,freq FROM pop_freq "
                                 f"WHERE population=? AND rsid IN ({ph})", [pop, *ch]):
                 freq.setdefault(r["rsid"], {})[r["genotype"]] = r["freq"]
-    for f in snpedia_findings:
+    for f, row in pairs:
         gmap = freq.get(f.id)
-        g = geno.get(f.id)
+        g = _plus_genotype(row)
         if not gmap or g is None:
             continue
         f.population = pop
@@ -1236,7 +1273,7 @@ def _attach_population_freq(snpedia_findings, population):
             f.frequency_flag = "rare_in_population"
 
 
-def _carried_genotypes(rsid, gene, chrom, min_mag, max_mag, repute):
+def _carried_genotypes(rsid, gene, chrom, min_mag, max_mag, repute, *, ambiguous=None):
     """The SNPedia genotypes the genome carries under the gene/chrom/magnitude/repute/
     rsid filters (NOT keyword): returns (pairs, blocks, n_candidates) where `pairs` is
     [(Finding(type='snpedia'), genome_row), ...] (the genome row that matched, so callers
@@ -1258,7 +1295,10 @@ def _carried_genotypes(rsid, gene, chrom, min_mag, max_mag, repute):
             if not has_genes:
                 raise NotFound("gene lookup table not built", entity="gene_lookup",
                                suggestion="run build_gene_lookup.py")
-            where.append("gl.gene=?"); params.append(gene)
+            # gene_lookup stores a slash-delimited display string. Match complete
+            # symbols (including hyphens) without duplicating multi-gene findings.
+            where.append("instr('/' || gl.gene || '/', '/' || ? || '/') > 0")
+            params.append(gene)
         # Candidates are filtered by gene/magnitude/repute/rsid but NOT keyword: the
         # keyword splits the *result* into snpedia + pmid findings below, and pmid
         # findings depend on papers cited by ALL the carried variants (a paper can
@@ -1273,67 +1313,21 @@ def _carried_genotypes(rsid, gene, chrom, min_mag, max_mag, repute):
         blocks = _load_ld_blocks(sn)  # for LD clumping (mcp.spec.md §7.2)
         if not cand:
             return [], blocks, 0
-        # Resolve each candidate rsID to its GRCh37 locus so we can join to the
-        # genome by POSITION, not rsID: the genome's stored rsID can differ from
-        # SNPedia's at co-located dbSNP sites / merges (e.g. ACTN3 rs1815739 vs the
-        # genome's rs1857733425 at chr11:66328095). dbSNP is GRCh37 = genome build.
-        has_loci = _has_table(sn, "snpedia_loci")
-        rsids = sorted({r["rsid"] for r in cand})
-        loci = {}  # rsid -> set[(chrom, pos)]
-        if has_loci:
-            for i in range(0, len(rsids), 900):  # SQLite variable limit
-                chunk = rsids[i:i + 900]
-                ph = ",".join("?" * len(chunk))
-                for lr in sn.execute("SELECT rsid,chrom,pos FROM snpedia_loci "
-                                     f"WHERE rsid IN ({ph})", chunk):
-                    loci.setdefault(lr["rsid"], set()).add(
-                        (str(lr["chrom"]), int(lr["pos"])))
 
-    # Genome variants keyed by position (for loci-resolved rsIDs) and by rsID (a
-    # fallback for rsIDs dbSNP didn't place — preserves the pre-position behaviour).
-    positions = sorted({p for ps in loci.values() for p in ps})
-    no_locus = sorted(r for r in rsids if r not in loci)
-    by_pos, by_rsid = {}, {}
-    with closing(config.connect_ro("genome")) as gn:
-        cols = "rsid,chrom,pos,ref,alt,gt,filter" + (
-            ",dp,gq" if _has_columns(gn, "variants", "dp", "gq") else "")
-        by_chrom = {}  # chrom -> [pos, ...]
-        for c, p in positions:
-            by_chrom.setdefault(c, []).append(p)
-        for c, ps in by_chrom.items():
-            for i in range(0, len(ps), 900):
-                chunk = ps[i:i + 900]
-                ph = ",".join("?" * len(chunk))
-                for v in gn.execute(f"SELECT {cols} FROM variants WHERE chrom=? "
-                                    f"AND pos IN ({ph})", [c, *chunk]):
-                    by_pos.setdefault((str(v["chrom"]), int(v["pos"])), []).append(v)
-        for i in range(0, len(no_locus), 900):
-            chunk = no_locus[i:i + 900]
-            ph = ",".join("?" * len(chunk))
-            for v in gn.execute(f"SELECT {cols} FROM variants WHERE rsid IN ({ph})",
-                                chunk):
-                by_rsid.setdefault(v["rsid"], []).append(v)
-
-    carried = []  # (type='snpedia' Finding, genome row) under the (non-keyword) filters
+    calls = _resolved_genotypes({r["rsid"] for r in cand}, ambiguous=ambiguous)
+    carried = []
     for r in cand:
-        locs = loci.get(r["rsid"])
-        rows = ([v for cp in locs for v in by_pos.get(cp, [])] if locs
-                else by_rsid.get(r["rsid"], []))
-        for v in rows:  # match against every genome row at the site, not just one
-            alleles = _gt_alleles(v["gt"], v["ref"], v["alt"])
-            if not alleles or len(alleles) != 2:
-                continue
-            if not _alleles_match(alleles, r["allele1"], r["allele2"],
-                                  r["orientation"]):
-                continue
-            if chrom and str(v["chrom"]) != str(chrom):
-                continue
-            carried.append((Finding(
-                type="snpedia", id=r["rsid"], variant_id=r["rsid"], gene=r["gene"],
-                chrom=v["chrom"], pos=v["pos"],
-                genotype=f"({r['allele1']};{r['allele2']})",
-                magnitude=r["magnitude"], repute=r["repute"], summary=r["summary"]), v))
-            break  # one finding per SNPedia genotype row; avoid duplicate genome rows
+        v = calls.get(r["rsid"])
+        if v is None or (chrom and chrom_key(v["chrom"]) != chrom_key(chrom)):
+            continue
+        alleles = _gt_alleles(v["gt"], v["ref"], v["alt"])
+        if not _alleles_match(alleles, r["allele1"], r["allele2"], r["orientation"]):
+            continue
+        carried.append((Finding(
+            type="snpedia", id=r["rsid"], variant_id=r["rsid"], gene=r["gene"],
+            chrom=v["chrom"], pos=v["pos"],
+            genotype=f"({r['allele1']};{r['allele2']})",
+            magnitude=r["magnitude"], repute=r["repute"], summary=r["summary"]), v))
     return carried, blocks, len(cand)
 
 
@@ -1341,6 +1335,7 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
                     limit, offset, order_by, clump=False,
                     include_retracted=True, population=None,
                     genoset=None) -> FindingsOut:
+    ambiguous = set()
     if genoset:
         # D47: a by-id genoset fetch. The snpedia and pmid legs are about carried
         # genotypes at a site, which this query is not asking for, so they are skipped
@@ -1348,7 +1343,7 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
         pairs, blocks = [], {}
     else:
         pairs, blocks, n_candidates = _carried_genotypes(
-            rsid, gene, chrom, min_mag, max_mag, repute)
+            rsid, gene, chrom, min_mag, max_mag, repute, ambiguous=ambiguous)
         if not n_candidates:
             return FindingsOut(total_matches=0, findings=[], clumped=clump)
     carried = []  # every type='snpedia' finding under the filters, with its call quality
@@ -1400,11 +1395,16 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
     _attach_content_and_pmids([f for f in returned if f.type == "snpedia"])
     _attach_genoset_content([f for f in returned if f.type == "genoset"])
     if population:  # ancestry-matched genotype frequency + rarity flag (snpedia only)
-        _attach_population_freq([f for f in returned if f.type == "snpedia"], population)
+        # Keep the exact matched row through sorting, clumping and pagination.
+        page = {id(f) for f in returned if f.type == "snpedia"}
+        _attach_population_freq([(f, row) for f, row in pairs if id(f) in page], population)
     out = FindingsOut(total_matches=total, findings=returned, clumped=clump,
                       retracted_excluded=retracted_excluded,
                       next=_findings_next(returned, rsid, gene, chrom, keyword,
                                           population, genoset))
+    if rsid and ambiguous:
+        out.suggestion = ("No unambiguous diploid genotype could be resolved for this "
+                          "site. Inspect its raw calls with query_variant.")
     # A bare rsID query is an exact by-id fetch (the by-id retrieval Finding.by_id_hint
     # names): the caller asked for that one variant's findings in full, so it's the
     # uncapped escape hatch — never trimmed by the response-size cap, even when a
@@ -1749,12 +1749,22 @@ def _effect_dosage(alleles, effect, other, site=None):
     return None, palindromic
 
 
-def _prs_percentile(raw, lattice) -> float:
-    """Percentile (0..100) of `raw` against a sorted `lattice` of reference raw scores."""
-    n = len(lattice)
-    if n == 0:
+def _prs_percentile(raw, lattice) -> float | None:
+    """Midrank on the sorted reference lattice. Count half the ties as below.
+
+    Discovery reads 0 and 100 as *strictly* outside the reference range. Reserve
+    these endpoints even when rounding a rank on a large panel to one decimal.
+    """
+    if not lattice:
+        return None
+    if raw < lattice[0]:
         return 0.0
-    return round(100.0 * bisect.bisect_right(lattice, raw) / n, 1)
+    if raw > lattice[-1]:
+        return 100.0
+    lower = bisect.bisect_left(lattice, raw)
+    upper = bisect.bisect_right(lattice, raw)
+    rank = 50.0 * (lower + upper) / len(lattice)
+    return max(0.1, min(99.9, round(rank, 1)))
 
 
 def _prs_candidates(prs, topics, score_id, trait):
@@ -1871,17 +1881,27 @@ def _build_callable_lookup(conn):
     when the table is absent (callers then keep the assume-hom-ref default). Only
     `status='callable'` intervals count as "sequenced"; low/no-coverage intervals and
     gaps are treated as no-data, so the caller mean-imputes there instead of asserting
-    hom-ref. Intervals are 1-based inclusive and (per the builder's PK) non-overlapping,
-    so a sorted-starts bisect resolves a position in O(log n)."""
+    hom-ref. The builder validates non-overlap. Coalesce legacy nested intervals
+    and mixed contig spellings before bisecting."""
     if not _has_table(conn, "callable_regions"):
         return None
     starts, ends = {}, {}
     for chrom, start, end in conn.execute(
             "SELECT chrom,start,end FROM callable_regions WHERE status='callable' "
             "ORDER BY chrom,start"):
-        nc = _norm_chrom(chrom)
+        nc = chrom_key(chrom)
         starts.setdefault(nc, []).append(int(start))
         ends.setdefault(nc, []).append(int(end))
+    for nc, coords in starts.items():
+        # Aliases sort separately in older databases. Preserve O(n) on canonical tracks.
+        if any(a > b for a, b in pairwise(coords)):
+            pairs = sorted(zip(coords, ends[nc]))
+            starts[nc] = [p[0] for p in pairs]
+            ends[nc] = [p[1] for p in pairs]
+        high = ends[nc]
+        for j in range(1, len(high)):
+            if high[j] < high[j - 1]:
+                high[j] = high[j - 1]
 
     def callable_at(nc, pos):
         s = starts.get(nc)
@@ -1899,10 +1919,15 @@ def _build_callable_lookup(conn):
 # where the genome has no record.
 _PRS_SCORING_VERSION = 2
 
+# Genome-only coverage changes must refresh old raw scores, but do not change
+# panel scoring. v1 handles aliases/nested intervals and atomic coverage changes.
+_PRS_COVERAGE_VERSION = 1
+
 
 def _prs_precompute_sig(prs_path) -> str:
-    """Signature stamped on / required of prs_precomputed rows: catalog + scoring code."""
-    return f"{config.catalog_sig(prs_path)}:v{_PRS_SCORING_VERSION}"
+    """Signature for catalog, shared scoring semantics and genome coverage logic."""
+    return (f"{config.catalog_sig(prs_path)}:v{_PRS_SCORING_VERSION}"
+            f":coverage{_PRS_COVERAGE_VERSION}")
 
 
 def _prs_freq_expr(conn) -> str:
@@ -2024,7 +2049,9 @@ def _polygenic_scores(topics, score_id, trait, min_coverage, population,
             try:
                 lat = json.loads(r["stats_json"])
             except (TypeError, json.JSONDecodeError):
-                lat = []
+                continue
+            if not isinstance(lat, list) or not lat:
+                continue  # no rank for an empty panel, even if a row exists
             dists.setdefault(r["score_id"], {})[r["reference_population"]] = (lat, r["n"])
         dists_current = _prs_distributions_current(prs)
 
@@ -2037,11 +2064,15 @@ def _polygenic_scores(topics, score_id, trait, min_coverage, population,
     sig = _prs_precompute_sig(config.prs_db_path())
     pre: dict = {}
     with closing(config.connect_ro("genome")) as gn:
+        # A concurrent coverage update also invalidates the precompute. Read both
+        # from a single snapshot so new coverage cannot bless stale scores.
+        gn.execute("BEGIN")
         # A callable-regions track means no-coverage sites were mean-imputed (not assumed
         # hom-ref) at precompute, so percentiles are calibrated. Without it, reference-
         # allele-dominated scores (high precomputed ref_frac) can be skewed toward the
         # extremes by the hom-ref assumption -> flag with a "homref_sensitive" caveat.
         has_callable = _has_table(gn, "callable_regions")
+        estimated = has_callable and coverage_source(gn) == "estimated"
         cols = ("score_id,raw_score,variants_used,variants_mapped,palindromic"
                 + (",ref_frac" if _has_columns(gn, "prs_precomputed", "ref_frac") else ""))
         try:
@@ -2099,10 +2130,11 @@ def _polygenic_scores(topics, score_id, trait, min_coverage, population,
             caveats.append("low_coverage")
         if palindromic:
             caveats.append("palindromic")
-        # No coverage track + reference-allele-dominated + an extreme percentile: the
-        # extreme is likely a hom-ref-assumption artifact (uncalled sites scored dosage 2
-        # where effect==ref), not real signal. Flag it; a callable track removes the bias.
-        if (not has_callable and has_ref_frac and pct is not None
+        # Without measured coverage, missing sites scored as reference can
+        # generate a spurious extreme when the reference is the effect allele.
+        if estimated:
+            caveats.append("estimated_coverage")
+        if ((not has_callable or estimated) and has_ref_frac and pct is not None
                 and (pct >= 99 or pct <= 1) and (p["ref_frac"] or 0) >= _PRS_HOMREF_FRAC):
             caveats.append("homref_sensitive")
         # Reference-allele-dominated + extreme: uncertain regardless of coverage track
@@ -2159,7 +2191,7 @@ async def polygenic_scores(topics: list[str] | str | None = None,
     Returns one `RiskFactor` per PGS Catalog score: `raw_score` (weight x effect-allele
     count, OR/HR in log space), `coverage` (used / total variants), a `percentile` in a
     1000 Genomes `reference_population` when one exists, `topics`, `caveats`
-    (low_coverage, no_reference_distribution, palindromic, homref_sensitive,
+    (low_coverage, estimated_coverage, no_reference_distribution, palindromic, homref_sensitive,
     platform_sensitive, no_published_evaluation, not_evaluated_in_population,
     reference_distribution_outdated = no percentile), `validation` (evaluations and
     ancestries) and `next`.
@@ -2174,7 +2206,7 @@ async def polygenic_scores(topics: list[str] | str | None = None,
     Failures: an unknown topic -> rejected with the valid list; an invalid `order_by`
     -> error with the choices; a `population` no stored panel has is not rejected:
     the most populated panel is used and `ancestry_flag` marks it. A percentile is a
-    rank in the panel."""
+    rank in the panel, counting half of equally scoring samples as below."""
     if order_by not in _PRS_ORDER:
         raise GenoscopeError(f"invalid order_by; choose one of {list(_PRS_ORDER)}")
     if isinstance(topics, str):
@@ -2904,7 +2936,9 @@ def _coverage(gn) -> CoverageSummary:
     return CoverageSummary(
         available=True, callable_bases=cov, low_or_no_coverage_bases=low,
         fraction_callable=round(cov / (cov + low), 4),
-        note="coverage is measured over the listed regions only")
+        note=("coverage is estimated from nearby VCF depths, not measured at each site"
+              if coverage_source(gn) == "estimated" else
+              "coverage is measured over the listed regions only"))
 
 
 def _annotation(notes) -> AnnotationSummary:
@@ -3119,6 +3153,7 @@ _PRS_CAVEAT_CAP = {
     # of it is not. `low_coverage` has always capped at C; the two artifact flags say the
     # same kind of thing about an extreme percentile, so they cap the same way.
     "low_coverage": "C",
+    "estimated_coverage": "C",
     "homref_sensitive": "C",
     "platform_sensitive": "C",
     # (3) Visible but not a defect: scored on the reported strand and flagged, never
@@ -3443,6 +3478,8 @@ def _prs_basis(coverage, caveats, ancestry_flag, validation=None, population=Non
         out += f"; no published evaluation in the person's ancestry ({population})"
     if "low_coverage" in caveats:
         out += "; low coverage (below 0.95)"
+    if "estimated_coverage" in caveats:
+        out += "; coverage estimated from VCF depth, missing reference genotypes assumed"
     if ancestry_flag:
         out += ("; reference population mismatch (genome population differs from the "
                 "reference panel used)")

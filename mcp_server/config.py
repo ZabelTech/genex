@@ -6,10 +6,11 @@ env var is picked up without restarting the process."""
 
 from __future__ import annotations
 
-import glob
 import os
 import sqlite3
 from contextlib import closing
+from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -18,13 +19,63 @@ from .errors import NotFound
 SCRIPT_DIR = Path(__file__).resolve().parent.parent  # repo root (mcp_server/ lives under it)
 
 
+def upload_published_ns(path: Path) -> int | None:
+    """Publication time shared by automatic MCP selection and web job recovery.
+
+    An upload gets its publication timestamp only after all required steps succeed.
+    A PRS refresh can change the file's mtime, never its position in that order.
+    """
+    try:
+        st = path.stat()
+        return _read_publication(path, (st.st_ino, st.st_size, st.st_ctime_ns, st.st_mtime_ns))
+    except sqlite3.Error as exc:
+        # A transient lock leaves the date unknown. Dropping this candidate
+        # would silently select a different person's older genome.
+        if (getattr(exc, "sqlite_errorcode", 0) & 0xFF) in (
+                sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_READONLY,
+                sqlite3.SQLITE_IOERR, sqlite3.SQLITE_CANTOPEN):
+            raise
+        return None  # incomplete schema or malformed database
+    except (FileNotFoundError, ValueError, TypeError, KeyError, OverflowError):
+        return None  # missing, invalid or interrupted upload
+
+
+@lru_cache(maxsize=256)
+def _read_publication(path: Path, _file_version: tuple) -> int | None:
+    """Validate old uploads once per file version, avoiding a WGS scan per tool call."""
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.25)) as db:
+        meta = dict(db.execute(
+            "SELECT key,value FROM meta WHERE key IN "
+            "('published_ns','created_utc','total_variants','pipeline_exit_code')"))
+        if "published_ns" in meta:
+            if meta["published_ns"] == "pending":
+                return None
+            stamp = int(meta["published_ns"])
+            return stamp if stamp > 0 else None
+        # Legacy parsers committed meta and the variants together, but created
+        # their tables before parsing. A schema alone is no proof of success.
+        if meta.get("pipeline_exit_code") not in ("0", "2"):
+            return None
+        created = datetime.fromisoformat(meta["created_utc"])
+        if created.tzinfo is None:
+            return None
+        db.execute("SELECT chrom,pos,rsid,ref,alt,gt FROM variants LIMIT 0")
+        if db.execute("SELECT count(*) FROM variants").fetchone()[0] != int(meta["total_variants"]):
+            return None
+        return int(created.timestamp() * 1_000_000_000)
+
+
 def _newest_result() -> str | None:
-    cands = glob.glob(str(SCRIPT_DIR / "uploads" / "*" / "result.sqlite"))
-    return max(cands, key=os.path.getmtime) if cands else None
+    candidates = ((stamp, str(path)) for path in (SCRIPT_DIR / "uploads").glob("*/result.sqlite")
+                  if (stamp := upload_published_ns(path)) is not None)
+    try:
+        return max(candidates, default=(0, None))[1]
+    except (sqlite3.Error, OSError):
+        return None  # Cannot determine which result is current. Retry on the next call.
 
 
 def genome_db_path() -> str | None:
-    """The user's genome: $GENOME_DB, else the most recent webapp run's
+    """The user's genome: $GENOME_DB, else the most recently published webapp run's
     result.sqlite (referenced in place — mcp.spec.md §7)."""
     return os.environ.get("GENOME_DB") or _newest_result()
 

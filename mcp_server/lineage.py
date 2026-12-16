@@ -28,6 +28,7 @@ from pydantic import BaseModel, Field
 from . import config
 from . import finer_ancestry
 from .app import mcp
+from .coverage import coverage_source
 from .errors import GenoscopeError
 from .finer_ancestry import FinerAccuracy, FinerProvenance
 from .schemas import Capped, ErrorOut
@@ -531,15 +532,31 @@ def _mt_rows(gn):
                       _MT_CHROMS).fetchall()
 
 
+def _mt_reference_covered(gn, tree):
+    """A sparse sample needs measured coverage at the markers the tree scores.
+
+    Check all branches, since an absent mutation also counts against a competing
+    branch. The mitochondrial chromosome is small enough for a single bulk read.
+    """
+    if coverage_source(gn) == "estimated":
+        return False
+    rows = gn.execute(
+        "SELECT start,end FROM callable_regions WHERE chrom IN (?,?,?,?) "
+        "AND status='callable'", _MT_CHROMS)
+    intervals = _merge_intervals((int(start), int(end)) for start, end in rows)
+    if not intervals:
+        return False
+    positions = {_token_pos(t) for t in frozenset().union(*tree.expected) if t in tree.weights}
+    return bool(positions) and all(_in_mask(pos, intervals) for pos in positions)
+
+
 def _section_maternal(gn, ctx) -> MaternalSection:
     tree = _load_mt()
     if isinstance(tree, str):
         return MaternalSection(reason=tree)
     rows = _mt_rows(gn)
-    # D20: off whole-genome-like data and with no coverage track, every chrM position with no
-    # stored row is read as the rCRS base with no evidence that it was tested at all.
-    return maternal_from_rows(rows, tree,
-                              unverified_reference=not ctx.looks_wgs(gn) and not ctx.has_track)
+    verified = ctx.looks_wgs(gn) or (ctx.has_track and _mt_reference_covered(gn, tree))
+    return maternal_from_rows(rows, tree, unverified_reference=not verified)
 
 
 def maternal_from_rows(rows, tree, unverified_reference=False) -> MaternalSection:
@@ -634,9 +651,8 @@ def _mt_profile(rows, tree):
 
 
 MT_UNVERIFIED_REFERENCE_CAVEAT = (
-    "This upload does not look like whole-genome data and has no coverage track, so chrM "
-    "positions with no stored row were read as matching the rCRS reference with no evidence "
-    "that they were tested; confidence is capped at low.")
+    "This sparse upload lacks measured coverage across the chrM markers used for scoring. "
+    "Missing calls were treated as matching the rCRS reference, so confidence is capped at low.")
 
 
 def _score_section(profile, st, uncertain, caveats, tree, unverified_reference=False) \
@@ -1162,9 +1178,13 @@ def _section_paternal(gn, ctx) -> PaternalSection:
     walk = place_y(nodes, states)
     caveats = []
     if rules_used:
-        how = ("the genome's coverage track marks these sites as callable" if "track" in rules_used
-               else "this looks like whole-genome data, where a site with no stored row is "
-                    "usually the reference")
+        if "track" in rules_used:
+            how = ("the estimated coverage track suggests these sites were read"
+                   if coverage_source(gn) == "estimated"
+                   else "the genome's coverage track marks these sites as callable")
+        else:
+            how = ("this looks like whole-genome data, where a site with no stored row is "
+                   "usually the reference")
         caveats.append(f"{len(assumed)} Y markers with no stored row were assumed to match the "
                        f"reference genome because {how}. This is an assumption, not an "
                        "observed call; the reference Y carries derived alleles along its own "

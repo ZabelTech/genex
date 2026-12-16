@@ -105,12 +105,13 @@ def _open(path: str):
 def parse_scorefile(path: str) -> tuple[dict, list[dict]]:
     """Parse one PGS Catalog scoring file -> (meta, variants). `meta` is the `#key=value`
     header (pgs_id, trait_reported, trait_efo, weight_type, variants_number,
-    genome_build). `variants` are dicts with chrom/pos (harmonised hm_ when present),
+    genome_build). `variants` are dicts with chrom/pos (a complete GRCh37 pair),
     effect_allele, other_allele, weight, freq — rows without a usable GRCh37 position or
     weight are dropped (harmonisation failures)."""
     meta: dict[str, str] = {}
     cols: list[str] | None = None
     variants: list[dict] = []
+    seen = 0
     with _open(path) as fh:
         for line in fh:
             line = line.rstrip("\n")
@@ -123,10 +124,27 @@ def parse_scorefile(path: str) -> tuple[dict, list[dict]]:
                 continue
             if cols is None:
                 cols = line.split("\t")
+                # Choose a coordinate system once per file. A blank harmonised
+                # coordinate means mapping failed, even when the source has a
+                # position with the same chromosome name.
+                headers = {k.lower(): v.lower() for k, v in meta.items()}
+                if "hm_chr" in cols or "hm_pos" in cols or "hmpos_build" in headers:
+                    coord = ("hm_chr", "hm_pos")
+                    # Older files may omit the target header. Their input
+                    # contract is the Catalog's GRCh37-harmonised export.
+                    build = headers.get("hmpos_build", "grch37")
+                else:
+                    coord = ("chr_name", "chr_position")
+                    build = headers.get("genome_build")
+                if build not in ("grch37", "hg19"):
+                    print(f"  skip {meta.get('pgs_id') or path}: unverified GRCh37 "
+                          f"coordinates (build={build!r})", file=sys.stderr)
+                    return meta, []
                 continue
+            seen += 1
             row = dict(zip(cols, line.split("\t")))
-            chrom = row.get("hm_chr") or row.get("chr_name")
-            pos = row.get("hm_pos") or row.get("chr_position")
+            chrom = (row.get(coord[0]) or "").strip()
+            pos = row.get(coord[1])
             ea = row.get("effect_allele")
             ow = row.get("effect_weight")
             if not (chrom and pos and ea and ow):
@@ -134,6 +152,8 @@ def parse_scorefile(path: str) -> tuple[dict, list[dict]]:
             try:
                 pos_i, weight = int(pos), float(ow)
             except ValueError:
+                continue
+            if pos_i <= 0 or chrom.upper() in (".", "NA", "NR") or not math.isfinite(weight):
                 continue
             freq = row.get("allelefrequency_effect") or row.get("hm_inferOtherAllele_freq")
             try:
@@ -146,12 +166,59 @@ def parse_scorefile(path: str) -> tuple[dict, list[dict]]:
                 "other_allele": (row.get("other_allele")
                                  or row.get("hm_inferOtherAllele") or "").upper() or None,
                 "weight": weight, "freq": freq_f})
+    if seen > len(variants):
+        print(f"  {meta.get('pgs_id') or path}: dropped {seen - len(variants)}/{seen} "
+              "rows without a usable GRCh37 coordinate, allele or weight", file=sys.stderr)
+        # A missing published total must not make mapping loss disappear.
+        if not meta.get("variants_number"):
+            meta["variants_number"] = str(seen)
     return meta, variants
 
 
 def _efos(meta: dict) -> list[str]:
     raw = meta.get("trait_efo") or meta.get("trait_mapped_efo") or ""
     return [e.strip() for e in raw.replace("|", ",").split(",") if e.strip()]
+
+
+def complete_scores(conn: sqlite3.Connection) -> set[str]:
+    """Old interrupted imports could commit metadata alone. Probe the model PK
+    once per score. Comparing with variants_number would reject legitimate
+    harmonisation losses and require a scan of hundreds of millions of rows.
+    """
+    return {r[0] for r in conn.execute(
+        "SELECT s.score_id FROM prs_scores s WHERE EXISTS "
+        "(SELECT 1 FROM prs_models m WHERE m.score_id=s.score_id)")}
+
+
+def insert_score(conn, score_id, meta, variants, categories, wtype) -> int:
+    """Commit a score and all dependent rows together, including orphan repairs."""
+    if not variants:
+        raise ValueError(f"{score_id} has no model rows")
+    try:
+        vnum = int(meta.get("variants_number") or len(variants))
+    except ValueError:
+        vnum = len(variants)
+    efos = _efos(meta)
+    topics = sorted({t for e in efos for t in categories.get(e, [])})
+    with conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO prs_scores VALUES (?,?,?,?,?,?,?)",
+            (score_id, meta.get("trait_reported"), ",".join(efos), wtype, vnum,
+             "GRCh37", meta.get("ancestry_distribution")))
+        # Clear any old topic links and stale reference rows when recovering
+        # an incomplete score. Other scores' panel data stays intact.
+        conn.execute("DELETE FROM prs_score_topics WHERE score_id=?", (score_id,))
+        conn.execute("DELETE FROM prs_distributions WHERE score_id=?", (score_id,))
+        conn.executemany("INSERT INTO prs_score_topics VALUES (?,?)",
+                         ((score_id, t) for t in topics))
+        # panel_eaf is added by --fill-eaf. New weights have no panel data yet.
+        conn.executemany(
+            "INSERT OR REPLACE INTO prs_models "
+            "(score_id,chrom,pos,effect_allele,other_allele,weight,effect_allele_freq,"
+            "ref_allele) VALUES (?,?,?,?,?,?,?,NULL)",
+            ((score_id, v["chrom"], v["pos"], v["effect_allele"], v["other_allele"],
+              v["weight"], v["freq"]) for v in variants))
+    return len(topics)
 
 
 def ingest(scores_dir: str, categories: dict[str, list[str]], out: str,
@@ -163,19 +230,15 @@ def ingest(scores_dir: str, categories: dict[str, list[str]], out: str,
     drop-and-rebuild), committing per file — so it is resumable and safe to re-run while
     files are still downloading: a truncated/unreadable file is *deferred* (counted, not
     fatal) and picked up by a later pass once complete. This is what lets downloads and
-    ingest overlap. The fresh build keeps the fast bulk-load PRAGMAs; incremental uses
-    durable defaults so a restart resumes from committed rows."""
+    ingest overlap. Both builders use one durable transaction per score."""
     conn = sqlite3.connect(out)
     have = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
                         "AND name='prs_scores'").fetchone()
     if incremental:
         if not have:
             create_schema(conn)                     # first pass: empty schema, durable
-        existing = {r[0] for r in conn.execute("SELECT score_id FROM prs_scores")} \
-            if have else set()
+        existing = complete_scores(conn)
     else:
-        conn.execute("PRAGMA journal_mode=OFF")     # fast bulk load for a fresh build
-        conn.execute("PRAGMA synchronous=OFF")
         create_schema(conn)                          # drops any partial tables
         existing = set()
     n_scores = n_variants = n_topics = n_skipped = n_deferred = 0
@@ -212,27 +275,8 @@ def ingest(scores_dir: str, categories: dict[str, list[str]], out: str,
                 print(f"  skip {score_id}: no mappable variants", file=sys.stderr)
                 n_skipped += 1
                 continue
-            try:
-                vnum = int(meta.get("variants_number") or len(variants))
-            except ValueError:
-                vnum = len(variants)
-            efos = _efos(meta)
-            conn.execute(
-                "INSERT OR REPLACE INTO prs_scores VALUES (?,?,?,?,?,?,?)",
-                (score_id, meta.get("trait_reported"), ",".join(efos), wtype, vnum,
-                 meta.get("genome_build"), meta.get("ancestry_distribution")))
-            topics = sorted({t for e in efos for t in categories.get(e, [])})
-            conn.executemany(
-                "INSERT OR IGNORE INTO prs_score_topics VALUES (?,?)",
-                [(score_id, t) for t in topics])
-            n_topics += len(topics)
-            conn.executemany(
-                "INSERT OR REPLACE INTO prs_models VALUES (?,?,?,?,?,?,?,?)",
-                [(score_id, v["chrom"], v["pos"], v["effect_allele"], v["other_allele"],
-                  v["weight"], v["freq"], None) for v in variants])
+            n_topics += insert_score(conn, score_id, meta, variants, categories, wtype)
             existing.add(score_id)
-            if incremental:
-                conn.commit()       # durable per-file progress -> resumable mid-run
             n_scores += 1
             n_variants += len(variants)
         conn.executescript(_INDEXES)
@@ -290,7 +334,7 @@ def main(argv: list[str] | None = None) -> int:
         with open(args.manifest) as fh:
             expected = {ln.strip() for ln in fh if ln.strip()}
         conn = sqlite3.connect(f"file:{args.output}?mode=ro", uri=True)
-        got = {r[0] for r in conn.execute("SELECT score_id FROM prs_scores")}
+        got = complete_scores(conn)
         conn.close()
         missing = expected - got
         if missing:

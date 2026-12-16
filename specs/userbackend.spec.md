@@ -80,7 +80,8 @@ stuck `running`), logging the reason to `run.log`.
 3. **Preflight dbSNP** (§5): if the required cache is not present, end in `error`
    immediately with a clear message. This deliberately prevents a web request
    from triggering the pipeline's multi-hour ~25 GB dbSNP auto-download.
-4. **Run the pipeline:** launch `bash annotate_vcf.sh <input>` via `Popen`
+4. **Run the pipeline.** Reject a VCF unless its header contains exactly one
+   sample. Then launch `bash annotate_vcf.sh <input>` via `Popen`
    (cwd = job dir; `REF` defaults to `ref/GRCh37_chr.fa.gz`). Stream its merged
    stdout/stderr line-by-line, tee'ing every line to `run.log` while scanning for
    markers:
@@ -102,15 +103,16 @@ stuck `running`), logging the reason to `run.log`.
 7. **Build database:** enter phase `build_db`, reset `parsed_variants=0`, and
    parse the annotated VCF into `result.sqlite` (§6), publishing the running
    parsed count via a progress callback.
-8. **(No cleanup needed):** `annotate_vcf.sh` keeps its PASS+norm intermediate in
-   its own tmpdir, so the job dir already holds only the input, the annotated
-   `input.rsid.vcf.gz(+.tbi)`, `result.sqlite`, and `run.log`.
+8. **Coverage and enrichment.** Ingest the optional coverage BED or estimate
+   coverage from the original VCF. Both paths use the original VCF to mask
+   unreliable calls. A failed coverage step prevents publication. Only the
+   estimator may skip when there is no usable depth or filtered call. Catalog
+   preparation, score precomputation, allele frequencies and stored summary
+   statistics are best-effort.
 9. **Literature pipeline** (`_run_literature`, §4.1) — best-effort; runs the three
    scripts, recording each phase's outcome.
-10. Finish: `done` with a summary message (annotation counts + literature counts,
-    incl. the exit-2 warning if any), recording `ended_at`. The job is `done`
-    **regardless of literature outcomes** — only an annotation failure (steps
-    1–7) ends it in `error`.
+10. Atomically publish the database (§9), then record `done` with a summary
+    and `ended_at`. Literature errors do not prevent publication.
 
 ### 4.1 Literature pipeline (best-effort, always-on)
 
@@ -125,7 +127,10 @@ set for the server propagate). A generous `LIT_TIMEOUT` (6 h) backstops each ste
    (curated, build_snpedia.py); `rsid_to_pmid.py` unions and **dedupes** them,
    tagging each PMID with the source(s) it came from (e.g. `litvar;snpedia`), so a
    PMID in both is downloaded once. With neither index it falls back to
-   `--source dbsnp` (elink, rate-limited).
+   `--source dbsnp` (elink, rate-limited). In both modes pass `--loci-db`
+   when the positions catalog (`$SNPEDIA_DB`, default `data/snpedia.db`) is
+   available. This includes citations for matching alleles indexed under a
+   different rsID.
 2. **metadata** — `pmid_metadata.py pmids.tsv -o pubmed.sqlite`
 3. **fulltext** — `pmc_fulltext.py pmids.tsv --outdir fulltext` (plus
    `--from-sqlite pubmed.sqlite` when metadata produced it); on success the
@@ -145,7 +150,8 @@ Each step's exit code maps to a phase outcome: `0` → `done`; `2` → `skipped`
 (nothing to do — no rsIDs/PMIDs); anything else (or an exception/timeout) →
 `failed`. If **pmids** isn't `done`, metadata + fulltext are marked `skipped` and
 not run (no usable PMID list); metadata and fulltext are otherwise independent
-(both read `pmids.tsv`). With zero annotated rsIDs all three are `skipped`. The
+(both read `pmids.tsv`). With zero annotated rsIDs, try position-based recovery
+when the loci catalog exists. If no IDs are available, skip all three steps. The
 whole pipeline is wrapped so nothing here can raise out and fail the job.
 There is **no cap** (per configuration): rsID→PMID resolves locally (LitVar ∪
 SNPedia, or dbSNP elink as fallback), full text is bulk from AWS S3, and
@@ -171,15 +177,18 @@ Mirrors `annotate_rsids.sh` so the app's gate matches the script's:
 
 ## 6. VCF → SQLite parsing (`parse_to_sqlite`)
 
-- Reads the header to determine which FORMAT tags are present and builds a
+- Checks for exactly one sample even when called outside the web worker.
+  Reads the header to determine which FORMAT tags are present and builds a
   `bcftools query` format string that always emits the core columns + `GT`, and
   conditionally `DP` / `GQ` only if those tags exist (absent → `NULL`).
 - Spawns `bcftools query` and consumes stdout line-by-line, inserting in batches
   of `INSERT_BATCH`. **stderr is redirected to a temp file** (not a pipe), read
   only on non-zero exit, so a chatty VCF cannot fill a pipe buffer and deadlock
   the worker.
-- Uses `PRAGMA journal_mode=MEMORY` + `synchronous=OFF` (the DB is a derived,
-  regenerable artifact). A pre-existing `result.sqlite` is deleted first.
+- Uses `PRAGMA journal_mode=MEMORY` + `synchronous=OFF` inside a temporary
+  subdirectory. A successful parse atomically replaces the target after
+  `bcftools query` exits successfully and the database is closed. An error
+  leaves the previous file intact.
 - Calls `progress_cb(parsed_count)` after each batch (and once at the end),
   which updates the job's `parsed_variants`.
 - Returns `(total, with_rsid)`.
@@ -214,8 +223,8 @@ CREATE INDEX idx_variants_rsid ON variants(rsid);
 
 Resolution:
 - If the job id is neither in the registry nor on disk → `404`.
-- If on disk but not in the registry (post-restart), it is treated as `done` when
-  `result.sqlite` exists, else `error`.
+- If on disk but absent from the registry, report `done` only for a published
+  result (§9). Otherwise report `error`.
 
 Response JSON:
 
@@ -280,11 +289,11 @@ exactly the keys whose file currently exists (in `_ARTIFACTS` order).
 
 ## 8.1 Reattach (`GET /current`) and clear (`POST /clean`)
 
-- **`GET /current`** returns `{"job_id": <newest job dir by mtime>}`, or
+- **`GET /current`** returns `{"job_id": <newest job id>}`, or
   `{"job_id": null}` when `uploads/` has none. The front-end calls it on load to
   reattach to the most recent job — running or finished — without having stored
-  the id client-side. Only the newest job is returned; older jobs aren't
-  enumerated.
+  the id client-side. Published results use their publication time. Other jobs
+  use the original input timestamp, falling back to the run log.
 - **`POST /clean`** deletes every `uploads/<job_id>/` dir and clears the in-memory
   registry, returning `{ok, removed}`. It is **refused with `409`** while any job
   is `queued`/`running`, so it can't delete files out from under the worker. This
@@ -292,12 +301,19 @@ exactly the keys whose file currently exists (in `_ARTIFACTS` order).
 
 ## 9. Persistence & recovery
 
-- The in-memory registry does not survive a restart, but a **lifespan startup
-  hook** (`_recover_jobs_from_disk`) scans `uploads/`: a dir with `result.sqlite`
-  is registered `done`, a dir with only `run.log` is registered `error`. Old
-  download links therefore keep working after a restart.
-- A job interrupted by a crash/restart mid-run is recovered as `error` (no
-  result), not resumed.
+- While the worker is preparing a result, `meta.published_ns` (the `meta` row
+  with key `published_ns`) contains `pending`. At publication a single SQLite
+  transaction replaces it with the UTC Unix timestamp in nanoseconds.
+- MCP automatically selects the latest published genome. Background work can
+  update the database or directory mtime without changing this order. An
+  explicit `GENOME_DB` path continues to override automatic selection.
+- Startup recovery, status and downloads apply the same publication check.
+  Pending jobs recover as `error`. For older uploads without this marker, check
+  the pipeline exit code, the variant schema, the stored row count against the
+  actual count and the timestamp `created_utc`. Use that timestamp for ordering.
+- During a transient lock that prevents checking publication order, automatic
+  selection is unavailable. Web requests that need the locked status receive
+  HTTP 503. Recheck on the next request.
 
 ## 10. On-disk layout
 

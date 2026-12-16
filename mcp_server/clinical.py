@@ -263,7 +263,8 @@ _REQUIRED_COLUMNS = {
     "gencc": ("gene", "mondo", "moi"),
 }
 _CHROM_ORDER = {f"chr{i}": i for i in range(1, 23)} | {"chrX": 23, "chrY": 24, "chrM": 25}
-_D_CLASS = frozenset({"homozygous", "hemizygous", "haploid"})
+# Display order only. A single ALT index never establishes two autosomal copies.
+_SORT_FIRST = frozenset({"homozygous", "hemizygous", "haploid"})
 _S_CLASS = frozenset({"heterozygous", "half_call"})
 _LIMIT_MAX = 25
 _PAGE_RE = re.compile(r"offset=\d+\)$")
@@ -363,16 +364,16 @@ def acmg_rule_met(rule, entry, ctx) -> bool | None:
             return None          # D22: no consequence recorded, cannot be told
         return bool(cons & _TRUNCATING)
     if rule == "two_plp_variants":
-        return zyg in _D_CLASS or ctx["has_partner"]
+        return zyg == "homozygous" or (zyg in _S_CLASS and ctx["has_partner"])
     if rule == "xl_any_plp":
         return True     # hemizygous, homozygous and heterozygous are all reportable
     if rule == "xl_not_single_het":
-        return zyg in _D_CLASS or ctx["has_partner"]
+        return zyg in ("hemizygous", "homozygous") or ctx["has_partner"]
     if rule == "specific_variant_homozygous":
         v = entry["variant"]
         same = (ctx["chrom"], ctx["pos"], ctx["ref"], ctx["alt"]) == (
             v["chrom"], v["pos"], v["ref"].upper(), v["alt"].upper())
-        return same and zyg in _D_CLASS
+        return same and zyg == "homozygous"
     raise ValueError(f"unknown ACMG rule {rule!r}")
 
 
@@ -479,7 +480,7 @@ def interpret(cclass, zygosity, M, G, has_partner, low_penetrance) -> str:
     dom = {"AD", "SD"}
     m_dom = bool((M and M <= dom) or (not M and G and G <= dom))
     mixed = "AR" in G and bool(G & dom)
-    D, S = zygosity in _D_CLASS, zygosity in _S_CLASS
+    S = zygosity in _S_CLASS
     if low_penetrance:
         return "risk_allele_low_penetrance"
     if cclass == "Mt":
@@ -490,7 +491,8 @@ def interpret(cclass, zygosity, M, G, has_partner, low_penetrance) -> str:
         return "x_linked_heterozygous"
     if S and has_partner and not m_dom:
         return "two_variants_phase_unknown"
-    if D and ("AR" in M or (cclass == "X" and "XL" in M)):
+    if zygosity in ("homozygous", "hemizygous") and (
+            "AR" in M or (cclass == "X" and "XL" in M)):
         return "consistent_with_affected"
     if m_dom:
         return "dominant_variant_present"
@@ -886,13 +888,17 @@ def _partners(found, pairable):
     exclude hidden sensitive findings (D19). min_stars and call quality play no part."""
     by_gene: dict = {}
     for f in found:
+        f.partners = {}
+        # A haploid autosomal record cannot support a two-copy reading for
+        # either finding. X and mitochondrial calls have their own rules.
+        if f.cclass == "A" and f.zygosity == "haploid":
+            continue
         for sym, _ in f.genes:
             if sym in pairable:
                 by_gene.setdefault(sym, []).append(f)
-    for f in found:
-        f.partners = {}
-        for sym, _ in f.genes:
-            ps = [g for g in by_gene.get(sym, []) if g.loc != f.loc]
+    for sym, group in by_gene.items():
+        for f in group:
+            ps = [g for g in group if g.loc != f.loc]
             if ps:
                 f.partners[sym] = ps
 
@@ -920,7 +926,7 @@ def _inheritance(inh, redact) -> list:
 
 def _sort_key(f: ClinicalFinding):
     return (not f.acmg_reportable, -f.stars,
-            0 if f.zygosity in _D_CLASS else 1,
+            0 if f.zygosity in _SORT_FIRST else 1,
             1 if "low_confidence_call" in f.caveats else 0,
             f.genes[0].symbol if f.genes else "",
             _CHROM_ORDER.get(f.chrom, 99), f.pos, f.clinvar.variation_id)

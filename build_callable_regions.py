@@ -23,7 +23,7 @@ callable | low_coverage | no_coverage; derived form uses --callable-min-dp (defa
 10) and --low-min-dp (default 1): dp >= callable-min -> callable, >= low-min ->
 low_coverage, else no_coverage.
 
-  build_callable_regions.py coverage.bed --genome uploads/<job>/result.sqlite
+  build_callable_regions.py coverage.bed --genome uploads/<job>/result.sqlite --vcf raw.vcf.gz
 
 Writes into the SAME result.sqlite the webapp produced (a new table; the genome
 variants are untouched). Stdlib only.
@@ -33,9 +33,13 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import math
 import os
 import sqlite3
 import sys
+from contextlib import closing
+
+from mcp_server.coverage import chrom_key
 
 
 def classify(mean_dp: float, callable_min: float, low_min: float) -> str:
@@ -71,42 +75,120 @@ def parse_line(line: str, callable_min: float, low_min: float):
             raise ValueError(f"unknown status {status!r}; expected one of {_STATUSES}")
     else:
         raise ValueError(f"expected 4 or 5 TAB-separated columns, got {len(parts)}")
-    return (chrom, int(start) + 1, int(end), status, mean_dp)  # 0-based BED -> 1-based incl.
+    if not chrom.strip() or int(start) < 0 or int(end) <= int(start):
+        raise ValueError(f"invalid BED interval {chrom}:{start}-{end}")
+    if mean_dp is not None and (not math.isfinite(mean_dp) or mean_dp < 0):
+        raise ValueError(f"invalid depth: {mean_dp}")
+    return (chrom, int(start) + 1, int(end), status, mean_dp)  # BED -> 1-based inclusive
+
+
+def _open(path):
+    with open(path, "rb") as probe:
+        is_gz = probe.read(2) == b"\x1f\x8b"
+    return gzip.open(path, "rt") if is_gz else open(path)
+
+
+def _filtered_sites(vcf_path):
+    """The PASS-only variant store drops failed calls. Depth cannot rescue them.
+
+    DeepVariant RefCall 0/0 records are ordinary reference candidates. All other
+    discarded records and partial genotypes must block imputation at their POS,
+    even for an uploaded coverage BED and even if DP is missing.
+    """
+    with _open(vcf_path) as fh:
+        for line in fh:
+            if line.startswith("#"):
+                continue
+            fields = line.rstrip().split("\t", 10)
+            if len(fields) != 10:
+                raise ValueError("coverage requires one VCF sample")
+            filt = fields[6]
+            fmt = fields[8].split(":")
+            sample = fields[9].split(":")
+            idx = fmt.index("GT") if "GT" in fmt else len(sample)
+            gt = sample[idx] if idx < len(sample) else "."
+            if filt == "RefCall" and gt in ("0", "0/0", "0|0"):
+                continue
+            if filt != "PASS" or "." in gt or not gt:
+                yield chrom_key(fields[0]), int(fields[1])
+
+
+def _regions(conn):
+    """Merge a sorted BED and point exclusions in bounded memory, including gaps."""
+    excluded = iter(conn.execute("SELECT k,pos FROM excluded ORDER BY k,pos"))
+    site = next(excluded, None)
+    last = None
+    for key, chrom, start, end, status, dp in conn.execute(
+            "SELECT k,chrom,start,end,status,dp FROM incoming ORDER BY k,start"):
+        if last and last[0] == key and start <= last[1]:
+            raise ValueError(f"overlapping coverage intervals at {chrom}:{start}")
+        last = key, end
+        while site and site < (key, start):
+            yield site[0], site[1], site[1], "filtered", None
+            site = next(excluded, None)
+        while site and site <= (key, end):
+            pos = site[1]
+            if start < pos:
+                yield chrom, start, pos - 1, status, dp
+            yield chrom, pos, pos, "filtered", None
+            start = pos + 1
+            site = next(excluded, None)
+        if start <= end:
+            yield chrom, start, end, status, dp
+    while site:
+        yield site[0], site[1], site[1], "filtered", None
+        site = next(excluded, None)
 
 
 def build(bed_path: str, db_path: str, callable_min: float = 10.0,
-          low_min: float = 1.0) -> int:
-    conn = sqlite3.connect(db_path, timeout=120)
-    try:
-        conn.executescript(
-            "DROP TABLE IF EXISTS callable_regions;"
-            "CREATE TABLE callable_regions "
-            "(chrom TEXT, start INTEGER, end INTEGER, status TEXT, mean_dp REAL,"
-            " PRIMARY KEY(chrom, start));"
-            "CREATE INDEX ix_callable ON callable_regions(chrom, start, end);")
-        n = 0
-        batch = []
-        with open(bed_path, "rb") as probe:
-            is_gz = probe.read(2) == b"\x1f\x8b"
-        with (gzip.open(bed_path, "rt") if is_gz else open(bed_path)) as fh:
-            for line in fh:
-                rec = parse_line(line, callable_min, low_min)
-                if rec is None:
-                    continue
-                batch.append(rec)
-                n += 1
-                if len(batch) >= 5000:
-                    conn.executemany(
-                        "INSERT OR IGNORE INTO callable_regions VALUES (?,?,?,?,?)",
-                        batch)
-                    batch.clear()
-        if batch:
-            conn.executemany(
-                "INSERT OR IGNORE INTO callable_regions VALUES (?,?,?,?,?)", batch)
-        conn.commit()
+          low_min: float = 1.0, *, vcf_path=None, estimated=False) -> int:
+    """Validate before replacing coverage. A failed import keeps the old scoring inputs."""
+    # Older jobs may reimport the estimator's sidecar. It contains interpolated
+    # depths only. Reconstruct the exclusions from the same raw input.
+    if os.path.basename(bed_path) == "callable.estimated.bed":
+        if not vcf_path:
+            raise ValueError("estimated coverage requires the raw VCF (--vcf)")
+        estimated = True
+    if not 0 <= low_min <= callable_min or not math.isfinite(callable_min):
+        raise ValueError("require finite thresholds 0 <= low_min <= callable_min")
+    with closing(sqlite3.connect(db_path, timeout=120)) as conn, conn:
+        conn.execute("CREATE TEMP TABLE incoming(k,chrom,start INTEGER,end INTEGER,status,dp)")
+        conn.execute("CREATE TEMP TABLE excluded(k,pos INTEGER,PRIMARY KEY(k,pos)) WITHOUT ROWID")
+        with _open(bed_path) as fh:
+            rows = (parse_line(line, callable_min, low_min) for line in fh)
+            conn.executemany("INSERT INTO incoming VALUES (?,?,?,?,?,?)",
+                             ((chrom_key(r[0]), *r) for r in rows if r is not None))
+        if vcf_path:
+            conn.executemany("INSERT OR IGNORE INTO excluded VALUES (?,?)",
+                             _filtered_sites(vcf_path))
+        conn.commit()  # only temporary tables so far
+        conn.execute("BEGIN IMMEDIATE")
+        if not vcf_path and conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='callable_regions'").fetchone():
+            # A later coverage-only replacement must not erase known failed calls.
+            old = conn.execute("SELECT chrom,start FROM callable_regions WHERE status='filtered'")
+            conn.executemany("INSERT OR IGNORE INTO excluded VALUES (?,?)",
+                             ((chrom_key(ch), pos) for ch, pos in old))
+        if not conn.execute("SELECT 1 FROM incoming LIMIT 1").fetchone():
+            if not estimated:
+                raise ValueError("empty coverage track")
+            if not conn.execute("SELECT 1 FROM excluded LIMIT 1").fetchone():
+                return 0
+        # DDL participates in the transaction. executescript would commit implicitly.
+        conn.execute("DROP TABLE IF EXISTS callable_regions")
+        conn.execute("CREATE TABLE callable_regions (chrom TEXT, start INTEGER, end INTEGER,"
+                     " status TEXT, mean_dp REAL, PRIMARY KEY(chrom, start))")
+        n = conn.executemany("INSERT INTO callable_regions VALUES (?,?,?,?,?)",
+                             _regions(conn)).rowcount
+        conn.execute("CREATE INDEX ix_callable ON callable_regions(chrom, start, end)")
+        conn.execute("CREATE TABLE IF NOT EXISTS callable_regions_meta "
+                     "(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        conn.execute("INSERT OR REPLACE INTO callable_regions_meta VALUES ('source', ?)",
+                     ("estimated" if estimated else "provided",))
+        conn.execute("INSERT OR REPLACE INTO callable_regions_meta "
+                     "VALUES ('revision', lower(hex(randomblob(16))))")
+        conn.execute("DROP TABLE IF EXISTS prs_precomputed")
         return n
-    finally:
-        conn.close()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -114,6 +196,7 @@ def main(argv: list[str] | None = None) -> int:
                                  "callable_regions (mcp.spec.md §7.2).")
     ap.add_argument("bed", help="BED-like coverage/callability track (TAB-separated, plain or gzipped)")
     ap.add_argument("--genome", required=True, help="the run's result.sqlite")
+    ap.add_argument("--vcf", help="raw single-sample VCF to mask filtered and missing calls")
     ap.add_argument("--callable-min-dp", type=float, default=10.0)
     ap.add_argument("--low-min-dp", type=float, default=1.0)
     args = ap.parse_args(argv)
@@ -121,7 +204,7 @@ def main(argv: list[str] | None = None) -> int:
         if not os.path.exists(p):
             print(f"ERROR: not found: {p}", file=sys.stderr)
             return 1
-    n = build(args.bed, args.genome, args.callable_min_dp, args.low_min_dp)
+    n = build(args.bed, args.genome, args.callable_min_dp, args.low_min_dp, vcf_path=args.vcf)
     print(f"Done: {n:,} callable_regions rows -> {args.genome}", file=sys.stderr)
     return 0
 
