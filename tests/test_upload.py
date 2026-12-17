@@ -7,13 +7,14 @@ Covers the gzipped-vcf-upload spec:
     "not a readable VCF".
 
 pytest is not installed in this env, so this also runs standalone:
-    .venv/bin/python tests/test_upload.py
+    GENOSCOPE_REQUIRE_AUTH=0 .venv/bin/python tests/test_upload.py
 """
 import gzip
 import re
 import shutil
 import subprocess
 import sys
+import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -264,15 +265,18 @@ def test_connect_page_has_a_tab_per_assistant_with_the_mcp_address():
         assert step in gemini, f"Gemini tab lost the step {step!r}"
 
 
+def suite():
+    """Collect the bare functions only in the dedicated upload process."""
+    if not __debug__:
+        raise SystemExit("Upload assertions require unoptimized Python")
+    return unittest.TestSuite(unittest.FunctionTestCase(fn)
+                              for name, fn in sorted(globals().items())
+                              if name.startswith("test_"))
+
+
 if __name__ == "__main__":
-    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
-    failed = 0
-    for t in tests:
-        try:
-            t()
-            print(f"PASS {t.__name__}")
-        except Exception as e:
-            failed += 1
-            print(f"FAIL {t.__name__}: {e!r}")
-    print(f"\n{len(tests) - failed}/{len(tests)} passed")
-    sys.exit(1 if failed else 0)
+    tests = suite()
+    if not tests.countTestCases():
+        raise SystemExit("Empty upload suite")
+    result = unittest.TextTestRunner(verbosity=2).run(tests)
+    sys.exit(not result.wasSuccessful() or bool(result.skipped))
