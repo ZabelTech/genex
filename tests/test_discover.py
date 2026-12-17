@@ -444,15 +444,18 @@ class _WorldCase(unittest.TestCase):
 class CarriedGenotypesRegressionTests(_WorldCase):
     world_kwargs = {"huge_genoset": True}
 
-    def test_early_return_keyed_on_candidates_not_pairs(self):
-        """A filter matching NO genotype_attrs row returns empty BEFORE genosets are
-        added, even though a firing genoset (gs4, magnitude 100) passes that filter.
-        Removing the `n_candidates` early return makes gs4 appear."""
-        # control: the genoset path alone does return gs4 for this filter
+    def test_genosets_qualify_independently_of_single_site_candidates(self):
+        """A rule's magnitude is independent of every single-site annotation.
+        A site-filtered query still excludes multi-site rules."""
         self.assertEqual([g.id for g in tools._genoset_findings(99, None, None, None)],
                          ["gs4"])
         out = run(query_findings(min_magnitude=99))
-        self.assertEqual((out.total_matches, out.findings), (0, []))
+        self.assertEqual([f.id for f in out.findings], ["gs4"])
+        for filters in ({"chrom": "1"}, {"gene": "GENA"}, {"rsid": "rs102"},
+                        {"repute": "Bad"}, {"keyword": "unrelated"}):
+            with self.subTest(filters=filters):
+                out = run(query_findings(min_magnitude=99, **filters))
+                self.assertEqual((out.total_matches, out.findings), (0, []))
 
     def test_keyword_split_still_snpedia_plus_pmid(self):
         """kw_snpedia is computed by _query_findings itself after the helper: an own-

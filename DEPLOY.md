@@ -384,6 +384,15 @@ Keep the previous files until verification. Stage rebuilt files separately.
    proceeding. Install the final catalog at its serving path before refreshing
    genome scores because the freshness check includes file identity.
 
+5. If the same LD map was imported under different population labels such
+   as `EUR` and `eur`, reload that population once from its authoritative BED.
+   The reader leaves affected findings ungrouped until the ambiguity is
+   removed. A single existing label needs no migration.
+
+   ```sh
+   python build_ld_blocks.py eur_ld_blocks.bed --snpedia data/snpedia.db --population EUR
+   ```
+
 ## PRS catalog rollout (prs-scoring spec)
 
 What runs **automatically**:

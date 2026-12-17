@@ -9,6 +9,7 @@ from contextlib import chdir, closing
 from pathlib import Path
 from unittest.mock import patch
 
+import build_ld_blocks
 import build_pop_freq
 import build_search_index
 import build_snpedia_db
@@ -42,6 +43,16 @@ class EvidenceReview(unittest.TestCase):
                     self.assertIsNone(tools._gs_fires(gs, {"rs101": ["A", "G"]},
                                                       {}, rules, {}, set()))
 
+    def test_public_repute_case_matches_both_genotypes_and_genosets(self):
+        for value, variant, rule in (("Good", "rs101", "gs1"), ("Bad", "rs102", "gs3")):
+            expected = run(tools.query_findings(repute=value))
+            self.assertTrue({variant, rule} <= {f.id for f in expected.findings})
+            for label in (value.lower(), value.upper(), value.swapcase()):
+                with self.subTest(repute=label):
+                    page = run(tools.query_findings(repute=label))
+                    self.assertEqual(page.findings, expected.findings)
+        self.assertEqual(run(tools.query_findings(repute="goodish")).total_matches, 0)
+
     def test_clumps_respect_chromosome_aliases_and_local_block_ids(self):
         # Chromosome 6 already has a block numbered 1. Its members have
         # different genes, so a failed chromosome match drops the grouping.
@@ -58,6 +69,80 @@ class EvidenceReview(unittest.TestCase):
                 self.assertIn("rs101", shown)
                 self.assertEqual([shown[rs].clump_size for rs in ("rs201", "rs202", "rs203")
                                   if rs in shown], [3])
+
+    def test_population_specific_ld_selection_including_inferred_population(self):
+        # EUR groups all three. The first two share one block in the AFR map.
+        self.edit("snpedia", """INSERT INTO ld_blocks VALUES
+                  ('chr6',31000000,32600000,1,'AFR'), ('6',32600001,33500000,2,'AFR')""")
+        for pop, expected in [(None, ["rs203"]), ("afr", ["rs203", "rs202"])]:
+            page = run(tools.query_findings(chrom="6", clump=True, population=pop))
+            self.assertTrue(page.clumped)
+            self.assertEqual([f.id for f in page.findings], expected)
+        self.edit("snpedia", """UPDATE pop_freq SET freq=CASE population
+                  WHEN 'AFR' THEN 0.6 ELSE 0.05 END WHERE rsid LIKE 'rsM%'""")
+        for pop, expected in [(None, {"rs201": 2, "rs203": 1}),
+                              ("AFR", {"rs201": 2, "rs203": 1}), ("EUR", {"rs201": 3})]:
+            lens = run(tools.discover(lens="good_news", population=pop, limit=25))
+            self.assertEqual(lens.population, pop or "AFR")
+            self.assertEqual({i.id: i.clump_size for i in lens.insights
+                              if i.id.startswith("rs20")}, expected)
+
+    def test_missing_ld_map_leaves_findings_ungrouped_with_warning(self):
+        # An installed EUR map cannot substitute for a missing population.
+        for pop in ("AFR", "EUR"):
+            if pop == "EUR":
+                self.edit("snpedia", "DROP TABLE ld_blocks")
+            with self.subTest(pop=pop):
+                page = run(tools.query_findings(chrom="6", clump=True, population=pop))
+                self.assertEqual(page.total_matches, 3)
+                self.assertFalse(page.clumped)
+                self.assertIn(f"{pop} LD map", page.suggestion)
+                self.assertTrue(all(f.clump_id is None and f.clump_size == 1
+                                    and not f.clump_members for f in page.findings))
+                for lens in ("good_news", "highlights"):
+                    out = run(tools.discover(lens=lens, population=pop, limit=25))
+                    self.assertEqual(sum(f"{pop} LD map" in n for n in out.notes), 1)
+                    if lens == "good_news":
+                        self.assertEqual(sum(i.id.startswith("rs20") for i in out.insights), 3)
+
+    def test_legacy_ld_population_aliases_are_ambiguous_until_reimport(self):
+        # Older builds could leave a stale EUR map beside its replacement.
+        self.edit("snpedia", """INSERT INTO ld_blocks VALUES
+                  ('6',31000001,32600000,1,'eur'), ('6',32600001,33500000,2,' EUR '),
+                  ('6',31000000,33500000,3,'afr')""")
+        page = run(tools.query_findings(chrom="6", clump=True))
+        self.assertFalse(page.clumped)
+        self.assertEqual(page.total_matches, 3)
+        self.assertTrue(all(f.clump_id is None for f in page.findings))
+        self.assertIn("EUR LD map", page.suggestion)
+        lens = run(tools.discover(lens="good_news", population="EUR", limit=25))
+        self.assertEqual(sum(i.id.startswith("rs20") for i in lens.insights), 3)
+        self.assertTrue(any("EUR LD map" in note for note in lens.notes))
+
+        bed = self.root / "replacement.bed"
+        bed.write_text("6\t31000000\t32600000\t1\n6\t32600000\t33500000\t2\n")
+        for label in ("eur", " EUR "):
+            build_ld_blocks.build(bed, self.paths["snpedia"], label)
+            with closing(sqlite3.connect(self.paths["snpedia"])) as db:
+                counts = dict(db.execute("SELECT population,count(*) FROM ld_blocks "
+                                         "GROUP BY population"))
+                self.assertEqual(counts, {"EUR": 2, "afr": 1})
+            page = run(tools.query_findings(chrom="6", clump=True, population="EUR"))
+            self.assertTrue(page.clumped)
+            self.assertEqual([f.id for f in page.findings], ["rs203", "rs202"])
+            afr = run(tools.query_findings(chrom="6", clump=True, population="AFR"))
+            self.assertEqual([f.id for f in afr.findings], ["rs203"])
+
+    def test_no_gene_or_window_substitution_outside_mapped_blocks(self):
+        # The EUR map covers chr6 only. Neither a shared gene nor nearby
+        # positions justify folding two chr1 findings into a single signal.
+        self.edit("snpedia", "UPDATE gene_lookup SET gene='GENA' WHERE rsid='rs102'")
+        self.edit("snpedia", "DELETE FROM gene_lookup WHERE rsid IN ('rs103','rs104')")
+        page = run(tools.query_findings(chrom="1", clump=True))
+        self.assertEqual({f.id for f in page.findings}, {"rs101", "rs102", "rs103", "rs104"})
+        self.assertFalse(page.clumped)
+        self.assertTrue(all(f.clump_id is None for f in page.findings))
+        self.assertIn("ungrouped", page.suggestion)
 
     def test_other_ids_cannot_resolve_to_articles(self):
         for pmid in ("rs1001", "PMC1001", "PMID: 1001,1002", "1001x", "10.1001/abc"):

@@ -533,21 +533,30 @@ def _mt_rows(gn):
                       _MT_CHROMS).fetchall()
 
 
-def _mt_reference_covered(gn, tree):
-    """A sparse sample needs measured coverage at the markers the tree scores.
+def _mt_reference_covered(gn, tree, looks_wgs):
+    """Whole-genome data supports a reference assumption only in the absence
+    of contrary evidence. A sparse sample needs measured coverage.
 
     Check all branches, since an absent mutation also counts against a competing
     branch. The mitochondrial chromosome is small enough for a single bulk read.
     """
-    if coverage_source(gn) == "estimated":
+    if not looks_wgs and coverage_source(gn) == "estimated":
         return False
     rows = gn.execute(
-        "SELECT start,end FROM callable_regions WHERE chrom IN (?,?,?,?) "
-        "AND status='callable'", _MT_CHROMS)
-    intervals = _merge_intervals((int(start), int(end)) for start, end in rows)
-    if not intervals:
-        return False
+        "SELECT start,end,status FROM callable_regions WHERE chrom IN (?,?,?,?)", _MT_CHROMS)
+    covered, unreliable = [], []
+    for start, end, status in rows:
+        target = covered if status == "callable" else unreliable
+        target.append((int(start), int(end)))
+    if looks_wgs and not unreliable:
+        return True
     positions = {_token_pos(t) for t in frozenset().union(*tree.expected) if t in tree.weights}
+    excluded = _merge_intervals(unreliable)
+    if any(_in_mask(pos, excluded) for pos in positions):
+        return False
+    if looks_wgs:
+        return True
+    intervals = _merge_intervals(covered)
     return bool(positions) and all(_in_mask(pos, intervals) for pos in positions)
 
 
@@ -556,7 +565,8 @@ def _section_maternal(gn, ctx) -> MaternalSection:
     if isinstance(tree, str):
         return MaternalSection(reason=tree)
     rows = _mt_rows(gn)
-    verified = ctx.looks_wgs(gn) or (ctx.has_track and _mt_reference_covered(gn, tree))
+    wgs = ctx.looks_wgs(gn)
+    verified = _mt_reference_covered(gn, tree, wgs) if ctx.has_track else wgs
     return maternal_from_rows(rows, tree, unverified_reference=not verified)
 
 
@@ -663,7 +673,7 @@ def _mt_profile(rows, tree):
 
 
 MT_UNVERIFIED_REFERENCE_CAVEAT = (
-    "This sparse upload lacks measured coverage across the chrM markers used for scoring. "
+    "The coverage evidence does not support reliable calls across all scored chrM markers. "
     "Missing calls were treated as matching the rCRS reference, so confidence is capped at low.")
 
 
@@ -672,9 +682,17 @@ def _score_section(profile, st, uncertain, caveats, tree, unverified_reference=F
     sec = MaternalSection(tree=tree.tree_name)
     ranked = score_profile(profile, tree)
     top, score = ranked[0]
+    E = tree.expected[top]
+    if not any(tree.weights.get(t, 0) > 0 for t in E & profile):
+        # A nonempty but unweighted profile can tie the reference root.
+        sec.profile = st
+        sec.uncertain_heterozygous = uncertain
+        sec.caveats = caveats
+        sec.reason = ("No positively weighted mutation supports the highest-scoring "
+                      "branch, so no maternal haplogroup can be named.")
+        return sec
     ru = _runner_up(ranked, tree)
     gap = score - ru[1] if ru else score
-    E = tree.expected[top]
     key = _token_sort_key(tree)
     supporting = sorted(E & profile, key=key)
     missing = sorted(E - profile, key=key)

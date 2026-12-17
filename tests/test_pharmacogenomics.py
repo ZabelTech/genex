@@ -1813,16 +1813,16 @@ class DuplicateRowTests(PgxCase):
         self.assertEqual(g.drugs, [])
 
     def test_distinct_alleles_and_reference_rows_still_combine(self):
-        """Why: the rule must not break the real cases: two rows naming different site
-        alleles are two copies, and a reference row beside a variant row is one copy."""
+        """A split reference row for a different ALT does not contradict a variant."""
         s = bsite("UGT1A1", "rs3064744")
         g = self.gene([(s["chrom"], s["pos37"], "C", "CAT", "0/1", 30, 50, "PASS"),
                        (s["chrom"], s["pos37"], "C", "CATAT", "0/1", 30, 50, "PASS")],
                       gene="UGT1A1")
         self.assertEqual(self.site_of(g, "rs3064744").genotype, "CATAT/CATATAT")
-        g = self.gene([row("CYP2C19", "rs4244285", "0/1"), row("CYP2C19", "rs4244285", "0/0")])
-        self.assertEqual(self.site_of(g, "rs4244285").genotype, "G/A")
-        self.assertEqual(self.dips(g), ["*1/*2"])
+        g = self.gene([(s["chrom"], s["pos37"], "C", "CAT", "0/1", 30, 50, "PASS"),
+                       (s["chrom"], s["pos37"], "C", "CATAT", "0/0", 30, 50, "PASS")],
+                      gene="UGT1A1")
+        self.assertEqual(self.site_of(g, "rs3064744").genotype, "CAT/CATAT")
 
     def test_one_homozygous_row_is_still_homozygous(self):
         """Why: 1/1 in a single row is two copies from one piece of evidence, which is

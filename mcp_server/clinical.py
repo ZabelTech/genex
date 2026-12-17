@@ -26,6 +26,7 @@ import logging
 import os
 import re
 import sqlite3
+from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass, field
 from typing import ClassVar
@@ -34,6 +35,7 @@ from pydantic import BaseModel, PrivateAttr
 
 from . import config
 from .app import mcp
+from .call_quality import clear_winner
 from .errors import GenoscopeError, NotFound
 from .schemas import CallQuality, Capped, ErrorOut
 from .tools import (_LIVE_NOTE, _PAR_GRCH37, _fold_stats, _has_columns, _looks_like_wgs,
@@ -800,38 +802,65 @@ def _sex_inferred(gn, notes):
     return _sex_check(sx, meta.get("subject_sex")).inferred
 
 
+def _concordant_key(row):
+    """Keep the weakest support for equivalent genotypes, regardless of row order."""
+    dp, gq = _as_count(row["dp"]), _as_count(row["gq"])
+    return (not _low_confidence(dp, gq, row["filter"]), gq is not None, gq,
+            dp is not None, dp, str(row["filter"]), row["gt"], str(row["g_rsid"]))
+
+
+def _resolve_genotype(rows):
+    """Return one genome row and an optional reason to include in the notes."""
+    calls, genotypes, nocall = [], set(), False
+    for row in rows:
+        zyg, _, missing = parse_gt(row["gt"])
+        nocall |= missing
+        gt = (row["gt"] or "").strip().replace("|", "/")
+        if zyg is not None or gt in ("0", "0/0"):
+            calls.append(row)
+            genotypes.add(tuple(sorted(gt.split("/"))))
+    if not calls:
+        return None, "no_call" if nocall else None
+    if len(genotypes) == 1:
+        return (min(calls, key=_concordant_key) if len(calls) > 1 else calls[0]), None
+    winner = clear_winner(calls)
+    if winner is None:
+        return None, "conflicting"
+    return calls[winner], "resolved"
+
+
 def _matches(gn):
-    """Join, first ALT-carrying genome row per catalog record, duplicate-location merge.
-    -> (list of _F without enrichment, {no-call loc: [catalog ids]})."""
-    by_cid, nocall = {}, {}
+    """Resolve each allele once, then merge its ClinVar records. Keep catalog
+    IDs for quality notes even when the allele produces no finding."""
+    groups = {}
     for r in gn.execute(_join_sql(gn)):
-        zyg, gcav, is_nocall = parse_gt(r["gt"])
         loc = (r["chrom"], r["pos"], r["ref"], r["alt"])
-        if zyg is None:
-            if is_nocall:
-                nocall.setdefault(loc, set()).add(r["cid"])
+        groups.setdefault(loc, {}).setdefault(r["g_rowid"], []).append(r)
+    out, events = [], {}
+    for loc, by_row in groups.items():
+        # A join to several ClinVar IDs is still only one genome observation.
+        selected, kind = _resolve_genotype(recs[0] for recs in by_row.values())
+        if kind:
+            records = next(iter(by_row.values()))  # every row matches the same ClinVar IDs
+            events[loc] = (kind, max(r["stars"] for r in records), [r["cid"] for r in records])
+        if selected is None:
             continue
-        if r["cid"] in by_cid:
-            continue                     # first ALT-carrying row (by rowid) wins
-        by_cid[r["cid"]] = (dict(r), zyg, gcav)
-    groups: dict = {}
-    for row, zyg, gcav in by_cid.values():
-        loc = (row["chrom"], row["pos"], row["ref"], row["alt"])
-        groups.setdefault(loc, []).append((row, zyg, gcav))
-    out = []
-    for loc, recs in groups.items():
-        recs.sort(key=lambda x: (-x[0]["stars"], x[0]["variation_id"]))
-        row, zyg, gcav = recs[0]
+        zyg, gcav, _ = parse_gt(selected["gt"])
+        if zyg is None:  # reference call
+            continue
+        recs = by_row[selected["g_rowid"]]
+        recs.sort(key=lambda r: (-r["stars"], r["variation_id"]))
+        row = dict(recs[0])
         g_rsid = row["g_rsid"] if (row["g_rsid"] or "").lower().startswith("rs") else None
         out.append(_F(
             loc=loc, chrom=row["chrom"], pos=row["pos"], ref=row["ref"], alt=row["alt"],
             rsid=row["c_rsid"] or g_rsid, g_rsid=g_rsid, gt=row["gt"], zygosity=zyg,
             gt_caveats=gcav,
             dp=_as_count(row["dp"]), gq=_as_count(row["gq"]), filter=row["filter"],
-            primary=row, cids=[x[0]["cid"] for x in recs],
-            also_ids=sorted(x[0]["variation_id"] for x in recs[1:]),
+            primary=row, cids=[r["cid"] for r in recs],
+            also_ids=sorted(r["variation_id"] for r in recs[1:]),
             stars=row["stars"]))
-    return out, {loc: cids for loc, cids in nocall.items() if loc not in groups}
+    return out, events
 
 
 def _as_count(v):
@@ -860,12 +889,12 @@ def _gene_rows(gn, cids):
     return genes, conds
 
 
-def _enrich(gn, found, nocall):
+def _enrich(gn, found, events):
     """Batched genes / conditions / GenCC rows (never one query per finding). -> (GenCC
-    rows by symbol, {no-call loc: set of symbols})."""
+    rows by symbol, {event loc: set of symbols})."""
     order = {cid: i for f in found for i, cid in enumerate(f.cids)}
-    nocall_cids = {c for cids in nocall.values() for c in cids}
-    genes, conds = _gene_rows(gn, list(order) + sorted(nocall_cids))
+    event_cids = {c for _, _, cids in events.values() for c in cids}
+    genes, conds = _gene_rows(gn, list(order) + sorted(event_cids.difference(order)))
     for f in found:
         for cid in sorted(f.cids, key=order.get):      # primary first, then the others
             for _, sym, gid in sorted(genes.get(cid, [])):
@@ -881,9 +910,9 @@ def _enrich(gn, found, nocall):
         for r in gn.execute(f"SELECT gene, mondo, moi FROM c.gencc WHERE gene IN ({ph})",
                             chunk):
             gencc.setdefault(r[0], []).append((r[1], r[2]))
-    nocall_syms = {loc: {sym for c in cids for _, sym, _ in genes.get(c, [])}
-                   for loc, cids in nocall.items()}
-    return gencc, nocall_syms
+    event_syms = {loc: {sym for c in cids for _, sym, _ in genes.get(c, [])}
+                  for loc, (_, _, cids) in events.items()}
+    return gencc, event_syms
 
 
 def _is_sensitive(symbols) -> bool:
@@ -1095,8 +1124,8 @@ def _clinical_variants(min_stars=1, gene=None, acmg_only=False, include_sensitiv
         try:
             gn.execute("ATTACH DATABASE ? AS c", (f"file:{cat_path}?mode=ro",))
             try:
-                found, nocall = _matches(gn)
-                gencc, nocall_syms = _enrich(gn, found, nocall)
+                found, events = _matches(gn)
+                gencc, event_syms = _enrich(gn, found, events)
                 gene_in_catalog = True
                 if gene_key and not sensitive_gene_query:
                     gene_in_catalog = gn.execute(
@@ -1172,7 +1201,20 @@ def _clinical_variants(min_stars=1, gene=None, acmg_only=False, include_sensitiv
     elif gate_closed and filtered:
         notes.append(FILTERED_SENSITIVE_NOTE.format(
             call=held_back_call(args, {"include_sensitive": True})))
-    if total == 0 and not sensitive_gene_query:
+    # Even a quality note or an empty result must respect the sensitive gate.
+    # The existing no-call count covers the whole genome before query filters.
+    counts = Counter()
+    for loc, (kind, stars, _) in events.items():
+        syms = event_syms[loc]
+        if gate_closed and _is_sensitive(syms):
+            continue
+        if kind != "no_call":
+            if stars < min_stars or (gene_key and gene_key not in {s.upper() for s in syms}):
+                continue
+            if acmg_only and not syms.intersection(acmg.genes):
+                continue
+        counts[kind] += 1
+    if total == 0 and not sensitive_gene_query and not counts["conflicting"]:
         if held.below_min_stars or held.sensitive_genes:
             notes.append(f"all {held.below_min_stars + held.sensitive_genes} matching "
                          "finding(s) are held back by the current settings (see "
@@ -1188,13 +1230,17 @@ def _clinical_variants(min_stars=1, gene=None, acmg_only=False, include_sensitiv
                      "stars were not shown; see held_back.below_min_stars_call")
     if held.sensitive_genes:
         notes.append(SENSITIVE_NOTE.format(n=held.sensitive_genes))
-    # No-call sites in sensitive genes are left out of the count while the gate is
-    # closed, so the count never depends on them.
-    n_nocall = sum(1 for syms in nocall_syms.values()
-                   if not (gate_closed and _is_sensitive(syms)))
-    if n_nocall:
+    if n_nocall := counts["no_call"]:
         notes.append(f"{n_nocall} catalog sites had a no-call genotype and were not "
                      "assessed")
+    if unresolved := counts["conflicting"]:
+        notes.append(f"Conflicting calls at {unresolved} catalog site(s) had no clear "
+                     "quality winner. Their genotypes are undetermined. These sites were "
+                     "excluded from findings and cannot be treated as negative results.")
+    if resolved := counts["resolved"]:
+        notes.append(f"Conflicting calls at {resolved} catalog site(s) were resolved using "
+                     "the one call that passed filters and had the best support from genotype "
+                     "quality and read depth. A reference genotype produces no finding.")
     if not wgs:
         notes.append(NON_WGS_NOTE)
     if gencc_empty:

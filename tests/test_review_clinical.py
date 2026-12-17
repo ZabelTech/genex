@@ -101,6 +101,125 @@ class ClinicalRegressionTests(unittest.TestCase):
                 self.assertEqual(found["chrX"].interpretation, "x_linked_hemizygous")
                 self.assertEqual(found["chrM"].interpretation, "mitochondrial_variant")
 
+    def test_clinical_conflicts_resolve_only_with_a_clear_winner(self):
+        from tests.test_clinical_variants import build_world, call, g, rec
+
+        # Two ClinVar IDs for one allele must not create extra votes or notes.
+        catalog = [rec(6, 26093141, vid, "G", "A", gene="HFE:3077") for vid in (1, 2)]
+        for i, (other, dp, gq, expected) in enumerate([
+                ("0/1", 20, 50, "1/1"), ("0/0", 40, 60, "0/0"),
+                ("0/1", 30, 50, None), ("0/0", 30, 50, None),
+                ("0/1", 40, 40, None), ("0/1", None, 10, None)]):
+            rows = [("6", 26093141, None, "G", "A", "1/1", 30, 50),
+                    ("chr6", 26093141, None, "G", "A", other, dp, gq)]
+            for j, order in enumerate((rows, rows[::-1])):
+                with self.subTest(case=i, order=j):
+                    paths = build_world(self.root, order, catalog, [g("HFE")], name=f"dup{i}_{j}")
+                    out = call(paths)
+                    notes = " ".join(out.notes)
+                    self.assertIn("Conflicting calls at 1 catalog site", notes)
+                    self.assertEqual(out.total_matches, int(expected == "1/1"))
+                    if expected is None:
+                        self.assertIn("undetermined", notes)
+                        self.assertNotIn("no matching P/LP", notes)
+                    else:
+                        self.assertIn("genotype quality and read depth", notes)
+                        if expected == "1/1":
+                            self.assertEqual(out.findings[0].gt, expected)
+                            self.assertTrue(out.findings[0].acmg_reportable)
+                            self.assertEqual(out.findings[0].clinvar.also_variation_ids, [2])
+
+    def test_clinical_unresolved_calls_cannot_be_partners_or_leak_hidden_genes(self):
+        from tests.test_clinical_variants import build_world, call, g, rec
+
+        records = [rec(1, pos, pos, "G", "A", gene="MUTYH:1") for pos in (500, 510)]
+        records += [rec(17, pos, pos, "G", "A", gene="BRCA1:672") for pos in (600, 610)]
+        rows = [("chr1", 500, None, "G", "A", "0/1"),
+                ("chr1", 510, None, "G", "A", "0/1"),
+                ("chr1", 510, None, "G", "A", "1/1"),
+                ("chr17", 600, None, "G", "A", "0/1"),
+                ("chr17", 600, None, "G", "A", "0/0"),
+                ("chr17", 610, None, "G", "A", "0/1"),
+                ("chr17", 610, None, "G", "A", "0/0", 20, 40)]
+        paths = build_world(self.root, rows, records, [g("MUTYH"), g("BRCA1")])
+        out = call(paths, include_sensitive=False)
+        self.assertEqual(out.total_matches, 1)
+        self.assertFalse(out.findings[0].same_gene_partners)
+        self.assertFalse(out.findings[0].acmg_reportable)
+        self.assertIn("Conflicting calls at 1 catalog site", " ".join(out.notes))
+        self.assertNotIn("genotype quality and read depth", " ".join(out.notes))
+        self.assertNotIn("Conflicting calls", " ".join(
+            call(paths, gene="BRCA1", include_sensitive=False).notes))
+        visible = " ".join(call(paths, gene="BRCA1").notes)
+        self.assertIn("undetermined", visible)
+        self.assertIn("genotype quality and read depth", visible)
+
+    def test_pgx_conflicting_calls_require_one_pass_row_dominating_every_observation(self):
+        gene, site = "CYP2C19", "rs4244285"
+        def row(gt, **kwargs):
+            return self.data.row(gene, site, gt, **kwargs)
+
+        for other in (row("0/0"), row("1/1", dp=31, gq=49), row("1/1", gq=None),
+                      row("1/1", dp=60, filt="LowQual"), row("1/1", dp=2, filt="."),
+                      row("1/1", dp="bad")):
+            for order in ([row("0/1"), other], [other, row("0/1")]):
+                with self.subTest(rows=order):
+                    result = self.fixture.gene(order)
+                    self.assertEqual(self.fixture.site_of(result, site).call, "conflicting")
+                    self.assertIsNone(result.phenotype)
+                    self.assertEqual(result.drugs, [])
+                    self.assertIn("undetermined", " ".join(result.caveats))
+        # A weak third copy, even of the winning genotype, cannot supply missing evidence.
+        result = self.fixture.gene([row("1/1"), row("0/0", dp=20), row("1/1", dp=None)])
+        self.assertEqual(self.fixture.site_of(result, site).call, "conflicting")
+
+    def test_pgx_winner_can_be_reference_or_variant_but_never_inflates_confidence(self):
+        gene, site = "CYP2C19", "rs4244285"
+        for gt, genotype, loser in (("0/1", "G/A", {"dp": 20}),
+                                    ("1/1", "A/A", {"filt": "LowQual"}),
+                                    ("0/0", "G/G", {"gq": 40})):
+            winner = self.data.row(gene, site, gt)
+            other = self.data.row(gene, site, "1/1" if gt != "1/1" else "0/1", **loser)
+            for order in ([winner, other], [other, winner]):
+                with self.subTest(rows=order):
+                    result = self.fixture.gene(order)
+                    self.assertEqual(self.fixture.site_of(result, site).genotype, genotype)
+                    self.assertEqual(result.confidence, "moderate")
+                    self.assertIn("genotype quality and read depth", " ".join(result.caveats))
+
+    def test_quality_override_applies_only_to_contradictory_genotypes(self):
+        """D21 still withholds duplicated ALT copies, even if a caller reports more reads."""
+        site = "rs4244285"
+        rows = [self.data.row("CYP2C19", site, gt, dp=dp)
+                for gt, dp in (("0/1", 30), ("1|0", 40))]
+        for records in (rows, rows[::-1]):
+            result = self.fixture.gene(records)
+            self.assertEqual(self.fixture.site_of(result, site).call, "conflicting")
+            self.assertIsNone(result.phenotype)
+
+    def test_pgx_bad_quality_does_not_make_reference_confidence_order_dependent(self):
+        """A damaged count must not suppress all results or provide strong support."""
+        gene, site = "ABCG2", "rs2231142"
+        for field in ("dp", "gq"):
+            bad = self.data.row(gene, site, "0/0", **{field: "bad"})
+            weak = self.data.row(gene, site, "0/0", dp=3)
+            for rows in ([bad], [bad, weak], [weak, bad]):
+                with self.subTest(field=field, rows=rows):
+                    result = self.fixture.gene(rows, gene=gene)
+                    self.assertEqual(result.site.call, "measured")
+                    self.assertEqual(result.site.quality, "low_confidence")
+                    self.assertEqual(result.confidence, "moderate")
+
+    def test_pgx_selected_placeholder_precedes_a_missing_genotype_in_either_order(self):
+        """A missing row must not hide another row's unrecognised allele."""
+        gene, site = "ABCG2", "rs2231142"
+        symbolic = self.data.row(gene, site, "0/1", alt="<NON_REF>")
+        missing = self.data.row(gene, site, "./.")
+        for rows in ([symbolic, missing], [missing, symbolic]):
+            result = self.fixture.gene(rows, gene=gene)
+            self.assertEqual(result.site.call, "unexpected_allele")
+            self.assertIsNone(result.phenotype)
+
     def test_sparse_genome_note_respects_direct_measurements(self):
         """A targeted panel can fully cover a single-variant gene."""
         gene = "ABCG2"

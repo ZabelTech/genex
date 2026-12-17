@@ -26,6 +26,7 @@ from pydantic import BaseModel
 
 from . import config
 from .app import mcp
+from .call_quality import clear_winner
 from .errors import GenoscopeError, NotFound
 from .schemas import Capped, ErrorOut
 from .tools import (_PLACEHOLDER_ALTS, _callable_status, _gt_alleles, _has_columns,
@@ -430,6 +431,7 @@ class SiteCall:
     call: str = "not_covered"
     quality: str | None = None
     has_row: bool = False
+    quality_selected: bool = False
 
     @property
     def undetermined(self) -> bool:
@@ -533,11 +535,17 @@ def resolve_site(ctx: _Ctx, site: dict) -> SiteCall:
     matching = [k for k in kinds if k[3] == "match"]
     ref37 = site["ref37"]
     if matching:
-        copies, low, from_row = Counter(), False, {}
-        for row_no, (r, R, A, _kind, alt) in enumerate(matching):
+        # Compare dosage only within the same normalized ALT. A 0/0 row
+        # for another split ALT says nothing about this allele's dosage.
+        by_alt, missing = {}, False
+        for r, R, A, _kind, alt in matching:
             got = _gt_alleles(r["gt"], R, A)
             if got is None or len(got) != 2:
-                return SiteCall(site, call="no_call", has_row=True)
+                # Diagnose a selected unknown allele before reporting missing calls,
+                # independent of the order in which the VCF records were loaded.
+                missing = True
+                continue
+            dosage = 0
             for x in got:
                 x = x.upper()
                 if x in _PLACEHOLDER_ALTS:
@@ -546,19 +554,34 @@ def resolve_site(ctx: _Ctx, site: dict) -> SiteCall:
                 if mapped is None:
                     return SiteCall(site, call="unexpected_allele", has_row=True)
                 if mapped != ref37:
-                    # D21: two rows describing the same site allele are duplicate evidence,
-                    # not two copies of it; summing them would invent a homozygote.
-                    if from_row.setdefault(mapped, row_no) != row_no:
-                        return SiteCall(site, call="conflicting", has_row=True)
-                    copies[mapped] += 1
-            low = low or _low_confidence(r["dp"], r["gq"], r["filter"])
+                    dosage += 1
+            by_alt.setdefault(alt, []).append((r, dosage))
+        if missing:
+            return SiteCall(site, call="no_call", has_row=True)
+        copies, selected = Counter(), False
+        for alt, observations in by_alt.items():
+            if len(observations) > 1 and any(n for _, n in observations):
+                # Only a disagreement about dosage invokes the quality rule.
+                # Duplicated copies of the same ALT call remain a conflict (D21).
+                if len({n for _, n in observations}) == 1:
+                    return SiteCall(site, call="conflicting", has_row=True)
+                winner = clear_winner([r for r, _ in observations])
+                if winner is None:
+                    return SiteCall(site, call="conflicting", has_row=True)
+                copies[alt] = observations[winner][1]
+                selected = True
+            else:
+                copies[alt] = observations[0][1]
         n = sum(copies.values())
         if n > 2:
             return SiteCall(site, call="conflicting", has_row=True)
         alts = [a for a in site["alts37"] for _ in range(copies[a])]
         gt = tuple([ref37] * (2 - n) + alts)
+        # A weak observation still limits confidence, even if it lost on quality.
+        low = any(_low_confidence(r["dp"], r["gq"], r["filter"]) for r, *_ in matching)
         q = "low_confidence" if (low or site.get("repeat")) else "ok"
-        return SiteCall(site, genotype=gt, call="measured", quality=q, has_row=True)
+        return SiteCall(site, genotype=gt, call="measured", quality=q, has_row=True,
+                        quality_selected=selected)
     c, p = site["chrom"], site["pos37"]
     if ctx.track:                                     # the coverage track decides
         st = _callable_status(ctx.conn, [(c, p), (f"chr{c}", p)])
@@ -1286,7 +1309,8 @@ def _supports_high_confidence(calls) -> bool:
     """Require direct evidence (D20). A reference row also needs adequate quality:
     it can rule out alleles or even define one at an inverted site."""
     measured = [c for c in calls if c.has_row and c.call == "measured"]
-    return bool(measured) and all(c.quality == "ok" for c in measured)
+    return (bool(measured) and all(c.quality == "ok" and not c.quality_selected for c in measured)
+            and not any(c.call == "conflicting" for c in calls))
 
 
 def _diplotype_confidence(calls, cands, phenotype) -> str:
@@ -1545,6 +1569,13 @@ def call_gene(ctx: _Ctx, gd: GeneData, full: bool) -> PgxGene:
         out = call_dpyd(gd, calls, ctx.bundle, full)
     else:
         out = call_diplotype_gene(gd, calls, ctx.bundle, full)
+    if any(c.call == "conflicting" for c in calls):
+        out.caveats.append("Overlapping calls could not be combined reliably. The genotype "
+                           "at each conflicting site is undetermined.")
+    if any(c.quality_selected for c in calls):
+        out.caveats.append("For repeated calls of the same allele, one call passed the "
+                           "filters and had the best support from genotype quality and "
+                           "read depth. Only that call was used. Confidence is at most moderate.")
     if ctx.track and out.sites_assumed:
         out.caveats.append("The assumed sites have estimated coverage from nearby depths. "
                            "That estimate cannot confirm their genotypes.")

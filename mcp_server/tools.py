@@ -15,6 +15,7 @@ import math
 import os
 import re
 import sqlite3
+import string
 import time
 from contextlib import closing
 from dataclasses import dataclass, field
@@ -608,16 +609,17 @@ async def query_findings(rsid: str | None = None, gene: str | None = None,
     rsid/gene/chrom); and, with `keyword`, "pmid" (a matching paper a carried
     variant cites: id=PMID, `variant_id`, `evidence_tier` 1-4, `evidence_label`).
     `content` is plain text, `total_matches` the full count; results carry `next`.
-    Parameters, default none unless said: `rsid` (digits, optional 'rs' prefix; a bare rsID query is
-    by-id, exempt from the cap); `gene` (dbSNP symbol); `chrom`; `genoset` ('gs123', that
-    rule alone, by-id); `min_magnitude`/`max_magnitude`; `repute` ('Good' or 'Bad');
+    Parameters default to none unless noted. `rsid` (digits, optional 'rs' prefix, uncapped alone);
+    `gene` (dbSNP symbol); `chrom`; `genoset` ('gs123', that rule alone, by-id);
+    `min_magnitude`/`max_magnitude`; `repute` ('Good' or 'Bad', case-insensitive);
     `keyword`, a string or a list (items OR'd, words within an item AND'd), which
     snpedia and genoset findings must match too; `population` EUR/EAS/AFR/SAS/AMR from
     `infer_ancestry`, adding `population_geno_freq`, a `rarity_phrase` to quote as given
     and `frequency_flag`; `limit` 25, clamped 1-100, + `offset` 0 (`more_results` gives the next call);
     `order_by`
     'magnitude_desc' (default), 'magnitude_asc', 'gene', 'chrom_pos'; `clump` false
-    (true keeps one lead per clump); `include_retracted` true, flagged `retracted`;
+    (uses the population's LD map, default EUR, or warns and leaves sites ungrouped);
+    `include_retracted` true, flagged `retracted`;
     false drops them, counted.
     Keyword terms are MeSH (`genome://mesh`); retry a lay term with the clinical name.
     Limits, clumping included, are in the server instructions.
@@ -627,6 +629,8 @@ async def query_findings(rsid: str | None = None, gene: str | None = None,
     fields, neither rejected."""
     if order_by not in _ORDER:
         raise GenoscopeError(f"invalid order_by; choose one of {list(_ORDER)}")
+    if repute and repute.lower() in ("good", "bad"):
+        repute = repute.capitalize()  # SNPedia's genotype lookup is case-sensitive
     if rsid is not None:
         rsid = _public_rsid(rsid)
     gs = None
@@ -672,57 +676,73 @@ async def infer_ancestry() -> AncestryOut | ErrorOut:
     return await asyncio.to_thread(_infer_ancestry_hooked)
 
 
-_CLUMP_WINDOW = 500_000  # bp; fallback grouping span when no LD block covers a site
+def _ld_population(population):
+    return (population or "EUR").strip().upper()
 
 
-def _load_ld_blocks(sn, population="EUR"):
-    """chrom -> [(start, end, block_id)] from the optional `ld_blocks` table
-    (mcp.spec.md §7.2), 1-based inclusive. Prefers the given population; falls
-    back to all rows if that population is absent. {} if the table isn't built."""
+def _load_ld_blocks(sn, population=None):
+    """Return one population's blocks, {} if missing or None for conflicting maps."""
     if not _has_table(sn, "ld_blocks"):
         return {}
-    rows = sn.execute("SELECT chrom,start,end,block_id FROM ld_blocks "
-                      "WHERE population=?", (population,)).fetchall()
-    if not rows:
-        rows = sn.execute("SELECT chrom,start,end,block_id FROM ld_blocks").fetchall()
+    rows = sn.execute("SELECT chrom,start,end,block_id,population FROM ld_blocks "
+                      "WHERE trim(population, ?)=? COLLATE NOCASE",
+                      (string.whitespace, _ld_population(population)))
     blocks = {}
+    labels = set()
     for r in rows:
+        # Legacy imports could keep both EUR and eur. There is no timestamp
+        # to identify the current map, so never merge the two sets of blocks.
+        labels.add(r["population"])
+        if len(labels) > 1:
+            return None
         blocks.setdefault(chrom_key(r["chrom"]), []).append(
             (r["start"], r["end"], r["block_id"]))
     return blocks
 
 
 def _clump_key(f, blocks):
-    """Group key for a finding: its LD block if one covers it, else its gene, else a
-    coarse positional window (clearly weaker than LD — flagged in the note)."""
+    """An uncovered marker has no known LD block, even if another shares its gene."""
     chrom = chrom_key(f.chrom)
     for s, e, bid in blocks.get(chrom, []):
         if f.pos is not None and s <= f.pos <= e:
             return ("block", chrom, bid)  # block IDs can restart on each chromosome
-    if f.gene:
-        return ("gene", f.gene)
-    return ("win", chrom, (f.pos or 0) // _CLUMP_WINDOW)
+    return None
 
 
-def _assign_clumps(findings, blocks):
-    """Stamp clump_id (a stable small int per group) + clump_size on each finding."""
+def _assign_clumps(findings, blocks, population):
+    """Stamp only mapped findings, returning a warning for sites left ungrouped."""
     from collections import Counter
+    if not findings:
+        return None
+    if blocks is None:
+        return (f"Conflicting {_ld_population(population)} LD maps. SNPedia genotype "
+                "findings are ungrouped until this population is reimported.")
     keys = [_clump_key(f, blocks) for f in findings]
     sizes, ids = Counter(keys), {}
     for f, k in zip(findings, keys):
+        if k is None:
+            continue
         f.clump_id = ids.setdefault(k, len(ids))
         f.clump_size = sizes[k]
+    if None in sizes:
+        pop = _ld_population(population)
+        if not blocks:
+            return f"No {pop} LD map is available. SNPedia genotype findings are ungrouped."
+        return f"Genotype findings outside the {pop} LD map are ungrouped."
+    return None
 
 
 def _collapse_clumps(findings):
     """One lead per clump (highest magnitude); the lead lists its suppressed
     members + a note. Findings must already carry clump_id (via _assign_clumps)."""
-    groups = {}
+    groups, leads = {}, []
     for f in findings:
-        groups.setdefault(f.clump_id, []).append(f)
-    leads = []
+        if f.clump_id is None:
+            leads.append(f)
+        else:
+            groups.setdefault(f.clump_id, []).append(f)
     for members in groups.values():
-        members.sort(key=lambda f: -(f.magnitude or 0.0))
+        members.sort(key=lambda f: (-(f.magnitude or 0.0), f.id))
         lead = members[0]
         if len(members) > 1:
             lead.clump_members = sorted(m.id for m in members[1:])
@@ -1297,7 +1317,8 @@ def _attach_population_freq(pairs, population):
             f.frequency_flag = "rare_in_population"
 
 
-def _carried_genotypes(rsid, gene, chrom, min_mag, max_mag, repute, *, ambiguous=None):
+def _carried_genotypes(rsid, gene, chrom, min_mag, max_mag, repute, *, ambiguous=None,
+                       population=None):
     """The SNPedia genotypes the genome carries under the gene/chrom/magnitude/repute/
     rsid filters (NOT keyword): returns (pairs, blocks, n_candidates) where `pairs` is
     [(Finding(type='snpedia'), genome_row), ...] (the genome row that matched, so callers
@@ -1334,7 +1355,7 @@ def _carried_genotypes(rsid, gene, chrom, min_mag, max_mag, repute, *, ambiguous
         if where:
             sql += " WHERE " + " AND ".join(where)
         cand = sn.execute(sql, params).fetchall()
-        blocks = _load_ld_blocks(sn)  # for LD clumping (mcp.spec.md §7.2)
+        blocks = _load_ld_blocks(sn, population)  # for LD clumping (mcp.spec.md §7.2)
         if not cand:
             return [], blocks, 0
 
@@ -1367,9 +1388,11 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
         pairs, blocks = [], {}
     else:
         pairs, blocks, n_candidates = _carried_genotypes(
-            rsid, gene, chrom, min_mag, max_mag, repute, ambiguous=ambiguous)
-        if not n_candidates:
-            return FindingsOut(total_matches=0, findings=[], clumped=clump)
+            rsid, gene, chrom, min_mag, max_mag, repute, ambiguous=ambiguous,
+            population=population)
+        # Whole-genome rules have their own magnitude, repute and summary.
+        if not n_candidates and (rsid or gene or chrom):
+            return FindingsOut(total_matches=0, findings=[])
     carried = []  # every type='snpedia' finding under the filters, with its call quality
     for f, row in pairs:
         keys = row.keys()
@@ -1407,8 +1430,9 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
         results = results + _genoset_findings(min_mag, max_mag, repute, keyword, genoset)
 
     snp = [f for f in results if f.type == "snpedia"]
-    _assign_clumps(snp, blocks)  # clumping is a SNPedia odds-ratio concept (pmid: n/a)
-    if clump:
+    warning = _assign_clumps(snp, blocks, population)
+    clumped = clump and (bool(genoset) or any(f.clump_id is not None for f in snp))
+    if clumped:
         results = _collapse_clumps(snp) + [f for f in results if f.type != "snpedia"]
 
     total = len(results)
@@ -1422,13 +1446,15 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
         # Keep the exact matched row through sorting, clumping and pagination.
         page = {id(f) for f in returned if f.type == "snpedia"}
         _attach_population_freq([(f, row) for f, row in pairs if id(f) in page], population)
-    out = FindingsOut(total_matches=total, findings=returned, clumped=clump,
+    out = FindingsOut(total_matches=total, findings=returned, clumped=clumped,
                       retracted_excluded=retracted_excluded,
                       next=_findings_next(returned, rsid, gene, chrom, keyword,
                                           population, genoset))
     if rsid and ambiguous:
         out.suggestion = ("No unambiguous diploid genotype could be resolved for this "
                           "site. Inspect its raw calls with query_variant.")
+    elif warning and (not blocks or population or clump):
+        out.suggestion = warning
     # A bare rsID query is an exact by-id fetch (the by-id retrieval Finding.by_id_hint
     # names): the caller asked for that one variant's findings in full, so it's the
     # uncapped escape hatch — never trimmed by the response-size cap, even when a
@@ -2744,7 +2770,7 @@ def _wikitext_to_text(wikitext) -> str | None:
 
 
 # ── variant statistics (spec 1.3, 1.4) ───────────────────────────────────────
-STATS_VERSION = 2       # bump whenever the set or meaning of the statistics changes
+STATS_VERSION = 3       # v2 counted missing population frequencies as very rare
 # Sex-check bands (D8). With two X chromosomes the het share among non-reference calls
 # on non-PAR X is expected near the autosomal share (ratio near 1); with one X every het
 # call is a diploid-calling artefact (paralogous / X-transposed regions), measured 0.28 on
@@ -3474,9 +3500,10 @@ def _direction(repute) -> str:
 
 
 def _low_confidence(dp, gq, filt) -> bool:
-    """Single low-confidence-call predicate (None dp/gq = unknown, not low)."""
-    return bool((filt not in (None, "PASS")) or (dp is not None and dp < _DP_MIN)
-                or (gq is not None and gq < _GQ_MIN))
+    """Missing counts are unknown. Malformed counts cannot establish quality."""
+    return (filt not in (None, "PASS")
+            or (dp is not None and (type(dp) is not int or dp < _DP_MIN))
+            or (gq is not None and (type(gq) is not int or gq < _GQ_MIN)))
 
 
 def _genotype_title(gene, rsid, genotype, summary) -> str:
@@ -3975,7 +4002,7 @@ def _cand_insight(c, lens, pop) -> Insight:
 def _discover_genotype_lenses(lens, min_evidence, pop, has_pf, limit, offset):
     repute = {"surprising": None, "good_news": "Good", "risks": "Bad"}[lens]
     pairs, blocks, _ = _carried_genotypes(
-        None, None, None, _DISCOVER_MIN_MAGNITUDE, None, repute)
+        None, None, None, _DISCOVER_MIN_MAGNITUDE, None, repute, population=pop)
     genosets = ([] if lens == "surprising" else
                 _genoset_findings(_DISCOVER_MIN_MAGNITUDE, None, repute, None))
     rar = (_discover_rarity(pairs, pop) if (pop and has_pf and pairs)
@@ -4016,11 +4043,15 @@ def _discover_genotype_lenses(lens, min_evidence, pop, has_pf, limit, offset):
     withheld_ids = [c.id for c in cands if id(c) not in kept_ids]
     # One lead per clump (the lens's best, not the highest magnitude); genosets unclumped.
     geno = [c for c in kept if c.kind == "genotype"]
-    _assign_clumps([c.finding for c in geno], blocks)
-    groups = {}
+    warning = _assign_clumps([c.finding for c in geno], blocks, pop)
+    if warning:
+        notes.append(warning)
+    groups, leads = {}, []
     for c in geno:
-        groups.setdefault(c.finding.clump_id, []).append(c)
-    leads = []
+        if c.finding.clump_id is None:
+            leads.append(c)
+        else:
+            groups.setdefault(c.finding.clump_id, []).append(c)
     for members in groups.values():
         lead = min(members, key=lambda c: _lens_key(lens, c))
         lead.clump_size = len(members)
@@ -5733,7 +5764,8 @@ async def discover(lens: str = "highlights", min_evidence: str = "D",
     surprising, good_news, risks, polygenic_extremes, fun (curated checkable traits
     such as lactose or earwax type; each has a self_check question). `min_evidence`
     (default 'D') keeps grade A-D at or above it. `population` (EUR/EAS/AFR/SAS/AMR) is
-    inferred when omitted. `limit` (8 for highlights, else 5; max 25) + `offset` 0 page;
+    inferred when omitted. Genotypes outside the population's LD map stay ungrouped
+    with a warning in `notes`. `limit` (8 for highlights, else 5; max 25) + `offset` 0 page;
     `more_results` gives the next call.
     Rules: `evidence.basis` starts claim-level: (grade is the claim's own),
     paper-type proxy: (a PROXY from cited paper types) or score-level:. Read extremes

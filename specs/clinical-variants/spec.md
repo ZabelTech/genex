@@ -360,10 +360,28 @@ clinical_variants(min_stars: int = 2, gene: str | None = None, acmg_only: bool =
      `zygosity = "heterozygous"` (one copy of the matched ALT) and caveat
      `multi_allelic_gt`. `1/1` semantics are unaffected.
    `gt` is returned as stored.
-4. **Multi-row sites and duplicate-location records.** Two genome rows matching two
-   catalog records at one site with different alt are two findings. The same catalog
-   record matched by two genome rows is one finding, taken from the first row (by `rowid`)
-   whose `gt` carries the ALT (index 1); a no-call row never shadows a callable one.
+4. **Multi-row sites and duplicate-location records.** Compare observations from a
+   single sample separately for each `(chrom,pos,ref,alt)`. Different split ALTs may
+   each produce a finding. Repeated ClinVar IDs do not add genome observations. A
+   no-call without a called ALT never shadows a callable genotype. Equivalent genotypes
+   (ignoring phasing and allele order) count once, retaining the weakest support.
+
+   If genotype calls disagree, including an explicit reference call versus an ALT,
+   use the same quality rule as pharmacogenomics. Every competing row must have known
+   `FILTER` and nonnegative integer genotype quality (`GQ`) and read depth (`DP`).
+   Exactly one row must have `FILTER=PASS` and simultaneously match both the highest
+   GQ and the highest DP across **all** competing rows. A failed filter can never win.
+   A tie between PASS rows, disagreement between the two metrics, or missing quality
+   data leaves the genotype undetermined. Row order never breaks a tie.
+
+   A winning ALT call follows the usual finding rules, including low-confidence
+   checks. A winning reference call produces no finding. An undetermined genotype
+   contributes neither a finding nor a same-gene partner. Report separate counts of
+   resolved and unresolved conflicts in `notes` after applying the sensitive-gene gate,
+   `gene`, `acmg_only` and `min_stars`. Explain which evidence resolved a conflict.
+   For an unresolved conflict, explain that the site remains undetermined and omit
+   the usual zero-findings message that could imply a negative result.
+
    **Duplicate-location catalog records** (same `(chrom,pos,ref,alt)` under several
    `variation_id`s, research §2.1) matched by one genome row are **merged into one
    finding**: the primary record is the one with most stars, then lowest `variation_id`

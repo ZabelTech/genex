@@ -104,8 +104,14 @@ Taken by the orchestrator on the research's judgement calls.
   generated; the numbers speak.
 - **D20. No measured site, no `high`.** A gene result that rests only on assumed
   reference sites (no determined site has a row in the genome) is at most `moderate`.
-- **D21. Duplicate evidence is a conflict.** When one site allele receives copies from
-  more than one genome row, the site is `conflicting` and the phenotype is withheld.
+- **D21. Never sum duplicate observations of a site allele.** Identical repeated
+  non-reference dosages remain `conflicting`. Combine different split ALTs separately.
+  When the dosages for the same normalized allele disagree, including zero versus
+  a nonzero dosage, apply the shared clinical rule. Require known filters and
+  nonnegative integer GQ and DP for every observation. Exactly one PASS row must
+  reach both maxima across all rows. Use its dosage and cap confidence at moderate.
+  Otherwise the site is `conflicting` and its genotype is undetermined. This
+  supersedes the cross-row summation in the site resolution section of the spec.
 - **D22. `classification` is explained wherever it is shown**: one fixed sentence says
   it is CPIC's strength of recommendation for that phenotype, which may be to use the
   standard dose, and that the recommendation is at the link. The drug list is never

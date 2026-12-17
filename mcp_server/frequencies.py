@@ -83,9 +83,9 @@ def _has_table(conn, name) -> bool:
 
 
 def band(af) -> str:
-    """Rarity band of an allele frequency; None (a missing value) is very_rare."""
-    if af is None:
-        return "very_rare"
+    """Only an observed rate can establish rarity. A measured zero is valid."""
+    if not valid_rate(af):
+        return "no_reference"
     if af >= COMMON_MIN:
         return "common"
     if af >= LOW_FREQ_MIN:
@@ -186,7 +186,7 @@ def lookup_frequency(conn, chrom, pos, ref, alt, state: FreqState | None = None)
 
 
 def _band_case(col) -> str:
-    return (f"CASE WHEN {col} NOT BETWEEN 0 AND 1 THEN NULL "
+    return (f"CASE WHEN {col} IS NULL OR {col} NOT BETWEEN 0 AND 1 THEN NULL "
             f"WHEN {col}>={COMMON_MIN} THEN 0 WHEN {col}>={LOW_FREQ_MIN} THEN 1 "
             f"WHEN {col}>={RARE_MIN} THEN 2 ELSE 3 END")
 
@@ -224,11 +224,11 @@ def band_counts(conn, state: FreqState | None = None) -> dict | None:
         n = r[-1]
         for i, v in enumerate(views):
             c = out[v][grp]
-            if r[2] == 2 or r[4 + i] is None:
-                c["no_reference"] += n
-            elif r[2]:
+            if r[2] == 1:  # no global record, so first distinguish absence from no coverage
                 covered = _chrom_key(r[0]) in state.contigs and not r[10]
                 c["not_seen" if covered else "no_reference"] += n
+            elif r[2] == 2 or r[4 + i] is None:
+                c["no_reference"] += n
             else:
                 c[BANDS[r[4 + i]]] += n
                 if i == 0 and r[3]:

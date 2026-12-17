@@ -183,7 +183,7 @@ class HelperTests(Base):
         self.assertEqual([b(0.05), b(0.0499), b(0.01), b(0.0099), b(0.001), b(0.0009),
                           b(0), b(None)],
                          ["common", "low_frequency", "low_frequency", "rare", "rare",
-                          "very_rare", "very_rare", "very_rare"])
+                          "very_rare", "very_rare", "no_reference"])
 
     def test_not_built_without_table_and_not_in_genome_is_not_not_seen(self):
         """A caller asking about an allele the person lacks must never be told 'not seen
@@ -453,6 +453,11 @@ class BuildTests(Base):
             self.assertEqual((row["status"], row["af"]), ("seen", 0.3))
             self.assertEqual(row["populations"], {"EUR": 0.4})
             json.dumps(row, allow_nan=False)
+            bands = frequencies.band_counts(self.conn())
+            for pop in ("AFR", "AMR", "EAS", "SAS"):
+                self.assertEqual(bands[pop]["snv"]["very_rare"], 0)
+                self.assertEqual(bands[pop]["snv"]["no_reference"],
+                                 bands["overall"]["snv"]["no_reference"] + 1)
 
     def test_rebuilds_in_same_second_invalidate_stored_counts(self):
         """The summary is keyed by build time. Two distinct imports must not share it."""
@@ -930,11 +935,41 @@ class GenomeSummaryTests(ToolBase):
             out, _ = self.summary()
         self.assertIsNone(out.frequency)
 
+    def test_missing_population_rate_preserves_global_frequency_and_invalidates_v2(self):
+        """A missing EUR rate and a measured zero in AFR are different evidence.
+        A stale v2 summary must be rejected even when counts and build date match."""
+        write_sites(self.sites, [rec("chr1", 100, "A", "G", 1500, 0.3, pops=(0,))])
+        self.built()
+        row = self.look("1", 100, "A", "G")
+        self.assertEqual((row["status"], row["band"], row["populations"]),
+                         ("seen", "common", {"AFR": 0}))
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(build_genome_summary.main(["--genome", self.genome]), 0)
+        out, _ = self.summary("EUR")
+        self.assertNotIn(tools._LIVE_NOTE, out.notes)
+        overall = out.frequency.overall.snv
+        eur = out.frequency.population.bands.snv
+        self.assertEqual((overall.common, eur.common, eur.very_rare), (1, 0, 0))
+        self.assertEqual(eur.no_reference, overall.no_reference + 1)
+        self.assertEqual(eur.not_seen, overall.not_seen)
+        other, _ = self.summary("AFR")
+        afr = other.frequency.population.bands.snv
+        self.assertEqual((afr.very_rare, afr.no_reference), (1, overall.no_reference))
+
+        old = json.loads(meta(self.genome)["genome_summary_stats"])
+        old["stats_version"] = 2
+        old["frequency"]["EUR"]["snv"].update(very_rare=1, no_reference=overall.no_reference)
+        with closing(sqlite3.connect(self.genome)) as c, c:
+            c.execute("UPDATE meta SET value=? WHERE key='genome_summary_stats'", (json.dumps(old),))
+        recomputed, _ = self.summary("EUR")
+        self.assertIn(tools._LIVE_NOTE, recomputed.notes)
+        self.assertEqual(recomputed.frequency.population.bands.snv, eur)
+
     def test_staleness_and_stored_path(self):
         """Stats stored before the frequencies were built (or at the old version) must
         be recomputed live, and a rebuild of the frequencies alone invalidates them
         until build_genome_summary runs again."""
-        self.assertEqual(tools.STATS_VERSION, 2)
+        self.assertEqual(tools.STATS_VERSION, 3)
         live = tools._LIVE_NOTE
         with redirect_stdout(io.StringIO()):
             build_genome_summary.main(["--genome", self.genome])   # stored, no frequencies

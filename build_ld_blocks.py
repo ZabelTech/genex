@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import os
 import sqlite3
+import string
 import sys
 
 
@@ -47,6 +48,9 @@ def parse_line(line: str, ordinal: int):
 
 
 def build(bed_path: str, db_path: str, population: str = "EUR") -> int:
+    population = population.strip().upper()
+    if not population:
+        raise ValueError("LD map population cannot be empty")
     conn = sqlite3.connect(db_path, timeout=120)
     try:
         conn.execute("CREATE TABLE IF NOT EXISTS ld_blocks "
@@ -54,7 +58,10 @@ def build(bed_path: str, db_path: str, population: str = "EUR") -> int:
                      "population TEXT, PRIMARY KEY(chrom, start, population))")
         conn.execute("CREATE INDEX IF NOT EXISTS ix_ld "
                      "ON ld_blocks(chrom, start, end)")
-        conn.execute("DELETE FROM ld_blocks WHERE population=?", (population,))
+        # Older builds kept the supplied spelling, so replace every alias of
+        # this population in the same transaction as the new map.
+        conn.execute("DELETE FROM ld_blocks WHERE trim(population, ?)=? COLLATE NOCASE",
+                     (string.whitespace, population))
         n, ordinal, batch = 0, 0, []
         with open(bed_path) as fh:
             for line in fh:

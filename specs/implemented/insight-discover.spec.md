@@ -51,7 +51,7 @@ to `query_findings`; new prompts or resources.
   `_infer_ancestry` returns `AncestryOut.superpopulation` (None below 20 markers; NotFound
   when `pop_freq` is absent).
 - LD clumping: `_assign_clumps(findings, blocks)` stamps `clump_id`/`clump_size` using
-  `_load_ld_blocks` (optional `ld_blocks` table; falls back to gene, then a 500 kb window).
+  `_load_ld_blocks` (optional population-specific `ld_blocks` table).
   `_collapse_clumps` picks the lead by **magnitude**, which is wrong for lenses that rank
   by something else, so `discover` reuses `_assign_clumps` only.
 - Evidence: `_findings_pmids(sn, rsids)` maps rsid -> PMIDs cited by the SNPedia page;
@@ -439,13 +439,10 @@ genome join. `_query_findings` calls it and uses `[f for f, _ in pairs]`. The ge
 list gains `dp,gq` (guarded by `_has_columns`). Two behaviours the extraction must preserve,
 checkable beyond "tests pass":
 
-1. **Early return.** `_query_findings` today returns `FindingsOut(total_matches=0,
-   findings=[], clumped=clump)` when the candidate set is empty, *before* genosets are
-   added (tools.py:1113). The helper returns `([], blocks, 0)` in that case and
-   `_query_findings` keeps the early return keyed on `n_candidates == 0` (not on empty
-   `pairs`: candidates that match no genome row still fall through to genoset/pmid
-   handling as today). A test with a filter matching no `genotype_attrs` row but a firing
-   genoset asserts the response is still empty.
+1. **Independent genoset filtering.** Whole-genome searches evaluate qualifying
+   genosets even when no single-site annotation passes the same magnitude or repute
+   filter. Only `rsid`, `gene` or `chrom` searches can return early on zero single-site
+   candidates, because these filters exclude multi-site rules.
 2. **`kw_snpedia`.** The keyword is not a helper parameter (candidates are deliberately
    filtered *without* it). `_query_findings` computes `kw_snpedia =
    _snpedia_keyword_rsids(sn, keyword) if _terms(keyword) else None` itself on its own
@@ -490,8 +487,11 @@ that rarity could not be computed; it does not fall back to magnitude order sile
 its constituent genotypes). v1 does not de-duplicate them; the genoset's `title` comes from
 its own SNPedia summary and is distinct from the genotype's. Noted as a known overlap.
 
-**Clumping.** After eligibility, run `_assign_clumps` over the genotype `Finding`s (reusing
-`_load_ld_blocks` via the helper), then keep **one lead per `clump_id`: the first by the
+**Clumping.** Select the caller's population or the inferred population. EUR is
+the default only when neither is available. If this LD map is missing, keep all
+eligible genotypes and warn in `notes`. A site outside the map remains ungrouped.
+After eligibility, run `_assign_clumps` over the genotype `Finding`s (reusing
+`_load_ld_blocks` via the helper), then keep **one lead per non-null `clump_id`: the first by the
 lens ordering above** (not `_collapse_clumps`, which leads by magnitude). The lead carries
 `clump_size` and, when > 1, caveat `correlated_with_{n-1}_other_findings` so the model does
 not present them as independent. Genosets and PRS are not clumped.
@@ -586,7 +586,7 @@ here because `instructions` may be dropped by clients. Required content:
 | caller `population` given but `pop_freq` absent (`_has_table`) | rarity null, population kept as `"caller"`, note naming the missing table (every lens); `surprising` returns 0 with that note, not the "frequency below 5%" text |
 | `pubmed.sqlite` / `evidence_tier` absent | grade null, `min_evidence` not applied, note |
 | `snpedia_references` / `snpedia_pages` absent | grade null (not D), `min_evidence` not applied, note naming the missing citation tables |
-| `ld_blocks` absent | `_assign_clumps` fallback (gene / 500 kb window), as `query_findings` |
+| LD map absent for selected population | Leave genotypes ungrouped and warn in `notes` |
 | genome lacks `dp`/`gq` | `call.dp`/`gq` null |
 | `prs.db` absent / not precomputed, lens `polygenic_extremes` | `ErrorOut` (fail loud) |
 | zero results (`total_matches == 0`) | empty `insights`, `withheld_below_evidence`, and a `notes` entry for the cause: evidence withholding (§4), no population for `surprising` (§7), PRS reference mismatch (§4), missing `pop_freq` (§3.2), or otherwise no lens-eligible candidates: `"no candidates for lens '{lens}': {reason}"` with reason `no carried genotype or genoset rated Good with magnitude >= 1` (`good_news`), same with `Bad` (`risks`), `no carried genotype with magnitude >= 1 and a population frequency below 5%` (`surprising`), `no trait in a tail` (`polygenic_extremes`) |
@@ -603,7 +603,7 @@ here because `instructions` may be dropped by clients. Required content:
   the `discover` tool; constants `_DP_MIN`, `_GQ_MIN`, `_DISCOVER_RARE_FREQ`, `_DISCOVER_MIN_MAGNITUDE`,
   `_DISCOVER_TAIL_PERCENT`, `_DISCOVER_LIMIT_MAX`; helpers also `_trait_key`.
 - `tests/test_discover.py` (new, self-contained fixtures; also holds the two
-  `_carried_genotypes` regression tests of §6, early-return with a firing genoset and the
+  `_carried_genotypes` regression tests of §6, independent filtering of a firing genoset and the
   `kw_snpedia` split; do **not** edit
   `tests/test_tools.py`, which has an unrelated pending merge).
 - After implementation: copy to `specs/implemented/insight-discover.spec.md`; add the tool
@@ -617,8 +617,8 @@ Tests are hermetic over fixture DBs and run the CI way:
 
 1. **Regression guard (why the refactor is safe):** the full existing `test_tools.py` /
    `test_prs.py` suites pass unmodified; `query_findings` output shape has no new fields;
-   a filter matching no `genotype_attrs` row still returns `total_matches=0` before
-   genosets are added; a `keyword` query returns the same snpedia/pmid split as before
+   a filter matching no `genotype_attrs` row still returns qualifying genosets
+   in a whole-genome search. A `keyword` query keeps the same snpedia/pmid split
    (`kw_snpedia` computed by the caller).
 2. `surprising` ranks by rarity: a rare, well-supported genotype beats a common
    high-magnitude one; a genotype absent from the pop table is not returned as rare; a

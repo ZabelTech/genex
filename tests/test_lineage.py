@@ -688,6 +688,30 @@ class MaternalTests(_Base):
         self.assertIn("no mitochondrial", sec.reason)
         self.assertIsNone(sec.profile)
 
+    def test_unweighted_mutation_alone_cannot_name_the_reference_lineage(self):
+        # A nonempty profile can carry exactly as much evidence as an empty one.
+        tree = _mt()
+        self.assertNotIn("1A", tree.weights)
+        out = L.maternal_from_rows([_mrow(1, "G", "A")], tree)
+        self.assertFalse(out.available)
+        self.assertIn("weighted", out.reason)
+        self.assertEqual(out.profile.used, 1)
+        self.assertEqual(out.path, [])
+        self.assertIsNone(out.haplogroup)
+        self.assertIsNone(out.runner_up)
+        self.assertIsNone(out.confidence)
+
+    def test_weighted_marker_must_support_the_winning_node(self):
+        # A weighted mutation outside the winning node cannot rescue a match
+        # that consists entirely of unweighted mutations.
+        tree = self._mini_tree([["H2a2a1", -1, []], ["U", 0, ["100G"]],
+                                ["V", 0, ["200T"]]], {"200T": 5.0, "300G": 4.0})
+        out = L.maternal_from_rows([_mrow(100, "A", "G"), _mrow(300, "A", "G")], tree)
+        self.assertFalse(out.available)
+        self.assertIsNone(out.haplogroup)
+        supported = L.maternal_from_rows([_mrow(200, "A", "T")], tree)
+        self.assertEqual(supported.haplogroup, "V")
+
     HAPLOGROUPS = ("H1", "U5a1", "L0a1", "B4", "A2", "J1c", "K1a", "T2b")
 
     def test_synthetic_profiles_classify_to_their_haplogroup(self):
@@ -1023,6 +1047,27 @@ class MaternalTests(_Base):
         tracked = self.tool().maternal
         self.assertEqual(tracked.confidence, "high")
         self.assertFalse([c for c in tracked.caveats if "capped at low" in c])
+
+    def test_whole_genome_signal_cannot_override_contradictory_chrM_coverage(self):
+        tree = _mt()
+        rows = _rows_from_tokens(_expected(tree, "H1"), tree.rcrs)
+        calls = [("chrM", r["pos"], r["ref"], r["alt"], r["gt"]) for r in rows]
+        # 10 is a weighted marker on a competing branch, absent from H1.
+        # 1 is unscored. Silence there has no bearing on the placement.
+        for track, confidence in [
+                ([("MT", 1, 16569, "no_coverage")], "low"),
+                ([("chrM", 10, 10, "low_coverage")], "low"),
+                ([("M", 10, 10, "filtered")], "low"),
+                ([("chrMT", 1, 1, "no_coverage")], "high"),
+                ([("chr1", 1, 16569, "no_coverage")], "high"),
+                ([("MT", 1, 16569, "callable")], "high")]:
+            with self.subTest(track=track):
+                self.genome(calls, autosomes=True, total_variants=2_000_000, callable=track)
+                out = self.tool().maternal
+                self.assertEqual((out.haplogroup, out.score), ("H1", 1.0))
+                self.assertEqual(out.confidence, confidence)
+                self.assertEqual(L.MT_UNVERIFIED_REFERENCE_CAVEAT in out.caveats,
+                                 confidence == "low")
 
     def test_section_reads_prefixed_and_unprefixed_contigs(self):
         """Why: production stores `chrM`; fixtures and other uploads use `MT` or `M`."""

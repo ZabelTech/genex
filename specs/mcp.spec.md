@@ -304,14 +304,23 @@ An explicit `GENOME_DB` still selects a database directly.
 block (e.g. the HLA region) are correlated — their odds ratios must **not** be
 multiplied. An **optional**, population-specific
 `ld_blocks(chrom, start, end, block_id, population)` table (1-based inclusive; e.g.
-the Berisa–Pickrell approximately-independent EUR blocks) lets `query_findings` stamp
-every finding with a `clump_id` + `clump_size` (falling back to gene, then a coarse
-positional window when no block covers a site). `clump=True` collapses each clump to
-its highest-magnitude lead, listing the suppressed `clump_members` + a "do not
-multiply odds ratios" `clump_note`. It deliberately **flags** correlation rather than
-computing a combined OR (invalid without effect sizes / independence — that's PRS,
-§17). `build_ld_blocks.py` ingests an LD-block BED into `data/snpedia.db`. LD is
-population-specific, so the block set is tagged by ancestry (default EUR).
+the Berisa–Pickrell approximately-independent EUR blocks) identifies groups by
+chromosome and block ID. `query_findings` uses the requested population or EUR
+by default. `discover` also uses an inferred population when available. Neither
+tool substitutes a different map for a requested or inferred population.
+LD imports replace all spellings of the selected population, storing it in
+uppercase. If an older installation has several spellings for one population
+(e.g. `EUR` and `eur`), its findings remain ungrouped with a warning until
+that population's BED is reimported. A single legacy spelling remains usable.
+
+Only mapped genotypes receive a `clump_id` and `clump_size`. An uncovered site
+keeps `clump_id=null` and `clump_size=1`, even when it shares a gene or a nearby
+position with another finding. With no matching map, genotype findings stay
+ungrouped, `clumped` is false and the tool warns in `suggestion` or `discover.notes`.
+An ungrouped finding has no demonstrated independence from other findings.
+With a matching map, `clump=True` collapses each block to its highest-magnitude
+lead, listing the suppressed `clump_members` and a correlation warning in
+`clump_note`. `build_ld_blocks.py` ingests an LD-block BED into `data/snpedia.db`.
 
 ### 7.3 External sources
 
@@ -513,7 +522,10 @@ Implementation notes:
     of the person's genotypes that **fires**. `id`=`gs<digits>`, `content`=the genoset
     page as plain text, `pmids`=the page's citations. Because it spans several variants it
     appears in a **whole-genome** query (no `rsid`/`gene`/`chrom`) — or on its own, named
-    by **`genoset`** (D47).
+    by **`genoset`** (D47). A whole-genome search evaluates the rule's own
+    magnitude, repute and summary even when no individual genotype
+    annotation passes the same filters. The public `repute` filter accepts
+    `Good` and `Bad` in any letter case for both genotype and genoset findings.
 
     **`genoset='gs123'`** is a **by-id fetch** of that one rule: the snpedia and pmid legs
     are skipped (they are about carried genotypes at a site, which this query is not
