@@ -16,6 +16,21 @@ failure it reproduces, the smallest useful fixture and the command to rerun it.
 
 ## 1. Make a green run trustworthy
 
+- [ ] Take the wall-clock limit out of the required suite first. The test
+  `test_a_cold_and_a_warm_call_on_a_full_size_panel_stay_under_two_seconds` in
+  [test_finer_ancestry.py](../../tests/test_finer_ancestry.py) passes in CI but
+  failed on a development machine in one full run and five of five solo reruns,
+  with cold calls of 2.0 to 2.6 seconds against a limit of 2.0. Move the timing
+  assertions to the nightly scale check in milestone 5. Keep the result
+  assertion and the deterministic scan-count test in the required suite.
+- [ ] Test the upload gate in this repository. `test_webapp_auth.py` left with
+  the shared auth package, so nothing here checks that the assembled app rejects
+  an anonymous upload. With authentication enabled, send `/upload` and `/mcp`
+  absent, invalid and expired credentials. Require rejection, and require that a
+  rejected upload creates neither a job nor files. Include a valid credential as
+  a positive control. Correct the stale references to the removed file in
+  [tests.yml](../../.github/workflows/tests.yml) and
+  [test_auth_wiring.py](../../tests/test_auth_wiring.py).
 - [ ] Keep both runners. The functions in [test_upload.py](../../tests/test_upload.py)
   are invisible to unittest discovery. Add one local and CI entry point that
   reports collected, passed, failed and skipped cases separately for each.
@@ -30,8 +45,9 @@ failure it reproduces, the smallest useful fixture and the command to rerun it.
   one cannot happen. Include child processes or flag them as unmeasured.
 
 **Acceptance.** Demonstrate that hiding `bcftools`, omitting the upload runner
-and skipping a required case each turn the check red. A clean checkout must pass
-without retries. Until the shared entry point lands, reproduce today's baseline
+and skipping a required case each turn the check red. Bypassing the upload gate
+must also turn it red. A clean checkout must pass without retries on CI and on a
+development machine. Until the shared entry point lands, reproduce today's baseline
 from the repository root with the CI dependencies installed.
 
 ```sh
@@ -41,20 +57,29 @@ GENOSCOPE_USAGE_LOG=off GENOSCOPE_REQUIRE_AUTH=0 python tests/test_upload.py
 
 ## 2. Prove the tests catch the mistakes we care about
 
-Extend the [existing regressions](../../tests/test_review_ingest.py). Keep a
-small versioned list of deliberate, one-line faults. Apply each separately in
-a disposable checkout, run its named test and restore the clean tree. Start
-with the first row as a complete example before adding the others.
+Seven one-line faults below cover the known risks. A trial on 17 December 2026
+applied faults for the first five rows separately in a disposable copy, and the
+existing tests caught every one. Keep those rows as a regression check and do
+not add more cases to them. The last two rows have not been tried.
 
-| Risk and existing tests | Cases to exercise | Deliberate fault the test must catch |
-|---|---|---|
-| Clinical and PGx conflicts, `test_review_clinical.py` | All six orders of three conflicting observations. Cover a unique PASS winner at both DP and GQ maxima, a tie, split maxima and missing quality. Check both tools. | Pick the first row on a tie. |
-| Split gVCF records, `test_review_ingest.py` | Normalize an actual multi-allelic indel. Change DP, GQ or FILTER individually on a reference observation and compare with the matching placeholder case. | Discard every reference observation. |
-| Frequencies, `test_allele_frequencies.py` | Contrast zero with a missing population rate. Count the latter as `no_reference` and preserve a valid global rate. | Substitute zero for missing data. |
-| LD grouping, `test_review_evidence.py` | Supply distinct maps for two populations, then remove the requested one. Expect ungrouped findings with a warning. | Silently use European LD blocks. |
-| Maternal lineage, `test_lineage.py` | Remove the last weighted marker, then separately contradict coverage with support still present. Expect no label in the first case and capped confidence in the second. | Allow an unweighted marker to name a lineage. |
-| Findings, `test_e2e_ingest.py` | Keep a qualifying genoset while filtering out every individual hit by magnitude. Repeat with a site-specific filter that excludes genosets. | Return early when the single-variant result is empty. |
-| Cached scoring, `test_review_prs.py` | Replace a same-size catalog, change coverage and supply an incompatible upload schema separately. Check freshness and the served result. | Serve a cached score before validating the upload. |
+- [ ] Try the two untested rows. Add a regression only if a fault survives.
+- [ ] Run a mutation testing tool over
+  [call_quality.py](../../mcp_server/call_quality.py), then the genotype
+  resolution in [clinical.py](../../mcp_server/clinical.py) and
+  [pgx.py](../../mcp_server/pgx.py), and the scoring functions in
+  [tools.py](../../mcp_server/tools.py). This finds faults nobody thought to
+  write a test for. For each survivor, add a minimal deterministic regression or
+  record why the change cannot alter a result.
+
+| Risk and existing tests | Behavior to protect | Deliberate fault the test must catch | Trial |
+|---|---|---|---|
+| Clinical and PGx conflicts, `test_review_clinical.py` | All six orders of three conflicting observations. Cover a unique PASS winner at both DP and GQ maxima, a tie, split maxima and missing quality. Check both tools. | Pick the first row on a tie. | Caught |
+| Split gVCF records, `test_review_ingest.py` | Normalize an actual multi-allelic indel. Change DP, GQ or FILTER individually on a reference observation and compare with the matching placeholder case. | Discard every reference observation. | Caught |
+| Frequencies, `test_allele_frequencies.py` | Contrast zero with a missing population rate. Count the latter as `no_reference` and preserve a valid global rate. | Substitute zero for missing data. | Caught |
+| LD grouping, `test_review_evidence.py` | Supply distinct maps for two populations, then remove the requested one. Expect ungrouped findings with a warning. | Silently use European LD blocks. | Caught |
+| Maternal lineage, `test_lineage.py` | Remove the last weighted marker, then separately contradict coverage with support still present. Expect no label in the first case and capped confidence in the second. | Allow an unweighted marker to name a lineage. | Caught |
+| Findings, `test_e2e_ingest.py` | Keep a qualifying genoset while filtering out every individual hit by magnitude. Repeat with a site-specific filter that excludes genosets. | Return early when the single-variant result is empty. | Not tried |
+| Cached scoring, `test_review_prs.py` | Replace a same-size catalog, change coverage and supply an incompatible upload schema separately. Check freshness and the served result. | Serve a cached score before validating the upload. | Not tried |
 
 For example, take three conflicting PASS calls with (DP, GQ) pairs (40, 30),
 (30, 50) and (20, 20). No row wins both measures. All orders must give an
@@ -62,10 +87,10 @@ undetermined call. Raising the first GQ to 50 must make the first observation
 win in every order. This positive control catches an implementation that
 always abstains.
 
-**Acceptance.** Every listed fault must fail a relevant result assertion.
-Import errors, timeouts and faults that no longer apply are failures of the
-experiment. Record the test ID and observed difference for each. Save any new
-counterexample as a minimal deterministic regression.
+**Acceptance.** Every listed fault must fail a relevant result assertion, and
+every mutation survivor in the named code must have a regression or a recorded
+reason. Import errors, timeouts and faults that no longer apply are failures of
+the experiment.
 
 ## 3. Check results against independent evidence
 
@@ -106,8 +131,7 @@ answers and tolerances explicitly before updating a baseline.
 - [ ] Start the real app on loopback with authentication enabled, ephemeral
   test keys and synthetic data. Use an MCP client with redirects disabled.
   Initialize, list tools and call `query_variant` at both `/mcp` and `/mcp/`.
-  Require identical typed results. Reject absent and expired credentials.
-  An anonymous upload must create neither a job nor files.
+  Require identical typed results. Milestone 1 covers rejected credentials.
 - [ ] Build the [image](../../Dockerfile) with the candidate SHA and a fresh
   disposable `/data` volume. Verify the non-root process and `/health` commit.
   Upload synthetic genome A, wait for publication with a bounded timeout,
@@ -126,11 +150,12 @@ Use bounded waits on observed state and capture sanitized failure diagnostics.
 
 ## 5. Keep the evidence repeatable and affordable
 
+This is a single-user tool, so two levels are enough.
+
 | When | Required evidence |
 |---|---|
-| Every push and PR | Both runners, small independent fixtures, deterministic permutations, coverage report and authenticated HTTP checks. |
-| Before deployment | Candidate image and restart checks plus the fault experiments. Run the larger reference and scale checks when their inputs or relevant code change. |
-| Nightly and on demand | Vary test order and hash seeds, repeat publication races, run the full reference comparisons and track runtime and memory. |
+| Every push and PR | Both runners, upload gate checks, small independent fixtures, deterministic permutations, coverage report and authenticated HTTP checks. |
+| Nightly and on demand | Candidate image and restart checks, the listed faults, mutation testing, varied test order and hash seeds, publication races, full reference comparisons, and the scale and timing checks. |
 
 For the scale check, freeze a generated whole-genome-sized workload and runner
 profile. Measure upload time, peak memory and query latency over the same
@@ -138,14 +163,12 @@ query set. Establish a baseline with five clean runs. Flag a median regression
 over 20% for review and fail on timeouts, memory exhaustion or result changes.
 The 20% threshold is an initial investigation trigger.
 
-Keep mandatory jobs inside [`tests`](../../.github/workflows/tests.yml) so
-[deployment](../../.github/workflows/deploy.yml) waits for them. Use a separate
-workflow name for scheduled runs. Reuse an expensive result only when its input,
-code and environment hashes match. Missing evidence must block the gate.
+Keep the push and PR checks inside [`tests`](../../.github/workflows/tests.yml)
+so [deployment](../../.github/workflows/deploy.yml) waits for them. Use a
+separate workflow name for nightly runs. Run that workflow on demand before
+merging a change to publication, genotype calling or scoring.
 
-**Acceptance.** Demonstrate ten consecutive clean runs of the fast suite and
-publication races with distinct recorded seeds, zero unexplained skips and no
-retries. Attach a sanitized report to the candidate with the SHA, fixture
-hashes, commands, results, fault detections and benchmark deltas. A reviewer
-must be able to reproduce a failure from that report. Reopen the affected
-milestone when a new defect escapes its checks.
+**Acceptance.** The push and PR checks pass with zero unexplained skips and no
+retries. The latest nightly run is green, and its log records the SHA, seeds and
+fixture checksums needed to reproduce a failure. Reopen the affected milestone
+when a new defect escapes its checks.
