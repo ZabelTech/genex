@@ -1,7 +1,6 @@
 """End-to-end ingest test: fake genome VCF -> the real pipeline -> MCP tools.
 
-Exercises the actual ingest code end-to-end with only the external (NCBI network)
-call mocked — NO pipeline stage is skipped:
+Exercises every ingest stage with NCBI responses served on loopback.
 
   1. a small UN-annotated VCF (ID='.') + a tiny fake reference and dbSNP cache;
   2. annotate_vcf.sh        -> rsID-annotated VCF (real; bcftools norm + annotate
@@ -9,7 +8,7 @@ call mocked — NO pipeline stage is skipped:
   3. webapp.parse_to_sqlite -> result.sqlite                (real; uses bcftools);
   4. rsid_to_pmid.main      -> pmids.tsv  (real; LOCAL rsid2pmid join, no network);
   5. pmid_metadata.main     -> pubmed.sqlite + articles_fts + mesh_fts
-                               (real; ncbi_eutils.request monkeypatched to canned XML);
+                               (real; ncbi_eutils.request fetches local XML);
   6. fake static snpedia.db + a full-text manifest (reference data, not per-upload);
   7. the MCP tools (query_variant / query_findings / search_literature) over the
      generated DBs — including MeSH-tag recall and the list-keyword OR.
@@ -31,7 +30,10 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs
 from pathlib import Path
 from unittest import mock
 
@@ -135,12 +137,21 @@ ARTICLES = {
 }
 
 
-def _fake_request(url, *, user_agent, min_interval, data=None, timeout=120):
-    """Stand-in for ncbi_eutils.request: return canned efetch XML for the requested
-    PMIDs (the only network call in the pipeline)."""
-    ids = (data or {}).get("id", "").split(",")
-    body = "".join(ARTICLES[p] for p in ids if p in ARTICLES)
-    return (f'<?xml version="1.0"?><PubmedArticleSet>{body}</PubmedArticleSet>').encode()
+class EFetch(BaseHTTPRequestHandler):
+    def do_POST(self):
+        params = parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode())
+        if (self.path != "/efetch.fcgi" or params.get("db") != ["pubmed"]
+                or params.get("retmode") != ["xml"] or "id" not in params):
+            self.send_error(400)
+            return
+        body = "".join(ARTICLES[p] for p in params["id"][0].split(",") if p in ARTICLES)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/xml")
+        self.end_headers()
+        self.wfile.write(f"<PubmedArticleSet>{body}</PubmedArticleSet>".encode())
+
+    def log_message(self, *args):
+        pass
 
 
 def _build_snpedia(path):
@@ -266,10 +277,18 @@ class E2EIngestTests(unittest.TestCase):
                                 "-o", str(cls.pmids_tsv)])
         assert rc == 0, f"rsid_to_pmid rc={rc}"
 
-        # (5) real pmid_metadata with the NCBI call mocked -> pubmed.sqlite (+fts+mesh_fts)
+        # (5) real pmid_metadata against a local NCBI fixture -> pubmed.sqlite (+fts+mesh_fts)
         cls.pubmed = cls.job / "pubmed.sqlite"
-        with mock.patch.object(pmid_metadata.ncbi, "request", _fake_request):
-            rc = pmid_metadata.main([str(cls.pmids_tsv), "-o", str(cls.pubmed)])
+        with ThreadingHTTPServer(("127.0.0.1", 0), EFetch) as server:
+            thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
+            thread.start()
+            try:
+                endpoint = f"http://127.0.0.1:{server.server_port}"
+                with mock.patch.object(pmid_metadata.ncbi, "EUTILS", endpoint):
+                    rc = pmid_metadata.main([str(cls.pmids_tsv), "-o", str(cls.pubmed)])
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
         assert rc == 0, f"pmid_metadata rc={rc}"
 
         # (6) full-text manifest (per-upload, normally written by pmc_fulltext.py)
