@@ -130,6 +130,17 @@ class ClinicalRegressionTests(unittest.TestCase):
                             self.assertTrue(out.findings[0].acmg_reportable)
                             self.assertEqual(out.findings[0].clinvar.also_variation_ids, [2])
 
+    def test_acmg_filter_applies_to_conflict_notes(self):
+        from tests.test_clinical_variants import build_world, call, g, rec
+
+        rows = [("1", 500, None, "A", "G", gt, 30, 50) for gt in ("0/1", "1/1")]
+        catalog = [rec(1, 500, 1, "A", "G", gene="OTHER:1")]
+        paths = build_world(self.root, rows, catalog, [g("OTHER")])
+        self.assertIn("Conflicting calls at 1 catalog site", " ".join(call(paths).notes))
+        filtered = call(paths, acmg_only=True)
+        self.assertEqual(filtered.total_matches, 0)
+        self.assertNotIn("Conflicting calls", " ".join(filtered.notes))
+
     def test_three_conflicting_calls_in_every_order(self):
         """Both callers must compare the winner against all three observations."""
         from tests.test_clinical_variants import build_world, call, g, rec

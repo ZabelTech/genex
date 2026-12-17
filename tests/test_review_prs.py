@@ -99,6 +99,17 @@ class PrsRegressionTests(unittest.TestCase):
             None, "PGS1", None, 0, "EUR", "coverage_desc", 1, 0
         ).factors[0]
 
+    def test_empty_reference_lattice_preserves_raw_score_without_a_rank(self):
+        self.build_catalog()
+        self.score_genome()
+        self.assertIsNotNone(self.factor().percentile)
+        with closing(sqlite3.connect(self.prs)) as db, db:
+            db.execute("UPDATE prs_distributions SET stats_json='[]'")
+        self.assertEqual(self.refresh(), 0)
+        factor = self.factor()
+        self.assertEqual(factor.raw_score, 2)
+        self.assertIsNone(factor.percentile)
+
     def test_r05_tied_maximum(self):
         """A score shared by 500 of 503 people cannot be an extreme outlier."""
         self.build_catalog(genotypes=["1|1"] * 500 + ["1|0"] * 3)

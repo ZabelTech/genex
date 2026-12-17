@@ -38,12 +38,16 @@ class EvidenceReview(unittest.TestCase):
     def test_incomplete_or_malformed_criteria_cannot_fire(self):
         for rule in ("rs101(A;G) and rs101(C;C)", "rs101(A;G),rs101(C;C)",
                      "not(rs101())", "not(rs101(A;))", "not(rs101(A;G;T))",
-                     "not(rs101(A/G))", "atleast(1rs101(G))"):
+                     "not(rs101(A/G))", "atleast(1rs101(G))", "and()", "not(rs101(G),rs101(A))"):
             with self.subTest(rule=rule):
                 rules = {"gs1": rule, "gs2": "not(gs1)"}
                 for gs in rules:
                     self.assertIsNone(tools._gs_fires(gs, {"rs101": ["A", "G"]},
                                                       {}, rules, {}, set()))
+
+    def test_genoset_only_page_needs_no_single_site_frequencies(self):
+        page = run(tools.query_findings(genoset="gs1", population="EUR"))
+        self.assertEqual([(f.id, f.type) for f in page.findings], [("gs1", "genoset")])
 
     def test_public_repute_case_matches_both_genotypes_and_genosets(self):
         for value, variant, rule in (("Good", "rs101", "gs1"), ("Bad", "rs102", "gs3")):
@@ -172,6 +176,18 @@ class EvidenceReview(unittest.TestCase):
         self.assertIs(run(tools.search_literature(pmid="1007")).articles[0].retracted, True)
         hidden = run(tools.search_literature(pmid="1007", include_retracted=False))
         self.assertEqual((hidden.articles, hidden.retracted_excluded), ([], 1))
+
+    def test_retractions_count_only_cached_hits_without_a_search_index(self):
+        self.edit("pubmed", "DROP TABLE IF EXISTS articles_fts")
+        manifest = self.root / "cached.sqlite"
+        with closing(sqlite3.connect(manifest)) as db, db:
+            db.execute("CREATE TABLE fulltext(pmid TEXT PRIMARY KEY, status TEXT)")
+            db.executemany("INSERT INTO fulltext VALUES (?, 'downloaded')", [("1001",), ("1007",)])
+        # 1008 also matches and is retracted, but is absent from the cache.
+        with patch.dict(os.environ, FULLTEXT_MANIFEST=str(manifest)):
+            result = run(tools.search_literature(query="zebrafishword", include_retracted=False))
+        self.assertEqual([a.pmid for a in result.articles], ["1001"])
+        self.assertEqual((result.total_matches, result.retracted_excluded), (1, 1))
 
     def test_refresh_rejects_an_obsolete_corpus_before_fetch_or_migration(self):
         # A failed schema check must not change an existing corpus.

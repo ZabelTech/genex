@@ -44,7 +44,10 @@ def fixture(root, n):
         for c in CHROMS)
     columns = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO"
     fasta.write_text("".join(f">chr{c}\n" + "A" * (5 * sites(n, c)) + "\n" for c in CHROMS))
-    catalog.write_text(header + '##INFO=<ID=AF,Number=A,Type=Float,Description="Frequency">\n'
+    catalog.write_text(header
+                       + '##INFO=<ID=AC,Number=A,Type=Integer,Description="Allele count">\n'
+                       '##INFO=<ID=AN,Number=1,Type=Integer,Description="Total alleles">\n'
+                       '##INFO=<ID=AF,Number=A,Type=Float,Description="Frequency">\n'
                        + columns + "\n" + "".join(
                            f"chr{c}\t5\trs{1000000+c}\tA\tG\t.\tPASS\tAC=2;AN=8;AF=0.25\n" for c in CHROMS))
     for path, index in ((fasta, ["samtools", "faidx"]), (catalog, ["tabix", "-p", "vcf"])):
@@ -75,8 +78,10 @@ async def queries(n):
             result = await query_variant(chrom=str(c), pos=5 * i)
             timings.append(time.perf_counter() - start)
             row, = result.variants
-            actual = (result.total_matches, row.pos, row.ref, row.alt, row.gt, row.rsid)
-            expected = (1, 5*i, "A", "G", "0/1" if i % 2 else "1/1", f"rs{1000000+c}" if i == 1 else None)
+            actual = (result.total_matches, row.chrom, row.pos, row.ref, row.alt,
+                      row.gt, row.dp, row.gq, row.rsid)
+            expected = (1, f"chr{c}", 5 * i, "A", "G", "0/1" if i % 2 else "1/1",
+                        30, 99, f"rs{1000000+c}" if i == 1 else None)
             if actual != expected:
                 raise AssertionError((c, actual, expected))
     return median(timings)
@@ -84,6 +89,8 @@ async def queries(n):
 
 def measure(n):
     # Import the snapshot under test, never modules or data from the caller's checkout.
+    if Path.cwd() == ROOT or not Path("scale.vcf.gz").is_file() or Path("uploads").exists():
+        raise RuntimeError("run the benchmark from the parent process")
     sys.path.insert(0, str(Path.cwd()))
     from fastapi.testclient import TestClient
     import webapp
@@ -153,7 +160,7 @@ def benchmark(n):
                 metrics = trial(work, revision, n)
                 results[name].append(metrics)
                 print(name, index + 1, metrics, flush=True)
-    for key in metrics:
+    for key in ("upload_s", "peak_kib", "query_s"):
         base, current = [median(run[key] for run in runs) for runs in results.values()]
         warning = "::warning::" if current > 1.2 * base else ""
         print(f"{warning}{key} median {base:.7g} -> {current:.7g} ({current / base - 1:+.1%})")
