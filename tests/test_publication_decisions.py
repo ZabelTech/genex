@@ -1,0 +1,65 @@
+"""Publication edge cases. Run python -m unittest tests.test_publication_decisions."""
+import sqlite3
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
+
+from fastapi import HTTPException
+
+import webapp
+from mcp_server import config
+
+
+class PublicationDecisionTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(webapp, "UPLOADS", self.root))
+        self.enterContext(patch.object(webapp, "_jobs", {}))
+
+    def pending(self, name):
+        job = self.root / name
+        job.mkdir()
+        with closing(sqlite3.connect(job / "result.sqlite")) as db, db:
+            db.executescript(webapp.DDL)
+            db.execute("INSERT INTO meta VALUES ('published_ns', 'pending')")
+        return job
+
+    def test_second_publication_cannot_move_an_old_result_to_the_front(self):
+        first, second = self.pending("first"), self.pending("second")
+        with patch.object(webapp.time, "time_ns", side_effect=[11, 22, 33]):
+            webapp._publish_result(first)
+            webapp._publish_result(second)
+            with self.assertRaisesRegex(RuntimeError, "pending"):
+                webapp._publish_result(first)
+        self.assertEqual(config.upload_published_ns(first / "result.sqlite"), 11)
+        self.assertEqual(webapp.current(), {"job_id": "second"})
+
+    def test_live_job_takes_precedence_over_recovery(self):
+        self.pending("active")
+        webapp._set("active", state="running", phase="build_db")
+        self.assertEqual(webapp._job_status("active"), {"state": "running", "phase": "build_db"})
+
+    def test_unknown_job_returns_404(self):
+        with self.assertRaises(HTTPException) as error:
+            webapp._job_status("missing")
+        self.assertEqual(error.exception.status_code, 404)
+
+    def test_current_ignores_stray_files_and_jobs_without_submission_time(self):
+        (self.root / "stray").write_text("unrelated")
+        self.pending("orphan")
+        self.assertEqual(webapp.current(), {"job_id": None})
+
+    def test_schema_check_propagates_a_busy_database(self):
+        # A concurrent write is transient. Telling the user to reprocess a
+        # perfectly compatible genome would lose the distinction.
+        path = self.pending("locked") / "result.sqlite"
+        with (closing(sqlite3.connect(path)) as writer,
+              closing(sqlite3.connect(path, timeout=0)) as reader):
+            writer.execute("BEGIN EXCLUSIVE")
+            with self.assertRaises(sqlite3.OperationalError) as error:
+                config.require_genome_schema(reader)
+            self.assertEqual(error.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
+            writer.rollback()
+            config.require_genome_schema(reader)
