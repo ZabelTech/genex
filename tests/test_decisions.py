@@ -1,0 +1,148 @@
+"""Small public-behavior examples for the candidate mutation checks."""
+
+import math
+import sqlite3
+import unittest
+from contextlib import closing
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from mcp_server import call_quality, clinical, pgx, tools
+from tests import stamp_coverage
+from tests.test_prs import _model, _rec
+
+
+def observation(gt="0/1", dp=20, gq=40, filt="PASS", placeholder=False):
+    return dict(gt=gt, dp=dp, gq=gq, filter=filt, placeholder=placeholder, g_rsid="rs1")
+
+
+class QualityTests(unittest.TestCase):
+    def test_zero_is_an_observation_but_negative_or_unknown_quality_cannot_win(self):
+        zero = observation(dp=0)
+        self.assertEqual(call_quality.clear_winner([zero]), 0)
+        for bad in (observation(dp=-1), observation(gq=True), observation(filt=".")):
+            self.assertIsNone(call_quality.clear_winner([bad, observation()]))
+        self.assertIsNone(call_quality.clear_winner([observation(filt="LowQual")]))
+        self.assertEqual(call_quality.clear_winner([zero, observation()]), 1)
+        self.assertIsNone(call_quality.clear_winner([observation(), observation(dp=30, gq=10)]))
+
+    def test_only_exact_siblings_are_discarded(self):
+        ref = observation("0/0", placeholder=True)
+        other = observation("0/0", dp=21, placeholder=True)
+        self.assertEqual(call_quality.independent_references([ref, other], [observation()]), [other])
+
+
+class ClinicalTests(unittest.TestCase):
+    def test_reference_can_beat_a_conflicting_call(self):
+        alt, ref = observation(), observation("0/0", dp=21)
+        self.assertEqual(clinical._resolve_genotype([alt, ref]), (ref, "resolved"))
+        ref["placeholder"] = True
+        self.assertEqual(clinical._resolve_genotype([alt, ref]), (ref, "resolved"))
+        self.assertEqual(clinical._resolve_genotype([observation("./.")]), (None, "no_call"))
+
+    def test_concordant_calls_keep_weakest_evidence(self):
+        weak = observation("1|0", dp=2)
+        self.assertEqual(clinical._resolve_genotype([observation(), weak]), (weak, None))
+
+
+class SiteTests(unittest.TestCase):
+    def resolve(self, rows, *, site=None, others=(), coverage=None):
+        site = site or dict(id="one", chrom="1", pos37=1, ref37="A", type="snv",
+                            alts37=["G"], min={"G": ("A", "G")})
+        bundle = SimpleNamespace(pos_index={("1", 1): [site, *others]})
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("CREATE TABLE variants(chrom,pos,ref,alt,gt,filter,dp,gq)")
+            db.executemany("INSERT INTO variants VALUES ('1',1,?,?,?,'PASS',?,40)", rows)
+            if coverage:
+                source, status = coverage
+                db.execute("CREATE TABLE callable_regions(chrom,start,end,status,mean_dp)")
+                db.execute("INSERT INTO callable_regions VALUES ('1',1,1,?,20)", (status,))
+                stamp_coverage(db, source)
+            return pgx.resolve_site(pgx._Ctx(db, bundle, _wgs=True), site)
+
+    def test_diploid_copy_limit_and_duplicates(self):
+        alt = ("A", "G", "1/1", 20)
+        self.assertEqual(self.resolve([alt]).genotype, ("G", "G"))
+        self.assertFalse(self.resolve([alt]).quality_selected)
+        self.assertEqual(self.resolve([alt, alt]).call, "conflicting")
+        ref = ("A", "G", "0/0", 25)
+        self.assertEqual(self.resolve([alt, ref]).genotype, ("A", "A"))
+        self.assertEqual(self.resolve([("A", "G", "0/1", 20)]).genotype, ("A", "G"))
+        self.assertEqual(self.resolve([("A", "G", ".", 20)]).call, "no_call")
+        self.assertEqual(self.resolve([("A", "<NON_REF>", "0/1", 20)]).call, "unexpected_allele")
+
+    def test_trimmed_indel_and_an_unselected_placeholder(self):
+        indel = dict(id="repeat", chrom="1", pos37=1, ref37="CAT", type="indel",
+                     alts37=["CATAT"], min={"CATAT": ("C", "CAT")})
+        rows = [("C", "CAT", "0/1", 20), ("C", "<NON_REF>", "0/0", 20)]
+        self.assertEqual(self.resolve(rows, site=indel).genotype, ("CAT", "CATAT"))
+
+    def test_known_other_site_does_not_conflict(self):
+        other = dict(id="other", ref37="A", alts37=["T"], min={"T": ("A", "T")})
+        rows = [("A", "T", "0/1", 20), ("A", "G", "0/1", 20)]
+        self.assertEqual(self.resolve(rows, others=[other]).genotype, ("A", "G"))
+
+    def test_reference_mismatch_is_reported_once_and_never_resolved(self):
+        with patch.object(pgx, "_REF_MISMATCH_LOGGED", set()), patch.object(pgx._log, "error") as log:
+            for _ in range(2):
+                out = self.resolve([("T", "G", "0/1", 20)])
+                self.assertEqual(out.call, "ref_mismatch")
+            log.assert_called_once()
+
+    def test_coverage_provenance(self):
+        for source, status, expected in (("provided", "callable", "measured"),
+                                         ("provided", "no_coverage", "not_covered"),
+                                         ("provided", "filtered", "no_call"),
+                                         ("estimated", "callable", "assumed_reference")):
+            out = self.resolve([], coverage=(source, status))
+            self.assertEqual(out.call, expected)
+
+
+class DosageTests(unittest.TestCase):
+    def test_strand_kind_and_palindromes(self):
+        dose = tools._effect_dosage
+        self.assertEqual(dose(["G", "A"], "G", "A", ("A", "G")), (1, False))
+        self.assertEqual(dose(["T", "C"], "G", "A"), (1, False))
+        self.assertEqual(dose(["A", "T"], "T", "A"), (1, True))
+        self.assertEqual(dose(["G", "C"], "T", None), (0, False))
+        self.assertEqual(dose(["A", "A"], "T", None), (None, False))
+        self.assertEqual(dose(["A", "G"], "G", None, ("A", "G")), (1, False))
+        self.assertEqual(dose(["A", "AG"], "G", None), (None, False))
+        self.assertEqual(dose(["G", "G"], "G", "GC", ("C", "G")), (None, False))
+        self.assertEqual(dose(["A", "*"], "A", "*"), (None, False))
+        self.assertEqual(dose(["C", "G"], "G", "A"), (None, False))
+
+
+class SplitTests(unittest.TestCase):
+    def test_unused_alt_and_competing_calls(self):
+        def dose(*rows):
+            return tools._split_dosage(rows, "G", "A")[0]
+        used = ("A", "G", ("A", "G"))
+        unused = ("A", "T", ("A", "A"))
+        self.assertEqual(dose(used, unused), 1)
+        self.assertEqual(dose(unused), 0)
+        self.assertIsNone(dose(used, ("A", "T", ("T", "T"))))
+        self.assertIsNone(dose(used, ("A", "G", ("A", "A"))))
+        self.assertIsNone(dose(used, ("A", "T", ("A",))))
+        self.assertIsNone(dose(used, ("T", "G", ("T", "T"))))
+        self.assertEqual(tools._split_dosage([used, unused], "G", None), (1, False))
+
+
+class ScoreTests(unittest.TestCase):
+    def test_observed_split_and_imputed_dosages(self):
+        rows = [_model(1, "A", "G", "A", w=-2), _model(2, "G", "A", "A", w=3),
+                _model(3, "G", "A", "A", w=4, freq=0.25)]
+        genotypes = {("1", 1): [_rec("A", "G", "0/1")],
+                     ("1", 2): [_rec("A", "T", "0/0"), _rec("A", "G", "1/1")]}
+        self.assertEqual(tools._score_models(rows, genotypes, "beta", lambda *_: False),
+                         (6, 2, 3, False, 1/3, 10))
+        self.assertAlmostEqual(tools._score_models([_model(2, "G", "A", "A", w=2)],
+                                                  genotypes, "OR")[0], 2 * math.log(2))
+
+
+class PercentileTests(unittest.TestCase):
+    def test_endpoints_exclude_tied_extremes(self):
+        rank = tools._prs_percentile
+        self.assertEqual([rank(x, [1, 2], abs(x)) for x in (0, 1, 2, 3)], [0, 25, 75, 100])
+        self.assertEqual(rank(0.1 + 0.2 - 0.3, [0.0], 0.6), 50)
