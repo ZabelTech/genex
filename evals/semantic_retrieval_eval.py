@@ -18,18 +18,29 @@ Method (MeSH descriptor = relevance oracle, no human labels):
                      (what one reformulation recovers via the EXISTING MeSH index —
                       the cheap, local alternative to dense retrieval)
 
-Retrieval is measured at the candidate level over the whole `articles` corpus
+By default retrieval is measured at the candidate level over the whole `articles` corpus
 (the full-text-cache restriction + top-k paging of the tool are bypassed, so this is
 pure recall, not ranking or cache coverage). Reuses mcp_server.tools._fts_query so the
 MeSH/text legs behave exactly as shipped.
 
     .venv/bin/python evals/semantic_retrieval_eval.py [data/pubmed.sqlite]
+
+The ranked, cache-restricted gate runs offline.
+    python -m evals.semantic_retrieval_eval --frozen
 """
 from __future__ import annotations
 
+import asyncio
+import csv
+import hashlib
+import json
+import os
 import sqlite3
 import sys
+import tempfile
+from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from mcp_server.tools import _fts_query  # noqa: E402
@@ -68,7 +79,85 @@ def _match_pmids(c, fts_table, query):
         return set()
 
 
+# These PMIDs and relevance judgments are fixed before ranking. No term in
+# "Myocardial Infarction" occurs in the text of either designated MeSH hit.
+FROZEN = Path(__file__).resolve().parents[1] / "tests" / "data" / "evidence"
+PAGES = [str(n) for n in range(91000001, 91000011)]
+REQUIRED = {
+    "oxytocin": PAGES,
+    "empathy": ["91000001"],
+    "heart attack": ["91000013"],
+    "Myocardial Infarction": ["91000012", "91000013"],
+}
+
+
+def _frozen_mirror(root):
+    """Build both FTS indexes and the cache manifest from one reviewable TSV."""
+    from build_search_index import build_pubmed_index
+    from pmid_metadata import DDL
+
+    path = FROZEN / "literature.tsv"
+    expected = json.loads((FROZEN / "manifest.json").read_text())["sha256"][path.name]
+    if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+        raise ValueError(f"{path.name} checksum mismatch")
+    pubmed, cache = root / "pubmed.sqlite", root / "manifest.sqlite"
+    with closing(sqlite3.connect(pubmed)) as db, db, path.open() as corpus:
+        db.executescript(DDL)
+        db.execute("ATTACH ? AS cache", (str(cache),))
+        db.execute("CREATE TABLE cache.fulltext(pmid TEXT PRIMARY KEY, pmcid TEXT, status TEXT)")
+        for paper in csv.DictReader(corpus, delimiter="\t"):
+            db.execute("INSERT INTO articles(pmid,title,abstract,year,pmcid) "
+                       "VALUES (:pmid,:title,:abstract,:year,'PMC'||:pmid)", paper)
+            db.execute("INSERT INTO mesh(pmid,descriptor) VALUES (:pmid,:mesh)", paper)
+            db.execute("INSERT INTO cache.fulltext VALUES (:pmid,'PMC'||:pmid,:status)", paper)
+    if build_pubmed_index(pubmed) != (13, 13):
+        raise ValueError("expected 13 text records and 13 MeSH descriptors")
+    return {"PUBMED_DB": str(pubmed), "FULLTEXT_MANIFEST": str(cache),
+            "GENOSCOPE_USAGE_LOG": "off"}
+
+
+async def frozen_eval():
+    """Fail on missed top-ten hits, extra hits, fallback to LIKE or unstable paging."""
+    from mcp_server.schemas import LiteratureOut
+    from mcp_server.tools import search_literature
+
+    async def page(query, size=10, offset=0):
+        out = await search_literature(query=query, max_results=size, offset=offset,
+                                      include_abstract=False)
+        if not isinstance(out, LiteratureOut):
+            raise AssertionError(f"{query!r}: {out}")
+        want = REQUIRED[query]
+        if (out.truncated or out.total_matches != len(want)
+                or out.returned != len(out.articles)
+                or any(a.abstract is not None for a in out.articles)):
+            raise AssertionError(f"{query!r} offset {offset}: invalid page {out}")
+        ids = [a.pmid for a in out.articles]
+        if "91000011" in ids:
+            raise AssertionError(f"{query!r}: full text was never cached for 91000011")
+        expected = want[offset:offset + size]
+        if ids != expected:
+            raise AssertionError(f"{query!r} offset {offset}: expected {expected}, got {ids}")
+        mesh_only = query in ("empathy", "Myocardial Infarction")
+        if any((a.score is None) != mesh_only for a in out.articles):
+            raise AssertionError(f"{query!r}: unexpected retrieval path")
+        return out.articles
+
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, _frozen_mirror(Path(tmp))):
+        for query in REQUIRED:
+            hits = await page(query)
+            if query == "oxytocin":
+                halves = await page(query, 5) + await page(query, 5, 5)
+                if (halves != hits or len({a.pmid for a in halves}) != 10
+                        or hits[4].score != hits[5].score or hits[4].year != hits[5].year):
+                    raise AssertionError("two five-hit pages must preserve all ten tied hits")
+            print(f"{query!r} matches={len(hits)}/{len(REQUIRED[query])} "
+                  "mismatches=0 abstentions=0")
+
+
 def main(argv=None) -> int:
+    if (sys.argv[1:] if argv is None else argv) == ["--frozen"]:
+        asyncio.run(frozen_eval())
+        return 0
     path = (argv or sys.argv[1:] or ["data/pubmed.sqlite"])[0]
     c = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     c.row_factory = sqlite3.Row
