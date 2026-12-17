@@ -10,8 +10,11 @@ from contextlib import closing
 
 from . import config, tools, usage
 from .app import mcp
+from .coverage import chrom_aliases
 from .errors import GenoscopeError, error_payload
 from .tools import _row, query_findings, query_variant, search_literature
+
+_REGION_LIMIT = 1000
 
 
 async def _emit_resource(name: str, args: dict, thunk) -> dict:
@@ -98,10 +101,14 @@ def _region(chrom, start, end, build="GRCh37") -> dict:
         return error_payload(ex)
     try:
         with closing(config.connect_ro("genome")) as c:
-            rows = c.execute(
-                "SELECT chrom,pos,rsid,ref,alt,gt,filter FROM variants "
-                "WHERE chrom=? AND pos BETWEEN ? AND ? ORDER BY pos LIMIT 1000",
-                (str(chrom), s, e)).fetchall()
+            names = chrom_aliases(chrom)
+            # Merge the ordered (chrom,pos) index scans. An IN query sorts
+            # the entire region before applying LIMIT on large chromosomes.
+            scan = ("SELECT chrom,pos,rsid,ref,alt,gt,filter FROM variants "
+                    "WHERE chrom=? AND pos BETWEEN ? AND ?")
+            sql = " UNION ALL ".join([scan] * len(names)) + " ORDER BY pos LIMIT ?"
+            args = [v for name in names for v in (name, s, e)]
+            rows = c.execute(sql, [*args, _REGION_LIMIT + 1]).fetchall()
     except GenoscopeError as ex:
         return error_payload(ex)
     return _cap_region(
@@ -212,19 +219,25 @@ def _cap_region(payload: dict, budget: int) -> dict:
     trailing variants until the JSON fits, lower `count`, and surface `truncated`/
     `truncation`. A narrower window is the way to get the rest."""
     full = payload.get("variants")
-    if not full or len(json.dumps(payload)) <= budget:
+    if not full:
         return payload
     n = len(full)
+    if n <= _REGION_LIMIT and len(json.dumps(payload)) <= budget:
+        return payload
+    # One extra row detects truncation without counting an entire chromosome.
+    total = f"at least {n}" if n > _REGION_LIMIT else str(n)
 
     def measure(k: int) -> int:  # include the marker — it costs budget too
         payload["variants"], payload["count"] = full[:k], k
         payload["truncated"] = True
         payload["truncation"] = (
-            f"response capped at {budget} chars: returned {k} of {n} variants in this "
-            "window; query a narrower region for the rest")
+            f"Returned {k} of {total} variants under the {_REGION_LIMIT}-row and "
+            f"{budget}-character limits. Query a narrower region for the rest.")
         return len(json.dumps(payload))
 
-    lo, hi, best = 0, n, 0
+    lo, hi, best = 0, min(n, _REGION_LIMIT), 0
+    if n > _REGION_LIMIT and measure(hi) <= budget:
+        return payload
     while lo <= hi:
         mid = (lo + hi) // 2
         if measure(mid) <= budget:

@@ -23,6 +23,52 @@ class CoverageReview(unittest.TestCase):
         self.bed.write_text(text)
         return coverage.build(self.bed, self.db)
 
+    def test_duplicate_depth_at_segment_boundary_uses_lower_depth_on_both_sides(self):
+        for depths in ((30, 2), (2, 30)):
+            sites = [("1", 10, 30), ("1", 20, depths[0]),
+                     ("1", 20, depths[1]), ("1", 30, 30)]
+            with self.subTest(depths=depths), patch.object(estimator, "_sites", return_value=sites):
+                self.assertEqual(list(estimator.estimate("sample")),
+                                 [("1", 9, 30, "low_coverage", 16.7)])
+
+    def test_estimation_cannot_replace_a_different_genomes_track(self):
+        self.load("1\t0\t5\t30\n")
+        raw = self.raw_without_depth()
+        other = self.db.with_name("new.sqlite")
+        self.bed.write_text("1\t0\t9\t0\n")
+        coverage.build(self.bed, other)
+        def swap(*args):
+            os.replace(other, self.db)
+            yield "1", 0, 5, "callable", 30
+        with patch.object(estimator, "estimate", side_effect=swap):
+            with self.assertRaisesRegex(RuntimeError, "changed"):
+                estimator.main([str(raw), "--genome", str(self.db)])
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(tools._callable_status(db, [("1", 4)]), ("no_coverage", 0))
+            self.assertEqual(coverage_source(db), "provided")
+        self.assertFalse(self.db.with_name("callable.estimated.bed").exists())
+
+    def test_estimated_bed_retains_provenance_after_rename(self):
+        raw = self.raw_without_depth()
+        self.db.touch()
+        with patch.object(estimator, "estimate", return_value=[("1", 0, 10, "callable", 20)]):
+            self.assertEqual(estimator.main([str(raw), "--genome", str(self.db)]), 0)
+        self.db.with_name("callable.estimated.bed").rename(self.bed)
+        with self.assertRaisesRegex(ValueError, "raw VCF"):
+            coverage.build(self.bed, self.db)
+        coverage.build(self.bed, self.db, vcf_path=raw)
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(tools._callable_status(db, [("1", 4)]), ("estimated_coverage", 20))
+            self.assertEqual(tools._callable_status(db, [("1", 3)]), ("filtered", None))
+
+    def test_bed_aliases_normalize_case_for_direct_and_indexed_lookups(self):
+        self.load("CHR1\t0\t5\t30\nchrm\t0\t8\t12\n")
+        with closing(sqlite3.connect(self.db)) as db:
+            lookup = tools._build_callable_lookup(db)
+            for key in ("1", "MT"):
+                self.assertTrue(lookup(key, 1))
+                self.assertEqual(tools._callable_status(db, [(key, 1)])[0], "homozygous_reference")
+
     def test_r19_invalid_replacement_preserves_old_track(self):
         self.load("1\t0\t50\tcallable\n")
         with self.assertRaises(ValueError):
@@ -64,6 +110,19 @@ class CoverageReview(unittest.TestCase):
                        + "".join(f"chr1\t{p}\t.\tA\tG\t.\t{f}\t.\tGT\t{g}\n"
                                  for p, f, g in calls))
         return raw
+
+    def test_unusable_raw_vcf_cannot_erase_a_prior_mask(self):
+        raw = self.raw_without_depth()
+        self.bed.write_text("1\t0\t10\t30\n")
+        coverage.build(self.bed, self.db, vcf_path=raw)
+        lines = raw.read_text().splitlines(keepends=True)
+        for text in ("", "".join(lines[:2]), lines[2],
+                     "".join(lines[:2]) + lines[2].replace("chr1\t1", "chr1\t0")):
+            raw.write_text(text)
+            with self.subTest(data=text), self.assertRaises(ValueError):
+                coverage.build(self.bed, self.db, vcf_path=raw)
+            with closing(sqlite3.connect(self.db)) as db:
+                self.assertEqual(tools._callable_status(db, [("1", 1)]), ("filtered", None))
 
     def test_r01_masks_survive_depthless_input_gaps_and_bed_refresh(self):
         raw = self.raw_without_depth()

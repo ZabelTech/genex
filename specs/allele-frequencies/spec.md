@@ -175,6 +175,12 @@ skipped and counted as `skipped_bad`; it is not a malformed file. The malformed-
 cases (exit 1, 2.2) are structural only: no `#CHROM` header, a data line with fewer than 8
 columns, a non-numeric POS, or a contig that reappears.
 
+Only finite frequencies in [0, 1] are usable. Require 0 ≤ AC ≤ AN, AN > 0
+and AF = 0 for AC = 0. Keep IDs with a matching but unusable global record
+in the optional `variant_freq_rejected` table unless a valid duplicate wins.
+This includes alleles listed in an unsplit record. A lookup or summary reports
+`no_reference` for these IDs. Unusable optional rates are omitted on lookup.
+
 2.5 Duplicate reference records (D4). Two records for the same `(chrom, pos, ref, alt)`
 (research: about 1 per 1.1 M rows) keep the one with the highest `AC`; ties keep the
 first in file order. The number of collisions is counted and printed
@@ -215,12 +221,15 @@ contig is covered, otherwise "no reference" (see 2.7).
 - `variant_freq_counts`: JSON object `{rows, seen, ac_zero, not_seen, no_reference,
   duplicate_keys, skipped_unsplit, skipped_bad}` where `rows` is the genome row count at
   build time, `seen` the `variant_freq` row count (including `ac_zero`), `not_seen` the
-  genome rows on covered contigs without a row, `no_reference` the rows on uncovered
-  contigs, and `rows = seen + not_seen + no_reference`.
+  covered rows without a matching reference record. `no_reference` includes
+  uncovered contigs, unsupported alleles and rejected matches.
+  `rows = seen + not_seen + no_reference`.
 - `variant_freq_built_at`: UTC ISO-8601 timestamp.
 - `variant_freq_sites`: the sites file's basename (no directory, so no path leaks).
 
-2.8 Write mechanism (single choice: stage, then one short swap transaction).
+2.8 Write mechanism. A per-genome file lock protects the staging file.
+Verify the genome file identity inside the swap transaction before updating
+frequencies, rejected IDs and metadata.
 1. Read phase: the genome is opened read-only (as `build_genome_summary.py` does) for the
    per-contig `SELECT`s. No write lock on the genome is held during the stream.
 2. Staging: matched rows go to a temporary SQLite file next to the genome

@@ -22,6 +22,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 
 from mcp_server import finer_ancestry as FA
 
@@ -437,6 +438,11 @@ class GtAltCopiesTests(unittest.TestCase):
         self.assertIsNone(FA.gt_alt_copies("0/1", "A", "T", "A", "G"))
         self.assertIsNone(FA.gt_alt_copies("0/1", "C", "G", "A", "G"))
         self.assertIsNone(FA.gt_alt_copies("", "A", "G", "A", "G"))
+
+    def test_only_diploid_biallelic_genotypes_can_supply_an_autosomal_dosage(self):
+        for gt in ("1", "1/1/1", "./1", "0|.", "2/2", "1/2", "-1/0", "x/y"):
+            with self.subTest(gt=gt):
+                self.assertIsNone(FA.gt_alt_copies(gt, "A", "G", "A", "G"))
 
 
 # ── spec test 14b: the constant tables and what the runtime module may import ─────────
@@ -1363,6 +1369,21 @@ class UnavailableTests(_SectionBase):
         FA.clear_panel_cache()
         self.assert_unavailable(self.section([0]), FA.REASON_SCHEMA)
 
+    def test_incompatible_or_incomplete_panels_never_produce_a_placement(self):
+        # A truncated panel would appear fully covered if its remaining rows
+        # also supplied the denominator. Each frequency must align to a population.
+        for edit in ("DELETE FROM markers WHERE id=(SELECT MIN(id) FROM markers)",
+                     "UPDATE markers SET freqs='[0.1]'",
+                     "UPDATE markers SET freqs=replace(freqs, '0.', '2.')",
+                     "UPDATE meta SET value='GRCh38' WHERE key='assembly'",
+                     "UPDATE meta SET value='NaN' WHERE key='temper'",
+                     "UPDATE meta SET value='0' WHERE key='min_usable_fraction'"):
+            with self.subTest(edit=edit):
+                with closing(sqlite3.connect(self.panel())) as db, db:
+                    db.execute(edit)
+                self.assert_unavailable(self.section(pure_dosages("FIN", 7)),
+                                        FA.REASON_UNREADABLE)
+
     def test_a_missing_meta_key_is_named(self):
         p = self.panel()
         con = sqlite3.connect(p)
@@ -1713,6 +1734,28 @@ class MarkerReadingTests(_SectionBase):
         self.assertEqual(out["markers_missed"], 0)
         self.assertEqual(out["markers_used"], N_FIXTURE_MARKERS)
         self.assertIn(FA.CAVEAT_NO_TRACK, out["caveats"])
+
+    def test_conflicting_autosomal_calls_never_depend_on_row_order(self):
+        # A decomposed SNP can leave a 0/0 for the unused ALT. A competing
+        # called ALT or contradictory observation cannot support a panel dose.
+        markers = [("1", 42, "A", "G", [])]
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE TABLE variants(chrom,pos,ref,alt,gt)")
+            db.execute("CREATE TABLE callable_regions(chrom,start,end,status)")
+            db.execute("INSERT INTO callable_regions VALUES ('1',1,100,'callable')")
+            for gt, other_alt, other_gt, expected in [
+                    ("0/1", "G", "1/1", None), ("0/1", "G", "0/0", None),
+                    ("0/1", "G", "./.", None), ("0/0", "C", "1/1", None),
+                    ("1/0", "C", "1/0", None), ("1/0", "C", "0/0", 1),
+                    ("1/0", "G", "0|1", 1), ("1/1", "AG", "0/1", 2)]:
+                calls = [("1", "G", gt), ("chr1", other_alt, other_gt)]
+                for rows in (calls, calls[::-1]):
+                    with self.subTest(rows=rows):
+                        db.execute("DELETE FROM variants")
+                        db.executemany("INSERT INTO variants VALUES (?,42,'A',?,?)", rows)
+                        self.assertEqual(FA.read_genome(db, markers, has_track=True),
+                                         ([expected], int(expected is not None),
+                                          int(expected is None)))
 
     def test_with_a_track_a_no_row_marker_outside_a_callable_interval_is_missed(self):
         # test 16: the same "homozygous reference versus not covered" distinction the PRS

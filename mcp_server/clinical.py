@@ -692,7 +692,13 @@ class ClinicalVariantsOut(Capped):
 
 # ─── pipeline ────────────────────────────────────────────────────────────────
 _JOIN_SQL = (
-    "SELECT gv.rowid AS g_rowid, gv.chrom AS chrom, gv.pos AS pos, gv.rsid AS g_rsid, "
+    # Seek the next distinct contig in the genome's (chrom, pos) index. Normalize
+    # only these labels so both sides of the subsequent join can use their indexes.
+    "WITH RECURSIVE names(stored) AS ("
+    "SELECT min(chrom) FROM main.variants UNION ALL "
+    "SELECT (SELECT min(chrom) FROM main.variants WHERE chrom > names.stored) "
+    "FROM names WHERE stored IS NOT NULL) "
+    "SELECT gv.rowid AS g_rowid, cv.chrom AS chrom, gv.pos AS pos, gv.rsid AS g_rsid, "
     "gv.gt AS gt, {quality} "
     "cv.id AS cid, cv.variation_id AS variation_id, cv.allele_id AS allele_id, "
     "cv.rsid AS c_rsid, cv.ref AS ref, cv.alt AS alt, cv.sig_class AS sig_class, "
@@ -700,10 +706,12 @@ _JOIN_SQL = (
     "cv.review_status AS review_status, cv.stars AS stars, "
     "cv.consequence AS consequence, cv.af_exac AS af_exac, cv.af_tgp AS af_tgp, "
     "cv.af_esp AS af_esp "
-    # CROSS JOIN fixes the order: scan the catalog, probe the genome's (chrom, pos)
-    # index. A plain JOIN let the planner scan the genome table instead (plan, Approach).
-    "FROM c.variants cv CROSS JOIN main.variants gv "
-    "ON gv.chrom = cv.chrom AND gv.pos = cv.pos "
+    # Use ClinVar's canonical label for chromosome class, grouping and ACMG rules.
+    "FROM names CROSS JOIN c.variants cv ON cv.chrom = CASE "
+    "WHEN upper(names.stored) IN ('M','MT','CHRM','CHRMT') THEN 'chrM' "
+    "WHEN upper(substr(names.stored,1,3)) = 'CHR' THEN 'chr' || upper(substr(names.stored,4)) "
+    "ELSE 'chr' || upper(names.stored) END "
+    "CROSS JOIN main.variants gv ON gv.chrom = names.stored AND gv.pos = cv.pos "
     "AND upper(gv.ref) = cv.ref AND upper(gv.alt) = cv.alt "
     "WHERE cv.stars >= 1 "          # 0-star records are never read (D1, D15)
     "ORDER BY gv.rowid")

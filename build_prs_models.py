@@ -102,7 +102,7 @@ def _open(path: str):
     return gzip.open(path, "rt") if path.endswith(".gz") else open(path)
 
 
-def parse_scorefile(path: str) -> tuple[dict, list[dict]]:
+def parse_scorefile(path: str, *, incremental: bool = False) -> tuple[dict, list[dict]]:
     """Parse one PGS Catalog scoring file -> (meta, variants). `meta` is the `#key=value`
     header (pgs_id, trait_reported, trait_efo, weight_type, variants_number,
     genome_build). `variants` are dicts with chrom/pos (a complete GRCh37 pair),
@@ -112,8 +112,11 @@ def parse_scorefile(path: str) -> tuple[dict, list[dict]]:
     cols: list[str] | None = None
     variants: list[dict] = []
     seen = 0
+    check_tail = incremental and not path.endswith(".gz")
     with _open(path) as fh:
         for line in fh:
+            if check_tail and not line.endswith("\n"):
+                raise EOFError(f"{path}: incomplete final line during incremental ingest")
             line = line.rstrip("\n")
             if not line:
                 continue
@@ -142,7 +145,10 @@ def parse_scorefile(path: str) -> tuple[dict, list[dict]]:
                     return meta, []
                 continue
             seen += 1
-            row = dict(zip(cols, line.split("\t")))
+            values = line.split("\t")
+            if len(values) < len(cols):
+                raise EOFError(f"incomplete row {seen} in {path}")
+            row = dict(zip(cols, values))
             chrom = (row.get(coord[0]) or "").strip()
             pos = row.get(coord[1])
             ea = row.get("effect_allele")
@@ -160,12 +166,19 @@ def parse_scorefile(path: str) -> tuple[dict, list[dict]]:
                 freq_f = float(freq) if freq not in (None, "", "NR") else None
             except ValueError:
                 freq_f = None
+            if freq_f is not None and not 0 <= freq_f <= 1:
+                freq_f = None  # preserve the weight and allow panel frequency fallback
             variants.append({
                 "chrom": str(chrom), "pos": pos_i,
                 "effect_allele": ea.upper(),
                 "other_allele": (row.get("other_allele")
                                  or row.get("hm_inferOtherAllele") or "").upper() or None,
                 "weight": weight, "freq": freq_f})
+    # A growing plain-text download can end on a perfectly valid row. Count
+    # source lines before dropping unmapped rows, which are normal in hmPOS.
+    declared = meta.get("variants_number", "")
+    if declared.isascii() and declared.isdecimal() and seen < int(declared):
+        raise EOFError(f"{path}: received {seen} of {declared} declared variants")
     if seen > len(variants):
         print(f"  {meta.get('pgs_id') or path}: dropped {seen - len(variants)}/{seen} "
               "rows without a usable GRCh37 coordinate, allele or weight", file=sys.stderr)
@@ -251,7 +264,8 @@ def ingest(scores_dir: str, categories: dict[str, list[str]], out: str,
             if incremental and fname.split("_")[0].split(".")[0] in existing:
                 continue
             try:
-                meta, variants = parse_scorefile(os.path.join(scores_dir, fname))
+                meta, variants = parse_scorefile(os.path.join(scores_dir, fname),
+                                                 incremental=incremental)
             except (OSError, EOFError, UnicodeError, zlib.error) as e:
                 # A file still downloading (bad magic / truncated / corrupt deflate) lands
                 # here -> defer, don't die; a later pass ingests it once complete.

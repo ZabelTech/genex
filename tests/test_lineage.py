@@ -823,6 +823,18 @@ class MaternalTests(_Base):
         self.assertEqual(out.uncertain_heterozygous, [])
         self.assertIn("8860G", out.missing_expected)
 
+    def test_unsupported_ploidy_cannot_supply_a_maternal_marker(self):
+        tree = _mt()
+        rows = [r for r in _rows_from_tokens(_expected(tree, "H1"), tree.rcrs)
+                if r["pos"] != 8860]
+        for gt in ("1/1/1", "1|1|1", "0/1/1", "-1/-1"):
+            with self.subTest(gt=gt):
+                out = L.maternal_from_rows(rows + [_mrow(8860, "A", "G", gt)], tree)
+                self.assertEqual(out.profile.skipped_unparseable, 1)
+                self.assertIn("8860G", out.missing_expected)
+        haploid = L.maternal_from_rows(rows + [_mrow(8860, "A", "G", "1")], tree)
+        self.assertIn("8860G", haploid.supporting)
+
     def test_truncated_lists_state_the_total(self):
         """Why: a cut list must never be silent (Rule 11)."""
         t = _mt()
@@ -1448,6 +1460,15 @@ class PaternalTests(_Base):
         self.assertIn("Too few usable Y calls", p.reason)
         self.assertEqual(p.stats.nonhet_calls_in_mask, 0)
         self.assertIsNone(p.haplogroup)
+
+    def test_placeholders_and_unusable_genotypes_cannot_lift_the_y_evidence_floor(self):
+        for alt, gt in (("G", "1/1/1"), ("G", "-1/-1"), (".", "1"),
+                        ("<NON_REF>", "1/1"), ("<*>", "1"), ("*", "1")):
+            with self.subTest(alt=alt, gt=gt):
+                extra = [("chrY", FILLER_BASE + i, "A", alt, gt) for i in range(1000)]
+                result = self.paternal(self.MALE + extra)
+                self.assertFalse(result.available)
+                self.assertEqual(result.stats.nonhet_calls_in_mask, len(self.MALE))
 
     # R's markers can be observed (the reference carries the ancestral base); R1's cannot
     # (the reference already carries the derived base), so R1 is only ever assumed derived.

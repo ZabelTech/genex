@@ -345,8 +345,11 @@ Keep the previous files until verification. Stage rebuilt files separately.
 1. For a catalog built with the old coordinate fallback, ingest the original
    GRCh37-harmonised PGS files into a fresh database with `build_prs_models.py`,
    preserving the category map. Check the skipped scores and dropped rows.
-   Incremental mode retains existing models. Rebuild the reference distributions
-   with `--force --fill-eaf` as described below before switching catalogs.
+   Incremental mode retains existing models. Rebuild any model previously
+   imported from a partial file from its complete source. For every upgrade
+   from scoring v2 to v3, regenerate reference distributions with
+   `--force --population EUR --fill-eaf` as shown below. The server withholds
+   percentiles from earlier scoring versions until this step succeeds.
 2. Reprocess each affected upload from its original single-sample VCF and the
    matching BED, if supplied. This also repeats literature harvesting using
    `--loci-db` when the SNPedia catalog is installed. For a coverage-only
@@ -365,6 +368,21 @@ Keep the previous files until verification. Stage rebuilt files separately.
    result.sqlite --prs prs.db` against the rebuilt catalog, or allow the
    automatic refresh below. Verify the active upload and score freshness.
    Legacy jobs without the raw input cannot be fully backfilled.
+4. Rebuild SNPedia population frequencies to apply strand and missing-cell
+   corrections. For existing uploads, rebuild allele frequencies and the
+   cached summary in that order. A fresh upload performs the latter two
+   steps when the reference is installed.
+
+   ```sh
+   python build_pop_freq.py data/snpedia.db
+   python build_allele_freq.py --genome result.sqlite
+   python build_genome_summary.py --genome result.sqlite
+   ```
+
+   Use the configured reference or pass `--sites` to the allele builder.
+   An exit of 2 means the build was skipped. Check the source before
+   proceeding. Install the final catalog at its serving path before refreshing
+   genome scores because the freshness check includes file identity.
 
 ## PRS catalog rollout (prs-scoring spec)
 

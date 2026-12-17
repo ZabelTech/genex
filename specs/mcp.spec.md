@@ -288,6 +288,9 @@ mitochondrial aliases. The returned variant retains its stored chromosome label.
 passes the single-sample raw VCF to either coverage builder. Failed and missing
 calls are masked at their original positions, including sites outside a BED.
 A DeepVariant RefCall with an explicit reference genotype contributes depth.
+Duplicate records use the lowest depth at the site for both adjacent intervals.
+New estimated BEDs carry a provenance header. A reimport requires the raw VCF
+even if the file was renamed. An empty raw file cannot clear prior exclusions.
 `build_callable_regions.py` converts BED coordinates to 1-based inclusive
 intervals. A successful replacement updates the track, provenance and revision
 in one transaction and invalidates precomputed genome scores. Empty, malformed
@@ -478,15 +481,17 @@ Implementation notes:
   **allele-compatible** rows (recovers co-located / merged rsIDs, drops co-located
   decoys — §7.2). A **`build`** parameter (default GRCh37, the genome's build; plus
   GRCh38/hg-style aliases) lets a **GRCh38** `(chrom,pos)` be lifted to GRCh37 via
-  `pyliftover` + the UCSC chain before lookup — a missing dep/chain or an unmappable
-  coordinate returns a structured `not_found`, never a wrong-build hit; rsIDs are
+  `pyliftover` + the UCSC chain before lookup. A missing dependency, missing
+  chain or coordinate without a unique target returns a structured `not_found`.
+  rsIDs are
   build-independent and never lifted (`query_build`/`lifted_from` record provenance).
   A no-variant lookup is disambiguated against the `callable_regions` track
   (`status`/`region_mean_dp` — §7.2). The `genome://variants/{rsid}` resource follows
   this payload. Every record carries a **`frequency`** object (allele-frequencies spec):
   the 1000 Genomes phase 3 global and AFR/AMR/EAS/EUR/SAS allele frequency from the
   genome's `variant_freq` table (`build_allele_freq.py`), or a `status` of `not_seen`
-  (contig covered, variant absent), `no_reference` (contig not covered, e.g. chrM) or
+  (contig covered, variant absent), `no_reference` (contig uncovered or matched
+  reference data unusable) or
   `not_built`; "not seen" is never "novel".
 - **query_findings** — returns generic **`Finding`** objects with a **`type`**
   discriminator (`schemas.py`):

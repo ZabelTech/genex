@@ -52,16 +52,16 @@ annotation pipeline scripts themselves (`annotate_vcf.sh`, `annotate_rsids.sh`,
 ## 3. Upload handling (`POST /upload`)
 
 1. Reject if no file / empty filename → `400`.
-2. Generate a server-side `uuid4().hex` **job id** and create
-   `uploads/<job_id>/`. The client filename is **never** used as a path
-   component (no traversal); only its `.gz` suffix is inspected to choose the
-   on-disk name `input.vcf.gz` vs `input.vcf`. The original name is retained only
-   as metadata (`source_filename`).
+2. Generate a server-side `uuid4().hex` **job id**. Create `uploads/<job_id>/`
+   and reserve the job as `queued` under the registry lock. The client
+   filename is retained only as metadata (`source_filename`). Gzip magic bytes
+   determine whether the stored name is `input.vcf.gz` or `input.vcf`.
 3. Stream the body to disk in 1 MB chunks, counting bytes; abort with `413` and
    remove the job dir if it exceeds `MAX_UPLOAD_BYTES`. The whole file is never
    buffered in memory.
-4. Reject a zero-byte upload → `400` (job dir removed).
-5. Register the job as `state=queued` and submit `run_job` to the single-worker
+4. Reject a zero-byte upload → `400`. A failed or cancelled upload releases
+   its reservation and removes the partial files.
+5. Submit `run_job` to the single-worker
    executor. Return `202 {job_id}` immediately — the response does not wait for
    annotation.
 
@@ -90,9 +90,10 @@ stuck `running`), logging the reason to `run.log`.
    - `Variants after PASS+norm: N` → record `total_variants = N` (the regex also
      accepts the older `Variants in input: N`; this post-normalization count
      equals what the parse phase reads)
-   A `threading.Timer(PIPELINE_TIMEOUT)` watchdog kills the subprocess if it
-   overruns; a watchdog kill is surfaced as an explicit "exceeded the 2 h
-   timeout" error.
+   The pipeline runs in its own process group. A
+   `threading.Timer(PIPELINE_TIMEOUT)` watchdog stops the shell and all its
+   workers if the pipeline overruns, including workers holding the log pipe
+   open. The job reports an explicit timeout error.
 5. **Exit-code handling:**
    - `0` → success.
    - `2` → soft success: the pipeline reported zero new rsIDs but still wrote the
@@ -292,12 +293,15 @@ exactly the keys whose file currently exists (in `_ARTIFACTS` order).
 - **`GET /current`** returns `{"job_id": <newest job id>}`, or
   `{"job_id": null}` when `uploads/` has none. The front-end calls it on load to
   reattach to the most recent job — running or finished — without having stored
-  the id client-side. Published results use their publication time. Other jobs
-  use the original input timestamp, falling back to the run log.
-- **`POST /clean`** deletes every `uploads/<job_id>/` dir and clears the in-memory
-  registry, returning `{ok, removed}`. It is **refused with `409`** while any job
-  is `queued`/`running`, so it can't delete files out from under the worker. This
-  is the manual way to reclaim disk and get a clean slate.
+  the id client-side. Choose the most recently published result, then compare
+  its input time with those of unpublished jobs. This keeps a newer queued
+  upload on screen when the prior job finishes. When input timestamps are
+  unavailable, use publication time for published jobs and the run log for others.
+- **`POST /clean`** snapshots directories and registry entries under the upload
+  lock. It returns `409` while a job is queued, streaming or running. Otherwise
+  it removes the snapshot and returns `{ok, removed}`. Jobs arriving during
+  deletion keep their files and registry entries. A filesystem error returns
+  `503` so the caller can retry.
 
 ## 9. Persistence & recovery
 
@@ -306,7 +310,10 @@ exactly the keys whose file currently exists (in `_ARTIFACTS` order).
   transaction replaces it with the UTC Unix timestamp in nanoseconds.
 - MCP automatically selects the latest published genome. Background work can
   update the database or directory mtime without changing this order. An
-  explicit `GENOME_DB` path continues to override automatic selection.
+  explicit `GENOME_DB` path continues to override automatic selection. Each
+  tool call keeps its selection from the first lookup until the call ends,
+  including reads of that upload's literature and full-text manifest. A new
+  publication becomes eligible on the next call.
 - Startup recovery, status and downloads apply the same publication check.
   Pending jobs recover as `error`. For older uploads without this marker, check
   the pipeline exit code, the variant schema, the stored row count against the

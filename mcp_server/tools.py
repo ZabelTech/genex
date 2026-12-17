@@ -52,8 +52,8 @@ def _norm_rsid(v) -> str | None:
     return f"rs{int(m.group(1))}" if m else None
 
 
-def _public_rsid(value: str) -> str:
-    """Only catalog text may use the suffix search in _norm_rsid."""
+def _exact_rsid(value) -> str | None:
+    """Public IDs and page identities must match the entire value."""
     raw = str(value).strip()
     match = _RSID.fullmatch(raw) if raw.isascii() else None
     if match:
@@ -61,13 +61,20 @@ def _public_rsid(value: str) -> str:
             return f"rs{int(match.group(1))}"
         except ValueError:  # Python's integer conversion limit
             pass
+    return None
+
+
+def _public_rsid(value: str) -> str:
+    rsid = _exact_rsid(value)
+    if rsid is not None:
+        return rsid
     raise GenoscopeError(
         f"invalid rsid {value!r}; expected digits with an optional 'rs' prefix",
         suggestion="Use rsid='rs123', query_findings(genoset='gs123') for a rule, "
                    "or query_variant(chrom='1', pos=123) for a coordinate.")
 
 
-_GENOSET = re.compile(r"gs(\d+)", re.IGNORECASE)
+_GENOSET = re.compile(r"gs(\d+)", re.IGNORECASE | re.ASCII)
 
 
 def _norm_genoset(v) -> str | None:
@@ -82,7 +89,12 @@ def _norm_genoset(v) -> str | None:
     unrelated genoset), no `rs`, nothing embedded in other text. Case is free, because
     the catalog writes the id `gs123` and its page title `Gs123`."""
     m = _GENOSET.fullmatch(str(v or "").strip())
-    return f"gs{int(m.group(1))}" if m else None
+    if m:
+        try:
+            return f"gs{int(m.group(1))}"
+        except ValueError:  # Python's integer conversion limit
+            pass
+    return None
 
 
 def _norm_chrom(c) -> str:
@@ -94,8 +106,8 @@ def _norm_chrom(c) -> str:
 
 def _norm_pmid(v) -> str | None:
     """Digits of a PMID, accepting 'PMID: 123' / 'pmid123' / 123; None if none."""
-    m = re.search(r"\d+", str(v or ""))
-    return m.group(0) if m else None
+    m = re.fullmatch(r"(?:pmid\s*:?\s*)?([0-9]+)", str(v).strip(), re.I | re.ASCII)
+    return m.group(1) if m else None
 
 
 def _row(row) -> dict:
@@ -143,7 +155,9 @@ def _gt_alleles(gt, ref, alt):
     pool = [ref] + (alt.split(",") if alt else [])
     out = []
     for i in re.split(r"[/|]", gt.strip()):
-        if i in (".", ""):
+        # VCF indices are unsigned decimal digits. Python would otherwise
+        # resolve -1 to the last ALT and accept signed or non-ASCII input.
+        if not i.isascii() or not i.isdigit():
             return None
         try:
             out.append(pool[int(i)])
@@ -162,8 +176,9 @@ def tool_guard(fn):
     async def wrapper(*a, **k):
         t0 = time.perf_counter()
         try:
-            result = await fn(*a, **k)
-            final = _cap_and_flag(result, fn.__name__, sig, a, k)
+            with config.genome_scope():
+                result = await fn(*a, **k)
+                final = _cap_and_flag(result, fn.__name__, sig, a, k)
         except GenoscopeError as e:
             final = ErrorOut(error_type=e.error_type, message=e.message,
                              entity=e.entity, suggestion=e.suggestion)
@@ -468,14 +483,19 @@ def _lift_to_grch37(chrom, pos):
         raise NotFound(f"liftover chain not found: {chain}", entity="liftover_chain",
                        suggestion="place ref/hg38ToHg19.over.chain.gz or set $LIFTOVER_CHAIN")
     lo = _LIFTOVER.get(chain) or _LIFTOVER.setdefault(chain, LiftOver(chain))
-    has_chr = str(chrom).startswith("chr")
-    res = lo.convert_coordinate(str(chrom) if has_chr else f"chr{chrom}",
-                                int(pos) - 1)  # pyliftover is 0-based; VCF POS is 1-based
+    has_chr = str(chrom)[:3].lower() == "chr"
+    key = chrom_key(chrom)
+    source = "chrM" if key == "MT" else f"chr{key}"
+    res = lo.convert_coordinate(source, int(pos) - 1)  # pyliftover is 0-based; VCF POS is 1-based
     if not res:
         raise NotFound(f"{chrom}:{pos} does not lift from GRCh38 to GRCh37",
                        entity="liftover", suggestion="the coordinate may fall in an "
                        "assembly gap or inversion; try querying by rsID instead")
-    new_chrom, new_pos0 = res[0][0], res[0][1]
+    targets = {(hit[0], hit[1]) for hit in res}
+    if len(targets) != 1:
+        raise NotFound(f"{chrom}:{pos} maps to multiple GRCh37 locations",
+                       entity="liftover", suggestion="query by rsID or specify GRCh37")
+    new_chrom, new_pos0 = targets.pop()
     if not has_chr and new_chrom.startswith("chr"):
         new_chrom = new_chrom[3:]
     return (new_chrom, new_pos0 + 1)
@@ -667,7 +687,7 @@ def _load_ld_blocks(sn, population="EUR"):
         rows = sn.execute("SELECT chrom,start,end,block_id FROM ld_blocks").fetchall()
     blocks = {}
     for r in rows:
-        blocks.setdefault(str(r["chrom"]), []).append(
+        blocks.setdefault(chrom_key(r["chrom"]), []).append(
             (r["start"], r["end"], r["block_id"]))
     return blocks
 
@@ -675,12 +695,13 @@ def _load_ld_blocks(sn, population="EUR"):
 def _clump_key(f, blocks):
     """Group key for a finding: its LD block if one covers it, else its gene, else a
     coarse positional window (clearly weaker than LD — flagged in the note)."""
-    for s, e, bid in blocks.get(str(f.chrom), []):
+    chrom = chrom_key(f.chrom)
+    for s, e, bid in blocks.get(chrom, []):
         if f.pos is not None and s <= f.pos <= e:
-            return ("block", bid)
+            return ("block", chrom, bid)  # block IDs can restart on each chromosome
     if f.gene:
         return ("gene", f.gene)
-    return ("win", str(f.chrom), (f.pos or 0) // _CLUMP_WINDOW)
+    return ("win", chrom, (f.pos or 0) // _CLUMP_WINDOW)
 
 
 def _assign_clumps(findings, blocks):
@@ -762,7 +783,7 @@ def _snpedia_keyword_rsids(sn, keyword) -> set:
                 for (rsid,) in sn.execute(
                         "SELECT rsid FROM snpedia_fts WHERE snpedia_fts MATCH ?",
                         (match,)):
-                    rr = _norm_rsid(rsid)
+                    rr = _exact_rsid(rsid)
                     if rr:
                         rsids.add(rr)
             except sqlite3.OperationalError:
@@ -771,7 +792,7 @@ def _snpedia_keyword_rsids(sn, keyword) -> set:
         pclause, pparams = _like_or(terms, "title", "raw_json")
         for (title,) in sn.execute(
                 f"SELECT title FROM snpedia_pages WHERE {pclause}", pparams):
-            rr = _norm_rsid(title)
+            rr = _exact_rsid(title)
             if rr:
                 rsids.add(rr)
     return rsids
@@ -861,10 +882,11 @@ def _pmid_findings(carried, keyword, include_retracted=True):
     allp = sorted(cited)
     try:
         with closing(config.connect_ro("pubmed")) as pm:
-            # evidence_tier/retracted only when build_pubtypes.py has run; otherwise
-            # degrade — no tier signal, no retraction filter (graceful fallback).
-            has_tier = _has_columns(pm, "articles", "evidence_tier", "retracted")
-            extra = ",evidence_tier,retracted" if has_tier else ""
+            # A missing evidence tier must not hide a known retraction.
+            has_tier = _has_columns(pm, "articles", "evidence_tier")
+            extra = ",evidence_tier" if has_tier else ""
+            if _has_columns(pm, "articles", "retracted"):
+                extra += ",retracted"
             # MeSH-tag recall: cited papers whose descriptors match the keyword, even
             # when the title/abstract don't (mesh-enrichment spec). Scoped to the
             # cited set so the per-batch predicate stays bounded.
@@ -882,14 +904,13 @@ def _pmid_findings(carried, keyword, include_retracted=True):
                 for r in pm.execute(
                         f"SELECT pmid,title,abstract,year,journal{extra} FROM articles "
                         f"WHERE pmid IN ({ph}) AND ({cond})", params):
-                    if (has_tier and not include_retracted
-                            and r["retracted"]):
+                    retracted = _row_retracted(r)
+                    if retracted and not include_retracted:
                         retracted_excluded += 1
                         continue
                     meta[str(r["pmid"])] = (
                         r["title"], r["abstract"], r["year"], r["journal"],
-                        r["evidence_tier"] if has_tier else None,
-                        _row_retracted(r))
+                        r["evidence_tier"] if has_tier else None, retracted)
             if meta and _has_table(pm, "pub_types"):
                 matched = sorted(meta)
                 for i in range(0, len(matched), 900):
@@ -902,8 +923,8 @@ def _pmid_findings(carried, keyword, include_retracted=True):
     out = []
     for pmid in sorted(meta):
         title, abstract, year, journal, tier, retracted = meta[pmid]
-        a = max((anchor[r] for r in cited[pmid]),
-                key=lambda f: (f.magnitude or 0.0))
+        a = min((anchor[r] for r in cited[pmid]),
+                key=lambda f: (-(f.magnitude or 0.0), f.id))
         out.append(Finding(
             type="pmid", id=pmid, variant_id=a.id, summary=title, content=abstract,
             pmids=None, gene=a.gene, chrom=a.chrom, pos=a.pos, genotype=a.genotype,
@@ -967,8 +988,9 @@ def _parse_criteria(s, i=0):
             if not mm:
                 raise ValueError("atleast expects a count")
             threshold = int(mm.group()); i = ws(i + mm.end())
-            if i < n and s[i] == ",":
-                i += 1
+            if i >= n or s[i] != ",":
+                raise ValueError("atleast expects a comma after the count")
+            i += 1
         args = []
         while True:
             i = ws(i)
@@ -991,12 +1013,12 @@ def _parse_criteria(s, i=0):
     ident = m.group(1).lower(); i += m.end(); j = ws(i)
     if j < n and s[j] == "(":          # rs/gs atom carrying a genotype/allele
         k = s.index(")", j)
-        arg = s[j + 1:k].strip()
-        i = k + 1
-        if ";" in arg:
-            a1, a2 = (x.strip() for x in arg.split(";", 1))
-            return ("geno", ident, a1, a2), i
-        return ("allele", ident, arg), i
+        parts = [a.strip() for a in s[j + 1:k].split(";")]
+        if len(parts) > 2 or any(not re.fullmatch(r"[a-zA-Z0-9+-]+", a) for a in parts):
+            raise ValueError("expected one allele or a pair separated by ';'")
+        if len(parts) == 2:
+            return ("geno", ident, *parts), k + 1
+        return ("allele", ident, parts[0]), k + 1
     return ("gs", ident), i            # bare reference (a nested genoset)
 
 
@@ -1054,9 +1076,11 @@ def _gs_fires(gs, alleles, orient, gcrit, cache, stack) -> bool | None:
         return None
     stack.add(gs)
     try:
-        node, _ = _parse_criteria(crit)
+        node, end = _parse_criteria(crit)
+        if crit[end:].strip():
+            raise ValueError("unexpected text after genoset rule")
         res = _eval_node(node, alleles, orient, gcrit, cache, stack)
-    except (ValueError, IndexError):
+    except (ValueError, IndexError, RecursionError):
         res = None
     finally:
         stack.discard(gs)
@@ -1445,15 +1469,15 @@ async def search_literature(query: list[str] | str | None = None,
     1-50, + `offset` 0 page `query` (`more_results` gives the next call); `include_abstract` true;
     `include_retracted` true, flagged `retracted`; false drops them, counted.
     A lay `query` term that finds nothing should be retried with the clinical name.
-    Failures: neither `query` nor `pmid` -> "provide query or pmid"; a `pmid` with no
-    digits -> error with an example; an invalid `order_by` -> error listing the choices;
+    Failures: neither `query` nor `pmid` -> "provide query or pmid"; a malformed
+    `pmid` -> error with an example; an invalid `order_by` -> error listing the choices;
     a `query` matching nothing -> no articles plus a `suggestion`."""
-    if pmid:
+    if pmid is not None:
         p = _norm_pmid(pmid)
         if not p:
             raise GenoscopeError(f"invalid pmid {pmid!r}",
                                  suggestion="e.g. pmid='22499569'")
-        return await asyncio.to_thread(_fetch_article, p, include_abstract)
+        return await asyncio.to_thread(_fetch_article, p, include_abstract, include_retracted)
     if not _terms(query):
         raise GenoscopeError("provide query or pmid")
     if order_by not in _LIT_ORDER:
@@ -1523,7 +1547,7 @@ def _article_from_row(pm, r, include_abstract, score=None,
         retracted=_row_retracted(r))
 
 
-def _fetch_article(pmid, include_abstract) -> LiteratureOut:
+def _fetch_article(pmid, include_abstract, include_retracted=True) -> LiteratureOut:
     """Exact fetch of one article by PMID — the addressable counterpart to the
     keyword search. NotFound when the PMID isn't in the local mirror (a curated
     subset, not all of PubMed)."""
@@ -1534,6 +1558,9 @@ def _fetch_article(pmid, include_abstract) -> LiteratureOut:
             raise NotFound(f"PMID {pmid} not in the local PubMed mirror",
                            entity="article", suggestion="the mirror is a curated "
                            "subset; use search_literature(query=...) to find PMIDs")
+        if not include_retracted and _row_retracted(r):
+            return LiteratureOut(query=f"pmid:{pmid}", total_matches=0, returned=0,
+                                 articles=[], retracted_excluded=1)
         art = _article_from_row(pm, r, include_abstract,
                                 evidence_tier=_evidence_tier(pm, r))
     out = LiteratureOut(query=f"pmid:{pmid}", total_matches=1, returned=1,
@@ -1726,6 +1753,8 @@ def _effect_dosage(alleles, effect, other, site=None):
     others = {x for x in (other or "").upper().replace(",", "/").split("/") if x} - {e}
     ua = [x.upper() for x in alleles]
     palindromic = _COMP.get(e) in others
+    if any(not a or a in (".", "*") or a.startswith("<") for a in ua):
+        return None, palindromic
     if site is not None:
         model_indel = (len({len(x) for x in others | {e}}) > 1 if others
                        else len(e) > 1)
@@ -1749,7 +1778,41 @@ def _effect_dosage(alleles, effect, other, site=None):
     return None, palindromic
 
 
-def _prs_percentile(raw, lattice) -> float | None:
+def _split_dosage(records, effect, other):
+    """Resolve split siblings once per site for both the panel and genome.
+
+    Decomposition may emit an unused 0/0 ALT alongside the observed ALT.
+    Ignore unrelated record kinds, then require one unambiguous diploid
+    observation. A competing call or a no-call is unresolved, so impute.
+    """
+    ea = (effect or "").upper()
+    others = {a for a in (other or "").upper().replace(",", "/").split("/") if a} - {ea}
+    indel = any(len(a) != len(ea) for a in others) if others else len(ea) > 1
+    calls, unused, refs = {}, set(), set()
+    for ref, alt, alleles in records:
+        alts = (alt or "").split(",")
+        if any(len(a) != len(ref) for a in alts) != indel:
+            continue
+        if not alleles or len(alleles) != 2:
+            return None, False
+        refs.add(ref)
+        pair = tuple(sorted(alleles))
+        if pair == (ref, ref):
+            unused.update(alts)
+        else:
+            calls[pair] = (ref, alt)
+    if len(refs) != 1 or len(calls) > 1:
+        return None, False
+    ref = refs.pop()
+    if not calls:
+        return _effect_dosage((ref, ref), effect, other)
+    pair, site = calls.popitem()
+    if any(a != ref and a in unused for a in pair):
+        return None, False
+    return _effect_dosage(pair, effect, other, site)
+
+
+def _prs_percentile(raw, lattice, abs_sum=0.0) -> float | None:
     """Midrank on the sorted reference lattice. Count half the ties as below.
 
     Discovery reads 0 and 100 as *strictly* outside the reference range. Reserve
@@ -1757,12 +1820,16 @@ def _prs_percentile(raw, lattice) -> float | None:
     """
     if not lattice:
         return None
-    if raw < lattice[0]:
+    # Region workers and the genome can add identical weights in different
+    # orders. With cancellation, the sum of absolute contributions sets the
+    # roundoff scale, not the tiny residual. Never use a fixed absolute floor.
+    tolerance = 8 * math.ulp(max(abs(raw), abs_sum))
+    lower = bisect.bisect_left(lattice, raw - tolerance)
+    upper = bisect.bisect_right(lattice, raw + tolerance)
+    if upper == 0:
         return 0.0
-    if raw > lattice[-1]:
+    if lower == len(lattice):
         return 100.0
-    lower = bisect.bisect_left(lattice, raw)
-    upper = bisect.bisect_right(lattice, raw)
     rank = 50.0 * (lower + upper) / len(lattice)
     return max(0.1, min(99.9, round(rank, 1)))
 
@@ -1917,7 +1984,8 @@ def _build_callable_lookup(conn):
 # the prs.db file). Bump on any change that alters raw scores. v2: multi-allelic/missing/
 # ==effect other_allele matched; indel vs SNV record-kind check; hom-ref fallback only
 # where the genome has no record.
-_PRS_SCORING_VERSION = 2
+# v3: split calls, panel missing genotypes and refreshed reference alleles.
+_PRS_SCORING_VERSION = 3
 
 # Genome-only coverage changes must refresh old raw scores, but do not change
 # panel scoring. v1 handles aliases/nested intervals and atomic coverage changes.
@@ -1956,10 +2024,11 @@ def _prs_distributions_current(conn) -> bool:
     return row is not None and row[0] == str(_PRS_SCORING_VERSION)
 
 
-def _score_models(model_rows, by_pos, wtype, callable_at=None):
+def _score_models(model_rows, by_pos, wtype, callable_at=None, include_scale=False):
     """Sum the per-variant effect dosages for one score against the genome's calls in
     `by_pos` ({(_norm_chrom(chrom), pos): [variant rows]}). Returns
-    (raw, used, mapped, palindromic, effect_eq_ref_frac). THE single source of truth for
+    (raw, used, mapped, palindromic, effect_eq_ref_frac), optionally followed by
+    the sum of absolute contributions for tie detection. The single source of truth for
     PRS raw scoring —
     shared by the polygenic_scores query path and build_prs_precomputed, so the
     precomputed table can never drift from what a live query would compute.
@@ -1971,6 +2040,7 @@ def _score_models(model_rows, by_pos, wtype, callable_at=None):
     actually sequenced; no-coverage sites fall through to mean-imputation — matching how
     the panel mean-imputes a sample's missing genotype, so no-coverage sites don't pin
     effect==ref scores to the distribution extremes."""
+    abs_sum = 0.0
     raw = 0.0
     used = 0
     palindromic = False
@@ -1990,14 +2060,18 @@ def _score_models(model_rows, by_pos, wtype, callable_at=None):
         nc, pos = _norm_chrom(m["chrom"]), int(m["pos"])
         dosage = None
         recs = by_pos.get((nc, pos), [])
-        for v in recs:
+        if len(recs) > 1:
+            dosage, pal = _split_dosage(
+                ((v["ref"], v["alt"], _gt_alleles(v["gt"], v["ref"], v["alt"]))
+                 for v in recs), m["effect_allele"], m["other_allele"])
+            palindromic |= dosage is not None and pal
+        elif recs:
+            v = recs[0]
             al = _gt_alleles(v["gt"], v["ref"], v["alt"])
             if al and len(al) == 2:
-                d, pal = _effect_dosage(al, m["effect_allele"], m["other_allele"],
-                                        (v["ref"], v["alt"]))
-                if d is not None:
-                    dosage, palindromic = d, palindromic or pal
-                    break
+                dosage, pal = _effect_dosage(al, m["effect_allele"], m["other_allele"],
+                                             (v["ref"], v["alt"]))
+                palindromic |= dosage is not None and pal
         if dosage is None and not recs and m["ref_allele"] and (
                 callable_at is None or callable_at(nc, pos)):
             # Uncalled site that IS in the reference panel -> homozygous reference (a
@@ -2016,14 +2090,26 @@ def _score_models(model_rows, by_pos, wtype, callable_at=None):
             used += 1
         else:  # mean-impute, never silently 0 (coverage still reports it)
             dosage = 2.0 * (m["effect_allele_freq"] or 0.0)
-        raw += w * dosage
-    return raw, used, len(model_rows), palindromic, (n_effeqref / n_panel if n_panel else 0.0)
+        contribution = w * dosage
+        raw += contribution
+        abs_sum += abs(contribution)
+    result = raw, used, len(model_rows), palindromic, (n_effeqref / n_panel if n_panel else 0.0)
+    return (*result, abs_sum) if include_scale else result
 
 
 def _polygenic_scores(topics, score_id, trait, min_coverage, population,
                       order_by, limit, offset, best_per_trait=False) -> PrsOut:
     pop_known = _pop_known(population)
+    # Pin the signature before opening the catalog. A swap must never pair
+    # yesterday's distributions with today's precomputed genome scores.
+    prs_path = config.prs_db_path()
+    try:
+        sig = _prs_precompute_sig(prs_path)
+    except OSError:
+        raise NotFound("prs data is not available on this server", entity="prs",
+                       suggestion="set $PRS_DB to a valid path") from None
     with closing(config.connect_ro("prs")) as prs:
+        prs.execute("BEGIN")
         valid = {r["topic"] for r in prs.execute(
             "SELECT DISTINCT topic FROM prs_score_topics")}
         if topics:
@@ -2061,7 +2147,13 @@ def _polygenic_scores(topics, score_id, trait, min_coverage, population,
     # precompute is skipped (graceful degradation); but if NONE of the matched scores are
     # precomputed, the precompute is stale/absent for this catalog — that's an operator
     # error, not "no matches", so we raise instead of silently returning empty.
-    sig = _prs_precompute_sig(config.prs_db_path())
+    try:
+        same_catalog = sig == _prs_precompute_sig(prs_path)
+    except OSError:
+        same_catalog = False
+    if not same_catalog:
+        raise GenoscopeError("PRS catalog changed during lookup", entity="prs",
+                             suggestion="retry the query against the new catalog")
     pre: dict = {}
     with closing(config.connect_ro("genome")) as gn:
         # A concurrent coverage update also invalidates the precompute. Read both
@@ -2074,7 +2166,8 @@ def _polygenic_scores(topics, score_id, trait, min_coverage, population,
         has_callable = _has_table(gn, "callable_regions")
         estimated = has_callable and coverage_source(gn) == "estimated"
         cols = ("score_id,raw_score,variants_used,variants_mapped,palindromic"
-                + (",ref_frac" if _has_columns(gn, "prs_precomputed", "ref_frac") else ""))
+                + (",ref_frac" if _has_columns(gn, "prs_precomputed", "ref_frac") else "")
+                + (",abs_sum" if _has_columns(gn, "prs_precomputed", "abs_sum") else ",0 AS abs_sum"))
         try:
             for r in gn.execute(
                     f"SELECT {cols} FROM prs_precomputed WHERE catalog_sig=?", (sig,)):
@@ -2123,7 +2216,7 @@ def _polygenic_scores(topics, score_id, trait, min_coverage, population,
                 ref_pop = max(sd, key=lambda q: sd[q][1] or 0)  # most-populated panel
                 if population:
                     ancestry_flag = "reference_population_mismatch"
-            pct = _prs_percentile(raw, sd[ref_pop][0])
+            pct = _prs_percentile(raw, sd[ref_pop][0], p["abs_sum"])
         else:
             caveats.append("no_reference_distribution")
         if coverage < _PRS_LOW_COVERAGE:
@@ -2300,7 +2393,7 @@ def _pmids_in_corpus(pmids) -> set:
 
 # ── `next` builders (each takes the finished result and the call arguments) ──
 def _variant_next(rsid) -> list[str]:
-    rsid = _norm_rsid(rsid)
+    rsid = _exact_rsid(rsid)
     if rsid and _has_genotype_attrs(rsid):
         return [f"query_findings(rsid={rsid!r})"]
     return []

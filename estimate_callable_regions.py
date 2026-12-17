@@ -65,6 +65,20 @@ def _sites(vcf_path: str):
             yield parts[0], int(parts[1]), int(vals[i])
 
 
+def _distinct_sites(vcf_path):
+    """Collapse all records at a position before grading either adjacent span."""
+    pending = None
+    for chrom, pos, dp in _sites(vcf_path):
+        if pending is not None:
+            if pending[0] == chrom and pending[1] == pos:
+                dp = min(dp, pending[2])
+            else:
+                yield pending
+        pending = chrom, pos, dp
+    if pending is not None:
+        yield pending
+
+
 def estimate(vcf_path: str, max_gap: int = 20000, callable_min: float = 10.0,
              low_min: float = 1.0):
     """Yield merged BED rows (chrom, start0, end, status, mean_dp). Each segment
@@ -78,11 +92,8 @@ def estimate(vcf_path: str, max_gap: int = 20000, callable_min: float = 10.0,
             yield (run[0], run[1], run[2], run[3], round(run[4] / (run[2] - run[1]), 1))
 
     prev = None
-    for chrom, pos, dp in _sites(vcf_path):
-        if prev is not None and prev[0] == chrom and 0 <= pos - prev[1] <= max_gap:
-            if pos == prev[1]:
-                prev = (chrom, pos, min(dp, prev[2]))
-                continue
+    for chrom, pos, dp in _distinct_sites(vcf_path):
+        if prev is not None and prev[0] == chrom and 0 < pos - prev[1] <= max_gap:
             st = bcr.classify(min(dp, prev[2]), callable_min, low_min)
             seg_len = pos - prev[1]
             seg_dp = (dp + prev[2]) / 2 * seg_len
@@ -120,6 +131,7 @@ def main(argv: list[str] | None = None) -> int:
         if not os.path.exists(p):
             print(f"ERROR: not found: {p}", file=sys.stderr)
             return 1
+    original = os.stat(args.genome)
     bed = os.path.join(os.path.dirname(os.path.abspath(args.genome)),
                        "callable.estimated.bed")
     # Do not publish a partial sidecar or overwrite an older track on a parsing error.
@@ -127,14 +139,17 @@ def main(argv: list[str] | None = None) -> int:
     tmp = out.name
     try:
         with out:
+            out.write(bcr.ESTIMATED_HEADER + "\n")
             for row in estimate(args.vcf, args.max_gap, args.callable_min_dp,
                                 args.low_min_dp):
                 out.write("\t".join(map(str, row)) + "\n")
         n = bcr.build(tmp, args.genome, args.callable_min_dp, args.low_min_dp,
-                      vcf_path=args.vcf, estimated=True)
+                      vcf_path=args.vcf, estimated=True, expected_genome=original)
         if not n:
             print("skipped: no usable depth or filtered calls", file=sys.stderr)
             return 2
+        if not os.path.samestat(original, os.stat(args.genome)):
+            raise RuntimeError("genome changed before publishing the estimated BED")
         os.replace(tmp, bed)
     finally:
         if os.path.exists(tmp):

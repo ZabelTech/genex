@@ -1,4 +1,5 @@
 """Contract checks for missing evidence, lookup identity, and citation harvesting."""
+import json
 import os
 import shutil
 import sqlite3
@@ -8,6 +9,10 @@ from contextlib import chdir, closing
 from pathlib import Path
 from unittest.mock import patch
 
+import build_pop_freq
+import build_search_index
+import build_snpedia_db
+import pmid_metadata
 import rsid_to_pmid
 import webapp
 from build_gene_lookup import gene_symbol
@@ -26,6 +31,132 @@ class EvidenceReview(unittest.TestCase):
     def edit(self, db, sql, args=()):
         with closing(sqlite3.connect(self.paths[db])) as con, con:
             con.execute(sql, args)
+
+    def test_incomplete_or_malformed_criteria_cannot_fire(self):
+        for rule in ("rs101(A;G) and rs101(C;C)", "rs101(A;G),rs101(C;C)",
+                     "not(rs101())", "not(rs101(A;))", "not(rs101(A;G;T))",
+                     "not(rs101(A/G))", "atleast(1rs101(G))"):
+            with self.subTest(rule=rule):
+                rules = {"gs1": rule, "gs2": "not(gs1)"}
+                for gs in rules:
+                    self.assertIsNone(tools._gs_fires(gs, {"rs101": ["A", "G"]},
+                                                      {}, rules, {}, set()))
+
+    def test_clumps_respect_chromosome_aliases_and_local_block_ids(self):
+        # Chromosome 6 already has a block numbered 1. Its members have
+        # different genes, so a failed chromosome match drops the grouping.
+        self.edit("snpedia", "INSERT INTO ld_blocks VALUES ('1',1009,1012,1,'EUR')")
+        for label in ("6", "chr6"):
+            with self.subTest(label=label):
+                self.edit("genome", "UPDATE variants SET chrom=? WHERE chrom='6'", (label,))
+                page = run(tools.query_findings(clump=True, limit=100))
+                leads = {f.id: f for f in page.findings}
+                self.assertIn("rs101", leads)
+                self.assertEqual(leads["rs203"].clump_members, ["rs201", "rs202"])
+                lens = run(tools.discover(lens="good_news", min_evidence="D", limit=25))
+                shown = {i.id: i for i in lens.insights}
+                self.assertIn("rs101", shown)
+                self.assertEqual([shown[rs].clump_size for rs in ("rs201", "rs202", "rs203")
+                                  if rs in shown], [3])
+
+    def test_other_ids_cannot_resolve_to_articles(self):
+        for pmid in ("rs1001", "PMC1001", "PMID: 1001,1002", "1001x", "10.1001/abc"):
+            with self.subTest(pmid=pmid):
+                self.assertIsInstance(run(tools.search_literature(pmid=pmid)), ErrorOut)
+        for pmid in ("1001", "PMID: 1001", "pmid1001", "  PMID 1001  "):
+            with self.subTest(pmid=pmid):
+                self.assertEqual(run(tools.search_literature(pmid=pmid)).articles[0].pmid,
+                                 "1001")
+
+    def test_variant_drilldown_needs_an_actual_rsid(self):
+        self.edit("genome", "UPDATE variants SET rsid='marker101' WHERE rsid='rs101'")
+        self.assertEqual(run(tools.query_variant(chrom="1", pos=1010)).next, [])
+
+    def test_retractions_remain_visible_without_tiers(self):
+        self.edit("pubmed", "ALTER TABLE articles DROP COLUMN evidence_tier")
+        # A retraction remains known when the quality annotation is unavailable.
+        out = run(tools.query_findings(keyword="zebrafishword"))
+        flags = {f.id: f.retracted for f in out.findings}
+        self.assertIs(flags["1007"], True)
+        self.assertIs(flags["1001"], False)
+        clean = run(tools.query_findings(keyword="zebrafishword", include_retracted=False))
+        self.assertEqual(clean.retracted_excluded, 2)
+        self.assertFalse({"1007", "1008"} & {f.id for f in clean.findings})
+        self.assertIs(run(tools.search_literature(pmid="1007")).articles[0].retracted, True)
+        hidden = run(tools.search_literature(pmid="1007", include_retracted=False))
+        self.assertEqual((hidden.articles, hidden.retracted_excluded), ([], 1))
+
+    def test_metadata_refresh_migrates_existing_corpus_and_keeps_retractions(self):
+        # A pre-tier corpus has the raw metadata but neither derived column.
+        path = self.root / "legacy.sqlite"
+        article = """<PubmedArticle><MedlineCitation><PMID>1</PMID><Article>
+                     <PublicationTypeList><PublicationType>Retracted Publication</PublicationType>
+                     </PublicationTypeList></Article></MedlineCitation></PubmedArticle>"""
+        with closing(sqlite3.connect(path)) as db, db:
+            db.executescript(pmid_metadata.DDL)
+            db.execute("ALTER TABLE articles DROP COLUMN retracted")
+            db.execute("ALTER TABLE articles DROP COLUMN evidence_tier")
+            db.execute("INSERT INTO articles(pmid,raw_xml) VALUES ('1',?)", (article,))
+        ids = self.root / "pmids"
+        ids.write_text("2\n")
+        new = article.replace(">1<", ">2<").replace("Retracted Publication", "Meta-Analysis")
+        response = f"<PubmedArticleSet>{new}</PubmedArticleSet>".encode()
+        with patch.object(pmid_metadata.ncbi, "request", return_value=response):
+            self.assertEqual(pmid_metadata.main([str(ids), "-o", str(path)]), 0)
+        with closing(sqlite3.connect(path)) as db:
+            records = db.execute("SELECT pmid,evidence_tier,retracted FROM articles "
+                                 "ORDER BY pmid").fetchall()
+        self.assertEqual(records, [("1", 1, 1), ("2", 4, 0)])
+
+    def test_unrelated_pages_cannot_match_an_rsid_by_numeric_suffix(self):
+        self.edit("snpedia", "INSERT INTO snpedia_pages VALUES (999,'Gs101','now',?)",
+                  (json.dumps({"revisions": [{"*": "uniquesearchword"}]}),))
+        for indexed in (False, True):
+            with self.subTest(indexed=indexed):
+                if indexed:
+                    with closing(sqlite3.connect(self.paths["snpedia"])) as db, db:
+                        build_search_index.build_snpedia_fts(db)
+                self.assertEqual(run(tools.query_findings(keyword="uniquesearchword")).findings, [])
+                found = run(tools.query_findings(keyword="rs101")).findings
+                self.assertIn("rs101", [f.id for f in found])
+
+    def test_population_rebuild_failure_preserves_existing_frequencies(self):
+        path = self.root / "prior.db"
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript("""
+                CREATE TABLE pop_freq(rsid, population, genotype, freq);
+                INSERT INTO pop_freq VALUES ('rs1','EUR','A;G',0.2);
+                CREATE TABLE snpedia_pages(title, raw_json);
+                INSERT INTO snpedia_pages VALUES ('Rs1','{}');
+            """)
+        with patch.object(build_pop_freq, "_wikitext", side_effect=ValueError("broken page")):
+            with self.assertRaisesRegex(ValueError, "broken page"):
+                build_pop_freq.build_pop_freq(str(path))
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(db.execute("SELECT freq FROM pop_freq").fetchall(), [(0.2,)])
+
+    def test_population_genotypes_use_same_strand_as_the_finding(self):
+        page = """{{Rsnum|rsid=123|Orientation=plus|StabilizedOrientation=minus}}
+{{population diversity
+| geno1=(A;A)
+| geno2=(A;C)
+| geno3=(C;C)
+| CEU | 30 | 40 | 30
+| JPT | 30 |    | 70
+| CHB | 25 | 50 | 25
+}}"""
+        geno = "{{Genotype|rsid=123|allele1=A|allele2=C}}"
+        for pid, title, body in [(997, "Rs123", page), (998, "Rs123(A;C)", geno)]:
+            self.edit("snpedia", "INSERT INTO snpedia_pages VALUES (?,?,'now',?)",
+                      (pid, title, json.dumps({"revisions": [{"*": body}]})))
+        self.edit("genome", """INSERT INTO variants (chrom,pos,rsid,ref,alt,gt)
+                  VALUES ('1', 123, 'rs123', 'T', 'G', '0/1')""")
+        build_snpedia_db.derive(self.paths["snpedia"])
+        build_pop_freq.build_pop_freq(self.paths["snpedia"])
+        for pop, expected in (("EUR", 0.4), ("EAS", 0.5)):
+            with self.subTest(pop=pop):
+                f = run(tools.query_findings(rsid="rs123", population=pop)).findings[0]
+                self.assertEqual(f.population_geno_freq, expected)
 
     def test_r07_an_unread_site_cannot_satisfy_a_negation(self):
         rule = "and(rs101(A;G),not(rs102(C;T)))"

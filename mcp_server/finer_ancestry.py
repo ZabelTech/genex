@@ -31,7 +31,7 @@ from . import tools
 from .coverage import coverage_source
 
 _log = logging.getLogger("genoscope.finer_ancestry")
-_GT_SPLIT = re.compile(r"[/|]")
+_DIPLOID_GT = re.compile(r"[01][/|][01]")
 
 SCHEMA_VERSION = 1
 
@@ -291,14 +291,10 @@ def score(dos, panel):
 def gt_alt_copies(gt, ref, alt, want_ref, want_alt):
     """ALT copies at a panel marker from one genoscope `variants` row, or None if the row
     is a no-call or is not the panel's REF/ALT pair."""
-    if ref != want_ref or alt != want_alt or not gt:
+    if ref != want_ref or alt != want_alt or not isinstance(gt, str):
         return None
-    n = 0
-    for i in _GT_SPLIT.split(gt.strip()):
-        if i in (".", ""):
-            return None
-        n += 1 if i == "1" else 0
-    return n
+    # Both likelihoods assume exactly two copies of a biallelic autosomal SNP.
+    return gt.count("1") if _DIPLOID_GT.fullmatch(gt.strip()) else None
 
 
 # ── output models (defined here, never in lineage.py, so there is no import cycle) ────
@@ -524,7 +520,17 @@ def _read_panel(path):
         con.close()
 
     descriptions = {p["pop"]: p["description"] for p in pops}
-    if not pops or not groups or not markers:
+    if (len(pops) < 2 or not groups or not markers or meta["assembly"] != "GRCh37"
+            or len(markers) != meta["n_markers"]):
+        raise PanelUnavailable(REASON_UNREADABLE)
+    if (not all(math.isfinite(meta[k]) for k in META_FLOAT_KEYS)
+            or meta["temper"] <= 0 or not 0 < meta["min_usable_fraction"] <= 1):
+        raise PanelUnavailable(REASON_UNREADABLE)
+    # zip() in panel_tables would silently truncate the likelihood vectors at
+    # the first short row, and clamping an invalid frequency can favour a group.
+    if any(not isinstance(fs, list) or len(fs) != len(pops)
+           or any(type(f) not in (int, float) or not 0 <= f <= 1 for f in fs)
+           for fs in freqs):
         raise PanelUnavailable(REASON_UNREADABLE)
     gap = dict(gap_row) if gap_row is not None else None
     if not gap or not descriptions.get(gap.get("population")) \
@@ -587,7 +593,7 @@ def read_genome(gn, markers, has_track):
         by_site.setdefault((bare, int(pos)), []).append((i, ref, alt))
         by_chrom.setdefault(bare, []).append(int(pos))
     dos = [0] * len(markers)
-    matched, saw_other = set(), set()
+    matched, saw_other, ambiguous = set(), set(), set()
     for bare, positions in sorted(by_chrom.items()):
         names = (bare, f"chr{bare}")
         step = MAX_BIND_VARS - len(names)
@@ -600,13 +606,22 @@ def read_genome(gn, markers, has_track):
             for row in gn.execute(sql, (*names, *chunk)):
                 site = (tools._norm_chrom(row[0]), int(row[1]))
                 for i, ref, alt in by_site.get(site, ()):
-                    n = gt_alt_copies(row[4], row[2], row[3], ref, alt)
-                    if n is None:
+                    r, a, gt = row[2], row[3], row[4]
+                    if (r, a) != (ref, alt):
                         saw_other.add(i)
+                        # A called competing SNP cannot be the panel's REF. An
+                        # unused split ALT or unrelated anchored indel can coexist.
+                        if len(r or "") == len(a or "") == 1 and (
+                                r != ref or gt not in ("0/0", "0|0")):
+                            ambiguous.add(i)
+                        continue
+                    n = gt_alt_copies(gt, r, a, ref, alt)
+                    if n is None or (i in matched and dos[i] != n):
+                        ambiguous.add(i)
                     else:
                         dos[i] = n
                         matched.add(i)
-    missed = set(saw_other) - matched
+    missed = (saw_other - matched) | ambiguous
     if callable_at is not None:
         for (bare, pos), entries in by_site.items():
             if callable_at(bare, pos):

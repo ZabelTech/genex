@@ -77,6 +77,50 @@ class ClinicalRegressionTests(unittest.TestCase):
         self.assertEqual(findings["chrX"].interpretation, "x_linked_hemizygous")
         self.assertEqual(findings["chrM"].interpretation, "mitochondrial_variant")
 
+    def test_clinvar_matches_contig_aliases_without_changing_locus_identity(self):
+        """Contig spelling cannot change a location-specific rule or chromosome class."""
+        from tests.test_clinical_variants import build_world, call, g, rec
+
+        catalog = [rec(6, 26093141, 1, "G", "A", gene="HFE:3077"),
+                   rec("X", 15000000, 2, "G", "A", gene="ABCD1:1"),
+                   rec("MT", 150, 3, "G", "A", gene="MT-TEST:2"),
+                   rec(6, 26093141, 4, "G", "T", gene="OTHER:3")]
+        for i, labels in enumerate([("6", "X", "MT"), ("chr6", "chrX", "M"),
+                                    ("CHR6", "x", "chrMT")]):
+            with self.subTest(labels=labels):
+                genome = [(labels[0], 26093141, "rs1800562", "G", "A", "1/1"),
+                          (labels[1], 15000000, None, "G", "A", "1"),
+                          (labels[2], 150, None, "G", "A", "1")]
+                paths = build_world(self.root, genome, catalog,
+                                    [g("HFE"), g("ABCD1", "X-linked"), g("MT-TEST", "Mitochondrial")],
+                                    name=f"aliases{i}")
+                out = call(paths)
+                self.assertEqual(out.total_matches, 3)
+                found = {f.chrom: f for f in out.findings}
+                self.assertTrue(found["chr6"].acmg_reportable)
+                self.assertEqual(found["chrX"].interpretation, "x_linked_hemizygous")
+                self.assertEqual(found["chrM"].interpretation, "mitochondrial_variant")
+
+    def test_sparse_genome_note_respects_direct_measurements(self):
+        """A targeted panel can fully cover a single-variant gene."""
+        gene = "ABCG2"
+        out = self.fixture.call([self.data.row(gene, "rs2231142", "0/0")], gene=gene,
+                                wgs=False)
+        self.assertEqual(out.genes[0].phenotype, "Normal Function")
+        self.assertNotIn("none is called normal", " ".join(out.notes))
+
+    def test_gencc_preserves_modes_with_and_without_mondo(self):
+        """A missing disease mapping still contributes gene-level evidence."""
+        from build_clinvar import load_gencc
+        from tests.test_clinical_variants import g, make_gencc
+
+        tsv = self.root / "gencc.tsv"
+        make_gencc(tsv, [g("A"), g("A", "Autosomal dominant", mondo="OMIM:1234")])
+        rows, _, covered = load_gencc(tsv, {"A"})
+        self.assertEqual(covered, 1)
+        self.assertCountEqual(rows, [("A", "MONDO:0000001", "AR", "Definitive"),
+                                     ("A", None, "AD", "Definitive")])
+
     def test_r10_weak_reference(self):
         """One low-quality reference row cannot justify high confidence."""
         for gene, site in (("CYP3A5", "rs776746"), ("DPYD", "rs1801265"),

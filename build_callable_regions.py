@@ -38,8 +38,11 @@ import os
 import sqlite3
 import sys
 from contextlib import closing
+from pathlib import Path
 
-from mcp_server.coverage import chrom_key
+from mcp_server.coverage import chrom_aliases, chrom_key
+
+ESTIMATED_HEADER = "#genoscope_coverage=estimated"
 
 
 def classify(mean_dp: float, callable_min: float, low_min: float) -> str:
@@ -79,6 +82,8 @@ def parse_line(line: str, callable_min: float, low_min: float):
         raise ValueError(f"invalid BED interval {chrom}:{start}-{end}")
     if mean_dp is not None and (not math.isfinite(mean_dp) or mean_dp < 0):
         raise ValueError(f"invalid depth: {mean_dp}")
+    if chrom not in chrom_aliases(chrom):
+        chrom = chrom_key(chrom)  # normalise uncommon case (CHR1, chrm)
     return (chrom, int(start) + 1, int(end), status, mean_dp)  # BED -> 1-based inclusive
 
 
@@ -95,13 +100,23 @@ def _filtered_sites(vcf_path):
     discarded records and partial genotypes must block imputation at their POS,
     even for an uploaded coverage BED and even if DP is missing.
     """
+    header = seen = False
     with _open(vcf_path) as fh:
         for line in fh:
             if line.startswith("#"):
+                if line.startswith("#CHROM\t"):
+                    cols = line.rstrip().split("\t")
+                    if header or len(cols) != 10 or not cols[-1].strip():
+                        raise ValueError("coverage requires one VCF sample")
+                    header = True
                 continue
             fields = line.rstrip().split("\t", 10)
-            if len(fields) != 10:
-                raise ValueError("coverage requires one VCF sample")
+            if not header or len(fields) != 10:
+                raise ValueError("coverage requires one VCF sample and a #CHROM header")
+            pos = int(fields[1])
+            if not fields[0] or pos <= 0:
+                raise ValueError("invalid raw VCF position")
+            seen = True
             filt = fields[6]
             fmt = fields[8].split(":")
             sample = fields[9].split(":")
@@ -110,7 +125,9 @@ def _filtered_sites(vcf_path):
             if filt == "RefCall" and gt in ("0", "0/0", "0|0"):
                 continue
             if filt != "PASS" or "." in gt or not gt:
-                yield chrom_key(fields[0]), int(fields[1])
+                yield chrom_key(fields[0]), pos
+    if not seen:
+        raise ValueError("raw VCF has no records for coverage verification")
 
 
 def _regions(conn):
@@ -141,28 +158,43 @@ def _regions(conn):
 
 
 def build(bed_path: str, db_path: str, callable_min: float = 10.0,
-          low_min: float = 1.0, *, vcf_path=None, estimated=False) -> int:
+          low_min: float = 1.0, *, vcf_path=None, estimated=False,
+          expected_genome: os.stat_result | None = None) -> int:
     """Validate before replacing coverage. A failed import keeps the old scoring inputs."""
     # Older jobs may reimport the estimator's sidecar. It contains interpolated
     # depths only. Reconstruct the exclusions from the same raw input.
-    if os.path.basename(bed_path) == "callable.estimated.bed":
-        if not vcf_path:
-            raise ValueError("estimated coverage requires the raw VCF (--vcf)")
-        estimated = True
+    sidecar = os.path.basename(bed_path) == "callable.estimated.bed"
     if not 0 <= low_min <= callable_min or not math.isfinite(callable_min):
         raise ValueError("require finite thresholds 0 <= low_min <= callable_min")
-    with closing(sqlite3.connect(db_path, timeout=120)) as conn, conn:
+    # The CLI operates on an existing upload. Standalone callers can also
+    # create a new database from scratch.
+    target = Path(db_path).resolve().as_uri() + "?mode=rw" if expected_genome else db_path
+    with closing(sqlite3.connect(target, timeout=120, uri=expected_genome is not None)) as conn, conn:
+        original = expected_genome or os.stat(db_path)
         conn.execute("CREATE TEMP TABLE incoming(k,chrom,start INTEGER,end INTEGER,status,dp)")
         conn.execute("CREATE TEMP TABLE excluded(k,pos INTEGER,PRIMARY KEY(k,pos)) WITHOUT ROWID")
         with _open(bed_path) as fh:
-            rows = (parse_line(line, callable_min, low_min) for line in fh)
-            conn.executemany("INSERT INTO incoming VALUES (?,?,?,?,?,?)",
-                             ((chrom_key(r[0]), *r) for r in rows if r is not None))
+            def rows():
+                nonlocal sidecar
+                for line in fh:
+                    if line.rstrip() == ESTIMATED_HEADER:
+                        sidecar = True
+                    row = parse_line(line, callable_min, low_min)
+                    if row is not None:
+                        yield (chrom_key(row[0]), *row)
+            conn.executemany("INSERT INTO incoming VALUES (?,?,?,?,?,?)", rows())
+        estimated = estimated or sidecar
+        if sidecar and not vcf_path:
+            raise ValueError("estimated coverage requires the raw VCF (--vcf)")
         if vcf_path:
             conn.executemany("INSERT OR IGNORE INTO excluded VALUES (?,?)",
                              _filtered_sites(vcf_path))
         conn.commit()  # only temporary tables so far
+        if not os.path.samestat(original, os.stat(db_path)):
+            raise RuntimeError("genome changed while preparing coverage")
         conn.execute("BEGIN IMMEDIATE")
+        if not os.path.samestat(original, os.stat(db_path)):
+            raise RuntimeError("genome changed while waiting to write coverage")
         if not vcf_path and conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='callable_regions'").fetchone():
             # A later coverage-only replacement must not erase known failed calls.
@@ -204,7 +236,8 @@ def main(argv: list[str] | None = None) -> int:
         if not os.path.exists(p):
             print(f"ERROR: not found: {p}", file=sys.stderr)
             return 1
-    n = build(args.bed, args.genome, args.callable_min_dp, args.low_min_dp, vcf_path=args.vcf)
+    n = build(args.bed, args.genome, args.callable_min_dp, args.low_min_dp,
+              vcf_path=args.vcf, expected_genome=os.stat(args.genome))
     print(f"Done: {n:,} callable_regions rows -> {args.genome}", file=sys.stderr)
     return 0
 

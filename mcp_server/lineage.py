@@ -35,7 +35,8 @@ from .schemas import Capped, ErrorOut
 from .tools import (Y_CALLS_MALE_MIN, _determine_genotype, _fold_stats,
                     _FunCtx, _gt_alleles, _has_columns, _has_pop_freq, _has_table, _hint,
                     _HAP, _HET, _infer_ancestry, _load_panel, _looks_like_wgs,
-                    _low_confidence, _meta_values, _PAR_GRCH37, _sex_check, _stored_stats,
+                    _low_confidence, _meta_values, _PAR_GRCH37, _PLACEHOLDER_ALTS,
+                    _sex_check, _stored_stats,
                     tool_guard)
 
 _log = logging.getLogger("genoscope.lineage")
@@ -568,6 +569,18 @@ def maternal_from_rows(rows, tree, unverified_reference=False) -> MaternalSectio
     return _score_section(profile, st, uncertain, caveats, tree, unverified_reference)
 
 
+def _lineage_alleles(row):
+    """chrM and chrY callers emit haploid or diploid GTs. An index selecting
+    a missing allele or a spanning deletion cannot support a lineage marker."""
+    al = _gt_alleles(row["gt"], row["ref"], row["alt"])
+    if not al or len(al) > 2:
+        return None
+    al = [(a or "").upper() for a in al]
+    if any(not a or a == "*" or a in _PLACEHOLDER_ALTS for a in al):
+        return None
+    return al
+
+
 def _mt_profile(rows, tree):
     """Steps 1-8. -> (unavailable section or None, profile set, stats, uncertain, caveats)."""
     st = ProfileStats(rows_read=len(rows))
@@ -614,12 +627,11 @@ def _mt_profile(rows, tree):
     tokens, uncertain = [], []
     for r in good:
         ref = (r["ref"] or "").upper()
-        alleles = _gt_alleles(r["gt"], r["ref"], r["alt"])
-        if alleles is None:
+        al = _lineage_alleles(r)
+        if al is None:
             st.skipped_unparseable += 1
             continue
-        al = [a.upper() for a in alleles]
-        if not al or all(a == ref for a in al):
+        if all(a == ref for a in al):
             continue                                    # 0/0: reference, not a call
         if len(set(al)) == 1:
             toks = row_tokens(int(r["pos"]), ref, al[0])
@@ -1032,10 +1044,9 @@ def _y_deleted_spans(by_pos):
 
 def _y_row_kind(r):
     """-> 'het' | 'nocall' | 'homref' | 'homalt' for one usable chrY row."""
-    al = _gt_alleles(r["gt"], r["ref"], r["alt"])
+    al = _lineage_alleles(r)
     if al is None:
         return "nocall"
-    al = [a.upper() for a in al]
     if len(set(al)) > 1:
         return "het"
     return "homref" if al[0] == (r["ref"] or "").upper() else "homalt"

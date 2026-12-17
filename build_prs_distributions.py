@@ -46,7 +46,9 @@ from pathlib import Path
 
 import numpy as np
 
-from mcp_server.tools import (_effect_dosage, _gt_alleles, _prs_freq_expr,
+from mcp_server.config import catalog_sig
+from mcp_server.coverage import chrom_aliases, chrom_key as _norm_chrom
+from mcp_server.tools import (_effect_dosage, _gt_alleles, _prs_freq_expr, _split_dosage,
                                _PRS_SCORING_VERSION)
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -61,10 +63,6 @@ _W: dict = {}
 
 def _open(path: str):
     return gzip.open(path, "rt") if path.endswith(".gz") else open(path)
-
-
-def _norm_chrom(c: str) -> str:
-    return c[3:] if c.lower().startswith("chr") else c
 
 
 def load_samples(path: str) -> dict[str, str]:
@@ -91,27 +89,25 @@ def _freq_sql(conn, fill_eaf: bool) -> str:
 
 
 def load_models(prs_db: str, fill_eaf: bool = False) -> dict[str, dict]:
-    """{score_id: {weight_type, variants: {(chrom,pos): (ea, oa, w, freq)}}}."""
+    """Keep every stored weight, even where contig spellings share a lookup key."""
     conn = sqlite3.connect(prs_db)
     conn.row_factory = sqlite3.Row
     out: dict[str, dict] = {}
     try:
         for r in conn.execute("SELECT score_id, weight_type FROM prs_scores"):
-            out[r["score_id"]] = {"weight_type": r["weight_type"], "variants": {}}
+            out[r["score_id"]] = {"weight_type": r["weight_type"], "variants": []}
         for r in conn.execute("SELECT score_id,chrom,pos,effect_allele,other_allele,"
                               f"weight,{_freq_sql(conn, fill_eaf)} AS effect_allele_freq "
-                              "FROM prs_models"):
+                              "FROM prs_models ORDER BY score_id,chrom,pos"):
             s = out.get(r["score_id"])
             if s is not None:
-                s["variants"][(_norm_chrom(str(r["chrom"])), int(r["pos"]))] = (
-                    r["effect_allele"], r["other_allele"], r["weight"],
-                    r["effect_allele_freq"])
+                s["variants"].append(tuple(r)[1:])
     finally:
         conn.close()
     return out
 
 
-def _parse_site(f: list[str], positions: set):
+def _parse_site(f: list[str], positions: set, n_samples=None):
     """One split VCF data row -> ((chrom,pos),(ref,alt,kind,data)) or None when off-target.
     Shared by the streaming reader and the per-region parallel workers.
       - kind='bi' (biallelic SNP): data = int8 ALT-allele dosage per sample (0/1/2; -1
@@ -122,17 +118,49 @@ def _parse_site(f: list[str], positions: set):
         return None
     ref, alt = f[3].upper(), f[4].upper()
     fmt = f[8].split(":")
-    gi = fmt.index("GT") if "GT" in fmt else 0
     cells = f[9:]
-    gts = cells if (len(fmt) == 1 and gi == 0) else \
-        [s.split(":")[gi] if s else "./." for s in cells]
+    if n_samples is not None and len(cells) != n_samples:
+        raise ValueError(f"panel sample count mismatch at {chrom}:{pos}")
+    if fmt == ["GT"]:
+        gts = cells
+    elif "GT" in fmt:
+        gi = fmt.index("GT")
+        gts = [values[gi] if len(values) > gi else "./."
+               for values in (s.split(":") for s in cells)]
+    else:
+        gts = ["./."] * len(cells)
     if len(ref) == 1 and len(alt) == 1:
-        # GT is 'a|b' / 'a/b' (3 ASCII bytes); count '1' (49) alleles, '.' (46)=missing
-        u = np.array(gts, dtype="S3").view(np.uint8).reshape(len(gts), 3)
+        # Only the eight exact diploid genotypes are valid. A fourth byte
+        # detects extra alleles which a three-byte dtype would silently drop.
+        u = np.array(gts, dtype="S4").view(np.uint8).reshape(len(gts), 4)
+        valid = (((u[:, 0] == 48) | (u[:, 0] == 49))
+                 & ((u[:, 2] == 48) | (u[:, 2] == 49))
+                 & ((u[:, 1] == 47) | (u[:, 1] == 124)) & (u[:, 3] == 0))
         ac = (u[:, 0] == 49).astype(np.int8) + (u[:, 2] == 49)
-        ac[u[:, 0] == 46] = -1
+        ac[~valid] = -1
         return (chrom, pos), (ref, alt, "bi", ac)
-    return (chrom, pos), (ref, alt, "cx", list(gts))
+    return (chrom, pos), (ref, alt, "cx", gts)
+
+
+def _add_site(sites, parsed):
+    """Retain co-located records for per-sample resolution instead of last row wins."""
+    key, row = parsed
+    prior = sites.get(key)
+    if prior is None:
+        sites[key] = row
+        return
+    records = prior[3] if prior[2] == "split" else [prior]
+    records.append(row)
+    sites[key] = (None, None, "split", records)
+
+
+def _panel_calls(records, i):
+    for ref, alt, kind, data in records:
+        if kind == "bi":
+            alleles = ((ref, ref), (ref, alt), (alt, alt), None)[int(data[i])]
+        else:
+            alleles = _gt_alleles(data[i], ref, alt)
+        yield ref, alt, alleles
 
 
 def read_panel(vcf: str, positions: set) -> tuple[list[str], dict]:
@@ -148,9 +176,9 @@ def read_panel(vcf: str, positions: set) -> tuple[list[str], dict]:
             if line.startswith("#CHROM"):
                 samples = f[9:]
                 continue
-            parsed = _parse_site(f, positions)
+            parsed = _parse_site(f, positions, len(samples))
             if parsed:
-                sites[parsed[0]] = parsed[1]
+                _add_site(sites, parsed)
     return samples, sites
 
 
@@ -176,8 +204,20 @@ def _cx_eff(ea, oa, ref, alt, gts, imp):
     return out
 
 
+def _model_ref(site, ea, oa):
+    """Only backfill a reference this model could score as a diploid 0/0.
+
+    For instance, an anchored deletion carries no reference evidence for
+    a co-located SNV. Split records may supply different REFs by record kind.
+    """
+    records = site[3] if site[2] == "split" else (site,)
+    matched = {ref for ref, alt, _, _ in records
+               if _effect_dosage((ref, ref), ea, oa, (ref, alt))[0] is not None}
+    return matched.pop() if len(matched) == 1 else None
+
+
 def _accumulate(variant_iter, weight_type: str, raw: np.ndarray, sites: dict,
-                eaf: dict | None = None) -> np.ndarray:
+                eaf: dict | None = None, refs: dict | None = None) -> np.ndarray:
     """Add Σ wᵢ·dosageᵢ into `raw` for `variant_iter` (yields (chrom,pos,ea,oa,w,freq)).
     A model site absent from the panel is mean-imputed for every sample (a uniform
     shift). Matches the scalar/query-time semantics exactly. Because scoring is additive
@@ -196,22 +236,32 @@ def _accumulate(variant_iter, weight_type: str, raw: np.ndarray, sites: dict,
                 w = math.log(w)
             except (ValueError, TypeError):
                 continue
-        site = sites.get((chrom, pos))
+        site = sites.get((_norm_chrom(chrom), pos))
         if site is None:                  # not in panel -> impute all samples
             raw += w * 2.0 * (freq or 0.0)
             continue
+        key = (chrom, pos, ea, oa)
+        if refs is not None and key not in refs:
+            refs[key] = _model_ref(site, ea, oa)
         sref, salt, kind, data = site
-        eff = (_bi_eff(ea, oa, sref, salt, data, np.nan) if kind == "bi"
-               else _cx_eff(ea, oa, sref, salt, data, np.nan))
+        if kind == "bi":
+            eff = _bi_eff(ea, oa, sref, salt, data, np.nan)
+        elif kind == "split":
+            eff = np.array([_split_dosage(_panel_calls(data, i), ea, oa)[0]
+                            for i in range(len(raw))], dtype=np.float64)
+        else:
+            eff = _cx_eff(ea, oa, sref, salt, data, np.nan)
         miss = np.isnan(eff)              # missing genotype or unmatchable call
         if freq is None and eaf is not None and not miss.all():
             freq = float(eff[~miss].mean()) / 2.0
-            eaf[(chrom, pos, ea, oa)] = freq
+            eaf[key] = freq
         eff[miss] = 2.0 * (freq or 0.0)
         raw += w * eff
     return raw
 
 
+_REF_UPDATE = ("UPDATE prs_models SET ref_allele=? WHERE chrom=? AND pos=? AND "
+               "effect_allele=? AND other_allele IS ?")
 _EAF_UPDATE = ("UPDATE prs_models SET panel_eaf=? WHERE chrom=? AND pos=? AND "
                "effect_allele=? AND other_allele IS ? AND effect_allele_freq IS NULL")
 
@@ -227,14 +277,16 @@ def _prepare_fill(conn) -> None:
     cols = {r[1] for r in conn.execute("PRAGMA table_info(prs_models)")}
     if "panel_eaf" not in cols:
         conn.execute("ALTER TABLE prs_models ADD COLUMN panel_eaf REAL")  # all NULL
-    else:
-        # Batched by rowid with a commit per batch: one UPDATE over ~800M rows would grow
-        # the rollback journal to ~the table size (see the ref_allele backfill).
-        hi = conn.execute("SELECT MAX(rowid) FROM prs_models").fetchone()[0] or 0
-        for lo in range(0, hi + 1, 1_000_000):
-            conn.execute("UPDATE prs_models SET panel_eaf=NULL WHERE rowid>=? AND rowid<? "
-                         "AND panel_eaf IS NOT NULL", (lo, lo + 1_000_000))
-            conn.commit()
+    # An absent site in the new panel has neither a reference allele nor a
+    # frequency. Clear both, including when migrating an old catalog.
+    # Batches keep the rollback journal bounded on full catalogs.
+    hi = conn.execute("SELECT MAX(rowid) FROM prs_models").fetchone()[0] or 0
+    for lo in range(0, hi + 1, 1_000_000):
+        conn.execute("UPDATE prs_models SET panel_eaf=NULL, ref_allele=NULL "
+                     "WHERE rowid>=? AND rowid<? AND "
+                     "(panel_eaf IS NOT NULL OR ref_allele IS NOT NULL)",
+                     (lo, lo + 1_000_000))
+        conn.commit()
     conn.execute("DELETE FROM prs_distributions")
     conn.commit()
 
@@ -253,27 +305,24 @@ def _persist_eaf(conn, rows) -> int:
     Keyed on (chrom,pos) (idx_prs_models_pos) + the allele pair, so every score sharing
     the site and alleles gets the same number. Commits per batch, like the ref_allele
     backfill, so the rollback journal stays one batch big on a ~800M-row table."""
+    return _persist_panel_values(conn, _EAF_UPDATE, rows)
+
+
+def _persist_panel_values(conn, sql, rows):
+    """Bound the rollback journal during both panel-derived backfills."""
     n, batch = 0, []
     for r in rows:
         batch.append(r)
         if len(batch) >= 50_000:
-            conn.executemany(_EAF_UPDATE, batch)
+            conn.executemany(sql, batch)
             conn.commit()
             n += len(batch)
             batch.clear()
     if batch:
-        conn.executemany(_EAF_UPDATE, batch)
+        conn.executemany(sql, batch)
         n += len(batch)
     conn.commit()
     return n
-
-
-def _score_panel(variants: dict, weight_type: str, n: int, sites: dict,
-                 eaf: dict | None = None) -> np.ndarray:
-    """Raw score per panel sample (length n) for one score, over its full variant set."""
-    return _accumulate(((c, p, ea, oa, w, fr)
-                        for (c, p), (ea, oa, w, fr) in variants.items()),
-                       weight_type, np.zeros(n, dtype=np.float64), sites, eaf)
 
 
 def _lattice(raws) -> list[float]:
@@ -285,37 +334,48 @@ def _lattice(raws) -> list[float]:
     return [float(raws[round(i * step)]) for i in range(_MAX_LATTICE)]
 
 
+def _population_indices(samples, sample_pop, min_n, fill_eaf):
+    """Check that the requested rebuild has a viable cohort before clearing data."""
+    if not samples or len(set(samples)) != len(samples):
+        raise ValueError("the panel must contain distinct sample names")
+    groups: dict[str, list[int]] = {}
+    for i, name in enumerate(samples):
+        pop = sample_pop.get(name)
+        if pop:
+            groups.setdefault(pop, []).append(i)
+    if fill_eaf and not any(len(ix) >= min_n for ix in groups.values()):
+        raise ValueError(f"no population has at least {min_n} matching panel samples")
+    return {p: np.array(ix) for p, ix in groups.items()}
+
+
+def _invalidate_plain_build(conn):
+    """A plain build cannot inherit an old --fill-eaf stamp."""
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='prs_meta'").fetchone():
+        conn.execute("DELETE FROM prs_meta WHERE key='distributions_version'")
+
+
 def build(prs_db: str, vcf: str, samples_path: str, panel_name: str,
           min_n: int, force: bool, fill_eaf: bool = False) -> dict:
-    if fill_eaf:
-        with closing(sqlite3.connect(prs_db)) as c:
-            _prepare_fill(c)
+    original = catalog_sig(prs_db)
     models = load_models(prs_db, fill_eaf)
     sample_pop = load_samples(samples_path)
-    positions = {p for m in models.values() for p in m["variants"]}
+    positions = {(_norm_chrom(row[0]), row[1])
+                 for m in models.values() for row in m["variants"]}
     panel_samples, sites = read_panel(vcf, positions)
     n = len(panel_samples)
 
-    # Column indices of each superpopulation's samples — used to slice the panel-wide
-    # raw-score vector into per-population distributions.
-    pop_idx: dict[str, list[int]] = {}
-    for i, name in enumerate(panel_samples):
-        pop = sample_pop.get(name)
-        if pop:
-            pop_idx.setdefault(pop, []).append(i)
-    pop_idx = {p: np.array(ix) for p, ix in pop_idx.items()}
-
+    pop_idx = _population_indices(panel_samples, sample_pop, min_n, fill_eaf)
+    if catalog_sig(prs_db) != original:
+        raise RuntimeError("score catalog changed while reading the panel")
+    if fill_eaf:
+        if not models:
+            raise ValueError("score catalog is empty")
+        with closing(sqlite3.connect(prs_db)) as c:
+            _prepare_fill(c)
     conn = sqlite3.connect(prs_db)
     conn.row_factory = sqlite3.Row
 
-    # Record the reference allele at each panel site so query time can score an
-    # uncalled genome site as homozygous-reference (same observation model as the
-    # panel, which carries explicit 0|0 genotypes). Keyed on (chrom,pos), so it sets
-    # ref_allele for every score that shares the site.
-    conn.executemany(
-        "UPDATE prs_models SET ref_allele=? WHERE chrom=? AND pos=?",
-        [(ref, chrom, pos) for (chrom, pos), (ref, _alt, _k, _d) in sites.items()])
-    conn.commit()
+    refs = {}
     existing = set()
     if not force:
         existing = {(r["score_id"], r["reference_population"]) for r in
@@ -324,7 +384,7 @@ def build(prs_db: str, vcf: str, samples_path: str, panel_name: str,
     eaf = {} if fill_eaf else None
     try:
         for sid, m in models.items():
-            raw = _score_panel(m["variants"], m["weight_type"], n, sites, eaf)
+            raw = _accumulate(m["variants"], m["weight_type"], np.zeros(n), sites, eaf, refs)
             for pop, idx in pop_idx.items():
                 if len(idx) < min_n or (sid, pop) in existing:
                     skipped += 1
@@ -333,9 +393,13 @@ def build(prs_db: str, vcf: str, samples_path: str, panel_name: str,
                     "INSERT OR REPLACE INTO prs_distributions VALUES (?,?,?,?,?)",
                     (sid, pop, json.dumps(_lattice(raw[idx])), panel_name, len(idx)))
                 written += 1
+        if written and not fill_eaf:
+            _invalidate_plain_build(conn)
         conn.commit()
+        if written:
+            _persist_panel_values(conn, _REF_UPDATE, ((v, *key) for key, v in refs.items()))
         if eaf:
-            _persist_eaf(conn, ((f, c, p, ea, oa) for (c, p, ea, oa), f in eaf.items()))
+            _persist_eaf(conn, ((v, *key) for key, v in eaf.items()))
         if fill_eaf:
             _stamp_current(conn, panel_name)
     finally:
@@ -372,31 +436,38 @@ def _subset_panel(vcf: str, samples_path: str, population: str) -> str:
     *.panel TSV). The dominant build costs — panel parse and per-sample accumulate —
     scale with sample count, so dropping ~4/5 of a 1000G panel (EUR is 503 of 2504) is a
     ~5x speedup *and* less I/O (16 workers read a ~5x smaller file). Writes a derived
-    bgzipped+indexed panel next to `vcf`, reused across runs (delete it to rebuild), and
+    bgzipped+indexed panel next to `vcf`, reused while both inputs are unchanged, and
     returns its path. The subset carries ONLY that population, so the unchanged pipeline
     naturally produces just that one distribution. Requires bcftools."""
+    inputs = (catalog_sig(vcf), catalog_sig(samples_path))
     pop_of = load_samples(samples_path)
     keep = sorted(s for s, p in pop_of.items() if p == population)
     if not keep:
         raise SystemExit(f"ERROR: no samples with super_pop={population!r} in "
                          f"{samples_path} (have: {sorted(set(pop_of.values()))})")
     base = vcf[:-7] if vcf.endswith(".vcf.gz") else os.path.splitext(vcf)[0]
-    out = f"{base}.{population}.vcf.gz"
-    if os.path.exists(out) and (os.path.exists(out + ".tbi") or os.path.exists(out + ".csi")):
+    out = f"{base}.{population}.prs.vcf.gz"
+    stamp = Path(out + ".sources")
+    if (stamp.is_file() and os.path.isfile(out) and os.path.isfile(out + ".tbi")
+            and stamp.read_text() == json.dumps(inputs)):
         print(f"reusing existing {population} panel subset: {out}", file=sys.stderr)
         return out
     print(f"subsetting panel to {len(keep)} {population} samples -> {out}", file=sys.stderr)
-    sf = tempfile.NamedTemporaryFile("w", suffix=".samples", delete=False)
-    try:
-        sf.write("\n".join(keep) + "\n")
-        sf.close()
-        subprocess.run(["bcftools", "view", "-S", sf.name, "--force-samples", "-Oz",
-                        "-o", out, vcf], check=True,
+    with tempfile.TemporaryDirectory(dir=Path(out).parent) as tmp:
+        sf = Path(tmp) / "samples"
+        sf.write_text("\n".join(keep) + "\n")
+        staged = os.path.join(tmp, "subset.vcf.gz")
+        subprocess.run(["bcftools", "view", "-S", str(sf), "--force-samples", "-Oz",
+                        "-o", staged, vcf], check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        subprocess.run(["bcftools", "index", "-t", out], check=True,
+        subprocess.run(["bcftools", "index", "-t", staged], check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    finally:
-        os.unlink(sf.name)
+        if inputs != (catalog_sig(vcf), catalog_sig(samples_path)):
+            raise ValueError("panel inputs changed during subsetting")
+        stamp.unlink(missing_ok=True)
+        os.replace(staged, out)
+        os.replace(staged + ".tbi", out + ".tbi")
+        stamp.write_text(json.dumps(inputs))
     return out
 
 
@@ -444,7 +515,7 @@ def _score_chunk(task):
     Region sharding is kept, so each panel site is still parsed exactly once.) bcftools is
     restricted to the chunk's exact model sites (-T) and its stdout is streamed line by
     line, so only one VCF record is held in memory at a time. Returns the region's refmap
-    [(ref, chrom, pos), ...] for the ref_allele backfill (the parent streams it to disk),
+    [(ref, chrom, pos, ea, oa), ...] for the ref_allele backfill (the parent streams it to disk),
     and with fill_eaf the region's panel EAFs [(eaf, chrom, pos, ea, oa), ...] (see
     _accumulate) for the effect_allele_freq fill; else []."""
     prs_db, vcf, chrom, lo, hi, n, fill_eaf = task
@@ -457,50 +528,49 @@ def _score_chunk(task):
         for r in conn.execute(
                 "SELECT score_id,chrom,pos,effect_allele,other_allele,weight,"
                 f"{_freq_sql(conn, fill_eaf)} AS effect_allele_freq FROM prs_models "
-                "WHERE chrom=? AND pos BETWEEN ? AND ?", (chrom, lo, hi)):
-            key = (_norm_chrom(str(r["chrom"])), int(r["pos"]))
-            byscore.setdefault(r["score_id"], []).append(
-                (key[0], key[1], r["effect_allele"], r["other_allele"],
-                 r["weight"], r["effect_allele_freq"]))
-            positions.add(key)
+                "WHERE chrom=? AND pos BETWEEN ? AND ? ORDER BY pos", (chrom, lo, hi)):
+            byscore.setdefault(r["score_id"], []).append(tuple(r)[1:])
+            positions.add((_norm_chrom(r["chrom"]), r["pos"]))
     finally:
         conn.close()
     sites = {}
     if positions:
         # -T (targets file) makes bcftools emit only the chunk's model sites instead of
-        # every panel variant in the span; -r still index-jumps to the region. The
-        # targets chrom must match the VCF naming, so reuse the task chrom (same value
-        # `-r` uses). bcftools streams -T, so list the positions sorted.
+        # every panel variant in the span. -r still index-jumps to the region.
+        # bcftools matches chromosome labels literally in both -r and -T.
+        names = chrom_aliases(chrom)
+        regions = ",".join(f"{name}:{lo}-{hi}" for name in names)
         tf = tempfile.NamedTemporaryFile("w", suffix=".tsv", delete=False)
         try:
-            for p in sorted(pos for (_c, pos) in positions):
-                tf.write(f"{chrom}\t{p}\n")
+            ordered = sorted(pos for (_c, pos) in positions)
+            for name in names:
+                for p in ordered:
+                    tf.write(f"{name}\t{p}\n")
             tf.close()
-            proc = subprocess.Popen(
-                ["bcftools", "view", "-H", "-r", f"{chrom}:{lo}-{hi}", "-T", tf.name, vcf],
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-            for line in proc.stdout:
-                parsed = _parse_site(line.rstrip("\r\n").split("\t"), positions)
-                if parsed:
-                    sites[parsed[0]] = parsed[1]
-            proc.stdout.close()
-            rc = proc.wait()
-            if rc != 0:
-                raise subprocess.CalledProcessError(rc, "bcftools view")
+            with subprocess.Popen(
+                    ["bcftools", "view", "-H", "-r", regions, "-T", tf.name, vcf],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as proc:
+                for line in proc.stdout:
+                    parsed = _parse_site(line.rstrip("\r\n").split("\t"), positions, n)
+                    if parsed:
+                        _add_site(sites, parsed)
+            if proc.returncode:
+                raise subprocess.CalledProcessError(proc.returncode, "bcftools view")
         finally:
             os.unlink(tf.name)
-    refmap = [(d[0], c, p) for (c, p), d in sites.items()]
+    refs = {}
     # Sum each score's partial locally, then add into the shared matrix under the lock
     # (held only for the fast vector-adds, not the parse/score above). Concurrent regions
     # contribute to the same score row, so the add must be serialised.
     eaf = {} if fill_eaf else None
-    local = {sid: _accumulate(iter(vs), wtype.get(sid), np.zeros(n), sites, eaf)
+    local = {sid: _accumulate(vs, wtype.get(sid), np.zeros(n), sites, eaf, refs)
              for sid, vs in byscore.items()}
     arr, lock, sid_row = _W["arr"], _W["lock"], _W["sid_row"]
     with lock:
         for sid, vec in local.items():
             arr[sid_row[sid]] += vec
-    return refmap, [(f, c, p, ea, oa) for (c, p, ea, oa), f in (eaf or {}).items()]
+    return ([(v, *key) for key, v in refs.items()],
+            [(v, *key) for key, v in (eaf or {}).items()])
 
 
 def build_parallel(prs_db: str, vcf: str, samples_path: str, panel_name: str,
@@ -512,18 +582,18 @@ def build_parallel(prs_db: str, vcf: str, samples_path: str, panel_name: str,
     sites), so no per-score vectors cross the process boundary. The ref_allele backfill is
     streamed to a temp file, never held whole in RAM. Requires a region-readable
     (bgzipped+indexed) panel + bcftools and the fork start method (Linux)."""
-    if fill_eaf:
-        with closing(sqlite3.connect(prs_db)) as c:
-            _prepare_fill(c)
+    with tempfile.TemporaryDirectory() as workdir:
+        return _parallel_build(prs_db, vcf, samples_path, panel_name, min_n, force, jobs,
+                               worker_mb, fill_eaf, workdir)
+
+
+def _parallel_build(prs_db, vcf, samples_path, panel_name, min_n, force, jobs,
+                    worker_mb, fill_eaf, workdir):
+    original = catalog_sig(prs_db)
     samples = _panel_samples(vcf)
     n = len(samples)
     sample_pop = load_samples(samples_path)
-    pop_idx: dict[str, list[int]] = {}
-    for i, name in enumerate(samples):
-        pop = sample_pop.get(name)
-        if pop:
-            pop_idx.setdefault(pop, []).append(i)
-    pop_idx = {p: np.array(ix) for p, ix in pop_idx.items()}
+    pop_idx = _population_indices(samples, sample_pop, min_n, fill_eaf)
 
     # A worker holds one int8 vector of length n per model site in its region (the panel
     # matrix), PLUS that region's variant tuples (byscore) and numpy per-array overhead;
@@ -542,6 +612,8 @@ def build_parallel(prs_db: str, vcf: str, samples_path: str, panel_name: str,
     all_ids = [r[0] for r in conn0.execute("SELECT score_id FROM prs_scores")]
     conn0.close()
     n_scores = len(all_ids)
+    if not n_scores:
+        raise ValueError("score catalog is empty")
     sid_row = {sid: i for i, sid in enumerate(all_ids)}
 
     # Workers accumulate every score's partial raw vector in place into ONE shared-memory
@@ -552,8 +624,8 @@ def build_parallel(prs_db: str, vcf: str, samples_path: str, panel_name: str,
     global _W
     ctx = mp.get_context("fork")
     shm = shared_memory.SharedMemory(create=True, size=n_scores * n * 8)
-    refmap_path = tempfile.NamedTemporaryFile(suffix=".refmap", delete=False).name
-    eafmap_path = tempfile.NamedTemporaryFile(suffix=".eafmap", delete=False).name
+    refmap_path = os.path.join(workdir, "reference.jsonl")
+    eafmap_path = os.path.join(workdir, "frequency.jsonl")
     try:
         arr = np.ndarray((n_scores, n), dtype=np.float64, buffer=shm.buf)
         arr[:] = 0.0
@@ -567,8 +639,8 @@ def build_parallel(prs_db: str, vcf: str, samples_path: str, panel_name: str,
                 ctx.Pool(jobs) as pool:
             for i, (refmap, eafmap) in enumerate(
                     pool.imap_unordered(_score_chunk, tasks), 1):
-                for ref, c, p in refmap:
-                    rf.write(f"{ref}\t{c}\t{p}\n")
+                for row in refmap:
+                    rf.write(json.dumps(row) + "\n")
                 for row in eafmap:            # json: other_allele may be None
                     ef.write(json.dumps(row) + "\n")
                 print(f"  scored region {i}/{len(tasks)}", file=sys.stderr, flush=True)
@@ -579,38 +651,16 @@ def build_parallel(prs_db: str, vcf: str, samples_path: str, panel_name: str,
         shm.close()
         shm.unlink()
 
-    conn = sqlite3.connect(prs_db)
-    conn.row_factory = sqlite3.Row
-    # Stream the refmap temp file -> ref_allele UPDATEs, committing EACH batch. The commit
-    # must be per-batch: this UPDATE touches ~every model row whose position is in the
-    # panel (most of them), so a single transaction's rollback journal grows to ~the table
-    # size (~15GB on the 2,173-score catalog) and fills the disk. Per-batch commits keep
-    # the journal bounded to one batch.
-    with open(refmap_path) as rf:
-        batch = []
-        for line in rf:
-            ref, c, p = line.rstrip("\n").split("\t")
-            batch.append((ref, c, int(p)))
-            if len(batch) >= 50_000:
-                conn.executemany("UPDATE prs_models SET ref_allele=? WHERE chrom=? AND pos=?",
-                                 batch)
-                conn.commit()
-                batch.clear()
-        if batch:
-            conn.executemany("UPDATE prs_models SET ref_allele=? WHERE chrom=? AND pos=?",
-                             batch)
-    conn.commit()
-    os.unlink(refmap_path)
-    with open(eafmap_path) as ef:
-        n_eaf = _persist_eaf(conn, (tuple(json.loads(line)) for line in ef))
-    os.unlink(eafmap_path)
-
-    existing = set()
-    if not force:
-        existing = {(r["score_id"], r["reference_population"]) for r in
-                    conn.execute("SELECT score_id,reference_population FROM prs_distributions")}
-    written = skipped = 0
-    try:
+    if catalog_sig(prs_db) != original:
+        raise RuntimeError("score catalog changed while reading the panel")
+    with closing(sqlite3.connect(prs_db)) as conn:
+        if fill_eaf:
+            _prepare_fill(conn)
+        existing = set()
+        if not force:
+            existing = set(conn.execute(
+                "SELECT score_id,reference_population FROM prs_distributions"))
+        written = skipped = n_eaf = 0
         for sid in all_ids:
             raw = raw_total[sid_row[sid]]
             for pop, idx in pop_idx.items():
@@ -621,11 +671,16 @@ def build_parallel(prs_db: str, vcf: str, samples_path: str, panel_name: str,
                     "INSERT OR REPLACE INTO prs_distributions VALUES (?,?,?,?,?)",
                     (sid, pop, json.dumps(_lattice(raw[idx])), panel_name, len(idx)))
                 written += 1
+        if written and not fill_eaf:
+            _invalidate_plain_build(conn)
         conn.commit()
+        if written:
+            with open(refmap_path) as rf:
+                _persist_panel_values(conn, _REF_UPDATE, (json.loads(line) for line in rf))
         if fill_eaf:
+            with open(eafmap_path) as ef:
+                n_eaf = _persist_eaf(conn, (tuple(json.loads(line)) for line in ef))
             _stamp_current(conn, panel_name)
-    finally:
-        conn.close()
     return {"written": written, "skipped": skipped, "samples": n, "scores": n_scores,
             "eaf_filled": n_eaf}
 

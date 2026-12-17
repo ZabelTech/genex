@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import fcntl
 import gzip
 import json
 import os
@@ -26,15 +27,17 @@ import sys
 import time
 import zlib
 from contextlib import closing
+from pathlib import Path
 
 from mcp_server import config
 from mcp_server.frequencies import (DEFAULT_SAMPLES, SOURCE_LABEL, UNREFERENCED_ALT_SQL,
-                                    _chrom_key)
+                                    _chrom_key, valid_counts, valid_rate)
 
 BUSY_TIMEOUT_S = 30          # write-lock acquisition limit for the swap (tests patch it)
 _DDL = ("CREATE TABLE variant_freq (variant_id INTEGER PRIMARY KEY, ac INTEGER, "
         "an INTEGER, af REAL, afr_af REAL, amr_af REAL, eas_af REAL, eur_af REAL, "
         "sas_af REAL)")
+_REJECTED = "CREATE TABLE variant_freq_rejected (variant_id INTEGER PRIMARY KEY)"
 _POP_KEYS = ("AFR_AF", "AMR_AF", "EAS_AF", "EUR_AF", "SAS_AF")
 
 
@@ -92,11 +95,21 @@ def _stream_sites(path, genome, stage, stats):
 
         started, covered = set(), []
         cur = None
-        lookup = best = None
+        lookup = best = rejected = None
 
         def flush():
-            if cur is None or not best:
+            if cur is None:
                 return
+            # A matching record with unusable counts cannot establish absence.
+            # Retain this distinction only if no valid duplicate won the key.
+            for key in rejected:
+                if key not in best:
+                    ids = lookup[key]
+                    ids = ids if isinstance(ids, list) else (ids,)
+                    stage.executemany("INSERT INTO variant_freq_rejected VALUES (?)",
+                                      ((vid,) for vid in ids))
+                    stats["unusable"] += len(ids)
+
             def gen():              # streamed: no list of the contig's rows is built
                 for key, rec in best.items():
                     ids = lookup[key]
@@ -116,13 +129,14 @@ def _stream_sites(path, genome, stage, stats):
             chrom = f[0]
             if chrom != cur:
                 flush()
-                if chrom in started:
+                if _chrom_key(chrom) in started:
                     raise SitesError(f"contig {chrom} reappears: the sites file is not "
                                      "grouped by contig")
-                started.add(chrom)
+                started.add(_chrom_key(chrom))
                 covered.append(chrom)
                 cur = chrom
                 best = {}
+                rejected = set()
                 lookup = {}
                 for g in gmap.get(_chrom_key(chrom), ()):
                     for vid, pos, ref, alt in genome.execute(
@@ -141,8 +155,15 @@ def _stream_sites(path, genome, stage, stats):
                 raise SitesError(f"non-numeric POS {f[1]!r} on {chrom}") from None
             stats["records"] += 1
             ref, alt = f[3].upper(), f[4].upper()
-            if "," in alt or alt.startswith("<") or "*" in alt or "," in ref:
+            if alt in ("", ".") or "," in alt or alt.startswith("<") or "*" in alt or "," in ref:
                 stats["skipped_unsplit"] += 1
+                # An unsplit record can list this allele even though its
+                # per-allele frequencies cannot be read as a single number.
+                if "," in alt:
+                    for allele in alt.split(","):
+                        if allele and allele != "." and not allele.startswith("<") and "*" not in allele:
+                            if (pos, ref, allele) in lookup:
+                                rejected.add((pos, ref, allele))
                 continue
             key = (pos, ref, alt)
             if key not in lookup:
@@ -153,10 +174,12 @@ def _stream_sites(path, genome, stage, stats):
                 info[k] = v
             ac, an, af = (_num(info.get("AC"), int), _num(info.get("AN"), int),
                           _num(info.get("AF"), float))
-            if ac is None or an is None or af is None:
+            if not valid_counts(ac, an, af):
                 stats["skipped_bad"] += 1
+                rejected.add(key)
                 continue
-            rec = (ac, an, af, *(_num(info.get(k), float) for k in _POP_KEYS))
+            pops = (_num(info.get(k), float) for k in _POP_KEYS)
+            rec = (ac, an, af, *(p if valid_rate(p) else None for p in pops))
             old = best.get(key)
             if old is not None:
                 stats["duplicate_keys"] += 1
@@ -169,16 +192,24 @@ def _stream_sites(path, genome, stage, stats):
     stats["covered"] = covered
 
 
-def _swap(path, stage_path, meta):
+def _swap(path, stage_path, meta, original):
     """The one short write transaction: replace variant_freq and the meta stamps."""
-    con = sqlite3.connect(path, timeout=BUSY_TIMEOUT_S, isolation_level=None)
+    con = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=rw", uri=True,
+                          timeout=BUSY_TIMEOUT_S, isolation_level=None)
     try:
         con.execute("ATTACH DATABASE ? AS stg", (stage_path,))
         con.execute("BEGIN IMMEDIATE")
         try:
+            if not os.path.samestat(original, os.stat(path)):
+                raise OSError("the genome changed during the frequency build")
             con.execute("DROP TABLE IF EXISTS main.variant_freq")   # qualified: stg has one too
             con.execute(_DDL.replace("TABLE variant_freq", "TABLE main.variant_freq"))
             con.execute("INSERT INTO main.variant_freq SELECT * FROM stg.variant_freq")
+            con.execute("DROP TABLE IF EXISTS main.variant_freq_rejected")
+            if con.execute("SELECT 1 FROM stg.variant_freq_rejected LIMIT 1").fetchone():
+                con.execute(_REJECTED.replace("TABLE variant_freq", "TABLE main.variant_freq"))
+                con.execute("INSERT INTO main.variant_freq_rejected "
+                            "SELECT * FROM stg.variant_freq_rejected")
             con.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
             con.executemany("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
                             list(meta.items()))
@@ -205,7 +236,8 @@ def _heal_hot_journal(path):
     "attempt to write a readonly database". One read-write open plus a trivial SELECT
     makes SQLite roll that journal back, so a rerun self-heals."""
     try:
-        with closing(sqlite3.connect(path, timeout=BUSY_TIMEOUT_S)) as c:
+        with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=rw", uri=True,
+                                     timeout=BUSY_TIMEOUT_S)) as c:
             c.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
     except sqlite3.Error as e:
         print(f"warning: could not open {path!r} read-write to recover a journal: {e}",
@@ -232,25 +264,38 @@ def main(argv=None) -> int:
         print(f"sites file {sites!r} is not prepared on this machine — nothing to do "
               "(run setup.sh)")
         return 2
+    # A second builder must not unlink or swap the first one's staging file.
+    try:
+        with open(path + ".freq.lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return _build(path, sites)
+    except (OSError, sqlite3.Error) as e:
+        print(f"cannot build allele frequencies for {path!r}: {e}", file=sys.stderr)
+        return 1
+
+
+def _build(path, sites):
     t0 = time.time()
+    original = os.stat(path)
     _heal_hot_journal(path)
     stage_path = path + ".freq.tmp"
     stage = None
     try:
-        with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as gn:
+        with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)) as gn:
             if gn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND "
                           "name='variants'").fetchone() is None:
                 print(f"no variants table in {path!r} — nothing to do")
                 return 2
             _rm_staging(stage_path)
             stats = dict(records=0, seen=0, ac_zero=0, duplicate_keys=0,
-                         skipped_unsplit=0, skipped_bad=0)
+                         skipped_unsplit=0, skipped_bad=0, unusable=0)
             try:
                 _check_bgzf_complete(sites)
                 stage = sqlite3.connect(stage_path)
                 stage.execute("PRAGMA journal_mode=OFF")
                 stage.execute("PRAGMA synchronous=OFF")
                 stage.execute(_DDL)
+                stage.execute(_REJECTED)
                 _stream_sites(sites, gn, stage, stats)
                 stage.commit()
                 stage.close()
@@ -276,7 +321,7 @@ def main(argv=None) -> int:
                 return 1
         if (covered_rows > 0 and stats["seen"] == 0) or stats["skipped_bad"] > stats["seen"]:
             print(f"refusing to replace variant_freq: {stats['seen']:,} variants matched "
-                  f"and {stats['skipped_bad']:,} matched records lacked AC/AN/AF; "
+                  f"and {stats['skipped_bad']:,} matched records had unusable AC/AN/AF; "
                   f"{sites!r} does not look like the prepared 1000 Genomes sites file "
                   "(a wrong file would turn every variant into 'not seen'). "
                   "The existing table, if any, is untouched.", file=sys.stderr)
@@ -287,21 +332,22 @@ def main(argv=None) -> int:
                   f"recording source as {SOURCE_LABEL!r}", file=sys.stderr)
             source = SOURCE_LABEL
         counts = {"rows": rows, "seen": stats["seen"], "ac_zero": stats["ac_zero"],
-                  "not_seen": covered_rows - stats["seen"],
-                  "no_reference": rows - covered_rows,
+                  "not_seen": covered_rows - stats["seen"] - stats["unusable"],
+                  "no_reference": rows - covered_rows + stats["unusable"],
                   "duplicate_keys": stats["duplicate_keys"],
                   "skipped_unsplit": stats["skipped_unsplit"],
                   "skipped_bad": stats["skipped_bad"]}
         meta = {"variant_freq_source": source,
-                "variant_freq_samples": str(stats["samples"] or DEFAULT_SAMPLES),
+                "variant_freq_samples": str(stats["samples"] if (stats["samples"] or 0) > 0
+                                            else DEFAULT_SAMPLES),
                 "variant_freq_contigs": json.dumps(stats["covered"]),
                 "variant_freq_counts": json.dumps(counts),
                 "variant_freq_built_at": datetime.datetime.now(datetime.timezone.utc)
-                .strftime("%Y-%m-%dT%H:%M:%SZ"),
+                .strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
                 "variant_freq_sites": os.path.basename(sites)}
         t_swap = time.time()
         try:
-            _swap(path, stage_path, meta)
+            _swap(path, stage_path, meta, original)
         except (sqlite3.Error, OSError) as e:
             print(f"could not write variant_freq to {path!r}: {e}", file=sys.stderr)
             return 1

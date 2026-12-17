@@ -413,6 +413,98 @@ class BuildTests(Base):
         self.assertEqual(rc, 0)
         self.assertEqual(json.loads(meta(g)["variant_freq_counts"])["skipped_bad"], 2)
         self.assertEqual(len(table(g)), 4)
+        with closing(sqlite3.connect(g)) as c:
+            for pos in (1, 2):
+                result = frequencies.lookup_frequency(c, "chr1", pos, "A", "G")
+                self.assertEqual(result["status"], "no_reference")
+                self.assertNotIn("not seen", result["note"])
+            counts = frequencies.band_counts(c)["overall"]["snv"]
+            self.assertEqual((counts["no_reference"], counts["not_seen"]), (2, 0))
+
+    def test_invalid_frequencies_never_imply_rarity(self):
+        """A matching allele with unusable counts is distinct from an absent allele.
+        In particular, SQLite silently converts a floating NaN to a NULL."""
+        for ac, an, af in [(1, 5, "NaN"), (1, 5, "inf"), (1, 5, -0.5), (1, 5, 2),
+                           (-1, 5, 0.1), (6, 5, 1), (0, 0, 0), (0, 5, 0.2),
+                           (1, 2**64, 0.1)]:
+            with self.subTest(ac=ac, an=an, af=af):
+                bad = rec("chr1", 500, "T", "C", ac, af, an)
+                write_sites(self.sites, [SITES[0], bad])
+                self.built()
+                row = self.look("1", 500, "T", "C")
+                self.assertEqual((row["status"], row["band"]), ("no_reference", None))
+                counts = json.loads(meta(self.genome)["variant_freq_counts"])
+                self.assertEqual((counts["seen"], counts["skipped_bad"]), (1, 1))
+                for view in frequencies.band_counts(self.conn()).values():
+                    for field in ("not_seen", "no_reference"):
+                        self.assertEqual(sum(v[field] for v in view.values()), counts[field])
+        # A later clean build must retire obsolete rejection markers.
+        write_sites(self.sites, [SITES[0]])
+        self.built()
+        self.assertEqual(self.look("1", 500, "T", "C")["status"], "not_seen")
+
+    def test_valid_duplicate_wins_and_only_usable_population_rates_survive(self):
+        bad = rec("chr1", 100, "A", "G", 3000, -0.3)
+        good = rec("chr1", 100, "A", "G", 1500, 0.3, pops=("inf", -1, 1.1, 0.4, "NaN"))
+        for pair in ((bad, good), (good, bad)):
+            write_sites(self.sites, pair)
+            self.built()
+            row = self.look("1", 100, "A", "G")
+            self.assertEqual((row["status"], row["af"]), ("seen", 0.3))
+            self.assertEqual(row["populations"], {"EUR": 0.4})
+            json.dumps(row, allow_nan=False)
+
+    def test_rebuilds_in_same_second_invalidate_stored_counts(self):
+        """The summary is keyed by build time. Two distinct imports must not share it."""
+        import datetime
+        start = datetime.datetime(2025, 1, 1, tzinfo=datetime.timezone.utc)
+        with mock.patch.object(build_allele_freq.datetime, "datetime") as clock:
+            clock.now.side_effect = [start, start + datetime.timedelta(microseconds=1)]
+            self.built()
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(build_genome_summary.main(["--genome", self.genome]), 0)
+            write_sites(self.sites, [rec("chr1", 100, "A", "G", 1, 0.0002)])
+            self.built()
+        c = self.conn()
+        old = meta(self.genome)["genome_summary_stats"]
+        self.assertIsNone(tools._stored_stats(c, old))
+        self.assertEqual(frequencies.band_counts(c)["overall"]["snv"]["common"], 0)
+
+    def test_replaced_genome_cannot_inherit_staged_frequencies_or_summary(self):
+        """IDs are local to a single upload. A second genome can reuse all of them."""
+        for module, target in ((build_allele_freq, "_stream_sites"),
+                               (build_genome_summary, "_variant_stats")):
+            g = self.genome + target
+            make_genome(g, [("chr1", 100, "A", "G")])
+            make_genome(g + ".new", [("chr3", 42, "T", "C")])
+            fn = getattr(module, target)
+
+            def replace(*args):
+                result = fn(*args)
+                os.replace(g + ".new", g)
+                return result
+
+            with self.subTest(target=target), mock.patch.object(module, target, replace):
+                if module is build_allele_freq:
+                    rc = build(g, self.sites)[0]
+                else:
+                    with redirect_stderr(io.StringIO()):
+                        rc = module.main(["--genome", g])
+                self.assertEqual(rc, 1)
+                self.assertEqual(meta(g), {})
+                with closing(sqlite3.connect(g)) as c:
+                    self.assertIsNone(frequencies.freq_state(c))
+
+    def test_concurrent_build_cannot_remove_another_builds_staging_file(self):
+        import fcntl
+        with open(self.genome + ".freq.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with open(self.genome + ".freq.tmp", "wb") as stage:
+                stage.write(b"in progress")
+            self.assertEqual(build(self.genome, self.sites)[0], 1)
+            with open(self.genome + ".freq.tmp", "rb") as stage:
+                self.assertEqual(stage.read(), b"in progress")
+        self.built()
 
     def test_unsplit_and_symbolic_records_are_skipped(self):
         """The prep guarantees split records; if a multi-allelic, symbolic or '*' record
@@ -428,6 +520,10 @@ class BuildTests(Base):
         self.assertEqual(rc, 0)
         self.assertEqual(json.loads(meta(g)["variant_freq_counts"])["skipped_unsplit"], 3)
         self.assertEqual([r[0] for r in table(g)], [4])      # only the real record matched
+        with closing(sqlite3.connect(g)) as c:
+            row = frequencies.lookup_frequency(c, "chr1", 1, "A", "G")
+            self.assertEqual(row["status"], "no_reference")  # G appears in the unsplit record
+            self.assertEqual(frequencies.band_counts(c)["overall"]["snv"]["not_seen"], 0)
 
     def test_header_fallbacks_warn_and_store_basename(self):
         """A sites file lacking the genoscope header lines still builds with documented

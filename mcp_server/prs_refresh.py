@@ -82,16 +82,16 @@ def precompute_fresh(genome_path: str, prs_path: str) -> bool:
     """True iff the genome holds a precompute for every score of this prs.db under the
     current catalog + scoring-code signature."""
     from mcp_server.tools import _prs_precompute_sig  # lazy: tools imports this module
-    sig = _prs_precompute_sig(prs_path)
     try:
+        sig = _prs_precompute_sig(prs_path)
         with closing(sqlite3.connect(f"file:{genome_path}?mode=ro", uri=True)) as g, \
                 closing(sqlite3.connect(f"file:{prs_path}?mode=ro", uri=True)) as p:
-            have = g.execute("SELECT COUNT(*) FROM prs_precomputed WHERE catalog_sig=?",
-                             (sig,)).fetchone()[0]
-            want = p.execute("SELECT COUNT(*) FROM prs_scores").fetchone()[0]
-    except sqlite3.Error:                     # no prs_precomputed table yet, etc.
+            have = {r[0] for r in g.execute(
+                "SELECT score_id FROM prs_precomputed WHERE catalog_sig=?", (sig,))}
+            want = {r[0] for r in p.execute("SELECT score_id FROM prs_scores")}
+        return want <= have and sig == _prs_precompute_sig(prs_path)
+    except (OSError, sqlite3.Error):       # missing precompute or a file being replaced
         return False
-    return have >= want
 
 
 _refresh_lock = threading.Lock()

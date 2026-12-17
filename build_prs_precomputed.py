@@ -9,7 +9,7 @@ prs_models a single time and sum each score with the SAME _score_models the tool
 (single source of truth — the precomputed value can't drift from a live query). Output is
 a tiny prs_precomputed table written INTO the genome DB, so a new upload (a different
 genome) naturally has no precompute and gets recomputed; each row is stamped with the
-catalog's (size:mtime) signature plus the scoring-code version, so a rebuilt prs.db or a
+catalog's file signature plus the scoring-code version, so a rebuilt prs.db or a
 scoring change invalidates stale rows.
 
 Only the expensive part — the raw dosage sum + coverage counts — is precomputed.
@@ -43,7 +43,8 @@ CREATE TABLE prs_precomputed (
     palindromic     INTEGER NOT NULL,
     ref_frac        REAL    NOT NULL,  -- effect==ref fraction over in-panel sites; the tool
                                        -- flags 'homref_sensitive' on coverage-less genomes
-    catalog_sig     TEXT    NOT NULL   -- (size:mtime:vN:coverageK) of prs.db + scoring code
+    abs_sum         REAL    NOT NULL,  -- scale for floating-point tie comparisons
+    catalog_sig     TEXT    NOT NULL   -- (file signature:vN:coverageK) of prs.db + scoring code
 );                                     -- version; the tool ignores rows whose sig differs
 """
 
@@ -97,6 +98,7 @@ def _coverage_revision(conn: sqlite3.Connection) -> str | None:
 
 def _precompute(genome_path: str, prs_path: str) -> int:
     sig = _prs_precompute_sig(prs_path)
+    genome_file = os.stat(genome_path)
     t0 = time.time()
     print(f"genome = {genome_path}\nprs    = {prs_path}\nsig    = {sig}", flush=True)
 
@@ -106,13 +108,12 @@ def _precompute(genome_path: str, prs_path: str) -> int:
     by_pos: dict = {}
     with closing(sqlite3.connect(f"file:{genome_path}?mode=ro", uri=True)) as gn:
         gn.row_factory = sqlite3.Row
+        # The variants, track revision and intervals must be one snapshot.
+        gn.execute("BEGIN")
         n = 0
         for v in gn.execute("SELECT chrom, pos, ref, alt, gt FROM variants"):
             by_pos.setdefault((_norm_chrom(v["chrom"]), int(v["pos"])), []).append(v)
             n += 1
-        # Capture the revision and the intervals in one snapshot. Release the
-        # read lock before the long scoring pass so coverage can still change.
-        gn.execute("BEGIN")
         revision = _coverage_revision(gn)
         callable_at = _build_callable_lookup(gn)
     print(f"loaded {n:,} genome calls -> {len(by_pos):,} positions "
@@ -131,18 +132,26 @@ def _precompute(genome_path: str, prs_path: str) -> int:
             mv = prs.execute(
                 "SELECT chrom, pos, effect_allele, other_allele, weight, "
                 f"{freq} AS effect_allele_freq, ref_allele FROM prs_models "
-                "WHERE score_id=?", (s["score_id"],)).fetchall()
-            raw, used, mapped, pal, ref_frac = _score_models(
-                mv, by_pos, s["weight_type"], callable_at)
-            rows.append((s["score_id"], raw, used, mapped, int(pal), round(ref_frac, 4), sig))
+                "WHERE score_id=? ORDER BY chrom,pos", (s["score_id"],)).fetchall()
+            raw, used, mapped, pal, ref_frac, abs_sum = _score_models(
+                mv, by_pos, s["weight_type"], callable_at, True)
+            rows.append((s["score_id"], raw, used, mapped, int(pal),
+                         round(ref_frac, 4), abs_sum, sig))
             if i % 25 == 0 or i == len(scores):
                 print(f"  scored {i}/{len(scores)}  "
                       f"last={s['score_id']} used={used}/{mapped}", flush=True)
 
     # 3) Serialize the revision check and publication with coverage replacement.
     # executescript would implicitly commit before doing the schema change.
-    with closing(sqlite3.connect(genome_path, timeout=120)) as out, out:
+    # mode=rw prevents a concurrent removal from creating an empty genome.
+    with closing(sqlite3.connect(f"file:{genome_path}?mode=rw", uri=True, timeout=120)) as out, out:
         out.execute("BEGIN IMMEDIATE")
+        if not os.path.samestat(genome_file, os.stat(genome_path)):
+            print("Genome replaced during scoring. Discarding stale scores.", file=sys.stderr)
+            return 1
+        if _prs_precompute_sig(prs_path) != sig:
+            print("Catalog changed during scoring. Discarding stale scores.", file=sys.stderr)
+            return 1
         if _coverage_revision(out) != revision:
             print("Coverage changed during scoring. Discarding stale scores, retry "
                   "with the updated track.", file=sys.stderr)
@@ -150,7 +159,7 @@ def _precompute(genome_path: str, prs_path: str) -> int:
         out.execute("DROP TABLE IF EXISTS prs_precomputed")
         out.execute(SCHEMA)
         out.executemany(
-            "INSERT INTO prs_precomputed VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
+            "INSERT INTO prs_precomputed VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rows)
     print(f"wrote {len(rows)} precomputed scores -> {genome_path} "
           f"in {time.time() - t0:.0f}s total", flush=True)
     return 0

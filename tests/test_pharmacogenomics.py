@@ -1070,6 +1070,9 @@ class BundleIntegrityTests(unittest.TestCase):
             ids = {s["id"]: s for s in e["sites"]}
             ref = e["alleles"][e["reference_allele"]]
             self.assertEqual(set(ref["defs"]), set(ids), g)
+            for sid, site in ids.items():
+                if site["type"] == "snv":
+                    self.assertEqual(ref["defs"][sid], site["grch38"]["ref"], (g, sid))
             for n, a in e["alleles"].items():
                 self.assertIn("function", a, (g, n))
                 if e["lookup"] == "activity_score":
@@ -1429,6 +1432,14 @@ class BuildScriptTests(unittest.TestCase):
         got = {(g, s.get("rsid")) for g, e in RAW["genes"].items() for s in e["sites"]
                if s.get("inverted")}
         self.assertEqual(got, bpd.INVERTED_ALLOWED)
+
+    def test_assemble_gene_rejects_mismatched_snv_reference_before_lift(self):
+        """A swapped GRCh38 REF/ALT can map two distinct definitions to the same base."""
+        cpic, rows = self._mini_cpic()
+        rows["CYP3A5"][1].update(ref="T", alts=["C"])
+        with self.assertRaisesRegex(bpd.BuildError, "rs2.*CPIC reference"):
+            bpd.assemble_gene("CYP3A5", cpic, rows, lambda c, p, n: ("7", p + 1000),
+                              lambda c, p, n: "T", "3.4.0", lambda *_: None)
 
     def test_assemble_gene_fails_on_an_unlisted_inverted_site(self):
         """Why: the same rule reached through the real assembly path, where the GRCh37 base

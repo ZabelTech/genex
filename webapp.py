@@ -16,6 +16,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -24,7 +25,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager, closing, contextmanager
+from contextlib import asynccontextmanager, closing, contextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -621,13 +622,19 @@ def _run_job_body(job_id: str, input_path: Path) -> None:
         proc = subprocess.Popen(
             ["bash", str(ANNOTATE), str(input_path)],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=str(job_dir),
-            text=True, bufsize=1,
+            text=True, bufsize=1, start_new_session=True,
         )
         timed_out = threading.Event()
 
+        def _stop_pipeline() -> None:
+            # The bash script starts several workers. A surviving worker keeps
+            # the stdout pipe open even after the shell itself has terminated.
+            with suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+
         def _kill_on_timeout() -> None:
             timed_out.set()
-            proc.kill()
+            _stop_pipeline()
 
         watchdog = threading.Timer(PIPELINE_TIMEOUT, _kill_on_timeout)
         watchdog.start()
@@ -646,6 +653,10 @@ def _run_job_body(job_id: str, input_path: Path) -> None:
                     if m:
                         _set(job_id, total_variants=int(m.group(1)))
             rc = proc.wait()
+        except BaseException:
+            _stop_pipeline()
+            proc.wait()
+            raise
         finally:
             watchdog.cancel()
         log(f"Pipeline exit code: {rc}")
@@ -753,8 +764,9 @@ def _run_job_body(job_id: str, input_path: Path) -> None:
         _publish_result(job_dir)
         finish(state="done", phase="done", message=msg)
     except Exception as e:  # noqa: BLE001 — fail loud, never leave 'running'
-        log(f"ERROR: {e}")
         finish(state="error", message=str(e))
+        with suppress(OSError):  # even a full volume must release the worker
+            log(f"ERROR: {e}")
 
 
 # ─── App ──────────────────────────────────────────────────────────────────
@@ -970,9 +982,13 @@ def _clean_demographics(name: str | None, sex: str | None,
         demo["subject_sex"] = sx
     ag = (age or "").strip()
     if ag:
-        if not ag.isdigit() or not (0 <= int(ag) <= 120):
+        try:
+            years = int(ag) if ag.isdecimal() else -1
+        except ValueError:  # Python's integer digit limit
+            years = -1
+        if not 0 <= years <= 120:
             raise HTTPException(400, "age must be a whole number between 0 and 120")
-        demo["subject_age"] = str(int(ag))
+        demo["subject_age"] = str(years)
     return demo
 
 
@@ -1010,7 +1026,12 @@ async def upload(file: UploadFile,
 
     job_id = uuid.uuid4().hex
     job_dir = _job_dir(job_id)
-    job_dir.mkdir(parents=True)
+    # Reserve the job before the first await. A concurrent /clean either sees
+    # this job as busy or has already selected the older directories to delete.
+    with _jobs_lock:
+        job_dir.mkdir(parents=True)
+        _jobs[job_id] = dict(state="queued", message="queued",
+                             source_filename=file.filename, **demographics)
 
     # bcftools is the final VCF validator either way (so a VCF named sample.gz /
     # sample.txt / no extension is still accepted); the filename is kept only for
@@ -1022,13 +1043,14 @@ async def upload(file: UploadFile,
         # PRS precompute (see _coverage_track, build_callable_regions.py).
         if coverage is not None and coverage.filename:
             await _save_upload(coverage, job_dir, "callable.bed", "coverage file")
-    except HTTPException:
+        _executor.submit(run_job, job_id, input_path)
+    except BaseException:
+        # Also release the reservation if the client disconnects mid-stream.
         shutil.rmtree(job_dir, ignore_errors=True)
+        with _jobs_lock:
+            _jobs.pop(job_id, None)
         raise
 
-    _set(job_id, state="queued", message="queued",
-         source_filename=file.filename, **demographics)
-    _executor.submit(run_job, job_id, input_path)
     return {"job_id": job_id}
 
 
@@ -1072,21 +1094,36 @@ def current():
     Rank completed jobs like MCP. Background cache writes touch the directory,
     so use the original input for jobs without a publication timestamp.
     """
-    jobs = []
-    for d in UPLOADS.glob("*"):
-        if not d.is_dir():
+    def submitted(directory, names):
+        for name in names:
+            try:
+                return (directory / name).stat().st_mtime_ns
+            except FileNotFoundError:
+                continue
+        return None
+
+    inputs = ("input.vcf", "input.vcf.gz")
+    published, unfinished = [], []
+    for directory in UPLOADS.glob("*"):
+        if not directory.is_dir():
             continue
-        stamp = _publication_time(d)
-        if stamp is None:
-            for name in ("input.vcf", "input.vcf.gz", "run.log"):
-                try:
-                    stamp = (d / name).stat().st_mtime_ns
-                    break
-                except FileNotFoundError:
-                    continue
+        stamp = _publication_time(directory)
         if stamp is not None:
-            jobs.append((stamp, d.name))
-    return {"job_id": max(jobs, default=(0, None))[1]}
+            published.append((stamp, directory.name))
+        else:
+            started = submitted(directory, (*inputs, "run.log"))
+            if started is not None:
+                unfinished.append((started, directory.name))
+
+    stamp, job = max(published, default=(0, None))
+    if unfinished:
+        # B can be queued while A is being built. Finishing A should not
+        # switch the status page away from B. MCP still serves A until B publishes.
+        newest, pending = max(unfinished)
+        original = submitted(_job_dir(job), inputs) if job else None
+        if not job or newest > (original if original is not None else stamp):
+            job = pending
+    return {"job_id": job}
 
 
 @app.post("/clean")
@@ -1094,18 +1131,32 @@ def clean():
     """Delete all jobs (uploads dirs + in-memory registry) so a fresh job can
     start. Refused while a job is queued/running to avoid pulling files out from
     under the worker."""
+    try:
+        with _jobs_lock:
+            busy = any(j.get("state") in ("queued", "running") for j in _jobs.values())
+            if busy:
+                raise HTTPException(409, "a job is still running — wait for it to finish")
+            # glob silently skips unreadable directories.
+            directories = []
+            with suppress(FileNotFoundError), os.scandir(UPLOADS) as entries:
+                directories = [Path(e.path) for e in entries if e.is_dir()]
+            jobs = list(_jobs)
+        # A new upload can start during deletion and must keep its files and registry entry.
+        removed = 0
+        for d in directories:
+            try:
+                shutil.rmtree(d)
+            except FileNotFoundError:
+                # On Python 3.12 a missing child can also interrupt rmtree.
+                if d.exists():
+                    raise
+                continue
+            removed += 1
+    except OSError as exc:
+        raise HTTPException(503, "Unable to remove all jobs. Please retry.") from exc
     with _jobs_lock:
-        busy = any(j.get("state") in ("queued", "running") for j in _jobs.values())
-    if busy:
-        raise HTTPException(409, "a job is still running — wait for it to finish")
-    removed = 0
-    if UPLOADS.is_dir():
-        for d in UPLOADS.iterdir():
-            if d.is_dir():
-                shutil.rmtree(d, ignore_errors=True)
-                removed += 1
-    with _jobs_lock:
-        _jobs.clear()
+        for job_id in jobs:
+            _jobs.pop(job_id, None)
     return {"ok": True, "removed": removed}
 
 

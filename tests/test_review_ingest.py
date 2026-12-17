@@ -19,7 +19,7 @@ from unittest.mock import Mock, patch
 import build_callable_regions
 import estimate_callable_regions
 import webapp
-from mcp_server import config, pgx, tools
+from mcp_server import config, pgx, resources, tools
 
 
 VCF = """##fileformat=VCFv4.2
@@ -180,6 +180,182 @@ class IngestReview(unittest.TestCase):
             with self.assertRaises(webapp.HTTPException):
                 webapp.download(job, "sqlite")
 
+    def test_summary_cannot_mix_genomes_during_publication(self):
+        os.environ.pop("PUBMED_DB", None)
+        for job, stamp, count in (("first", "1", 3), ("second", "pending", 7)):
+            path = self._old_upload(job)
+            with closing(sqlite3.connect(path)) as db, db:
+                db.executemany("INSERT INTO meta VALUES (?,?)",
+                               [("published_ns", stamp), ("subject_name", job)])
+            with closing(sqlite3.connect(path.parent / "pubmed.sqlite")) as db, db:
+                db.execute("CREATE TABLE articles(pmid)")
+                db.executemany("INSERT INTO articles VALUES (?)", [(i,) for i in range(count)])
+
+        original = tools._annotation
+
+        def publish_between_demographics_and_annotations(notes):
+            webapp._publish_result(webapp._job_dir("second"))
+            return original(notes)
+
+        async def run():
+            with patch.object(tools, "_annotation", publish_between_demographics_and_annotations):
+                first = await tools.genome_summary()
+            second = await tools.genome_summary()
+            self.assertEqual((first.subject.name, first.annotation.literature_articles), ("first", 3))
+            self.assertEqual((second.subject.name, second.annotation.literature_articles), ("second", 7))
+
+        asyncio.run(run())
+
+    def test_selection_is_lazy_and_resets_after_error(self):
+        first = self._old_upload("first")
+
+        @tools.tool_guard
+        async def synthetic():
+            self.assertEqual(await asyncio.to_thread(config.genome_db_path), str(first))
+            self._old_upload("second", created="2026-01-01T10:00:00Z")
+            self.assertEqual(await asyncio.to_thread(config.genome_db_path), str(first))
+            raise tools.NotFound("fixture", entity="test")
+
+        async def run():
+            with patch.object(config, "_newest_result", wraps=config._newest_result) as select:
+                await tools.query_variant(rsid="gs1")  # fails validation before reading the genome
+                select.assert_not_called()
+                self.assertEqual((await synthetic()).error_type, "not_found")
+                select.assert_called_once()
+            self.assertEqual(config.genome_db_path(), str(webapp._job_dir("second") / "result.sqlite"))
+
+        asyncio.run(run())
+
+    def test_regions_honor_the_same_aliases_as_variant_queries(self):
+        genome = self._old_upload("regions", total=2)
+        with closing(sqlite3.connect(genome)) as db, db:
+            db.execute("INSERT INTO variants (chrom,pos,ref,alt) VALUES ('chrM',100,'G','T')")
+        for requested, stored in (("chr1", "1"), ("MT", "chrM"), ("chrMT", "chrM")):
+            with self.subTest(requested=requested):
+                region = json.loads(asyncio.run(resources.region_resource(requested, "10", "200")))
+                self.assertEqual([v["chrom"] for v in region["variants"]], [stored])
+
+    def test_region_row_limit_reports_only_a_lower_bound(self):
+        genome = self._old_upload("many", total=1002)
+        with closing(sqlite3.connect(genome)) as db, db:
+            db.executemany("INSERT INTO variants (chrom,pos,ref,alt) VALUES ('1',?,'G','T')",
+                           [(i,) for i in range(101, 1102)])
+        with patch.object(config, "max_response_chars", return_value=1_000_000):
+            self.assertNotIn("truncated", resources._region("1", 100, 1099))
+            region = resources._region("1", 100, 1101)
+            self.assertTrue(region["truncated"])
+            self.assertEqual(region["count"], 1000)
+            self.assertIn("at least 1001", region["truncation"])
+        with patch.object(config, "max_response_chars", return_value=4000):
+            region = resources._region("1", 100, 1101)
+            self.assertLessEqual(len(json.dumps(region)), 4000)
+            self.assertIn("at least 1001", region["truncation"])
+
+    def test_upload_rejects_unparseable_ages_before_creating_a_job(self):
+        for age in ("²", "9" * 5000):
+            with self.subTest(length=len(age)):
+                with self.assertRaises(webapp.HTTPException) as bad:
+                    asyncio.run(webapp.upload(SimpleNamespace(filename="a.vcf"), None,
+                                              None, None, age))
+                self.assertEqual(bad.exception.status_code, 400)
+        self.assertFalse(webapp._jobs)
+        self.assertFalse(webapp.UPLOADS.exists())
+
+    def test_cleanup_refuses_upload_in_progress(self):
+        async def save(file, directory, *_):
+            with self.assertRaises(webapp.HTTPException) as error:
+                webapp.clean()
+            self.assertEqual(error.exception.status_code, 409)
+            self.assertTrue(directory.is_dir())
+            return directory / "input.vcf"
+
+        with patch.object(webapp, "_save_upload", save), patch.object(webapp._executor, "submit"):
+            result = asyncio.run(webapp.upload(SimpleNamespace(filename="a.vcf"), None,
+                                               None, None, None))
+        self.assertEqual(webapp._get(result["job_id"])["state"], "queued")
+
+    def test_cancelled_upload_releases_job_and_files(self):
+        async def cancel(file, directory, *_):
+            (directory / "partial").touch()
+            raise asyncio.CancelledError
+
+        with patch.object(webapp, "_save_upload", cancel), self.assertRaises(asyncio.CancelledError):
+            asyncio.run(webapp.upload(SimpleNamespace(filename="a.vcf"), None, None, None, None))
+        self.assertFalse(webapp._jobs)
+        self.assertEqual(list(webapp.UPLOADS.iterdir()), [])
+
+    def test_worker_releases_busy_state_even_when_the_log_is_unwritable(self):
+        webapp._job_dir("failed").mkdir(parents=True)
+        with patch.object(webapp, "_header_lines", return_value=self.header), \
+                patch("builtins.open", side_effect=OSError("disk full")):
+            webapp._run_job_body("failed", self.raw)
+        self.assertEqual(webapp._get("failed")["state"], "error")
+        self.assertEqual(webapp.clean()["removed"], 1)
+
+    def test_cleanup_never_claims_an_unremoved_genome_was_deleted(self):
+        old = self._old_upload("old")
+        webapp._recover_jobs_from_disk()
+        # A concurrent writer may remove a temporary file before rmtree unlinks it.
+        for failure in (PermissionError(), FileNotFoundError("missing journal")):
+            with self.subTest(error=failure), \
+                    patch.object(webapp.shutil, "rmtree", side_effect=failure):
+                with self.assertRaises(webapp.HTTPException) as unavailable:
+                    webapp.clean()
+                self.assertEqual(unavailable.exception.status_code, 503)
+                self.assertTrue(old.exists())
+                self.assertIsNotNone(webapp._get("old"))
+
+    def test_cleanup_distinguishes_unreadable_uploads_from_missing_uploads(self):
+        self.assertEqual(webapp.clean(), {"ok": True, "removed": 0})
+        old = self._old_upload("old")
+        webapp._recover_jobs_from_disk()
+        with patch("os.scandir", side_effect=PermissionError), \
+                self.assertRaises(webapp.HTTPException) as unavailable:
+            webapp.clean()
+        self.assertEqual(unavailable.exception.status_code, 503)
+        self.assertTrue(old.exists())
+        self.assertIsNotNone(webapp._get("old"))
+
+    def test_cleanup_tolerates_an_already_deleted_job(self):
+        self._old_upload("old")
+        webapp._recover_jobs_from_disk()
+        remove = shutil.rmtree
+
+        def removed_elsewhere(path):
+            remove(path)
+            raise FileNotFoundError
+
+        with patch.object(webapp.shutil, "rmtree", side_effect=removed_elsewhere):
+            self.assertEqual(webapp.clean(), {"ok": True, "removed": 0})
+        self.assertIsNone(webapp._get("old"))
+
+    def test_cleanup_does_not_forget_jobs_created_while_removing_old_files(self):
+        old = self._old_upload("old")
+        webapp._recover_jobs_from_disk()
+        remove = shutil.rmtree
+
+        def remove_and_queue(path, **kw):
+            webapp._set("another", state="queued")
+            remove(path, **kw)
+
+        with patch.object(webapp.shutil, "rmtree", side_effect=remove_and_queue):
+            self.assertEqual(webapp.clean()["removed"], 1)
+        self.assertFalse(old.exists())
+        self.assertEqual(webapp._get("another"), {"state": "queued"})
+
+    @unittest.skipUnless(hasattr(os, "killpg"), "requires POSIX process groups")
+    def test_timeout_stops_descendants_holding_the_output_pipe(self):
+        webapp._job_dir("slow").mkdir(parents=True)
+        script = self.root / "slow.sh"
+        script.write_text("(sleep 1 && touch survived) &\nwait\n")
+        with patch.object(webapp, "_header_lines", return_value=self.header), \
+                patch.object(webapp, "dbsnp_ready", return_value=True), \
+                patch.object(webapp, "ANNOTATE", script), patch.object(webapp, "PIPELINE_TIMEOUT", 0.1):
+            webapp._run_job_body("slow", self.raw)
+        self.assertEqual(webapp._get("slow")["state"], "error")
+        self.assertIn("timeout", webapp._get("slow")["message"])
+        self.assertFalse((webapp._job_dir("slow") / "survived").exists())
+
     def test_r02_exclusive_lock_never_switches_to_a_different_genome(self):
         self._old_upload("older")
         latest = self._old_upload("latest", created="2025-02-01T10:00:00Z")
@@ -247,6 +423,23 @@ class IngestReview(unittest.TestCase):
         os.utime(uploading / "input.vcf.gz", (2_000_000_000, 2_000_000_000))
         self.assertEqual(webapp.current()["job_id"], "uploading")
         self.assertEqual(config.genome_db_path(), str(latest))
+
+    def test_current_reattaches_newer_upload_even_when_earlier_one_finishes(self):
+        old = self._old_upload("first")
+        source = old.parent / "input.vcf"
+        source.touch()
+        os.utime(source, (1000, 1000))
+        second = webapp._job_dir("second")
+        second.mkdir()
+        (second / "input.vcf.gz").touch()
+        os.utime(second / "input.vcf.gz", (2000, 2000))
+        for state in ("queued", "running", "error"):
+            webapp._set("second", state=state)
+            with self.subTest(state=state):
+                self.assertEqual(webapp.current()["job_id"], "second")
+                self.assertEqual(config.genome_db_path(), str(old))
+        os.utime(second / "input.vcf.gz", (900, 900))
+        self.assertEqual(webapp.current()["job_id"], "first")
 
     def test_r02_coverage_failure_keeps_previous_genome_even_after_restart(self):
         old = self._old_upload("old")

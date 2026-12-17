@@ -231,7 +231,10 @@ through and are summed as-is. Stored, not inferred. Scores whose `weight_type` i
    (step 5, in scope), map the raw score to a percentile by binary search over the
    matching `(score_id, reference_population)` quantile lattice. The percentile
    counts each strictly lower sample plus half of each tie, divided by the number
-   of lattice entries and multiplied by 100. A constant panel tied with the sample
+   of lattice entries and multiplied by 100. Values within eight units in the
+   last place at the scale of the summed absolute contributions count as ties
+   to allow for summation order and cancellation. There is no fixed absolute
+   tolerance for small scores. A constant panel tied with the sample
    gives 50. Only scores strictly below its minimum or above its maximum give
    0 or 100. For in-range ranks, round to one decimal within 0.1–99.9. Empty
    panels provide no percentile. Because the user's score
@@ -391,6 +394,13 @@ Rule 6.)
   one transaction per score. They name the model columns so imports also work
   after `--fill-eaf` adds `panel_eaf`. A score with no weights is incomplete even
   if a legacy done marker exists. Reload these scores from their source files.
+  Compare any declared row count with the source rows before harmonisation
+  losses. Defer short rows and incomplete files. Incremental plain-text
+  imports also require a terminating newline since a truncated last number
+  can be valid on its own. Gzip files have their own completeness check.
+  Missing or invalid effect frequencies use panel fallback. The streaming
+  importer returns 3 for download failures and deferred files. Replace any
+  corrupt cached download before retrying or remove it to fetch a fresh copy.
   For catalogs built with the former cross-build fallback, rebuild from the
   original harmonised files, then regenerate the panel distributions and genome
   precomputes. Incremental mode cannot identify incorrect coordinates in already
@@ -407,7 +417,21 @@ Rule 6.)
 - **Dosage:** each biallelic panel site's three genotypes are scored once with the shared
   `_effect_dosage` (passing the panel record's REF/ALT) and mapped over the samples, so
   every orientation — incl. multi-allelic/missing `other_allele` — is vectorised and
-  identical to the genome path; multi-allelic/indel panel records are scored per sample.
+  identical to the genome path. Only complete diploid genotypes contribute.
+  Multi-allelic and indel panel records are scored per sample. For split rows,
+  a called allele takes precedence over a reference genotype for another ALT.
+  Conflicting or incomplete calls are imputed on both sides. Both builders
+  match contig aliases, keep all stored model weights and persist frequencies
+  under the stored catalog label. A reference allele is stored per position
+  and model allele pair only when that model could score the panel record as
+  a diploid reference call. A deletion anchored at a SNP cannot establish
+  its reference genotype. Selected symbolic alleles are imputed.
+  A fill build checks for distinct sample names and a population meeting
+  the minimum sample count before clearing the previous distributions.
+  A plain build that writes distributions invalidates an old fill stamp.
+  A cached population subset is reusable only while its input VCF and sample
+  map are unchanged. Version 3 requires a fresh `--fill-eaf` build and clears
+  both reference alleles and frequencies for sites dropped from the new panel.
 - **Per `(score_id, superpopulation)`:** score every panel sample with the *same*
   directional dosage + mean-imputation as query time (`2·effect_allele_freq` where the
   panel lacks a variant for that sample), collect the raw scores, and store a quantile
@@ -433,10 +457,12 @@ lookup.
   function the query path was extracted to, so a precomputed value can never drift from a
   live computation (asserted by cross-check). Writes
   `prs_precomputed(score_id, raw_score, variants_used, variants_mapped, palindromic,
-  catalog_sig)` **into the genome DB** so a new upload (new genome) has no precompute and
+  ref_frac, abs_sum, catalog_sig)` **into the genome DB** so a new upload (new genome) has no precompute and
   is recomputed; `catalog_sig` = `tools._prs_precompute_sig(prs.db)` =
-  `"size:mtime:vN:coverageK"` (catalog signature, shared scoring version and
-  genome coverage version). A change in the coverage code invalidates genome
+  `"device:inode:size:mtime_ns:ctime_ns:vN:coverageK"` (catalog file identity,
+  nanosecond timestamps, shared scoring version and genome coverage version).
+  A changed genome file identity or catalog signature aborts publication.
+  Query-time reads also reject a catalog swap during the lookup. A change in the coverage code invalidates genome
   scores independently of the unmodified reference panel. Replacing a coverage
   track drops the old scores in the same transaction. The precompute captures
   the track revision together with the intervals, then checks the revision again
@@ -447,7 +473,8 @@ lookup.
   precomputed, that is stale/missing precompute, not "no matches", so the tool raises an
   actionable error pointing at this script. Only `raw_score` + coverage counts are
   precomputed; percentile, coverage caveats and ancestry flags stay at query time (they
-  read the small `prs_distributions`), so a distribution rebuild needs no precompute rerun.
+  read the small `prs_distributions`). A catalog rebuild changes the file signature
+  and triggers the automatic refresh below.
 - **Automatic refresh** (`mcp_server/prs_refresh.py`). The webapp's startup, and a query
   that hits the stale/missing case above, call `refresh_prs_precompute()`. It runs this
   script with `--if-stale` for the served genome in a background thread (deduplicated

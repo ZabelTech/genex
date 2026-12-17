@@ -36,7 +36,7 @@ _SUPERPOP = {
 }
 _COMP = {"A": "T", "T": "A", "C": "G", "G": "C"}
 _POPDIV_RE = re.compile(r"\{\{\s*population diversity(.*?)\}\}", re.S | re.I)
-_ORIENT_RE = re.compile(r"(?:Stabilized)?Orientation\s*=\s*(\w+)", re.I)
+_ORIENT_RE = re.compile(r"\b((?:Stabilized)?Orientation)\s*=\s*(\w+)", re.I)
 _RSID_RE = re.compile(r"(?:rs)?(\d+)$", re.I)
 
 
@@ -53,7 +53,7 @@ def _wikitext(raw_json):
 
 
 def _norm_rsid(title):
-    m = _RSID_RE.search((title or "").strip())
+    m = _RSID_RE.fullmatch((title or "").strip())
     return f"rs{int(m.group(1))}" if m else None
 
 
@@ -78,35 +78,28 @@ def _parse_block(body):
         mm = re.search(rf"{k}\s*=\s*([^|\n}}]+)", body)
         if mm:
             genos[k] = mm.group(1).strip()
-    ordered = [genos[k] for k in ("geno1", "geno2", "geno3", "geno4") if k in genos]
+    # Labels and percentages are positional. Compacting either list on a missing
+    # cell assigns the frequency to a different genotype.
+    ordered = [genos.get(f"geno{i}") for i in range(1, len(genos) + 1)]
+    if not all(ordered):
+        return [], {}
     pops = {}
     for line in body.splitlines():
-        parts = [p.strip() for p in line.split("|")]
-        parts = [p for p in parts if p != ""]
-        if len(parts) >= 2 and parts[0] in _SUPERPOP:
-            nums = []
-            for p in parts[1:]:
-                try:
-                    nums.append(float(p))
-                except ValueError:
-                    nums = []
-                    break
-            if nums and sum(nums) > 0:
-                pops[parts[0]] = [n / 100.0 for n in nums]
+        parts = [p.strip() for p in line.strip().strip("|").split("|")]
+        if parts[0] not in _SUPERPOP or len(parts) != len(ordered) + 1:
+            continue
+        try:
+            nums = [float(p) for p in parts[1:]]
+        except ValueError:
+            continue
+        if all(0 <= n <= 100 for n in nums) and sum(nums) > 0:
+            pops[parts[0]] = [n / 100.0 for n in nums]
     return ordered, pops
 
 
 def build_pop_freq(path: str) -> int:
     conn = sqlite3.connect(path)
     try:
-        conn.execute("PRAGMA journal_mode=OFF")
-        conn.execute("PRAGMA synchronous=OFF")
-        conn.executescript("""
-            DROP TABLE IF EXISTS pop_freq;
-            CREATE TABLE pop_freq (
-                rsid TEXT, population TEXT, genotype TEXT, freq REAL,
-                PRIMARY KEY (rsid, population, genotype));
-        """)
         rows = []
         for title, raw in conn.execute("SELECT title, raw_json FROM snpedia_pages"):
             rsid = _norm_rsid(title)
@@ -118,8 +111,9 @@ def build_pop_freq(path: str) -> int:
             m = _POPDIV_RE.search(wt)
             if not m:
                 continue
-            o = _ORIENT_RE.search(wt)
-            orientation = (o.group(1).lower() if o else "")
+            # Match genotype_attrs even when the legacy field appears first.
+            fields = {k.lower(): v.lower() for k, v in _ORIENT_RE.findall(wt)}
+            orientation = fields.get("stabilizedorientation") or fields.get("orientation")
             labels, pops = _parse_block(m.group(1))
             if not labels or not pops:
                 continue
@@ -129,16 +123,23 @@ def build_pop_freq(path: str) -> int:
             for pop, freqs in pops.items():
                 agg.setdefault(_SUPERPOP[pop], []).append(freqs)
             for sp, vecs in agg.items():
-                k = min(len(plus), min(len(v) for v in vecs))
                 by_geno: dict[str, float] = {}
-                for i in range(k):
-                    g = plus[i]
+                for i, g in enumerate(plus):
                     if not g:
                         continue
                     mean = sum(v[i] for v in vecs) / len(vecs)
                     by_geno[g] = by_geno.get(g, 0.0) + mean   # merge if labels collide
                 for g, f in by_geno.items():
                     rows.append((rsid, sp, g, round(f, 4)))
+        # Decode the source before acquiring the write lock. Keep the table,
+        # its rows and the index in a single rollback-capable transaction.
+        conn.executescript("""
+            BEGIN IMMEDIATE;
+            DROP TABLE IF EXISTS pop_freq;
+            CREATE TABLE pop_freq (
+                rsid TEXT, population TEXT, genotype TEXT, freq REAL,
+                PRIMARY KEY (rsid, population, genotype));
+        """)
         conn.executemany("INSERT OR REPLACE INTO pop_freq VALUES (?,?,?,?)", rows)
         conn.execute("CREATE INDEX idx_popfreq_rsid ON pop_freq(rsid)")
         conn.commit()

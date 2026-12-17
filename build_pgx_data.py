@@ -654,6 +654,11 @@ def assemble_gene(gene, cpic, positions_by_gene, lift, seq_lookup, pharmcat_vers
         where = f"{gene} {sl.get('dbsnpid') or '-'} GRCh38 {r['chrom']}:{r['pos']}"
         if pos not in ref_vals:
             raise BuildError(f"{where}: reference allele {ref_name} has no value here")
+        # SNVs use literal GRCh38 bases. Check before mapping, since indel
+        # shorthand in map_allele_string maps any reference value to the VCF REF.
+        if not _is_indel_row(r) and ref_vals[pos] != r["ref"]:
+            raise BuildError(f"{where}: CPIC reference value {ref_vals[pos]!r} is not the "
+                             f"GRCh38 REF {r['ref']}")
         mapped = {}
         for n, d in kept_defs.items():
             for v in d["allele_location_value"]:

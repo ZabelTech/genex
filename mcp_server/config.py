@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import os
 import sqlite3
-from contextlib import closing
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from datetime import datetime
-from functools import lru_cache
+from functools import cache, lru_cache
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -74,10 +75,28 @@ def _newest_result() -> str | None:
         return None  # Cannot determine which result is current. Retry on the next call.
 
 
+def _select_genome() -> str | None:
+    return os.environ.get("GENOME_DB") or _newest_result()
+
+
+_genome_resolver = ContextVar("genome_resolver", default=_select_genome)
+
+
+@contextmanager
+def genome_scope():
+    """Resolve once per tool call, lazily in the worker thread. asyncio.to_thread
+    copies this context, sharing the resolver across a call's separate reads."""
+    token = _genome_resolver.set(cache(_genome_resolver.get()))
+    try:
+        yield
+    finally:
+        _genome_resolver.reset(token)
+
+
 def genome_db_path() -> str | None:
     """The user's genome: $GENOME_DB, else the most recently published webapp run's
     result.sqlite (referenced in place — mcp.spec.md §7)."""
-    return os.environ.get("GENOME_DB") or _newest_result()
+    return _genome_resolver.get()()
 
 
 def genome_demographics() -> dict:
@@ -147,12 +166,13 @@ def gwas_db_path() -> str:
 
 
 def catalog_sig(path: str) -> str:
-    """Signature of a built catalog file: "{size}:{mtime}". build_prs_precomputed stamps
-    each precomputed row with this for the prs.db it scored against; the tool ignores rows
-    whose sig != the served prs.db's, so a rebuilt catalog invalidates stale precompute
-    instead of serving raw scores that no longer match the weights."""
+    """Detect in-place writes within a second and same-size file replacements.
+
+    Replacing a catalog can preserve its mtime. The file identity distinguishes
+    such swaps. The timestamps also catch updates within the same inode.
+    """
     st = os.stat(path)
-    return f"{st.st_size}:{int(st.st_mtime)}"
+    return f"{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}"
 
 
 def pubmed_db_path() -> str:

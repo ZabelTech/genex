@@ -26,8 +26,8 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from itertools import islice
 
+import build_pubtypes
 import ncbi_eutils as ncbi
-from build_pubtypes import tier_and_retracted
 
 USER_AGENT = "pmid_metadata/1.0 (+https://github.com/; stdlib urllib)"
 
@@ -242,7 +242,7 @@ def upsert(conn: sqlite3.Connection, rec: dict, fetched_utc: str) -> None:
     # Evidence tier + retraction flag from the already-parsed pub_types (the
     # in-builder caller of build_pubtypes' shared function — Design §1, so fresh
     # downloads populate the columns; build_pubtypes.py backfills the corpus).
-    evidence_tier, retracted = tier_and_retracted(rec["pub_types"])
+    evidence_tier, retracted = build_pubtypes.tier_and_retracted(rec["pub_types"])
     conn.execute(
         "INSERT OR REPLACE INTO articles(pmid,title,abstract,journal,journal_iso,"
         "year,volume,issue,pages,doi,pmcid,language,raw_xml,fetched_utc,"
@@ -305,6 +305,11 @@ def main(argv: list[str] | None = None) -> int:
         conn.execute("PRAGMA journal_mode=MEMORY")
         conn.execute("PRAGMA synchronous=OFF")
         conn.executescript(DDL)
+        # Older corpora need both the columns for new upserts and a backfill
+        # from their existing raw XML before consumers can use retraction flags.
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(articles)")}
+        if not {"evidence_tier", "retracted"} <= columns:
+            build_pubtypes.build(args.output)
         # Migrate corpora that predate the mesh.ui column (DDL's CREATE IF NOT EXISTS
         # won't add it to an existing table) so the ui-aware INSERT below stays valid.
         if "ui" not in {r[1] for r in conn.execute("PRAGMA table_info(mesh)")}:

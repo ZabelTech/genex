@@ -1612,8 +1612,7 @@ def _build_response(gene) -> PgxOut:
         notes.append(CLASSIFICATION_NOTE)         # D22
     if not wgs and not track:
         notes.append("this genome does not look like a whole genome and has no coverage "
-                     "track, so a defining site with no variant row is not assumed to be "
-                     "reference; most genes cannot be called and none is called normal")
+                     "track. Defining sites without a variant row remain undetermined.")
     return PgxOut(genes=genes, not_callable=_not_callable() if want is None else [],
                   bundle=info, genome=genome, notes=notes, next=nxt)
 
@@ -1628,8 +1627,9 @@ async def pharmacogenomics(gene: str | None = None) -> PgxOut | ErrorOut:
     `sites_assumed`/`sites_undetermined`/`sites_not_covered` counts, every CPIC
     diplotype the unphased calls allow, and a `phenotype`: the one all candidates share,
     else the top-scoring candidate's (`conventional_call`), with `phenotype_candidates`
-    and an `ambiguity` note; null when the top score is tied or a defining site could
-    not be read. Drug pairs carry CPIC level, the guideline link, `recommendation`
+    and an `ambiguity` note. A tie across phenotypes leaves the result unresolved.
+    Unread defining sites can withhold a normal result. Drug pairs carry CPIC
+    level, the guideline link, `recommendation`
     (CPIC's text for that phenotype, dosing included), `implication` and
     `classification`, the strength of that recommendation. DPYD gives an activity score, not a diplotype. CYP2D6 (copy number and hybrid
     alleles are invisible in SNV calls), G6PD (no rsIDs, X-linked logic), HLA-A, HLA-B
@@ -1637,8 +1637,8 @@ async def pharmacogenomics(gene: str | None = None) -> PgxOut | ErrorOut:
     `gene` (default none) limits the answer to one gene, every site listed, e.g.
     pharmacogenomics(gene="CYP2C19").
     Failures: an unknown gene symbol is a not_found error listing the supported and
-    not-callable genes; a supported gene this genome cannot call returns `genes=[]` with
-    it under `not_callable`.
+    not-callable genes. A supported gene without readable sites has confidence
+    `not_determined`. A gene outside the panel can be listed under `not_callable`.
     Report what was assumed and what is ambiguous, and give CPIC's `recommendation`
     for the phenotype as returned."""
     return await asyncio.to_thread(_pharmacogenomics, gene)

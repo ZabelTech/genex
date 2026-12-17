@@ -287,7 +287,9 @@ def load_gencc(path, gene_symbols):
             key = (gene, curie if curie.startswith("MONDO:") else None, _MOI_MAP[title])
             if _STRENGTH_RANK[strength] > _STRENGTH_RANK.get(best.get(key), 0):
                 best[key] = strength
-    rows = sorted((g, m, moi, s) for (g, m, moi), s in best.items())
+    # Unmapped diseases retain a NULL MONDO id alongside mapped rows for one gene.
+    rows = sorted(((g, m, moi, s) for (g, m, moi), s in best.items()),
+                  key=lambda r: (r[0], r[1] or "", r[2]))
     return rows, run_date, len({r[0] for r in rows})
 
 

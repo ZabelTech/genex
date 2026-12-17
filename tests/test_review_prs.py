@@ -10,7 +10,10 @@ No network, reference downloads, existing catalogs or personal data are needed.
 import gzip
 import importlib.util
 import io
+import json
 import os
+import shutil
+import subprocess
 import sqlite3
 import tempfile
 import unittest
@@ -298,6 +301,252 @@ class PrsRegressionTests(unittest.TestCase):
         coverage.build(str(bed), self.genome)
         self.assertEqual(self.refresh(), 0)
         self.assertEqual(self.factor().raw_score, 2)
+
+    def test_rank_allows_different_accumulation_order(self):
+        # The panel and the genome sum sites in different orders.
+        rank = tools._prs_percentile
+        a, b = 0.1 + 0.2 + 0.3, 0.3 + 0.2 + 0.1
+        self.assertNotEqual(a, b)
+        self.assertEqual(rank(a, [b] * 100), 50)
+        self.assertEqual(rank(b, [a] * 100), 50)
+        self.assertEqual(rank(a, [b - 1e-12, b, b + 1e-12]), 50)
+        self.assertEqual(rank(a + 1e-12, [b]), 100)
+        self.assertEqual(rank(a - 1e-12, [b]), 0)
+        self.assertEqual(rank(1e-20, [0]), 100)
+        self.assertEqual(rank(1e-20, [0], 1e-20), 100)
+        self.assertEqual(rank(0.1 + 0.2 - 0.3, [0.0], 0.6), 50)
+        self.assertEqual(rank(1e-12, [0.0], 0.6), 100)
+
+    @unittest.skipUnless(shutil.which("bcftools"), "bcftools required")
+    def test_subset_tracks_both_source_and_sample_changes(self):
+        vcf, samples = self.root / "source.vcf", self.root / "source.panel"
+        vcf.write_text("##fileformat=VCFv4.2\n##contig=<ID=1>\n"
+                       '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+                       "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n"
+                       "1\t100\t.\tA\tG\t.\t.\t.\tGT\t0/1\t0/0\n")
+        samples.write_text("sample\tsuper_pop\nS1\tEUR\nS2\tAFR\n")
+
+        def subset():
+            path = panel._subset_panel(str(vcf), str(samples), "EUR")
+            return panel._panel_samples(path), panel.read_panel(path, {("1", 100)})[1][
+                ("1", 100)][3].tolist()
+
+        self.assertEqual(subset(), (["S1"], [1]))
+        self.assertEqual(subset(), (["S1"], [1]))
+        vcf.write_text(vcf.read_text().replace("0/1", "1/1"))
+        self.assertEqual(subset(), (["S1"], [2]))
+        samples.write_text("sample\tsuper_pop\nS1\tAFR\nS2\tEUR\n")
+        self.assertEqual(subset(), (["S2"], [0]))
+
+    def test_partial_and_haploid_panel_gt_are_imputed(self):
+        cases = ["0/.", "1|.", ".", "./.", "0", "1", "0/2", "0/1/1", "1/0", "1|1"]
+        fields = ["1", "100", ".", "A", "G", ".", ".", ".", "GT"]
+        _, site = panel._parse_site(fields + cases, {("1", 100)})
+        self.assertEqual(list(site[-1]), [-1] * 8 + [1, 2])
+        # FORMAT/DP is never an allele index.
+        _, site = panel._parse_site(fields[:-1] + ["DP", "11", "0"], {("1", 100)})
+        self.assertEqual(list(site[-1]), [-1, -1])
+
+    def test_split_calls_match_panel_independently_of_order(self):
+        self.build_catalog()
+        self.score_genome()
+        vcf = self.root / "panel.vcf"
+        header = vcf.read_text().splitlines()[0]
+        for gt1, gt2, expected in (("0/0", "0/1", 1), ("0/1", "0/1", None),
+                                   ("0/1", "0/0", None), ("./.", "0/1", None)):
+            rows = [("T", gt1), ("G", gt2)]
+            for order in (rows, rows[::-1]):
+                with self.subTest(order=order):
+                    # 100 known G/G calls fix the imputation value at two copies
+                    # when the other 100 calls are ambiguous.
+                    vcf.write_text(header + "\n" + "".join(
+                        f"1\t100\t.\tA\t{alt}\t.\t.\t.\tGT" + f"\t{gt}" * 100
+                        + ("\t1|1" if alt == "G" else "\t0|0") * 100 + "\n"
+                        for alt, gt in order))
+                    panel.build(self.prs, str(vcf), str(self.root / "samples.panel"),
+                                "split", 100, True, fill_eaf=True)
+                    with closing(sqlite3.connect(self.genome)) as db, db:
+                        db.execute("DELETE FROM variants")
+                        db.executemany("INSERT INTO variants VALUES ('1',100,'A',?,?)", order)
+                    self.assertEqual(self.refresh(), 0)
+                    factor = self.factor()
+                    self.assertEqual(factor.coverage, int(expected is not None))
+                    self.assertEqual(factor.raw_score, 2 if expected is None else expected)
+                    self.assertEqual(factor.percentile, 50 if expected is None else 25)
+
+    def test_failed_panel_preflight_preserves_last_good_distribution(self):
+        self.build_catalog()
+        samples = self.root / "samples.panel"
+        samples.write_text("sample\tsuper_pop\nunknown\tEUR\n")
+        for builder, kwargs in ((panel.build, {}), (panel.build_parallel, {"jobs": 2})):
+            with self.subTest(builder=builder), patch.object(
+                    panel, "_panel_samples", return_value=["s0", "s1"]):
+                with self.assertRaisesRegex(ValueError, "population"):
+                    builder(self.prs, str(self.root / "panel.vcf"), str(samples),
+                            "bad", 100, True, fill_eaf=True, **kwargs)
+                with closing(sqlite3.connect(self.prs)) as db:
+                    self.assertTrue(tools._prs_distributions_current(db))
+                    self.assertEqual(db.execute("SELECT panel FROM prs_distributions").fetchone(),
+                                     ("synthetic",))
+                    self.assertEqual(db.execute("SELECT ref_allele,panel_eaf FROM prs_models")
+                                     .fetchone(), ("A", 0.75))
+
+    def test_plain_rebuild_cannot_inherit_a_previous_fill_stamp(self):
+        self.build_catalog()
+        args = (self.prs, str(self.root / "panel.vcf"), str(self.root / "samples.panel"))
+        panel.build(*args, "synthetic", 100, False)
+        with closing(sqlite3.connect(self.prs)) as db:
+            self.assertTrue(tools._prs_distributions_current(db))  # nothing rewritten
+        panel.build(*args, "other", 100, True)
+        with closing(sqlite3.connect(self.prs)) as db:
+            self.assertFalse(tools._prs_distributions_current(db))
+
+    def test_panel_rebuild_clears_the_old_reference_allele(self):
+        self.build_catalog(pos="4000", effect="A", other="G")
+        vcf = self.root / "panel.vcf"
+        vcf.write_text(vcf.read_text().replace("1\t4000\t", "1\t4001\t"))
+        panel.build(self.prs, str(vcf), str(self.root / "samples.panel"),
+                    "new-panel", 100, True, fill_eaf=True)
+        self.score_genome()
+        f = self.factor()
+        self.assertEqual((f.coverage, f.raw_score, f.percentile), (0, 0, 50))
+
+    @unittest.skipUnless(shutil.which("bcftools"), "bcftools required")
+    def test_panel_aliases_in_both_directions_and_builders(self):
+        self.build_catalog()
+        plain = self.root / "panel.vcf"
+        source = plain.read_text()
+        samples = str(self.root / "samples.panel")
+        for model_chrom, panel_chrom in (("1", "chr1"), ("chr1", "1"), ("MT", "chrM")):
+            with closing(sqlite3.connect(self.prs)) as db, db:
+                db.execute("UPDATE prs_models SET chrom=?", (model_chrom,))
+            plain.write_text("##fileformat=VCFv4.2\n" + source.replace(
+                "\n1\t100", f"\n{panel_chrom}\t100"))
+            vcf = str(self.root / (panel_chrom + ".vcf.gz"))
+            subprocess.run(["bcftools", "view", "-Oz", "-o", vcf, str(plain)], check=True)
+            subprocess.run(["bcftools", "index", "-t", vcf], check=True)
+            for builder, kwargs in ((panel.build, {}), (panel.build_parallel, {"jobs": 2})):
+                with self.subTest(model=model_chrom, panel=panel_chrom, builder=builder):
+                    builder(self.prs, vcf, samples, "alias", 100, True, fill_eaf=True, **kwargs)
+                    with closing(sqlite3.connect(self.prs)) as db:
+                        self.assertEqual(db.execute(
+                            "SELECT ref_allele,panel_eaf FROM prs_models").fetchone(), ("A", 0.75))
+                        lat = db.execute("SELECT stats_json FROM prs_distributions").fetchone()[0]
+                        self.assertEqual(json.loads(lat), [1] * 100 + [2] * 100)
+
+    @unittest.skipUnless(shutil.which("bcftools"), "bcftools required")
+    def test_panel_reference_is_specific_to_model_and_record_kind(self):
+        # Each site is observed in the panel. Only a record of the right kind
+        # can make its reference allele usable in a variants-only genome.
+        rows = [
+            ("SNV", "1", 100, "A", "G", 1),
+            ("INS", "1", 200, "A", "AG", 1),
+            ("SPLIT_SNV", "1", 300, "A", "G", 1),
+            ("SPLIT_DEL", "1", 300, "AT", "A", 1),
+            ("ALIAS", "1", 300, "A", "G", 1), ("ALIAS", "chr1", 300, "A", "G", 2),
+            ("TIE", "1", 400, "A", "G", 0.1), ("TIE", "1", 402, "A", "G", 0.2),
+            ("TIE", "1", 401, "A", "G", -0.3),
+        ]
+        with closing(sqlite3.connect(self.prs)) as db, db:
+            catalog.create_schema(db)
+            db.executemany("INSERT INTO prs_models VALUES (?,?,?,?,?,?,NULL,NULL)", rows)
+            db.execute("INSERT INTO prs_scores SELECT score_id,score_id,NULL,'beta',"
+                       "count(*),'GRCh37',NULL FROM prs_models GROUP BY score_id")
+        with closing(sqlite3.connect(self.genome)) as db:
+            db.execute("CREATE TABLE variants(chrom,pos,ref,alt,gt)")
+        samples = self.root / "samples.panel"
+        samples.write_text("sample\tsuper_pop\nS1\tEUR\nS2\tEUR\n")
+        plain = self.root / "panel.vcf"
+        plain.write_text("##fileformat=VCFv4.2\n##contig=<ID=1>\n"
+                         '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+                         "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n"
+                         "1\t100\t.\tA\tAG\t.\t.\t.\tGT\t0/0\t1/1\n"
+                         "1\t200\t.\tA\tG\t.\t.\t.\tGT\t0/0\t1/1\n"
+                         "1\t300\t.\tA\tG\t.\t.\t.\tGT\t0/0\t1/1\n"
+                         "1\t300\t.\tAT\tA\t.\t.\t.\tGT\t0/0\t1/1\n"
+                         + "".join(f"1\t{i}\t.\tA\tG\t.\t.\t.\tGT\t0/0\t0/0\n"
+                                   for i in [400, 401, 402]))
+        vcf = str(plain) + ".gz"
+        subprocess.run(["bcftools", "view", "-Oz", "-o", vcf, str(plain)], check=True)
+        subprocess.run(["bcftools", "index", "-t", vcf], check=True)
+        for builder, kwargs in ((panel.build, {}), (panel.build_parallel, {"jobs": 2})):
+            builder(self.prs, vcf, str(samples), "test", 1, True, fill_eaf=True, **kwargs)
+            self.assertEqual(self.refresh(), 0)
+            out = tools._polygenic_scores(None, None, None, 0, "EUR", "coverage_desc", 10, 0)
+            actual = {f.score_id: (f.raw_score, f.coverage, f.percentile) for f in out.factors}
+            for sid, expected in {
+                "SNV": (0, 0, 50), "INS": (0, 0, 50),
+                "SPLIT_SNV": (2, 1, 75), "SPLIT_DEL": (2, 1, 75),
+                "ALIAS": (6, 1, 75), "TIE": (0, 1, 50),
+            }.items():
+                with self.subTest(builder=builder, sid=sid):
+                    self.assertEqual(actual[sid], expected)
+
+    def test_missing_other_does_not_make_symbolic_alleles_observed(self):
+        for alt, gt in ((".", "1/1"), ("*", "0/1"), ("<NON_REF>", "1/1")):
+            alleles = tools._gt_alleles(gt, "A", alt)
+            self.assertIsNone(tools._effect_dosage(alleles, "A", None, ("A", alt))[0])
+        self.assertEqual(tools._effect_dosage(["A", "A"], "A", None, ("A", "."))[0], 2)
+
+    def test_same_size_catalog_replacement_invalidates_scores(self):
+        self.build_catalog()
+        self.score_genome()
+        stamp = os.stat(self.prs)
+        with closing(sqlite3.connect(self.prs)) as db, db:
+            db.execute("UPDATE prs_models SET weight=2")
+        os.utime(self.prs, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1))
+        self.assertFalse(precompute_fresh(self.genome, self.prs))
+        self.assertEqual(self.refresh(), 0)
+        self.assertEqual(self.factor().raw_score, 4)
+        other = self.prs + ".new"
+        shutil.copy2(self.prs, other)
+        os.replace(other, self.prs)
+        self.assertFalse(precompute_fresh(self.genome, self.prs))
+
+    def test_changed_input_cannot_publish_into_a_new_genome(self):
+        self.build_catalog()
+        self.score_genome()
+        for path in (self.genome, self.prs):
+            new = path + ".new"
+            shutil.copy2(path, new)
+            if path == self.genome:
+                with closing(sqlite3.connect(new)) as db, db:
+                    db.execute("UPDATE variants SET gt='0/0'")
+                    db.execute("DROP TABLE prs_precomputed")
+
+            def replace(*args):
+                result = tools._score_models(*args)
+                os.replace(new, path)
+                return result
+
+            with self.subTest(path=path), patch.object(precompute, "_score_models", replace), \
+                    redirect_stderr(io.StringIO()):
+                self.assertEqual(self.refresh(), 1)
+                self.assertFalse(precompute_fresh(self.genome, self.prs))
+            self.assertEqual(self.refresh(), 0)
+            self.assertEqual(self.factor().raw_score, 0)
+
+    def test_freshness_requires_the_actual_score_ids(self):
+        self.build_catalog()
+        self.score_genome()
+        with closing(sqlite3.connect(self.genome)) as db, db:
+            db.execute("UPDATE prs_precomputed SET score_id='wrong'")
+        self.assertFalse(precompute_fresh(self.genome, self.prs))
+
+    def test_catalog_swap_during_lookup_requires_retry(self):
+        self.build_catalog()
+        self.score_genome()
+        new = self.prs + ".new"
+        shutil.copy2(self.prs, new)
+
+        def swap(conn):
+            os.replace(new, self.prs)
+            return True
+
+        with patch.object(tools, "_prs_distributions_current", swap), \
+             patch("mcp_server.prs_refresh.refresh_prs_precompute", return_value=False):
+            with self.assertRaisesRegex(tools.GenoscopeError, "catalog changed"):
+                self.factor()
 
 
 if __name__ == "__main__":
