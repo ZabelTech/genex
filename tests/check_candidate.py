@@ -1,7 +1,7 @@
 """Run from the repository root with python -m tests.check_candidate.
 
 Run the controls first, then each fault in a new interpreter. Only the temporary
-copy of tracked files is edited. Only assertion failures count as detections.
+copy of tracked files is edited. Each fault must trigger its designated result assertion.
 """
 
 import io
@@ -11,39 +11,50 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import traceback
 import unittest
 from pathlib import Path
 
 
-# Each replacement must match exactly once. Update it alongside a refactor.
+# Path, original code, replacement, test ID, expected assertion. Review both
+# source anchors when refactoring. A missing match must invalidate the trial.
 FAULTS = [
     ("mcp_server/call_quality.py", "len(winners) == 1", "winners",
-     "tests.test_review_clinical.ClinicalRegressionTests.test_clinical_conflicts_resolve_only_with_a_clear_winner"),
+     "tests.test_review_clinical.ClinicalRegressionTests.test_clinical_conflicts_resolve_only_with_a_clear_winner",
+     'self.assertEqual(out.total_matches, int(expected == "1/1"))'),
     ("mcp_server/call_quality.py", 'max(row["gq"] for row in rows)',
      'max(row["gq"] for row in rows[:2])',
-     "tests.test_review_clinical.ClinicalRegressionTests.test_three_conflicting_calls_in_every_order"),
+     "tests.test_review_clinical.ClinicalRegressionTests.test_three_conflicting_calls_in_every_order",
+     'self.assertEqual(pgx.site.call, "conflicting")'),
     ("mcp_server/call_quality.py", "return [row for row in placeholders if _quality(row) not in qualities]",
      "return []",
-     "tests.test_review_clinical.ClinicalRegressionTests.test_placeholder_requires_matching_quality_to_be_a_split_sibling"),
+     "tests.test_review_clinical.ClinicalRegressionTests.test_placeholder_requires_matching_quality_to_be_a_split_sibling",
+     'self.assertEqual("Conflicting calls at 1 catalog site" in notes, expected != "split")'),
     ("mcp_server/frequencies.py", "_band_case(c) for c in cols",
      '_band_case(f"COALESCE({c},0)") for c in cols',
-     "tests.test_allele_frequencies.GenomeSummaryTests.test_missing_population_rate_preserves_global_frequency_and_invalidates_v2"),
+     "tests.test_allele_frequencies.GenomeSummaryTests.test_missing_population_rate_preserves_global_frequency_and_invalidates_v2",
+     'self.assertEqual((overall.common, eur.common, eur.very_rare), (1, 0, 0))'),
     ("mcp_server/tools.py", "(string.whitespace, _ld_population(population))",
      '(string.whitespace, "EUR")',
-     "tests.test_review_evidence.EvidenceReview.test_missing_ld_map_leaves_findings_ungrouped_with_warning"),
+     "tests.test_review_evidence.EvidenceReview.test_missing_ld_map_leaves_findings_ungrouped_with_warning",
+     'self.assertEqual(page.total_matches, 3)'),
     ("mcp_server/lineage.py", "if not any(tree.weights.get(t, 0) > 0 for t in E & profile):",
      "if not profile:",
-     "tests.test_lineage.MaternalTests.test_unweighted_mutation_alone_cannot_name_the_reference_lineage"),
+     "tests.test_lineage.MaternalTests.test_unweighted_mutation_alone_cannot_name_the_reference_lineage",
+     'self.assertFalse(out.available)'),
     ("mcp_server/tools.py", "if not n_candidates and (rsid or gene or chrom):",
      "if not n_candidates:",
-     "tests.test_discover.CarriedGenotypesRegressionTests.test_genosets_qualify_independently_of_single_site_candidates"),
+     "tests.test_discover.CarriedGenotypesRegressionTests.test_genosets_qualify_independently_of_single_site_candidates",
+     'self.assertEqual([f.id for f in out.findings], ["gs4"])'),
     ("build_prs_precomputed.py", "                config.require_genome_schema(gn)",
      "                pass",
-     "tests.test_review_prs.PrsRegressionTests.test_fresh_score_cannot_bypass_upload_schema_check"),
+     "tests.test_review_prs.PrsRegressionTests.test_fresh_score_cannot_bypass_upload_schema_check",
+     'self.assertEqual(result, 1)'),
     ("mcp_server/config.py", "require_genome_schema(conn)",
      """if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='prs_precomputed'").fetchone():"""
      "\n                require_genome_schema(conn)",
-     "tests.test_review_prs.PrsRegressionTests.test_polygenic_scores_rejects_incompatible_genome_with_fresh_cache"),
+     "tests.test_review_prs.PrsRegressionTests.test_polygenic_scores_rejects_incompatible_genome_with_fresh_cache",
+     'self.assertIsInstance(after, ErrorOut)'),
 ]
 
 PUBLICATION = [
@@ -53,17 +64,37 @@ PUBLICATION = [
 ]
 
 
-def run_tests(fault=None):
+class TrialResult(unittest.TextTestResult):
+    """Record where assertions failed, including those inside subtests."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.assertions = []
+
+    def _record(self, test, err):
+        frames = traceback.extract_tb(err[2])
+        self.assertions.append((test.id(), str(err[1]), frames))
+
+    def addFailure(self, test, err):
+        self._record(test, err)
+        super().addFailure(test, err)
+
+    def addSubTest(self, test, subtest, err):
+        if err and issubclass(err[0], test.failureException):
+            self._record(subtest, err)
+        super().addSubTest(test, subtest, err)
+
+
+def run_tests(fault=None, assertion=None):
     if fault:
         names = [fault]
     else:
-        names = PUBLICATION + [test for _, _, _, test in FAULTS]
+        names = PUBLICATION + [test for _, _, _, test, _ in FAULTS]
         random.Random(os.environ["PYTHONHASHSEED"]).shuffle(names)
     suite = unittest.defaultTestLoader.loadTestsFromNames(names)
-    # Keep expected failures out of the CI error log. Show the difference
-    # for the first failing assertion and the full report on unexpected errors.
+    # Keep expected failures out of the CI error log.
     report = io.StringIO() if fault else sys.stderr
-    result = unittest.TextTestRunner(stream=report, verbosity=2).run(suite)
+    result = unittest.TextTestRunner(stream=report, verbosity=2, resultclass=TrialResult).run(suite)
     if (result.testsRun != len(names) or result.errors or result.skipped
             or result.expectedFailures or result.unexpectedSuccesses):
         if fault:
@@ -72,9 +103,19 @@ def run_tests(fault=None):
     if fault:
         if not result.failures:
             raise SystemExit(f"Fault survived: {fault}")
-        case, trace = result.failures[0]
-        difference = trace.split("AssertionError: ")[-1].splitlines()[0]
-        print(f"Caught by {case.id()}: {difference}", flush=True)
+        method = fault.rsplit(".", 1)[-1]
+        detected = None
+        for case, difference, frames in result.assertions:
+            lines = [frame.line for frame in frames if frame.name == method]
+            if not lines:  # A fixture failed, possibly alongside the expected failure.
+                print(report.getvalue(), file=sys.stderr)
+                raise SystemExit(f"Failure outside {fault}")
+            if assertion in lines and detected is None:
+                detected = f"Caught by {case}: {difference}"
+        if detected is None:
+            print(report.getvalue(), file=sys.stderr)
+            raise SystemExit(f"Wrong failure in {fault}, expected {assertion}")
+        print(detected, flush=True)
     elif not result.wasSuccessful():
         raise SystemExit("Clean controls failed")
 
@@ -94,14 +135,14 @@ def check_candidate(root):
     if not FAULTS:
         raise SystemExit("No candidate faults defined")
     run("controls")
-    for name, old, new, test in FAULTS:
+    for name, old, new, test, assertion in FAULTS:
         path = root / name
         original = path.read_text()
         if original.count(old) != 1:
             raise SystemExit(f"Update fault in {name}: {old!r} must match exactly once")
         print(f"{name}: {old.strip()} -> {new.strip()}", flush=True)
         path.write_text(original.replace(old, new))
-        run(test)
+        run(test, assertion)
         path.write_text(original)
     print(f"Detected all {len(FAULTS)} deliberate faults.")
 
@@ -113,5 +154,7 @@ if __name__ == "__main__":
         print(f"PYTHONHASHSEED={seed}", flush=True)
         with tempfile.TemporaryDirectory() as directory:
             check_candidate(Path(directory))
+    elif sys.argv[1:] == ["controls"]:
+        run_tests()
     else:
-        run_tests(None if sys.argv[1] == "controls" else sys.argv[1])
+        run_tests(*sys.argv[1:])

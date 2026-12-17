@@ -250,6 +250,13 @@ class PrsRegressionTests(unittest.TestCase):
         self.assertEqual(tools._grade_prs(["estimated_coverage"], None), "C")
         self.assertIn("estimated", tools._prs_basis(f.coverage, f.caveats, None))
 
+    def assert_stale_score_withheld(self):
+        # Observe the public response while a rebuild cannot race the read.
+        with patch("mcp_server.prs_refresh.refresh_prs_precompute", return_value=False):
+            out = asyncio.run(tools.polygenic_scores(score_id="PGS1", population="EUR"))
+        self.assertIsInstance(out, ErrorOut)
+        self.assertEqual(out.entity, "prs_precomputed")
+
     def test_r12_coverage_cache(self):
         """An added no-coverage interval changes the score and invalidates the cache."""
         self.build_catalog(pos="4000", effect="A", other="G")
@@ -262,8 +269,9 @@ class PrsRegressionTests(unittest.TestCase):
             precompute_fresh(self.genome, self.prs),
             "This site changed from assumed reference (2) to mean-imputed (0.5).",
         )
+        self.assert_stale_score_withheld()
         self.assertEqual(self.refresh(), 0)
-        f = self.factor()
+        f = asyncio.run(tools.polygenic_scores(score_id="PGS1", population="EUR")).factors[0]
         self.assertEqual((f.raw_score, f.coverage, f.percentile), (0.5, 0, 50))
 
     def test_r12_coverage_changes_while_scoring(self):
@@ -539,12 +547,15 @@ class PrsRegressionTests(unittest.TestCase):
             db.execute("UPDATE prs_models SET weight=2")
         os.utime(self.prs, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1))
         self.assertFalse(precompute_fresh(self.genome, self.prs))
+        self.assert_stale_score_withheld()
         self.assertEqual(self.refresh(), 0)
-        self.assertEqual(self.factor().raw_score, 4)
+        out = asyncio.run(tools.polygenic_scores(score_id="PGS1", population="EUR"))
+        self.assertEqual([f.raw_score for f in out.factors], [4])
         other = self.prs + ".new"
         shutil.copy2(self.prs, other)
         os.replace(other, self.prs)
         self.assertFalse(precompute_fresh(self.genome, self.prs))
+        self.assert_stale_score_withheld()
 
     def test_changed_input_cannot_publish_into_a_new_genome(self):
         self.build_catalog()
