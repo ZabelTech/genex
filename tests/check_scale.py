@@ -1,0 +1,169 @@
+"""Linux upload benchmark. Run with python -m tests.check_scale in a clean checkout."""
+
+import argparse
+import asyncio
+from contextlib import closing
+import gzip
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import platform
+import resource
+import secrets
+import shutil
+import sqlite3
+from statistics import median
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+
+BASE = "7dda8acef33527ac997a03a8239eba7dea2f1887"
+VARIANTS = 4_000_000
+RUNS = 5
+CHROMS = range(1, 23)
+HERE = Path(__file__).resolve()
+ROOT = HERE.parents[1]
+
+
+def sites(n, chrom):
+    return n // 22 + int(chrom <= n % 22)
+
+
+def fixture(root, n):
+    """Fixed A>G SNVs, alternating het/hom-alt. Only the first on each contig has an rsID."""
+    ref = root / "ref"
+    ref.mkdir()
+    fasta = ref / "GRCh37_chr.fa"
+    catalog = ref / "dbsnp_GRCh37_chr.vcf"
+    header = "##fileformat=VCFv4.2\n" + "".join(
+        f"##contig=<ID=chr{c},length={249250621 if c == 1 else 5 * sites(n, c)}>\n"
+        for c in CHROMS)
+    columns = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO"
+    fasta.write_text("".join(f">chr{c}\n" + "A" * (5 * sites(n, c)) + "\n" for c in CHROMS))
+    catalog.write_text(header + '##INFO=<ID=AF,Number=A,Type=Float,Description="Frequency">\n'
+                       + columns + "\n" + "".join(
+                           f"chr{c}\t5\trs{1000000+c}\tA\tG\t.\tPASS\tAC=2;AN=8;AF=0.25\n" for c in CHROMS))
+    for path, index in ((fasta, ["samtools", "faidx"]), (catalog, ["tabix", "-p", "vcf"])):
+        subprocess.run(["bgzip", str(path)], check=True)
+        subprocess.run([*index, str(path) + ".gz"], check=True)
+    for ext in (".gz", ".gz.tbi"):
+        shutil.copy(str(catalog) + ext, ref / ("1000G_phase3_sites_GRCh37_chr.vcf" + ext))
+    data = root / "data"
+    data.mkdir()
+    with closing(sqlite3.connect(data / "snpedia_rsid2pmid.sqlite")) as db:
+        db.execute("CREATE TABLE rsid2pmid (rsid TEXT, pmid TEXT)")
+    with gzip.GzipFile(root / "scale.vcf.gz", "wb", compresslevel=1, mtime=0) as out:
+        out.write((header + '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+                   '##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Depth">\n'
+                   '##FORMAT=<ID=GQ,Number=1,Type=Integer,Description="Quality">\n'
+                   + columns + "\tFORMAT\tSAMPLE\n").encode())
+        for c in CHROMS:
+            for i in range(1, sites(n, c) + 1):
+                out.write(f"chr{c}\t{i*5}\t.\tA\tG\t60\tPASS\t.\tGT:DP:GQ\t{1-i%2}/1:30:99\n".encode())
+
+
+async def queries(n):
+    from mcp_server.tools import query_variant
+    timings = []
+    for c in CHROMS:
+        for i in (1, 2, sites(n, c)):
+            start = time.perf_counter()
+            result = await query_variant(chrom=str(c), pos=5 * i)
+            timings.append(time.perf_counter() - start)
+            row, = result.variants
+            actual = (result.total_matches, row.pos, row.ref, row.alt, row.gt, row.rsid)
+            expected = (1, 5*i, "A", "G", "0/1" if i % 2 else "1/1", f"rs{1000000+c}" if i == 1 else None)
+            if actual != expected:
+                raise AssertionError((c, actual, expected))
+    return median(timings)
+
+
+def measure(n):
+    # Import the snapshot under test, never modules or data from the caller's checkout.
+    sys.path.insert(0, str(Path.cwd()))
+    from fastapi.testclient import TestClient
+    import webapp
+    with TestClient(webapp.app, follow_redirects=False) as client, open("scale.vcf.gz", "rb") as vcf:
+        client.cookies.set("genoscope_session", webapp.mcp_auth_server.make_session("benchmark"))
+        start = time.perf_counter()
+        reply = client.post("/upload", files={"file": ("scale.vcf.gz", vcf, "application/gzip")})
+        if reply.status_code != 202:
+            raise AssertionError(f"upload returned {reply.status_code}")
+        job = reply.json()["job_id"]
+        while (status := webapp._get(job))["state"] in ("queued", "running"):
+            time.sleep(0.05)
+        elapsed = time.perf_counter() - start
+        path = webapp._job_dir(job)
+        if status["state"] != "done" or not webapp._publication(path, validate_schema=True):
+            raise AssertionError(f"publication failed: {status.get('message')}")
+        outcomes = {key: value for key, (value, _) in status["phase_outcomes"].items()}
+        required = {"normalize", "annotate", "build_db", "callable", "allele_freq", "genome_summary", "pmids"}
+        skipped = {"catalogs", "prs_precompute", "metadata", "fulltext"}
+        if outcomes != {**dict.fromkeys(required, "done"), **dict.fromkeys(skipped, "skipped")}:
+            raise AssertionError(f"unexpected pipeline outcomes: {outcomes}")
+        with closing(sqlite3.connect(webapp._result_db(path))) as db:
+            counts = db.execute("SELECT COUNT(*), COUNT(rsid) FROM variants").fetchone()
+            if counts != (n, 22):
+                raise AssertionError(f"unexpected variant counts: {counts}")
+        latency = asyncio.run(queries(n))
+    # Linux ru_maxrss reports the largest process, including reaped children.
+    peak = max(resource.getrusage(who).ru_maxrss for who in (resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN))
+    Path("measure.json").write_text(json.dumps(dict(upload_s=elapsed, peak_kib=peak, query_s=latency)))
+
+
+def trial(work, revision, n):
+    with tempfile.TemporaryDirectory(dir=work) as tmp:
+        repo = Path(tmp)
+        with tarfile.open(fileobj=io.BytesIO(subprocess.check_output(
+                ["git", "archive", revision], cwd=ROOT))) as archive:
+            archive.extractall(repo, filter="data")
+        shutil.copytree(work / "fixture", repo, dirs_exist_ok=True)
+        env = dict(PATH=os.environ["PATH"], HOME=tmp, TMPDIR=tmp, LC_ALL="C.UTF-8",
+                   PYTHONHASHSEED="37", PYTHONNOUSERSITE="1", PYTHONPATH=str(HERE.parent / "isolated"),
+                   GENOSCOPE_REQUIRE_AUTH="1", GENOSCOPE_AS_SIGNING_KEY=secrets.token_hex(32),
+                   GENOSCOPE_ALLOWED_SUBJECTS="benchmark", GENOSCOPE_USAGE_LOG="off")
+        subprocess.run([sys.executable, HERE, "--worker", "--variants", str(n)], cwd=repo,
+                       env=env, check=True, timeout=1500)
+        return json.loads((repo / "measure.json").read_text())
+
+
+def benchmark(n):
+    cpus = sorted(os.sched_getaffinity(0))[:2]
+    if len(cpus) != 2:
+        raise RuntimeError("two CPUs required")
+    os.sched_setaffinity(0, cpus)
+    candidate = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    print(f"python -m tests.check_scale --variants {n} | {BASE=} {candidate=} seed=37 "
+          f"{platform.platform()} {cpus=} Python {platform.python_version()}", flush=True)
+    results = {"baseline": [], "candidate": []}
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        source = work / "fixture"
+        source.mkdir()
+        fixture(source, n)
+        for path in sorted(source.rglob("*")):
+            if path.is_file():
+                print(path.relative_to(source), hashlib.sha256(path.read_bytes()).hexdigest(), flush=True)
+        for index in range(RUNS):
+            for name, revision in (("baseline", BASE), ("candidate", candidate)):
+                metrics = trial(work, revision, n)
+                results[name].append(metrics)
+                print(name, index + 1, metrics, flush=True)
+    for key in metrics:
+        base, current = [median(run[key] for run in runs) for runs in results.values()]
+        warning = "::warning::" if current > 1.2 * base else ""
+        print(f"{warning}{key} median {base:.7g} -> {current:.7g} ({current / base - 1:+.1%})")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--variants", type=int, default=VARIANTS, help="smaller counts for smoke runs")
+    parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if not 66 <= args.variants <= VARIANTS:
+        parser.error("expected 66 to 4000000 variants")
+    (measure if args.worker else benchmark)(args.variants)

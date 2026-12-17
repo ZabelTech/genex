@@ -17,21 +17,14 @@ jobs:
 
       - uses: ./.github/actions/setup-tests
 
-      - name: Run tests
-        # Usage logging is on by default (usage-logging.spec.md); disable it so the
-        # suite doesn't write events to data/usage.jsonl (test_usage sets its own path).
-        env:
-          GENOSCOPE_USAGE_LOG: "off"
-        run: python -m unittest discover -s tests -v
-
-      # test_upload.py uses bare test functions (not unittest.TestCase), so
-      # `unittest discover` does not collect it — run its standalone runner too.
-      # It posts to /upload, which is behind the fail-closed auth gate; these tests
-      # exercise upload behaviour with auth disabled.
-      - name: Run standalone test_upload
-        env:
-          GENOSCOPE_REQUIRE_AUTH: "0"
-        run: python tests/test_upload.py
+      - name: Run required suites with loopback only
+        run: tests/offline.sh python -m tests.run_suite
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: required-${{ github.sha }}
+          path: test-results/*.json
+          if-no-files-found: error
 
   # Gate every main push, including merges and pushes that follow cancelled runs.
   # A separate successful run on another commit cannot satisfy this job.

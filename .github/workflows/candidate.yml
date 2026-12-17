@@ -17,16 +17,49 @@ jobs:
         with:
           ref: ${{ github.sha }}
       - uses: ./.github/actions/setup-tests
-
-      - name: Verify the candidate and run publication and fault checks
+      - name: Check publication and run fault and mutation experiments
+        timeout-minutes: 15
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          echo "Candidate $GITHUB_SHA"
+          seed=$((GITHUB_RUN_ID % 4294967296))
+          echo "Candidate $GITHUB_SHA with seed $seed"
+          echo "SEED=$seed" >> "$GITHUB_ENV"
           git ls-files -z tests/data 'mcp_server/*.json' | xargs -0 -r sha256sum
-          PYTHONHASHSEED=$((GITHUB_RUN_ID % 4294967296)) python -m tests.check_candidate
+          tests/offline.sh env PYTHONHASHSEED="$seed" python -m tests.check_candidate
+          tests/offline.sh env PYTHONHASHSEED="$seed" python -m tests.check_mutations
 
+      - name: Shuffle the full suite including independent reference comparisons
+        run: tests/offline.sh python -m tests.run_suite --shuffle "$SEED"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shuffled-${{ github.sha }}
+          path: test-results/*.json
+          if-no-files-found: error
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+      - uses: ./.github/actions/setup-tests
+      - name: Check the deployed image on isolated Docker volumes
+        run: python -m tests.check_image
+
+  performance:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-tests
       - name: Measure cold and warm ancestry calls
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-        env:
-          GENOSCOPE_CHECK_TIMING: "1"
-        run: python -m unittest -v tests.test_finer_ancestry.SizeAndSpeedTests.test_full_size_panel_returns_a_result_or_reason
+        run: |
+          tests/offline.sh env GENOSCOPE_CHECK_TIMING=1 PYTHONHASHSEED=37 python -m unittest -v \
+            tests.test_finer_ancestry.SizeAndSpeedTests.test_full_size_panel_returns_a_result_or_reason
+      - name: Compare five clean uploads per revision
+        run: tests/offline.sh python -m tests.check_scale
