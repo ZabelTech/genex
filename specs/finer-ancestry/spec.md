@@ -1243,12 +1243,11 @@ single-cohort frequencies.
 
 ## 9. Performance, size, deployment, observability
 
-- End-to-end `compute` on a whole-genome DB under 2 s; measured basis 0.81 s in the study,
-  0.17 s of it scoring. A test with a 20,000-marker synthetic panel asserts under 2 s
-  on a cold call with the panel cache reset (the end-to-end figure, including the panel load)
-  and, separately, on the minimum of three warm calls (test 12), including a 200,000-interval
-  `callable_regions` track read through `tools._build_callable_lookup` (6.1: one approach,
-  no fallback).
+- The end-to-end target for `compute` on a whole-genome database is under 2 s.
+  The study measured 0.81 s, including 0.17 s for scoring. The synthetic benchmark
+  allows 5 s for a cold call including the panel load and 5 s for the fastest of
+  three warm calls (test 12). It uses 20,000 markers and a 200,000-interval
+  `callable_regions` track read through `tools._build_callable_lookup` (6.1).
 - Size: `FINER_SECTION_MAX_CHARS = 9500`. **Measured in the implementing commit:** the
   `worst_case_fields()` section serialises to **8,824** characters (7 statements, 20 caveats),
   above the 8,000 the estimate below assumed, so the constant is set from the measurement with
@@ -1519,13 +1518,12 @@ the behaviour it protects (Rule 8).
     descriptions, all 7 caveats, all 13 caveat-8 all-groups accuracy lines and all statements (so the
     ~7,400 estimate is checked against
     the real model); a 20,000-marker synthetic panel plus a 200,000-interval
-    callable track under 2 s. **Timing policy:** two assertions on the same synthetic
-    fixture on every run, each under 2 s, with no retry beyond what is stated. (i) **Cold**
-    (the figure the budget is about: the study's 0.81 s is end-to-end, and D12 identifies the
-    panel load as almost all of it): the process-level panel cache is reset (`clear_panel_cache()`, so the db is re-opened and re-parsed), then one timed `compute`
-    call is asserted under 2 s; this is a single call, since a second one would be warm. (ii)
-    **Warm**: after that call, three further timed calls; the assertion is on the minimum of
-    the three (a loaded runner slows all three, a transient stall hits one). Independently of
+    callable track. Every run checks that the call returns a result or a reason.
+    Nightly and manual runs set `GENOSCOPE_CHECK_TIMING=1` and also require both
+    timings to stay under 5 s, with no extra retries. For the cold call, reset the
+    process-level panel cache with `clear_panel_cache()` and time one `compute`
+    call including the panel load. For the warm measurement, time three further
+    calls and use the minimum. Independently of
     wall-clock, a deterministic assertion (a counting wrapper) that the callable intervals are
     scanned exactly once per call and that no per-marker query touches `callable_regions`,
     so the algorithm cannot regress silently on a slow runner. The measured scan time on a

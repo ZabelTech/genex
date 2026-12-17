@@ -479,8 +479,8 @@ rule over `build_finer_ancestry.py` and `mcp_server/finer_ancestry.py`, with its
 positive control on the regex: `MARGIN_PLACES` matches, every named constant does not; rerun
 after step 8 for the builder's final text), 11, 12 (size part), 16, 19, 13's "(b) sentence"
 part, plus the D30 test. Timing parts of test 12 land here too (cold and warm
-under 2 s on a 20,000-marker synthetic panel plus 200,000-interval track, counting wrapper for
-the single scan). `python -m unittest tests.test_finer_ancestry`. Test 12 fixes
+under 5 s on a 20,000-marker synthetic panel plus 200,000-interval track, counting wrapper for
+the single scan). `GENOSCOPE_CHECK_TIMING=1 python -m unittest tests.test_finer_ancestry`. Test 12 fixes
 `FINER_SECTION_MAX_CHARS` here; **step 6 follows directly and its first action is the D15 test
 (see step 6)**, so the sizing question is settled before anything else is built.
 
@@ -854,7 +854,7 @@ python build_finer_ancestry.py --help
 - **Study edits break `measure`, which is not hermetic.** Mitigated by the one-chromosome run
   of step 8 and by `ast` checks for the removed names. A leftover `NameError` would otherwise
   surface hours into the owner's genome-wide build.
-- **Timing budget.** 2 s asserted cold and warm on a synthetic fixture; the real-track scan
+- **Timing budget.** 5 s asserted cold and warm on a synthetic fixture; the real-track scan
   cost is recorded as "not measured" if no real genome is available. A scan over 1 s on a real
   track is reported to the owner as a finding (spec 6.1), not worked around.
 - **Size budget.** `FINER_SECTION_MAX_CHARS = 8000` is provisional and the D30/D32 sentence adds

@@ -1,0 +1,32 @@
+name: Candidate checks
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 3 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+      - uses: ./.github/actions/setup-tests
+
+      - name: Verify the candidate and run publication and fault checks
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          echo "Candidate $GITHUB_SHA"
+          git ls-files -z tests/data 'mcp_server/*.json' | xargs -0 -r sha256sum
+          PYTHONHASHSEED=$((GITHUB_RUN_ID % 4294967296)) python -m tests.check_candidate
+
+      - name: Measure cold and warm ancestry calls
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        env:
+          GENOSCOPE_CHECK_TIMING: "1"
+        run: python -m unittest -v tests.test_finer_ancestry.SizeAndSpeedTests.test_full_size_panel_returns_a_result_or_reason

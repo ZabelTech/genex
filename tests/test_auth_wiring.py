@@ -1,9 +1,8 @@
 """Genoscope-side wiring of the shared mcp_oauth package (public-mcp-auth.spec.md).
 
-The auth *logic* is tested hermetically in test_auth / test_auth_server / test_webapp_auth
-against mcp_oauth directly. This file covers the genoscope-specific seam the package can't:
-that `mcp_server.auth` / `mcp_server.auth_server` bind genoscope's `config` (the GENOSCOPE_*
-env vars) and branding into mcp_oauth, and that config.require_auth() stays fail-closed.
+The shared auth package tests its own logic. These tests check that the adapters
+bind Genoscope's configuration and branding to mcp_oauth and that
+config.require_auth() stays fail-closed.
 
     python -m unittest tests.test_auth_wiring
 """

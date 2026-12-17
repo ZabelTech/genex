@@ -2,6 +2,7 @@
 
 import os
 import unittest
+from itertools import permutations
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -128,6 +129,38 @@ class ClinicalRegressionTests(unittest.TestCase):
                             self.assertEqual(out.findings[0].gt, expected)
                             self.assertTrue(out.findings[0].acmg_reportable)
                             self.assertEqual(out.findings[0].clinvar.also_variation_ids, [2])
+
+    def test_three_conflicting_calls_in_every_order(self):
+        """Both callers must compare the winner against all three observations."""
+        from tests.test_clinical_variants import build_world, call, g, rec
+
+        gene, rsid = "ABCG2", "rs2231142"
+        site = self.data.bsite(gene, rsid)
+        alt = site["alts37"][0]
+        catalog = [rec(site["chrom"], site["pos37"], 1, site["ref37"], alt, gene="ABCG2:1")]
+        cases = [
+            ("split", ((40, 30), (30, 50), (20, 20))),
+            ("winner", ((40, 50), (30, 50), (20, 20))),
+            ("tie", ((40, 50), (40, 50), (20, 20))),
+            ("missing", ((40, 50), (30, 50), (20, None))),
+        ]
+        for case, qualities in cases:
+            rows = [self.data.row(gene, rsid, gt, dp=dp, gq=gq)
+                    for gt, (dp, gq) in zip(("1/1", "0/1", "0/0"), qualities)]
+            for i, order in enumerate(permutations(rows)):
+                with self.subTest(case=case, order=[r[4] for r in order]):
+                    pgx = self.fixture.gene(order, gene=gene)
+                    clinical_rows = [(c, p, None, *rest) for c, p, *rest in order]
+                    out = call(build_world(self.root, clinical_rows, catalog, [g(gene)],
+                                           name=f"{case}_{i}"))
+                    if case == "winner":
+                        self.assertEqual(pgx.site.genotype, f"{alt}/{alt}")
+                        self.assertEqual([f.gt for f in out.findings], ["1/1"])
+                    else:
+                        self.assertEqual(pgx.site.call, "conflicting")
+                        self.assertIsNone(pgx.phenotype)
+                        self.assertEqual(out.total_matches, 0)
+                        self.assertIn("undetermined", " ".join(out.notes))
 
     def test_clinical_unresolved_calls_cannot_be_partners_or_leak_hidden_genes(self):
         from tests.test_clinical_variants import build_world, call, g, rec

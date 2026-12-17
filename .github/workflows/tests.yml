@@ -15,22 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-          cache: pip
-
-      # bcftools/samtools/tabix/bgzip are required by the VCF-ingest tests
-      # (test_upload, test_e2e_ingest); bgzip ships in the tabix package.
-      - name: Install bioinformatics tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bcftools samtools tabix
-
-      - name: Install Python dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+      - uses: ./.github/actions/setup-tests
 
       - name: Run tests
         # Usage logging is on by default (usage-logging.spec.md); disable it so the
@@ -42,9 +27,14 @@ jobs:
       # test_upload.py uses bare test functions (not unittest.TestCase), so
       # `unittest discover` does not collect it — run its standalone runner too.
       # It posts to /upload, which is behind the fail-closed auth gate; these tests
-      # exercise upload behaviour (the gate itself is covered by test_webapp_auth),
-      # so run them with auth disabled — as the local .env does.
+      # exercise upload behaviour with auth disabled.
       - name: Run standalone test_upload
         env:
           GENOSCOPE_REQUIRE_AUTH: "0"
         run: python tests/test_upload.py
+
+  # Gate every main push, including merges and pushes that follow cancelled runs.
+  # A separate successful run on another commit cannot satisfy this job.
+  candidate:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/candidate.yml

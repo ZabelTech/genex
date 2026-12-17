@@ -430,9 +430,18 @@ claude.ai web, ChatGPT (Developer Mode), Gemini CLI.
 
 ## Auto-deploy (CI → Fly)
 
-Pushes to `main` deploy automatically: `.github/workflows/deploy.yml` runs
-`flyctl deploy --remote-only` after the **tests** workflow passes on `main` (gated on
-`workflow_run`, so a red suite blocks the deploy). One-time setup — add a deploy-scoped
+On each push to `main`, [tests](.github/workflows/tests.yml) runs both test
+suites and calls [Candidate checks](.github/workflows/candidate.yml) on the same
+commit. The candidate job runs publication checks and verifies that the tests
+detect deliberate faults in a disposable copy. To reproduce it locally, check
+out the logged SHA and run `python -m tests.check_candidate` with the logged
+`PYTHONHASHSEED`.
+
+[Deploy](.github/workflows/deploy.yml) runs `flyctl deploy --remote-only` for
+that commit only after the push workflow succeeds. Nightly and manual candidate
+runs also measure ancestry latency and cannot trigger deployment.
+
+For one-time setup, add a deploy-scoped
 Fly token as the `FLY_API_TOKEN` repo secret:
 
 ```sh

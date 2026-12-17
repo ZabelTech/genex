@@ -1,0 +1,23 @@
+name: Prepare Genoscope tests
+description: Install Python and the VCF toolchain for both test workflows
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v6
+      with:
+        python-version: "3.12"
+        cache: pip
+
+    # bcftools/samtools/tabix/bgzip are required by the VCF-ingest tests
+    # (test_upload, test_e2e_ingest); bgzip ships in the tabix package.
+    - name: Install bioinformatics tools
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends bcftools samtools tabix
+
+    - name: Install Python dependencies
+      shell: bash
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt

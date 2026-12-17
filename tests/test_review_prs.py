@@ -7,6 +7,7 @@ These tests exercise the production builders with synthetic temporary databases.
 No network, reference downloads, existing catalogs or personal data are needed.
 """
 
+import asyncio
 import gzip
 import importlib.util
 import io
@@ -27,6 +28,7 @@ import build_prs_models as catalog
 import build_prs_precomputed as precompute
 from mcp_server import tools
 from mcp_server.prs_refresh import precompute_fresh
+from mcp_server.schemas import ErrorOut
 from webapp import DDL
 
 
@@ -310,6 +312,21 @@ class PrsRegressionTests(unittest.TestCase):
             result = precompute.main(["--genome", self.genome, "--prs", self.prs, "--if-stale"])
             self.assertEqual(result, 1)
             self.assertIn("incompatible genome", err.getvalue())
+
+    def test_polygenic_scores_rejects_incompatible_genome_with_fresh_cache(self):
+        """A reader must validate the upload even if no refresh runs."""
+        self.build_catalog()
+        self.score_genome()
+        query = {"score_id": "PGS1", "population": "EUR"}
+        before = asyncio.run(tools.polygenic_scores(**query))
+        self.assertEqual([f.raw_score for f in before.factors], [2])
+
+        with closing(sqlite3.connect(self.genome)) as db:
+            db.execute("ALTER TABLE variants DROP COLUMN gq")
+        after = asyncio.run(tools.polygenic_scores(**query))
+        self.assertIsInstance(after, ErrorOut)
+        self.assertEqual(after.entity, "genome")
+        self.assertIn("incompatible genome", after.message)
 
     def test_r12_coverage_upgrade_invalidates_genome_only(self):
         self.build_catalog()
