@@ -56,7 +56,7 @@ to `query_findings`; new prompts or resources.
   by something else, so `discover` reuses `_assign_clumps` only.
 - Evidence: `_findings_pmids(sn, rsids)` maps rsid -> PMIDs cited by the SNPedia page;
   `_attach_genoset_content` does the same for genosets. `pubmed.sqlite` `articles` has
-  `evidence_tier` (1..4) and `retracted` once `build_pubtypes.py` has run; the corpus is
+  `evidence_tier` (1..4) and `retracted` on ingestion. The corpus is
   per-genome and may not hold every cited PMID. `prs_scores` has no validation metric
   (no AUC / R^2).
 - PRS: `_polygenic_scores(topics, score_id, trait, min_coverage, population, order_by,
@@ -277,9 +277,8 @@ or replication count exists in the server).
 (genotypes: `_findings_pmids`; genosets: see "Genoset citations" below). Look each up in `pubmed.sqlite`
 `articles(pmid, evidence_tier, retracted)`; retracted papers are excluded from the grade
 and counted in `basis`. Grade by the **maximum** `evidence_tier` among the non-retracted
-cited PMIDs found in the corpus. **NULL handling** (`build_pubtypes.py` adds both columns by
-`ALTER TABLE`, so a row added after the build has NULLs while the columns exist, and the
-`_has_columns` degradation below does not trigger): a NULL `evidence_tier` counts as tier 1
+cited PMIDs found in the corpus. **NULL handling.** Both evidence columns are
+required. Within them a NULL `evidence_tier` counts as tier 1
 (the table's "untyped papers", grade C) for both the maximum and the `pmids` ordering; a NULL
 `retracted` counts as not retracted. Code must coerce before comparing so None is never
 compared with int.
@@ -369,15 +368,12 @@ panel used)"`; D `"...; coverage 0.98; no validation metric stored; unrecognised
 'foo' (graded D, fail closed)"`. `pmids` = [] in v1 (PGS publication PMIDs are not carried in the tables
 `_polygenic_scores` reads).
 
-**Degradation.** Detection is exact: `connect_ro('pubmed')` raising `NotFound` (file absent)
-is caught, not propagated as `ErrorOut`, and the degraded state also holds unless
-`_has_columns(pm, 'articles', 'evidence_tier', 'retracted')` is true (both columns, as at
-tools.py:698), so a DB with `evidence_tier` but no `retracted` column never raises
-`OperationalError`. If `pubmed.sqlite` or those columns are unavailable, genotype and
-genoset insights get `grade=None`, `basis="evidence tiers unavailable (pubmed.sqlite /
-evidence_tier not built)"`, `min_evidence` is **not applied** to them, and `notes` says
-so. (Rule 11: a missing source degrades and says so; it neither crashes nor silently
-filters everything out.) The same applies when `snpedia_references` / `snpedia_pages` are
+**Missing and incompatible sources.** A present PubMed corpus requires
+`articles.evidence_tier` and `articles.retracted`. An incompatible corpus produces
+a structured error with a rebuild suggestion. If the file itself is absent,
+genotype and genoset insights have `grade=None` with the basis
+`evidence tiers unavailable (no PubMed corpus)`. The notes explain why
+`min_evidence` was skipped. The same applies when `snpedia_references` / `snpedia_pages` are
 absent: `_findings_pmids` then returns `{}` (tools.py:553), which would otherwise grade every
 genotype D with the false basis "cites no papers". In that case genotype and genoset insights
 get `grade=None`, `basis="citation tables unavailable (snpedia_references / snpedia_pages
@@ -411,21 +407,15 @@ is defined per lens in §7/§8.
 
 ### 5. Call confidence (genotype insights)
 
-`CallQuality` comes from the genome row that produced the match: `dp`, `gq`, `filter`.
-`low_confidence = (filter not in (None, "PASS")) or (dp is not None and dp < 10) or (gq is
-not None and gq < 20)`, thresholds as module constants `_DP_MIN=10`, `_GQ_MIN=20` in
-tools.py (the values proposed in `genotype-confidence.spec.md`). `None` dp/gq mean unknown,
-not high quality: `low_confidence` stays False and the nulls stay visible. A low-confidence
-insight gets caveat `low_confidence_call`. `filter` is always `PASS` on stored rows; it is
-returned anyway so the field means the same thing if ingest ever stores non-PASS rows.
-If the genome `variants` table lacks `dp`/`gq` (`_has_columns`), those fields are null.
+`CallQuality` comes from the genome row that produced the match. The current
+upload schema requires `dp`, `gq` and `filter`. Missing measurements remain
+NULL. A missing column requires reprocessing the original VCF.
 
-**Relation to `genotype-confidence.spec.md`:** `discover` implements the `dp`/`gq`/`filter`
-/`low_confidence` design **for its own envelope only**. That backlog spec (adding the fields
-and `min_dp`/`pass_only` to `Finding`/`query_findings`) stays in `backlog/`, unbuilt,
-and unaffected; if it is later built, it should reuse the same `_DP_MIN`/`_GQ_MIN` constants
-and the low-confidence predicate introduced here. Update its status line only to say
-`discover` carries the same signal.
+`discover` and `query_findings` use the same low-confidence predicate.
+A non-PASS filter, a malformed count, depth below 10 or genotype quality
+below 20 triggers it. A NULL measurement alone leaves confidence unknown
+and does not trigger the flag. Low-confidence insights carry the
+`low_confidence_call` caveat.
 
 ### 6. Shared candidate helper (the one touch on existing code)
 
@@ -436,7 +426,7 @@ into `_carried_genotypes(rsid, gene, chrom, min_mag, max_mag, repute)` returning
 `(pairs, blocks, n_candidates)` where `pairs` is `[(Finding, genome_row), ...]`, `blocks`
 the LD blocks and `n_candidates` the number of `genotype_attrs` candidate rows before the
 genome join. `_query_findings` calls it and uses `[f for f, _ in pairs]`. The genome column
-list gains `dp,gq` (guarded by `_has_columns`). Two behaviours the extraction must preserve,
+list includes `dp,gq`. Two behaviours the extraction must preserve,
 checkable beyond "tests pass":
 
 1. **Independent genoset filtering.** Whole-genome searches evaluate qualifying
@@ -584,10 +574,12 @@ here because `instructions` may be dropped by clients. Required content:
 | bad `lens` / `min_evidence` / `population` | `ErrorOut` (`GenoscopeError`) listing valid values |
 | `pop_freq` absent or ancestry uncertain, no `population` | rarity null, note; `surprising` returns 0 with a note |
 | caller `population` given but `pop_freq` absent (`_has_table`) | rarity null, population kept as `"caller"`, note naming the missing table (every lens); `surprising` returns 0 with that note, not the "frequency below 5%" text |
-| `pubmed.sqlite` / `evidence_tier` absent | grade null, `min_evidence` not applied, note |
+| `pubmed.sqlite` absent | grade null, `min_evidence` not applied, note |
+| PubMed schema missing required evidence columns | `ErrorOut` recommending a rebuild |
 | `snpedia_references` / `snpedia_pages` absent | grade null (not D), `min_evidence` not applied, note naming the missing citation tables |
 | LD map absent for selected population | Leave genotypes ungrouped and warn in `notes` |
-| genome lacks `dp`/`gq` | `call.dp`/`gq` null |
+| VCF lacks DP or GQ measurements | corresponding `call.dp` or `call.gq` null |
+| Genome database lacks `dp` or `gq` columns | `ErrorOut` recommending reprocessing |
 | `prs.db` absent / not precomputed, lens `polygenic_extremes` | `ErrorOut` (fail loud) |
 | zero results (`total_matches == 0`) | empty `insights`, `withheld_below_evidence`, and a `notes` entry for the cause: evidence withholding (§4), no population for `surprising` (§7), PRS reference mismatch (§4), missing `pop_freq` (§3.2), or otherwise no lens-eligible candidates: `"no candidates for lens '{lens}': {reason}"` with reason `no carried genotype or genoset rated Good with magnitude >= 1` (`good_news`), same with `Bad` (`risks`), `no carried genotype with magnitude >= 1 and a population frequency below 5%` (`surprising`), `no trait in a tail` (`polygenic_extremes`) |
 | empty page, `offset >= total_matches > 0` | empty `insights`; the zero-result cause note (`no candidates for lens ...`) is **not** emitted (not a zero-result case; `total_matches` shows the size). Every other note follows its own rule: the §4 withheld-below-evidence note is emitted when `withheld_below_evidence > 0` (the page is short), and the inferred-population and degradation notes are present as usual, so `notes` need not be empty |
@@ -642,9 +634,11 @@ Tests are hermetic over fixture DBs and run the CI way:
    (`basis` = the exact retracted-only string in §4); a corpus row with NULL `evidence_tier`
    and NULL `retracted` (columns present) -> graded as tier 1 / not retracted (C, no
    TypeError), sorted last in `pmids`, `basis` ending `best is an untyped paper (tier 1)`;
-   `basis` strings asserted exactly per the §4 templates, including the singular `paper`; no
-   `evidence_tier` column, or `evidence_tier` present but no `retracted` column, or an absent
-   `pubmed.sqlite` file -> degraded with no exception and no `ErrorOut`; grade null, `pmids=[]`, and the filter not applied; absent `snpedia_references`/`snpedia_pages` -> grade null (not D), filter not applied, note names the citation tables (item 17). Also:
+   `basis` strings asserted exactly per the §4 templates, including the singular `paper`.
+   Missing `evidence_tier` or `retracted` columns produce a PubMed schema error.
+   With no `pubmed.sqlite`, expect null grades, `pmids=[]` and no evidence filtering.
+   Missing `snpedia_references` or `snpedia_pages` also produce null grades with
+   no filtering and a note naming the missing tables (item 17).
    `Evidence.pmids` holds only non-retracted in-corpus PMIDs, ordered tier desc then PMID asc.
    PRS grades: no caveats -> B; `palindromic` alone -> B; `low_coverage` (+/- `palindromic`)
    -> C; `ancestry_flag` alone -> C; a synthetic unknown caveat -> D. PRS `basis` asserted exactly per the §4 template for each of B, both C causes, and D.

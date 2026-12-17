@@ -9,7 +9,7 @@ each paper's `<PublicationTypeList>` (no network, no re-download; `raw_xml` is
     retracted     INTEGER  -- 0/1  (Retracted Publication = a hard filter)
 
 The parse+tier logic (`tier_and_retracted`) is one shared function: invoked
-standalone here to backfill the existing corpus, and called from
+standalone here to refresh the current corpus, and called from
 `pmid_metadata.py`'s upsert so fresh downloads populate the columns incrementally
 (evidence-tier.spec.md, Design §1). Idempotent — re-running rebuilds both columns
 over every row.
@@ -87,21 +87,12 @@ def tier_and_retracted(pub_types: list[str]) -> tuple[int, int]:
     return tier, retracted
 
 
-def _add_columns(conn: sqlite3.Connection) -> None:
-    """Idempotently ensure the two derived columns exist on `articles`."""
-    existing = {r[1] for r in conn.execute("PRAGMA table_info(articles)")}
-    if "evidence_tier" not in existing:
-        conn.execute("ALTER TABLE articles ADD COLUMN evidence_tier INTEGER")
-    if "retracted" not in existing:
-        conn.execute("ALTER TABLE articles ADD COLUMN retracted INTEGER")
-
-
 def build(db_path: str) -> tuple[dict[int, int], int]:
     """(Re)compute evidence_tier + retracted for every `articles` row from its
     `raw_xml`. Returns (tier_counts, retracted_count) for reporting. Idempotent."""
     conn = sqlite3.connect(db_path)
     try:
-        _add_columns(conn)
+        conn.execute("SELECT evidence_tier,retracted FROM articles LIMIT 0")
         tier_counts: dict[int, int] = {1: 0, 2: 0, 3: 0, 4: 0}
         retracted_count = 0
         updates = []

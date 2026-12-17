@@ -25,6 +25,7 @@ import unittest
 from contextlib import closing
 
 from mcp_server import finer_ancestry as FA
+from tests import stamp_coverage
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:                      # the builder lives at the repo root
@@ -1247,7 +1248,7 @@ WGS_VARIANTS = 2_500_000          # above tools._WGS_MIN_VARIANTS
 
 def write_genome(path, *, dosages=None, markers=None, callable_rows=None,
                  total_variants=WGS_VARIANTS, autosomes=True, variants_table=True,
-                 extra_rows=()):
+                 extra_rows=(), coverage_source="provided"):
     """A genoscope-shaped genome: only non-reference rows are stored, so a panel marker
     with dosage 0 gets no row at all (which is what the "no row means reference" rule of
     6.1 is about)."""
@@ -1283,6 +1284,7 @@ def write_genome(path, *, dosages=None, markers=None, callable_rows=None,
             "CREATE INDEX ix_callable ON callable_regions(chrom, start, end);")
         con.executemany("INSERT INTO callable_regions VALUES (?,?,?,?,30.0)",
                         callable_rows)
+        stamp_coverage(con, coverage_source)
     con.commit()
     con.close()
     return path
@@ -1743,6 +1745,7 @@ class MarkerReadingTests(_SectionBase):
             db.execute("CREATE TABLE variants(chrom,pos,ref,alt,gt)")
             db.execute("CREATE TABLE callable_regions(chrom,start,end,status)")
             db.execute("INSERT INTO callable_regions VALUES ('1',1,100,'callable')")
+            stamp_coverage(db)
             for gt, other_alt, other_gt, expected in [
                     ("0/1", "G", "1/1", None), ("0/1", "G", "0/0", None),
                     ("0/1", "G", "./.", None), ("0/0", "C", "1/1", None),
@@ -1771,9 +1774,9 @@ class MarkerReadingTests(_SectionBase):
     def test_estimated_coverage_discloses_reference_assumption(self):
         self.panel()
         track = [(f"chr{i}", 1, 10 ** 9, "callable") for i in (1, 2, 3)]
-        with open(os.path.join(self.tmp, "callable.estimated.bed"), "w"):
-            pass
-        out = self.section([0] * N_FIXTURE_MARKERS, callable_rows=track, name="result.sqlite")
+        # The source travels with the database even without a BED next to it.
+        out = self.section([0] * N_FIXTURE_MARKERS, callable_rows=track,
+                           coverage_source="estimated")
         self.assertIn(FA.CAVEAT_ESTIMATED, out["caveats"])
         self.assertNotIn(FA.CAVEAT_NO_TRACK, out["caveats"])
 
@@ -2540,7 +2543,7 @@ class SizeAndSpeedTests(_SectionBase):
                 return getattr(self._con, name)
 
             def execute(self, sql, *a, **kw):
-                if "callable_regions" in sql:
+                if "callable_regions" in sql and "callable_regions_meta" not in sql:
                     calls["callable_queries"] += 1
                 return self._con.execute(sql, *a, **kw)
 

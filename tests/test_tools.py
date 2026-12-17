@@ -23,6 +23,7 @@ from mcp_server.schemas import (Article, ErrorOut, Finding, FindingsOut,
                                 LiteratureOut, VariantOut, VariantsOut)
 from mcp_server.tools import (_cap_response, query_findings, query_variant,
                               search_literature)
+from tests import stamp_coverage
 
 
 def run(coro):
@@ -47,6 +48,7 @@ def budget(n):
 def _build_genome(path):
     c = sqlite3.connect(path)
     c.executescript("""
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
         CREATE TABLE variants (id INTEGER PRIMARY KEY, chrom TEXT, pos INTEGER,
             rsid TEXT, ref TEXT, alt TEXT, qual REAL, filter TEXT, gt TEXT,
             dp INTEGER, gq INTEGER, info TEXT);
@@ -87,6 +89,7 @@ def _build_genome(path):
         ("21", 1, 100, "no_coverage", 0.0),        # site not read
         ("21", 200, 300, "low_coverage", 3.0),     # read too shallowly to call
     ])
+    stamp_coverage(c)
     c.commit(); c.close()
 
 
@@ -190,7 +193,8 @@ def _build_pubmed(path):
     # evidence_tier/retracted columns from <PublicationTypeList>, end to end.
     c.executescript("""
         CREATE TABLE articles (pmid TEXT PRIMARY KEY, title TEXT, abstract TEXT,
-            journal TEXT, year INTEGER, doi TEXT, pmcid TEXT, raw_xml TEXT);
+            journal TEXT, year INTEGER, doi TEXT, pmcid TEXT, raw_xml TEXT,
+            evidence_tier INTEGER, retracted INTEGER);
         CREATE TABLE authors (pmid TEXT, ord INTEGER, last_name TEXT,
             initials TEXT);
         CREATE TABLE pub_types (pmid TEXT, pub_type TEXT);
@@ -252,7 +256,8 @@ def _build_pubmed(path):
         ("301", "an unrelated heading", "a study of the powerword mechanism",
          "J", 2024, None, "PMC301", _pubtype_xml("Meta-Analysis")),     # tier 4
     ]
-    c.executemany("INSERT INTO articles VALUES (?,?,?,?,?,?,?,?)", rows)
+    c.executemany("INSERT INTO articles(pmid,title,abstract,journal,year,doi,pmcid,raw_xml) "
+                  "VALUES (?,?,?,?,?,?,?,?)", rows)
     c.execute("INSERT INTO authors VALUES (?,?,?,?)", ("123", 1, "Smith", "J"))
     c.commit(); c.close()
     # Materialize evidence_tier + retracted from raw_xml (the standalone build path).

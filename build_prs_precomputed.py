@@ -30,6 +30,8 @@ import time
 from contextlib import closing
 
 from mcp_server import config
+from mcp_server.coverage import coverage_metadata
+from mcp_server.errors import GenoscopeError
 from mcp_server.prs_refresh import precompute_fresh
 from mcp_server.tools import (_norm_chrom, _score_models, _build_callable_lookup,
                                _prs_precompute_sig, _prs_freq_expr)
@@ -78,22 +80,25 @@ def main(argv=None) -> int:
         lock = None                       # unwritable dir: run unserialised
     try:
         if args.if_stale and precompute_fresh(genome_path, prs_path):
+            with closing(sqlite3.connect(f"file:{genome_path}?mode=ro", uri=True)) as gn:
+                config.require_genome_schema(gn)
             print(f"precompute already fresh for {genome_path} — nothing to do")
             return 0
         return _precompute(genome_path, prs_path)
+    except GenoscopeError as exc:
+        print(exc.message, file=sys.stderr)
+        return 1
     finally:
         if lock is not None:
             lock.close()
 
 
 def _coverage_revision(conn: sqlite3.Connection) -> str | None:
-    """A missing revision is valid for old genomes and genomes without a track."""
+    """Only genomes without a track can omit the coverage revision."""
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND "
-                        "name='callable_regions_meta'").fetchone():
+                        "name='callable_regions'").fetchone():
         return None
-    row = conn.execute("SELECT value FROM callable_regions_meta "
-                       "WHERE key='revision'").fetchone()
-    return row[0] if row else None
+    return coverage_metadata(conn)[1]
 
 
 def _precompute(genome_path: str, prs_path: str) -> int:
@@ -110,11 +115,12 @@ def _precompute(genome_path: str, prs_path: str) -> int:
         gn.row_factory = sqlite3.Row
         # The variants, track revision and intervals must be one snapshot.
         gn.execute("BEGIN")
+        config.require_genome_schema(gn)
+        revision = _coverage_revision(gn)
         n = 0
         for v in gn.execute("SELECT chrom, pos, ref, alt, gt FROM variants"):
             by_pos.setdefault((_norm_chrom(v["chrom"]), int(v["pos"])), []).append(v)
             n += 1
-        revision = _coverage_revision(gn)
         callable_at = _build_callable_lookup(gn)
     print(f"loaded {n:,} genome calls -> {len(by_pos):,} positions "
           f"in {time.time() - t0:.0f}s "
@@ -134,7 +140,7 @@ def _precompute(genome_path: str, prs_path: str) -> int:
                 f"{freq} AS effect_allele_freq, ref_allele FROM prs_models "
                 "WHERE score_id=? ORDER BY chrom,pos", (s["score_id"],)).fetchall()
             raw, used, mapped, pal, ref_frac, abs_sum = _score_models(
-                mv, by_pos, s["weight_type"], callable_at, True)
+                mv, by_pos, s["weight_type"], callable_at)
             rows.append((s["score_id"], raw, used, mapped, int(pal),
                          round(ref_frac, 4), abs_sum, sig))
             if i % 25 == 0 or i == len(scores):

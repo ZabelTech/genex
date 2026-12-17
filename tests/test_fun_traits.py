@@ -29,6 +29,7 @@ from mcp_server.app import mcp
 from mcp_server.schemas import DiscoverOut, ErrorOut
 from mcp_server.tools import (discover, polygenic_scores, query_findings, query_variant,
                               search_literature)
+from tests import stamp_coverage
 
 logging.getLogger("genoscope.panel").propagate = False   # keep expected ERROR logs off stderr
 logging.getLogger("genoscope.panel").addHandler(logging.NullHandler())
@@ -331,13 +332,13 @@ class ShippedPanelTests(unittest.TestCase):
 def _genome(rows, *, meta=None, callable=None, prefix=False, dpgq=True, autosomes=False,
             filler=()):
     """In-memory genome. rows: (chrom, pos, ref, alt, gt[, dp, gq[, rsid[, filter]]]).
-    meta: total_variants value (str/int) or None for no meta table. callable: list of
+    meta: total_variants value (str/int) or None for no total_variants. callable: list of
     (chrom, start, end, status) or None for no table."""
     c = sqlite3.connect(":memory:")
     c.row_factory = sqlite3.Row
-    extra = ", dp INTEGER, gq INTEGER" if dpgq else ""
-    c.executescript(f"CREATE TABLE variants (id INTEGER PRIMARY KEY, chrom TEXT, pos INTEGER,"
-                    f" rsid TEXT, ref TEXT, alt TEXT, qual REAL, filter TEXT, gt TEXT{extra},"
+    c.executescript("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);"
+                    "CREATE TABLE variants (id INTEGER PRIMARY KEY, chrom TEXT, pos INTEGER,"
+                    " rsid TEXT, ref TEXT, alt TEXT, qual REAL, filter TEXT, gt TEXT, dp INTEGER, gq INTEGER,"
                     " info TEXT); CREATE INDEX idx_pos ON variants(chrom,pos);")
     pre = "chr" if prefix else ""
 
@@ -355,12 +356,12 @@ def _genome(rows, *, meta=None, callable=None, prefix=False, dpgq=True, autosome
         for i in range(1, 23):
             add(str(i), 1, "A", "G", "0/1", rsid=f"rsW{i}")
     if meta is not None:
-        c.execute("CREATE TABLE meta (key TEXT, value TEXT)")
         c.execute("INSERT INTO meta VALUES ('total_variants', ?)", (str(meta),))
     if callable is not None:
         c.execute("CREATE TABLE callable_regions (chrom TEXT, start INTEGER, end INTEGER, "
                   "status TEXT, mean_dp REAL)")
         c.executemany("INSERT INTO callable_regions VALUES (?,?,?,?,30.0)", callable)
+        stamp_coverage(c)
     c.commit()
     return c
 
@@ -468,10 +469,10 @@ class DeterminationTests(unittest.TestCase):
         self.assertEqual(g.call_row["id"] if "id" in g.call_row.keys() else 1, 1)
         self.assertEqual(g.cls, "het")
 
-    def test_no_dp_gq_columns(self):
+    def test_no_dp_gq_measurements(self):
         g = self.r(("G", "A", "0/1"), dpgq=False)
         self.assertEqual(g.cls, "het")
-        self.assertNotIn("dp", g.call_row.keys())
+        self.assertIsNone(g.call_row["dp"])
 
     def test_no_row_branches_flag_level(self):
         """Why: the four no-row branches decide whether we assert reference at all."""
@@ -548,17 +549,16 @@ class LooksLikeWgsTests(unittest.TestCase):
         self.assertFalse(tools._looks_like_wgs(part))     # >= threshold, autosomes missing
         c = _genome(rows, meta=tools._WGS_MIN_VARIANTS - 1, autosomes=True)
         self.assertFalse(tools._looks_like_wgs(c))
-        # count(*) fallbacks: absent key, invalid values, no meta table
+        # Even with many rows, corrupt or missing counts cannot support assumed reference.
         orig = tools._WGS_MIN_VARIANTS
         try:
             tools._WGS_MIN_VARIANTS = 22
-            for bad in ("abc", "-5", "1.5", ""):
+            for bad in ("abc", "-5", "1.5", "", "2_000_000", "+4000000", "３００００００"):
                 c = _genome(rows, meta=bad, autosomes=True)
-                self.assertTrue(tools._looks_like_wgs(c), bad)   # count(*) = 22 rows+
+                self.assertFalse(tools._looks_like_wgs(c), bad)
             c = _genome(rows, meta=0, autosomes=True)
             c.execute("DELETE FROM meta")
-            self.assertTrue(tools._looks_like_wgs(c))            # key absent
-            self.assertTrue(tools._looks_like_wgs(_genome(rows, autosomes=True)))  # no table
+            self.assertFalse(tools._looks_like_wgs(c))           # key absent
             tools._WGS_MIN_VARIANTS = 10 ** 6
             self.assertFalse(tools._looks_like_wgs(_genome(rows, meta="abc", autosomes=True)))
         finally:
@@ -595,8 +595,7 @@ class FunCase(unittest.TestCase):
                 g.execute("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt) "
                           "VALUES (?,?,'rsGENOME',?,?,60,'PASS',?)", (chrom, pos, ref, alt, gt))
         if wgs:
-            g.execute("CREATE TABLE meta (key TEXT, value TEXT)")
-            g.execute("INSERT INTO meta VALUES ('total_variants','4870614')")
+            g.execute("UPDATE meta SET value='4870614' WHERE key='total_variants'")
             have = {r[0] for r in g.execute("SELECT DISTINCT chrom FROM variants")}
             for i in range(1, 23):
                 if str(i) not in have:
@@ -609,6 +608,7 @@ class FunCase(unittest.TestCase):
             g.execute("CREATE TABLE callable_regions (chrom TEXT, start INTEGER, end INTEGER,"
                       " status TEXT, mean_dp REAL)")
             g.executemany("INSERT INTO callable_regions VALUES (?,?,?,?,30.0)", callable)
+            stamp_coverage(g)
         g.commit(); g.close()
         if freq and build_kw.get("snpedia", True) and build_kw.get("pop_freq", True):
             s = sqlite3.connect(paths["snpedia"])
@@ -843,13 +843,12 @@ class LensNextTests(FunCase):
         i = self.fun().insights[0]
         self.assertEqual((i.evidence.pmids, i.next), ([], ["query_variant(chrom='7', pos=5000)"]))
 
-    def test_corpus_without_tier_columns_removes_nothing(self):
+    def test_missing_retraction_column_cannot_validate_curated_citations(self):
         e = _entry(evidence={"grade": "A", "basis": "b", "pmids": ["1007", "1002"]})
         self.world(_panel_obj([e]), rows=[G1], pubmed="no_tier")
-        i = self.fun().insights[0]
-        self.assertEqual(i.evidence.pmids, ["1007", "1002"])
-        self.assertEqual(i.next[-1], "search_literature(pmid='1007')")
-        self.assertNotIn("curated_citation_retracted", i.caveats)
+        out = run(discover(lens="fun"))
+        self.assertIsInstance(out, ErrorOut)
+        self.assertEqual(out.entity, "pubmed")
 
 
 class LensNoRowBranchTests(FunCase):
@@ -1080,7 +1079,7 @@ class LensDegradationTests(FunCase):
         os.environ["GENOME_DB"] = os.path.join(self.paths["genome"] + ".missing")
         self.assertIsInstance(run(discover(lens="fun")), ErrorOut)
 
-    def test_no_dpgq_columns(self):
+    def test_no_dpgq_measurements(self):
         """Why: genomes without dp/gq must still work, with null call fields."""
         self.world(rows=[G1], dpgq=False)
         i = self.by_id(self.fun(), "rs9000001")

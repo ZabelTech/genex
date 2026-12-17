@@ -55,7 +55,8 @@ annotation pipeline scripts themselves (`annotate_vcf.sh`, `annotate_rsids.sh`,
 2. Generate a server-side `uuid4().hex` **job id**. Create `uploads/<job_id>/`
    and reserve the job as `queued` under the registry lock. The client
    filename is retained only as metadata (`source_filename`). Gzip magic bytes
-   determine whether the stored name is `input.vcf.gz` or `input.vcf`.
+   determine whether the stored name is `input.vcf.gz` or `input.vcf`. An optional
+   coverage file follows the same rule with `callable.bed.gz` or `callable.bed`.
 3. Stream the body to disk in 1 MB chunks, counting bytes; abort with `413` and
    remove the job dir if it exceeds `MAX_UPLOAD_BYTES`. The whole file is never
    buffered in memory.
@@ -87,9 +88,8 @@ stuck `running`), logging the reason to `run.log`.
    markers:
    - `=== Stage 1` → enter phase `normalize`
    - `=== Stage 2` → enter phase `annotate`
-   - `Variants after PASS+norm: N` → record `total_variants = N` (the regex also
-     accepts the older `Variants in input: N`; this post-normalization count
-     equals what the parse phase reads)
+   - `Variants after PASS+norm: N` → record `total_variants = N`, the number
+     of records the parse phase reads.
    The pipeline runs in its own process group. A
    `threading.Timer(PIPELINE_TIMEOUT)` watchdog stops the shell and all its
    workers if the pipeline overruns, including workers holding the log pipe
@@ -99,8 +99,8 @@ stuck `running`), logging the reason to `run.log`.
    - `2` → soft success: the pipeline reported zero new rsIDs but still wrote the
      output; the result is built and a warning is appended to the final message.
    - watchdog-killed, or any other non-zero → `error`.
-6. **Locate output:** the deterministic `input.rsid.vcf.gz` that `annotate_vcf.sh`
-   writes (fallback: a single `*.rsid.vcf.gz` glob). Missing → `error`.
+6. **Locate output.** Require the `input.rsid.vcf.gz` that `annotate_vcf.sh`
+   writes. Any other filename leaves the job in `error`.
 7. **Build database:** enter phase `build_db`, reset `parsed_variants=0`, and
    parse the annotated VCF into `result.sqlite` (§6), publishing the running
    parsed count via a progress callback.
@@ -218,7 +218,8 @@ CREATE INDEX idx_variants_rsid ON variants(rsid);
 ```
 
 `meta` rows: `source_filename`, `build`, `chr_style`, `created_utc`,
-`pipeline_exit_code`, `total_variants`, `variants_with_rsid`, `annotation_rate`.
+`pipeline_exit_code`, `total_variants`, `variants_with_rsid`, `annotation_rate`,
+`published_ns`.
 
 ## 7. Status endpoint (`GET /status/{job_id}`)
 
@@ -277,12 +278,12 @@ a small `_ARTIFACTS` registry (key → job-dir file + media type + name suffix):
 | key | file | attachment name | media type |
 |-----|------|-----------------|------------|
 | `sqlite`   | `result.sqlite`      | `<stem>.sqlite`        | `application/x-sqlite3` |
-| `vcf`      | `input.rsid.vcf.gz`* | `<stem>.rsid.vcf.gz`   | `application/gzip` |
+| `vcf`      | `input.rsid.vcf.gz`  | `<stem>.rsid.vcf.gz`   | `application/gzip` |
 | `pmids`    | `pmids.tsv`          | `<stem>.pmids.tsv`     | `text/tab-separated-values` |
 | `pubmed`   | `pubmed.sqlite`      | `<stem>.pubmed.sqlite` | `application/x-sqlite3` |
 | `fulltext` | `fulltext.tgz`       | `<stem>.fulltext.tgz`  | `application/gzip` |
 
-(*`vcf` resolves via `_final_vcf`.) The endpoint **gates on the job being done**
+The endpoint **gates on the job being done**
 (`_is_done`, mirroring the `/status` rule incl. the recovered-from-disk case) and
 returns `404` for an unknown key, a not-done job, or a missing file — so a file
 that is still being written incrementally is never served. `/status` lists
@@ -294,7 +295,8 @@ exactly the keys whose file currently exists (in `_ARTIFACTS` order).
   `{"job_id": null}` when `uploads/` has none. The front-end calls it on load to
   reattach to the most recent job — running or finished — without having stored
   the id client-side. Choose the most recently published result, then compare
-  its input time with those of unpublished jobs. This keeps a newer queued
+  its input time with those of pending jobs and jobs that have yet to
+  produce a database. This keeps a newer queued
   upload on screen when the prior job finishes. When input timestamps are
   unavailable, use publication time for published jobs and the run log for others.
 - **`POST /clean`** snapshots directories and registry entries under the upload
@@ -314,10 +316,13 @@ exactly the keys whose file currently exists (in `_ARTIFACTS` order).
   tool call keeps its selection from the first lookup until the call ends,
   including reads of that upload's literature and full-text manifest. A new
   publication becomes eligible on the next call.
-- Startup recovery, status and downloads apply the same publication check.
-  Pending jobs recover as `error`. For older uploads without this marker, check
-  the pipeline exit code, the variant schema, the stored row count against the
-  actual count and the timestamp `created_utc`. Use that timestamp for ordering.
+- Status and downloads recover on demand after a restart. They require a
+  positive `published_ns` timestamp and the current genome schema to treat a
+  result as complete. Pending jobs recover as `error`. A database with a
+  missing or invalid marker is unavailable and excluded from `/current`.
+  If the latest published genome has an incompatible schema, `/current`
+  retains its job id so the interface can show the error and request a
+  fresh upload. It must never switch to a different genome on a schema error.
 - During a transient lock that prevents checking publication order, automatic
   selection is unavailable. Web requests that need the locked status receive
   HTTP 503. Recheck on the next request.

@@ -25,18 +25,13 @@ This is the *intrinsic / a-priori* quality axis. It is deliberately blind to
 reception (citations) — that orthogonal *extrinsic* axis is [[citation-impact]] and
 must stay a separate field, never multiplied in (CLAUDE.md Rule 6).
 
-## Current behaviour (grounded)
+## Corpus requirements
 
-- `articles` (`data/pubmed.sqlite`, **156,993 rows**) has no publication-type, MeSH,
-  or retraction column. `raw_xml` is present for **100%** of rows.
-- `pmid_metadata.py` **already parses** the data: `pub_types` at
-  `.//PublicationTypeList/PublicationType` (line 144) and MeSH at line 176 — but the
-  schema (line 214) and INSERT (line 239) omit them, so both are **parsed and
-  discarded**. No re-download is needed; `raw_xml` backfills everything. (This spec
-  persists `pub_types` only; persisting MeSH for query expansion/filtering is its own
-  future item — [[mesh-enrichment]].)
-- `_pmid_findings` and `_search_literature` (`mcp_server/tools.py`) therefore expose
-  no quality signal and apply no retraction filter.
+A fresh upload stores both `articles.evidence_tier` and `articles.retracted`.
+When a corpus is present but either column is missing, the evidence tools
+return a structured PubMed error. Rebuild that corpus in a fresh database.
+An absent optional corpus and an unknown value on one article are distinct
+from an incompatible schema.
 
 ## Why a parse, not a `LIKE`
 
@@ -64,26 +59,10 @@ are a biased subset; the full-corpus counts above supersede that estimate.)
 
 ## Design
 
-1. **Materialize once.** A new `build_pubtypes.py` scans `articles.raw_xml`, reusing
-   `pmid_metadata.py`'s existing `.//PublicationTypeList/PublicationType` parse, and
-   writes two derived columns onto `articles`:
-
-   ```sql
-   ALTER TABLE articles ADD COLUMN evidence_tier INTEGER;  -- 1..4, see mapping
-   ALTER TABLE articles ADD COLUMN retracted     INTEGER;  -- 0/1
-   ```
-
-   Idempotent rebuild over the 100%-present `raw_xml` (no network, no re-download).
-   Optionally also persist the raw list to a provenance table
-   `article_pubtypes(pmid, pubtype, ui)` for transparency — *defer unless a consumer
-   needs the raw types*; the two derived columns are the deliverable (Rule 2).
-
-   **Build wiring — one function, two callers** (not an either/or): the parse+tier
-   logic is one shared function, invoked **standalone** by `build_pubtypes.py` (to
-   backfill the existing 156,993 rows with no re-download) *and* called at the end of
-   `pmid_metadata.py`'s upsert (so fresh downloads populate the columns incrementally).
-   The standalone path is what covers the current corpus; the in-builder call keeps it
-   from drifting.
+1. **Materialize once.** `pmid_metadata.py` creates the two integer columns
+   and writes them on each upsert. `build_pubtypes.py` can recompute their
+   values from `articles.raw_xml` without network access. Both paths use
+   `tier_and_retracted`. Neither path upgrades a previous schema.
 
 2. **Tier mapping** (a paper may carry several types → take the **max** tier). The
    vocabulary and corpus counts below are verified against `articles.raw_xml`:
@@ -123,19 +102,10 @@ are a biased subset; the full-corpus counts above supersede that estimate.)
    - `_pmid_findings` / `_search_literature` carry `evidence_tier` on each returned
      paper (a field the model weighs — *not* a hidden multiplier; the MCP design
      surfaces signals, it does not pre-blend them).
-   - **Retraction is a default hard filter:** `WHERE retracted = 0` in literature and
-     pmid-finding retrieval, with the excluded count surfaced (never silently
-     dropped — CLAUDE.md Rule 11), and an opt-in to include for citation-chasing.
-     - **Superseded 2026-12-14 by owner decision: `include_retracted` defaults to
-       `True`.** Retracted papers are returned rather than filtered, on the same
-       reasoning as the quality floors (the person judges the evidence themselves).
-       The filter remains available as `include_retracted=False`, and the excluded
-       count is still surfaced when it is used. Because `retracted_excluded` goes to 0
-       exactly when they are included, the label had to move onto the record itself:
-       `Article.retracted` and the type='pmid' `Finding.retracted` are now populated
-       (null when the column is absent, which means "cannot say", never "clean"). This
-       is what keeps Rule 11 satisfied — without it a withdrawn paper would be served
-       with a title, an abstract and an `evidence_tier` and nothing to mark it.
+   - The owner decision of 2026-12-14 sets `include_retracted=True` by default.
+     Each paper carries its own retraction flag. A NULL value means the status
+     is unknown. Both tools count excluded papers when the caller sets
+     `include_retracted=False`.
 
 ## Relationship to other specs
 
@@ -148,27 +118,11 @@ are a biased subset; the full-corpus counts above supersede that estimate.)
   citations). Same goal (quality), opposite source (reception vs. design). Kept
   separate on purpose — they answer different questions and must not be collapsed.
 
-## Schema / API changes
+## Schema and API
 
-- `articles` gains `evidence_tier INTEGER`, `retracted INTEGER`; rebuild needed.
-- pmid findings + `search_literature` articles gain an `evidence_tier` field.
-  Retraction is excluded by default; the count is surfaced as a named
-  `retracted_excluded` field in the response (0 shown explicitly), with an
-  `include_retracted: bool = false` opt-in. That opt-in is the only new parameter, and
-  it is added to **both** paper-returning tools (`search_literature` and
-  `query_findings`) — both apply the default `retracted=0` filter, so both need the
-  escape hatch.
-
-## Files in play
-
-- `build_pubtypes.py` (new, standalone) — the shared parse+tier function over
-  `raw_xml` `<PublicationTypeList>` → `evidence_tier` + `retracted`. Reuse
-  `pmid_metadata.py`'s existing parse (line 144).
-- `pmid_metadata.py` — calls that same function after its upsert (the in-builder
-  caller, per Design item 1) so fresh downloads populate the columns. Not optional.
-- `mcp_server/tools.py` — `_pmid_findings`/`_search_literature` expose `evidence_tier`
-  and default-filter `retracted`.
-- `data/pubmed.sqlite` — `articles` gains two columns; rebuild.
+- `articles` requires `evidence_tier INTEGER` and `retracted INTEGER`.
+- `search_literature` articles and PMID findings from `query_findings` expose
+  both fields. The response includes `retracted_excluded`, even when zero.
 
 ## Verification
 
@@ -177,8 +131,8 @@ each was selected by its closing-tag type):
 
 - **Meta-analysis** PMID `21998595` → `evidence_tier=4`.
 - **RCT** PMID `35217772` → `evidence_tier=3`.
-- **Retracted** PMID `36275900` → `retracted=1`; **excluded from default**
-  `search_literature` results, returned only with `include_retracted=true`.
+- **Retracted** PMID `36275900` carries `retracted=1` by default.
+  `include_retracted=False` excludes it from both paper-returning tools.
 - A **synthetic** `raw_xml` carrying *both* `Randomized Controlled Trial` and `Review`
   resolves to `evidence_tier=3` — the **max**, not last-seen or lower.
 - A `pmid` finding from **`query_findings`** carries `evidence_tier` (not only
@@ -186,8 +140,7 @@ each was selected by its closing-tag type):
 - `build_pubtypes.py`'s per-type counts **match the full-corpus table** exactly
   (8,158 / 2,351 / 2,085 / 20,653 / 195; **0** rows with no `<PublicationType>`) —
   the hard acceptance target, not an estimate.
-- The default-excluded retraction count is surfaced as `retracted_excluded`; a count
-  of 0 is shown explicitly — a silent drop is a failure (Rule 11).
+- The response reports `retracted_excluded` even if zero.
 - `LIKE`-based *counting/tiering* is not used anywhere (parse-only — guards the ~7×
   overcount).
 

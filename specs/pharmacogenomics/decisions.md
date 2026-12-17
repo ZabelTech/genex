@@ -106,6 +106,12 @@ Taken by the orchestrator on the research's judgement calls.
   reference sites (no determined site has a row in the genome) is at most `moderate`.
 - **D21. Never sum duplicate observations of a site allele.** Identical repeated
   non-reference dosages remain `conflicting`. Combine different split ALTs separately.
+  A `0/0` or `0|0` placeholder (`.`, `<NON_REF>`, `<*>`) beside a concrete ALT is a
+  presumed split sibling only when their known DP, GQ and FILTER match exactly.
+  Otherwise it contributes a competing reference call. A genotype selecting a
+  placeholder ALT remains `unexpected_allele`. For an indel, a placeholder can
+  have the site's full REF or the REF of an observed concrete allele in its
+  original or minimal spelling. A short anchor by itself cannot confirm a repeat.
   When the dosages for the same normalized allele disagree, including zero versus
   a nonzero dosage, apply the shared clinical rule. Require known filters and
   nonnegative integer GQ and DP for every observation. Exactly one PASS row must

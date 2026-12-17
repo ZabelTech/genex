@@ -308,9 +308,8 @@ For each valid trait the lens determines the user's genotype class (`hom_ref`, `
 Query: one indexed statement per panel site (about 20 traits), never a multi-position
 statement: `WHERE chrom IN (?, ?) AND pos = ?` with parameters `(c, 'chr' + c, pos)`, so
 `chrom` is the leading predicate and the only index, `idx_variants_pos ON variants(chrom,
-pos)`, is used (no scan of the 4.87M-row production table). Selecting
-`rsid, chrom, pos, ref, alt, gt, filter` plus `dp, gq` when present (same
-`_has_columns` guard as `_query_findings`). The genome rsID is **not** used to match
+pos)`, is used (no scan of the 4.87M-row production table). Read
+`rsid, chrom, pos, ref, alt, gt, filter, dp, gq` on every lookup. The genome rsID is **not** used to match
 (rsIDs can differ; position is the key).
 
 Each fetched row at the site is classified from `R = row.ref.upper()` and
@@ -384,11 +383,10 @@ Cases, in order:
    - Otherwise the class is `hom_ref`, `het` or `hom_alt` from that pair, the genotype
      is a real call, and `call` is built from the row (among the contributing rows, when
      several are identical, the one with the lowest `gq` then lowest `dp`, so the weakest evidence is reported). A
-     null `gq` or `dp`, or a genome DB without those columns, sorts after any number
+     null `gq` or `dp` sorts after any number
      (null is least preferred as "weakest"; a numeric value is chosen over null), and
      the final tiebreak is lowest `rowid`. The query carries an explicit `ORDER BY
-     gq IS NULL, gq, dp IS NULL, dp, rowid` (the `gq`/`dp` terms are omitted when the
-     columns are absent), and the first row is used, so output is deterministic.
+     gq IS NULL, gq, dp IS NULL, dp, rowid`, and the first row is used, so output is deterministic.
 2. **No matching row and `callable_regions` exists in the genome DB.** If a
    `status='callable'` interval covers the position, the class is `hom_ref`, assumed
    from the coverage track (caveat `confirmed_reference_by_coverage`, `call` null).
@@ -434,9 +432,8 @@ Cases, in order:
 
 **`_looks_like_wgs(conn)`.** True iff both hold: (a) total variant rows >=
 `_WGS_MIN_VARIANTS = 2_000_000` (named module constant), taken from the genome `meta` key
-`total_variants` when the `meta` table exists (guard with `_has_table(conn, 'meta')`) and
-the key holds a valid non-negative integer, else `count(*)` (an absent `meta` table, an
-absent key and an invalid value all fall back to `count(*)`); (b) every
+`total_variants`. Missing or invalid counts cannot support the assumption.
+The second condition is that every
 autosome `chr1`..`chr22` has at least one row (22 existence checks, each
 `SELECT 1 FROM variants WHERE chrom IN (?, ?) LIMIT 1` with both prefix forms, relying on
 the existing chrom index). Reasons: a typical exome VCF has tens of thousands of variants
@@ -580,11 +577,9 @@ contains them (a missing corpus must not hide a verified citation), **except** t
 PMID the local corpus marks retracted is **removed** from `pmids` and the insight gets the
 caveat `curated_citation_retracted` (once, even if several are removed), so the field
 never advertises a retracted paper, matching the parent contract. Corpus membership and
-retraction are determined by a plain `articles` lookup by pmid (`SELECT pmid FROM
-articles WHERE pmid IN (...)`) plus, only when the `retracted` column exists, its value;
-`_pubmed_tier_map` is not used (it returns None when `evidence_tier`/`retracted` columns
-are absent even though `articles` exists). When `retracted` is absent, nothing is treated
-as retracted. When `pubmed.sqlite` or `articles` is absent, no `search_literature` is
+retraction use the current `articles` table. A corpus missing the evidence
+or retraction columns must be rebuilt. When `pubmed.sqlite` is absent, no
+`search_literature` is
 emitted and nothing is removed. The schema comment on `Evidence.pmids` is updated to say
 so. Decided here as the option consistent with the parent contract.
 
@@ -633,7 +628,7 @@ If implementation finds otherwise, name the exact assertion in the plan before e
 | one entry malformed | that entry skipped, note, ERROR log |
 | `snpedia.db` / `pop_freq` absent or population unresolved | `rarity` null, existing notes from `_discover_population` |
 | `pubmed.sqlite` absent | no `search_literature` in `next`; grades unaffected |
-| genome DB has no `dp`/`gq` | `call` fields null as elsewhere |
+| input VCF has no DP/GQ values | `call` fields null as elsewhere |
 | trait undetermined | omitted, counted in the note |
 | no variant row, no `callable_regions`, upload not whole-genome-like | trait undetermined (`not_wgs`), omitted, counted with a why-note |
 | genome DB absent | the existing `NotFound` -> `ErrorOut` path (as other lenses) |
@@ -646,10 +641,8 @@ reset the cache. Use two or three obviously synthetic entries (for example
 `synthetic_taste`, placed at invented positions in the discover fixture world) plus
 the **one real entry, rs4988235**, taken verbatim from the shipped panel so the test
 also guards its encoding. Reuse the fixture builders
-of `tests/test_discover.py` by import; do not edit that file. Its `_build_genome` creates
-no `meta` table (production has `meta(key, value)`, webapp.py:228) and not all 22
-autosomes, and the shared builder cannot be changed, so the WGS-like fixtures create the
-`meta` table and row (`total_variants`) and insert at least one row on each of chr1..chr22
+of `tests/test_discover.py` by import; do not edit that file. The WGS-like fixtures update
+`meta.total_variants` and insert at least one row on each of chr1..chr22
 directly into the temp genome after `build_world`. Its `_exec_next` (test_discover.py:907)
 has a dispatch table of only `query_findings`, `polygenic_scores` and `search_literature`
 (`query_variant(...)` would raise `KeyError`), so `tests/test_fun_traits.py` defines its
@@ -726,12 +719,9 @@ Genotype determination (each must fail if the branch is removed):
   rsID, or no resolved population: assumed `hom_ref` as in branch 3; (d) the guard does not
   apply to a real `0/0` row or to a coverage-confirmed reference even when the frequency is
   below the constant.
-- `_looks_like_wgs`: with no `meta` table at all (the unmodified fixture genome) it falls
-  back to `count(*)` without error; false below `_WGS_MIN_VARIANTS` (patch the constant or `meta` value in
-  the fixture rather than building 2M rows); false when `>=` threshold but one autosome is
-  missing; true with `meta.total_variants` at threshold and all 22 autosomes; `count(*)`
-  fallback used when `meta.total_variants` is absent or invalid; both `chr`-prefixed and
-  unprefixed storage.
+- `_looks_like_wgs` requires a valid `meta.total_variants` at or above the
+  threshold and all 22 autosomes. Check missing, invalid and low counts,
+  missing autosomes, and both prefixed and unprefixed contigs.
 - Fixtures cover a trait whose notable outcome is `alt/alt` and one whose notable outcome
   is `ref/ref` (at several real sites the GRCh37 reference allele is the trait allele, for
   example ADH1B rs1229984, ACTN3 rs1815739, SLC24A5 rs1426654, so most people have a
@@ -766,9 +756,8 @@ Lens and envelope:
   confirmed) is parsed and executed and asserts no `ErrorOut`, including a real call whose
   genome rsID differs from the panel rsID with `snpedia.db` absent.
 - Retraction: a curated PMID marked retracted is absent from `evidence.pmids`, never in
-  `next`, and the insight has `curated_citation_retracted`; with an `articles` table
-  lacking `evidence_tier`/`retracted` columns, in-corpus PMIDs still work and nothing is
-  removed.
+  `next`, and the insight has `curated_citation_retracted`; an incompatible corpus
+  missing `evidence_tier` or `retracted` returns a rebuild instruction.
 - Withheld note for `fun` equals exactly the `min_evidence='B'` template string.
 - Loader strictness: unknown key in a trait rejected (`unknown_key`), unknown top-level
   key ignored; `pos` as string/float/bool and `pmids` as integers rejected; empty

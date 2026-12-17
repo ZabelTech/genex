@@ -145,42 +145,25 @@ _ARTICLES = [
 
 def _build_genome(path, dpgq=True):
     c = sqlite3.connect(path)
-    extra = ", dp INTEGER, gq INTEGER" if dpgq else ""
-    c.executescript(f"""
+    c.executescript("""
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
         CREATE TABLE variants (id INTEGER PRIMARY KEY, chrom TEXT, pos INTEGER,
-            rsid TEXT, ref TEXT, alt TEXT, qual REAL, filter TEXT, gt TEXT{extra},
-            info TEXT);
+            rsid TEXT, ref TEXT, alt TEXT, qual REAL, filter TEXT, gt TEXT,
+            dp INTEGER, gq INTEGER, info TEXT);
         CREATE INDEX idx_pos ON variants(chrom,pos);
     """)
-    for rsid, chrom, pos, ref, alt, gt, dp, gq in _GENOME_ROWS:
-        if dpgq:
-            c.execute("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt,dp,gq) "
-                      "VALUES (?,?,?,?,?,?,?,?,?,?)",
-                      (chrom, pos, rsid, ref, alt, 60.0, "PASS", gt, dp, gq))
-        else:
-            c.execute("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt) "
-                      "VALUES (?,?,?,?,?,?,?,?)",
-                      (chrom, pos, rsid, ref, alt, 60.0, "PASS", gt))
-    # 20 ancestry-informative markers, all A;G (see _build_snpedia)
-    for i in range(20):
-        if dpgq:
-            c.execute("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt,dp,gq) "
-                      "VALUES ('15',?,?,'A','G',60,'PASS','0/1',40,99)",
-                      (100 + i, f"rsM{i:02d}"))
-        else:
-            c.execute("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt) "
-                      "VALUES ('15',?,?,'A','G',60,'PASS','0/1')", (100 + i, f"rsM{i:02d}"))
-    # PRS variants: G/G at 19:1000, 19:2001-2009; A/A at 19:3000 (palindromic site)
-    for pos in [1000] + list(range(2001, 2010)):
-        if dpgq:
-            c.execute("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt,dp,gq) "
-                      "VALUES ('19',?,?,'A','G',60,'PASS','1/1',40,99)", (pos, f"rsP{pos}"))
-        else:
-            c.execute("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt) "
-                      "VALUES ('19',?,?,'A','G',60,'PASS','1/1')", (pos, f"rsP{pos}"))
-    cols = "(chrom,pos,rsid,ref,alt,qual,filter,gt" + (",dp,gq)" if dpgq else ")")
-    vals = "('19',3000,'rsP3000','A','T',60,'PASS','0/0'" + (",40,99)" if dpgq else ")")
-    c.execute(f"INSERT INTO variants{cols} VALUES {vals}")
+    records = [(chrom, pos, rsid, ref, alt, gt, dp, gq)
+               for rsid, chrom, pos, ref, alt, gt, dp, gq in _GENOME_ROWS]
+    # Ancestry markers and the PRS sites used in _build_snpedia and _build_prs.
+    records.extend(("15", 100+i, f"rsM{i:02d}", "A", "G", "0/1", 40, 99) for i in range(20))
+    records.extend(("19", pos, f"rsP{pos}", "A", "G", "1/1", 40, 99)
+                   for pos in [1000] + list(range(2001, 2010)))
+    records.append(("19", 3000, "rsP3000", "A", "T", "0/0", 40, 99))
+    c.executemany("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt,dp,gq) "
+                  "VALUES (?,?,?,?,?,60,'PASS',?,?,?)", records)
+    if not dpgq:
+        c.execute("UPDATE variants SET dp=NULL, gq=NULL")
+    c.execute("INSERT INTO meta VALUES ('total_variants',?)", (str(len(records)),))
     c.commit(); c.close()
 
 
@@ -252,13 +235,18 @@ def _build_pubmed(path, tiers=True, retracted_col=True):
     c = sqlite3.connect(path)
     c.executescript("""
         CREATE TABLE articles (pmid TEXT PRIMARY KEY, title TEXT, abstract TEXT,
-            journal TEXT, year INTEGER, doi TEXT, pmcid TEXT, raw_xml TEXT);
+            journal TEXT, year INTEGER, doi TEXT, pmcid TEXT, raw_xml TEXT,
+            evidence_tier INTEGER, retracted INTEGER);
         CREATE TABLE authors (pmid TEXT, ord INTEGER, last_name TEXT, initials TEXT);
     """)
     for pmid, types in _ARTICLES:
-        c.execute("INSERT INTO articles VALUES (?,?,?,?,?,?,?,?)",
+        c.execute("INSERT INTO articles(pmid,title,abstract,journal,year,doi,pmcid,raw_xml) "
+                  "VALUES (?,?,?,?,?,?,?,?)",
                   (pmid, f"paper {pmid}", f"abstract of {pmid} zebrafishword", "J Test",
                    2020, None, None, _pubtype_xml(*types)))
+    if not tiers:
+        c.execute("ALTER TABLE articles DROP COLUMN evidence_tier")
+        c.execute("ALTER TABLE articles DROP COLUMN retracted")
     c.commit(); c.close()
     if tiers:
         build_pubtypes.build(path)
@@ -270,10 +258,7 @@ def _build_pubmed(path, tiers=True, retracted_col=True):
         c.commit(); c.close()
         if not retracted_col:   # evidence_tier present, retracted absent
             c = sqlite3.connect(path)
-            c.executescript("ALTER TABLE articles RENAME TO articles_old;"
-                            "CREATE TABLE articles AS SELECT pmid,title,abstract,journal,"
-                            "year,doi,pmcid,raw_xml,evidence_tier FROM articles_old;"
-                            "DROP TABLE articles_old;")
+            c.execute("ALTER TABLE articles DROP COLUMN retracted")
             c.commit(); c.close()
 
 
@@ -1177,7 +1162,7 @@ class DiscoverDegradationTests(unittest.TestCase):
         with use(self.world("d", pubmed="absent")):
             out = run(discover(lens="good_news", limit=25))
             self.assertIsInstance(out, DiscoverOut)
-            ev = "evidence tiers unavailable (pubmed.sqlite / evidence_tier not built)"
+            ev = "evidence tiers unavailable (no PubMed corpus)"
             # the degraded path carries the prefix too, so the §3 closed set holds for
             # EVERY insight of every lens (claim-evidence spec §3); the NOTE is unprefixed
             self.assertTrue(out.insights)
@@ -1189,18 +1174,18 @@ class DiscoverDegradationTests(unittest.TestCase):
             self.assertTrue(any(ev in n and "not applied" in n for n in out.notes))
             self.assertIn("rs111", [i.id for i in out.insights])  # D-ish items kept
 
-    def test_no_evidence_tier_column(self):
+    def test_missing_evidence_columns_require_a_new_corpus(self):
         with use(self.world("e", pubmed="no_tier")):
             out = run(discover(lens="good_news", limit=25))
-            self.assertTrue(all(i.evidence.grade is None for i in out.insights))
-            self.assertEqual(out.withheld_below_evidence, 0)
+            self.assertIsInstance(out, ErrorOut)
+            self.assertEqual(out.entity, "pubmed")
 
     def test_evidence_tier_without_retracted_column(self):
-        """evidence_tier present but no retracted column must not raise OperationalError."""
+        """A missing retraction column must not let withdrawn papers support a grade."""
         with use(self.world("f", pubmed="no_retracted")):
             out = run(discover(lens="good_news", limit=25))
-            self.assertIsInstance(out, DiscoverOut)
-            self.assertTrue(all(i.evidence.grade is None for i in out.insights))
+            self.assertIsInstance(out, ErrorOut)
+            self.assertEqual(out.entity, "pubmed")
 
     def test_citation_tables_absent_is_null_not_grade_d(self):
         """Without snpedia_references/snpedia_pages 'cites no papers' would be false: the
@@ -1222,8 +1207,7 @@ class DiscoverDegradationTests(unittest.TestCase):
             self.assertTrue(any("snpedia_references / snpedia_pages" in n for n in out.notes))
 
     def test_genome_without_dp_gq(self):
-        """No dp/gq columns: call.dp/gq null, low_confidence False, and query_findings
-        (sharing the _has_columns-guarded column list in _carried_genotypes) still works.
+        """A current upload with no DP/GQ values gives null quality fields.
 
         Rewritten for the new default (claim-evidence spec §12): the default deck mixes
         sources, and a polygenic or pharmacogene insight has no `call` at all. So the

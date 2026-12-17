@@ -296,9 +296,24 @@ intervals. A successful replacement updates the track, provenance and revision
 in one transaction and invalidates precomputed genome scores. Empty, malformed
 and overlapping supplied tracks leave the previous data intact.
 
-The upload becomes eligible for automatic selection only when the worker
-publishes it. The newest publication wins regardless of subsequent score refreshes.
-An explicit `GENOME_DB` still selects a database directly.
+**Current upload contract.** The newest positive `meta.published_ns` wins
+automatic selection, independently of score refreshes. An explicit `GENOME_DB`
+selects a database directly. Both paths require the complete `variants` and
+`meta` schema from the uploader, including nullable `dp` and `gq` columns.
+The uploader records `total_variants`. Missing or invalid counts cannot
+support a whole-genome reference assumption. A coverage track is optional.
+When present, it requires `callable_regions_meta` with a source of `provided`
+or `estimated` and a nonempty revision. Reprocess incompatible uploads from the
+original VCF. These requirements supersede historical upload compatibility
+provisions in feature specifications.
+
+**Clinical and PGx placeholder pairs.** At the same allele, a reference
+placeholder with a diploid reference genotype and identical known DP, GQ
+and FILTER values counts as a split sibling. Otherwise compare it against
+the variant using the ordinary quality rule. Exactly one PASS row must reach
+both maxima across all complete observations. Incomplete evidence or a tie
+leaves the genotype undetermined. This is a heuristic. Independent calls
+with identical measurements may be indistinguishable.
 
 **LD blocks — `ld_blocks` (implemented).** Several `query_findings` matches in one LD
 block (e.g. the HLA region) are correlated — their odds ratios must **not** be
@@ -481,7 +496,7 @@ Implementation notes:
 - **query_findings `call`** — each `snpedia` finding carries `call`
   (`CallQuality`: `dp`, `gq`, `filter`, `low_confidence`) from the matched genome row,
   with the same thresholds as `discover` (`dp` < 10, `gq` < 20, or a non-PASS filter);
-  `dp`/`gq` are null on a genome without those columns. `pmid` and `genoset` findings
+  `dp`/`gq` are null when the VCF omits those measurements. `pmid` and `genoset` findings
   have `call` null.
 - **query_variant** — returns **`VariantsOut`** (a `total_matches` + `variants`
   list, PASS-first; usually one). `(chrom,pos)`/rsID can match several rows at
@@ -674,7 +689,7 @@ Implementation notes:
   statistics are precomputed per genome by `build_genome_summary.py` (run by `webapp.py`
   after the PRS precompute; stored as `meta.genome_summary_stats`, stamped with
   `STATS_VERSION` and the row count) and fall back to the same live scan with a note;
-  run the script once per existing genome at deploy. A **`frequency`** section counts the
+  refresh the summary after rebuilding frequencies. A **`frequency`** section counts the
   rows by 1000 Genomes allele-frequency band (common / low-frequency / rare / very rare /
   not seen / no reference), SNV and indel apart, overall and for the inferred
   superpopulation (`variant_freq`, built by `build_allele_freq.py` before this step;
@@ -941,7 +956,7 @@ Loaded once in `config.py`.
 FastMCP's HTTP app carries its **own lifespan** (session manager). When mounting
 into FastAPI, that lifespan must be chained into the parent app's lifespan or the
 session manager won't start. **Approach (accepted):** compose FastMCP's lifespan
-into the webapp's existing lifespan handler (the one that does job recovery) — e.g.
+into the webapp's existing lifespan handler, for example through
 an `asynccontextmanager` that enters `mcp.session_manager`'s context around the
 current startup/shutdown body — so both run under the one uvicorn process. Still
 validated first with a one-tool vertical slice (increment 3, §19).

@@ -16,7 +16,7 @@ from . import config
 from .app import mcp
 from .errors import GenoscopeError
 from .schemas import Capped, ErrorOut
-from .tools import _has_columns, _has_table, tool_guard
+from .tools import _has_table, _pubmed, tool_guard
 
 KINDS = ("prs_topics", "mesh")
 _DEFAULT_LIMIT = 50
@@ -105,13 +105,11 @@ def _prs_topics(contains) -> tuple[list[VocabularyEntry], list[str]]:
 
 
 def _mesh(contains) -> tuple[list[VocabularyEntry], list[str]]:
-    with closing(config.connect_ro("pubmed")) as pm:
+    with _pubmed() as pm:
         if not _has_table(pm, "mesh"):
             return [], [NOTE_NO_MESH]
-        # A corpus built before build_mesh.py has no `ui` column; its terms still list.
-        ui = "MAX(ui)" if _has_columns(pm, "mesh", "ui") else "NULL"
         rows = pm.execute(
-            f"SELECT descriptor, {ui} AS ui, count(*) AS n, "
+            "SELECT descriptor, MAX(ui) AS ui, count(*) AS n, "
             "COALESCE(sum(major),0) AS major_n FROM mesh "
             "GROUP BY descriptor ORDER BY n DESC, descriptor").fetchall()
     return [VocabularyEntry(name=r["descriptor"], ui=r["ui"], n=r["n"], major_n=r["major_n"])

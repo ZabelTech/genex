@@ -10,7 +10,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 import build_ld_blocks
+import build_mesh
 import build_pop_freq
+import build_pubtypes
 import build_search_index
 import build_snpedia_db
 import pmid_metadata
@@ -157,8 +159,8 @@ class EvidenceReview(unittest.TestCase):
         self.edit("genome", "UPDATE variants SET rsid='marker101' WHERE rsid='rs101'")
         self.assertEqual(run(tools.query_variant(chrom="1", pos=1010)).next, [])
 
-    def test_retractions_remain_visible_without_tiers(self):
-        self.edit("pubmed", "ALTER TABLE articles DROP COLUMN evidence_tier")
+    def test_retractions_remain_visible_with_a_null_tier(self):
+        self.edit("pubmed", "UPDATE articles SET evidence_tier=NULL")
         # A retraction remains known when the quality annotation is unavailable.
         out = run(tools.query_findings(keyword="zebrafishword"))
         flags = {f.id: f.retracted for f in out.findings}
@@ -171,17 +173,39 @@ class EvidenceReview(unittest.TestCase):
         hidden = run(tools.search_literature(pmid="1007", include_retracted=False))
         self.assertEqual((hidden.articles, hidden.retracted_excluded), ([], 1))
 
-    def test_metadata_refresh_migrates_existing_corpus_and_keeps_retractions(self):
-        # A pre-tier corpus has the raw metadata but neither derived column.
-        path = self.root / "legacy.sqlite"
+    def test_refresh_rejects_an_obsolete_corpus_before_fetch_or_migration(self):
+        # A failed schema check must not change an existing corpus.
+        ids = self.root / "pmids"
+        ids.write_text("2\n")
+        for table, field in (("articles", "retracted"), ("articles", "evidence_tier"),
+                             ("mesh", "ui")):
+            with self.subTest(field=field):
+                path = self.root / f"{field}.sqlite"
+                with closing(sqlite3.connect(path)) as db, db:
+                    db.executescript(pmid_metadata.DDL)
+                    db.execute(f"ALTER TABLE {table} DROP COLUMN {field}")
+                    db.execute("INSERT INTO articles(pmid,raw_xml) VALUES ('1','<Article/>')")
+                    db.execute("INSERT INTO mesh(pmid,descriptor) VALUES ('1','original')")
+                with patch.object(pmid_metadata, "fetch_batch") as fetch:
+                    self.assertNotEqual(pmid_metadata.main([str(ids), "-o", str(path)]), 0)
+                    fetch.assert_not_called()
+                rebuild = build_mesh.backfill if table == "mesh" else build_pubtypes.build
+                with self.assertRaises(sqlite3.OperationalError):
+                    rebuild(str(path))
+                with closing(sqlite3.connect(path)) as db:
+                    self.assertNotIn(field, {r[1] for r in db.execute(f"PRAGMA table_info({table})")})
+                    self.assertEqual(db.execute("SELECT descriptor FROM mesh").fetchall(),
+                                     [("original",)])
+
+    def test_current_corpus_extends_without_losing_retractions(self):
+        path = self.root / "current.sqlite"
         article = """<PubmedArticle><MedlineCitation><PMID>1</PMID><Article>
                      <PublicationTypeList><PublicationType>Retracted Publication</PublicationType>
                      </PublicationTypeList></Article></MedlineCitation></PubmedArticle>"""
         with closing(sqlite3.connect(path)) as db, db:
             db.executescript(pmid_metadata.DDL)
-            db.execute("ALTER TABLE articles DROP COLUMN retracted")
-            db.execute("ALTER TABLE articles DROP COLUMN evidence_tier")
-            db.execute("INSERT INTO articles(pmid,raw_xml) VALUES ('1',?)", (article,))
+            db.execute("INSERT INTO articles(pmid,raw_xml,evidence_tier,retracted) "
+                       "VALUES ('1',?,1,1)", (article,))
         ids = self.root / "pmids"
         ids.write_text("2\n")
         new = article.replace(">1<", ">2<").replace("Retracted Publication", "Meta-Analysis")

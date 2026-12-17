@@ -27,6 +27,7 @@ import build_prs_models as catalog
 import build_prs_precomputed as precompute
 from mcp_server import tools
 from mcp_server.prs_refresh import precompute_fresh
+from webapp import DDL
 
 
 def model(score_id, target="100", effect="G", other="A"):
@@ -80,9 +81,9 @@ class PrsRegressionTests(unittest.TestCase):
 
     def score_genome(self):
         with closing(sqlite3.connect(self.genome)) as db:
-            db.executescript("""
-                CREATE TABLE variants (chrom TEXT, pos INTEGER, ref TEXT, alt TEXT, gt TEXT);
-                INSERT INTO variants VALUES ('1', 100, 'A', 'G', '1/1');
+            db.executescript(DDL + """
+                INSERT INTO meta VALUES ('total_variants', '1');
+                INSERT INTO variants(chrom,pos,ref,alt,gt) VALUES ('1', 100, 'A', 'G', '1/1');
             """)
         self.assertEqual(self.refresh(), 0)
         self.assertTrue(precompute_fresh(self.genome, self.prs))
@@ -111,15 +112,15 @@ class PrsRegressionTests(unittest.TestCase):
     def test_r05_strict_range_and_ties(self):
         """Only scores strictly beyond either endpoint get the outside flag."""
         rank = tools._prs_percentile
-        self.assertIsNone(rank(0, []))
-        self.assertEqual(rank(2, [2] * 100), 50)
-        self.assertEqual(rank(1, [1, 1, 2, 3]), 25)
-        self.assertEqual(rank(1.5, [1, 1, 2, 3]), 50)
+        self.assertIsNone(rank(0, [], 0))
+        self.assertEqual(rank(2, [2] * 100, 2), 50)
+        self.assertEqual(rank(1, [1, 1, 2, 3], 1), 25)
+        self.assertEqual(rank(1.5, [1, 1, 2, 3], 1.5), 50)
         large = list(range(1001))
-        self.assertEqual(rank(-1, large), 0)
-        self.assertGreater(rank(0, large), 0)
-        self.assertLess(rank(1000, large), 100)
-        self.assertEqual(rank(1001, large), 100)
+        self.assertEqual(rank(-1, large, 1), 0)
+        self.assertGreater(rank(0, large, 0), 0)
+        self.assertLess(rank(1000, large, 1000), 100)
+        self.assertEqual(rank(1001, large, 1001), 100)
 
     def test_r06_unmapped_coordinate(self):
         """An unmapped GRCh38 position must never enter a GRCh37 model."""
@@ -285,6 +286,31 @@ class PrsRegressionTests(unittest.TestCase):
         self.assertEqual(self.refresh(), 0)
         self.assertEqual(self.factor().raw_score, 0.5)
 
+    def test_unversioned_track_cannot_produce_a_score(self):
+        """Without a revision we cannot detect coverage changes during scoring."""
+        self.build_catalog()
+        self.score_genome()
+        bed = self.root / "coverage.bed"
+        bed.write_text("1\t99\t100\tcallable\n")
+        coverage.build(bed, self.genome)
+        with closing(sqlite3.connect(self.genome)) as db, db:
+            db.execute("DELETE FROM callable_regions_meta WHERE key='revision'")
+        with redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self.refresh(), 1)
+            self.assertIn("coverage", err.getvalue())
+        self.assertFalse(precompute_fresh(self.genome, self.prs))
+
+    def test_fresh_score_cannot_bypass_upload_schema_check(self):
+        """A matching catalog signature cannot replace the genome's evidence."""
+        self.build_catalog()
+        self.score_genome()
+        with closing(sqlite3.connect(self.genome)) as db:
+            db.execute("ALTER TABLE variants DROP COLUMN gq")
+        with redirect_stderr(io.StringIO()) as err, redirect_stdout(io.StringIO()):
+            result = precompute.main(["--genome", self.genome, "--prs", self.prs, "--if-stale"])
+            self.assertEqual(result, 1)
+            self.assertIn("incompatible genome", err.getvalue())
+
     def test_r12_coverage_upgrade_invalidates_genome_only(self):
         self.build_catalog()
         self.score_genome()
@@ -307,12 +333,11 @@ class PrsRegressionTests(unittest.TestCase):
         rank = tools._prs_percentile
         a, b = 0.1 + 0.2 + 0.3, 0.3 + 0.2 + 0.1
         self.assertNotEqual(a, b)
-        self.assertEqual(rank(a, [b] * 100), 50)
-        self.assertEqual(rank(b, [a] * 100), 50)
-        self.assertEqual(rank(a, [b - 1e-12, b, b + 1e-12]), 50)
-        self.assertEqual(rank(a + 1e-12, [b]), 100)
-        self.assertEqual(rank(a - 1e-12, [b]), 0)
-        self.assertEqual(rank(1e-20, [0]), 100)
+        self.assertEqual(rank(a, [b] * 100, a), 50)
+        self.assertEqual(rank(b, [a] * 100, b), 50)
+        self.assertEqual(rank(a, [b - 1e-12, b, b + 1e-12], a), 50)
+        self.assertEqual(rank(a + 1e-12, [b], a + 1e-12), 100)
+        self.assertEqual(rank(a - 1e-12, [b], a + 1e-12), 0)
         self.assertEqual(rank(1e-20, [0], 1e-20), 100)
         self.assertEqual(rank(0.1 + 0.2 - 0.3, [0.0], 0.6), 50)
         self.assertEqual(rank(1e-12, [0.0], 0.6), 100)
@@ -367,7 +392,8 @@ class PrsRegressionTests(unittest.TestCase):
                                 "split", 100, True, fill_eaf=True)
                     with closing(sqlite3.connect(self.genome)) as db, db:
                         db.execute("DELETE FROM variants")
-                        db.executemany("INSERT INTO variants VALUES ('1',100,'A',?,?)", order)
+                        db.executemany("INSERT INTO variants(chrom,pos,ref,alt,gt) "
+                                       "VALUES ('1',100,'A',?,?)", order)
                     self.assertEqual(self.refresh(), 0)
                     factor = self.factor()
                     self.assertEqual(factor.coverage, int(expected is not None))
@@ -453,7 +479,7 @@ class PrsRegressionTests(unittest.TestCase):
             db.execute("INSERT INTO prs_scores SELECT score_id,score_id,NULL,'beta',"
                        "count(*),'GRCh37',NULL FROM prs_models GROUP BY score_id")
         with closing(sqlite3.connect(self.genome)) as db:
-            db.execute("CREATE TABLE variants(chrom,pos,ref,alt,gt)")
+            db.executescript(DDL + "INSERT INTO meta VALUES ('total_variants', '0');")
         samples = self.root / "samples.panel"
         samples.write_text("sample\tsuper_pop\nS1\tEUR\nS2\tEUR\n")
         plain = self.root / "panel.vcf"

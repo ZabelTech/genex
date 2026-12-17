@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
-"""Backfill the MeSH descriptor UI (and re-derive descriptor/major) into the
+"""Recompute the MeSH descriptor UI (and re-derive descriptor/major) in the
 `mesh` table from `articles.raw_xml` in a pubmed.sqlite (mesh-enrichment.spec).
 
-`pmid_metadata.py` already populates `mesh(pmid, descriptor, major)` on ingest, but
-corpora built before the `ui` column existed lack it. This re-derives every
-article's MeSH rows from the stored raw_xml — adding the descriptor UI (e.g.
-D055070) and the `idx_mesh_descriptor` index the keyword search needs — WITHOUT
+`pmid_metadata.py` populates `mesh(pmid, descriptor, major, ui)` on ingest.
+This re-derives every article's MeSH rows from the stored raw_xml without
 re-downloading. Idempotent (rewrites each pmid's rows). Reuses
 `pmid_metadata._mesh` so there is exactly one MeSH parser. Stdlib only.
 
@@ -37,8 +35,7 @@ def backfill(path: str) -> tuple[int, int]:
             raise SystemExit(f"ERROR: no 'articles' table in {path}")
         conn.execute("CREATE TABLE IF NOT EXISTS mesh "
                      "(pmid TEXT, descriptor TEXT, major INTEGER, ui TEXT)")
-        if "ui" not in {r[1] for r in conn.execute("PRAGMA table_info(mesh)")}:
-            conn.execute("ALTER TABLE mesh ADD COLUMN ui TEXT")
+        conn.execute("SELECT ui FROM mesh LIMIT 0")  # before deleting any rows
         conn.execute("CREATE INDEX IF NOT EXISTS idx_mesh_pmid ON mesh(pmid)")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_mesh_descriptor ON mesh(descriptor)")

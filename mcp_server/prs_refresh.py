@@ -81,13 +81,12 @@ def keep_awake():
 def precompute_fresh(genome_path: str, prs_path: str) -> bool:
     """True iff the genome holds a precompute for every score of this prs.db under the
     current catalog + scoring-code signature."""
-    from mcp_server.tools import _prs_precompute_sig  # lazy: tools imports this module
+    from mcp_server.tools import _PRS_PRECOMPUTED_SQL, _prs_precompute_sig
     try:
         sig = _prs_precompute_sig(prs_path)
         with closing(sqlite3.connect(f"file:{genome_path}?mode=ro", uri=True)) as g, \
                 closing(sqlite3.connect(f"file:{prs_path}?mode=ro", uri=True)) as p:
-            have = {r[0] for r in g.execute(
-                "SELECT score_id FROM prs_precomputed WHERE catalog_sig=?", (sig,))}
+            have = {r[0] for r in g.execute(_PRS_PRECOMPUTED_SQL, (sig,))}
             want = {r[0] for r in p.execute("SELECT score_id FROM prs_scores")}
         return want <= have and sig == _prs_precompute_sig(prs_path)
     except (OSError, sqlite3.Error):       # missing precompute or a file being replaced

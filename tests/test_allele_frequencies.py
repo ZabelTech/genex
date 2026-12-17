@@ -90,6 +90,7 @@ def make_genome(path, rows, with_meta=True):
                       (r[0], r[1], r[4] if len(r) > 4 else None, r[2], r[3]))
         if with_meta:
             c.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+            c.execute("INSERT INTO meta VALUES ('total_variants',?)", (str(len(rows)),))
         c.commit()
 
 
@@ -284,6 +285,25 @@ class HelperTests(Base):
             c.execute("DELETE FROM meta WHERE key='variant_freq_contigs'")
             c.commit()
         self.assertEqual(self.look("chr1", 100, "A", "G")["status"], "not_built")
+
+    def test_missing_frequency_stamps_cannot_invent_a_reference_panel(self):
+        """A rate without its cohort, source or build stamp cannot establish rarity."""
+        self.built()
+        with closing(sqlite3.connect(self.genome)) as db:
+            for key in ("variant_freq_samples", "variant_freq_source", "variant_freq_built_at"):
+                with self.subTest(key=key):
+                    db.execute("DELETE FROM meta WHERE key=?", (key,))
+                    self.assertIsNone(frequencies.freq_state(db))
+                    db.rollback()
+
+    def test_builder_never_adds_meta_to_an_incompatible_genome(self):
+        """Refuse the old database before staging or replacing any data."""
+        with closing(sqlite3.connect(self.genome)) as db, db:
+            db.execute("DROP TABLE meta")
+        self.assertEqual(build(self.genome, self.sites)[0], 1)
+        with closing(sqlite3.connect(self.genome)) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name "
+                                         "IN ('meta','variant_freq')").fetchone())
 
     def test_works_on_plain_tuple_and_row_connections(self):
         """config.connect_ro uses sqlite3.Row while other streams may pass tuple rows;
@@ -482,6 +502,7 @@ class BuildTests(Base):
             g = self.genome + target
             make_genome(g, [("chr1", 100, "A", "G")])
             make_genome(g + ".new", [("chr3", 42, "T", "C")])
+            replacement_meta = meta(g + ".new")
             fn = getattr(module, target)
 
             def replace(*args):
@@ -496,7 +517,7 @@ class BuildTests(Base):
                     with redirect_stderr(io.StringIO()):
                         rc = module.main(["--genome", g])
                 self.assertEqual(rc, 1)
-                self.assertEqual(meta(g), {})
+                self.assertEqual(meta(g), replacement_meta)
                 with closing(sqlite3.connect(g)) as c:
                     self.assertIsNone(frequencies.freq_state(c))
 

@@ -13,6 +13,8 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
+from tests import stamp_coverage
+
 
 class LocusTests(unittest.TestCase):
     def setUp(self):
@@ -28,9 +30,11 @@ class LocusTests(unittest.TestCase):
         self.genome = self.enterContext(closing(sqlite3.connect(paths["GENOME_DB"])))
         self.ref = self.enterContext(closing(sqlite3.connect(paths["SNPEDIA_DB"])))
         self.genome.executescript("""
+            CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
             CREATE TABLE variants(id INTEGER PRIMARY KEY, chrom TEXT, pos INTEGER,
                 rsid TEXT, ref TEXT, alt TEXT, gt TEXT, qual REAL DEFAULT 60,
-                filter TEXT DEFAULT 'PASS', dp INTEGER DEFAULT 40, gq INTEGER DEFAULT 99);
+                filter TEXT DEFAULT 'PASS', dp INTEGER DEFAULT 40, gq INTEGER DEFAULT 99,
+                info TEXT);
             CREATE INDEX idx_rsid ON variants(rsid);
             CREATE INDEX idx_pos ON variants(chrom, pos);
         """)
@@ -145,16 +149,17 @@ class LocusTests(unittest.TestCase):
                                 ([("chrM", 1, 16569, "callable")], "high")]:
             with self.genome as db:
                 db.execute("DROP TABLE IF EXISTS callable_regions")
+                db.execute("DROP TABLE IF EXISTS callable_regions_meta")
                 if track is not None:
                     db.execute("CREATE TABLE callable_regions(chrom, start, end, status, mean_dp)")
                     db.executemany("INSERT INTO callable_regions VALUES (?,?,?,?,NULL)", track)
+                    stamp_coverage(db)
             with self.subTest(track=track):
                 result = asyncio.run(self.lineage.lineage(population="EUR")).maternal
                 self.assertEqual((result.haplogroup, result.confidence), ("H1", expected))
         # Full-length interpolation still doesn't measure the missing markers.
         with self.genome as db:
-            db.execute("CREATE TABLE callable_regions_meta(key,value)")
-            db.execute("INSERT INTO callable_regions_meta VALUES ('source','estimated')")
+            stamp_coverage(db, source="estimated")
         result = asyncio.run(self.lineage.lineage(population="EUR")).maternal
         self.assertEqual(result.confidence, "low")
 

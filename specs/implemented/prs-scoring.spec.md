@@ -471,10 +471,11 @@ lookup.
   `catalog_sig` matches the served `prs.db`. A score with no fresh precompute is **skipped**
   (not scored live — the live scan is gone); but if matched scores exist and *none* are
   precomputed, that is stale/missing precompute, not "no matches", so the tool raises an
-  actionable error pointing at this script. Only `raw_score` + coverage counts are
-  precomputed; percentile, coverage caveats and ancestry flags stay at query time (they
-  read the small `prs_distributions`). A catalog rebuild changes the file signature
-  and triggers the automatic refresh below.
+  actionable error pointing at this script. The query, follow-up hints and automatic
+  refresh require every column listed above, even with a matching signature. Missing
+  `ref_frac` or `abs_sum` makes the table stale. Percentile, coverage caveats and
+  ancestry flags are computed at query time. A catalog rebuild changes the file
+  signature and triggers the automatic refresh below.
 - **Automatic refresh** (`mcp_server/prs_refresh.py`). The webapp's startup, and a query
   that hits the stale/missing case above, call `refresh_prs_precompute()`. It runs this
   script with `--if-stale` for the served genome in a background thread (deduplicated

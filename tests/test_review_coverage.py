@@ -11,7 +11,8 @@ import build_callable_regions as coverage
 import estimate_callable_regions as estimator
 from mcp_server import tools
 from mcp_server.coverage import coverage_source
-from mcp_server.errors import NotFound
+from mcp_server.errors import GenoscopeError, NotFound
+from webapp import DDL
 
 
 class CoverageReview(unittest.TestCase):
@@ -143,25 +144,39 @@ class CoverageReview(unittest.TestCase):
             self.assertTrue(lookup("1", 4))
             self.assertIsNone(tools._callable_status(db, [("1", 7)]))
 
-    def test_r01_sidecar_provenance(self):
+    def test_unstamped_track_cannot_be_recovered_from_a_sidecar(self):
+        """A nearby file cannot confirm the source of a track with missing metadata."""
+        self.db = self.db.with_name("result.sqlite")
+        self.load("1\t0\t9\t30\n")
         sidecar = self.db.with_name("callable.estimated.bed")
         sidecar.write_text("1\t0\t9\t30\n")
-        for name, source in [("result.sqlite", "estimated"), ("other.db", "legacy")]:
-            with closing(sqlite3.connect(self.db.with_name(name))) as db:
-                self.assertEqual(coverage_source(db), source)
-        with self.assertRaisesRegex(ValueError, "raw VCF"):
-            coverage.build(sidecar, self.db)
-        coverage.build(sidecar, self.db, vcf_path=self.raw_without_depth())
+        with self.assertRaisesRegex(ValueError, "header"):
+            coverage.build(sidecar, self.db, vcf_path=self.raw_without_depth())
         with closing(sqlite3.connect(self.db)) as db:
-            self.assertEqual(tools._callable_status(db, [("1", 4)]), ("estimated_coverage", 30))
-            self.assertEqual(tools._callable_status(db, [("1", 2)]), ("filtered", None))
+            self.assertEqual(coverage_source(db), "provided")
+            for change in (
+                "UPDATE callable_regions_meta SET value='unknown' WHERE key='source'",
+                "DELETE FROM callable_regions_meta WHERE key='source'",
+                "DELETE FROM callable_regions_meta WHERE key='revision'",
+                "UPDATE callable_regions_meta SET value='' WHERE key='revision'",
+                "DROP TABLE callable_regions_meta",
+            ):
+                with self.subTest(change=change):
+                    db.execute("BEGIN")
+                    db.execute(change)
+                    for probe in (coverage_source, tools._build_callable_lookup,
+                                  lambda conn: tools._callable_status(conn, [("1", 4)])):
+                        with self.assertRaisesRegex(GenoscopeError, "coverage"):
+                            probe(db)
+                    db.rollback()
 
     def test_r08_occupied_locus_never_inferred_reference(self):
         self.load("1\t0\t20\t30\n")
         with closing(sqlite3.connect(self.db)) as db:
-            db.executescript("""
-                CREATE TABLE variants(chrom,pos,rsid,ref,alt,gt,gq,dp,qual,filter);
-                INSERT INTO variants VALUES ('chr1',10,'rs10','A','T','0/1',40,30,99,'PASS');
+            db.executescript(DDL + """
+                INSERT INTO meta VALUES ('total_variants', '1');
+                INSERT INTO variants(chrom,pos,rsid,ref,alt,gt,gq,dp,qual,filter)
+                VALUES ('chr1',10,'rs10','A','T','0/1',40,30,99,'PASS');
             """)
         with patch.dict(os.environ, GENOME_DB=str(self.db)), patch.object(
                 tools, "_snpedia_loci", return_value=[("1", 10, "A", "G")]) as loci:

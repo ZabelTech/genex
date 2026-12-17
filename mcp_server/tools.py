@@ -17,7 +17,7 @@ import re
 import sqlite3
 import string
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from decimal import ROUND_HALF_UP, Decimal
 from itertools import pairwise
@@ -307,10 +307,7 @@ def _has_table(conn, name) -> bool:
 
 
 def _has_columns(conn, table, *cols) -> bool:
-    """True iff `table` exists and carries every named column. Lets the tier/
-    retraction features degrade gracefully when build_pubtypes.py hasn't run:
-    no evidence_tier column -> no signal; no retracted column -> no filter. Also
-    guards the relevance search's defensive read of `articles.evidence_tier`."""
+    """True iff `table` exists and carries every named column."""
     have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
     return bool(have) and all(c in have for c in cols)
 
@@ -425,26 +422,17 @@ def _callable_status(conn, sites):
     """Distinguish a confirmed reference, estimated depth and an excluded site.
 
     Uploaded intervals are validated across aliases, so only the most recent start
-    for each spelling can cover a position. Legacy databases may contain overlaps.
+    for each spelling can cover a position.
     """
     if not _has_table(conn, "callable_regions"):
         return None
     source = coverage_source(conn)
-    indexed = _has_table(conn, "callable_regions_meta")
     for ch, p in dict.fromkeys((chrom_key(c), int(pos)) for c, pos in sites):
         for name in chrom_aliases(ch):
-            if indexed:
-                row = conn.execute(
-                    "SELECT status,mean_dp,end FROM callable_regions "
-                    "WHERE chrom=? AND start<=? ORDER BY start DESC LIMIT 1", (name, p)).fetchone()
-                if row and row[2] < p:
-                    continue
-            else:
-                row = conn.execute(
-                    "SELECT status,mean_dp FROM callable_regions "
-                    "WHERE chrom=? AND ? BETWEEN start AND end "
-                    "ORDER BY (status='callable') DESC LIMIT 1", (name, p)).fetchone()
-            if row:
+            row = conn.execute(
+                "SELECT status,mean_dp,end FROM callable_regions "
+                "WHERE chrom=? AND start<=? ORDER BY start DESC LIMIT 1", (name, p)).fetchone()
+            if row and row[2] >= p:
                 if row[0] == "filtered":
                     return "filtered", None
                 if row[0] != "callable":
@@ -818,6 +806,17 @@ def _snpedia_keyword_rsids(sn, keyword) -> set:
     return rsids
 
 
+@contextmanager
+def _pubmed():
+    """An absent corpus is optional. A present corpus must support retraction checks."""
+    with closing(config.connect_ro("pubmed")) as pm:
+        if (not _has_columns(pm, "articles", "evidence_tier", "retracted")
+                or (_has_table(pm, "mesh") and not _has_columns(pm, "mesh", "ui"))):
+            raise GenoscopeError("incompatible PubMed corpus schema", entity="pubmed",
+                                 suggestion="rebuild the corpus with pmid_metadata.py")
+        yield pm
+
+
 def _mesh_match_pmids(pm, keyword) -> set | None:
     """PMIDs whose MeSH descriptors match `keyword` — curated-vocabulary recall
     (mesh-enrichment spec, Consumer A: tag match, not thesaurus expansion). Prefers
@@ -901,12 +900,7 @@ def _pmid_findings(carried, keyword, include_retracted=True):
     retracted_excluded = 0
     allp = sorted(cited)
     try:
-        with closing(config.connect_ro("pubmed")) as pm:
-            # A missing evidence tier must not hide a known retraction.
-            has_tier = _has_columns(pm, "articles", "evidence_tier")
-            extra = ",evidence_tier" if has_tier else ""
-            if _has_columns(pm, "articles", "retracted"):
-                extra += ",retracted"
+        with _pubmed() as pm:
             # MeSH-tag recall: cited papers whose descriptors match the keyword, even
             # when the title/abstract don't (mesh-enrichment spec). Scoped to the
             # cited set so the per-batch predicate stays bounded.
@@ -922,7 +916,7 @@ def _pmid_findings(carried, keyword, include_retracted=True):
                     cond += f" OR pmid IN ({','.join('?' * len(mh))})"
                     params += mh
                 for r in pm.execute(
-                        f"SELECT pmid,title,abstract,year,journal{extra} FROM articles "
+                        "SELECT pmid,title,abstract,year,journal,evidence_tier,retracted FROM articles "
                         f"WHERE pmid IN ({ph}) AND ({cond})", params):
                     retracted = _row_retracted(r)
                     if retracted and not include_retracted:
@@ -930,7 +924,7 @@ def _pmid_findings(carried, keyword, include_retracted=True):
                         continue
                     meta[str(r["pmid"])] = (
                         r["title"], r["abstract"], r["year"], r["journal"],
-                        r["evidence_tier"] if has_tier else None, retracted)
+                        r["evidence_tier"], retracted)
             if meta and _has_table(pm, "pub_types"):
                 matched = sorted(meta)
                 for i in range(0, len(matched), 900):
@@ -938,7 +932,7 @@ def _pmid_findings(carried, keyword, include_retracted=True):
                     for r in pm.execute("SELECT pmid,pub_type FROM pub_types "
                                         f"WHERE pmid IN ({ph})", ch):
                         ptypes.setdefault(str(r["pmid"]), []).append(r["pub_type"])
-    except GenoscopeError:
+    except NotFound:
         return [], 0
     out = []
     for pmid in sorted(meta):
@@ -1395,10 +1389,7 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
             return FindingsOut(total_matches=0, findings=[])
     carried = []  # every type='snpedia' finding under the filters, with its call quality
     for f, row in pairs:
-        keys = row.keys()
-        dp = row["dp"] if "dp" in keys else None
-        gq = row["gq"] if "gq" in keys else None
-        filt = row["filter"] if "filter" in keys else None
+        dp, gq, filt = row["dp"], row["gq"], row["filter"]
         f.call = CallQuality(dp=dp, gq=gq, filter=filt,
                              low_confidence=_low_confidence(dp, gq, filt))
         carried.append(f)
@@ -1518,47 +1509,18 @@ async def search_literature(query: list[str] | str | None = None,
     return out
 
 
-_ART_COLS = "pmid,title,abstract,journal,year,doi,pmcid"
+_ART_COLS = "pmid,title,abstract,journal,year,doi,pmcid,evidence_tier,retracted"
 
 
 def _row_retracted(r):
-    """True/False when the corpus marks retraction, None when build_pubtypes.py has
-    not added the column -- the same graceful degradation `evidence_tier` uses. The
-    caller must not read a missing column as "not retracted": that is the one
-    reading that would state the opposite of what is known."""
-    try:
-        v = r["retracted"]
-    except (IndexError, KeyError):
-        return None
-    return None if v is None else bool(v)
+    """Preserve an unknown status separately from a confirmed negative."""
+    return None if r["retracted"] is None else bool(r["retracted"])
 
 
-def _art_cols(pm) -> str:
-    """`_ART_COLS` plus `evidence_tier` when build_pubtypes.py has added it (so the
-    field flows through), or the base list otherwise — keeps the SELECT valid on a
-    pre-build DB."""
-    cols = (_ART_COLS + ",evidence_tier"
-            if _has_columns(pm, "articles", "evidence_tier") else _ART_COLS)
-    if _has_columns(pm, "articles", "retracted"):
-        cols += ",retracted"
-    return cols
-
-
-def _evidence_tier(pm, r):
-    """`evidence_tier` from an `articles` row when build_pubtypes.py has populated
-    the column, else None (graceful degradation — the row may predate the build)."""
-    keys = r.keys() if hasattr(r, "keys") else ()
-    return r["evidence_tier"] if "evidence_tier" in keys else None
-
-
-def _article_from_row(pm, r, include_abstract, score=None,
-                      evidence_tier=None) -> Article:
-    """Build an Article from an `articles` row + its authors. `has_fulltext` reflects
-    only whether a PMCID exists — NOT whether full text is actually cached (a PMCID
-    can still be `no_pmcid`/`not_open_access` in the fulltext manifest). `score`
-    (BM25 relevance) and `evidence_tier` ride along when the keyword search supplies
-    them; null for an exact-PMID fetch or when the FTS index / tier column is
-    absent."""
+def _article_from_row(pm, r, include_abstract, score=None) -> Article:
+    """A PMCID identifies an article even when its full text is unavailable.
+    A BM25 score is present only for keyword hits in the text index."""
+    evidence_tier = r["evidence_tier"]
     authors = [f"{a['last_name']} {a['initials'] or ''}".strip()
                for a in pm.execute(
                    "SELECT last_name,initials FROM authors WHERE pmid=? "
@@ -1577,8 +1539,8 @@ def _fetch_article(pmid, include_abstract, include_retracted=True) -> Literature
     """Exact fetch of one article by PMID — the addressable counterpart to the
     keyword search. NotFound when the PMID isn't in the local mirror (a curated
     subset, not all of PubMed)."""
-    with closing(config.connect_ro("pubmed")) as pm:
-        r = pm.execute(f"SELECT {_art_cols(pm)} FROM articles WHERE pmid=?",
+    with _pubmed() as pm:
+        r = pm.execute(f"SELECT {_ART_COLS} FROM articles WHERE pmid=?",
                        (pmid,)).fetchone()
         if not r:
             raise NotFound(f"PMID {pmid} not in the local PubMed mirror",
@@ -1587,8 +1549,7 @@ def _fetch_article(pmid, include_abstract, include_retracted=True) -> Literature
         if not include_retracted and _row_retracted(r):
             return LiteratureOut(query=f"pmid:{pmid}", total_matches=0, returned=0,
                                  articles=[], retracted_excluded=1)
-        art = _article_from_row(pm, r, include_abstract,
-                                evidence_tier=_evidence_tier(pm, r))
+        art = _article_from_row(pm, r, include_abstract)
     out = LiteratureOut(query=f"pmid:{pmid}", total_matches=1, returned=1,
                         articles=[art])
     # Exact by-PMID fetch: the caller asked for this one record in full, so it's
@@ -1600,7 +1561,7 @@ def _fetch_article(pmid, include_abstract, include_retracted=True) -> Literature
 def _search_literature(query, max_results, offset, include_abstract,
                        order_by="relevance",
                        include_retracted=True) -> LiteratureOut:
-    with closing(config.connect_ro("pubmed")) as pm:
+    with _pubmed() as pm:
         # Restrict to papers whose full text is actually CACHED (manifest
         # status='downloaded'). Without a reachable manifest, no paper qualifies as
         # full-text, so the search returns nothing rather than silently widening.
@@ -1611,17 +1572,10 @@ def _search_literature(query, max_results, offset, include_abstract,
                   "WHERE status='downloaded')")
         else:
             ft = " AND 0"
-        # Default hard filter on retractions (evidence-tier.spec.md §3): drop
-        # retracted=1, surface the count, never silently. Degrades to no filter when
-        # build_pubtypes.py hasn't added the column. Qualified as `a.retracted` so it
-        # composes with both the FTS join and the LIKE scan (both alias articles AS a).
-        has_ret = _has_columns(pm, "articles", "retracted")
-        ret = (" AND COALESCE(a.retracted,0)=0"
-               if has_ret and not include_retracted else "")
+        ret = "" if include_retracted else " AND COALESCE(a.retracted,0)=0"
         if _has_table(pm, "articles_fts"):
             out = _search_literature_fts(pm, query, max_results, offset,
-                                         include_abstract, order_by, ft, ret,
-                                         has_ret, include_retracted)
+                                         include_abstract, order_by, ft, ret)
             if out is not None:
                 out.next = _literature_next(out, query, include_abstract)
                 return out
@@ -1635,16 +1589,15 @@ def _search_literature(query, max_results, offset, include_abstract,
         base = f"FROM articles a WHERE {like_clause}{ft}"
         total = pm.execute(f"SELECT count(*) {base}{ret}", like_params).fetchone()[0]
         retracted_excluded = 0
-        if has_ret and not include_retracted:
+        if ret:
             retracted_excluded = pm.execute(
                 f"SELECT count(*) {base} AND a.retracted=1", like_params).fetchone()[0]
         # `pmid` as a tiebreaker makes the year-desc order TOTAL -> stable paging.
         rows = pm.execute(
-            f"SELECT {_art_cols(pm)} {base}{ret} "
+            f"SELECT {_ART_COLS} {base}{ret} "
             "ORDER BY a.year DESC NULLS LAST, a.pmid LIMIT ? OFFSET ?",
             [*like_params, max_results, offset]).fetchall()
-        arts = [_article_from_row(pm, r, include_abstract,
-                                  evidence_tier=_evidence_tier(pm, r)) for r in rows]
+        arts = [_article_from_row(pm, r, include_abstract) for r in rows]
     out = LiteratureOut(query=_qdisplay(query), total_matches=total,
                         returned=len(arts), articles=arts,
                         retracted_excluded=retracted_excluded)
@@ -1653,7 +1606,7 @@ def _search_literature(query, max_results, offset, include_abstract,
 
 
 def _search_literature_fts(pm, query, max_results, offset, include_abstract,
-                           order_by, ft, ret, has_ret, include_retracted):
+                           order_by, ft, ret):
     """FTS5/BM25 keyword search over `articles_fts`, widened by MeSH-tag recall
     (mesh-enrichment spec). A paper matches when its title/abstract match the query
     (scored by bm25, title ×10 > abstract ×1) OR — when `mesh_fts` is built — when a
@@ -1661,10 +1614,8 @@ def _search_literature_fts(pm, query, max_results, offset, include_abstract,
     parameter). The bm25 score rides a LEFT JOIN so text hits keep their score and
     rank first; MeSH-only hits have score=null and sort after (by year). Joins back
     to `articles` for the surfaced columns + the full-text restriction (`ft`) + the
-    retraction filter (`ret`). Consumes `articles.evidence_tier` defensively (sibling
-    evidence-tier spec): surfaced always, the primary sort only for
-    order_by="evidence", degrading to relevance when the column is absent. Drops
-    retracted papers by default and surfaces the count (`retracted_excluded`).
+    optional retraction filter (`ret`). The caller can sort by evidence tier
+    and see how many retracted papers were excluded.
     Returns None on a malformed MATCH so the caller falls back to LIKE (no FTS5
     syntax error escapes)."""
     match = _fts_query(query)
@@ -1672,12 +1623,6 @@ def _search_literature_fts(pm, query, max_results, offset, include_abstract,
         return LiteratureOut(query=_qdisplay(query), total_matches=0, returned=0,
                              articles=[])
     mesh_on = _has_table(pm, "mesh_fts")
-    has_tier = _has_columns(pm, "articles", "evidence_tier")
-    tier_sel = "a.evidence_tier AS evidence_tier" if has_tier else "NULL AS evidence_tier"
-    # Selected, not inferred: `include_retracted` defaults to true, so a returned paper
-    # has to carry its own label. NULL when the column is absent -- "cannot say", which
-    # is not the same as "not retracted".
-    ret_sel = "a.retracted AS retracted" if has_ret else "NULL AS retracted"
     # Candidate = text hit (LEFT JOIN matched -> t.rowid not null) OR MeSH hit.
     cand = "t.rowid IS NOT NULL"
     mesh_p = []
@@ -1687,10 +1632,10 @@ def _search_literature_fts(pm, query, max_results, offset, include_abstract,
     # `t.score IS NULL` == MeSH-only hit -> always ranked after scored text hits.
     if order_by == "year":
         order = "a.year DESC NULLS LAST, (t.score IS NULL), t.score, a.pmid"
-    elif order_by == "evidence" and has_tier:
+    elif order_by == "evidence":
         order = ("a.evidence_tier DESC NULLS LAST, (t.score IS NULL), t.score, "
                  "a.year DESC NULLS LAST, a.pmid")
-    else:  # relevance (default), or evidence degraded to relevance (no tier column)
+    else:  # relevance (default)
         order = "(t.score IS NULL), t.score, a.year DESC NULLS LAST, a.pmid"
     cnt_join = ("LEFT JOIN (SELECT rowid FROM articles_fts WHERE articles_fts MATCH ?) "
                 "t ON t.rowid = a.rowid")
@@ -1701,20 +1646,19 @@ def _search_literature_fts(pm, query, max_results, offset, include_abstract,
         total = pm.execute(f"SELECT count(*) {cbase}{ret}",
                            [match, *mesh_p]).fetchone()[0]
         retracted_excluded = 0
-        if has_ret and not include_retracted:
+        if ret:
             retracted_excluded = pm.execute(
                 f"SELECT count(*) {cbase} AND a.retracted=1",
                 [match, *mesh_p]).fetchone()[0]
         rows = pm.execute(
             f"SELECT {', '.join('a.' + c for c in _ART_COLS.split(','))}, "
-            f"t.score AS score, {tier_sel}, {ret_sel} FROM articles a {sel_join} "
+            f"t.score AS score FROM articles a {sel_join} "
             f"WHERE ({cand}){ft}{ret} ORDER BY {order} LIMIT ? OFFSET ?",
             [BM25_TITLE_W, BM25_ABSTRACT_W, match, *mesh_p,
              max_results, offset]).fetchall()
     except sqlite3.OperationalError:
         return None  # malformed MATCH -> caller's LIKE fallback (no syntax error out)
-    arts = [_article_from_row(pm, r, include_abstract, score=r["score"],
-                              evidence_tier=r["evidence_tier"]) for r in rows]
+    arts = [_article_from_row(pm, r, include_abstract, score=r["score"]) for r in rows]
     return LiteratureOut(query=_qdisplay(query), total_matches=total,
                          returned=len(arts), articles=arts,
                          retracted_excluded=retracted_excluded)
@@ -1838,7 +1782,7 @@ def _split_dosage(records, effect, other):
     return _effect_dosage(pair, effect, other, site)
 
 
-def _prs_percentile(raw, lattice, abs_sum=0.0) -> float | None:
+def _prs_percentile(raw, lattice, abs_sum) -> float | None:
     """Midrank on the sorted reference lattice. Count half the ties as below.
 
     Discovery reads 0 and 100 as *strictly* outside the reference range. Reserve
@@ -1974,10 +1918,10 @@ def _build_callable_lookup(conn):
     when the table is absent (callers then keep the assume-hom-ref default). Only
     `status='callable'` intervals count as "sequenced"; low/no-coverage intervals and
     gaps are treated as no-data, so the caller mean-imputes there instead of asserting
-    hom-ref. The builder validates non-overlap. Coalesce legacy nested intervals
-    and mixed contig spellings before bisecting."""
+    hom-ref. The builder validates non-overlap across contig spellings."""
     if not _has_table(conn, "callable_regions"):
         return None
+    coverage_source(conn)
     starts, ends = {}, {}
     for chrom, start, end in conn.execute(
             "SELECT chrom,start,end FROM callable_regions WHERE status='callable' "
@@ -1986,15 +1930,11 @@ def _build_callable_lookup(conn):
         starts.setdefault(nc, []).append(int(start))
         ends.setdefault(nc, []).append(int(end))
     for nc, coords in starts.items():
-        # Aliases sort separately in older databases. Preserve O(n) on canonical tracks.
+        # A BED can mix '1' and 'chr1', which sort separately in SQLite.
         if any(a > b for a, b in pairwise(coords)):
             pairs = sorted(zip(coords, ends[nc]))
             starts[nc] = [p[0] for p in pairs]
             ends[nc] = [p[1] for p in pairs]
-        high = ends[nc]
-        for j in range(1, len(high)):
-            if high[j] < high[j - 1]:
-                high[j] = high[j - 1]
 
     def callable_at(nc, pos):
         s = starts.get(nc)
@@ -2014,8 +1954,15 @@ def _build_callable_lookup(conn):
 _PRS_SCORING_VERSION = 3
 
 # Genome-only coverage changes must refresh old raw scores, but do not change
-# panel scoring. v1 handles aliases/nested intervals and atomic coverage changes.
+# panel scoring. v1 handles aliases and atomic coverage changes.
 _PRS_COVERAGE_VERSION = 1
+
+# All three readers require the same projection. An incomplete table cannot
+# support reference sensitivity checks or floating-point tie comparisons.
+_PRS_PRECOMPUTED_SQL = (
+    "SELECT score_id,raw_score,variants_used,variants_mapped,palindromic,ref_frac,abs_sum "
+    "FROM prs_precomputed WHERE catalog_sig=?"
+)
 
 
 def _prs_precompute_sig(prs_path) -> str:
@@ -2050,14 +1997,11 @@ def _prs_distributions_current(conn) -> bool:
     return row is not None and row[0] == str(_PRS_SCORING_VERSION)
 
 
-def _score_models(model_rows, by_pos, wtype, callable_at=None, include_scale=False):
+def _score_models(model_rows, by_pos, wtype, callable_at=None):
     """Sum the per-variant effect dosages for one score against the genome's calls in
     `by_pos` ({(_norm_chrom(chrom), pos): [variant rows]}). Returns
-    (raw, used, mapped, palindromic, effect_eq_ref_frac), optionally followed by
-    the sum of absolute contributions for tie detection. The single source of truth for
-    PRS raw scoring —
-    shared by the polygenic_scores query path and build_prs_precomputed, so the
-    precomputed table can never drift from what a live query would compute.
+    (raw, used, mapped, palindromic, effect_eq_ref_frac, abs_sum). The precompute
+    stores the sum of absolute contributions for percentile tie detection.
 
     `callable_at(norm_chrom, pos) -> bool` (from `_build_callable_lookup`, optional)
     distinguishes genuine hom-ref from no-coverage at uncalled in-panel sites. Without
@@ -2119,8 +2063,8 @@ def _score_models(model_rows, by_pos, wtype, callable_at=None, include_scale=Fal
         contribution = w * dosage
         raw += contribution
         abs_sum += abs(contribution)
-    result = raw, used, len(model_rows), palindromic, (n_effeqref / n_panel if n_panel else 0.0)
-    return (*result, abs_sum) if include_scale else result
+    ref_frac = n_effeqref / n_panel if n_panel else 0.0
+    return raw, used, len(model_rows), palindromic, ref_frac, abs_sum
 
 
 def _polygenic_scores(topics, score_id, trait, min_coverage, population,
@@ -2191,16 +2135,10 @@ def _polygenic_scores(topics, score_id, trait, min_coverage, population,
         # extremes by the hom-ref assumption -> flag with a "homref_sensitive" caveat.
         has_callable = _has_table(gn, "callable_regions")
         estimated = has_callable and coverage_source(gn) == "estimated"
-        cols = ("score_id,raw_score,variants_used,variants_mapped,palindromic"
-                + (",ref_frac" if _has_columns(gn, "prs_precomputed", "ref_frac") else "")
-                + (",abs_sum" if _has_columns(gn, "prs_precomputed", "abs_sum") else ",0 AS abs_sum"))
         try:
-            for r in gn.execute(
-                    f"SELECT {cols} FROM prs_precomputed WHERE catalog_sig=?", (sig,)):
-                pre[r["score_id"]] = r
+            pre = {r["score_id"]: r for r in gn.execute(_PRS_PRECOMPUTED_SQL, (sig,))}
         except sqlite3.OperationalError:
-            pass  # no prs_precomputed table yet -> every score is an all-miss below
-    has_ref_frac = "ref_frac" in cols
+            pass  # missing or incomplete table -> request a fresh precompute below
     if not any(sid in pre for sid in sids):
         # Stale/missing after a deploy or prs.db swap: start the background refresh
         # (no-op if one is already running) so the next query in ~30 min succeeds.
@@ -2253,13 +2191,13 @@ def _polygenic_scores(topics, score_id, trait, min_coverage, population,
         # generate a spurious extreme when the reference is the effect allele.
         if estimated:
             caveats.append("estimated_coverage")
-        if ((not has_callable or estimated) and has_ref_frac and pct is not None
-                and (pct >= 99 or pct <= 1) and (p["ref_frac"] or 0) >= _PRS_HOMREF_FRAC):
+        if ((not has_callable or estimated) and pct is not None
+                and (pct >= 99 or pct <= 1) and p["ref_frac"] >= _PRS_HOMREF_FRAC):
             caveats.append("homref_sensitive")
         # Reference-allele-dominated + extreme: uncertain regardless of coverage track
         # (platform vs low-coverage-panel calling differences), see _PRS_PLATFORM_REF_FRAC.
-        if (has_ref_frac and pct is not None and (pct >= 99 or pct <= 1)
-                and (p["ref_frac"] or 0) >= _PRS_PLATFORM_REF_FRAC):
+        if (pct is not None and (pct >= 99 or pct <= 1)
+                and p["ref_frac"] >= _PRS_PLATFORM_REF_FRAC):
             caveats.append("platform_sensitive")
         factors.append(RiskFactor(
             score_id=sid, trait_reported=s["trait_reported"], trait_efo=s["trait_efo"],
@@ -2391,11 +2329,11 @@ def _has_precomputed_prs() -> bool:
         with closing(config.connect_ro("prs")):
             pass
         with closing(config.connect_ro("genome")) as gn:
-            if not _has_table(gn, "prs_precomputed"):
+            sig = _prs_precompute_sig(config.prs_db_path())
+            try:
+                return gn.execute(_PRS_PRECOMPUTED_SQL + " LIMIT 1", (sig,)).fetchone() is not None
+            except sqlite3.OperationalError:
                 return False
-            return gn.execute(
-                "SELECT 1 FROM prs_precomputed WHERE catalog_sig=? LIMIT 1",
-                (_prs_precompute_sig(config.prs_db_path()),)).fetchone() is not None
     return bool(_hint("prs_precomputed", check))
 
 
@@ -2405,9 +2343,7 @@ def _pmids_in_corpus(pmids) -> set:
     def check():
         want = sorted({str(p) for p in pmids})
         found = set()
-        with closing(config.connect_ro("pubmed")) as pm:
-            if not _has_table(pm, "articles"):
-                return found
+        with _pubmed() as pm:
             for i in range(0, len(want), 900):
                 ch = want[i:i + 900]
                 ph = ",".join("?" * len(ch))
@@ -2795,8 +2731,6 @@ def _variant_stats(gn) -> dict:
     """Every variant statistic from one grouped scan (plus four indexed PAR range
     queries); the single implementation shared by build_genome_summary.py and the live
     fallback. JSON-safe dict (the stored form, spec 1.3)."""
-    has_dp = _has_columns(gn, "variants", "dp")
-    has_gq = _has_columns(gn, "variants", "gq")
     snv = f"ref IN {_BASES} AND alt IN {_BASES}"
     sql = ("SELECT chrom, COUNT(*) n, "
            f"SUM({snv}) snv, "
@@ -2804,15 +2738,12 @@ def _variant_stats(gn) -> dict:
            f"SUM(gt IN {_HET}) het, SUM(gt IN ('1/1','1|1')) homalt, "
            f"SUM(gt IN ('0/0','0|0')) homref, SUM({_HAP}) hap, "
            "SUM(rsid IS NULL OR rsid IN ('','.')) norsid"
-           + (", SUM(dp) dp_sum, COUNT(dp) dp_n" if has_dp else "")
-           + (", SUM(gq) gq_sum, COUNT(gq) gq_n" if has_gq else "")
-           + " FROM variants GROUP BY chrom")
+           ", SUM(dp) dp_sum, COUNT(dp) dp_n, SUM(gq) gq_sum, COUNT(gq) gq_n"
+           " FROM variants GROUP BY chrom")
     chroms = []
     for r in gn.execute(sql):
         d = {k: (r[k] or 0) for k in r.keys() if k != "chrom"}
         d["chrom"] = r["chrom"]
-        for k in ("dp_sum", "dp_n", "gq_sum", "gq_n"):
-            d.setdefault(k, 0)
         d["par"] = None
         key = _norm_chrom(r["chrom"]).upper()
         if key in _PAR_GRCH37:
@@ -2834,13 +2765,13 @@ def _variant_stats(gn) -> dict:
     except sqlite3.Error:
         freq, freq_built_at = None, None
     return {"stats_version": STATS_VERSION, "row_count": sum(c["n"] for c in chroms),
-            "chroms": chroms, "has_dp": has_dp, "has_gq": has_gq,
+            "chroms": chroms,
             "frequency": freq, "freq_built_at": freq_built_at}
 
 
 def _fold_stats(stats):
     """Pure fold of the stats dict into (VariantCounts, sex-check inputs,
-    CallQualityStats, notes); shared by the stored and live paths."""
+    CallQualityStats); shared by the stored and live paths."""
     t = {k: 0 for k in ("n", "snv", "ti", "het", "homalt", "homref", "hap", "norsid",
                         "dp_sum", "dp_n", "gq_sum", "gq_n")}
     cls = {"A": 0, "X": 0, "Y": 0, "M": 0, "O": 0}
@@ -2874,16 +2805,11 @@ def _fold_stats(stats):
         ti_tv=round(t["ti"] / tv, 3) if tv else None,
         autosomes=cls["A"], chr_x=cls["X"], chr_y=cls["Y"], chr_m=cls["M"],
         other_contigs=cls["O"], no_rsid=t["norsid"], no_rsid_note=_NO_RSID_NOTE)
-    notes = []
-    if not stats.get("has_dp"):
-        notes.append("the genome has no dp column; mean read depth is not available")
-    if not stats.get("has_gq"):
-        notes.append("the genome has no gq column; mean genotype quality is not available")
     quality = CallQualityStats(
         mean_dp=round(t["dp_sum"] / t["dp_n"], 1) if t["dp_n"] else None,
         mean_gq=round(t["gq_sum"] / t["gq_n"], 1) if t["gq_n"] else None,
         rows_with_dp=t["dp_n"], rows_with_gq=t["gq_n"])
-    return counts, sx, quality, notes
+    return counts, sx, quality
 
 
 def _sex_kind(recorded):
@@ -2957,13 +2883,19 @@ _LIVE_NOTE = ("variant statistics were computed live because they are not precom
 
 
 def _meta_values(gn) -> dict:
-    """The `meta` keys the summary uses ({} when the table is absent)."""
-    if not _has_table(gn, "meta"):
-        return {}
+    """The upload metadata used by the summary."""
     keys = ("subject_name", "subject_sex", "subject_age", "genome_summary_stats",
             "total_variants", "variants_with_rsid")
     return {r["key"]: r["value"] for r in gn.execute(
         f"SELECT key,value FROM meta WHERE key IN ({','.join('?' * len(keys))})", keys)}
+
+
+def _upload_count(gn) -> int | None:
+    """Only the decimal count written by the uploader supports cache or WGS decisions."""
+    row = gn.execute("SELECT value FROM meta WHERE key='total_variants'").fetchone()
+    if row is None or not re.fullmatch(r"[0-9]+", str(row[0])):
+        return None
+    return _int_or_none(row[0])
 
 
 def _row_count_matches(gn, stored) -> bool:
@@ -2986,13 +2918,8 @@ def _row_count_matches(gn, stored) -> bool:
     a reloaded genome, a truncated table. The one case the full count caught and this does
     not is a hand-made deletion that leaves the greatest rowid in place (ids with gaps are
     otherwise counted); an in-place UPDATE of a row was invisible to the full count too."""
-    if not isinstance(stored, int) or stored < 0:
+    if type(stored) is not int or stored < 0 or _upload_count(gn) != stored:
         return False
-    if _has_table(gn, "meta"):
-        r = gn.execute("SELECT value FROM meta WHERE key='total_variants'").fetchone()
-        if r is not None and re.fullmatch(r"[0-9]+", str(r[0]).strip()):
-            if int(str(r[0]).strip()) != stored:
-                return False
     m = gn.execute("SELECT max(rowid) FROM variants").fetchone()[0]
     if m == stored:                 # the dense table every upload produces
         return True
@@ -3017,11 +2944,9 @@ def _stored_stats(gn, raw):
         return None
     if not _row_count_matches(gn, st.get("row_count")):
         return None
-    current = None            # frequencies built (or rebuilt) after the stats were stored
-    if _has_table(gn, "meta"):
-        r = gn.execute("SELECT value FROM meta WHERE key='variant_freq_built_at'"
-                       ).fetchone()
-        current = r[0] if r else None
+    # Frequencies built (or rebuilt) after the stats were stored invalidate the cache.
+    r = gn.execute("SELECT value FROM meta WHERE key='variant_freq_built_at'").fetchone()
+    current = r[0] if r else None
     if st.get("freq_built_at") != current:
         return None
     return st if isinstance(st.get("chroms"), list) else None
@@ -3095,9 +3020,8 @@ def _annotation(notes) -> AnnotationSummary:
     except GenoscopeError:
         notes.append("polygenic scores are not precomputed for this genome")
     try:
-        with closing(config.connect_ro("pubmed")) as pm:
-            if _has_table(pm, "articles"):
-                arts = pm.execute("SELECT count(*) FROM articles").fetchone()[0]
+        with _pubmed() as pm:
+            arts = pm.execute("SELECT count(*) FROM articles").fetchone()[0]
     except GenoscopeError:
         pass
     if arts is None:
@@ -3180,8 +3104,7 @@ def _genome_summary() -> GenomeSummaryOut:
             fstate = frequencies.freq_state(gn)
         except sqlite3.Error:
             fstate = None
-    counts, sx, quality, fold_notes = _fold_stats(stats)
-    notes += fold_notes
+    counts, sx, quality = _fold_stats(stats)
     mt, mr = _int_or_none(meta.get("total_variants")), _int_or_none(
         meta.get("variants_with_rsid"))
     if mt is not None and mr is not None and (
@@ -3728,13 +3651,9 @@ def _discover_rarity(pairs, pop):
 
 
 def _pubmed_tier_map(pmids):
-    """pmid -> (tier, retracted) for the PMIDs found in the corpus (NULL tier -> 1, NULL
-    retracted -> False); None when tier data is unavailable (file absent, or the
-    evidence_tier / retracted columns not built)."""
+    """pmid -> (tier, retracted) for local articles, or None without a corpus."""
     try:
-        with closing(config.connect_ro("pubmed")) as pm:
-            if not _has_columns(pm, "articles", "evidence_tier", "retracted"):
-                return None
+        with _pubmed() as pm:
             out = {}
             allp = sorted(pmids)
             for i in range(0, len(allp), 900):
@@ -3762,8 +3681,7 @@ def _evidence_for(cited, tiers) -> Evidence:
 
 def _discover_evidence(rsids, genoset_findings):
     """-> (ev_by_rsid, ev_by_genoset_id, notes). Degrades (grade None, min_evidence not
-    applied, a note) when the citation tables or the pubmed tier data are unavailable —
-    detected by table/column checks, never by an empty result."""
+    applied, a note) when the citation tables or corpus are absent."""
     if not rsids and not genoset_findings:
         return {}, {}, []
     with closing(config.connect_ro("snpedia")) as sn:
@@ -3783,7 +3701,7 @@ def _discover_evidence(rsids, genoset_findings):
                  "not built)")
         notes.append(basis + "; evidence grades are null and min_evidence was not applied")
     elif tiers is None:
-        basis = "evidence tiers unavailable (pubmed.sqlite / evidence_tier not built)"
+        basis = "evidence tiers unavailable (no PubMed corpus)"
         notes.append(basis + "; evidence grades are null and min_evidence was not applied")
     if not cite_ok or tiers is None:
         deg = Evidence(grade=None, basis=basis, pmids=[])
@@ -4012,10 +3930,7 @@ def _discover_genotype_lenses(lens, min_evidence, pop, has_pf, limit, offset):
         if lens == "surprising" and not (
                 rarity and 0 < rarity.genotype_freq < _DISCOVER_RARE_FREQ):
             continue
-        keys = row.keys()
-        dp = row["dp"] if "dp" in keys else None
-        gq = row["gq"] if "gq" in keys else None
-        filt = row["filter"] if "filter" in keys else None
+        dp, gq, filt = row["dp"], row["gq"], row["filter"]
         low = _low_confidence(dp, gq, filt)
         caveats = ([rcav] if rcav else []) + (["low_confidence_call"] if low else [])
         cands.append(_Cand(
@@ -4908,20 +4823,9 @@ def _read_panel() -> _Panel:
 
 
 def _looks_like_wgs(conn) -> bool:
-    """Whole-genome-like upload: >= _WGS_MIN_VARIANTS rows (meta.total_variants when it
-    holds a valid non-negative integer, else a count bounded at that threshold) AND every
-    autosome has a row. The count stops at the threshold because the question is only
-    whether the row count reaches it, and counting all 85 million rows of a real genome to
-    answer it is a full table scan (D28)."""
-    total = None
-    if _has_table(conn, "meta"):
-        r = conn.execute("SELECT value FROM meta WHERE key='total_variants'").fetchone()
-        if r is not None and re.fullmatch(r"[0-9]+", str(r[0]).strip()):
-            total = int(str(r[0]).strip())
-    if total is None:
-        total = conn.execute("SELECT count(*) FROM (SELECT 1 FROM variants LIMIT ?)",
-                             (_WGS_MIN_VARIANTS,)).fetchone()[0]
-    if total < _WGS_MIN_VARIANTS:
+    """Require the uploader's row count and at least one row on every autosome."""
+    total = _upload_count(conn)
+    if total is None or total < _WGS_MIN_VARIANTS:
         return False
     return all(conn.execute("SELECT 1 FROM variants WHERE chrom IN (?, ?) LIMIT 1",
                             (str(c), f"chr{c}")).fetchone() is not None
@@ -4953,11 +4857,10 @@ def _classify_site_row(row, snp) -> str:
 
 def _site_rows(gn, snp):
     c = snp["chrom"]
-    dpgq = _has_columns(gn, "variants", "dp", "gq")
-    order = "gq IS NULL, gq, dp IS NULL, dp, rowid" if dpgq else "rowid"
     return gn.execute(
-        "SELECT rsid, chrom, pos, ref, alt, gt, filter" + (", dp, gq" if dpgq else "")
-        + " FROM variants WHERE chrom IN (?, ?) AND pos = ? ORDER BY " + order,
+        "SELECT rsid, chrom, pos, ref, alt, gt, filter, dp, gq "
+        "FROM variants WHERE chrom IN (?, ?) AND pos = ? "
+        "ORDER BY gq IS NULL, gq, dp IS NULL, dp, rowid",
         (c, f"chr{c}", snp["pos"])).fetchall()
 
 
@@ -5102,11 +5005,10 @@ def _model_site_rows(gn, site):
     """Rows whose span overlaps the site's span, weakest evidence first."""
     c, W = site["chrom"], _MODEL_OVERLAP_WINDOW
     end = site["pos"] + len(site["ref"]) - 1
-    dpgq = _has_columns(gn, "variants", "dp", "gq")
-    order = "gq IS NULL, gq, dp IS NULL, dp, rowid" if dpgq else "rowid"
     rows = gn.execute(
-        "SELECT rsid, chrom, pos, ref, alt, gt, filter" + (", dp, gq" if dpgq else "")
-        + " FROM variants WHERE chrom IN (?, ?) AND pos BETWEEN ? AND ? ORDER BY " + order,
+        "SELECT rsid, chrom, pos, ref, alt, gt, filter, dp, gq "
+        "FROM variants WHERE chrom IN (?, ?) AND pos BETWEEN ? AND ? "
+        "ORDER BY gq IS NULL, gq, dp IS NULL, dp, rowid",
         (c, f"chr{c}", site["pos"] - W, end)).fetchall()
     return [r for r in rows if r["pos"] + max(len(r["ref"] or ""), 1) - 1 >= site["pos"]]
 
@@ -5220,17 +5122,14 @@ def _fun_pop_freq(pop, rsids):
 def _fun_corpus(pmids):
     """-> (in_corpus set, retracted set, available). Plain `articles` lookup by pmid."""
     try:
-        with closing(config.connect_ro("pubmed")) as pm:
-            if not _has_table(pm, "articles"):
-                return set(), set(), False
-            has_ret = _has_columns(pm, "articles", "retracted")
+        with _pubmed() as pm:
             ph = ",".join("?" * len(pmids))
-            rows = pm.execute(f"SELECT pmid{', retracted' if has_ret else ''} FROM "
-                              f"articles WHERE pmid IN ({ph})", sorted(pmids)).fetchall()
+            rows = pm.execute(f"SELECT pmid,retracted FROM articles WHERE pmid IN ({ph})",
+                              sorted(pmids)).fetchall()
     except NotFound:
         return set(), set(), False
     found = {str(r["pmid"]) for r in rows}
-    return found, ({str(r["pmid"]) for r in rows if r["retracted"]} if has_ret else set()), True
+    return found, {str(r["pmid"]) for r in rows if r["retracted"]}, True
 
 
 def _model_insight(model, ev, pop, in_corpus, retracted):
@@ -5244,9 +5143,7 @@ def _model_insight(model, ev, pop, in_corpus, retracted):
     if det:
         cqs = []
         for r in ev.call_rows:
-            keys = r.keys()
-            dp = r["dp"] if "dp" in keys else None
-            gq = r["gq"] if "gq" in keys else None
+            dp, gq = r["dp"], r["gq"]
             cqs.append(CallQuality(dp=dp, gq=gq, filter=r["filter"],
                                    low_confidence=_low_confidence(dp, gq, r["filter"])))
         if cqs:     # weakest: a low-confidence row first, then the lowest gq (no gq = weakest)
@@ -5396,9 +5293,7 @@ def _discover_fun(pop, gate_pop, min_evidence, limit, offset, only_ids=None,
         call = None
         if g.call_row is not None:
             r = g.call_row
-            keys = r.keys()
-            dp = r["dp"] if "dp" in keys else None
-            gq = r["gq"] if "gq" in keys else None
+            dp, gq = r["dp"], r["gq"]
             call = CallQuality(dp=dp, gq=gq, filter=r["filter"],
                                low_confidence=_low_confidence(dp, gq, r["filter"]))
             if call.low_confidence:

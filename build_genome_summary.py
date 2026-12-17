@@ -21,6 +21,7 @@ from contextlib import closing
 from pathlib import Path
 
 from mcp_server import config
+from mcp_server.errors import GenoscopeError
 from mcp_server.tools import _has_table, _variant_stats
 
 KEY = "genome_summary_stats"
@@ -45,15 +46,15 @@ def main(argv=None) -> int:
             if not _has_table(gn, "variants"):
                 print(f"no variants table in {path!r} — nothing to summarise")
                 return 2
+            config.require_genome_schema(gn)
             stats = _variant_stats(gn)
         with closing(sqlite3.connect(uri + "?mode=rw", uri=True)) as out, out:
             out.execute("BEGIN IMMEDIATE")
             if not os.path.samestat(original, os.stat(path)):
                 raise OSError("the genome changed during the summary build")
-            out.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
             out.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
                         (KEY, json.dumps(stats)))
-    except (OSError, sqlite3.Error) as e:
+    except (OSError, sqlite3.Error, GenoscopeError) as e:
         print(f"could not store genome summary: {e}", file=sys.stderr)
         return 1
     print(f"wrote {KEY} ({stats['row_count']:,} rows, {len(stats['chroms'])} contigs) "

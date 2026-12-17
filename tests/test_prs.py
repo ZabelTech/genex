@@ -30,6 +30,8 @@ import build_prs_precomputed
 from mcp_server.resources import prs_topics_resource
 from mcp_server.schemas import ErrorOut, PrsOut
 from mcp_server.tools import polygenic_scores
+from tests import stamp_coverage
+from webapp import DDL
 
 
 def run(coro):
@@ -44,12 +46,8 @@ def _precompute(genome, prs):
 
 def _build_genome(path):
     c = sqlite3.connect(path)
-    c.executescript("""
-        CREATE TABLE variants (id INTEGER PRIMARY KEY, chrom TEXT, pos INTEGER,
-            rsid TEXT, ref TEXT, alt TEXT, qual REAL, filter TEXT, gt TEXT,
-            dp INTEGER, gq INTEGER, info TEXT);
-        CREATE INDEX idx_pos ON variants(chrom,pos);
-    """)
+    c.executescript(DDL)
+    c.execute("INSERT INTO meta VALUES ('total_variants', '4')")
     c.executemany("INSERT INTO variants(chrom,pos,rsid,ref,alt,filter,gt) "
                   "VALUES (?,?,?,?,?,?,?)", [
         ("1", 100, "rs1", "A", "G", "PASS", "1/1"),   # G/G
@@ -544,19 +542,20 @@ class PrsBuildTests(unittest.TestCase):
                   "weight": 1.0, "effect_allele_freq": 0.05, "ref_allele": "A"}]
         by_pos = {}  # genome has no call at 1:777
 
-        raw, used, _, _, _ = _score_models(model, by_pos, "beta",None)   # no track
+        raw, used, *_ = _score_models(model, by_pos, "beta",None)   # no track
         self.assertAlmostEqual(raw, 2.0); self.assertEqual(used, 1)    # hom-ref, observed
 
         g = sqlite3.connect(":memory:"); g.row_factory = sqlite3.Row
         g.executescript("CREATE TABLE callable_regions(chrom TEXT,start INTEGER,end "
                         "INTEGER,status TEXT,mean_dp REAL,PRIMARY KEY(chrom,start));")
         g.execute("INSERT INTO callable_regions VALUES('1',700,800,'no_coverage',0.0)")
-        raw, used, _, _, _ = _score_models(model, by_pos, "beta",_build_callable_lookup(g))
+        stamp_coverage(g)
+        raw, used, *_ = _score_models(model, by_pos, "beta",_build_callable_lookup(g))
         self.assertAlmostEqual(raw, 0.1)   # no-coverage -> mean-imputed, not hom-ref
         self.assertEqual(used, 0)          # not counted as observed
 
         g.execute("UPDATE callable_regions SET status='callable', mean_dp=40")
-        raw, used, _, _, _ = _score_models(model, by_pos, "beta",_build_callable_lookup(g))
+        raw, used, *_ = _score_models(model, by_pos, "beta",_build_callable_lookup(g))
         self.assertAlmostEqual(raw, 2.0); self.assertEqual(used, 1)    # callable -> hom-ref
 
     def test_homref_sensitive_caveat_on_coverageless_genome(self):
@@ -626,6 +625,7 @@ class PrsBuildTests(unittest.TestCase):
             g.executescript("CREATE TABLE callable_regions(chrom TEXT,start INTEGER,end "
                             "INTEGER,status TEXT,mean_dp REAL,PRIMARY KEY(chrom,start));"
                             "INSERT INTO callable_regions VALUES('1',400,700,'callable',30);")
+            stamp_coverage(g)
             g.commit(); g.close()
             _precompute(genome, prs)
             prev_g, prev_p = os.environ.get("GENOME_DB"), os.environ.get("PRS_DB")
@@ -847,7 +847,7 @@ class PrsAlleleMatchingTests(unittest.TestCase):
         # Factor V: effect T == ref T; genome REF T ALT C GT 1/1 (C/C). Now matched -> 0.
         fv = [_model(169519049, "T", "C/A", "T", freq=None)]
         by_pos = {("1", 169519049): [_rec("T", "C", "1/1")]}
-        raw, used, _, _, _ = _score_models(fv, by_pos, "beta")
+        raw, used, *_ = _score_models(fv, by_pos, "beta")
         self.assertEqual((raw, used), (0.0, 1))        # was 2.0 (hom-ref T/T)
         # A call the model can't interpret (G/G at an effect-T/other-C site) must NOT
         # fall back to hom-ref (dosage 2 here): the genome called something -> impute.
@@ -855,19 +855,19 @@ class PrsAlleleMatchingTests(unittest.TestCase):
         for rec in (_rec("T", "G", "0/1"),       # T/G: neither strand of T/C
                     _rec("T", "G", "./."),       # no-call record
                     _rec("TA", "T", "0/1")):     # indel record at the SNP position
-            raw, used, _, _, _ = _score_models(m, {("1", 500): [rec]}, "beta")
+            raw, used, *_ = _score_models(m, {("1", 500): [rec]}, "beta")
             self.assertAlmostEqual(raw, 0.6, msg=rec)   # 2*0.3, not hom-ref 2.0
             self.assertEqual(used, 0, msg=rec)
         # ...while a site the genome has NO record for is still the omitted hom-ref.
-        raw, used, _, _, _ = _score_models(m, {}, "beta")
+        raw, used, *_ = _score_models(m, {}, "beta")
         self.assertEqual((raw, used), (2.0, 1))
         # PGS000348-like: other == effect == ref A, genome C/C -> 0, not hom-ref 2.
-        raw, used, _, _, _ = _score_models([_model(128485038, "A", "A", "A")],
+        raw, used, *_ = _score_models([_model(128485038, "A", "A", "A")],
                                            {("1", 128485038): [_rec("A", "C", "1/1")]},
                                            "beta")
         self.assertEqual((raw, used), (0.0, 1))
         # PGS000164-like: insertion model at a genome SNV call C>G 1/1 -> imputed, not 2.
-        raw, used, _, _, _ = _score_models([_model(236104542, "G", "GC", "C")],
+        raw, used, *_ = _score_models([_model(236104542, "G", "GC", "C")],
                                            {("1", 236104542): [_rec("C", "G", "1/1")]},
                                            "beta")
         self.assertAlmostEqual(raw, 0.6); self.assertEqual(used, 0)
@@ -1127,6 +1127,30 @@ class PrsAutoRefreshTests(unittest.TestCase):
                                                  "--if-stale"])
             self.assertEqual(rc, 0)
             redo.assert_not_called()
+
+    def test_incomplete_precompute_is_unavailable_even_with_a_matching_signature(self):
+        """Without ref_frac a caveat could vanish. Without abs_sum a tie could change
+        rank. A matching catalog signature alone cannot make either result usable."""
+        from mcp_server import prs_refresh, tools
+
+        for column in ("ref_frac", "abs_sum"):
+            with self.subTest(column=column), tempfile.TemporaryDirectory() as tmp:
+                genome, prs = self._dbs(tmp)
+                _precompute(genome, prs)
+                with mock.patch.dict(os.environ, {"GENOME_DB": genome, "PRS_DB": prs}):
+                    with closing(sqlite3.connect(genome)) as db:
+                        db.execute(f"ALTER TABLE prs_precomputed DROP COLUMN {column}")
+                    self.assertFalse(prs_refresh.precompute_fresh(genome, prs))
+                    self.assertFalse(tools._has_precomputed_prs())
+                    with mock.patch.object(prs_refresh, "refresh_prs_precompute",
+                                           return_value=True) as refresh:
+                        error = run(polygenic_scores(score_id="PGS_BETA", min_coverage=0.0))
+                    self.assertIsInstance(error, ErrorOut)
+                    refresh.assert_called_once()
+                    self.assertEqual(build_prs_precomputed.main(
+                        ["--genome", genome, "--prs", prs, "--if-stale"]), 0)
+                    self.assertTrue(prs_refresh.precompute_fresh(genome, prs))
+                    self.assertTrue(tools._has_precomputed_prs())
 
     def test_keep_awake_pings_only_while_work_runs(self):
         from mcp_server import prs_refresh

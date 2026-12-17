@@ -104,25 +104,22 @@ def make_gencc(path, rows, columns=("gene_symbol", "disease_curie", "disease_tit
             fh.write("\t".join(str(r.get(c, "x")) for c in columns) + "\n")
 
 
-def make_genome(path, rows, dpgq=True, meta=None):
-    """rows: (chrom, pos, rsid, ref, alt, gt[, dp, gq]); same schema and (chrom, pos)
+def make_genome(path, rows, meta=None):
+    """rows: (chrom, pos, rsid, ref, alt, gt[, dp, gq[, filter]]); same schema and (chrom, pos)
     index as a real result.sqlite."""
     c = sqlite3.connect(path)
-    extra = ", dp INTEGER, gq INTEGER" if dpgq else ""
-    c.executescript(f"""
+    c.executescript("""
         CREATE TABLE variants (id INTEGER PRIMARY KEY, chrom TEXT, pos INTEGER,
-            rsid TEXT, ref TEXT, alt TEXT, qual REAL, filter TEXT, gt TEXT{extra}, info TEXT);
+            rsid TEXT, ref TEXT, alt TEXT, qual REAL, filter TEXT, gt TEXT,
+            dp INTEGER, gq INTEGER, info TEXT);
         CREATE INDEX idx_variants_pos ON variants(chrom,pos);""")
     for r in rows:
         chrom, pos, rsid, ref, alt, gt = r[:6]
         dp, gq = (r[6], r[7]) if len(r) > 6 else (30, 50)
-        if dpgq:
-            c.execute("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt,dp,gq,info)"
-                      " VALUES (?,?,?,?,?,60,'PASS',?,?,?,'.')",
-                      (chrom, pos, rsid, ref, alt, gt, dp, gq))
-        else:
-            c.execute("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt,info) "
-                      "VALUES (?,?,?,?,?,60,'PASS',?,'.')", (chrom, pos, rsid, ref, alt, gt))
+        filt = r[8] if len(r) > 8 else "PASS"
+        c.execute("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt,dp,gq,info)"
+                  " VALUES (?,?,?,?,?,60,?,?,?,?,'.')",
+                  (chrom, pos, rsid, ref, alt, filt, gt, dp, gq))
     c.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
     if meta:
         c.executemany("INSERT INTO meta VALUES (?,?)", list(meta.items()))
@@ -143,10 +140,10 @@ def sex_stats(kind, row_count):
               dict(zero, chrom="chrY", n=y, het=0, homalt=y,
                    par={"n": 0, "het": 0, "homalt": 0, "hap": 0})]
     return json.dumps({"stats_version": STATS_VERSION, "row_count": row_count,
-                       "chroms": chroms, "has_dp": True, "has_gq": True})
+                       "chroms": chroms})
 
 
-def build_world(tmp, genome_rows, records, gencc_rows, meta=None, dpgq=True,
+def build_world(tmp, genome_rows, records, gencc_rows, meta=None,
                 sex=None, name="w"):
     d = os.path.join(tmp, name)
     os.makedirs(d, exist_ok=True)
@@ -155,9 +152,10 @@ def build_world(tmp, genome_rows, records, gencc_rows, meta=None, dpgq=True,
     make_vcf(vcf, records)
     make_gencc(tsv, gencc_rows)
     meta = dict(meta or {})
+    meta.setdefault("total_variants", str(len(genome_rows)))
     if sex:
         meta["genome_summary_stats"] = sex_stats(sex, len(genome_rows))
-    make_genome(genome, genome_rows, dpgq=dpgq, meta=meta)
+    make_genome(genome, genome_rows, meta=meta)
     build_clinvar.build_catalog(vcf, tsv, cat, log=lambda *a: None, built_at=PINNED)
     return {"genome": genome, "clinvar": cat, "vcf": vcf, "gencc": tsv}
 
@@ -1600,7 +1598,7 @@ class CatalogErrorTests(_World):
             with closing(config.connect_ro("genome")) as gn:
                 gn.execute("ATTACH DATABASE ? AS c", (f"file:{self.W['clinvar']}?mode=ro",))
                 plan = [r[3] for r in gn.execute("EXPLAIN QUERY PLAN " +
-                                                 clinical._join_sql(gn))]
+                                                 clinical._JOIN_SQL)]
                 self.assertTrue(any("SEARCH gv USING INDEX idx_variants_pos" in p
                                     for p in plan), plan)
                 self.assertFalse(any(p.startswith("SCAN gv") for p in plan), plan)
@@ -1857,11 +1855,11 @@ class SmallWorldTests(_World):
                           opened.held_back.below_min_stars), (0, 1))
         self.assertEqual(one(call(w, min_stars=1), "BRCA2").stars, 1)
 
-    def test_no_dp_gq_columns(self):
-        """Why: older genomes lack dp/gq; unknown quality is not low quality."""
-        w = self.world([("chr1", 1000, None, "G", "A", "0/1")],
+    def test_unknown_dp_gq(self):
+        """A VCF without DP or GQ yields NULL measurements, not low quality."""
+        w = self.world([("chr1", 1000, None, "G", "A", "0/1", None, None)],
                        [rec(1, 1000, 1, "G", "A", gene="RECA:1", **_dz("0000101"))],
-                       [_ar("RECA", "MONDO:0000101")], "nodp", dpgq=False)
+                       [_ar("RECA", "MONDO:0000101")], "nodp")
         f = one(call(w), "RECA")
         self.assertFalse(f.call.low_confidence)
         self.assertEqual((f.call.dp, f.call.gq), (None, None))

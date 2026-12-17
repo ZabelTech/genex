@@ -212,7 +212,7 @@ Rows exist only for variants seen in the reference set (D3), including records w
 for which no usable record survived. Only a genuinely absent, comparable allele
 on a covered contig is reported as `not_seen`.
 
-2.7 Meta keys written to the genome's `meta` table (created if missing), all TEXT:
+2.7 Meta keys written to the current genome's required `meta` table, all TEXT:
 - `variant_freq_source`: from the sites header `##genoscope_freq_source`; if the header
   line is absent, the stored value is exactly `1000 Genomes phase 3` and the build prints a
   warning to stderr.
@@ -308,7 +308,7 @@ class FreqState:
     contigs: frozenset[str]   # covered contigs, normalised with _chrom_key (4.2)
     source: str               # meta variant_freq_source
     samples: int              # meta variant_freq_samples
-    built_at: str | None      # meta variant_freq_built_at
+    built_at: str             # meta variant_freq_built_at
     has_rejected: bool = False
 
 def band(af: float | None) -> str            # missing or invalid rate -> "no_reference"
@@ -340,7 +340,7 @@ alleles yield `no_reference`. A genuinely absent allele on a covered contig yiel
 | `not_seen` | the genome carries it, contig is covered, no row | `source`, `note` |
 | `no_reference` | the contig lacks coverage, the allele cannot be compared or the matched record is unusable | `source`, `note` |
 | `not_in_genome` | the genome has no row for this (chrom, pos, ref, alt): the person does not carry it (or it was not called), so no frequency is stored. Says nothing about how common the variant is | `note` ("this genome has no call for this variant; frequencies are stored only for variants the genome carries") |
-| `not_built` | no `variant_freq` table, or no/corrupt `variant_freq_contigs` meta | `note` |
+| `not_built` | no `variant_freq` table, or missing or invalid contigs, source, sample count or build stamp | `note` |
 
 Key set of the returned dict (fixed, since other streams import it): every status returns
 all eight keys `status, af, ac, an, band, populations, source, note`, with `None` for keys
@@ -458,8 +458,7 @@ and the 5.1 note is added; the tool never fails.
 (including null versus present), so a genome that gets `variant_freq` after its stats
 were stored (the D8 backfill, or build order) is recomputed live and gets the new section,
 with the existing "computed live" note. `_stored_stats` reads that key itself with
-`SELECT value FROM meta WHERE key='variant_freq_built_at'` (guarded by the meta table
-existing); `_meta_values` and its fixed key list are not edited. Consequence, accepted and
+`SELECT value FROM meta WHERE key='variant_freq_built_at'`. The function `_meta_values` and its fixed key list are not edited. Consequence, accepted and
 documented in 9(b): rerunning `build_allele_freq.py` alone changes `built_at`, so
 `genome_summary` falls to the slow live path until `build_genome_summary.py` is rerun.
 

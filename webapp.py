@@ -36,6 +36,7 @@ from starlette.requests import Request
 
 import ncbi_eutils as ncbi
 from mcp_server import config
+from mcp_server.errors import GenoscopeError
 
 # ─── Paths / config ───────────────────────────────────────────────────────
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -167,17 +168,6 @@ def _job_dir(job_id: str) -> Path:
     return UPLOADS / job_id
 
 
-def _final_vcf(job_dir: Path) -> Path | None:
-    """The pipeline output. annotate_vcf.sh writes <base>.rsid.vcf.gz and we name
-    the input 'input.vcf[.gz]', so the name is deterministic; fall back to a glob
-    if that ever changes."""
-    exact = job_dir / "input.rsid.vcf.gz"
-    if exact.is_file():
-        return exact
-    matches = list(job_dir.glob("*.rsid.vcf.gz"))
-    return matches[0] if len(matches) == 1 else None
-
-
 def _result_db(job_dir: Path) -> Path:
     return job_dir / "result.sqlite"
 
@@ -197,11 +187,10 @@ def _coverage_track(job_dir: Path) -> Path | None:
     CallableLoci/gVCF-derived), used to build the genome's callable_regions track. A
     variant-only VCF carries no depth, so this is absent for most uploads; when present
     it lets PRS scoring tell hom-ref from no-coverage (see build_callable_regions.py)."""
-    for name in ("coverage.bed", "callable.bed", "coverage.bed.gz", "callable.bed.gz"):
+    for name in ("callable.bed", "callable.bed.gz"):
         if (job_dir / name).is_file():
             return job_dir / name
-    cands = list(job_dir.glob("*.coverage.bed")) + list(job_dir.glob("*.callable.bed"))
-    return cands[0] if cands else None
+    return None
 
 
 def _orig_stem(job_id: str) -> str:
@@ -210,27 +199,41 @@ def _orig_stem(job_id: str) -> str:
     return re.sub(r"\.vcf(\.gz)?$", "", name, flags=re.IGNORECASE) or "result"
 
 
-def _publication_time(job_dir: Path) -> int | None:
+def _publication(job_dir: Path, *, validate_schema=False):
     try:
-        return config.upload_published_ns(_result_db(job_dir))
+        return config.upload_publication(_result_db(job_dir), validate_schema=validate_schema)
     except (sqlite3.Error, OSError) as exc:
         raise HTTPException(503, "Result temporarily unavailable. Please retry.") from exc
 
 
-def _is_done(job_id: str) -> bool:
-    """Whether the job has finished successfully. Mirrors the /status download
-    gate so direct GETs can't fetch a still-being-written result.sqlite/VCF."""
+def _job_status(job_id: str) -> dict:
+    """Recover on demand. Check the same result for status and every download."""
     j = _get(job_id)
     if j is not None and j.get("state") != "done":
-        return False
-    return _publication_time(_job_dir(job_id)) is not None
+        return j
+    directory = _job_dir(job_id)
+    if j is None and not directory.is_dir():
+        raise HTTPException(404, "unknown job")
+    try:
+        stamp = _publication(directory, validate_schema=True)
+    except GenoscopeError as exc:
+        message = " ".join(filter(None, (exc.message, exc.suggestion)))
+    else:
+        if isinstance(stamp, int):
+            return j or {"state": "done", "message": "(recovered from disk)"}
+        message = "Incomplete or unavailable result. Reprocess the original VCF."
+    return {**(j or {}), "state": "error", "message": message}
 
 
-# Downloadable artifacts: key -> (job-dir filename | None=special, media type,
+def _is_done(job_id: str) -> bool:
+    return _job_status(job_id).get("state") == "done"
+
+
+# Downloadable artifacts: key -> (job-dir filename, media type,
 # download-name suffix appended to the original upload stem). Order = UI order.
-_ARTIFACTS: dict[str, tuple[str | None, str, str]] = {
+_ARTIFACTS: dict[str, tuple[str, str, str]] = {
     "sqlite":   ("result.sqlite", "application/x-sqlite3", ".sqlite"),
-    "vcf":      (None,            "application/gzip", ".rsid.vcf.gz"),  # via _final_vcf
+    "vcf":      ("input.rsid.vcf.gz", "application/gzip", ".rsid.vcf.gz"),
     "pmids":    ("pmids.tsv",     "text/tab-separated-values", ".pmids.tsv"),
     "pubmed":   ("pubmed.sqlite", "application/x-sqlite3", ".pubmed.sqlite"),
     "fulltext": ("fulltext.tgz",  "application/gzip", ".fulltext.tgz"),
@@ -240,8 +243,6 @@ _ARTIFACTS: dict[str, tuple[str | None, str, str]] = {
 def _artifact_path(job_id: str, key: str) -> Path | None:
     """Existing file for a download key, or None if unknown/absent."""
     job_dir = _job_dir(job_id)
-    if key == "vcf":
-        return _final_vcf(job_dir)
     spec = _ARTIFACTS.get(key)
     if spec is None:
         return None
@@ -648,8 +649,7 @@ def _run_job_body(job_id: str, input_path: Path) -> None:
                         _enter_phase(job_id, "normalize")
                     elif "=== Stage 2" in line:
                         _enter_phase(job_id, "annotate")
-                    m = re.search(
-                        r"Variants (?:in input|after PASS\+norm):\s*(\d+)", line)
+                    m = re.search(r"Variants after PASS\+norm:\s*(\d+)", line)
                     if m:
                         _set(job_id, total_variants=int(m.group(1)))
             rc = proc.wait()
@@ -677,7 +677,7 @@ def _run_job_body(job_id: str, input_path: Path) -> None:
             raise RuntimeError(f"pipeline failed (exit {rc}); see run.log")
 
         # 4. Locate output.
-        final = _final_vcf(job_dir)
+        final = _artifact_path(job_id, "vcf")
         if final is None:
             raise RuntimeError("annotated VCF not found after pipeline")
 
@@ -770,22 +770,6 @@ def _run_job_body(job_id: str, input_path: Path) -> None:
 
 
 # ─── App ──────────────────────────────────────────────────────────────────
-def _recover_jobs_from_disk() -> None:
-    UPLOADS.mkdir(exist_ok=True)
-    # Repopulate the registry from disk so old download links survive a restart.
-    for d in UPLOADS.iterdir():
-        if not d.is_dir() or d.name in _jobs:
-            continue
-        try:
-            published = config.upload_published_ns(_result_db(d))
-        except (sqlite3.Error, OSError):
-            continue  # transient lock: allow status/download to retry on demand
-        if published is not None:
-            _set(d.name, state="done", message="(recovered from disk)")
-        elif _result_db(d).is_file() or (d / "run.log").is_file():
-            _set(d.name, state="error", message="(incomplete; recovered from disk)")
-
-
 # genoscope-mcp mounted in the same process (mcp.spec.md §15). streamable_http_app()
 # must be called before the session manager is accessed (created lazily there); the
 # manager is then run inside the webapp's lifespan so it starts/stops with the app.
@@ -799,7 +783,7 @@ _mcp_app = genoscope_mcp.streamable_http_app()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    _recover_jobs_from_disk()
+    UPLOADS.mkdir(exist_ok=True)
     # After a deploy (scoring-code change) or a prs.db swap the served genome's PRS
     # precompute is stale: rebuild it in the background (no-op when fresh / no prs.db).
     refresh_prs_precompute()
@@ -1057,14 +1041,7 @@ async def upload(file: UploadFile,
 @app.get("/status/{job_id}")
 def status(job_id: str):
     job_dir = _job_dir(job_id)
-    j = _get(job_id)
-    if j is None and not job_dir.is_dir():
-        raise HTTPException(404, "unknown job")
-    if j is None:
-        j = {"state": "done" if _is_done(job_id) else "error",
-             "message": "(recovered from disk)"}
-    elif j.get("state") == "done" and not _is_done(job_id):
-        j.update(state="error", message="Published result unavailable")
+    j = _job_status(job_id)
 
     state = j.get("state", "unknown")
     # Only offer downloads once the job is done — outputs are written
@@ -1107,10 +1084,12 @@ def current():
     for directory in UPLOADS.glob("*"):
         if not directory.is_dir():
             continue
-        stamp = _publication_time(directory)
-        if stamp is not None:
+        stamp = _publication(directory)
+        if isinstance(stamp, int):
             published.append((stamp, directory.name))
-        else:
+        elif stamp == "pending" or not _result_db(directory).exists():
+            # A job can fail before SQLite is created. A database with no
+            # valid marker, however, cannot be reattached using file times.
             started = submitted(directory, (*inputs, "run.log"))
             if started is not None:
                 unfinished.append((started, directory.name))

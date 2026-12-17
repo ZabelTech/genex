@@ -18,7 +18,7 @@ the already-built local artifacts onto the volume once (step 3).
 
 ## 0. This release, in order
 
-The insight-surface release added five catalogs and two per-genome backfills.
+The uploader builds per-genome data from the original VCF using the installed catalogs.
 Every step below has its own section later in this file with the details; this
 is the order and what it costs. Nothing here is optional unless marked: a
 missing catalog does not break the server, but the tool that needs it reports
@@ -44,7 +44,6 @@ files already, so they need no build.
 | 6 | **Automatic since 2026-12-14** — the same `catalogs` phase prepares this before `build_allele_freq.py` runs. Manually: `FREQ_ONLY=1 bash setup.sh` | the prepared 1000 Genomes sites file | 3 m 44 s measured on rz; 5 m 46 s on rz2 including the 1.4 GB download. Output 881 MB + 2.2 MB index; the raw download is deleted afterwards. **Without it `build_allele_freq.py` exits 2 and the genome silently gets no population frequencies** — that is what happened to the 2026-12-12 rz2 upload, and why this is no longer a step anyone has to remember |
 | 7 | `build_allele_freq.py --genome uploads/<id>/result.sqlite`, per genome | 4 m 38 s measured; 3 m 47 s on rz2 (4,870,614 rows, 4,072,980 with a frequency, 797,622 not in the sites file). The genome file grows 486 MB → 761 MB (504 → 779 MB on rz2) |
 | 8 | `build_genome_summary.py --genome uploads/<id>/result.sqlite`, per genome | **not optional in practice**: without it `genome_summary` takes 20.7 s on a real genome, and `lineage` pays a bounded probe instead of the stored statistics. 29 s to run on rz2. The "well under a second" this used to claim did **not** hold there: with a valid cache (`meta.genome_summary_stats`, row_count matching `variants` exactly) the tool still answers in **2.8 s warm**, so the remaining cost is in the other sections, not the variant scan |
-| 9 | `build_mesh.py` — **a backfill, not a per-genome step** | Only for a corpus built before `mesh.ui` existed: `pmid_metadata.py` populates `mesh(pmid, descriptor, major, ui)` on ingest, adds the column to older corpora and rebuilds `mesh_fts` itself, so a **fresh genome needs nothing here**. (This row used to read "per genome corpus", which is wrong and cost a needless 5-minute re-derive on rz2 — 1,741,486 rows over 126,357 of 157,706 articles, 80.1% with at least one descriptor.) Run it only when `select count(*) from mesh where ui is null` is non-zero |
 
 **Checks only real data can make.** Each of these found a defect during this
 release, which is why they are listed rather than assumed.
@@ -264,7 +263,7 @@ local runs only.
   `put` the parts (re-`put` only a failed part), then
   `cat part_* > dbsnp_GRCh37_chr.vcf.gz` on the box.
 
-### Allele frequencies (1000 Genomes): seed and backfill
+### Allele frequencies (1000 Genomes): seed and refresh
 
 `build_allele_freq.py` joins every genome against a prepared 1000 Genomes phase 3 sites
 file, `ref/1000G_phase3_sites_GRCh37_chr.vcf.gz` (+ `.tbi`, about 1 GB). Without it the
@@ -284,15 +283,15 @@ EOF
 fly machine restart <id>     # entrypoint re-chowns /data/ref
 ```
 
-(b) Backfill existing genomes (until then they report `not_built`). For each
-`uploads/<id>/result.sqlite`:
+(b) After a reference update, refresh frequencies and the cache for each
+current-format upload. Re-upload incompatible genomes first.
 
 ```sh
 python build_allele_freq.py --genome uploads/<id>/result.sqlite     # about 2 minutes
 python build_genome_summary.py --genome uploads/<id>/result.sqlite  # plus the stats scan
 ```
 
-Run the backfill of a live genome while the server is idle: the build streams the file
+Refresh a live genome while the server is idle: the build streams the file
 without holding a lock, but its final table swap takes the write lock for about 10 to 30
 seconds, and MCP tool calls on that genome in that window can fail with `database is
 locked`. It needs about 600 MB of free disk next to the genome (the staging file, removed
@@ -300,7 +299,7 @@ afterwards, plus a rollback journal about the size of the old table during the s
 about 400 MB of memory (measured 359 MB for a 403,000-row contig). Rerunning `build_allele_freq.py` without rerunning `build_genome_summary.py`
 makes `genome_summary` use its slow live path (about 12 s) until the second script runs.
 
-If a backfill is interrupted (killed, machine restart), rerun `build_allele_freq.py` for
+If a refresh is interrupted (killed, machine restart), rerun `build_allele_freq.py` for
 that genome before anything else: a kill during the swap leaves `result.sqlite-journal`,
 and until SQLite rolls it back every read-only open of that genome (every MCP tool) fails
 with "attempt to write a readonly database". The script's first step opens the genome
@@ -336,11 +335,25 @@ afterwards by calling `search_literature` and confirming it returns ranked hits.
 Note: metadata fetching is windowed to bound memory (`pmid_metadata.py`); an
 unbounded earlier version OOM-killed the 8 GB host at whole-genome scale.
 
-## Upgrading existing uploads and score catalogs
+## Deploying the current upload format
 
-A code deployment cannot recover filtered records from a PASS-only database
-or identify incorrect coordinates already imported into a score catalog.
-Keep the previous files until verification. Stage rebuilt files separately.
+**Keep the original single-sample VCF and matching coverage BED, if supplied.**
+Reprocess incompatible uploads as new jobs. Keep the previous files until the
+new result has been verified. There is no in-place upgrade of an old upload.
+
+- Automatic selection requires a positive `meta.published_ns` written by the
+  worker. Jobs without the marker are ignored. `pending` never qualifies.
+- The server expects the complete `variants` and `meta` tables produced by
+  `webapp.py`. A VCF may lack DP or GQ. The parser stores those values as NULL.
+  An explicit `GENOME_DB` selects a database directly and uses the same schema.
+- Coverage is optional. A supplied or estimated track must include its source
+  and revision in `callable_regions_meta`. A nearby BED filename cannot establish
+  how the track was made.
+- A per-upload PubMed corpus requires the current evidence and MeSH columns.
+  Recreate incompatible corpora from their source data. Stale or incomplete
+  per-genome PRS caches can be regenerated against the installed catalog.
+
+### Catalogs and verification
 
 1. For a catalog built with the old coordinate fallback, ingest the original
    GRCh37-harmonised PGS files into a fresh database with `build_prs_models.py`,
@@ -350,40 +363,16 @@ Keep the previous files until verification. Stage rebuilt files separately.
    from scoring v2 to v3, regenerate reference distributions with
    `--force --population EUR --fill-eaf` as shown below. The server withholds
    percentiles from earlier scoring versions until this step succeeds.
-2. Reprocess each affected upload from its original single-sample VCF and the
-   matching BED, if supplied. This also repeats literature harvesting using
-   `--loci-db` when the SNPedia catalog is installed. For a coverage-only
-   backfill on a staged copy, use one of the following commands with the same
-   raw input as the genome. The estimated BED alone lacks the excluded calls.
-
-   ```sh
-   python build_callable_regions.py coverage.bed --vcf raw.vcf.gz --genome result.sqlite
-   python estimate_callable_regions.py raw.vcf.gz --genome result.sqlite
-   ```
-
-3. Check `callable_regions_meta` for the expected source and inspect known
-   filtered positions when the input contains any. An estimator exit of 2
-   means there was neither usable depth nor an exclusion to write. A successful
-   replacement invalidates genome scores. Run `build_prs_precomputed.py --genome
-   result.sqlite --prs prs.db` against the rebuilt catalog, or allow the
-   automatic refresh below. Verify the active upload and score freshness.
-   Legacy jobs without the raw input cannot be fully backfilled.
-4. Rebuild SNPedia population frequencies to apply strand and missing-cell
-   corrections. For existing uploads, rebuild allele frequencies and the
-   cached summary in that order. A fresh upload performs the latter two
-   steps when the reference is installed.
-
-   ```sh
-   python build_pop_freq.py data/snpedia.db
-   python build_allele_freq.py --genome result.sqlite
-   python build_genome_summary.py --genome result.sqlite
-   ```
-
-   Use the configured reference or pass `--sites` to the allele builder.
-   An exit of 2 means the build was skipped. Check the source before
-   proceeding. Install the final catalog at its serving path before refreshing
-   genome scores because the freshness check includes file identity.
-
+2. Run `python build_pop_freq.py data/snpedia.db` to apply the strand and
+   missing-cell corrections. Install the final PRS catalog at its serving
+   path before refreshing genome scores. The freshness check includes file
+   identity.
+3. Upload the original VCF and any matching coverage BED. The pipeline
+   generates the coverage track, scores, frequencies, summary and literature
+   corpus when their inputs are available. Review failed or skipped steps.
+4. Verify the selected job, its coverage source and its score freshness.
+   Check known filtered positions if the raw input contains any. Confirm that
+   the summary's row count matches the new genome.
 5. If the same LD map was imported under different population labels such
    as `EUR` and `eur`, reload that population once from its authoritative BED.
    The reader leaves affected findings ungrouped until the ambiguity is

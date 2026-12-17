@@ -12,7 +12,7 @@ def _batches(items, size=900):
         yield chunk, ",".join("?" * len(chunk))
 
 
-def _placements(sn, gn, rsids, has_rsid):
+def _placements(sn, gn, rsids):
     """Group catalog alleles by normalized position. Without a catalog location the
     stored rsID identifies the site, but other rows there can still be split siblings.
     """
@@ -27,8 +27,6 @@ def _placements(sn, gn, rsids, has_rsid):
                 sites[chrom_key(chrom)][int(pos)][rs].update(
                     ((ref or "").upper(), a.upper()) for a in (alt or "").split(","))
                 unplaced.discard(rs)
-    if not has_rsid:
-        return sites
     for chunk, marks in _batches(unplaced):
         for rs, chrom, pos, ref, alt in gn.execute(
                 f"SELECT rsid,chrom,pos,ref,alt FROM variants WHERE rsid IN ({marks})", chunk):
@@ -92,18 +90,15 @@ def resolve_rows(sn, gn, rsids, gt_alleles, low_confidence, ambiguous=None):
     """Batch indexed lookups by chromosome and position, retaining only one
     unambiguous placement per rsID. Never choose between loci by SQLite row order.
     """
-    columns = {row[1] for row in gn.execute("PRAGMA table_info(variants)")}
-    sites = _placements(sn, gn, rsids, "rsid" in columns)
-    cols = ",".join(c if c in columns else f"NULL AS {c}" for c in
-                    ("chrom", "pos", "ref", "alt", "gt", "filter", "dp", "gq", "rsid"))
+    sites = _placements(sn, gn, rsids)
     resolved, blocked = {}, set()
     for chrom, positions in sites.items():
         names = chrom_aliases(chrom)
         ph = ",".join("?" * len(names))
         for chunk, marks in _batches(positions, 900 - len(names)):
             rows = defaultdict(list)
-            for row in gn.execute(f"SELECT {cols} FROM variants WHERE chrom IN ({ph}) "
-                                  f"AND pos IN ({marks})", [*names, *chunk]):
+            for row in gn.execute("SELECT chrom,pos,ref,alt,gt,filter,dp,gq,rsid FROM variants "
+                                  f"WHERE chrom IN ({ph}) AND pos IN ({marks})", [*names, *chunk]):
                 rows[int(row["pos"])].append(row)
             for pos, variants in rows.items():
                 for rs, records in positions[pos].items():

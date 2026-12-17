@@ -483,10 +483,11 @@ class VocabularyTests(unittest.TestCase):
         self.assertEqual((len(out.entries), out.total_matches), (50, 51))
         self.assertEqual(out.next, ["list_vocabulary(kind='mesh', offset=50)"])
 
-    def test_mesh_lists_on_a_corpus_without_ui_column(self):
-        """The deployed corpus predates build_mesh.py: its mesh table has no `ui` column.
-        The vocabulary must still list (ui null) instead of failing with a SQL error;
-        found by running the tool against the real corpus."""
+    def test_mesh_readers_reject_a_corpus_without_ui_column(self):
+        """A missing column indicates an obsolete corpus, unlike a missing value."""
+        from mcp_server import resources
+        from mcp_server.schemas import ErrorOut
+
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         paths = build_world(d)
@@ -497,8 +498,12 @@ class VocabularyTests(unittest.TestCase):
                        ("2", "Milk", 0)])
         c.commit(); c.close()
         out = self.lv(paths, kind="mesh", contains="lactose")
-        self.assertEqual([(e.name, e.ui, e.n, e.major_n) for e in out.entries],
-                         [("Lactose Intolerance", None, 2, 1)])
+        self.assertIsInstance(out, ErrorOut)
+        self.assertEqual(out.entity, "pubmed")
+        with use(paths):
+            payload = resources._mesh_vocabulary()
+        self.assertTrue(payload["error"])
+        self.assertEqual(payload["entity"], "pubmed")
 
     def test_response_cap_truncates_page_and_resumes_after_kept(self):
         """A page over the response cap sheds trailing entries with the truncation signal,
@@ -1098,8 +1103,8 @@ class FindingCallTests(unittest.TestCase):
         unknown = fs["rs107"].call
         self.assertEqual((unknown.dp, unknown.gq, unknown.low_confidence), (None, None, False))
 
-    def test_call_without_dp_gq_columns(self):
-        """A genome without dp/gq columns must not fail; unknown depth/quality is None
+    def test_call_without_dp_gq_measurements(self):
+        """A VCF without DP/GQ must still work, unknown depth/quality is None
         (unknown, not low) and only the filter decides low_confidence."""
         fs = self._findings(False)
         c = fs["rs106"].call
@@ -1125,7 +1130,7 @@ class FindingCallTests(unittest.TestCase):
                          ("LowQual", True))
         self.assertFalse(fs["rs102"].call.low_confidence)
 
-    def test_non_pass_filter_without_dp_gq_columns(self):
+    def test_non_pass_filter_without_dp_gq_measurements(self):
         """On a genome without dp/gq the filter alone still decides low_confidence."""
         fs = self._edited(False, "UPDATE variants SET filter='LowQual' WHERE rsid='rs101'")
         c = fs["rs101"].call

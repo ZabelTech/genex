@@ -87,8 +87,8 @@ unchanged. (`tests/test_webapp_auth.py`.)
 - **Single machine, always on.** Two in-memory states force this: FastMCP's
   streamable-HTTP session manager **and** the webapp's job registry (`_jobs`). Set
   `min_machines_running = 1` and **no scale-to-zero** — a scale-down mid-annotation
-  would kill a running job. `uploads/` on the volume + `_recover_jobs_from_disk()` lets
-  the registry survive a restart.
+  would kill a running job. After restart, status and download requests recover
+  published jobs on demand from the `uploads/` volume.
 - Long jobs don't fight Fly request timeouts: `/upload` returns **202** and the pipeline
   runs as a background subprocess (existing webapp design), so the HTTP request is
   short-lived.

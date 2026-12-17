@@ -29,18 +29,20 @@ import sqlite3
 from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass, field
+from itertools import groupby
+from operator import itemgetter
 from typing import ClassVar
 
 from pydantic import BaseModel, PrivateAttr
 
 from . import config
 from .app import mcp
-from .call_quality import clear_winner
+from .call_quality import clear_winner, independent_references
 from .errors import GenoscopeError, NotFound
 from .schemas import CallQuality, Capped, ErrorOut
-from .tools import (_LIVE_NOTE, _PAR_GRCH37, _fold_stats, _has_columns, _looks_like_wgs,
-                    _low_confidence, _meta_values, _sex_check, _stored_stats,
-                    _variant_stats, tool_guard)
+from .tools import (_LIVE_NOTE, _PAR_GRCH37, _PLACEHOLDER_ALTS, _fold_stats, _has_columns,
+                    _looks_like_wgs, _low_confidence, _meta_values, _sex_check,
+                    _stored_stats, _variant_stats, tool_guard)
 
 _log = logging.getLogger("genoscope.acmg")
 
@@ -701,7 +703,7 @@ _JOIN_SQL = (
     "SELECT (SELECT min(chrom) FROM main.variants WHERE chrom > names.stored) "
     "FROM names WHERE stored IS NOT NULL) "
     "SELECT gv.rowid AS g_rowid, cv.chrom AS chrom, gv.pos AS pos, gv.rsid AS g_rsid, "
-    "gv.gt AS gt, {quality} "
+    "gv.gt AS gt, gv.dp, gv.gq, gv.filter, upper(gv.alt) <> cv.alt AS placeholder, "
     "cv.id AS cid, cv.variation_id AS variation_id, cv.allele_id AS allele_id, "
     "cv.rsid AS c_rsid, cv.ref AS ref, cv.alt AS alt, cv.sig_class AS sig_class, "
     "cv.low_penetrance AS low_penetrance, cv.other_terms AS other_terms, "
@@ -714,15 +716,10 @@ _JOIN_SQL = (
     "WHEN upper(substr(names.stored,1,3)) = 'CHR' THEN 'chr' || upper(substr(names.stored,4)) "
     "ELSE 'chr' || upper(names.stored) END "
     "CROSS JOIN main.variants gv ON gv.chrom = names.stored AND gv.pos = cv.pos "
-    "AND upper(gv.ref) = cv.ref AND upper(gv.alt) = cv.alt "
+    "AND upper(gv.ref) = cv.ref AND (upper(gv.alt) = cv.alt OR "
+    f"(gv.gt IN ('0/0','0|0') AND upper(gv.alt) IN {tuple(sorted(_PLACEHOLDER_ALTS))})) "
     "WHERE cv.stars >= 1 "          # 0-star records are never read (D1, D15)
-    "ORDER BY gv.rowid")
-
-
-def _join_sql(gn) -> str:
-    q = [f"gv.{c} AS {c}," if _has_columns(gn, "variants", c) else f"NULL AS {c},"
-         for c in ("dp", "gq", "filter")]
-    return _JOIN_SQL.format(quality=" ".join(q))
+    "ORDER BY cv.chrom, cv.pos, cv.ref, cv.alt")
 
 
 def _chunks(seq, n=500):
@@ -798,7 +795,7 @@ def _sex_inferred(gn, notes):
     if stats is None:
         stats = _variant_stats(gn)
         notes.append(_LIVE_NOTE)
-    _, sx, _, _ = _fold_stats(stats)
+    _, sx, _ = _fold_stats(stats)
     return _sex_check(sx, meta.get("subject_sex")).inferred
 
 
@@ -811,8 +808,11 @@ def _concordant_key(row):
 
 def _resolve_genotype(rows):
     """Return one genome row and an optional reason to include in the notes."""
-    calls, genotypes, nocall = [], set(), False
+    calls, placeholders, genotypes, nocall = [], [], set(), False
     for row in rows:
+        if row["placeholder"]:
+            placeholders.append(row)
+            continue
         zyg, _, missing = parse_gt(row["gt"])
         nocall |= missing
         gt = (row["gt"] or "").strip().replace("|", "/")
@@ -821,6 +821,11 @@ def _resolve_genotype(rows):
             genotypes.add(tuple(sorted(gt.split("/"))))
     if not calls:
         return None, "no_call" if nocall else None
+    if placeholders and any("1" in gt for gt in genotypes):
+        refs = independent_references(placeholders, calls)
+        if refs:
+            calls.extend(refs)
+            genotypes.add(("0", "0"))
     if len(genotypes) == 1:
         return (min(calls, key=_concordant_key) if len(calls) > 1 else calls[0]), None
     winner = clear_winner(calls)
@@ -832,12 +837,14 @@ def _resolve_genotype(rows):
 def _matches(gn):
     """Resolve each allele once, then merge its ClinVar records. Keep catalog
     IDs for quality notes even when the allele produces no finding."""
-    groups = {}
-    for r in gn.execute(_join_sql(gn)):
-        loc = (r["chrom"], r["pos"], r["ref"], r["alt"])
-        groups.setdefault(loc, {}).setdefault(r["g_rowid"], []).append(r)
     out, events = [], {}
-    for loc, by_row in groups.items():
+    # Stream one allele at a time. Reference placeholders can accompany many
+    # catalog sites in a gVCF even though they never produce a finding alone.
+    location = itemgetter("chrom", "pos", "ref", "alt")
+    for loc, rows in groupby(gn.execute(_JOIN_SQL), key=location):
+        by_row = {}
+        for r in rows:
+            by_row.setdefault(r["g_rowid"], []).append(r)
         # A join to several ClinVar IDs is still only one genome observation.
         selected, kind = _resolve_genotype(recs[0] for recs in by_row.values())
         if kind:

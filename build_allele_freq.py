@@ -30,6 +30,7 @@ from contextlib import closing
 from pathlib import Path
 
 from mcp_server import config
+from mcp_server.errors import GenoscopeError
 from mcp_server.frequencies import (DEFAULT_SAMPLES, SOURCE_LABEL, UNREFERENCED_ALT_SQL,
                                     _chrom_key, valid_counts, valid_rate)
 
@@ -210,7 +211,6 @@ def _swap(path, stage_path, meta, original):
                 con.execute(_REJECTED.replace("TABLE variant_freq", "TABLE main.variant_freq"))
                 con.execute("INSERT INTO main.variant_freq_rejected "
                             "SELECT * FROM stg.variant_freq_rejected")
-            con.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
             con.executemany("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
                             list(meta.items()))
             con.execute("COMMIT")
@@ -269,7 +269,7 @@ def main(argv=None) -> int:
         with open(path + ".freq.lock", "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return _build(path, sites)
-    except (OSError, sqlite3.Error) as e:
+    except (OSError, sqlite3.Error, GenoscopeError) as e:
         print(f"cannot build allele frequencies for {path!r}: {e}", file=sys.stderr)
         return 1
 
@@ -286,6 +286,7 @@ def _build(path, sites):
                           "name='variants'").fetchone() is None:
                 print(f"no variants table in {path!r} — nothing to do")
                 return 2
+            config.require_genome_schema(gn)
             _rm_staging(stage_path)
             stats = dict(records=0, seen=0, ac_zero=0, duplicate_keys=0,
                          skipped_unsplit=0, skipped_bad=0, unusable=0)

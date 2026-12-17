@@ -1,4 +1,4 @@
-# Spec: MeSH enrichment — curated-vocabulary recall (keyword match + UI backfill)
+# Spec: MeSH enrichment — curated-vocabulary recall (keyword match + descriptor UI)
 
 Status: **implemented.** Local, no network. The MeSH terms `pmid_metadata.py`
 already persists are made *searchable*: the existing keyword/query of
@@ -35,12 +35,11 @@ Nucleotide` is `major` on 22,130 of 61,545 — the major flag genuinely discrimi
 
 ## Design (as built)
 
-1. **UI backfill + descriptor index** (`build_mesh.py`, new). `pmid_metadata._mesh`
-   now also captures the `UI` attribute (e.g. `D055070`); the schema gains a `mesh.ui`
-   column and `idx_mesh_descriptor`. `build_mesh.py` re-derives every article's MeSH
-   rows from the stored `articles.raw_xml` — adding `ui` to the already-populated
-   corpus **without re-downloading** — reusing the one `_mesh` parser. Idempotent;
-   `pmid_metadata.py` migrates the `ui` column on older DBs so re-ingest stays valid.
+1. **Descriptor UI and index.** `pmid_metadata.py` creates `mesh.ui` and
+   `idx_mesh_descriptor` and records descriptor identifiers during ingestion.
+   A missing identifier on a row remains NULL. A corpus with a `mesh` table
+   missing the column requires a fresh build. The optional `build_mesh.py`
+   utility refreshes values from `articles.raw_xml` through the same parser.
 
 2. **`mesh_fts` index** (`build_search_index.py`). A new FTS5 table
    `mesh_fts(pmid UNINDEXED, descriptor)` over the `mesh` table (porter-stemmed, the
@@ -74,7 +73,7 @@ Nucleotide` is `major` on 22,130 of 61,545 — the major flag genuinely discrimi
 
 ## Schema / API changes
 
-- `mesh` gains a `ui` column + `idx_mesh_descriptor` (back-compatible; migrated).
+- `mesh` requires a `ui` column and is indexed by descriptor.
 - New `mesh_fts(pmid, descriptor)` FTS5 table in `data/pubmed.sqlite`.
 - **No dedicated MeSH parameter.** `query_findings`/`search_literature` match MeSH
   through the existing keyword/query — a deliberate choice over a `mesh=` parameter, so
@@ -86,9 +85,8 @@ Nucleotide` is `major` on 22,130 of 61,545 — the major flag genuinely discrimi
 
 ## Files in play
 
-- `pmid_metadata.py` — `_mesh` captures `ui`; `mesh` DDL + insert carry `ui`;
-  `idx_mesh_descriptor`; `ui`-column migration.
-- `build_mesh.py` (new) — `raw_xml` → `mesh` re-derivation with `ui` (the backfill).
+- `pmid_metadata.py` populates `ui` and indexes descriptors.
+- `build_mesh.py` recomputes MeSH data from stored XML.
 - `build_search_index.py` — `build_mesh_fts`; built within `build_pubmed_index`.
 - `mcp_server/tools.py` — `_mesh_match_pmids`; MeSH leg in `_pmid_findings` and
   `_search_literature_fts`; updated tool docstrings.

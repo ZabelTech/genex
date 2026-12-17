@@ -240,8 +240,7 @@ def upsert(conn: sqlite3.Connection, rec: dict, fetched_utc: str) -> None:
     for tbl in _CHILD_TABLES:
         conn.execute(f"DELETE FROM {tbl} WHERE pmid = ?", (pmid,))
     # Evidence tier + retraction flag from the already-parsed pub_types (the
-    # in-builder caller of build_pubtypes' shared function — Design §1, so fresh
-    # downloads populate the columns; build_pubtypes.py backfills the corpus).
+    # same rules are used by build_pubtypes.py for an offline refresh).
     evidence_tier, retracted = build_pubtypes.tier_and_retracted(rec["pub_types"])
     conn.execute(
         "INSERT OR REPLACE INTO articles(pmid,title,abstract,journal,journal_iso,"
@@ -302,18 +301,20 @@ def main(argv: list[str] | None = None) -> int:
 
     conn = sqlite3.connect(args.output)
     try:
+        # Verify an existing corpus before modifying it or contacting NCBI.
+        existing = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        try:
+            if "articles" in existing:
+                conn.execute("SELECT evidence_tier,retracted FROM articles LIMIT 0")
+            if "mesh" in existing:
+                conn.execute("SELECT ui FROM mesh LIMIT 0")
+        except sqlite3.OperationalError as exc:
+            print(f"ERROR: incompatible PubMed schema ({exc}). Rebuild into a fresh database.",
+                  file=sys.stderr)
+            return 1
         conn.execute("PRAGMA journal_mode=MEMORY")
         conn.execute("PRAGMA synchronous=OFF")
         conn.executescript(DDL)
-        # Older corpora need both the columns for new upserts and a backfill
-        # from their existing raw XML before consumers can use retraction flags.
-        columns = {r[1] for r in conn.execute("PRAGMA table_info(articles)")}
-        if not {"evidence_tier", "retracted"} <= columns:
-            build_pubtypes.build(args.output)
-        # Migrate corpora that predate the mesh.ui column (DDL's CREATE IF NOT EXISTS
-        # won't add it to an existing table) so the ui-aware INSERT below stays valid.
-        if "ui" not in {r[1] for r in conn.execute("PRAGMA table_info(mesh)")}:
-            conn.execute("ALTER TABLE mesh ADD COLUMN ui TEXT")
 
         fetched: set[str] = set()
         failed_batches = 0

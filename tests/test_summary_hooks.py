@@ -40,6 +40,7 @@ from mcp_server.tools import (_TIER_LABEL, STATS_VERSION, X_RATIO_FEMALE_MIN,
                               genome_summary, infer_ancestry, polygenic_scores,
                               query_findings, query_variant, search_literature)
 from mcp_server.vocabulary import list_vocabulary
+from tests import stamp_coverage
 
 _TOOLS = {"query_variant": query_variant, "query_findings": query_findings,
           "infer_ancestry": infer_ancestry, "search_literature": search_literature,
@@ -76,26 +77,19 @@ def _all_strings(model) -> list[str]:
 
 
 # ─── small genome builder ────────────────────────────────────────────────────
-def make_genome(path, rows, dpgq=True, meta=None):
-    """rows: (chrom, pos, rsid, ref, alt, gt, dp, gq). `meta`: dict, or None for no
-    `meta` table at all (as in every discover fixture)."""
+def make_genome(path, rows, meta=None):
+    """Use the upload schema even when the VCF has no quality measurements."""
     c = sqlite3.connect(path)
-    extra = ", dp INTEGER, gq INTEGER" if dpgq else ""
-    c.executescript(f"""
+    c.executescript("""
         CREATE TABLE variants (id INTEGER PRIMARY KEY, chrom TEXT, pos INTEGER,
-            rsid TEXT, ref TEXT, alt TEXT, qual REAL, filter TEXT, gt TEXT{extra}, info TEXT);
-        CREATE INDEX idx_variants_pos ON variants(chrom,pos);""")
-    for chrom, pos, rsid, ref, alt, gt, dp, gq in rows:
-        if dpgq:
-            c.execute("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt,dp,gq) "
-                      "VALUES (?,?,?,?,?,60,'PASS',?,?,?)",
-                      (chrom, pos, rsid, ref, alt, gt, dp, gq))
-        else:
-            c.execute("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt) "
-                      "VALUES (?,?,?,?,?,60,'PASS',?)", (chrom, pos, rsid, ref, alt, gt))
-    if meta is not None:
-        c.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
-        c.executemany("INSERT INTO meta VALUES (?,?)", list(meta.items()))
+            rsid TEXT, ref TEXT, alt TEXT, qual REAL, filter TEXT, gt TEXT,
+            dp INTEGER, gq INTEGER, info TEXT);
+        CREATE INDEX idx_variants_pos ON variants(chrom,pos);
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);""")
+    c.executemany("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt,dp,gq) "
+                  "VALUES (?,?,?,?,?,60,'PASS',?,?,?)", rows)
+    values = {"total_variants": str(len(rows)), **(meta or {})}
+    c.executemany("INSERT INTO meta VALUES (?,?)", values.items())
     c.commit()
     c.close()
 
@@ -182,7 +176,7 @@ class VariantStatsTests(unittest.TestCase):
         with closing(sqlite3.connect(cls.path)) as c:
             c.row_factory = sqlite3.Row
             cls.stats = _variant_stats(c)
-        cls.counts, cls.sx, cls.quality, cls.notes = _fold_stats(cls.stats)
+        cls.counts, cls.sx, cls.quality = _fold_stats(cls.stats)
         cls.o = _oracle(cls.rows)
 
     @classmethod
@@ -241,7 +235,7 @@ class VariantStatsTests(unittest.TestCase):
         make_genome(p, rows)
         with closing(sqlite3.connect(p)) as c:
             c.row_factory = sqlite3.Row
-            cnt, _sx, q, _n = _fold_stats(_variant_stats(c))
+            cnt, _sx, q = _fold_stats(_variant_stats(c))
         self.assertEqual(cnt.ti_tv, 2.0)
         self.assertEqual((q.mean_dp, q.mean_gq), (11.0, 20.3))   # 20.333.. -> 1 decimal
         self.assertEqual((q.rows_with_dp, q.rows_with_gq), (3, 3))
@@ -255,17 +249,14 @@ class VariantStatsTests(unittest.TestCase):
             cnt, *_ = _fold_stats(_variant_stats(c))
         self.assertIsNone(cnt.ti_tv)
 
-    def test_missing_dp_gq_columns_give_null_means_and_fixed_notes(self):
+    def test_missing_dp_gq_values_give_null_means(self):
         p = os.path.join(self.tmp, "nodpgq.db")
-        make_genome(p, [("1", 1, "rs1", "A", "G", "0/1", None, None)], dpgq=False)
+        make_genome(p, [("1", 1, "rs1", "A", "G", "0/1", None, None)])
         with closing(sqlite3.connect(p)) as c:
             c.row_factory = sqlite3.Row
-            _c, _sx, q, notes = _fold_stats(_variant_stats(c))
+            _c, _sx, q = _fold_stats(_variant_stats(c))
         self.assertEqual((q.mean_dp, q.mean_gq, q.rows_with_dp, q.rows_with_gq),
                          (None, None, 0, 0))
-        self.assertEqual(notes, [
-            "the genome has no dp column; mean read depth is not available",
-            "the genome has no gq column; mean genotype quality is not available"])
 
     def test_stats_are_json_safe_and_versioned(self):
         back = json.loads(json.dumps(self.stats))
@@ -418,7 +409,7 @@ class SexScenarioTests(unittest.TestCase):
         make_genome(p, rows)
         with closing(sqlite3.connect(p)) as c:
             c.row_factory = sqlite3.Row
-            _c, sx, _q, _n = _fold_stats(_variant_stats(c))
+            _c, sx, _q = _fold_stats(_variant_stats(c))
         return _sex_check(sx, recorded)
 
     def test_a_diploid_only_male_like(self):
@@ -443,7 +434,7 @@ class SexScenarioTests(unittest.TestCase):
         make_genome(p, rows)
         with closing(sqlite3.connect(p)) as c:
             c.row_factory = sqlite3.Row
-            _c, sx, _q, _n = _fold_stats(_variant_stats(c))
+            _c, sx, _q = _fold_stats(_variant_stats(c))
         out = _sex_check(sx, "female")
         self.assertEqual((out.inferred, out.x_het_ratio), ("undetermined", None))
         self.assertEqual(out.note, "recorded sex is female; the chrX/chrY signal is "
@@ -603,6 +594,7 @@ class DegradationTests(unittest.TestCase):
         with closing(sqlite3.connect(paths["genome"])) as c:
             c.execute("CREATE TABLE callable_regions (chrom TEXT, start INTEGER, "
                       "end INTEGER, status TEXT, mean_dp REAL)")
+            stamp_coverage(c)
             c.commit()
         with use(paths):
             empty = run(genome_summary())
@@ -660,7 +652,7 @@ class DegradationTests(unittest.TestCase):
                                  "differ from the scanned counts (total=2, no_rsid=1); "
                                  "the scanned counts are reported")
 
-    def test_no_meta_table_gives_subject_none_with_note(self):
+    def test_missing_subject_details_give_subject_none_with_note(self):
         out, _ = self.summary()
         self.assertIsNone(out.subject)
         self.assertIn("subject details are not recorded in this genome", out.notes)
@@ -710,14 +702,19 @@ class StoredStatsTests(unittest.TestCase):
         self.assertNotIn(self.LIVE, stored.notes)
         self.assertEqual(self.core(stored), self.core(live))
 
-    def test_no_meta_table_script_creates_one_row_and_rerun_replaces(self):
-        with closing(sqlite3.connect(self.genome)) as c:
-            self.assertIsNone(c.execute("SELECT 1 FROM sqlite_master WHERE name='meta'"
-                                        ).fetchone())
-        self.get()   # no OperationalError, no meta cross-check, no mismatch note
-        build_genome_summary.main(["--genome", self.genome])
-        build_genome_summary.main(["--genome", self.genome])
+    def test_summary_replaces_the_cache_without_creating_a_missing_meta_table(self):
+        for _ in range(2):
+            self.assertEqual(build_genome_summary.main(["--genome", self.genome]), 0)
         self.assertEqual(len(self.stored()), 1)
+        with closing(sqlite3.connect(self.genome)) as c, c:
+            c.execute("DROP TABLE meta")
+        self.assertEqual(build_genome_summary.main(["--genome", self.genome]), 1)
+        with closing(sqlite3.connect(self.genome)) as c:
+            self.assertIsNone(c.execute("SELECT 1 FROM sqlite_master WHERE name='meta'").fetchone())
+        with use(self.paths):
+            result = run(genome_summary())
+        self.assertEqual(result.entity, "genome")
+        self.assertIn("Reprocess", result.suggestion)
 
     def test_stale_or_broken_stored_value_falls_back_with_note(self):
         build_genome_summary.main(["--genome", self.genome])
@@ -867,6 +864,7 @@ class NextHookTests(_LitCase):
             c.execute("CREATE TABLE callable_regions (chrom TEXT, start INTEGER, "
                       "end INTEGER, status TEXT, mean_dp REAL)")
             c.execute("INSERT INTO callable_regions VALUES ('1', 4000, 6000, 'callable', 31)")
+            stamp_coverage(c)
             c.commit()
         os.environ["GENOME_DB"] = g
         out = run(query_variant(chrom="1", pos=5000))
@@ -1273,12 +1271,16 @@ class HookContentTests(_LitCase):
 class HookContentNoTierTests(_LitCase):
     world_kwargs = {"pubmed": "no_tier"}
 
-    def test_label_is_none_without_tier_column(self):
-        out = run(query_findings(keyword="zebrafishword", limit=100))
-        pm = [f for f in out.findings if f.type == "pmid"]
-        self.assertTrue(pm)
-        self.assertTrue(all(f.evidence_label is None for f in pm))
-        self.assertIsNone(run(search_literature(pmid="1001")).articles[0].evidence_label)
+    def test_no_evidence_column_is_a_schema_error_on_every_literature_path(self):
+        for indexed in (False, True):
+            if indexed:
+                self.fts()
+            for out in (run(query_findings(keyword="zebrafishword", limit=100)),
+                        run(search_literature(pmid="1001")),
+                        run(search_literature(query="zebrafishword"))):
+                self.assertIsInstance(out, ErrorOut)
+                self.assertEqual(out.entity, "pubmed")
+                self.assertIn("rebuild", out.suggestion)
 
 
 # ─── 11. wikitext converter ─────────────────────────────────────────────────

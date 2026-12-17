@@ -26,11 +26,11 @@ from pydantic import BaseModel
 
 from . import config
 from .app import mcp
-from .call_quality import clear_winner
+from .call_quality import clear_winner, independent_references
 from .errors import GenoscopeError, NotFound
 from .schemas import Capped, ErrorOut
-from .tools import (_PLACEHOLDER_ALTS, _callable_status, _gt_alleles, _has_columns,
-                    _has_table, _looks_like_wgs, _low_confidence, tool_guard)
+from .tools import (_PLACEHOLDER_ALTS, _callable_status, _gt_alleles, _has_table,
+                    _looks_like_wgs, _low_confidence, tool_guard)
 
 _log = logging.getLogger("genoscope.pgx")
 
@@ -449,7 +449,6 @@ class _Ctx:
     bundle: Bundle
     _wgs: bool | None = None
     _track: bool | None = None
-    _cols: tuple | None = None
 
     @property
     def wgs(self) -> bool:
@@ -463,13 +462,6 @@ class _Ctx:
             self._track = _has_table(self.conn, "callable_regions")
         return self._track
 
-    @property
-    def cols(self) -> tuple:
-        if self._cols is None:
-            self._cols = (_has_columns(self.conn, "variants", "dp"),
-                          _has_columns(self.conn, "variants", "gq"))
-        return self._cols
-
 
 def _match_alt(R: str, A: str, site: dict) -> str | None:
     """The site allele a row's ALT denotes under normalisation (rule a), else None."""
@@ -481,7 +473,7 @@ def _match_alt(R: str, A: str, site: dict) -> str | None:
     return None
 
 
-def classify_row(R: str, A: str, site: dict, others) -> tuple[str, str | None]:
+def classify_row(R: str, A: str, site: dict, others, paired_refs=()) -> tuple[str, str | None]:
     """-> (kind, alt) with kind 'match' | 'ignore' | 'ref_mismatch' | 'unexpected_allele';
     `alt` is the site allele a matching row's ALT stands for. A placeholder lets
     a reference row match here, but resolve_site rejects a selected placeholder.
@@ -490,7 +482,7 @@ def classify_row(R: str, A: str, site: dict, others) -> tuple[str, str | None]:
     alt = _match_alt(R, A, site)
     if alt is not None:
         return "match", alt
-    if R == ref37 and A in _PLACEHOLDER_ALTS:
+    if A in _PLACEHOLDER_ALTS and (R == ref37 or R in paired_refs):
         return "match", ref37
     if any(_match_alt(R, A, o) is not None for o in others):
         return "ignore", None
@@ -507,23 +499,28 @@ def classify_row(R: str, A: str, site: dict, others) -> tuple[str, str | None]:
 
 
 def _site_rows(ctx: _Ctx, site: dict):
-    has_dp, has_gq = ctx.cols
     c = site["chrom"]
     return ctx.conn.execute(
-        "SELECT ref, alt, gt, filter, " + ("dp" if has_dp else "NULL AS dp") + ", "
-        + ("gq" if has_gq else "NULL AS gq")
-        + " FROM variants WHERE chrom IN (?, ?) AND pos = ? ORDER BY rowid",
+        "SELECT ref, alt, gt, filter, dp, gq FROM variants "
+        "WHERE chrom IN (?, ?) AND pos = ? ORDER BY rowid",
         (c, f"chr{c}", site["pos37"])).fetchall()
 
 
 def resolve_site(ctx: _Ctx, site: dict) -> SiteCall:
     others = [o for o in ctx.bundle.pos_index.get((site["chrom"], site["pos37"]), [])
               if o["id"] != site["id"]]
-    rows = _site_rows(ctx, site)
-    kinds = []
-    for r in rows:
-        R, A = (r["ref"] or "").upper(), (r["alt"] or "").upper()
-        kinds.append((r, R, A) + classify_row(R, A, site, others))
+    rows = [(r, (r["ref"] or "").upper(), (r["alt"] or "").upper())
+            for r in _site_rows(ctx, site)]
+    # Splitting and trimming an insertion may shorten its REF to an anchor.
+    # Accept that spelling only beside a recognized observation of this allele.
+    paired_refs = set()
+    if (len(rows) > 1 and site["type"] == "indel"
+            and any(A in _PLACEHOLDER_ALTS for _, _, A in rows)):
+        for _, R, A in rows:
+            alt = _match_alt(R, A, site)
+            if alt is not None:
+                paired_refs.update((R, site["min"][alt][0]))
+    kinds = [(r, R, A) + classify_row(R, A, site, others, paired_refs) for r, R, A in rows]
     if any(k[3] == "ref_mismatch" for k in kinds):
         if site["id"] not in _REF_MISMATCH_LOGGED:
             _REF_MISMATCH_LOGGED.add(site["id"])
@@ -558,13 +555,21 @@ def resolve_site(ctx: _Ctx, site: dict) -> SiteCall:
             by_alt.setdefault(alt, []).append((r, dosage))
         if missing:
             return SiteCall(site, call="no_call", has_row=True)
+        # A placeholder with a selected ALT was rejected above. The remaining
+        # placeholders are reference calls that may compete with a real ALT.
+        placeholders = [r for r, _ in by_alt.pop(ref37, ())]
         copies, selected = Counter(), False
         for alt, observations in by_alt.items():
-            if len(observations) > 1 and any(n for _, n in observations):
-                # Only a disagreement about dosage invokes the quality rule.
-                # Duplicated copies of the same ALT call remain a conflict (D21).
-                if len({n for _, n in observations}) == 1:
-                    return SiteCall(site, call="conflicting", has_row=True)
+            if not any(n for _, n in observations):
+                continue
+            # Duplicated copies of the same ALT call remain a conflict (D21).
+            # A placeholder cannot turn that duplicate into a resolvable call.
+            if len(observations) > 1 and len({n for _, n in observations}) == 1:
+                return SiteCall(site, call="conflicting", has_row=True)
+            if placeholders:
+                refs = independent_references(placeholders, (r for r, _ in observations))
+                observations.extend((r, 0) for r in refs)
+            if len(observations) > 1:
                 winner = clear_winner([r for r, _ in observations])
                 if winner is None:
                     return SiteCall(site, call="conflicting", has_row=True)

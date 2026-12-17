@@ -154,6 +154,65 @@ class ClinicalRegressionTests(unittest.TestCase):
         self.assertIn("undetermined", visible)
         self.assertIn("genotype quality and read depth", visible)
 
+    def test_placeholder_requires_matching_quality_to_be_a_split_sibling(self):
+        """A split gVCF reference row must neither erase a variant nor hide a conflict."""
+        from tests.test_clinical_variants import build_world, call, g, rec
+
+        gene = "ABCG2"
+        site = self.data.bsite(gene, "rs2231142")
+        chrom, pos, ref, alt = site["chrom"], site["pos37"], site["ref37"], site["alts37"][0]
+        catalog = [rec(chrom, pos, i, ref, alt, gene="ABCG2:1") for i in (1, 2)]
+        quality = (30, 50, "PASS")
+        for i, (symbol, variant_q, placeholder_q, expected) in enumerate([
+                (".", quality, quality, "split"),
+                ("<*>", quality, quality, "split"),
+                ("<NON_REF>", quality, quality, "split"),
+                ("<NON_REF>", quality, (30, 50, "LowQual"), "variant"),
+                ("<NON_REF>", quality, (30, 49, "PASS"), "variant"),
+                ("<NON_REF>", quality, (31, 50, "PASS"), "reference"),
+                ("<NON_REF>", quality, (31, 49, "PASS"), "conflicting"),
+                ("<NON_REF>", quality, (None, 50, "PASS"), "conflicting"),
+                ("<NON_REF>", (30, None, "PASS"), (30, None, "PASS"), "conflicting"),
+                ("<NON_REF>", (30, 50, "."), (30, 50, "."), "conflicting")]):
+            rows = [(chrom, pos, ref, alt, "1/1", *variant_q),
+                    ("chr" + chrom, pos, ref, symbol, "0|0" if i == 2 else "0/0", *placeholder_q)]
+            for j, order in enumerate((rows, rows[::-1])):
+                with self.subTest(case=i, order=j):
+                    pgx = self.fixture.gene(order, gene=gene, chr_prefix=False)
+                    clinical_rows = [(c, p, None, *rest) for c, p, *rest in order]
+                    out = call(build_world(self.root, clinical_rows, catalog, [g(gene)],
+                                           name=f"split{i}_{j}"))
+                    notes = " ".join(out.notes)
+                    if expected == "conflicting":
+                        self.assertEqual(pgx.site.call, "conflicting")
+                        self.assertIsNone(pgx.phenotype)
+                        self.assertEqual(out.total_matches, 0)
+                        self.assertIn("undetermined", notes)
+                        continue
+                    base = ref if expected == "reference" else alt
+                    self.assertEqual(pgx.site.genotype, f"{base}/{base}")
+                    self.assertEqual(pgx.confidence, "high" if expected == "split" else "moderate")
+                    self.assertEqual(out.total_matches, int(expected != "reference"))
+                    self.assertEqual("Conflicting calls at 1 catalog site" in notes, expected != "split")
+
+    def test_reference_placeholders_do_not_create_catalog_hits_or_mask_real_duplicates(self):
+        """Only an actual ALT match can produce a finding. Repeated ALT rows still compete."""
+        from tests.test_clinical_variants import build_world, call, g, rec
+
+        records = [rec(1, 100, i, "G", alt) for i, alt in enumerate(("A", "C", "T"), 1)]
+        genome = [("1", 100, None, "G", "<NON_REF>", "0/0"),
+                  ("1", 100, None, "G", "A", "0/1"),
+                  ("1", 100, None, "G", "A", "1/1"),
+                  ("1", 100, None, "G", "C", "0/1")]
+        out = call(build_world(self.root, genome, records, [g("RECA")]))
+        self.assertEqual([f.alt for f in out.findings], ["C"])
+        self.assertIn("Conflicting calls at 1 catalog site", " ".join(out.notes))
+
+        gene, site = "CYP2C19", "rs4244285"
+        rows = [self.data.row(gene, site, "0/0", alt="<NON_REF>"),
+                self.data.row(gene, site, "0/1"), self.data.row(gene, site, "1/1")]
+        self.assertEqual(self.fixture.site_of(self.fixture.gene(rows), site).call, "conflicting")
+
     def test_pgx_conflicting_calls_require_one_pass_row_dominating_every_observation(self):
         gene, site = "CYP2C19", "rs4244285"
         def row(gt, **kwargs):
@@ -192,7 +251,8 @@ class ClinicalRegressionTests(unittest.TestCase):
         site = "rs4244285"
         rows = [self.data.row("CYP2C19", site, gt, dp=dp)
                 for gt, dp in (("0/1", 30), ("1|0", 40))]
-        for records in (rows, rows[::-1]):
+        weaker = self.data.row("CYP2C19", site, "0/0", alt="<NON_REF>", dp=20)
+        for records in (rows, rows[::-1], rows + [weaker]):
             result = self.fixture.gene(records)
             self.assertEqual(self.fixture.site_of(result, site).call, "conflicting")
             self.assertIsNone(result.phenotype)

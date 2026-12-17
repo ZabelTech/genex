@@ -55,8 +55,8 @@ when the person asks. It never says "you are fine": it states what it cannot see
   `(chrom, pos)` (`webapp.py` `idx_variants_pos`). `rsid` can be missing or merged, so
   the join is by position and alleles (research §1).
 - `discover` builds a `CallQuality(dp, gq, filter, low_confidence)` per item from
-  `_low_confidence(dp, gq, filt)` (`_DP_MIN = 10`, `_GQ_MIN = 20`); `dp`/`gq` columns may
-  be absent in older genomes and are then read as unknown, not low.
+  `_low_confidence(dp, gq, filt)` (`_DP_MIN = 10`, `_GQ_MIN = 20`). Missing measurements
+  have NULL values in the required `dp` and `gq` columns.
 - `genome_summary` stores `genome_summary_stats` in the genome's `meta` and has a live
   fallback; `_sex_check(sx, recorded)` returns `SexCheck.inferred` in
   `{"male","female","undetermined",None}` (`tools.py`, uses `_PAR_GRCH37`).
@@ -343,8 +343,9 @@ clinical_variants(min_stars: int = 2, gene: str | None = None, acmg_only: bool =
    alone. The query must use the genome's `(chrom, pos)` index (for example `ATTACH` the
    catalog read-only with a URI on the genome connection, or iterate catalog rows per
    chromosome and probe); the Python side never scans the 4.87M-row table. Rows are
-   selected for the genome columns `chrom, pos, rsid, ref, alt, gt`, plus `dp`, `gq`,
-   `filter` when `_has_columns` says they exist (else unknown).
+   selected for the genome columns `chrom, pos, rsid, ref, alt, gt, dp, gq, filter`.
+   Include reference placeholders at the matching chromosome, position and REF
+   only for the conflict check in step 4. A placeholder cannot produce a finding.
 3. **Genotype.** Parse `gt` (`/` or `|`) into allele indexes. The catalog ALT is index 1 of
    the matched row (the genome is split, `-m -any`, so each row has one ALT).
    - No index 1 present (`0/0`, `./.`, `./0`, `0/.`, or only indexes >= 2 such as `0/2`,
@@ -365,6 +366,12 @@ clinical_variants(min_stars: int = 2, gene: str | None = None, acmg_only: bool =
    each produce a finding. Repeated ClinVar IDs do not add genome observations. A
    no-call without a called ALT never shadows a callable genotype. Equivalent genotypes
    (ignoring phasing and allele order) count once, retaining the weakest support.
+
+   When a `0/0` or `0|0` row has ALT `.`, `<NON_REF>` or `<*>`, compare it to the
+   concrete allele observations. Treat it as a split sibling if DP, GQ and FILTER
+   are known and identical to those of a concrete observation. Otherwise include
+   it as competing reference evidence. Splitting a gVCF record copies these
+   fields, but independent calls can also share the same values.
 
    If genotype calls disagree, including an explicit reference call versus an ALT,
    use the same quality rule as pharmacogenomics. Every competing row must have known
@@ -760,7 +767,7 @@ Model-facing text beyond this docstring is S8's.
 | `min_stars`/`limit`/`offset` out of range | `GenoscopeError` naming the valid range |
 | ACMG JSON invalid | degraded state of Part 2 (flat ACMG fields null, `acmg_reportable` false, top-level `acmg` null) + note; `acmg_only=True` errors |
 | GenCC table empty (catalog built but `gencc` has no rows) | findings returned with `inheritance` empty and interpretation `inheritance_not_determined` (or ACMG-derived via `G`); note "no GenCC inheritance data in this catalog" |
-| no `dp`/`gq` columns | call quality unknown, never low |
+| NULL `dp` or `gq` | unknown measurement, insufficient to resolve a conflict |
 | sex check not computable | chrX handling unchanged from "as called" |
 | response over cap | trailing findings shed, `truncated`/`truncation` set |
 

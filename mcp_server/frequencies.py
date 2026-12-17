@@ -53,7 +53,7 @@ class FreqState:
     contigs: frozenset      # covered contigs, normalised with _chrom_key
     source: str
     samples: int
-    built_at: str | None
+    built_at: str
     has_rejected: bool = False
 
 
@@ -98,7 +98,7 @@ def band(af) -> str:
 def freq_state(conn) -> FreqState | None:
     """The build's stamps, or None when frequencies are not built (no table, no meta, or an
     unreadable covered-contig list). May raise sqlite3.Error on a damaged database."""
-    if not _has_table(conn, "variant_freq") or not _has_table(conn, "meta"):
+    if not _has_table(conn, "variant_freq"):
         return None
     meta = {r[0]: r[1] for r in conn.execute(
         "SELECT key, value FROM meta WHERE key IN ('variant_freq_contigs',"
@@ -108,15 +108,13 @@ def freq_state(conn) -> FreqState | None:
         if not isinstance(contigs, list):
             return None
         keys = frozenset(_chrom_key(c) for c in contigs)
+        samples = int(meta["variant_freq_samples"])
+        source, built_at = meta["variant_freq_source"], meta["variant_freq_built_at"]
     except (KeyError, TypeError, ValueError):
         return None
-    try:
-        samples = int(meta.get("variant_freq_samples"))
-    except (TypeError, ValueError):
-        samples = DEFAULT_SAMPLES
-    return FreqState(keys, meta.get("variant_freq_source") or SOURCE_LABEL,
-                     samples if samples > 0 else DEFAULT_SAMPLES,
-                     meta.get("variant_freq_built_at"), _has_table(conn, "variant_freq_rejected"))
+    if samples <= 0 or not source or not built_at:
+        return None
+    return FreqState(keys, source, samples, built_at, _has_table(conn, "variant_freq_rejected"))
 
 
 def _result(status, **kw) -> dict:
@@ -204,7 +202,7 @@ def band_counts(conn, state: FreqState | None = None) -> dict | None:
     if state is None:
         return None
     cols = ["f.af"] + [f"f.{p.lower()}_af" for p in POPULATIONS]
-    # Older databases and clean imports have no rejection table. Keep the
+    # Clean imports have no rejection table. Keep the
     # ordinary scan free of an extra join. Code 2 means unusable evidence.
     rejected = ("WHEN v.id IN (SELECT variant_id FROM variant_freq_rejected) THEN 2 "
                 if state.has_rejected else "")

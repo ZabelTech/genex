@@ -31,6 +31,7 @@ from mcp_server import pgx, tools
 from mcp_server.pgx import pharmacogenomics
 from mcp_server.schemas import Capped
 from mcp_server.server import mcp
+from tests import stamp_coverage
 
 logging.getLogger("genoscope.pgx").propagate = False      # expected ERROR logs off stderr
 logging.getLogger("genoscope.pgx").addHandler(logging.NullHandler())
@@ -85,32 +86,32 @@ class PgxCase(unittest.TestCase):
         self._dirs.append(d)
         return d
 
-    def make_genome(self, rows=(), wgs=True, track=None, dpgq=True, chr_prefix=True):
+    def make_genome(self, rows=(), wgs=True, track=None, chr_prefix=True):
         """WGS-like = meta.total_variants >= _WGS_MIN_VARIANTS plus one row per autosome
         (the `_looks_like_wgs` rule). `track`: [(chrom, start, end, status)]."""
         path = os.path.join(self.tmpdir(), "result.sqlite")
         c = sqlite3.connect(path)
-        extra = ", dp INTEGER, gq INTEGER" if dpgq else ""
-        c.executescript(f"""CREATE TABLE variants (id INTEGER PRIMARY KEY, chrom TEXT,
-            pos INTEGER, rsid TEXT, ref TEXT, alt TEXT, qual REAL, filter TEXT, gt TEXT{extra},
-            info TEXT); CREATE TABLE meta (key TEXT, value TEXT);""")
-        cols = "chrom,pos,ref,alt,filter,gt" + (",dp,gq" if dpgq else "")
-        ph = ",".join("?" * (8 if dpgq else 6))
+        c.executescript("""CREATE TABLE variants (id INTEGER PRIMARY KEY, chrom TEXT,
+            pos INTEGER, rsid TEXT, ref TEXT, alt TEXT, qual REAL, filter TEXT, gt TEXT,
+            dp INTEGER, gq INTEGER, info TEXT); CREATE TABLE meta (key TEXT, value TEXT);""")
 
         def ins(ch, pos, ref, alt, gt, dp=30, gq=50, filt="PASS"):
-            vals = [ch, pos, ref, alt, filt, gt] + ([dp, gq] if dpgq else [])
-            c.execute(f"INSERT INTO variants({cols}) VALUES ({ph})", vals)
+            c.execute("INSERT INTO variants(chrom,pos,ref,alt,filter,gt,dp,gq) "
+                      "VALUES (?,?,?,?,?,?,?,?)", (ch, pos, ref, alt, filt, gt, dp, gq))
         if wgs:
             c.execute("INSERT INTO meta VALUES ('total_variants', ?)",
                       (str(tools._WGS_MIN_VARIANTS),))
             for i in range(1, 23):
                 ins(f"chr{i}", 5, "A", "G", "0/1")
+        else:
+            c.execute("INSERT INTO meta VALUES ('total_variants', ?)", (str(len(rows)),))
         for ch, pos, ref, alt, gt, dp, gq, filt in rows:
             ins(f"chr{ch}" if chr_prefix else ch, pos, ref, alt, gt, dp, gq, filt)
         if track is not None:
             c.execute("CREATE TABLE callable_regions (chrom TEXT, start INTEGER, end INTEGER, "
                       "status TEXT, mean_dp REAL)")
             c.executemany("INSERT INTO callable_regions VALUES (?,?,?,?,30.0)", track)
+            stamp_coverage(c)
         c.commit()
         c.close()
         os.environ["GENOME_DB"] = path
@@ -651,6 +652,36 @@ class RepeatAndIndelTests(PgxCase):
                           gene="NUDT15")
             self.assertEqual(self.site_of(g, "rs746071566").genotype, f"AGGAGTC/{ins}")
 
+    def test_split_placeholder_can_use_the_insertions_minimal_reference(self):
+        """A normalized insertion and its placeholder may share only the anchor base."""
+        for gene, rsid, alt in (("UGT1A1", "rs3064744", "CATAT"),
+                                ("NUDT15", "rs746071566", "AGGAGTCGGAGTC")):
+            s = bsite(gene, rsid)
+            ref = s["ref37"]
+            minimal = s["min"][alt]
+            for R, A in (minimal, (ref, alt)):
+                variant = row(gene, rsid, "0/1", ref=R, alt=A)
+                for gt, dp, expected in (("0/0", 30, f"{ref}/{alt}"),
+                                         ("0/0", 40, f"{ref}/{ref}"),
+                                         ("0/1", 30, None)):
+                    p = row(gene, rsid, gt, ref=minimal[0], alt="<NON_REF>", dp=dp)
+                    for pair in ([variant, p], [p, variant]):
+                        with self.subTest(gene=gene, rows=pair):
+                            g = self.gene(pair, gene=gene)
+                            site = self.site_of(g, rsid)
+                            self.assertEqual(site.call, "measured" if expected else "unexpected_allele")
+                            self.assertEqual(site.genotype, expected)
+                            self.assertEqual("repeated calls" in " ".join(g.caveats), dp == 40)
+
+    def test_anchor_alone_cannot_confirm_a_repeat(self):
+        """A minimal REF only applies beside the matching concrete insertion."""
+        for rows in ([("C", "<NON_REF>", "0/0")],
+                     [("CAT", "C", "0/1"), ("C", "<NON_REF>", "0/0")],
+                     [("C", "CAT", "0/1"), ("CG", "<NON_REF>", "0/0")]):
+            _, site = self.ugt(rows)
+            self.assertEqual(site.call, "unexpected_allele")
+            self.assertIsNone(site.genotype)
+
 
 class SiteResolutionTests(PgxCase):
     def test_ignore_only_row_is_resolved_as_no_row(self):
@@ -711,9 +742,9 @@ class SiteResolutionTests(PgxCase):
         g = self.gene([row("CYP2C19", "rs4244285", "0/1", filt="LowQual")])
         self.assertEqual(g.confidence, "moderate")
 
-    def test_missing_dp_gq_columns_are_ok(self):
-        """Why: older genomes lack dp/gq; unknown is not low."""
-        g = self.gene([row("CYP2C19", "rs4244285", "0/1")], dpgq=False)
+    def test_unknown_dp_gq(self):
+        """A VCF without DP or GQ yields NULL measurements, not low quality."""
+        g = self.gene([row("CYP2C19", "rs4244285", "0/1", dp=None, gq=None)])
         self.assertEqual(self.site_of(g, "rs4244285").quality, "ok")
         self.assertEqual(g.confidence, "high")
 
@@ -1815,10 +1846,13 @@ class DuplicateRowTests(PgxCase):
     def test_distinct_alleles_and_reference_rows_still_combine(self):
         """A split reference row for a different ALT does not contradict a variant."""
         s = bsite("UGT1A1", "rs3064744")
-        g = self.gene([(s["chrom"], s["pos37"], "C", "CAT", "0/1", 30, 50, "PASS"),
-                       (s["chrom"], s["pos37"], "C", "CATAT", "0/1", 30, 50, "PASS")],
-                      gene="UGT1A1")
-        self.assertEqual(self.site_of(g, "rs3064744").genotype, "CATAT/CATATAT")
+        alts = [(s["chrom"], s["pos37"], "C", "CAT", "0/1", 30, 50, "PASS"),
+                (s["chrom"], s["pos37"], "C", "CATAT", "0/1", 30, 50, "PASS")]
+        sibling = row("UGT1A1", "rs3064744", "0/0", alt="<NON_REF>")
+        for rows in (alts, alts + [sibling], [sibling] + alts[::-1]):
+            g = self.gene(rows, gene="UGT1A1")
+            self.assertEqual(self.site_of(g, "rs3064744").genotype, "CATAT/CATATAT")
+            self.assertNotIn("repeated calls", " ".join(g.caveats))
         g = self.gene([(s["chrom"], s["pos37"], "C", "CAT", "0/1", 30, 50, "PASS"),
                        (s["chrom"], s["pos37"], "C", "CATAT", "0/0", 30, 50, "PASS")],
                       gene="UGT1A1")

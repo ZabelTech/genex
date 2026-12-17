@@ -26,6 +26,7 @@ except ImportError:
 from mcp_server import tools
 from mcp_server.schemas import DiscoverOut
 from mcp_server.tools import discover
+from tests import stamp_coverage
 
 ROOT = tf.ROOT
 VERIFIED = os.path.join(ROOT, "specs", "traits-v2", "panel.verified.json")
@@ -131,12 +132,14 @@ class ModelCase(tf.FunCase):
                       "VALUES (?,?,'rsGENOME',?,?,60,'PASS',?,?,?)",
                       (("chr" if self.prefix else "") + chrom, pos, ref, alt, gt, dp, gq))
         g.execute("DROP TABLE IF EXISTS callable_regions")
+        g.execute("DROP TABLE IF EXISTS callable_regions_meta")
         if callable is not None:
             g.execute("CREATE TABLE callable_regions (chrom TEXT, start INTEGER, end INTEGER,"
                       " status TEXT, mean_dp REAL)")
             g.executemany("INSERT INTO callable_regions VALUES (?,?,?,?,30.0)",
                           [(("chr" if self.prefix else "") + c, a, b, st)
                            for c, a, b, st in callable])
+            stamp_coverage(g)
         g.commit(); g.close()
 
     def one(self, mid, rows=(), pop="EUR", callable=None, infer=False, **kw):

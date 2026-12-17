@@ -1,7 +1,9 @@
 """Shared chromosome keys and coverage provenance for builders and read-only tools."""
 from __future__ import annotations
 
-from pathlib import Path
+import sqlite3
+
+from .errors import GenoscopeError
 
 
 def chrom_key(chrom) -> str:
@@ -21,16 +23,24 @@ def chrom_aliases(chrom) -> tuple[str, ...]:
     return (key, f"chr{key}")
 
 
+def coverage_metadata(conn) -> tuple[str, str]:
+    """A present track needs both stamps written in the coverage transaction."""
+    try:
+        rows = conn.execute("SELECT key,value FROM callable_regions_meta "
+                            "WHERE key IN ('source','revision')").fetchall()
+    except sqlite3.OperationalError as exc:
+        if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_ERROR:
+            raise
+        raise GenoscopeError("Cannot read coverage metadata. Reprocess the original upload.",
+                             entity="genome") from exc
+    meta = dict(rows)
+    source, revision = meta.get("source"), meta.get("revision")
+    if (len(rows) != 2 or source not in ("estimated", "provided")
+            or not isinstance(revision, str) or not revision.strip()):
+        raise GenoscopeError("Invalid coverage metadata. Reprocess the original upload.",
+                             entity="genome")
+    return source, revision
+
+
 def coverage_source(conn) -> str:
-    """Older uploads kept the estimated BED beside the database without a stamp."""
-    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-                    ("callable_regions_meta",)).fetchone():
-        row = conn.execute("SELECT value FROM callable_regions_meta WHERE key='source'").fetchone()
-        if row:
-            return row[0]
-    db = conn.execute("PRAGMA database_list").fetchone()
-    # Only result.sqlite owns this sidecar. Other databases may share its directory.
-    if (db and db[2] and Path(db[2]).name == "result.sqlite"
-            and Path(db[2]).with_name("callable.estimated.bed").is_file()):
-        return "estimated"
-    return "legacy"
+    return coverage_metadata(conn)[0]

@@ -33,7 +33,7 @@ from .errors import GenoscopeError
 from .finer_ancestry import FinerAccuracy, FinerProvenance
 from .schemas import Capped, ErrorOut
 from .tools import (Y_CALLS_MALE_MIN, _determine_genotype, _fold_stats,
-                    _FunCtx, _gt_alleles, _has_columns, _has_pop_freq, _has_table, _hint,
+                    _FunCtx, _gt_alleles, _has_pop_freq, _has_table, _hint,
                     _HAP, _HET, _infer_ancestry, _load_panel, _looks_like_wgs,
                     _low_confidence, _meta_values, _PAR_GRCH37, _PLACEHOLDER_ALTS,
                     _sex_check, _stored_stats,
@@ -527,9 +527,8 @@ def _cap(items, n, label, caveats):
 
 
 def _mt_rows(gn):
-    dpgq = _has_columns(gn, "variants", "dp", "gq")
-    cols = "chrom, pos, ref, alt, gt, filter" + (", dp, gq" if dpgq else ", NULL dp, NULL gq")
-    return gn.execute(f"SELECT {cols} FROM variants WHERE chrom IN (?,?,?,?) ORDER BY pos, rowid",
+    return gn.execute("SELECT chrom, pos, ref, alt, gt, filter, dp, gq FROM variants "
+                      "WHERE chrom IN (?,?,?,?) ORDER BY pos, rowid",
                       _MT_CHROMS).fetchall()
 
 
@@ -984,7 +983,7 @@ def _y_check(gn) -> YCheck:
     meta = _meta_values(gn)
     stats = _stored_stats(gn, meta.get("genome_summary_stats"))
     if stats is not None:                      # precomputed: exact, and already paid for
-        _, sx, _, _ = _fold_stats(stats)
+        _, sx, _ = _fold_stats(stats)
         sampled = False
     else:                                      # D28: never the full-table aggregate
         sx, sampled = _sex_inputs_bounded(gn)
@@ -996,11 +995,10 @@ def _y_check(gn) -> YCheck:
 
 
 def _y_rows_by_pos(gn, mask):
-    dpgq = _has_columns(gn, "variants", "dp", "gq")
-    cols = "pos, ref, alt, gt, filter" + (", dp, gq" if dpgq else ", NULL dp, NULL gq")
     by_pos = {}
     for s, e in mask:
-        for r in gn.execute(f"SELECT {cols} FROM variants WHERE chrom IN (?,?) AND pos BETWEEN ? AND ?",
+        for r in gn.execute("SELECT pos, ref, alt, gt, filter, dp, gq FROM variants "
+                            "WHERE chrom IN (?,?) AND pos BETWEEN ? AND ?",
                             (*_Y_CHROMS, s, e)):
             by_pos.setdefault(int(r["pos"]), []).append(r)
     return by_pos

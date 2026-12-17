@@ -10,25 +10,41 @@ import os
 import sqlite3
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
-from datetime import datetime
-from functools import cache, lru_cache
+from functools import cache
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlparse
 
-from .errors import NotFound
+from .coverage import coverage_source
+from .errors import GenoscopeError, NotFound
 
 SCRIPT_DIR = Path(__file__).resolve().parent.parent  # repo root (mcp_server/ lives under it)
 
 
-def upload_published_ns(path: Path) -> int | None:
-    """Publication time shared by automatic MCP selection and web job recovery.
+def upload_publication(path: Path, *, validate_schema=False) -> int | Literal["pending"] | None:
+    """Publication marker shared by automatic MCP selection and web job recovery.
 
     An upload gets its publication timestamp only after all required steps succeed.
-    A PRS refresh can change the file's mtime, never its position in that order.
+    Rank by marker alone. Validate only the selected upload so an incompatible
+    result can never silently switch the user to someone else's earlier genome.
     """
     try:
-        st = path.stat()
-        return _read_publication(path, (st.st_ino, st.st_size, st.st_ctime_ns, st.st_mtime_ns))
+        if not path.is_file():
+            return None
+        # A committed marker can be in SQLite's WAL without changing file timestamps.
+        uri = path.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as db:
+            row = db.execute("SELECT value FROM meta WHERE key='published_ns'").fetchone()
+            if not row or not isinstance(row[0], str):
+                return None
+            value = row[0]
+            if value == "pending":
+                return "pending"
+            if not value.isascii() or not value.isdigit() or not (stamp := int(value)):
+                return None
+            if validate_schema:
+                require_genome_schema(db)
+            return stamp
     except sqlite3.Error as exc:
         # A transient lock leaves the date unknown. Dropping this candidate
         # would silently select a different person's older genome.
@@ -37,33 +53,13 @@ def upload_published_ns(path: Path) -> int | None:
                 sqlite3.SQLITE_IOERR, sqlite3.SQLITE_CANTOPEN):
             raise
         return None  # incomplete schema or malformed database
-    except (FileNotFoundError, ValueError, TypeError, KeyError, OverflowError):
+    except (FileNotFoundError, ValueError):
         return None  # missing, invalid or interrupted upload
 
 
-@lru_cache(maxsize=256)
-def _read_publication(path: Path, _file_version: tuple) -> int | None:
-    """Validate old uploads once per file version, avoiding a WGS scan per tool call."""
-    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.25)) as db:
-        meta = dict(db.execute(
-            "SELECT key,value FROM meta WHERE key IN "
-            "('published_ns','created_utc','total_variants','pipeline_exit_code')"))
-        if "published_ns" in meta:
-            if meta["published_ns"] == "pending":
-                return None
-            stamp = int(meta["published_ns"])
-            return stamp if stamp > 0 else None
-        # Legacy parsers committed meta and the variants together, but created
-        # their tables before parsing. A schema alone is no proof of success.
-        if meta.get("pipeline_exit_code") not in ("0", "2"):
-            return None
-        created = datetime.fromisoformat(meta["created_utc"])
-        if created.tzinfo is None:
-            return None
-        db.execute("SELECT chrom,pos,rsid,ref,alt,gt FROM variants LIMIT 0")
-        if db.execute("SELECT count(*) FROM variants").fetchone()[0] != int(meta["total_variants"]):
-            return None
-        return int(created.timestamp() * 1_000_000_000)
+def upload_published_ns(path: Path) -> int | None:
+    stamp = upload_publication(path)
+    return stamp if isinstance(stamp, int) else None
 
 
 def _newest_result() -> str | None:
@@ -109,7 +105,7 @@ def genome_demographics() -> dict:
             rows = dict(c.execute(
                 "SELECT key,value FROM meta WHERE key IN "
                 "('subject_name','subject_sex','subject_age')"))
-    except (NotFound, sqlite3.Error):
+    except (GenoscopeError, sqlite3.Error):
         return {}
     out = {}
     for key, field in (("subject_name", "name"), ("subject_sex", "sex"),
@@ -430,6 +426,25 @@ _ENV = {"genome": "GENOME_DB", "snpedia": "SNPEDIA_DB", "pubmed": "PUBMED_DB",
         "gwas": "GWAS_DB"}
 
 
+def require_genome_schema(conn: sqlite3.Connection) -> None:
+    """Validate the uploader's schema without reading any variant rows.
+
+    An input VCF may lack DP or GQ. The parser always creates both columns
+    and records missing measurements as NULL.
+    """
+    try:
+        conn.execute("SELECT v.id,v.chrom,v.pos,v.rsid,v.ref,v.alt,v.qual,v.filter,"
+                     "v.gt,v.dp,v.gq,v.info,m.key,m.value FROM variants v, meta m LIMIT 0")
+    except sqlite3.OperationalError as exc:
+        if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_ERROR:
+            raise
+        raise GenoscopeError("incompatible genome database", entity="genome",
+                             suggestion="Reprocess the original VCF with the current uploader.") from exc
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                    "AND name='callable_regions'").fetchone():
+        coverage_source(conn)
+
+
 def connect_ro(label: str) -> sqlite3.Connection:
     """Open a read-only connection to the data source named by `label`
     ('genome'|'snpedia'|'pubmed'), resolving its path now. Caller closes.
@@ -439,6 +454,13 @@ def connect_ro(label: str) -> sqlite3.Connection:
         raise NotFound(f"{label} data is not available on this server",
                        entity=label,
                        suggestion=f"set ${_ENV[label]} to a valid path")
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
+    conn = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True,
+                           check_same_thread=False)
+    try:
+        conn.row_factory = sqlite3.Row
+        if label == "genome":
+            require_genome_schema(conn)
+    except BaseException:
+        conn.close()
+        raise
     return conn

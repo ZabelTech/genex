@@ -186,13 +186,12 @@ class Finding(BaseModel):
     pub_types: list[str] | None = None
     # Intrinsic evidence strength from <PublicationType> (1..4; 4 = meta-analysis/
     # systematic review, 1 = no qualifying signal). A returned field the model
-    # weighs — NOT a hidden multiplier (evidence-tier.spec.md §3). None when the
-    # build hasn't run (column absent) — graceful degradation, no fabricated tier.
+    # weighs — NOT a hidden multiplier (evidence-tier.spec.md §3). None if unknown.
     evidence_tier: int | None = None
     evidence_label: str | None = None      # plain-words label of evidence_tier
     # type='pmid' only: whether the corpus marks the cited paper retracted. Carried for
     # the same reason as Article.retracted -- since 2026-12-14 these are returned rather
-    # than dropped, so the label must come with them. None when the column is absent.
+    # than dropped, so the label must come with them. None if unknown.
     retracted: bool | None = None
 
     # LD clumping (mcp.spec.md §7.2; snpedia findings only — odds ratios that share a
@@ -265,7 +264,7 @@ class Article(BaseModel):
     # PMID fetch or in the LIKE fallback; more negative = more relevant.
     score: float | None = None
     # Intrinsic evidence strength from <PublicationType> (1..4; see Finding).
-    # None when the build hasn't populated the column (graceful degradation).
+    # None when this paper has no recorded tier.
     evidence_tier: int | None = None
     evidence_label: str | None = None
     # Whether the corpus marks this paper retracted. Since `include_retracted` defaults
@@ -273,7 +272,7 @@ class Article(BaseModel):
     # dropped, so the label has to travel with it: `retracted_excluded` goes to 0
     # exactly when they are included, and an unmarked retraction would be served with a
     # title, an abstract and an `evidence_tier` saying how strong the evidence is.
-    # None when build_pubtypes.py has not added the column (graceful degradation).
+    # None when the status of this paper is unknown.
     retracted: bool | None = None
 
     def by_id_hint(self) -> str:

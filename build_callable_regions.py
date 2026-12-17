@@ -40,7 +40,7 @@ import sys
 from contextlib import closing
 from pathlib import Path
 
-from mcp_server.coverage import chrom_aliases, chrom_key
+from mcp_server.coverage import chrom_aliases, chrom_key, coverage_metadata
 
 ESTIMATED_HEADER = "#genoscope_coverage=estimated"
 
@@ -161,9 +161,7 @@ def build(bed_path: str, db_path: str, callable_min: float = 10.0,
           low_min: float = 1.0, *, vcf_path=None, estimated=False,
           expected_genome: os.stat_result | None = None) -> int:
     """Validate before replacing coverage. A failed import keeps the old scoring inputs."""
-    # Older jobs may reimport the estimator's sidecar. It contains interpolated
-    # depths only. Reconstruct the exclusions from the same raw input.
-    sidecar = os.path.basename(bed_path) == "callable.estimated.bed"
+    estimated_header = False
     if not 0 <= low_min <= callable_min or not math.isfinite(callable_min):
         raise ValueError("require finite thresholds 0 <= low_min <= callable_min")
     # The CLI operates on an existing upload. Standalone callers can also
@@ -175,16 +173,18 @@ def build(bed_path: str, db_path: str, callable_min: float = 10.0,
         conn.execute("CREATE TEMP TABLE excluded(k,pos INTEGER,PRIMARY KEY(k,pos)) WITHOUT ROWID")
         with _open(bed_path) as fh:
             def rows():
-                nonlocal sidecar
+                nonlocal estimated_header
                 for line in fh:
                     if line.rstrip() == ESTIMATED_HEADER:
-                        sidecar = True
+                        estimated_header = True
                     row = parse_line(line, callable_min, low_min)
                     if row is not None:
                         yield (chrom_key(row[0]), *row)
             conn.executemany("INSERT INTO incoming VALUES (?,?,?,?,?,?)", rows())
-        estimated = estimated or sidecar
-        if sidecar and not vcf_path:
+        if os.path.basename(bed_path) == "callable.estimated.bed" and not estimated_header:
+            raise ValueError("estimated BED lacks its source header. Rebuild from the raw VCF.")
+        estimated = estimated or estimated_header
+        if estimated_header and not vcf_path:
             raise ValueError("estimated coverage requires the raw VCF (--vcf)")
         if vcf_path:
             conn.executemany("INSERT OR IGNORE INTO excluded VALUES (?,?)",
@@ -198,6 +198,7 @@ def build(bed_path: str, db_path: str, callable_min: float = 10.0,
         if not vcf_path and conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='callable_regions'").fetchone():
             # A later coverage-only replacement must not erase known failed calls.
+            coverage_metadata(conn)
             old = conn.execute("SELECT chrom,start FROM callable_regions WHERE status='filtered'")
             conn.executemany("INSERT OR IGNORE INTO excluded VALUES (?,?)",
                              ((chrom_key(ch), pos) for ch, pos in old))

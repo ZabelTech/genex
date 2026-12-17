@@ -35,6 +35,7 @@ from mcp_server import config, finer_ancestry, lineage as L, tools
 from mcp_server.schemas import ErrorOut
 from mcp_server.server import mcp
 from mcp_server.tools import discover, genome_summary, infer_ancestry
+from tests import stamp_coverage
 
 for _name in ("genoscope.lineage", "genoscope.panel"):
     logging.getLogger(_name).propagate = False   # expected warnings stay off stderr
@@ -57,15 +58,13 @@ def _read(path, mode="r"):
 
 
 # ── fixtures ──────────────────────────────────────────────────────────────────────────
-def _write_genome(path, rows, *, total_variants=None, autosomes=False, callable=None,
-                  dpgq=True):
+def _write_genome(path, rows, *, total_variants=None, autosomes=False, callable=None):
     """rows: (chrom, pos, ref, alt, gt[, filter[, dp, gq]]). `total_variants` writes the meta
     value `_looks_like_wgs` reads; `autosomes` adds one row on every autosome."""
     c = sqlite3.connect(path)
-    extra = ", dp INTEGER, gq INTEGER" if dpgq else ""
-    c.executescript(f"""
+    c.executescript("""
         CREATE TABLE variants (id INTEGER PRIMARY KEY, chrom TEXT, pos INTEGER, rsid TEXT,
-            ref TEXT, alt TEXT, qual REAL, filter TEXT, gt TEXT{extra}, info TEXT);
+            ref TEXT, alt TEXT, qual REAL, filter TEXT, gt TEXT, dp INTEGER, gq INTEGER, info TEXT);
         CREATE INDEX idx_pos ON variants(chrom, pos);""")
     allrows = list(rows)
     if autosomes:
@@ -74,19 +73,16 @@ def _write_genome(path, rows, *, total_variants=None, autosomes=False, callable=
         chrom, pos, ref, alt, gt = r[:5]
         filt = r[5] if len(r) > 5 else "PASS"
         dp, gq = (r[6], r[7]) if len(r) > 7 else (40, 99)
-        if dpgq:
-            c.execute("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt,dp,gq) "
-                      "VALUES (?,?,NULL,?,?,60,?,?,?,?)", (chrom, pos, ref, alt, filt, gt, dp, gq))
-        else:
-            c.execute("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt) "
-                      "VALUES (?,?,NULL,?,?,60,?,?)", (chrom, pos, ref, alt, filt, gt))
-    if total_variants is not None:
-        c.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
-        c.execute("INSERT INTO meta VALUES ('total_variants', ?)", (str(total_variants),))
+        c.execute("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt,dp,gq) "
+                  "VALUES (?,?,NULL,?,?,60,?,?,?,?)", (chrom, pos, ref, alt, filt, gt, dp, gq))
+    c.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+    count = len(allrows) if total_variants is None else total_variants
+    c.execute("INSERT INTO meta VALUES ('total_variants', ?)", (str(count),))
     if callable is not None:
         c.execute("CREATE TABLE callable_regions (chrom TEXT, start INTEGER, end INTEGER, "
                   "status TEXT, mean_dp REAL)")
         c.executemany("INSERT INTO callable_regions VALUES (?,?,?,?,30.0)", callable)
+        stamp_coverage(c)
     c.commit()
     c.close()
     return path
@@ -1298,7 +1294,8 @@ class PaternalTests(_Base):
             sec = L._section_paternal(gn, L._Ctx(population=None, fun_ctx=L._FunCtx(),
                                                  has_track=True))
             gn.set_trace_callback(None)
-        hits = [s for s in seen if "callable_regions" in s and "sqlite_master" not in s]
+        hits = [s for s in seen if "callable_regions" in s and "sqlite_master" not in s
+                and "callable_regions_meta" not in s]
         self.assertLessEqual(len(hits), len(L._Y_CHROMS), hits)   # one read per spelling
         self.assertTrue(sec.available, sec.reason)
         self.assertEqual(sec.haplogroup, "B1a")
@@ -1306,12 +1303,12 @@ class PaternalTests(_Base):
 
     def test_bulk_track_lookup_answers_what_the_per_site_probe_would(self):
         """Why: D17 is a speed fix, not a behaviour change: the bulk read must give exactly
-        `_callable_status`'s answer, including its preference for a `callable` interval where
-        several overlap and its contig-spelling order."""
+        `_callable_status`'s answer on validated non-overlapping intervals, including
+        at boundaries and across chromosome spellings."""
         from mcp_server.tools import _callable_status
         cov = [("chrY", 3_000_100, 3_000_200, "callable"),
                ("chrY", 3_000_300, 3_000_400, "no_coverage"),
-               ("chrY", 3_000_150, 3_000_250, "no_coverage"),     # overlaps a callable one
+               ("chrY", 3_000_201, 3_000_250, "no_coverage"),
                ("Y", 3_000_500, 3_000_600, "callable")]
         self.genome(_filler(), callable=cov)
         with closing(config.connect_ro("genome")) as gn:
@@ -1668,7 +1665,7 @@ class PaternalTests(_Base):
         path = self.genome(self.MALE + _filler() + self.SEX_ROWS)
         with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as gn:
             gn.row_factory = sqlite3.Row
-            _, sx_full, _, _ = L._fold_stats(tools._variant_stats(gn))
+            _, sx_full, _ = L._fold_stats(tools._variant_stats(gn))
             sx_cheap, sampled = L._sex_inputs_bounded(gn)
             self.assertFalse(sampled)          # this fixture fits in the sample: exact
             for k, v in sx_full.items():          # every input the sex check reads
@@ -1695,7 +1692,6 @@ class PaternalTests(_Base):
             stats = tools._variant_stats(w)
             stats["stats_version"] = tools.STATS_VERSION
             stats["row_count"] = w.execute("SELECT count(*) FROM variants").fetchone()[0]
-            w.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
             w.execute("INSERT OR REPLACE INTO meta VALUES ('genome_summary_stats', ?)",
                       (json.dumps(stats),))
         with mock.patch.object(L, "_sex_inputs_bounded",
@@ -1739,7 +1735,6 @@ class PaternalTests(_Base):
             stats = tools._variant_stats(w)
             stats["row_count"] = w.execute(
                 "SELECT count(*) FROM variants").fetchone()[0] + bump_rows
-            w.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
             w.execute("INSERT OR REPLACE INTO meta VALUES ('genome_summary_stats', ?)",
                       (json.dumps(stats),))
         return stats
@@ -1773,6 +1768,7 @@ class PaternalTests(_Base):
         # a row appended after the statistics were stored: detected
         with sqlite3.connect(path) as w:
             w.execute("INSERT INTO variants(chrom,pos,ref,alt,gt) VALUES ('1',99,'A','G','0/1')")
+            w.execute("UPDATE meta SET value=? WHERE key='total_variants'", (stats["row_count"]+1,))
         with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as gn:
             gn.row_factory = sqlite3.Row
             self.assertIsNone(tools._stored_stats(gn, raw))
@@ -1815,6 +1811,7 @@ class PaternalTests(_Base):
             w.execute("DELETE FROM variants WHERE rowid IN (2, 4, 6)")
             n = w.execute("SELECT count(*) FROM variants").fetchone()[0]
             m = w.execute("SELECT max(rowid) FROM variants").fetchone()[0]
+            w.execute("UPDATE meta SET value=? WHERE key='total_variants'", (n,))
         self.assertNotEqual(n, m)                       # gaps: the cheap fact cannot decide
         with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as gn:
             gn.row_factory = sqlite3.Row

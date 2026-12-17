@@ -69,6 +69,37 @@ class IngestReview(unittest.TestCase):
                 self.assertEqual(result.status, "variant")
                 self.assertEqual(result.variants[0].gt, "1/1")
 
+    @unittest.skipUnless(shutil.which("bcftools"), "bcftools required")
+    def test_normalized_gvcf_placeholder_preserves_both_real_indel_calls(self):
+        """One multi-allelic observation splits into two real ALTs and one 0/0 row."""
+        from tests.test_clinical_variants import build_world, call, g, rec
+        from tests.test_pharmacogenomics import bsite
+
+        site = bsite("UGT1A1", "rs3064744")
+        chrom, pos = site["chrom"], site["pos37"]
+        catalog = [rec(chrom, pos, i, "C", alt, gene="UGT1A1:1")
+                   for i, alt in enumerate(("CAT", "CATAT"), 1)]
+        paths = build_world(self.root, [], catalog, [g("UGT1A1")])
+        self.raw.write_text(
+            "##fileformat=VCFv4.2\n"
+            f"##contig=<ID=chr{chrom}>\n"
+            '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+            '##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Depth">\n'
+            '##FORMAT=<ID=GQ,Number=1,Type=Integer,Description="Quality">\n'
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tSAMPLE\n"
+            f"chr{chrom}\t{pos}\t.\tC\tCAT,CATAT,<NON_REF>\t60\tPASS\t.\tGT:DP:GQ\t1/2:30:50\n")
+        split = self.root / "split.vcf"
+        subprocess.run(["bcftools", "norm", "-m", "-any", "-o", str(split), str(self.raw)],
+                       check=True, capture_output=True)
+        self.assertEqual(webapp.parse_to_sqlite(split, Path(paths["genome"]), {}), (3, 0))
+        os.environ["GENOME_DB"] = paths["genome"]
+        gene = pgx._pharmacogenomics("UGT1A1").genes[0]
+        result = next(s for s in gene.sites if s.rsid == "rs3064744")
+        self.assertEqual(result.genotype, "CATAT/CATATAT")
+        findings = call(paths)
+        self.assertEqual({f.alt for f in findings.findings}, {"CAT", "CATAT"})
+        self.assertNotIn("Conflicting calls", " ".join(findings.notes))
+
     def test_r01_filtered_and_interpolated_sites_are_not_measured(self):
         self.build_pass()
         self.assertEqual(estimate_callable_regions.main(
@@ -109,7 +140,7 @@ class IngestReview(unittest.TestCase):
                     webapp.parse_to_sqlite(self.raw, self.db, {})
                 start.assert_not_called()
 
-    def _old_upload(self, job, *, total=1, created="2025-01-01T10:00:00+00:00"):
+    def _upload(self, job, *, total=1, stamp="1"):
         directory = webapp._job_dir(job)
         directory.mkdir(parents=True)
         path = webapp._result_db(directory)
@@ -117,8 +148,10 @@ class IngestReview(unittest.TestCase):
             db.executescript(webapp.DDL)
             db.execute("INSERT INTO variants (chrom,pos,ref,alt) VALUES ('1',100,'G','T')")
             db.executemany("INSERT INTO meta VALUES (?,?)", [
-                ("created_utc", created), ("total_variants", str(total)),
+                ("created_utc", "2025-01-01T10:00:00+00:00"), ("total_variants", str(total)),
                 ("pipeline_exit_code", "0")])
+            if stamp is not None:
+                db.execute("INSERT INTO meta VALUES ('published_ns',?)", (stamp,))
         return path
 
     def test_r02_failed_parse_must_not_publish_and_recover_as_done(self):
@@ -134,7 +167,6 @@ class IngestReview(unittest.TestCase):
                 webapp.parse_to_sqlite(self.raw, result, {})
         with self.subTest(path="MCP"):
             self.assertIsNone(config.genome_db_path())
-        webapp._recover_jobs_from_disk()
         state = json.loads(webapp.status(job).body)
         with self.subTest(path="status"):
             self.assertEqual(state["state"], "error")
@@ -143,7 +175,7 @@ class IngestReview(unittest.TestCase):
             self.assertFalse(webapp._is_done(job))
 
     def test_r02_failed_rebuild_preserves_previous_result(self):
-        old = self._old_upload("existing")
+        old = self._upload("existing")
         before = old.read_bytes()
         proc = SimpleNamespace(stdout=io.StringIO(""), wait=lambda: 1)
         with patch.object(webapp, "_header_lines", return_value=self.header), \
@@ -164,32 +196,94 @@ class IngestReview(unittest.TestCase):
         proc.wait.assert_called_once()
         self.assertFalse(self.db.exists())
 
-    def test_r02_legacy_recovery_checks_metadata_and_counts(self):
-        old = self._old_upload("older")
-        good = self._old_upload("good", created="2025-02-01T10:00:00Z")
-        self._old_upload("partial", total=2, created="2025-03-01T10:00:00Z")
-        bad = self._old_upload("broken")
-        bad.write_bytes(b"not sqlite")
-        old.touch()  # a cache refresh is no reason to switch the active genome
-        self.assertEqual(config.genome_db_path(), str(good))
-        webapp._recover_jobs_from_disk()
-        self.assertTrue(webapp._is_done("older"))
-        self.assertTrue(webapp._is_done("good"))
-        for job in ("partial", "broken"):
-            self.assertEqual(webapp._get(job)["state"], "error")
-            with self.assertRaises(webapp.HTTPException):
-                webapp.download(job, "sqlite")
+    def test_only_a_positive_publication_stamp_can_make_a_result_available(self):
+        # A successful parse, matching variant count and a valid creation date
+        # are insufficient. Unmarked files must not reappear as new failed jobs.
+        for job, stamp in (("unstamped", None), ("invalid", "invalid"),
+                           ("zero", "0"), ("negative", "-1"), ("broken", "1")):
+            path = self._upload(job, stamp=stamp)
+            if job == "broken":
+                path.write_bytes(b"not sqlite")
+            (path.parent / "input.vcf").touch()
+            (path.parent / "run.log").touch()
+            with self.subTest(job=job):
+                self.assertIsNone(config.genome_db_path())
+                self.assertIsNone(webapp.current()["job_id"])
+                self.assertEqual(json.loads(webapp.status(job).body)["state"], "error")
+                self.assertFalse(webapp._is_done(job))
+                with self.assertRaises(webapp.HTTPException):
+                    webapp.download(job, "sqlite")
+                self.assertTrue(path.exists())
+        published = self._upload("good")
+        self.assertEqual(webapp.current()["job_id"], "good")
+        self.assertEqual(config.genome_db_path(), str(published))
+
+    def test_incompatible_latest_upload_must_not_fall_back_to_another_genome(self):
+        older = self._upload("first")
+        latest = self._upload("latest", stamp="2")
+        with closing(sqlite3.connect(latest)) as db, db:
+            db.execute("ALTER TABLE variants DROP COLUMN gq")
+        # A schema change can make even a previously completed job unreadable.
+        webapp._set("latest", state="done")
+        for state in ("running server", "after restart"):
+            with self.subTest(state=state):
+                self.assertEqual(config.genome_db_path(), str(latest))
+                self.assertEqual(webapp.current()["job_id"], "latest")
+                detail = json.loads(webapp.status("latest").body)
+                self.assertEqual(detail["state"], "error")
+                self.assertIn("reprocess", detail["message"].lower())
+                self.assertFalse(detail["downloads"])
+                self.assertFalse(webapp._is_done("latest"))
+                with self.assertRaises(webapp.HTTPException):
+                    webapp.download("latest", "sqlite")
+                self.assertEqual(webapp.download("first", "sqlite").path, str(older))
+            webapp._jobs.clear()
+
+    def test_restart_keeps_an_interrupted_upload_visible_but_never_publishes_it(self):
+        approved = self._upload("previous")
+        partial = self._upload("interrupted", stamp="pending")
+        (partial.parent / "input.vcf").touch()
+        self.assertEqual(webapp.current()["job_id"], "interrupted")
+        self.assertEqual(json.loads(webapp.status("interrupted").body)["state"], "error")
+        self.assertFalse(webapp._is_done("interrupted"))
+        self.assertEqual(config.genome_db_path(), str(approved))
+
+    def test_publication_is_visible_before_a_wal_checkpoint(self):
+        # A committed marker can still be in the journal. Using only the main
+        # file's timestamps would silently keep serving another person's genome.
+        first = self._upload("first")
+        latest = self._upload("latest", stamp="pending")
+        with closing(sqlite3.connect(latest)) as writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("INSERT INTO meta VALUES ('subject_name','sample')")
+            writer.commit()
+            self.assertEqual(config.genome_db_path(), str(first))
+            webapp._publish_result(latest.parent)
+            self.assertEqual(config.genome_db_path(), str(latest))
+            self.assertTrue(webapp._is_done("latest"))
+
+    def test_only_server_named_artifacts_belong_to_an_upload(self):
+        directory = self._upload("current").parent
+        for name in ("other.rsid.vcf.gz", "coverage.bed", "other.callable.bed"):
+            (directory / name).touch()
+        self.assertIsNone(webapp._coverage_track(directory))
+        self.assertEqual(json.loads(webapp.status("current").body)["downloads"], ["sqlite"])
+        with self.assertRaises(webapp.HTTPException):
+            webapp.download("current", "vcf")
+        for name in ("input.rsid.vcf.gz", "callable.bed.gz"):
+            (directory / name).touch()
+        self.assertEqual(webapp._coverage_track(directory), directory / "callable.bed.gz")
+        self.assertEqual(webapp.download("current", "vcf").path, str(directory / "input.rsid.vcf.gz"))
 
     def test_summary_cannot_mix_genomes_during_publication(self):
         os.environ.pop("PUBMED_DB", None)
         for job, stamp, count in (("first", "1", 3), ("second", "pending", 7)):
-            path = self._old_upload(job)
+            path = self._upload(job, stamp=stamp)
             with closing(sqlite3.connect(path)) as db, db:
-                db.executemany("INSERT INTO meta VALUES (?,?)",
-                               [("published_ns", stamp), ("subject_name", job)])
+                db.execute("INSERT INTO meta VALUES ('subject_name', ?)", (job,))
             with closing(sqlite3.connect(path.parent / "pubmed.sqlite")) as db, db:
-                db.execute("CREATE TABLE articles(pmid)")
-                db.executemany("INSERT INTO articles VALUES (?)", [(i,) for i in range(count)])
+                db.execute("CREATE TABLE articles(pmid, evidence_tier, retracted)")
+                db.executemany("INSERT INTO articles(pmid) VALUES (?)", [(i,) for i in range(count)])
 
         original = tools._annotation
 
@@ -207,12 +301,12 @@ class IngestReview(unittest.TestCase):
         asyncio.run(run())
 
     def test_selection_is_lazy_and_resets_after_error(self):
-        first = self._old_upload("first")
+        first = self._upload("first")
 
         @tools.tool_guard
         async def synthetic():
             self.assertEqual(await asyncio.to_thread(config.genome_db_path), str(first))
-            self._old_upload("second", created="2026-01-01T10:00:00Z")
+            self._upload("second", stamp="2")
             self.assertEqual(await asyncio.to_thread(config.genome_db_path), str(first))
             raise tools.NotFound("fixture", entity="test")
 
@@ -227,7 +321,7 @@ class IngestReview(unittest.TestCase):
         asyncio.run(run())
 
     def test_regions_honor_the_same_aliases_as_variant_queries(self):
-        genome = self._old_upload("regions", total=2)
+        genome = self._upload("regions", total=2)
         with closing(sqlite3.connect(genome)) as db, db:
             db.execute("INSERT INTO variants (chrom,pos,ref,alt) VALUES ('chrM',100,'G','T')")
         for requested, stored in (("chr1", "1"), ("MT", "chrM"), ("chrMT", "chrM")):
@@ -236,7 +330,7 @@ class IngestReview(unittest.TestCase):
                 self.assertEqual([v["chrom"] for v in region["variants"]], [stored])
 
     def test_region_row_limit_reports_only_a_lower_bound(self):
-        genome = self._old_upload("many", total=1002)
+        genome = self._upload("many", total=1002)
         with closing(sqlite3.connect(genome)) as db, db:
             db.executemany("INSERT INTO variants (chrom,pos,ref,alt) VALUES ('1',?,'G','T')",
                            [(i,) for i in range(101, 1102)])
@@ -293,8 +387,8 @@ class IngestReview(unittest.TestCase):
         self.assertEqual(webapp.clean()["removed"], 1)
 
     def test_cleanup_never_claims_an_unremoved_genome_was_deleted(self):
-        old = self._old_upload("old")
-        webapp._recover_jobs_from_disk()
+        old = self._upload("old")
+        webapp._set("old", state="done")
         # A concurrent writer may remove a temporary file before rmtree unlinks it.
         for failure in (PermissionError(), FileNotFoundError("missing journal")):
             with self.subTest(error=failure), \
@@ -307,8 +401,8 @@ class IngestReview(unittest.TestCase):
 
     def test_cleanup_distinguishes_unreadable_uploads_from_missing_uploads(self):
         self.assertEqual(webapp.clean(), {"ok": True, "removed": 0})
-        old = self._old_upload("old")
-        webapp._recover_jobs_from_disk()
+        old = self._upload("old")
+        webapp._set("old", state="done")
         with patch("os.scandir", side_effect=PermissionError), \
                 self.assertRaises(webapp.HTTPException) as unavailable:
             webapp.clean()
@@ -317,8 +411,8 @@ class IngestReview(unittest.TestCase):
         self.assertIsNotNone(webapp._get("old"))
 
     def test_cleanup_tolerates_an_already_deleted_job(self):
-        self._old_upload("old")
-        webapp._recover_jobs_from_disk()
+        self._upload("old")
+        webapp._set("old", state="done")
         remove = shutil.rmtree
 
         def removed_elsewhere(path):
@@ -330,8 +424,8 @@ class IngestReview(unittest.TestCase):
         self.assertIsNone(webapp._get("old"))
 
     def test_cleanup_does_not_forget_jobs_created_while_removing_old_files(self):
-        old = self._old_upload("old")
-        webapp._recover_jobs_from_disk()
+        old = self._upload("old")
+        webapp._set("old", state="done")
         remove = shutil.rmtree
 
         def remove_and_queue(path, **kw):
@@ -357,18 +451,16 @@ class IngestReview(unittest.TestCase):
         self.assertFalse((webapp._job_dir("slow") / "survived").exists())
 
     def test_r02_exclusive_lock_never_switches_to_a_different_genome(self):
-        self._old_upload("older")
-        latest = self._old_upload("latest", created="2025-02-01T10:00:00Z")
+        self._upload("older")
+        latest = self._upload("latest", stamp="2")
         self.assertEqual(config.genome_db_path(), str(latest))
         with closing(sqlite3.connect(latest)) as writer:
             writer.execute("BEGIN EXCLUSIVE")
-            latest.touch()  # force a cache miss during a background write
             self.assertIsNone(config.genome_db_path())
-            webapp._recover_jobs_from_disk()
-            self.assertIsNone(webapp._get("latest"))
             with self.assertRaises(webapp.HTTPException) as error:
                 webapp.status("latest")
             self.assertEqual(error.exception.status_code, 503)
+            self.assertIsNone(webapp._get("latest"))
         self.assertEqual(config.genome_db_path(), str(latest))
         self.assertEqual(json.loads(webapp.status("latest").body)["state"], "done")
 
@@ -403,7 +495,7 @@ class IngestReview(unittest.TestCase):
         return observed[0][0]
 
     def test_r02_only_publish_after_required_steps_and_recover_in_order(self):
-        old = self._old_upload("old")
+        old = self._upload("old")
         self.assertEqual(self._run_worker("new", bed=False, outcome="skipped"), str(old))
         path = webapp._result_db(webapp._job_dir("new"))
         self.assertEqual(config.genome_db_path(), str(path))
@@ -412,7 +504,6 @@ class IngestReview(unittest.TestCase):
         path.touch()
         (path.parent / "prs_refresh.log").touch()
         webapp._jobs.clear()
-        webapp._recover_jobs_from_disk()
         self.assertEqual(config.genome_db_path(), str(latest))
         self.assertEqual(webapp.current()["job_id"], "latest")
         self.assertEqual(json.loads(webapp.status("latest").body)["state"], "done")
@@ -425,7 +516,7 @@ class IngestReview(unittest.TestCase):
         self.assertEqual(config.genome_db_path(), str(latest))
 
     def test_current_reattaches_newer_upload_even_when_earlier_one_finishes(self):
-        old = self._old_upload("first")
+        old = self._upload("first")
         source = old.parent / "input.vcf"
         source.touch()
         os.utime(source, (1000, 1000))
@@ -442,19 +533,18 @@ class IngestReview(unittest.TestCase):
         self.assertEqual(webapp.current()["job_id"], "first")
 
     def test_r02_coverage_failure_keeps_previous_genome_even_after_restart(self):
-        old = self._old_upload("old")
+        old = self._upload("old")
         for bed, outcome in ((False, "failed"), (True, "skipped"), (True, "failed")):
             job = f"{bed}-{outcome}"
             self.assertEqual(self._run_worker(job, bed=bed, outcome=outcome), str(old))
             self.assertEqual(webapp._get(job)["state"], "error")
             webapp._jobs.clear()
             self.assertEqual(json.loads(webapp.status(job).body)["state"], "error")
-            webapp._recover_jobs_from_disk()
             self.assertFalse(webapp._is_done(job))
             self.assertEqual(config.genome_db_path(), str(old))
 
     def test_r14_zero_annotated_ids_still_harvests_by_position(self):
-        genome = self._old_upload("unannotated")  # chr 1, pos 100, G>T, NULL rsid
+        genome = self._upload("unannotated")  # chr 1, pos 100, G>T, NULL rsid
         loci = self.root / "loci.db"
         index = self.root / "mapping.db"
         os.environ["SNPEDIA_DB"] = str(loci)
