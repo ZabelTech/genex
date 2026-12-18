@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
-from typing import Unpack
+from typing import Annotated, Unpack
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
@@ -44,7 +44,7 @@ import sqlite_export
 from mcp_server import artifacts, config, prs_lock, prs_refresh, publication
 from mcp_server.errors import GenoscopeError
 from upload_jobs import (
-    Demographics, Job, JobFields, JobState, Outcome, Phase, SubmittedJob, TerminalJob,
+    Demographics, Enrichment, Job, JobFields, JobState, Outcome, Phase, SubmittedJob, TerminalJob,
     job_record, phase_view,
 )
 
@@ -485,7 +485,7 @@ LIT_SCRIPTS = {  # phase -> script filename
 # Prebuilt rsID->PMID indexes. When present, the pmids phase resolves by a local
 # join — instant, no NCBI, no rate limit, no cap. LitVar (build_litvar.py) is
 # text-mined; SNPedia (build_snpedia.py) is curated. Either or both are unioned
-# (deduped) by rsid_to_pmid.py; both absent falls back to the dbSNP elink path.
+# (deduped) by rsid_to_pmid.py. Remote fallback requires explicit permission.
 LITVAR_DB = SCRIPT_DIR / "data" / "litvar_rsid2pmid.sqlite"
 SNPEDIA_DB = SCRIPT_DIR / "data" / "snpedia_rsid2pmid.sqlite"
 
@@ -652,26 +652,29 @@ def _run_literature(job_id: str, job_dir: Path, log_path: Path, log,
 
     loci = Path(config.snpedia_db_path()).resolve()
     loci_args = ["--loci-db", str(loci)] if loci.is_file() else []
-    # Prefer the local joins (instant, no NCBI, no cap) when the prebuilt indexes
-    # exist; LitVar (text-mined) and SNPedia (curated) are unioned + deduped by
-    # rsid_to_pmid.py. With neither index, fall back to the dbSNP elink path.
-    local_args: list[str] = []
+    # Read the original decision on every attempt, even after a restart.
+    policy = Enrichment.load(job_dir)
+    source_args: list[str] = []
     if LITVAR_DB.is_file():
-        local_args += ["--local-db", str(LITVAR_DB)]
+        source_args += ["--local-db", str(LITVAR_DB)]
     if SNPEDIA_DB.is_file():
-        local_args += ["--snpedia-db", str(SNPEDIA_DB)]
-    if local_args:
+        source_args += ["--snpedia-db", str(SNPEDIA_DB)]
+    if source_args:
         srcs = ", ".join(p.name for p in (LITVAR_DB, SNPEDIA_DB) if p.is_file())
         log(f"pmids: local join against {srcs} (no NCBI calls)")
-    source_args = local_args or ["--source", "dbsnp"]
-    if with_rsid > 0 or loci_args:
+    elif policy.remote_dbsnp:
+        source_args = ["--source", "dbsnp"]
+    # Without a source argument the standalone CLI would query NCBI.
+    if source_args and (with_rsid > 0 or loci_args):
         run(Phase.PMIDS, "--from-sqlite", "result.sqlite", *source_args, *loci_args,
             "-o", str(work / "pmids.tsv"))
     if stages["pmids"].complete() and pmids:
-        metadata = run(Phase.METADATA, "pmids.tsv", "-o", str(work / "pubmed.sqlite"))
-        # Only a verified metadata DB can be authoritative for PMCID lookup.
-        reuse = ["--from-sqlite", "pubmed.sqlite"] if metadata else []
-        run(Phase.FULLTEXT, "pmids.tsv", "--outdir", str(work / "fulltext"), *reuse)
+        metadata = policy.remote_metadata and run(
+            Phase.METADATA, "pmids.tsv", "-o", str(work / "pubmed.sqlite"))
+        if policy.remote_fulltext:
+            # Only a verified metadata DB can be authoritative for PMCID lookup.
+            reuse = ["--from-sqlite", "pubmed.sqlite"] if metadata else []
+            run(Phase.FULLTEXT, "pmids.tsv", "--outdir", str(work / "fulltext"), *reuse)
     for ph in LIT_SCRIPTS:
         if stages[ph].status == "skipped":
             _finish_phase(job_id, ph, "skipped")
@@ -885,9 +888,8 @@ class _Upload:
         return total, with_rsid
 
     def enrich(self, with_rsid: int) -> str:
-        # Prepare genosets and reference sites first. The summary includes
-        # frequency counts when available and can fall back to a live scan.
-        self.step(Phase.CATALOGS, "prepare_catalogs.py")
+        # Build genosets locally. Site downloads are an operator task.
+        self.step(Phase.CATALOGS, "prepare_catalogs.py", "--skip-sites")
         self.step(Phase.PRS_PRECOMPUTE, "build_prs_precomputed.py", "--genome", "result.sqlite")
         self.step(Phase.ALLELE_FREQ, "build_allele_freq.py", "--genome", "result.sqlite")
         self.step(Phase.GENOME_SUMMARY, "build_genome_summary.py", "--genome", "result.sqlite")
@@ -1124,7 +1126,13 @@ async def upload(file: UploadFile,
                  coverage: UploadFile | None = File(None),
                  name: str | None = Form(None),
                  sex: str | None = Form(None),
-                 age: str | None = Form(None)):
+                 age: str | None = Form(None),
+                 remote_dbsnp: Annotated[bool, Form(
+                     description="Send rsIDs to NCBI dbSNP if no local index exists")] = False,
+                 remote_metadata: Annotated[bool, Form(
+                     description="Send PMIDs to NCBI PubMed")] = False,
+                 remote_fulltext: Annotated[bool, Form(
+                     description="Send PMIDs to NCBI as needed and PMCIDs to Amazon S3")] = False):
     if not file or not file.filename:
         raise HTTPException(400, "no file provided")
     # Validate the optional subject fields before creating any job state.
@@ -1163,6 +1171,10 @@ async def upload(file: UploadFile,
     # display + download naming.
     try:
         await asyncio.to_thread(reserve)
+        try:
+            Enrichment(remote_dbsnp, remote_metadata, remote_fulltext).save(job_dir)
+        except OSError as exc:
+            raise HTTPException(503, "Unable to save upload preferences.") from exc
         input_path = await _save_upload(file, job_dir, "input.vcf", "file")
         # Optional coverage/callability BED (e.g. mosdepth --quantize output): saved
         # as callable.bed[.gz] so the pipeline's `callable` phase ingests it before

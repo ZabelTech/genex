@@ -11,6 +11,8 @@
   .banner { padding: .6rem .8rem; border-radius: 6px; margin: 1rem 0; }
   .banner.warn { background: #fff3cd; border: 1px solid #ffe08a; }
   .banner.ok { background: #e6f4ea; border: 1px solid #b7dfc2; }
+  #enrichment { margin: 1rem 0; }
+  #enrichment label { display: block; margin: .6rem 0; }
   form { margin: 1rem 0; }
   button { padding: .5rem 1rem; font-size: 1rem; cursor: pointer; }
   button:disabled { cursor: default; opacity: .5; }
@@ -73,6 +75,18 @@ compressed max.</p>
       <option value="other">Other</option>
     </select>
     <input type="number" id="age" min="0" max="120" placeholder="Age">
+  </fieldset>
+  <fieldset id="enrichment">
+    <legend>Remote literature lookups (optional)</legend>
+    Local indexes are used when available. Leave all boxes unchecked to keep
+    enrichment on this server. These identifiers can reveal genetic information.
+    <label><input type="checkbox" name="remote_dbsnp" autocomplete="off">
+      If neither local index exists, send variant IDs (rsIDs) to NCBI dbSNP to find papers.</label>
+    <label><input type="checkbox" name="remote_metadata" autocomplete="off">
+      Send article IDs (PMIDs) to NCBI PubMed for titles and abstracts.</label>
+    <label><input type="checkbox" name="remote_fulltext" autocomplete="off">
+      Fetch open-access full text. Send PMIDs to NCBI for ID conversion if needed
+      and PubMed Central IDs (PMCIDs) to the PMC archive on Amazon S3.</label>
   </fieldset>
   <button type="submit" id="submit-btn">Upload &amp; annotate</button>
 </form>
@@ -272,7 +286,9 @@ form.addEventListener('submit', async (e) => {
   logEl.textContent = '(uploading…)';
   render();
 
-  const fd = new FormData();
+  // Permissions apply only to this upload.
+  const fd = new FormData(form);
+  for (const box of form.querySelectorAll('#enrichment input')) box.checked = false;
   fd.append('file', fileInput.files[0]);
   // Optional subject demographics — only sent when filled in.
   for (const id of ['name', 'sex', 'age']) {
@@ -362,8 +378,7 @@ document.getElementById('clean-btn').addEventListener('click', async () => {
   readyEl.hidden = true;
   downloadsEl.innerHTML = '';
   logEl.textContent = '(waiting for log…)';
-  for (const id of ['file', 'name', 'sex', 'age'])
-    document.getElementById(id).value = '';
+  form.reset();
   submitBtn.disabled = false;
   btn.disabled = false;
 });

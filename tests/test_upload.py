@@ -68,7 +68,7 @@ def test_routing_by_content():
             files = _job_files(job_id)
             assert expected in files, f"{filename!r}: expected {expected}, got {files}"
             # exactly one input file, so the other branch never also fired
-            assert files == [expected], f"{filename!r}: stray files {files}"
+            assert files == ["enrichment.json", expected], f"{filename!r}: stray files {files}"
     finally:
         webapp.run_job = orig_run
         for job_id in created:
@@ -137,7 +137,7 @@ def test_coverage_track_saved_where_pipeline_finds_it():
             found = webapp._coverage_track(webapp.UPLOADS / jid)
             if expected is None:
                 assert found is None, found
-                assert _job_files(jid) == ["input.vcf"], _job_files(jid)
+                assert _job_files(jid) == ["enrichment.json", "input.vcf"], _job_files(jid)
             else:
                 assert found is not None and found.name == expected, (cov[0], found)
                 assert found.read_bytes() == cov[1]
@@ -238,6 +238,12 @@ def test_upload_page_offers_only_the_vcf_picker():
     assert r.text.count('type="file"') == 1, "upload page has more than one file input"
     assert 'id="file"' in r.text
     assert "coverage" not in r.text.lower()
+    controls = re.findall(r'<input type="checkbox"[^>]+>', r.text)
+    assert len(controls) == 3 and all("checked" not in control for control in controls)
+    for field in ("remote_dbsnp", "remote_metadata", "remote_fulltext"):
+        assert any(f'name="{field}"' in control for control in controls)
+    for disclosure in ("rsIDs", "PMIDs", "PMCIDs", "NCBI dbSNP", "NCBI PubMed", "Amazon S3"):
+        assert disclosure in r.text
 
 
 def test_connect_page_has_a_tab_per_assistant_with_the_mcp_address():

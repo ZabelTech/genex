@@ -236,6 +236,7 @@ class PipelineWiringTests(unittest.TestCase):
 
         directory = Path(self.enterContext(tempfile.TemporaryDirectory())) / "job"
         directory.mkdir()
+        webapp.Enrichment(True, True, True).save(directory)
         source = directory / "input.vcf"
         source.write_text(VCF)
         calls = []
@@ -243,6 +244,8 @@ class PipelineWiringTests(unittest.TestCase):
 
         def step(job, phase, log_path, job_dir, script, *args):
             from tests.test_optional_outputs import successful_step
+            if phase == "catalogs":
+                self.assertEqual(args, ("--skip-sites",))
             calls.append((phase, script))
             successful_step(script, args)
             return 0

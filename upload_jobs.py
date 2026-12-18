@@ -5,8 +5,49 @@ for jobs recovered from disk.
 """
 from __future__ import annotations
 
+from dataclasses import asdict, dataclass
 from enum import StrEnum, auto
+import json
+from pathlib import Path
 from typing import Literal, NotRequired, TypedDict
+
+
+def _unique_record(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    record = dict(pairs)
+    if len(record) != len(pairs):
+        raise ValueError("Duplicate enrichment field")
+    return record
+
+
+@dataclass(frozen=True)
+class Enrichment:
+    """One upload's outbound permissions. Only its server-written record grants access."""
+
+    remote_dbsnp: bool
+    remote_metadata: bool
+    remote_fulltext: bool
+
+    def save(self, directory: Path) -> None:
+        record = {"job_id": directory.name, **asdict(self)}
+        with (directory / "enrichment.json").open("x", encoding="utf-8") as out:
+            json.dump(record, out)
+
+    @classmethod
+    def load(cls, directory: Path) -> Enrichment:
+        # Legacy, incomplete, copied or damaged records never authorize a call.
+        local = cls(False, False, False)
+        path = directory / "enrichment.json"
+        try:
+            if path.is_symlink() or not path.is_file():
+                return local
+            record = json.loads(path.read_bytes(), object_pairs_hook=_unique_record)
+            if not isinstance(record, dict) or record.pop("job_id", None) != directory.name:
+                return local
+            if any(type(value) is not bool for value in record.values()):
+                return local
+            return cls(**record)  # all three fields required, no extras
+        except (OSError, ValueError, TypeError, RecursionError):
+            return local
 
 
 class Phase(StrEnum):

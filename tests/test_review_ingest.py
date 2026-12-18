@@ -883,6 +883,7 @@ class IngestReview(unittest.TestCase):
         for failed, script in scripts.items():
             directory = webapp._job_dir(failed)
             directory.mkdir(parents=True)
+            webapp.Enrichment(True, True, True).save(directory)
             live = []
 
             def run(command, **kwargs):
@@ -955,6 +956,7 @@ class IngestReview(unittest.TestCase):
         loci = self.root / "snpedia.db"
         os.environ["SNPEDIA_DB"] = str(loci)
         directory = self._upload("demo", stamp="pending").parent
+        webapp.Enrichment(True, False, False).save(directory)
         with patch.object(webapp, "SNPEDIA_DB", self.root / "no-index"), \
                 patch.object(webapp, "LITVAR_DB", self.root / "no-litvar"), \
                 patch.object(webapp, "_safe_step", return_value="skipped") as run:

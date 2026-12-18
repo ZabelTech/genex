@@ -104,6 +104,7 @@ class OptionalOutputs(unittest.TestCase):
         with publication.writer(job.parent):
             publication.reserve(job.parent, name)
         job.mkdir()
+        webapp.Enrichment(True, True, True).save(job)
         with closing(sqlite3.connect(job / "result.sqlite")) as db, db:
             db.executescript(webapp.DDL)
             db.execute("INSERT INTO meta VALUES ('published_ns','pending')")
@@ -253,6 +254,7 @@ class OptionalOutputs(unittest.TestCase):
         with publication.writer(job.parent):
             publication.reserve(job.parent, job.name)
         job.mkdir()
+        webapp.Enrichment(True, True, False).save(job)
         source = job / "input.vcf"
         source.write_text(VCF)
 
