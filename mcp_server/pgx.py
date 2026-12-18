@@ -31,8 +31,9 @@ from .errors import GenoscopeError, NotFound
 from .schemas import Capped, ErrorOut
 from .genotypes import gt_alleles
 from .sqlite_checks import has_table
+from .tool_guard import tool_guard
 from .tools import (_PLACEHOLDER_ALTS, _callable_status,
-                    _looks_like_wgs, _low_confidence, tool_guard)
+                    _looks_like_wgs, _low_confidence)
 
 _log = logging.getLogger("genoscope.pgx")
 

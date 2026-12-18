@@ -34,9 +34,10 @@ from .finer_ancestry import FinerAccuracy, FinerProvenance
 from .schemas import Capped, ErrorOut
 from .genotypes import gt_alleles
 from .sqlite_checks import has_table
+from .tool_guard import tool_guard
 from .tools import (Y_CALLS_MALE_MIN, _determine_genotype, _FunCtx, _has_pop_freq, _hint,
                     _infer_ancestry, _load_panel, _looks_like_wgs, _low_confidence,
-                    _NO_RSID_NOTE, _PLACEHOLDER_ALTS, _sex_check, tool_guard)
+                    _NO_RSID_NOTE, _PLACEHOLDER_ALTS, _sex_check)
 from .variant_stats import HAP, HET, PAR_GRCH37, fold_stats, meta_values, stored_stats
 
 _log = logging.getLogger("genoscope.lineage")

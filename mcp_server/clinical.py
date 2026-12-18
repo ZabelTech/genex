@@ -41,8 +41,9 @@ from .call_quality import clear_winner, independent_references
 from .errors import GenoscopeError, NotFound
 from .schemas import CallQuality, Capped, ErrorOut
 from .sqlite_checks import has_columns
+from .tool_guard import tool_guard
 from .tools import (_LIVE_NOTE, _NO_RSID_NOTE, _PLACEHOLDER_ALTS, _looks_like_wgs,
-                    _low_confidence, _sex_check, tool_guard)
+                    _low_confidence, _sex_check)
 from .variant_stats import PAR_GRCH37, fold_stats, meta_values, stored_stats, variant_stats
 
 _log = logging.getLogger("genoscope.acmg")

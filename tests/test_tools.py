@@ -21,8 +21,8 @@ from contextlib import contextmanager
 from mcp_server.resources import _cap_region, mesh_vocabulary_resource
 from mcp_server.schemas import (Article, ErrorOut, Finding, FindingsOut,
                                 LiteratureOut, VariantOut, VariantsOut)
-from mcp_server.tools import (_cap_response, query_findings, query_variant,
-                              search_literature)
+from mcp_server.tool_guard import cap_response
+from mcp_server.tools import query_findings, query_variant, search_literature
 from tests import stamp_coverage
 
 
@@ -1156,11 +1156,11 @@ class ToolTests(unittest.TestCase):
         out = self._lit(3, abstract_len=50)
         exact = len(out.model_dump_json())
         with budget(exact):                                   # exactly N fits
-            r = _cap_response(self._lit(3, abstract_len=50), {})
+            r = cap_response(self._lit(3, abstract_len=50), {})
         self.assertFalse(r.truncated)
         self.assertEqual(r.returned, 3)
         with budget(exact - 1):                               # N-1 forces a shed
-            r2 = _cap_response(self._lit(3, abstract_len=50), {})
+            r2 = cap_response(self._lit(3, abstract_len=50), {})
         self.assertTrue(r2.truncated)
         self.assertLess(r2.returned, 3)
 
@@ -1170,7 +1170,7 @@ class ToolTests(unittest.TestCase):
         out = self._lit(8)
         full = len(out.model_dump_json())
         with budget(full // 2):
-            r = _cap_response(out, {})
+            r = cap_response(out, {})
         self.assertTrue(r.truncated)
         self.assertEqual(r.total_matches, 8)                  # full count untouched
         self.assertTrue(0 < len(r.articles) < 8)
@@ -1190,7 +1190,7 @@ class ToolTests(unittest.TestCase):
             full = len(out.model_dump_json())
             tot = out.total_matches
             with budget(full // 2):
-                r = _cap_response(out, {})
+                r = cap_response(out, {})
             lst = getattr(r, type(r).LIST_FIELD)
             self.assertTrue(r.truncated, type(r).__name__)
             self.assertTrue(0 < len(lst) < 6, type(r).__name__)
@@ -1203,20 +1203,20 @@ class ToolTests(unittest.TestCase):
         out = self._lit(8)
         full = len(out.model_dump_json())
         with budget(full // 2):
-            r = _cap_response(out, {"offset": 10})
+            r = cap_response(out, {"offset": 10})
         self.assertIn(f"offset={10 + r.returned}", r.truncation)
 
     def test_cap_hard_errors_on_irreducible_item(self):
         # Criterion 4: a single item bigger than the whole budget can't be returned
         # inline (no clamped half-prose) -> ErrorOut naming the by-id retrieval.
         with budget(500):
-            r = _cap_response(FindingsOut(total_matches=1, findings=[
+            r = cap_response(FindingsOut(total_matches=1, findings=[
                 Finding(type="snpedia", id="rs1815739", content="z" * 5000)]), {})
         self.assertIsInstance(r, ErrorOut)
         self.assertEqual(r.error_type, "response_too_large")
         self.assertIn("query_findings(rsid='rs1815739')", r.suggestion)
         with budget(500):
-            r2 = _cap_response(LiteratureOut(query="q", total_matches=1, returned=1, articles=[
+            r2 = cap_response(LiteratureOut(query="q", total_matches=1, returned=1, articles=[
                 Article(pmid="999", authors=[], has_fulltext=False, abstract="z" * 5000)]), {})
         self.assertIsInstance(r2, ErrorOut)
         self.assertIn("search_literature(pmid='999')", r2.suggestion)

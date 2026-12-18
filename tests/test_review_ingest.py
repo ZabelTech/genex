@@ -21,6 +21,8 @@ import build_callable_regions
 import estimate_callable_regions
 import webapp
 from mcp_server import config, pgx, resources, tools
+from mcp_server.errors import NotFound
+from mcp_server.tool_guard import tool_guard
 
 
 VCF = """##fileformat=VCFv4.2
@@ -338,12 +340,12 @@ class IngestReview(unittest.TestCase):
     def test_selection_is_lazy_and_resets_after_error(self):
         first = self._upload("first")
 
-        @tools.tool_guard
+        @tool_guard
         async def synthetic():
             self.assertEqual(await asyncio.to_thread(config.genome_db_path), str(first))
             self._upload("second", stamp="2")
             self.assertEqual(await asyncio.to_thread(config.genome_db_path), str(first))
-            raise tools.NotFound("fixture", entity="test")
+            raise NotFound("fixture", entity="test")
 
         async def run():
             with patch.object(config, "_newest_result", wraps=config._newest_result) as select:

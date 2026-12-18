@@ -17,7 +17,8 @@ from .app import mcp
 from .errors import GenoscopeError
 from .schemas import Capped, ErrorOut
 from .sqlite_checks import has_table
-from .tools import _pubmed, tool_guard
+from .tool_guard import tool_guard
+from .tools import _pubmed
 
 KINDS = ("prs_topics", "mesh")
 _DEFAULT_LIMIT = 50

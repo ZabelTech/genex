@@ -1661,7 +1661,7 @@ class PrsPrecomputeSignatureTests(unittest.TestCase):
 
 
 class PrsResponseBudgetTests(unittest.TestCase):
-    """`PrsOut` is a `Capped` model, so `_cap_response` must keep even the widest possible
+    """`PrsOut` is a `Capped` model, so `cap_response` must keep even the widest possible
     response inside `config.max_response_chars()`. Pinned here because the two caveat
     tokens this spec adds (`platform_sensitive`, `reference_distribution_outdated`, the
     longest names in the set) widen every factor, and `validation` widens it further: a
@@ -1695,7 +1695,7 @@ class PrsResponseBudgetTests(unittest.TestCase):
 
     def test_widest_response_stays_inside_the_cap(self):
         from mcp_server import config
-        from mcp_server.tools import _cap_response
+        from mcp_server.tool_guard import cap_response
         budget = config.max_response_chars()
         self.assertEqual(budget, 100000)
         out = PrsOut(total_matches=100,
@@ -1704,7 +1704,7 @@ class PrsResponseBudgetTests(unittest.TestCase):
                      notes=["results collapsed to one score per trait (the best-graded, "
                             "then highest coverage); call without best_per_trait for "
                             "every score of a trait (see other_scores_for_trait)"])
-        capped = _cap_response(out, {"offset": 0})
+        capped = cap_response(out, {"offset": 0})
         self.assertIsInstance(capped, PrsOut)      # never a response_too_large error
         self.assertLessEqual(len(capped.model_dump_json()), budget)
         self.assertTrue(capped.truncated)          # shed, not hard-errored
@@ -1713,9 +1713,9 @@ class PrsResponseBudgetTests(unittest.TestCase):
     def test_one_widest_factor_fits_whole(self):
         """The limit case `cap()` cannot shed its way out of: a page of one."""
         from mcp_server import config
-        from mcp_server.tools import _cap_response
+        from mcp_server.tool_guard import cap_response
         out = PrsOut(total_matches=1, factors=[self._widest_factor(0)])
-        capped = _cap_response(out, {"offset": 0})
+        capped = cap_response(out, {"offset": 0})
         self.assertIsInstance(capped, PrsOut)
         self.assertFalse(capped.truncated)
         self.assertLessEqual(len(capped.model_dump_json()),

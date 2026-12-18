@@ -20,7 +20,7 @@ OFFLINE = ("build_prs_distributions", "build_prs_precomputed", "mcp_server.prs_r
            "mcp_server.prs_lock", "mcp_server.sqlite_checks",
            "mcp_server.genotypes", "mcp_server.scoring", "mcp_server.prs_store",
            "mcp_server.finer_ancestry", "mcp_server.frequencies", "mcp_server.schemas",
-           "mcp_server.variant_stats")
+           "mcp_server.variant_stats", "mcp_server.tool_guard", "mcp_server.usage")
 
 
 def blocked(name):
