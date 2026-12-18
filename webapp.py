@@ -26,8 +26,10 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, closing, contextmanager, suppress
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Unpack
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
@@ -37,6 +39,9 @@ from starlette.requests import Request
 import ncbi_eutils as ncbi
 from mcp_server import config, prs_refresh
 from mcp_server.errors import GenoscopeError
+from upload_jobs import (
+    Demographics, Job, JobFields, JobState, Outcome, Phase, SubmittedJob, job_record, phase_view,
+)
 
 # ─── Paths / config ───────────────────────────────────────────────────────
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -55,21 +60,6 @@ PIPELINE_TIMEOUT = 2 * 60 * 60  # 2 h hard ceiling (preflight removes the worst 
 LIT_TIMEOUT = 6 * 60 * 60  # generous backstop per literature step ("no cap" chosen)
 LOG_TAIL_LINES = 50
 INSERT_BATCH = 5000
-
-# Canonical work phases shown as a stepper in the UI, in execution order.
-# normalize/annotate/build_db produce the annotation result; the last three are
-# the best-effort literature pipeline (rsID -> PMID -> metadata -> full text).
-WORK_PHASES = [
-    ("normalize", "Normalize"),
-    ("annotate", "Annotate rsIDs"),
-    ("build_db", "Build database"),
-    ("callable", "Callable regions"),
-    ("catalogs", "Prepare catalogs"),
-    ("prs_precompute", "PRS precompute"),
-    ("pmids", "Find PubMed IDs"),
-    ("metadata", "PubMed metadata"),
-    ("fulltext", "Full text"),
-]
 
 # ─── Build/style detection (mirrors annotate_rsids.sh) ────────────────────
 _BUILD_BY_LEN = {"249250621": "GRCh37", "248956422": "GRCh38"}
@@ -129,38 +119,51 @@ def dbsnp_ready(build: str, style: str) -> bool:
 
 # ─── Job registry ─────────────────────────────────────────────────────────
 # In-memory; disk (uploads/<id>/) is the source of truth for completed results.
-_jobs: dict[str, dict] = {}
+_jobs: dict[str, Job] = {}
 _jobs_lock = threading.Lock()
 _executor = ThreadPoolExecutor(max_workers=1)  # one annotation at a time
 
 
-def _set(job_id: str, **fields) -> None:
+def _set(job_id: str, *, state: JobState | None = None, **fields: Unpack[JobFields]) -> None:
     with _jobs_lock:
-        _jobs.setdefault(job_id, {}).update(fields)
+        current = _jobs.get(job_id)
+        if current is None:
+            _jobs[job_id] = job_record(state or "running", fields)
+        else:
+            current.update(fields)
+            if state is not None:
+                _jobs[job_id] = job_record(state, current)
 
 
-def _get(job_id: str) -> dict | None:
+def _get(job_id: str) -> Job | None:
     with _jobs_lock:
-        j = _jobs.get(job_id)
-        return dict(j) if j else None
+        job = _jobs.get(job_id)
+        if job is None:
+            return None
+        snapshot = job.copy()
+        if "phase_log" in job:
+            snapshot["phase_log"] = job["phase_log"].copy()
+        if "phase_outcomes" in job:
+            snapshot["phase_outcomes"] = job["phase_outcomes"].copy()
+        return snapshot
 
 
-def _enter_phase(job_id: str, phase: str) -> None:
+def _enter_phase(job_id: str, phase: Phase) -> None:
     """Record a phase transition with its start time, under the lock."""
     now = time.time()
     with _jobs_lock:
-        j = _jobs.setdefault(job_id, {})
+        j = _jobs.setdefault(job_id, {"state": "running"})
         j["phase"] = phase
         j.setdefault("phase_log", []).append((phase, now))
 
 
-def _finish_phase(job_id: str, phase: str, status: str) -> None:
+def _finish_phase(job_id: str, phase: Phase, status: Outcome) -> None:
     """Record an explicit terminal outcome for a phase: 'done' | 'failed' |
     'skipped'. Lets best-effort literature phases display accurately even when
     the job overall still finishes 'done'."""
     now = time.time()
     with _jobs_lock:
-        j = _jobs.setdefault(job_id, {})
+        j = _jobs.setdefault(job_id, {"state": "running"})
         j.setdefault("phase_outcomes", {})[phase] = (status, now)
 
 
@@ -194,8 +197,8 @@ def _coverage_track(job_dir: Path) -> Path | None:
 
 
 def _orig_stem(job_id: str) -> str:
-    j = _get(job_id) or {}
-    name = j.get("source_filename") or "result"
+    j = _get(job_id)
+    name = (j and j.get("source_filename")) or "result"
     return re.sub(r"\.vcf(\.gz)?$", "", name, flags=re.IGNORECASE) or "result"
 
 
@@ -206,7 +209,7 @@ def _publication(job_dir: Path, *, validate_schema=False):
         raise HTTPException(503, "Result temporarily unavailable. Please retry.") from exc
 
 
-def _job_status(job_id: str) -> dict:
+def _job_status(job_id: str) -> Job:
     """Recover on demand. Check the same result for status and every download."""
     j = _get(job_id)
     if j is not None and j.get("state") != "done":
@@ -222,7 +225,10 @@ def _job_status(job_id: str) -> dict:
         if isinstance(stamp, int):
             return j or {"state": "done", "message": "(recovered from disk)"}
         message = "Incomplete or unavailable result. Reprocess the original VCF."
-    return {**(j or {}), "state": "error", "message": message}
+    if j is None:
+        return {"state": "error", "message": message}
+    j["message"] = message
+    return job_record("error", j)
 
 
 def _is_done(job_id: str) -> bool:
@@ -397,9 +403,9 @@ def _write_variants(vcf: Path, db_path: Path, meta: dict, header: list[str],
 
 # ─── Literature pipeline (best-effort, post-annotation) ───────────────────
 LIT_SCRIPTS = {  # phase -> script filename
-    "pmids": "rsid_to_pmid.py",
-    "metadata": "pmid_metadata.py",
-    "fulltext": "pmc_fulltext.py",
+    Phase.PMIDS: "rsid_to_pmid.py",
+    Phase.METADATA: "pmid_metadata.py",
+    Phase.FULLTEXT: "pmc_fulltext.py",
 }
 # Prebuilt rsID->PMID indexes. When present, the pmids phase resolves by a local
 # join — instant, no NCBI, no rate limit, no cap. LitVar (build_litvar.py) is
@@ -409,13 +415,13 @@ LITVAR_DB = SCRIPT_DIR / "data" / "litvar_rsid2pmid.sqlite"
 SNPEDIA_DB = SCRIPT_DIR / "data" / "snpedia_rsid2pmid.sqlite"
 
 
-def _run_step(job_id: str, phase: str, log_path: Path, job_dir: Path,
+def _run_step(job_id: str, phase: Phase, log_path: Path, job_dir: Path,
               script: str, *args: str) -> int:
     """Run one literature script as a subprocess of this interpreter (so
     ncbi_eutils imports resolve and the venv is reused), teeing its output to the
     run log. Inherits the environment (NCBI_EMAIL/NCBI_API_KEY). Returns the rc."""
     _enter_phase(job_id, phase)
-    timeout = prs_refresh.PRS_TIMEOUT if phase == "prs_precompute" else LIT_TIMEOUT
+    timeout = prs_refresh.PRS_TIMEOUT if phase == Phase.PRS_PRECOMPUTE else LIT_TIMEOUT
     with open(log_path, "a") as logfh:
         logfh.write(f"\n=== {phase}: {script} {' '.join(args)} ===\n")
         logfh.flush()
@@ -425,13 +431,13 @@ def _run_step(job_id: str, phase: str, log_path: Path, job_dir: Path,
             text=True, timeout=timeout).returncode
 
 
-def _safe_step(job_id: str, phase: str, log_path: Path, job_dir: Path,
-               log, script: str, *args: str) -> str:
+def _safe_step(job_id: str, phase: Phase, log_path: Path, job_dir: Path,
+               log, script: str, *args: str) -> Outcome:
     """Run a step and record its outcome. rc 0 -> done, 2 -> skipped (nothing to
     do), anything else (or an exception/timeout) -> failed. Never raises."""
     try:
         rc = _run_step(job_id, phase, log_path, job_dir, script, *args)
-        outcome = "done" if rc == 0 else ("skipped" if rc == 2 else "failed")
+        outcome: Outcome = "done" if rc == 0 else ("skipped" if rc == 2 else "failed")
         log(f"{phase}: exit {rc} -> {outcome}")
     except Exception as e:  # noqa: BLE001 — best-effort; degrade this step
         outcome = "failed"
@@ -518,7 +524,7 @@ def _run_literature(job_id: str, job_dir: Path, log_path: Path, log,
     loci = Path(config.snpedia_db_path()).resolve()
     loci_args = ["--loci-db", str(loci)] if loci.is_file() else []
     if with_rsid <= 0 and not loci_args:
-        for ph in ("pmids", "metadata", "fulltext"):
+        for ph in (Phase.PMIDS, Phase.METADATA, Phase.FULLTEXT):
             _finish_phase(job_id, ph, "skipped")
         log("No rsIDs annotated — skipping literature pipeline.")
         return "Literature: skipped (no rsIDs)."
@@ -535,11 +541,11 @@ def _run_literature(job_id: str, job_dir: Path, log_path: Path, log,
         srcs = ", ".join(p.name for p in (LITVAR_DB, SNPEDIA_DB) if p.is_file())
         log(f"pmids: local join against {srcs} (no NCBI calls)")
     source_args = local_args or ["--source", "dbsnp"]
-    pmids = _safe_step(job_id, "pmids", log_path, job_dir, log,
-                       LIT_SCRIPTS["pmids"], "--from-sqlite", "result.sqlite",
+    pmids = _safe_step(job_id, Phase.PMIDS, log_path, job_dir, log,
+                       LIT_SCRIPTS[Phase.PMIDS], "--from-sqlite", "result.sqlite",
                        *source_args, *loci_args, "-o", "pmids.tsv")
     if pmids != "done":
-        for ph in ("metadata", "fulltext"):
+        for ph in (Phase.METADATA, Phase.FULLTEXT):
             _finish_phase(job_id, ph, "skipped")
         return f"Literature: PMID lookup {pmids}; metadata/full-text skipped."
 
@@ -547,8 +553,8 @@ def _run_literature(job_id: str, job_dir: Path, log_path: Path, log,
     # pmid_metadata.py builds the articles_fts relevance index itself after the
     # upsert, so the MCP-served corpus (config.pubmed_db_path → genome sibling)
     # ranks well with no extra step here.
-    _safe_step(job_id, "metadata", log_path, job_dir, log,
-               LIT_SCRIPTS["metadata"], "pmids.tsv", "-o", "pubmed.sqlite")
+    _safe_step(job_id, Phase.METADATA, log_path, job_dir, log,
+               LIT_SCRIPTS[Phase.METADATA], "pmids.tsv", "-o", "pubmed.sqlite")
     # When metadata produced pubmed.sqlite, reuse the PMCIDs it already captured
     # (authoritative) so fulltext skips the slow PMID->PMCID ID-Converter pass —
     # only PMIDs metadata missed get resolved. If the DB is absent (metadata
@@ -556,8 +562,8 @@ def _run_literature(job_id: str, job_dir: Path, log_path: Path, log,
     ft_args = ["pmids.tsv", "--outdir", "fulltext"]
     if (job_dir / "pubmed.sqlite").is_file():
         ft_args += ["--from-sqlite", "pubmed.sqlite"]
-    ft = _safe_step(job_id, "fulltext", log_path, job_dir, log,
-                    LIT_SCRIPTS["fulltext"], *ft_args)
+    ft = _safe_step(job_id, Phase.FULLTEXT, log_path, job_dir, log,
+                    LIT_SCRIPTS[Phase.FULLTEXT], *ft_args)
     if ft == "done":
         _make_tgz(job_dir / "fulltext", job_dir / "fulltext.tgz", log)
     return _lit_summary(job_dir)
@@ -571,59 +577,68 @@ def run_job(job_id: str, input_path: Path) -> None:
         _run_job_body(job_id, input_path)
 
 
-def _run_job_body(job_id: str, input_path: Path) -> None:
-    job_dir = _job_dir(job_id)
-    log_path = job_dir / "run.log"
-    _set(job_id, state="running", phase="preparing", started=time.time())
+class _InputRejected(Exception):
+    """Validation or preflight error already written to the run log."""
 
-    def log(msg: str) -> None:
-        with open(log_path, "a") as fh:
+
+@dataclass(frozen=True)
+class _Upload:
+    job_id: str
+    input_path: Path
+    directory: Path
+
+    @property
+    def log_path(self) -> Path:
+        return self.directory / "run.log"
+
+    def log(self, msg: str) -> None:
+        with open(self.log_path, "a") as fh:
             fh.write(msg + "\n")
 
-    def finish(**fields) -> None:
-        _set(job_id, ended_at=time.time(), **fields)
+    def step(self, phase: Phase, script: str, *args: str) -> Outcome:
+        return _safe_step(self.job_id, phase, self.log_path, self.directory, self.log, script, *args)
 
-    try:
-        # 1. Validate it's a readable VCF + detect build/style.
+    def validate(self) -> tuple[str, str]:
         # If gzip, check integrity first so a truncated/corrupt upload gives a
         # clear error instead of a generic bcftools "not a readable VCF".
-        if input_path.name.endswith(".gz"):
-            chk = subprocess.run(["gzip", "-t", str(input_path)],
+        if self.input_path.name.endswith(".gz"):
+            chk = subprocess.run(["gzip", "-t", str(self.input_path)],
                                  capture_output=True, text=True)
             if chk.returncode != 0:
                 msg = ("upload is gzip but corrupt or truncated — re-create it "
                        f"and re-upload ({chk.stderr.strip()})")
-                log("VALIDATION FAILED: " + msg)
-                finish(state="error", message=msg)
-                return
+                self.log("VALIDATION FAILED: " + msg)
+                raise _InputRejected(msg)
         try:
-            header = _header_lines(input_path)
+            header = _header_lines(self.input_path)
         except subprocess.CalledProcessError as e:
             raise RuntimeError(f"not a readable VCF: {e.stderr.strip()}") from e
 
         build = detect_build(header)
         style = detect_chr_style(header)
-        log(f"Detected build={build}, chr_style={style}")
-        _set(job_id, build=build, chr_style=style)
+        self.log(f"Detected build={build}, chr_style={style}")
+        _set(self.job_id, build=build, chr_style=style)
 
-        # 2. Preflight dbSNP — never trigger the 25 GB auto-download from here.
+        # Preflight dbSNP — never trigger the 25 GB auto-download from here.
         if not dbsnp_ready(build, style):
             db = f"ref/dbsnp_{build}_{style}.vcf.gz"
             msg = (f"dbSNP not ready for {build}/{style}: missing {db}(.tbi). "
                    "The cache is incomplete or absent; complete it offline. "
                    "The app will not download 25 GB.")
-            log("PREFLIGHT FAILED: " + msg)
-            finish(state="error", message=msg)
-            return
+            self.log("PREFLIGHT FAILED: " + msg)
+            raise _InputRejected(msg)
 
         _require_one_sample(header)
-        # 3. Run the existing pipeline (writes <base>.rsid.vcf.gz).
+        return build, style
+
+    def annotate(self) -> tuple[Path, int, str | None]:
+        input_path, job_id = self.input_path, self.job_id
         # Stream stdout line-by-line so we can detect phase markers and capture
         # the post-normalization variant count live, while still teeing to run.log.
-        log(f"Launching annotate_vcf.sh on {input_path.name} ...")
+        self.log(f"Launching annotate_vcf.sh on {input_path.name} ...")
         proc = subprocess.Popen(
             ["bash", str(ANNOTATE), str(input_path)],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=str(job_dir),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=str(self.directory),
             text=True, bufsize=1, start_new_session=True,
         )
         timed_out = threading.Event()
@@ -639,17 +654,17 @@ def _run_job_body(job_id: str, input_path: Path) -> None:
             _stop_pipeline()
 
         watchdog = threading.Timer(PIPELINE_TIMEOUT, _kill_on_timeout)
-        watchdog.start()
         try:
             assert proc.stdout is not None
-            with proc.stdout, open(log_path, "a") as logfh:
+            with proc.stdout, open(self.log_path, "a") as logfh:
+                watchdog.start()
                 for line in proc.stdout:
                     logfh.write(line)
                     logfh.flush()
                     if "=== Stage 1" in line:
-                        _enter_phase(job_id, "normalize")
+                        _enter_phase(job_id, Phase.NORMALIZE)
                     elif "=== Stage 2" in line:
-                        _enter_phase(job_id, "annotate")
+                        _enter_phase(job_id, Phase.ANNOTATE)
                     m = re.search(r"Variants after PASS\+norm:\s*(\d+)", line)
                     if m:
                         _set(job_id, total_variants=int(m.group(1)))
@@ -660,7 +675,7 @@ def _run_job_body(job_id: str, input_path: Path) -> None:
             raise
         finally:
             watchdog.cancel()
-        log(f"Pipeline exit code: {rc}")
+        self.log(f"Pipeline exit code: {rc}")
 
         if timed_out.is_set():
             raise RuntimeError(
@@ -673,20 +688,22 @@ def _run_job_body(job_id: str, input_path: Path) -> None:
             # + indexing the output. Treat as soft success but surface it.
             soft_warning = ("Pipeline reported zero new rsIDs (exit 2) — check "
                             "normalization/positions. Result still produced.")
-            log("WARNING: " + soft_warning)
+            self.log("WARNING: " + soft_warning)
         elif rc != 0:
             raise RuntimeError(f"pipeline failed (exit {rc}); see run.log")
 
-        # 4. Locate output.
         final = _artifact_path(job_id, "vcf")
         if final is None:
             raise RuntimeError("annotated VCF not found after pipeline")
+        return final, rc, soft_warning
 
-        # 5. Parse to SQLite.
-        log(f"Parsing {final.name} -> result.sqlite ...")
-        _enter_phase(job_id, "build_db")
+    def build_database(self, final: Path, build: str, style: str, rc: int) -> tuple[int, int]:
+        job_id, job_dir = self.job_id, self.directory
+        self.log(f"Parsing {final.name} -> result.sqlite ...")
+        _enter_phase(job_id, Phase.BUILD_DB)
         _set(job_id, parsed_variants=0)
-        job = _get(job_id) or {}
+        job = _get(job_id)
+        assert job is not None
         meta = {
             "source_filename": job.get("source_filename", ""),
             "build": build,
@@ -697,77 +714,68 @@ def _run_job_body(job_id: str, input_path: Path) -> None:
         }
         # Subject demographics captured at upload (optional) -> result.sqlite meta,
         # where the MCP server reads them for its description (config.genome_demographics).
-        for k in ("subject_name", "subject_sex", "subject_age"):
-            if job.get(k):
-                meta[k] = job[k]
+        for key, value in (("subject_name", job.get("subject_name")),
+                           ("subject_sex", job.get("subject_sex")),
+                           ("subject_age", job.get("subject_age"))):
+            if value:
+                meta[key] = value
         total, with_rsid = parse_to_sqlite(
             final, _result_db(job_dir), meta,
             progress_cb=lambda n: _set(job_id, parsed_variants=n))
-        log(f"Wrote {total} variants ({with_rsid} with rsID) to result.sqlite")
-        for ph in ("normalize", "annotate", "build_db"):
+        self.log(f"Wrote {total} variants ({with_rsid} with rsID) to result.sqlite")
+        for ph in (Phase.NORMALIZE, Phase.ANNOTATE, Phase.BUILD_DB):
             _finish_phase(job_id, ph, "done")
 
-        # 5a. Both coverage paths need the original VCF to mask filtered calls.
-        # Only the estimator may skip (no usable depth or filtered calls).
+        # Both paths mask filtered calls using the original VCF. Only the
+        # estimator can skip, when it has neither depth nor calls to mask.
         cov = _coverage_track(job_dir)
         if cov is not None:
-            outcome = _safe_step(job_id, "callable", log_path, job_dir, log,
-                                 "build_callable_regions.py", cov.name, "--genome",
-                                 "result.sqlite", "--vcf", input_path.name)
+            outcome = self.step(Phase.CALLABLE, "build_callable_regions.py", cov.name,
+                                "--genome", "result.sqlite", "--vcf", self.input_path.name)
             if outcome != "done":
                 raise RuntimeError("could not ingest the supplied coverage track; see run.log")
         else:
-            outcome = _safe_step(job_id, "callable", log_path, job_dir, log,
-                                 "estimate_callable_regions.py", input_path.name,
-                                 "--genome", "result.sqlite")
+            outcome = self.step(Phase.CALLABLE, "estimate_callable_regions.py",
+                                self.input_path.name, "--genome", "result.sqlite")
             if outcome == "failed":
                 raise RuntimeError("could not estimate coverage; see run.log")
+        return total, with_rsid
 
-        # 5b. PRS precompute (best-effort): score every catalog PRS against this genome
-        # once, writing prs_precomputed into result.sqlite, so polygenic_scores is a keyed
-        # lookup instead of the multi-million-row prs_models scan that hangs at query time.
-        # Exit 2 -> skipped when no PRS catalog (data/prs.db) is built; a failure never
-        # fails the job — the annotation result written above already stands.
-        # 5a'. Catalog prerequisites the box can build for itself (best-effort; exit 2 ->
-        # skipped when both are already there). Two deployments in a row shipped without
-        # them because they were manual DEPLOY §0 steps: a seeded snpedia.db with no
-        # `genoset_attrs` (every genoset finding silently absent) and no prepared 1000
-        # Genomes sites file (build_allele_freq exits 2, so the genome gets no population
-        # frequencies). Runs before both steps that depend on it.
-        _safe_step(job_id, "catalogs", log_path, job_dir, log, "prepare_catalogs.py")
-        _safe_step(job_id, "prs_precompute", log_path, job_dir, log,
-                   "build_prs_precomputed.py", "--genome", "result.sqlite")
-        # 5b'. allele frequencies (best-effort; exit 2 -> skipped when the 1000 Genomes
-        # reference file is not prepared on this machine). Before 5c so the stored
-        # summary stats can include the frequency counts. `catalogs` above is what
-        # keeps this from skipping on a volume where nobody ran setup.sh by hand.
-        _safe_step(job_id, "allele_freq", log_path, job_dir, log,
-                   "build_allele_freq.py", "--genome", "result.sqlite")
-        # 5c. genome_summary variant statistics (best-effort; tool falls back to a live scan).
-        _safe_step(job_id, "genome_summary", log_path, job_dir, log,
-                   "build_genome_summary.py", "--genome", "result.sqlite")
-
-        # 6. Literature pipeline (best-effort): rsID -> PMID -> metadata -> full
-        # text. annotate_vcf.sh keeps its intermediate in a tmpdir, so there's
-        # nothing to clean up. Failures here never discard the annotation result
-        # written above — the job still finishes 'done'.
+    def enrich(self, with_rsid: int) -> str:
+        # Prepare genosets and reference sites first. The summary includes
+        # frequency counts when available and can fall back to a live scan.
+        self.step(Phase.CATALOGS, "prepare_catalogs.py")
+        self.step(Phase.PRS_PRECOMPUTE, "build_prs_precomputed.py", "--genome", "result.sqlite")
+        self.step(Phase.ALLELE_FREQ, "build_allele_freq.py", "--genome", "result.sqlite")
+        self.step(Phase.GENOME_SUMMARY, "build_genome_summary.py", "--genome", "result.sqlite")
         try:
-            lit = _run_literature(job_id, job_dir, log_path, log, with_rsid)
+            return _run_literature(self.job_id, self.directory, self.log_path, self.log, with_rsid)
         except Exception as e:  # noqa: BLE001 — never fail the job for lit errors
-            log(f"literature pipeline error: {e}")
-            lit = "Literature: error (see log)."
+            self.log(f"literature pipeline error: {e}")
+            return "Literature: error (see log)."
 
-        msg = f"Done: {total} variants, {with_rsid} with rsID."
-        if soft_warning:
-            msg += " " + soft_warning
-        if lit:
-            msg += " " + lit
-        _publish_result(job_dir)
-        finish(state="done", phase="done", message=msg)
+
+def _run_job_body(job_id: str, input_path: Path) -> None:
+    worker = _Upload(job_id, input_path, _job_dir(job_id))
+    _set(job_id, state="running", phase="preparing", started=time.time())
+    try:
+        build, style = worker.validate()
+        final, rc, warning = worker.annotate()
+        total, with_rsid = worker.build_database(final, build, style, rc)
+        literature = worker.enrich(with_rsid)
+
+        message = f"Done: {total} variants, {with_rsid} with rsID."
+        if warning:
+            message += " " + warning
+        if literature:
+            message += " " + literature
+        _publish_result(worker.directory)
+        _set(job_id, state="done", phase="done", message=message, ended_at=time.time())
     except Exception as e:  # noqa: BLE001 — fail loud, never leave 'running'
-        finish(state="error", message=str(e))
-        with suppress(OSError):  # even a full volume must release the worker
-            log(f"ERROR: {e}")
+        _set(job_id, state="error", message=str(e), ended_at=time.time())
+        if not isinstance(e, _InputRejected):
+            with suppress(OSError):  # even a full volume must release the worker
+                worker.log(f"ERROR: {e}")
 
 
 # ─── App ──────────────────────────────────────────────────────────────────
@@ -836,70 +844,6 @@ app.add_middleware(mcp_auth_server.WebappSessionMiddleware)
 app.add_middleware(_McpSlashNormalizer)
 
 
-def _phase_view(j: dict) -> tuple[list[dict], float | None]:
-    """Build the stepper rows + total elapsed from a job's phase_log/timing.
-
-    Returns (phases, elapsed_total). elapsed_total is None for jobs that have no
-    timing (e.g. recovered from disk after a restart)."""
-    started = j.get("started")
-    if started is None:
-        return [], None
-
-    now = time.time()
-    state = j.get("state")
-    terminal = state in ("done", "error")
-    ended = j.get("ended_at")
-    starts = dict(j.get("phase_log", []))  # each work phase appears once
-
-    outcomes = j.get("phase_outcomes", {})
-
-    phases: list[dict] = []
-    for idx, (key, label) in enumerate(WORK_PHASES):
-        if key in outcomes:
-            # Explicit terminal outcome (done/failed/skipped) wins — needed for
-            # best-effort literature phases that may fail/skip while the job as a
-            # whole still finishes 'done'.
-            status, end = outcomes[key]
-            start = starts.get(key, end)
-            elapsed = max(0.0, end - start)
-        elif key not in starts:
-            phases.append({"key": key, "label": label,
-                           "status": "pending", "elapsed": 0.0})
-            continue
-        else:
-            # Started, no recorded outcome yet — infer positionally (this covers
-            # the currently-running phase and any transient state).
-            start = starts[key]
-            end = next((starts[nk] for nk, _ in WORK_PHASES[idx + 1:] if nk in starts),
-                       None)
-            is_last_started = end is None
-            if is_last_started:
-                end = ended if (terminal and ended) else now
-            elapsed = max(0.0, end - start)
-            if not is_last_started or state == "done":
-                status = "done"
-            elif state == "error":
-                status = "failed"
-            else:
-                status = "active"
-
-        row = {"key": key, "label": label, "status": status,
-               "elapsed": round(elapsed, 1)}
-
-        if key == "build_db":
-            total = j.get("total_variants")
-            parsed = j.get("parsed_variants", 0)
-            eta = None
-            if status == "active" and total and parsed > 0 and elapsed > 0:
-                eta = max(0.0, (total - parsed) / (parsed / elapsed))
-            row["progress"] = {"parsed": parsed, "total": total,
-                               "eta": round(eta, 1) if eta is not None else None}
-        phases.append(row)
-
-    elapsed_total = round((ended if (terminal and ended) else now) - started, 1)
-    return phases, elapsed_total
-
-
 def _read_log_tail(job_dir: Path) -> str:
     log_path = job_dir / "run.log"
     if not log_path.is_file():
@@ -950,11 +894,11 @@ def health():
 
 
 def _clean_demographics(name: str | None, sex: str | None,
-                        age: str | None) -> dict:
+                        age: str | None) -> Demographics:
     """Validate the optional subject fields from the upload form into
     meta keys (subject_name/subject_sex/subject_age). Each is optional; an
     invalid value is a 400 (never silently dropped). Returns only the keys given."""
-    demo: dict[str, str] = {}
+    demo: Demographics = {}
     nm = (name or "").strip()
     if nm:
         if len(nm) > 100:
@@ -1015,8 +959,8 @@ async def upload(file: UploadFile,
     # this job as busy or has already selected the older directories to delete.
     with _jobs_lock:
         job_dir.mkdir(parents=True)
-        _jobs[job_id] = dict(state="queued", message="queued",
-                             source_filename=file.filename, **demographics)
+        _jobs[job_id] = SubmittedJob(state="queued", message="queued",
+                                     source_filename=file.filename, **demographics)
 
     # bcftools is the final VCF validator either way (so a VCF named sample.gz /
     # sample.txt / no extension is still accepted); the filename is kept only for
@@ -1051,7 +995,7 @@ def status(job_id: str):
     if state == "done":
         downloads = [k for k in _ARTIFACTS if _artifact_path(job_id, k) is not None]
 
-    phases, elapsed_total = _phase_view(j)
+    phases, elapsed_total = phase_view(j, time.time())
 
     return JSONResponse({
         "job_id": job_id,

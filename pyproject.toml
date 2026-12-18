@@ -1,6 +1,7 @@
 [tool.ruff]
 target-version = "py312"
 include = [
+    "upload_jobs.py",
     "mcp_server/call_quality.py",
     "mcp_server/coverage.py",
     "mcp_server/loci.py",
@@ -12,6 +13,7 @@ select = ["F401", "F811", "F821", "F823"]
 [tool.mypy]
 python_version = "3.12"
 files = [
+    "upload_jobs.py",
     "mcp_server/call_quality.py",
     "mcp_server/coverage.py",
     "mcp_server/loci.py",

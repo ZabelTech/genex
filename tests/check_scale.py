@@ -112,6 +112,12 @@ def measure(n):
         skipped = {"catalogs", "prs_precompute", "metadata", "fulltext"}
         if outcomes != {**dict.fromkeys(required, "done"), **dict.fromkeys(skipped, "skipped")}:
             raise AssertionError(f"unexpected pipeline outcomes: {outcomes}")
+        view = client.get(f"/status/{job}").json()
+        visible = ["normalize", "annotate", "build_db", "callable", "catalogs",
+                   "prs_precompute", "pmids", "metadata", "fulltext"]
+        rows = [(row["key"], row["status"]) for row in view["phases"]]
+        if view["phase"] != "done" or rows != [(key, outcomes[key]) for key in visible]:
+            raise AssertionError(f"unexpected phase projection: {rows}")
         with closing(sqlite3.connect(webapp._result_db(path))) as db:
             counts = db.execute("SELECT COUNT(*), COUNT(rsid) FROM variants").fetchone()
             if counts != (n, 22):

@@ -25,9 +25,17 @@ UPLOADS = Path("/data/uploads")
 A = fixture.INPUT_VCF.replace("chr1,length=15>", "chr1,length=249250621>")
 B = A.replace("\tA\tG\t60", "\tA\tT\t60").replace("0/1:30", "1/1:30")
 # Catalogs are seeded, PRS absent, and the local PMID index deliberately has no hits.
-PHASES = {"normalize": "done", "annotate": "done", "build_db": "done", "callable": "done",
-          "catalogs": "skipped", "prs_precompute": "skipped", "pmids": "done",
-          "metadata": "skipped", "fulltext": "skipped"}
+PHASES = [
+    ("normalize", "Normalize", "done"),
+    ("annotate", "Annotate rsIDs", "done"),
+    ("build_db", "Build database", "done"),
+    ("callable", "Callable regions", "done"),
+    ("catalogs", "Prepare catalogs", "skipped"),
+    ("prs_precompute", "PRS precompute", "skipped"),
+    ("pmids", "Find PubMed IDs", "done"),
+    ("metadata", "PubMed metadata", "skipped"),
+    ("fulltext", "Full text", "skipped"),
+]
 
 
 def seed():
@@ -133,11 +141,11 @@ def published(http, job, name):
     def finished():
         status = get(http, "/status/" + job)
         state = status["state"]
-        phases = {row["key"]: row["status"] for row in status["phases"]}
+        phases = [(row["key"], row["label"], row["status"]) for row in status["phases"]]
         if state in ("queued", "running"):
             assert not status["downloads"]
             return False
-        assert state == "done" and phases == PHASES, (state, status["phase"], phases)
+        assert state == status["phase"] == "done" and phases == PHASES, (state, status["phase"], phases)
         assert sorted(status["downloads"]) == ["pmids", "sqlite", "vcf"]
         return True
 
@@ -187,7 +195,10 @@ def summary(session):
 def resume(http):
     interrupted = (DATA / "publish.ready").read_text()
     assert meta(interrupted)["published_ns"] == "pending"
-    assert get(http, "/status/" + interrupted)["state"] == "error"
+    assert get(http, "/current") == {"job_id": interrupted}
+    status = get(http, "/status/" + interrupted)
+    assert status["state"] == "error" and status["downloads"] == []
+    assert status["phase"] == "" and status["phases"] == [] and status["elapsed_total"] is None
     expect(http.get(f"/download/{interrupted}/sqlite"), 404)
     check_variant(http, "A")
     session = Session(http)
@@ -234,7 +245,12 @@ def run(step, commit):
             error = Session(http).call("query_variant", ErrorOut, rsid="rs53576")
             assert error.error is True and error.entity == "genome"
         elif step == "interrupt-b":
-            assert get(http, "/current")["job_id"] == (DATA / "previous").read_text()
+            previous = (DATA / "previous").read_text()
+            assert get(http, "/current") == {"job_id": previous}
+            status = get(http, "/status/" + previous)
+            assert status["state"] == "done" and "sqlite" in status["downloads"]
+            assert status["phase"] == "" and status["phases"] == [] and status["elapsed_total"] is None
+            expect(http.get(f"/download/{previous}/sqlite"), 200)
             check_variant(http, "A")
             (DATA / "publish.pause").touch()
             pending(http, upload(http, "B"))

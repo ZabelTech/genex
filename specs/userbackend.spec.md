@@ -14,9 +14,10 @@ annotation pipeline scripts themselves (`annotate_vcf.sh`, `annotate_rsids.sh`,
   uploads queue. HTTP request handlers are served independently of that worker
   (the sync handlers `/status`, `/download`, `/health`, `/` run in Starlette's
   threadpool; `/upload` is `async`), so they never block on the running pipeline.
-- Job state lives in an **in-memory registry** (`_jobs: dict`, guarded by
-  `_jobs_lock`). The on-disk `uploads/<job_id>/` tree is the source of truth for
-  completed results; the registry is rebuilt from disk on startup (§9).
+- `webapp.py` guards the **in-memory registry** with `_jobs_lock`. The
+  submitted, running and terminal records are defined in `upload_jobs.py`.
+  Status and download requests recover completed results on demand from
+  `uploads/<job_id>/` after restart (§9).
 - Paths are resolved relative to the script's own directory (`SCRIPT_DIR`), so
   the app finds `annotate_vcf.sh`, the `ref/` reference data (genome FASTA + dbSNP
   cache) and the `data/` rsID→PMID indexes regardless of the process working
@@ -32,7 +33,7 @@ annotation pipeline scripts themselves (`annotate_vcf.sh`, `annotate_rsids.sh`,
 | `LIT_TIMEOUT` | 6 h | Backstop per literature step (`_run_step`, §4.1) |
 | `LOG_TAIL_LINES` | 50 | Lines returned in `/status` `log_tail` |
 | `INSERT_BATCH` | 5000 | SQLite insert batch size |
-| `WORK_PHASES` | normalize, annotate, build_db, pmids, metadata, fulltext | Canonical phase keys/labels |
+| `upload_jobs.Phase`, `upload_jobs.DISPLAY` | 11 worker phases, nine display rows | Worker keys (§4) and ordered UI labels (§7) |
 
 ## 2. HTTP endpoints
 
@@ -68,11 +69,16 @@ annotation pipeline scripts themselves (`annotate_vcf.sh`, `annotate_rsids.sh`,
 
 ## 4. Job lifecycle (`run_job`, on the worker thread)
 
-States: `queued` → `running` → (`done` | `error`). Phase progresses through
-`preparing` → `normalize` → `annotate` → `build_db` → `pmids` → `metadata` →
-`fulltext` → `done` (the last three are the best-effort literature pipeline,
-§4.1). The worker body is wrapped so any exception ends the job in `error` (never
-stuck `running`), logging the reason to `run.log`.
+A job moves from `queued` to `running` and ends in `done` or `error`.
+After `preparing`, the worker can record 11 phase outcomes in this order.
+
+`normalize` → `annotate` → `build_db` → `callable` → `catalogs` →
+`prs_precompute` → `allele_freq` → `genome_summary` → `pmids` → `metadata` →
+`fulltext`.
+
+The coordinator marks the live phase `done` only after publication succeeds.
+An uncaught phase error or failed publication ends the job in `error` and
+leaves the live phase at the last step reached.
 
 1. Mark `running`, phase `preparing`, record `started`.
 2. **Validate + detect:** read the VCF header via `bcftools view -h`
@@ -117,7 +123,7 @@ stuck `running`), logging the reason to `run.log`.
 
 ### 4.1 Literature pipeline (best-effort, always-on)
 
-After `build_db`, the worker runs the three CLI scripts in order via
+After coverage and optional enrichment, the worker runs the three CLI scripts in order via
 `_run_step` — `[sys.executable, SCRIPT_DIR/<script>, …]`, cwd = job dir, output
 teed to `run.log`, **inheriting the environment** (so `NCBI_EMAIL`/`NCBI_API_KEY`
 set for the server propagate). A generous `LIT_TIMEOUT` (6 h) backstops each step.
@@ -234,13 +240,16 @@ Response JSON:
 {
   "job_id": "...",
   "state": "queued|running|done|error",
-  "phase": "preparing|normalize|annotate|build_db|pmids|metadata|fulltext|done",
+  "phase": "preparing|normalize|annotate|build_db|callable|catalogs|prs_precompute|allele_freq|genome_summary|pmids|metadata|fulltext|done",
   "message": "string",
   "phases": [
     {"key":"normalize","label":"Normalize","status":"done|active|pending|failed|skipped","elapsed": 1.7},
     {"key":"annotate","label":"Annotate rsIDs","status":"...","elapsed": 2.0},
     {"key":"build_db","label":"Build database","status":"...","elapsed": 4.8,
      "progress": {"parsed": 400000, "total": 400000, "eta": null}},
+    {"key":"callable","label":"Callable regions","status":"...","elapsed": 0.8},
+    {"key":"catalogs","label":"Prepare catalogs","status":"...","elapsed": 0.3},
+    {"key":"prs_precompute","label":"PRS precompute","status":"...","elapsed": 2.4},
     {"key":"pmids","label":"Find PubMed IDs","status":"...","elapsed": 3.2},
     {"key":"metadata","label":"PubMed metadata","status":"...","elapsed": 18.4},
     {"key":"fulltext","label":"Full text","status":"...","elapsed": 570.1}
@@ -251,7 +260,11 @@ Response JSON:
 }
 ```
 
-Derivation (`_phase_view`, from a locked snapshot of the job dict):
+`upload_jobs.phase_view` derives nine display rows from a locked snapshot.
+The live `phase` can include `allele_freq` and `genome_summary`, both omitted
+from the rows. Queued and recovered jobs have an empty `phase` string and no
+timing rows.
+
 - Per-phase **status**: an **explicit recorded outcome** wins — `_finish_phase`
   stores `done`/`failed`/`skipped` per phase (with an end time), which is what
   lets the best-effort literature steps display accurately even though the job

@@ -1,4 +1,5 @@
 """Publication edge cases. Run python -m unittest tests.test_publication_decisions."""
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -45,6 +46,49 @@ class PublicationDecisionTests(unittest.TestCase):
         with self.assertRaises(HTTPException) as error:
             webapp._job_status("missing")
         self.assertEqual(error.exception.status_code, 404)
+
+    def test_timed_snapshots_keep_progress_and_terminal_status(self):
+        webapp._set("job", state="queued", message="queued")
+        self.assertEqual(json.loads(webapp.status("job").body)["phases"], [])
+        webapp._set("job", state="running", started=1, total_variants=20, parsed_variants=5)
+        with patch.object(webapp.time, "time", return_value=2):
+            webapp._enter_phase("job", "normalize")
+            webapp._finish_phase("job", "normalize", "done")
+            webapp._enter_phase("job", "annotate")
+        with patch.object(webapp.time, "time", return_value=4):
+            webapp._enter_phase("job", "build_db")
+        snapshot = webapp._get("job")
+        with patch.object(webapp.time, "time", return_value=6):
+            status = json.loads(webapp.status("job").body)
+            self.assertEqual(status["elapsed_total"], 5)
+            rows = status["phases"]
+            self.assertEqual([r["status"] for r in rows], ["done", "done", "active"] + ["pending"] * 6)
+            self.assertEqual(rows[2]["progress"], {"total": 20, "parsed": 5, "eta": 6})
+            webapp._set("job", state="error", ended_at=0)
+            failed = json.loads(webapp.status("job").body)["phases"][2]
+            self.assertEqual((failed["status"], failed["elapsed"]), ("failed", 2))
+            self.assertIsNone(failed["progress"]["eta"])
+
+        # A concurrent transition must not mutate a snapshot the UI is rendering.
+        webapp._finish_phase("job", "build_db", "failed")
+        webapp._enter_phase("job", "callable")
+        self.assertEqual(snapshot["phase_log"][-1], ("build_db", 4))
+        self.assertEqual(snapshot["phase_outcomes"], {"normalize": ("done", 2)})
+
+    def test_recovery_has_no_invented_timing_or_upload_metadata(self):
+        directory = self.pending("job")
+        for state in ("error", "done"):
+            if state == "done":
+                webapp._publish_result(directory)
+            recovered = webapp._job_status("job")
+            self.assertEqual(set(recovered), {"state", "message"})
+            status = json.loads(webapp.status("job").body)
+            self.assertEqual(status, {
+                "job_id": "job", "state": state, "message": recovered["message"],
+                "log_tail": "", "phase": "", "phases": [], "elapsed_total": None,
+                "downloads": ["sqlite"] if state == "done" else [],
+            })
+            self.assertIsNone(webapp._get("job"))
 
     def test_current_ignores_stray_files_and_jobs_without_submission_time(self):
         (self.root / "stray").write_text("unrelated")
