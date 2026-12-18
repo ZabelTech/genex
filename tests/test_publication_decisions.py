@@ -28,14 +28,15 @@ class PublicationDecisionTests(unittest.TestCase):
         return job
 
     def test_second_publication_cannot_move_an_old_result_to_the_front(self):
-        first, second = self.pending("first"), self.pending("second")
+        first = self.pending("first")
         with patch.object(webapp.time, "time_ns", side_effect=[11, 22, 33]):
             webapp._publish_result(first)
-            webapp._publish_result(second)
+            webapp._publish_result(self.pending("second"))
             with self.assertRaisesRegex(RuntimeError, "pending"):
                 webapp._publish_result(first)
         self.assertEqual(config.upload_published_ns(first / "result.sqlite"), 11)
-        self.assertEqual(webapp.current(), {"job_id": "second"})
+        self.assertEqual(webapp.current(), {"job_id": "second", "active_job_id": "second",
+                                            "selection_state": "active"})
 
     def test_live_job_takes_precedence_over_recovery(self):
         self.pending("active")
@@ -93,7 +94,8 @@ class PublicationDecisionTests(unittest.TestCase):
     def test_current_ignores_stray_files_and_jobs_without_submission_time(self):
         (self.root / "stray").write_text("unrelated")
         self.pending("orphan")
-        self.assertEqual(webapp.current(), {"job_id": None})
+        self.assertEqual(webapp.current(), {"job_id": None, "active_job_id": None,
+                                            "selection_state": "migration_required"})
 
     def test_schema_check_propagates_a_busy_database(self):
         # A concurrent write is transient. Telling the user to reprocess a

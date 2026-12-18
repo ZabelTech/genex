@@ -13,6 +13,7 @@ cache is an offline operator task.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 import shutil
@@ -25,7 +26,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager, closing, contextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -37,7 +38,7 @@ from fastapi.templating import Jinja2Templates
 from starlette.requests import Request
 
 import ncbi_eutils as ncbi
-from mcp_server import config, prs_lock, prs_refresh
+from mcp_server import config, prs_lock, prs_refresh, publication
 from mcp_server.errors import GenoscopeError
 from upload_jobs import (
     Demographics, Job, JobFields, JobState, Outcome, Phase, SubmittedJob, job_record, phase_view,
@@ -176,13 +177,8 @@ def _result_db(job_dir: Path) -> Path:
 
 
 def _publish_result(job_dir: Path) -> None:
-    """One SQLite commit makes a complete job visible to every reader."""
-    uri = _result_db(job_dir).resolve().as_uri() + "?mode=rw"
-    with closing(sqlite3.connect(uri, uri=True)) as db, db:
-        updated = db.execute("UPDATE meta SET value=? WHERE key='published_ns' AND value='pending'",
-                             (str(time.time_ns()),))
-        if updated.rowcount != 1:
-            raise RuntimeError("expected a pending result before publication")
+    """Commit a complete result, verify it, then advance the active selection."""
+    publication.publish(job_dir)
 
 
 def _coverage_track(job_dir: Path) -> Path | None:
@@ -778,7 +774,14 @@ def _run_job_body(job_id: str, input_path: Path) -> None:
             message += " " + warning
         if literature:
             message += " " + literature
-        _publish_result(worker.directory)
+        try:
+            _publish_result(worker.directory)
+        except Exception:
+            # A failure returning from activation cannot undo a visible switch.
+            active = publication.resolve(worker.directory.parent)
+            if active.state != "active" or active.job_id != job_id:
+                raise
+            message += " Check activation durability before restarting."
         _set(job_id, state="done", phase="done", message=message, ended_at=time.time())
     except Exception as e:  # noqa: BLE001 — fail loud, never leave 'running'
         _set(job_id, state="error", message=str(e), ended_at=time.time())
@@ -803,7 +806,7 @@ _mcp_app = genoscope_mcp.streamable_http_app()
 async def lifespan(app: FastAPI):
     UPLOADS.mkdir(exist_ok=True)
     # A previous process may have died during publication. Restore read-only
-    # access before picking the latest upload, even if the catalog is absent.
+    # access before verifying the selected upload, even if the catalog is absent.
     if genome := os.getenv("GENOME_DB"):
         prs_lock.recover_prs_journal(genome)
     else:
@@ -969,18 +972,34 @@ async def upload(file: UploadFile,
     demographics = _clean_demographics(name, sex, age)
 
     job_id = uuid.uuid4().hex
+    source_filename = file.filename
     job_dir = _job_dir(job_id)
-    # Reserve the job before the first await. A concurrent /clean either sees
-    # this job as busy or has already selected the older directories to delete.
-    with _jobs_lock:
-        job_dir.mkdir(parents=True)
-        _jobs[job_id] = SubmittedJob(state="queued", message="queued",
-                                     source_filename=file.filename, **demographics)
+    # Waiting for a cleanup or an activation integrity check must not block
+    # the event loop. The executor callback may outlive a cancelled request.
+    cancelled = threading.Event()
+
+    def reserve() -> None:
+        try:
+            with publication.writer(UPLOADS):
+                if cancelled.is_set():
+                    return
+                publication.reserve(UPLOADS, job_id)
+                with _jobs_lock:
+                    if cancelled.is_set():
+                        return
+                    job_dir.mkdir()
+                    _jobs[job_id] = SubmittedJob(state="queued", message="queued",
+                                                 source_filename=source_filename, **demographics)
+        except GenoscopeError as exc:
+            raise HTTPException(503, "Verify or migrate the active selection before uploading.") from exc
+        except OSError as exc:
+            raise HTTPException(503, "Unable to reserve the upload.") from exc
 
     # bcftools is the final VCF validator either way (so a VCF named sample.gz /
     # sample.txt / no extension is still accepted); the filename is kept only for
     # display + download naming.
     try:
+        await asyncio.to_thread(reserve)
         input_path = await _save_upload(file, job_dir, "input.vcf", "file")
         # Optional coverage/callability BED (e.g. mosdepth --quantize output): saved
         # as callable.bed[.gz] so the pipeline's `callable` phase ingests it before
@@ -990,9 +1009,11 @@ async def upload(file: UploadFile,
         _executor.submit(run_job, job_id, input_path)
     except BaseException:
         # Also release the reservation if the client disconnects mid-stream.
-        shutil.rmtree(job_dir, ignore_errors=True)
         with _jobs_lock:
-            _jobs.pop(job_id, None)
+            cancelled.set()
+            reserved = _jobs.pop(job_id, None)
+        if reserved:
+            shutil.rmtree(job_dir, ignore_errors=True)
         raise
 
     return {"job_id": job_id}
@@ -1026,76 +1047,57 @@ def status(job_id: str):
 
 @app.get("/current")
 def current():
-    """Reattach to the newest job, including newer running or failed uploads.
-
-    Rank completed jobs like MCP. Background cache writes touch the directory,
-    so use the original input for jobs without a publication timestamp.
-    """
-    def submitted(directory, names):
-        for name in names:
-            try:
-                return (directory / name).stat().st_mtime_ns
-            except FileNotFoundError:
-                continue
-        return None
-
-    inputs = ("input.vcf", "input.vcf.gz")
-    published, unfinished = [], []
-    for directory in UPLOADS.glob("*"):
-        if not directory.is_dir():
-            continue
-        stamp = _publication(directory)
-        if isinstance(stamp, int):
-            published.append((stamp, directory.name))
-        elif stamp == "pending" or not _result_db(directory).exists():
-            # A job can fail before SQLite is created. A database with no
-            # valid marker, however, cannot be reattached using file times.
-            started = submitted(directory, (*inputs, "run.log"))
-            if started is not None:
-                unfinished.append((started, directory.name))
-
-    stamp, job = max(published, default=(0, None))
-    if unfinished:
-        # B can be queued while A is being built. Finishing A should not
-        # switch the status page away from B. MCP still serves A until B publishes.
-        newest, pending = max(unfinished)
-        original = submitted(_job_dir(job), inputs) if job else None
-        if not job or newest > (original if original is not None else stamp):
-            job = pending
-    return {"job_id": job}
+    """Show upload progress separately from the genome served by MCP."""
+    selected = (publication.direct(path).verified() if (path := os.getenv("GENOME_DB"))
+                else publication.resolve(UPLOADS))
+    if selected.state == "busy":
+        raise HTTPException(503, "Active genome busy or awaiting recovery. Please retry.")
+    active = selected.job_id if selected.state == "active" else None
+    job = selected.job_id
+    # A bookmark is useful after a worker crash. It has no authority to
+    # activate a result, including one committed just before an interruption.
+    recent = publication.last_upload(UPLOADS)
+    if recent and recent != job and _job_dir(recent).is_dir():
+        live = _get(recent)
+        if live and live["state"] in ("queued", "running", "error"):
+            job = recent
+        elif selected.state == "direct" or not _result_db(_job_dir(recent)).exists():
+            job = recent
+        else:
+            # A busy, unrelated job must not hide a successful rollback.
+            with suppress(HTTPException):
+                if _publication(_job_dir(recent)) == "pending":
+                    job = recent
+    return {"job_id": job, "active_job_id": active, "selection_state": selected.state}
 
 
 @app.post("/clean")
 def clean():
-    """Delete all jobs (uploads dirs + in-memory registry) so a fresh job can
-    start. Refused while a job is queued/running to avoid pulling files out from
-    under the worker."""
+    """Durably clear the selection before removing any job, even on partial failure."""
     try:
-        with _jobs_lock:
-            busy = any(j.get("state") in ("queued", "running") for j in _jobs.values())
-            if busy:
-                raise HTTPException(409, "a job is still running — wait for it to finish")
-            # glob silently skips unreadable directories.
-            directories = []
-            with suppress(FileNotFoundError), os.scandir(UPLOADS) as entries:
-                directories = [Path(e.path) for e in entries if e.is_dir()]
-            jobs = list(_jobs)
-        # A new upload can start during deletion and must keep its files and registry entry.
-        removed = 0
-        for d in directories:
-            try:
-                shutil.rmtree(d)
-            except FileNotFoundError:
-                # On Python 3.12 a missing child can also interrupt rmtree.
-                if d.exists():
-                    raise
-                continue
-            removed += 1
+        with publication.writer(UPLOADS):
+            with _jobs_lock:
+                if any(j["state"] in ("queued", "running") for j in _jobs.values()):
+                    raise HTTPException(409, "a job is still running — wait for it to finish")
+                with os.scandir(UPLOADS) as entries:
+                    directories = [Path(e.path) for e in entries if e.is_dir(follow_symlinks=False)]
+                jobs = list(_jobs)
+            publication.clear(UPLOADS)
+            removed = 0
+            for directory in directories:
+                try:
+                    shutil.rmtree(directory)
+                except FileNotFoundError:
+                    # On Python 3.12 a missing child can also interrupt rmtree.
+                    if directory.exists():
+                        raise
+                    continue
+                removed += 1
+            with _jobs_lock:
+                for job_id in jobs:
+                    _jobs.pop(job_id, None)
     except OSError as exc:
         raise HTTPException(503, "Unable to remove all jobs. Please retry.") from exc
-    with _jobs_lock:
-        for job_id in jobs:
-            _jobs.pop(job_id, None)
     return {"ok": True, "removed": removed}
 
 

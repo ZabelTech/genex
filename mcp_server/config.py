@@ -8,53 +8,19 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import threading
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
-from functools import cache
 from pathlib import Path
-from typing import Literal
 from urllib.parse import urlparse
 
-from .coverage import coverage_source
+from . import publication
+from .publication import require_genome_schema as require_genome_schema
+from .publication import upload_publication as upload_publication
 from .errors import GenoscopeError, NotFound
 
 SCRIPT_DIR = Path(__file__).resolve().parent.parent  # repo root (mcp_server/ lives under it)
-
-
-def upload_publication(path: Path, *, validate_schema=False) -> int | Literal["pending"] | None:
-    """Publication marker shared by automatic MCP selection and web job recovery.
-
-    An upload gets its publication timestamp only after all required steps succeed.
-    Rank by marker alone. Validate only the selected upload so an incompatible
-    result can never silently switch the user to someone else's earlier genome.
-    """
-    try:
-        if not path.is_file():
-            return None
-        # A committed marker can be in SQLite's WAL without changing file timestamps.
-        uri = path.resolve().as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as db:
-            row = db.execute("SELECT value FROM meta WHERE key='published_ns'").fetchone()
-            if not row or not isinstance(row[0], str):
-                return None
-            value = row[0]
-            if value == "pending":
-                return "pending"
-            if not value.isascii() or not value.isdigit() or not (stamp := int(value)):
-                return None
-            if validate_schema:
-                require_genome_schema(db)
-            return stamp
-    except sqlite3.Error as exc:
-        # A transient lock leaves the date unknown. Dropping this candidate
-        # would silently select a different person's older genome.
-        if (getattr(exc, "sqlite_errorcode", 0) & 0xFF) in (
-                sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_READONLY,
-                sqlite3.SQLITE_IOERR, sqlite3.SQLITE_CANTOPEN):
-            raise
-        return None  # incomplete schema or malformed database
-    except (FileNotFoundError, ValueError):
-        return None  # missing, invalid or interrupted upload
 
 
 def upload_published_ns(path: Path) -> int | None:
@@ -62,27 +28,36 @@ def upload_published_ns(path: Path) -> int | None:
     return stamp if isinstance(stamp, int) else None
 
 
-def _newest_result() -> str | None:
-    candidates = ((stamp, str(path)) for path in (SCRIPT_DIR / "uploads").glob("*/result.sqlite")
-                  if (stamp := upload_published_ns(path)) is not None)
-    try:
-        return max(candidates, default=(0, None))[1]
-    except (sqlite3.Error, OSError):
-        return None  # Cannot determine which result is current. Retry on the next call.
+def resolve_selection() -> publication.Selection:
+    """Fresh snapshot, independent of any current request."""
+    if path := os.environ.get("GENOME_DB"):
+        return publication.direct(path)
+    return publication.resolve(SCRIPT_DIR / "uploads")
 
 
-def _select_genome() -> str | None:
-    return os.environ.get("GENOME_DB") or _newest_result()
+_genome_resolver = ContextVar[Callable[[], publication.Selection] | None](
+    "genome_resolver", default=None)
 
 
-_genome_resolver = ContextVar("genome_resolver", default=_select_genome)
+def current_selection() -> publication.Selection:
+    """Use a request pin, even if a different upload is now active."""
+    return (_genome_resolver.get() or resolve_selection)()
 
 
 @contextmanager
-def genome_scope():
-    """Resolve once per tool call, lazily in the worker thread. asyncio.to_thread
-    copies this context, sharing the resolver across a call's separate reads."""
-    token = _genome_resolver.set(cache(_genome_resolver.get()))
+def genome_scope(selection: publication.Selection | None = None) -> Iterator[None]:
+    """Resolve once, even across nested calls and concurrent to_thread readers."""
+    parent = _genome_resolver.get() or resolve_selection
+    lock = threading.Lock()
+
+    def once() -> publication.Selection:
+        nonlocal selection
+        with lock:
+            if selection is None:
+                selection = parent()
+            return selection
+
+    token = _genome_resolver.set(once)
     try:
         yield
     finally:
@@ -90,9 +65,8 @@ def genome_scope():
 
 
 def genome_db_path() -> str | None:
-    """The user's genome: $GENOME_DB, else the most recently published webapp run's
-    result.sqlite (referenced in place — mcp.spec.md §7)."""
-    return _genome_resolver.get()()
+    """Explicit builder input or verified active upload. Never rank jobs."""
+    return current_selection().path
 
 
 def genome_demographics() -> dict:
@@ -418,38 +392,21 @@ def usage_log_path() -> str | None:
     return v
 
 
-_RESOLVE = {"genome": genome_db_path, "snpedia": snpedia_db_path,
+_RESOLVE = {"snpedia": snpedia_db_path,
             "pubmed": pubmed_db_path, "prs": prs_db_path,
             "prs_performance": prs_performance_db_path, "clinvar": clinvar_db_path,
             "gwas": gwas_db_path}
-_ENV = {"genome": "GENOME_DB", "snpedia": "SNPEDIA_DB", "pubmed": "PUBMED_DB",
+_ENV = {"snpedia": "SNPEDIA_DB", "pubmed": "PUBMED_DB",
         "prs": "PRS_DB", "prs_performance": "PRS_PERF_DB", "clinvar": "CLINVAR_DB",
         "gwas": "GWAS_DB"}
-
-
-def require_genome_schema(conn: sqlite3.Connection) -> None:
-    """Validate the uploader's schema without reading any variant rows.
-
-    An input VCF may lack DP or GQ. The parser always creates both columns
-    and records missing measurements as NULL.
-    """
-    try:
-        conn.execute("SELECT v.id,v.chrom,v.pos,v.rsid,v.ref,v.alt,v.qual,v.filter,"
-                     "v.gt,v.dp,v.gq,v.info,m.key,m.value FROM variants v, meta m LIMIT 0")
-    except sqlite3.OperationalError as exc:
-        if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_ERROR:
-            raise
-        raise GenoscopeError("incompatible genome database", entity="genome",
-                             suggestion="Reprocess the original VCF with the current uploader.") from exc
-    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
-                    "AND name='callable_regions'").fetchone():
-        coverage_source(conn)
 
 
 def connect_ro(label: str) -> sqlite3.Connection:
     """Open a read-only connection to the data source named by `label`
     ('genome'|'snpedia'|'pubmed'), resolving its path now. Caller closes.
     check_same_thread=False so it can be used from an asyncio.to_thread worker."""
+    if label == "genome":
+        return current_selection().connect()
     path = _RESOLVE[label]()
     if not path or not os.path.exists(path):
         raise NotFound(f"{label} data is not available on this server",
@@ -459,8 +416,6 @@ def connect_ro(label: str) -> sqlite3.Connection:
                            check_same_thread=False)
     try:
         conn.row_factory = sqlite3.Row
-        if label == "genome":
-            require_genome_schema(conn)
     except BaseException:
         conn.close()
         raise
