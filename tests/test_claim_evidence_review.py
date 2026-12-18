@@ -214,7 +214,7 @@ class Cyp3a5InversionTests(PgxCase):
         self.assertEqual((assumed.evidence.grade, assumed.actionability),
                          ("B", "none"))
         self.assertIn(discovery._PGX_ASSUMED_CAVEAT, assumed.caveats)
-        self.assertNotIn(assumed.actionability, discovery._ACTIONABLE_VALUES)
+        self.assertNotIn(assumed.actionability, ("prescribing", "lifestyle"))
         with pgx_genes(gene(1, 6)):
             measured = discovery._discover_pgx("D").insights[0]
         self.assertEqual((measured.evidence.grade, measured.actionability),
@@ -229,7 +229,7 @@ class Cyp3a5InversionTests(PgxCase):
         g.sites_measured, g.sites_assumed, g.sites_total = 0, 7, 7
         with pgx_genes(g):
             kept = [i for i in discovery._discover_pgx("D").insights
-                    if i.actionability in discovery._ACTIONABLE_VALUES]
+                    if i.actionability in ("prescribing", "lifestyle")]
         self.assertEqual(kept, [])
 
     def test_every_shipped_gene_fires_only_for_a_non_typical_phenotype(self):
@@ -1499,7 +1499,7 @@ class RealSourceDeckTests(unittest.TestCase):
         self.assertEqual(out.min_evidence, "B")
         for i in out.insights:
             self.assertIn(i.evidence.grade, ("A", "B"), i.id)
-            self.assertIn(i.actionability, discovery._ACTIONABLE_VALUES, i.id)
+            self.assertIn(i.actionability, ("prescribing", "lifestyle"), i.id)
         self.assertEqual(out.next, ["clinical_variants()"])
         self.assertIsInstance(strict, DiscoverOut, strict)
         self.assertTrue([i for i in out.insights if i.evidence.grade == "B"],
