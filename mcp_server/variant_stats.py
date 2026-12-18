@@ -175,26 +175,90 @@ def row_count_matches(conn: sqlite3.Connection, stored: object) -> bool:
                         (stored + 1,)).fetchone()[0] == stored
 
 
+def _has_counts(value: object, keys: tuple[str, ...]) -> bool:
+    return isinstance(value, dict) and all(
+        type(value.get(k)) is int and value[k] >= 0 for k in keys)
+
+
+# These genotypes are counted separately for each pseudoautosomal region (PAR).
+_PAR_GENOTYPES = ("het", "homalt", "hap")
+_CHROM_COUNTS = ("n", "snv", "ti", *_PAR_GENOTYPES, "homref", "norsid",
+                 "dp_sum", "dp_n", "gq_sum", "gq_n")
+_FREQUENCY_BANDS = (*frequencies.BANDS, "not_seen", "no_reference")
+
+
+def _valid_contig(c: object) -> bool:
+    if (not isinstance(c, dict) or not isinstance(c.get("chrom"), str)
+            or not _has_counts(c, _CHROM_COUNTS)):
+        return False
+    n = c["n"]
+    if (n == 0 or not c["ti"] <= c["snv"] <= n or c["norsid"] > n
+            or sum(c[k] for k in (*_PAR_GENOTYPES, "homref")) > n):
+        return False
+    for total, measured in (("dp_sum", "dp_n"), ("gq_sum", "gq_n")):
+        if c[measured] > n or c[total] >= 2**63 or (c[measured] == 0 and c[total] != 0):
+            return False
+
+    par = c.get("par")
+    if chrom_key(c["chrom"]).upper() not in PAR_GRCH37:
+        return "par" in c and par is None
+    if not isinstance(par, dict) or not _has_counts(par, ("n", *_PAR_GENOTYPES)):
+        return False
+    return (par["n"] <= n
+            and all(par[k] <= c[k] for k in _PAR_GENOTYPES)
+            and sum(par[k] for k in _PAR_GENOTYPES) <= par["n"]
+            and sum(c[k] - par[k] for k in _PAR_GENOTYPES) <= n - par["n"])
+
+
+def _valid_frequency_counts(
+    frequency: object, stamp: object, row_count: int, snv_count: int,
+) -> bool:
+    if stamp is None:
+        return frequency is None
+    if not isinstance(stamp, str) or not stamp or not isinstance(frequency, dict):
+        return False
+    for view in ("overall", *frequencies.POPULATIONS):
+        groups = frequency.get(view)
+        if not isinstance(groups, dict):
+            return False
+        for group, total in (("snv", snv_count), ("indel_other", row_count - snv_count)):
+            bands = groups.get(group)
+            if (not isinstance(bands, dict) or not _has_counts(bands, (*_FREQUENCY_BANDS, "ac_zero"))
+                    or sum(bands[k] for k in _FREQUENCY_BANDS) != total
+                    or bands["ac_zero"] > (bands["very_rare"] if view == "overall" else 0)):
+                return False
+    return True
+
+
 def stored_stats(
     conn: sqlite3.Connection, raw: str | bytes | bytearray | None,
 ) -> VariantStats | None:
-    """Return cached statistics if the version, row count and frequency build match."""
+    """Return structurally consistent cached statistics for the current builds."""
     if not raw:
         return None
     try:
         st = json.loads(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return None
-    if not isinstance(st, dict) or st.get("stats_version") != STATS_VERSION:
+    if (not isinstance(st, dict) or not _has_counts(st, ("stats_version", "row_count"))
+            or st["stats_version"] != STATS_VERSION):
         return None
-    if not row_count_matches(conn, st.get("row_count")):
+    chroms = st.get("chroms")
+    if not isinstance(chroms, list) or not all(_valid_contig(c) for c in chroms):
+        return None
+    row_count = st["row_count"]
+    if (len({c["chrom"] for c in chroms}) != len(chroms)
+            or sum(c["n"] for c in chroms) != row_count
+            or not _valid_frequency_counts(st.get("frequency"), st.get("freq_built_at"),
+                                           row_count, sum(c["snv"] for c in chroms))
+            or not row_count_matches(conn, row_count)):
         return None
     # Frequencies built (or rebuilt) after the stats were stored invalidate the cache.
     r = conn.execute("SELECT value FROM meta WHERE key='variant_freq_built_at'").fetchone()
     current = r[0] if r else None
     if st.get("freq_built_at") != current:
         return None
-    return cast(VariantStats, st) if isinstance(st.get("chroms"), list) else None
+    return cast(VariantStats, st)
 
 
 def int_or_none(v: object) -> int | None:

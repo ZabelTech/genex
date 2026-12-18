@@ -4,6 +4,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from copy import deepcopy
 from pathlib import Path
 
 import build_genome_summary
@@ -51,6 +52,39 @@ class VariantStatsTests(unittest.TestCase):
         self.assertEqual((counts.no_rsid_note, sx["x_het"], sx["x_hap"]), ("caller", 0, 1))
         self.assertEqual((quality.mean_dp, quality.mean_gq), (0, 42))
 
+    def test_rejects_malformed_or_impossible_contig_counts(self):
+        good = variant_stats(self.conn)
+        contig = good["chroms"][0]
+        cases = {
+            "non-object": [None],
+            "non-string contig name": [{**contig, "chrom": 1}],
+            "missing count": [{k: v for k, v in contig.items() if k != "gq_n"}],
+            "boolean count": [{**contig, "snv": True}],
+            "float count": [{**contig, "dp_n": 1.0}],
+            "negative sum": [{**contig, "gq_sum": -1}],
+            "sum without observations": [{**contig, "gq_n": 0}],
+            "impossible count": [{**contig, "dp_n": 3}],
+            "overlapping genotypes": [{**contig, "homref": 1}],
+            "wrong total": [{**contig, "n": 3}],
+            "duplicated contig": [
+                {**contig, "n": 1, "snv": 1, "hap": 0, "norsid": 0, "gq_n": 0, "gq_sum": 0},
+                {**contig, "n": 1, "snv": 1, "hap": 0, "norsid": 0, "gq_n": 0, "gq_sum": 0},
+            ],
+            "missing sex contig PAR": [{**contig, "par": None}],
+            "non-object PAR": [{**contig, "par": []}],
+            "missing PAR count": [{**contig, "par": {"n": 1, "het": 1, "hap": 0}}],
+            "PAR on autosome": [{**contig, "chrom": "1"}],
+            "PAR rows exceed contig": [{**contig, "par": {**contig["par"], "n": 3}}],
+            "PAR subgroup exceeds contig": [{**contig, "par": {**contig["par"], "homalt": 1}}],
+            "PAR subgroups exceed PAR rows": [{**contig, "par": {**contig["par"], "hap": 1}}],
+            "remaining subgroups exceed non-PAR rows": [
+                {**contig, "par": {**contig["par"], "het": 0}},
+            ],
+        }
+        for label, chroms in cases.items():
+            with self.subTest(label=label):
+                self.assertIsNone(stored_stats(self.conn, json.dumps({**good, "chroms": chroms})))
+
     def test_sparse_ids_count_at_most_one_extra_row(self):
         self.conn.execute("UPDATE variants SET id=100 WHERE id=2")
         seen = []
@@ -81,6 +115,24 @@ class VariantStatsTests(unittest.TestCase):
         cached = stored_stats(self.conn, raw)
         self.assertEqual(cached["freq_built_at"], "first")
         self.assertEqual(cached["frequency"]["overall"]["snv"]["not_seen"], 2)
+        for label, replacement in {
+            "missing population": None,
+            "non-object population": [],
+            "missing band": {"not_seen": 2},
+            "negative band": {**cached["frequency"]["EUR"]["snv"], "common": -1},
+            "wrong sum": {**cached["frequency"]["EUR"]["snv"], "common": 1},
+            "AC zero outside very rare": {**cached["frequency"]["EUR"]["snv"], "ac_zero": 1},
+            "string count": {**cached["frequency"]["EUR"]["snv"], "not_seen": "2"},
+        }.items():
+            with self.subTest(label=label):
+                damaged = deepcopy(cached)
+                if replacement is None:
+                    del damaged["frequency"]["EUR"]
+                elif isinstance(replacement, list):
+                    damaged["frequency"]["EUR"] = replacement
+                else:
+                    damaged["frequency"]["EUR"]["snv"] = replacement
+                self.assertIsNone(stored_stats(self.conn, json.dumps(damaged)))
         self.conn.execute("INSERT INTO variant_freq (variant_id, ac, an, af) "
                           "VALUES (1, 20, 200, 0.1)")
         self.conn.execute("UPDATE meta SET value='second' WHERE key='variant_freq_built_at'")
