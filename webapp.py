@@ -37,7 +37,7 @@ from fastapi.templating import Jinja2Templates
 from starlette.requests import Request
 
 import ncbi_eutils as ncbi
-from mcp_server import config, prs_refresh
+from mcp_server import config, prs_lock, prs_refresh
 from mcp_server.errors import GenoscopeError
 from upload_jobs import (
     Demographics, Job, JobFields, JobState, Outcome, Phase, SubmittedJob, job_record, phase_view,
@@ -441,7 +441,16 @@ def _safe_step(job_id: str, phase: Phase, log_path: Path, job_dir: Path,
         log(f"{phase}: exit {rc} -> {outcome}")
     except Exception as e:  # noqa: BLE001 — best-effort; degrade this step
         outcome = "failed"
-        log(f"{phase}: errored -> failed ({e})")
+        if phase == Phase.PRS_PRECOMPUTE:
+            # TimeoutExpired includes the command and filesystem paths.
+            reason = "timed out" if isinstance(e, subprocess.TimeoutExpired) else "errored"
+            log(f"{phase}: {reason} -> failed")
+        else:
+            log(f"{phase}: errored -> failed ({e})")
+    if phase == Phase.PRS_PRECOMPUTE and outcome == "failed":
+        # Later enrichment steps need to open the result read-only.
+        if not prs_lock.recover_prs_journal(_result_db(job_dir)):
+            log("PRS journal recovery deferred")
     _finish_phase(job_id, phase, outcome)
     return outcome
 
@@ -793,6 +802,12 @@ _mcp_app = genoscope_mcp.streamable_http_app()
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     UPLOADS.mkdir(exist_ok=True)
+    # A previous process may have died during publication. Restore read-only
+    # access before picking the latest upload, even if the catalog is absent.
+    if genome := os.getenv("GENOME_DB"):
+        prs_lock.recover_prs_journal(genome)
+    else:
+        prs_lock.recover_upload_journals(UPLOADS)
     # After a deploy (scoring-code change) or a prs.db swap the served genome's PRS
     # precompute is stale: rebuild it in the background (no-op when fresh / no prs.db).
     refresh_prs_precompute()
