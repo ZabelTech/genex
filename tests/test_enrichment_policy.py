@@ -38,6 +38,8 @@ def guard(event, args):
     if event == "urllib.Request":
         request(*args[:2])
         raise RuntimeError("HTTP blocked")
+    if event == "socket.gethostname":  # coverage's local filename, no DNS or socket
+        return
     if event.startswith("socket.") or event == "subprocess.Popen":
         record(event)
         raise RuntimeError("network and subprocesses blocked")
