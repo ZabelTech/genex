@@ -14,6 +14,7 @@ cache is an offline operator task.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import re
 import shutil
@@ -25,10 +26,11 @@ import tempfile
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Unpack
 
@@ -41,7 +43,8 @@ import ncbi_eutils as ncbi
 from mcp_server import config, prs_lock, prs_refresh, publication
 from mcp_server.errors import GenoscopeError
 from upload_jobs import (
-    Demographics, Job, JobFields, JobState, Outcome, Phase, SubmittedJob, job_record, phase_view,
+    Demographics, Job, JobFields, JobState, Outcome, Phase, SubmittedJob, TerminalJob,
+    job_record, phase_view,
 )
 
 # ─── Paths / config ───────────────────────────────────────────────────────
@@ -122,7 +125,9 @@ def dbsnp_ready(build: str, style: str) -> bool:
 # In-memory; disk (uploads/<id>/) is the source of truth for completed results.
 _jobs: dict[str, Job] = {}
 _jobs_lock = threading.Lock()
+_submission_lock = threading.RLock()
 _executor = ThreadPoolExecutor(max_workers=1)  # one annotation at a time
+_logger = logging.getLogger(__name__)
 
 
 def _set(job_id: str, *, state: JobState | None = None, **fields: Unpack[JobFields]) -> None:
@@ -576,10 +581,35 @@ def _run_literature(job_id: str, job_dir: Path, log_path: Path, log,
 
 # ─── Worker ───────────────────────────────────────────────────────────────
 def run_job(job_id: str, input_path: Path) -> None:
-    # Fly's proxy stops an auto_stop machine when no requests arrive, even mid-pipeline;
-    # keep_awake pings our own /health through the proxy until the job ends (no-op off Fly).
-    with keep_awake():
+    with _submission_lock:
+        # submit() can enqueue work before failing to start an executor thread.
+        # Wait for submission or rollback before touching the job's files.
+        job = _get(job_id)
+        if job is None or job["state"] != "queued":
+            return
+    try:
         _run_job_body(job_id, input_path)
+    except Exception as exc:
+        _worker_failed(job_id, type(exc).__name__)
+
+
+def _worker_failed(job_id: str, detail: str | None) -> None:
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+        if job is not None and job["state"] in ("queued", "running"):
+            job.update(ended_at=time.time(), message="Upload worker failed. Please retry.")
+            _jobs[job_id] = job_record("error", job)
+            detail = detail or "returned without a terminal state"
+    if detail is not None:
+        _logger.error("Upload worker %s failed: %s", job_id, detail)
+
+
+def _upload_finished(job_id: str, future: Future[None]) -> None:
+    if future.cancelled():
+        _worker_failed(job_id, "cancelled")
+    else:
+        error = future.exception()
+        _worker_failed(job_id, type(error).__name__ if error is not None else None)
 
 
 class _InputRejected(Exception):
@@ -759,15 +789,11 @@ class _Upload:
             self.log(f"literature pipeline error: {e}")
             return "Literature: error (see log)."
 
-
-def _run_job_body(job_id: str, input_path: Path) -> None:
-    worker = _Upload(job_id, input_path, _job_dir(job_id))
-    _set(job_id, state="running", phase="preparing", started=time.time())
-    try:
-        build, style = worker.validate()
-        final, rc, warning = worker.annotate()
-        total, with_rsid = worker.build_database(final, build, style, rc)
-        literature = worker.enrich(with_rsid)
+    def process(self) -> str:
+        build, style = self.validate()
+        final, rc, warning = self.annotate()
+        total, with_rsid = self.build_database(final, build, style, rc)
+        literature = self.enrich(with_rsid)
 
         message = f"Done: {total} variants, {with_rsid} with rsID."
         if warning:
@@ -775,19 +801,34 @@ def _run_job_body(job_id: str, input_path: Path) -> None:
         if literature:
             message += " " + literature
         try:
-            _publish_result(worker.directory)
+            _publish_result(self.directory)
         except Exception:
             # A failure returning from activation cannot undo a visible switch.
-            active = publication.resolve(worker.directory.parent)
-            if active.state != "active" or active.job_id != job_id:
+            active = publication.resolve(self.directory.parent)
+            if active.state != "active" or active.job_id != self.job_id:
                 raise
             message += " Check activation durability before restarting."
-        _set(job_id, state="done", phase="done", message=message, ended_at=time.time())
-    except Exception as e:  # noqa: BLE001 — fail loud, never leave 'running'
-        _set(job_id, state="error", message=str(e), ended_at=time.time())
-        if not isinstance(e, _InputRejected):
-            with suppress(OSError):  # even a full volume must release the worker
-                worker.log(f"ERROR: {e}")
+        return message
+
+
+def _run_job_body(job_id: str, input_path: Path) -> None:
+    worker = _Upload(job_id, input_path, _job_dir(job_id))
+    _set(job_id, state="running", phase="preparing", started=time.time())
+    terminal: TerminalJob | None = None
+    try:
+        # Cleanup must wait for teardown even if the activation is already visible.
+        with keep_awake():
+            try:
+                terminal = {"state": "done", "phase": "done", "message": worker.process()}
+            except Exception as exc:
+                terminal = {"state": "error", "message": str(exc)}
+                if not isinstance(exc, _InputRejected):
+                    with suppress(OSError):  # even a full volume must release the worker
+                        worker.log(f"ERROR: {exc}")
+    finally:
+        if terminal is not None:
+            terminal["ended_at"] = time.time()
+            _set(job_id, **terminal)
 
 
 # ─── App ──────────────────────────────────────────────────────────────────
@@ -804,6 +845,7 @@ _mcp_app = genoscope_mcp.streamable_http_app()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    prs_refresh.keep_awake_settings()
     UPLOADS.mkdir(exist_ok=True)
     # A previous process may have died during publication. Restore read-only
     # access before verifying the selected upload, even if the catalog is absent.
@@ -960,6 +1002,14 @@ async def _save_upload(file: UploadFile, job_dir: Path, stem: str, what: str) ->
     return path
 
 
+def _discard_upload(job_id: str, job_dir: Path, cancelled: threading.Event) -> None:
+    with _jobs_lock:
+        cancelled.set()
+        reserved = _jobs.pop(job_id, None)
+    if reserved is not None:
+        shutil.rmtree(job_dir, ignore_errors=True)
+
+
 @app.post("/upload", status_code=202)
 async def upload(file: UploadFile,
                  coverage: UploadFile | None = File(None),
@@ -970,6 +1020,10 @@ async def upload(file: UploadFile,
         raise HTTPException(400, "no file provided")
     # Validate the optional subject fields before creating any job state.
     demographics = _clean_demographics(name, sex, age)
+    try:
+        prs_refresh.keep_awake_settings()
+    except ValueError as exc:
+        raise HTTPException(503, "Upload worker configuration is invalid.") from exc
 
     job_id = uuid.uuid4().hex
     source_filename = file.filename
@@ -1006,16 +1060,20 @@ async def upload(file: UploadFile,
         # PRS precompute (see _coverage_track, build_callable_regions.py).
         if coverage is not None and coverage.filename:
             await _save_upload(coverage, job_dir, "callable.bed", "coverage file")
-        _executor.submit(run_job, job_id, input_path)
     except BaseException:
         # Also release the reservation if the client disconnects mid-stream.
-        with _jobs_lock:
-            cancelled.set()
-            reserved = _jobs.pop(job_id, None)
-        if reserved:
-            shutil.rmtree(job_dir, ignore_errors=True)
+        _discard_upload(job_id, job_dir, cancelled)
         raise
 
+    with _submission_lock:
+        try:
+            future = _executor.submit(run_job, job_id, input_path)
+        except BaseException as exc:
+            _discard_upload(job_id, job_dir, cancelled)
+            if isinstance(exc, (OSError, RuntimeError)):
+                raise HTTPException(503, "Unable to start the upload worker. Please retry.") from exc
+            raise
+    future.add_done_callback(partial(_upload_finished, job_id))
     return {"job_id": job_id}
 
 

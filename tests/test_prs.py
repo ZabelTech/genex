@@ -1480,11 +1480,15 @@ time.sleep(60)
         with mock.patch.dict(os.environ, env), \
                 mock.patch("urllib.request.urlopen") as ping:
             with prs_refresh.keep_awake():
+                self.assertEqual(prs_refresh._awake_n, 1)
                 with prs_refresh.keep_awake():          # re-entrant (job + refresh)
+                    self.assertEqual(prs_refresh._awake_n, 2)
                     for _ in range(100):
                         if ping.call_count >= 2:
                             break
                         time.sleep(0.02)
+                self.assertEqual(prs_refresh._awake_n, 1)
+            self.assertEqual(prs_refresh._awake_n, 0)
             self.assertGreaterEqual(ping.call_count, 2)
             for _ in range(100):                        # loop exits after the last block
                 if prs_refresh._awake_thread is None:
@@ -1496,6 +1500,7 @@ time.sleep(60)
     def test_keep_awake_is_a_no_op_off_fly(self):
         env = {k: v for k, v in os.environ.items()
                if k not in ("FLY_APP_NAME", "GENOSCOPE_KEEPAWAKE_URL")}
+        env["GENOSCOPE_KEEPAWAKE_INTERVAL"] = "invalid"
         with mock.patch.dict(os.environ, env, clear=True), \
                 mock.patch("urllib.request.urlopen") as ping:
             with prs_refresh.keep_awake():

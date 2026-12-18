@@ -16,6 +16,7 @@ counts as busy. Off Fly (no FLY_APP_NAME / GENOSCOPE_KEEPAWAKE_URL) it is a no-o
 from __future__ import annotations
 
 import logging
+import math
 import os
 import subprocess
 import sys
@@ -32,7 +33,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent.parent
 PRS_TIMEOUT = 6 * 60 * 60  # seconds per precompute, including waiting for the writer lock
 _logger = logging.getLogger(__name__)
 
-_awake_lock = threading.Lock()
+_awake_lock = threading.Condition()
 _awake_n = 0
 _awake_thread: threading.Thread | None = None
 
@@ -44,33 +45,54 @@ def _keepawake_url() -> str | None:
     return f"https://{app}.fly.dev/health" if app else None
 
 
+def keep_awake_settings() -> tuple[str, float] | None:
+    """Read and validate the ping settings when keep-awake is enabled."""
+    url = _keepawake_url()
+    if not url:
+        return None
+    error = "GENOSCOPE_KEEPAWAKE_INTERVAL must be a finite positive number of seconds"
+    try:
+        interval = float(os.environ.get("GENOSCOPE_KEEPAWAKE_INTERVAL", "60"))
+    except ValueError:
+        raise ValueError(error) from None
+    if not math.isfinite(interval) or interval <= 0:
+        raise ValueError(error)
+    return url, interval
+
+
 def _ping_loop(url: str, interval: float) -> None:
     global _awake_thread
-    while True:
+    try:
+        while True:
+            with _awake_lock:
+                if _awake_n == 0:
+                    _awake_thread = None
+                    return
+            try:
+                with urllib.request.urlopen(url, timeout=10) as r:
+                    r.read()
+            except Exception:  # best effort: a failed ping isn't fatal
+                pass
+            with _awake_lock:
+                _awake_lock.wait_for(lambda: _awake_n == 0,
+                                     timeout=min(interval, threading.TIMEOUT_MAX))
+    finally:
         with _awake_lock:
-            if _awake_n == 0:                 # last keep_awake() exited -> stop pinging
+            if _awake_thread is threading.current_thread():
                 _awake_thread = None
-                return
-        try:
-            with urllib.request.urlopen(url, timeout=10) as r:
-                r.read()
-        except Exception:                     # best effort: a failed ping isn't fatal
-            pass
-        time.sleep(interval)
 
 
 @contextmanager
 def keep_awake():
     """Hold the machine awake for the duration of the block (re-entrant, thread-safe)."""
     global _awake_n, _awake_thread
-    url = _keepawake_url()
-    if not url:
+    settings = keep_awake_settings()
+    if settings is None:
         yield
         return
-    interval = float(os.environ.get("GENOSCOPE_KEEPAWAKE_INTERVAL", "60"))
     with _awake_lock:
         if _awake_thread is None:
-            thread = threading.Thread(target=_ping_loop, args=(url, interval),
+            thread = threading.Thread(target=_ping_loop, args=settings,
                                       daemon=True, name="keep-awake")
             thread.start()
             _awake_thread = thread
@@ -80,6 +102,8 @@ def keep_awake():
     finally:
         with _awake_lock:
             _awake_n -= 1
+            if _awake_n == 0:
+                _awake_lock.notify_all()
 
 
 _refresh_lock = threading.Lock()
