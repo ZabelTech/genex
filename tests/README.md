@@ -306,14 +306,21 @@ and report the same completed and skipped pipeline phases. The trial checks
 66 typed `query_variant` results at the first, second and final site on each
 chromosome. Connected MCP sessions are covered by VERIFY.
 
+The current fixture pads chr1 to its GRCh37 reference length for preflight.
+Use fresh pairs for both baselines so every revision gets that fixture. The
+candidate's upload includes durable selection work. With an empty local PMID
+index, the historical revisions start the metadata and full-text scripts to
+record skips. The candidate records those skips within the worker.
+
 The report compares the median of five trial values for each revision.
 
 - `upload_s` measures elapsed seconds from the multipart POST to the first
   observation of the terminal job after publication. The runner polls the
   internal job registry every 50 ms.
 - `query_s` is the median of the 66 direct, awaited tool calls in a trial.
-  It includes genome selection and lookup work. Transport and result
-  serialization are outside the timed interval.
+  It includes genome selection, lookup and tool-level response checks, such
+  as measuring the serialized result to enforce the size limit. MCP wire
+  encoding and transport are outside the timed interval.
 - `peak_kib` is the largest individual process peak RSS in KiB through the
   trial, using Linux `ru_maxrss` for the worker and reaped children.
 
