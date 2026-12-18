@@ -14,6 +14,7 @@ from itertools import permutations
 from pathlib import Path
 from unittest.mock import patch
 
+from tests.interface_contract import next_args
 from mcp_server import genome_context, genotype_calls
 from mcp_server.schemas import ErrorOut
 from tests import stamp_coverage
@@ -288,8 +289,8 @@ class LocusTests(unittest.TestCase):
                           VALUES ('11',66328095,'rs1857733425','T','C','1/1')""")
         self.assertEqual(self.findings("rs1815739"), [("(C;C)", 0.61, None)])
         self.set_split_rows([("G", "1/1")])
-        page = asyncio.run(self.tools.query_findings(limit=1, offset=1, population="EUR",
-                                                     clump=True))
+        first = asyncio.run(self.tools.query_findings(limit=1, population="EUR", clump=True))
+        page = asyncio.run(self.tools.query_findings(**next_args(first)))
         self.assertEqual([(f.id, f.population_geno_freq) for f in page.findings],
                          [("rs1815739", 0.61)])
 

@@ -24,6 +24,7 @@ from unittest import mock
 import build_prs_models
 import build_prs_precomputed
 import build_pubtypes
+from tests.interface_contract import next_args
 from mcp_server import findings, rarity
 from mcp_server import call_quality, trait_rules
 from mcp_server import discovery, scoring, usage
@@ -752,8 +753,8 @@ class DiscoverGenotypeTests(_WorldCase):
         `min_evidence='B'` is pinned: since 2026-12-13 the default admits every
         grade, so the withholding this test is about only happens at an explicit bar.
         """
-        out = run(discover(lens="surprising", min_evidence="B", offset=3,
-                           limit=5))  # 1 of 4 left
+        first = run(discover(lens="surprising", min_evidence="B", limit=3))
+        out = run(discover(**next_args(first)))  # 1 of 4 left
         self.assertEqual(self.ids(out), ["rs106"])
         self.assertTrue(any("were withheld" in n for n in out.notes))
 
@@ -898,9 +899,11 @@ class DiscoverGenotypeTests(_WorldCase):
     def test_paging_has_no_overlap_or_gap_and_interleaves_genosets(self):
         full = run(discover(lens="good_news", min_evidence="D", limit=25))
         pages = []
-        for off in (0, 2, 4, 6, 8, 10, 12):
-            pages += self.ids(run(discover(lens="good_news", min_evidence="D", limit=2,
-                                           offset=off)))
+        args = dict(lens="good_news", min_evidence="D", limit=2)
+        while args:
+            page = run(discover(**args))
+            pages += self.ids(page)
+            args = next_args(page) if page.more_results else {}
         self.assertEqual(pages, self.ids(full))
         self.assertEqual(len(set(pages)), len(pages))
         # total = clump leads + genosets (genosets are not clumped)
@@ -912,7 +915,7 @@ class DiscoverGenotypeTests(_WorldCase):
         """risks with an unreachable magnitude is not constructible here, so use a
         lens/evidence combination with candidates, then page past them."""
         full = run(discover(lens="risks", min_evidence="D", limit=25))
-        beyond = run(discover(lens="risks", min_evidence="D", offset=50))
+        beyond = run(discovery.discover(lens="risks", min_evidence="D", offset=50))
         self.assertEqual(beyond.insights, [])
         self.assertEqual(beyond.total_matches, full.total_matches)
         self.assertFalse(any("no candidates for lens" in n for n in beyond.notes))
@@ -922,7 +925,7 @@ class DiscoverGenotypeTests(_WorldCase):
         `min_evidence='B'` is pinned: since 2026-12-13 the default admits every
         grade, so the withholding this test is about only happens at an explicit bar.
         """
-        out = run(discover(lens="surprising", min_evidence="B", offset=50))
+        out = run(discovery.discover(lens="surprising", min_evidence="B", offset=50))
         self.assertEqual(out.insights, [])
         self.assertGreater(out.withheld_below_evidence, 0)
         self.assertTrue(any("were withheld" in n for n in out.notes))
@@ -1354,9 +1357,7 @@ class DiscoverPrsTests(_WorldCase):
         first = _exec_next(s)
         self.assertGreaterEqual(first.total_matches, 30)
         self.assertNotIn("PGS100", [f.score_id for f in first.factors])
-        call = ast.parse(s, mode="eval").body
-        kw = {k.arg: ast.literal_eval(k.value) for k in call.keywords}
-        later = run(polygenic_scores(**kw, offset=25))
+        later = run(polygenic_scores(**next_args(first)))
         self.assertIn("PGS100", [f.score_id for f in later.factors])
 
     def test_drilldown_percentile_equals_insight_percentile_with_two_panels(self):
@@ -1462,7 +1463,7 @@ class DiscoverPrsTests(_WorldCase):
             "no candidates for lens 'polygenic_extremes': no trait in a tail"), 1)
 
     def test_out_of_range_page_has_no_no_candidates_note(self):
-        out = run(discover(lens="polygenic_extremes", offset=50, limit=5))
+        out = run(discovery.discover(lens="polygenic_extremes", offset=50, limit=5))
         self.assertEqual(out.insights, [])
         self.assertGreater(out.total_matches, 0)
         self.assertFalse(any("no candidates for lens" in n for n in out.notes))

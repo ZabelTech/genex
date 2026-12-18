@@ -31,7 +31,7 @@ request matches one of them.
   back), `actionable` (only items with a source-backed action),
   `surprising` (genotypes rare in the person's ancestry), `good_news`, `risks`,
   `polygenic_extremes`, `fun` (the curated checkable traits). `limit` defaults to 8 for
-  `highlights` and 5 for every other lens (max 25); page with `offset`. `min_evidence`
+  `highlights` and 5 for every other lens (max 25); follow `more_results`. `min_evidence`
   defaults to `'D'`, so every grade is included; raise it to `'B'` to keep only the
   better-supported items. `population`
   (AFR, AMR, EAS, EUR, SAS) is inferred when omitted and reported back in `population`
@@ -243,7 +243,7 @@ A tool response is held to 100,000 characters of serialized JSON
 (`$GENOSCOPE_MAX_RESPONSE_CHARS`).
 
 - A list response over budget sheds trailing items, sets `truncated: true` and writes
-  `truncation`, which names the offset to continue from. Never present a truncated page
+  `truncation`, which names the resume point. Never present a truncated page
   as the whole answer: say more exists, and page.
 - A result that is one page of a longer list says so in `more_results`: how many
   matches were not returned and the exact call for the next page. When the person asks
@@ -251,8 +251,12 @@ A tool response is held to 100,000 characters of serialized JSON
   page before you answer. Otherwise page until you have what the question needs, and
   tell the person how many you left out. `discover`, `query_findings`, `polygenic_scores`,
   `search_literature`, `clinical_variants` and `list_vocabulary` all carry it.
-- Page with `limit` + `offset`, except `search_literature`, which uses `max_results` +
-  `offset`. `pharmacogenomics` has no offset; its `truncation` names the omitted genes
+- Choose `limit` (`max_results` for `search_literature`) on the first page.
+  Copy each next call exactly, including `offset` and any opaque `continuation`.
+  Later genome pages require both. Global catalogs can use offsets alone.
+  On `invalid_continuation`, discard prior pages and restart at offset 0.
+  On `reconnect_required`, first start a new MCP session and read `genome_summary`.
+- `pharmacogenomics` has no offset. Its `truncation` names the omitted genes
   and the `pharmacogenomics(gene=...)` calls that fetch them.
 - If one single item is too large to return inline, the tool returns
   `error_type="response_too_large"` with a by-id suggestion. Two fetches are exempt
@@ -309,7 +313,7 @@ only one a client loads.
 
 `list_vocabulary(kind='prs_topics')` and `list_vocabulary(kind='mesh')` return the same
 entries as the `genome://prs/topics` and `genome://mesh` resources, searchable with
-`contains` and paged with `limit` (default 50, max 200) + `offset`. Use it only when
+`contains` and paged via `more_results` (`limit` defaults to 50, max 200). Use it only when
 your client does not expose resources: it is the fallback, not a new list. The topics
 are the only values `polygenic_scores(topics=…)` accepts; an unknown one is rejected
 with the valid list.

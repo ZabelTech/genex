@@ -22,6 +22,7 @@ import unittest
 import asyncio
 
 import build_prs_performance as bpp
+from tests.interface_contract import next_args
 from mcp_server import config
 
 import json
@@ -872,7 +873,7 @@ class ValidationTests(_PerfWorld):
 
     def test_no_note_when_file_present_even_for_empty_page(self):
         """The 'not built' note is only for a missing file/table, not an empty page."""
-        for kw in ({"offset": 99}, {"trait": "nomatchtrait"}, {"min_coverage": 1.5}):
+        for kw in ({"trait": "nomatchtrait"}, {"min_coverage": 1.5}):
             out = self.scores(population="EUR", **kw)
             self.assertEqual(out.notes, [], kw)
 
@@ -890,7 +891,7 @@ class PerfMissingTests(_PerfWorld):
             self.assertIsNone(f.validation)
             self.assertEqual(grade_prs(f.caveats, f.ancestry_flag), "B")
             self.assertEqual(f.caveats, [])
-        for kw in ({"trait": "nomatchtrait"}, {"offset": 99}, {"min_coverage": 1.5},
+        for kw in ({"trait": "nomatchtrait"}, {"min_coverage": 1.5},
                    {"best_per_trait": True}):
             o = self.scores(perf=False, **kw)
             self.assertEqual(o.notes[0], PERF_MISSING_NOTE, kw)
@@ -1061,12 +1062,14 @@ class BestPerTraitTests(unittest.TestCase):
         exactly once in the unpaged order."""
         whole = [f.score_id for f in self.ps(best_per_trait=True).factors]
         paged = []
-        for off in range(5):
-            out = self.ps(best_per_trait=True, limit=1, offset=off)
+        args = dict(best_per_trait=True, limit=1)
+        for _ in range(5):
+            out = self.ps(**args)
+            args = next_args(out) if out.more_results else {}
             self.assertEqual(out.total_matches, 5)
             paged += [f.score_id for f in out.factors]
         self.assertEqual(paged, whole)
-        self.assertEqual(self.ps(best_per_trait=True, limit=1, offset=5).factors, [])
+        self.assertIsNone(out.more_results)
 
     def test_collapse_note_iff_something_collapsed(self):
         """The note exists to tell the model results were reduced; with nothing reduced,
@@ -1079,8 +1082,8 @@ class BestPerTraitTests(unittest.TestCase):
         self.assertFalse(any("one score per trait" in n for n in one.notes))
 
     def test_empty_paths_with_best_per_trait(self):
-        """Early return, beyond-end offset and min_coverage all-drop still behave."""
-        for kw in ({"trait": "nomatchtrait"}, {"offset": 50}, {"min_coverage": 1.5}):
+        """Early return and min_coverage all-drop still behave."""
+        for kw in ({"trait": "nomatchtrait"}, {"min_coverage": 1.5}):
             out = self.ps(best_per_trait=True, **kw)
             self.assertEqual(out.factors, [], kw)
 

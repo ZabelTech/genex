@@ -57,6 +57,8 @@ def configure(root):
     from mcp_server import genome_summary
 
     config.SCRIPT_DIR = root
+    if (root / "page-budget").exists():
+        config.max_response_chars = lambda: int((root / "page-budget").read_text())
     metadata = genome_summary.meta_values
 
     def pause(gn):
@@ -221,7 +223,7 @@ class SessionTransportTests(unittest.TestCase):
                        PYTHONPATH=os.pathsep.join([str(root / "tests/isolated"), str(root)]))
             if "COVERAGE_PROCESS_START" in os.environ:
                 env["COVERAGE_PROCESS_START"] = os.environ["COVERAGE_PROCESS_START"]
-            for step in ("start", "restart"):
+            for step in ("start", "restart", "pages"):
                 result = subprocess.run(
                     [sys.executable, "-m", "tests.test_publication_sessions", mode, step],
                     env=env, cwd=root, text=True, capture_output=True, timeout=180)
@@ -434,4 +436,9 @@ class SessionScopeTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     logging.disable(logging.INFO)
-    exercise(sys.argv[1], Path(os.environ["TMPDIR"]), restarted=sys.argv[2] == "restart")
+    if sys.argv[2] == "pages":
+        from tests.test_pagination import exercise_pages
+
+        exercise_pages(sys.argv[1], Path(os.environ["TMPDIR"]) / "pages")
+    else:
+        exercise(sys.argv[1], Path(os.environ["TMPDIR"]), restarted=sys.argv[2] == "restart")

@@ -20,7 +20,7 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
             raise NotFound("missing", entity="fixture", suggestion="retry")
 
         @tool_guard
-        async def outer(*, offset: int = 0):
+        async def outer(*, offset: int = 0, continuation: str | None = None):
             self.assertEqual(config.genome_db_path(), "first.db")
             os.environ["GENOME_DB"] = "second.db"
             error = await inner()
@@ -34,12 +34,12 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, GENOME_DB="first.db"), \
                 patch.object(config, "genome_scope", wraps=config.genome_scope) as scope, \
                 patch.object(usage, "record") as record:
-            result = await outer(offset=2)
+            result = await outer(offset=0)
             self.assertEqual(config.genome_db_path(), "second.db")
         self.assertEqual(scope.call_count, 2)
-        self.assertIn("outer(offset=3)", result.more_results)
+        self.assertIn("outer(offset=1, continuation=", result.more_results)
         self.assertEqual([call.args[:2] for call in record.call_args_list],
-                         [("inner", {}), ("outer", {"offset": 2})])
+                         [("inner", {}), ("outer", {"offset": 0})])
         self.assertIsInstance(record.call_args_list[0].args[2], ErrorOut)
         self.assertIs(record.call_args_list[1].args[2], result)
 

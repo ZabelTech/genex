@@ -82,7 +82,7 @@ hatch the hard error points to.
      and the `region` payload's `variants`) drop items from the end until it fits,
      leaving `total_matches` truthful, lowering `returned`/`count` to the kept tally
      and setting the truncation marker. Reuses the existing pagination contract: the
-     caller fetches the rest with `offset`. This is the **only** trimming lever —
+     caller replays the call in `more_results`. This is the **only** trimming lever —
      whole items in or out, never a mangled one.
   2. **Hard-error an irreducible single item.** If shedding can't make it fit because
      a *single* item's inlined free-text is itself > 50k (one finding whose `content`
@@ -118,10 +118,11 @@ hatch the hard error points to.
 
 - **Surface it, always (Rule 11), and make it actionable.** For the shed path, add to
   the list envelope: `truncated: bool = False` and `truncation: str | None = None`,
-  with a note that names the concrete next step — "kept 12 of 100 findings — page with
-  offset=12". Computing "offset=N" means the cap needs the request's `offset`/`limit`:
-  either read them from `tool_guard`'s captured kwargs or echo `offset`/`limit` on the
-  list Out models (cleaner — useful on their own). For the hard-error path, the
+  with a note giving the resume offset and, for genome-dependent queries, the
+  opaque `continuation`. The tool guard measures the complete serialized page
+  including the call in `more_results`, the paging hook in `next` where present,
+  and the truncation note. Even a shortened last page needs these fields.
+  If one item with its required metadata cannot fit, the
   `ErrorOut.suggestion` carries the by-id retrieval call. Mirrors the existing
   surfaced `retracted_excluded` count — never a quiet drop.
 
@@ -184,7 +185,8 @@ Numbered, each independently checkable (a test per item).
    `truncated=True`; and the kept items are the original **prefix, byte-for-byte**
    (no item mutated).
 3. **Actionable note.** `truncation` names the exact resume point — `offset = original
-   offset + kept` — and re-querying at that offset returns the dropped items with **no
+   offset + kept` — and any required `continuation`. Replaying the emitted call
+   returns the dropped items with **no
    overlap and no gap**.
 4. **Hard-error an irreducible item.** When the *first* item of a page alone exceeds
    budget, the tool returns `ErrorOut(error_type="response_too_large")` whose

@@ -30,7 +30,8 @@ except ImportError:  # pragma: no cover — `python -m unittest tests.test_summa
                                      _build_prs, _spec, budget, build_world, run, use)
 
 import build_genome_summary
-from mcp_server import findings
+from tests.interface_contract import next_args
+from mcp_server import findings, literature
 from mcp_server import ancestry_inference, availability, retrieval, summary_checks, trait_panel
 from mcp_server import config, prs_store
 from mcp_server.app import mcp
@@ -916,11 +917,11 @@ class NextHookTests(_LitCase):
         self.assertEqual([s for s in out.next if s.startswith("search_literature")], [])
 
     def test_empty_pages_have_empty_next(self):
-        out = run(query_findings(limit=10, offset=1000))
+        out = run(findings.query_findings(limit=10, offset=1000))
         self.assertGreater(out.total_matches, 0)
         self.assertEqual((out.findings, out.next), ([], []))
         self.fts()
-        lit = run(search_literature(query="zebrafishword", offset=1000))
+        lit = run(literature.search_literature(query="zebrafishword", offset=1000))
         self.assertGreater(lit.total_matches, 0)
         self.assertEqual((lit.articles, lit.next), ([], []))
 
@@ -1090,7 +1091,7 @@ class MoreResultsTests(_LitCase):
         left = out.total_matches - 2
         self.assertIn(f"results 1-2 of {out.total_matches}: {left} more not returned",
                       out.more_results)
-        self.assertIn("Next page: query_findings(limit=2, offset=2).", out.more_results)
+        self.assertIn("Next page: query_findings(limit=2, offset=2, continuation=", out.more_results)
         self.assertIn("tell the person how many results you left out", out.more_results)
 
     def test_the_flag_says_when_every_page_must_be_fetched(self):
@@ -1128,19 +1129,21 @@ class MoreResultsTests(_LitCase):
         call that spells out all fourteen defaults is noise the model has to parse."""
         out = run(query_findings(keyword="snp", limit=1, order_by="magnitude_desc"))
         if out.total_matches > 1:
-            self.assertIn("Next page: query_findings(keyword='snp', limit=1, offset=1).",
+            self.assertIn("Next page: query_findings(keyword='snp', limit=1, offset=1, continuation=",
                           out.more_results)
 
     def test_a_complete_answer_and_an_empty_page_carry_no_flag(self):
         whole = run(query_findings(limit=100))
         self.assertEqual(len(whole.findings), whole.total_matches)
         self.assertIsNone(whole.more_results)
-        self.assertIsNone(run(query_findings(limit=100, offset=1000)).more_results)
+        self.assertEqual(run(query_findings(limit=100, offset=1000)).error_type,
+                         "invalid_continuation")
         self.assertIsNone(run(query_findings(rsid="rs101")).more_results)
 
     def test_the_last_page_carries_no_flag(self):
         whole = run(query_findings(limit=100))
-        last = run(query_findings(limit=2, offset=whole.total_matches - 1))
+        first = run(query_findings(limit=whole.total_matches - 1))
+        last = run(query_findings(**next_args(first)))
         self.assertEqual(len(last.findings), 1)
         self.assertIsNone(last.more_results)
 
@@ -1157,7 +1160,7 @@ class MoreResultsTests(_LitCase):
         self.assertLess(kept, len(full.findings))
         self.assertIn(f"continue from offset={kept}", capped.truncation)
         self.assertIn(f"results 1-{kept} of {full.total_matches}", capped.more_results)
-        self.assertIn(f"Next page: query_findings(limit=100, offset={kept}).",
+        self.assertIn(f"Next page: query_findings(limit=100, offset={kept}, continuation=",
                       capped.more_results)
         self.assertLessEqual(len(capped.model_dump_json()), cap)
 
@@ -1169,10 +1172,10 @@ class MoreResultsTests(_LitCase):
         lit = run(search_literature(query="zebrafishword", max_results=1))
         if lit.total_matches > 1:
             self.assertIn("Next page: search_literature(query='zebrafishword', "
-                          "max_results=1, offset=1).", lit.more_results)
+                          "max_results=1, offset=1", lit.more_results)
         prs = run(polygenic_scores(limit=1))
         if prs.total_matches > 1:
-            self.assertIn("Next page: polygenic_scores(limit=1, offset=1).", prs.more_results)
+            self.assertIn("Next page: polygenic_scores(limit=1, offset=1, continuation=", prs.more_results)
         self.assertIsNone(run(query_variant(rsid="rs101")).more_results)   # no offset
         paged = {t.name for t in run(mcp.list_tools())
                  if "offset" in t.inputSchema["properties"]}

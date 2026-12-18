@@ -24,6 +24,7 @@ try:                      # one module object under both run modes (see plan ste
 except ImportError:
     from tests import test_discover as td
 
+from tests.interface_contract import next_args
 from mcp_server import genome_context, trait_panel
 from mcp_server.app import mcp
 from mcp_server.schemas import DiscoverOut, ErrorOut
@@ -1044,12 +1045,16 @@ class LensOrderingTests(FunCase):
         self.world(rows=[G1, G2, G3])
         full = [i.id for i in self.fun().insights]
         paged = []
-        for off in range(3):
-            out = self.fun(limit=1, offset=off)
+        args = dict(lens="fun", limit=1)
+        for _ in range(3):
+            out = run(discover(**args))
+            args = next_args(out) if out.more_results else {}
             self.assertEqual(out.total_matches, 3)
             paged += [i.id for i in out.insights]
         self.assertEqual(paged, full)
-        out = self.fun(limit=1, offset=10)
+        self.assertIsNone(out.more_results)
+        from mcp_server import discovery
+        out = run(discovery.discover(lens="fun", limit=1, offset=10))
         self.assertEqual((out.insights, out.total_matches), ([], 3))
         self.assertFalse(any("no candidates" in n for n in out.notes))
         self.assertEqual(len(self.fun(limit=0).insights), 1)       # clamped up to 1

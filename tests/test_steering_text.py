@@ -228,6 +228,14 @@ class PromptRenderTests(unittest.TestCase):
 
 
 class ToolAndLensReferenceTests(unittest.TestCase):
+    def test_paging_examples_follow_the_generated_call(self):
+        for where, text in {**_all_texts(), **_skill_files()}.items():
+            self.assertNotRegex(text, r"offset\s*=\s*[1-9]", where)
+        for text in (app.INSTRUCTIONS, prompts._GOOD_BASE_PROMPT,
+                     _render("fun_traits"), *_skill_files().values()):
+            self.assertIn("continuation", text)
+            self.assertIn("more_results", text)
+
     def test_every_called_tool_exists_with_the_named_parameters(self):
         """Why: a renamed tool or parameter leaves text telling models to make calls
         that fail. Every `name(...)` in the text must be a registered tool, and every
@@ -315,19 +323,23 @@ class ToolContractTests(unittest.TestCase):
         self.assertEqual(
             sorted(exempt),
             sorted(["clinical_variants.gene (no default)",
+                    "clinical_variants.continuation (no default)",
                     "clinical_variants.offset (zero default)",
                     "discover.limit (no default)",
                     "discover.population (no default)",
+                    "discover.continuation (no default)",
                     "discover.offset (zero default)",
                     "lineage.population (no default)",
                     "list_vocabulary.contains (no default)",
                     "list_vocabulary.kind (no default)",
+                    "list_vocabulary.continuation (no default)",
                     "list_vocabulary.offset (zero default)",
                     "pharmacogenomics.gene (no default)",
                     # 0.0 since 2026-12-13 (owner decision: no quality floor by
                     # default); a zero default cannot be checked by regex, so the
                     # docstring's "0.0" is pinned by test_tool_descriptions_* instead.
                     "polygenic_scores.min_coverage (zero default)",
+                    "polygenic_scores.continuation (no default)",
                     "polygenic_scores.offset (zero default)",
                     "polygenic_scores.population (no default)",
                     "polygenic_scores.score_id (no default)",
@@ -339,6 +351,7 @@ class ToolContractTests(unittest.TestCase):
                     "query_findings.keyword (no default)",
                     "query_findings.max_magnitude (no default)",
                     "query_findings.min_magnitude (no default)",
+                    "query_findings.continuation (no default)",
                     "query_findings.offset (zero default)",
                     "query_findings.population (no default)",
                     "query_findings.repute (no default)",
@@ -346,6 +359,7 @@ class ToolContractTests(unittest.TestCase):
                     "query_variant.chrom (no default)",
                     "query_variant.pos (no default)",
                     "query_variant.rsid (no default)",
+                    "search_literature.continuation (no default)",
                     "search_literature.offset (zero default)",
                     "search_literature.pmid (no default)",
                     "search_literature.query (no default)"]),

@@ -479,7 +479,7 @@ a missing finding is never reassurance.
 Implementation notes:
 
 - **list_vocabulary** (`mcp_server/vocabulary.py`) — `list_vocabulary(kind, contains=None,
-  limit=50, offset=0)`; `kind` is `prs_topics` or `mesh` (anything else is a structured
+  limit=50, offset=0, continuation=None)`; `kind` is `prs_topics` or `mesh` (anything else is a structured
   error naming both). Returns `VocabularyOut` (`Capped`, list field `entries`):
   `kind`, `total_matches` (after `contains`, before paging), `entries` (`name` plus, per
   kind, `score_count`/`traits` or `ui`/`n`/`major_n`; other fields null), `notes`,
@@ -952,6 +952,23 @@ Env vars (with dev-friendly handling when unset/absent — D4), defaulting to th
 | `LIFTOVER_CHAIN` | `ref/hg38ToHg19.over.chain.gz` (only read for a `build="GRCh38"` query — §8) |
 | `CACHE_DIR` | under the user's home, **not** `/tmp` (§16) |
 | `NCBI_API_KEY` / `NCBI_EMAIL` | from `.env` (shared with the webapp) |
+
+### Continuing a list
+
+`query_findings`, `discover`, `polygenic_scores`, `clinical_variants`,
+`search_literature` and `list_vocabulary` accept an optional string
+`continuation`. Start at offset 0 without it. Replay each next call in
+`more_results` exactly. The clinical and vocabulary paging hooks in `next`
+give the same call. If the response was capped, `truncation` gives the same
+resume arguments. The offset advances by the number of items actually sent.
+
+A positive offset on a genome-dependent query requires the opaque value
+issued for that activation, tool, query (including page size) and offset.
+An absent, altered or stale value yields `invalid_continuation` with
+`entity="continuation"` before fetching results. Discard previous pages and
+restart the query from the first page. A rollback is a new activation.
+A global catalog accepts bare offsets and rejects genome continuations.
+The session checks below run first, so a stale session still needs a reconnect.
 
 ### Session lifetime and switching genomes
 

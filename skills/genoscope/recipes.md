@@ -59,8 +59,8 @@ resistance), graded A or B at claim level.
    - **A low-confidence call** (`low_confidence_call`): the genotype itself may be wrong.
 5. The ABO blood group entry is predicted from DNA, not measured: treat a mismatch with
    the person's donor card as the prediction being wrong, not the card.
-6. Keep score lightly if the person enjoys it. For the next round call
-   `discover(lens='fun', limit=5, offset=5)`, and so on until `total_matches` is reached.
+6. Keep score lightly if the person enjoys it. For each new round, copy the exact
+   call from `more_results`, including `offset` and `continuation`. Stop when it is absent.
    If `notes` says some traits could not be determined, say so once ("two traits could
    not be read from your data") rather than skipping silently.
 7. A curious person may want the raw call: the insight's `next` offers

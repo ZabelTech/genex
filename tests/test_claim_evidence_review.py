@@ -20,6 +20,7 @@ import unittest
 from unittest import mock
 
 import build_gwas
+from tests.interface_contract import next_args
 from mcp_server import findings
 from mcp_server import genome_summary as summary_feature
 from mcp_server import ancestry_inference, coordinates, genome_context, trait_panel
@@ -1129,7 +1130,7 @@ class SmallerFindingTests(unittest.TestCase):
         paths = build_world(os.path.join(self.tmp, "br2"), prs=_PRS_FULL)
         with use(paths):
             full = run(discover(lens="polygenic_extremes", min_evidence="D", limit=25))
-            paged = run(discover(lens="polygenic_extremes", min_evidence="D", limit=25,
+            paged = run(discovery.discover(lens="polygenic_extremes", min_evidence="D", limit=25,
                                  offset=10_000))
             strict = run(discover(lens="polygenic_extremes", min_evidence="A", limit=25))
         self.assertIsNotNone(full.base_rate)
@@ -1692,7 +1693,7 @@ class RealSourceDeckTests(unittest.TestCase):
     def test_paging_the_real_deck_is_stable(self):
         full = self.deck(min_evidence="D", limit=25)
         page1 = self.deck(min_evidence="D", limit=4, offset=0)
-        page2 = self.deck(min_evidence="D", limit=4, offset=4)
+        page2 = self.deck(**next_args(page1))
         self.assertEqual([i.id for i in page1.insights + page2.insights],
                          [i.id for i in full.insights[:8]])
         self.assertEqual({page1.total_matches, page2.total_matches},

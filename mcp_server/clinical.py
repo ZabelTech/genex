@@ -33,7 +33,7 @@ from itertools import groupby
 from operator import itemgetter
 from typing import ClassVar
 
-from pydantic import BaseModel, PrivateAttr
+from pydantic import BaseModel
 
 from . import config
 from .app import mcp
@@ -274,7 +274,7 @@ _CHROM_ORDER = {f"chr{i}": i for i in range(1, 23)} | {"chrX": 23, "chrY": 24, "
 _SORT_FIRST = frozenset({"homozygous", "hemizygous", "haploid"})
 _S_CLASS = frozenset({"heterozygous", "half_call"})
 _LIMIT_MAX = 25
-_PAGE_RE = re.compile(r"offset=\d+\)$")
+
 # The order is the order a call string writes them; the D28 opt-in goes last so the order
 # the spec works through (gene, acmg_only, min_stars, include_sensitive) is unchanged.
 # D29 flipped `include_sensitive` to True, which inverts which value a call string shows:
@@ -531,7 +531,7 @@ def _call_args(args: dict) -> list[str]:
         v = args.get(k)
         if v == _DEFAULTS[k] or (k == "gene" and not v):
             continue
-        out.append(f"{k}='{v}'" if isinstance(v, str) else f"{k}={v}")
+        out.append(f"{k}={v!r}")
     return out
 
 
@@ -541,14 +541,6 @@ def held_back_call(args: dict, change: dict) -> str:
     a = dict(args)
     a.update(change)
     return f"clinical_variants({', '.join(_call_args(a))})"
-
-
-def page_call(args: dict, limit: int, next_offset: int) -> str:
-    parts = _call_args(args)
-    if limit != 10:
-        parts.append(f"limit={limit}")
-    parts.append(f"offset={next_offset}")
-    return f"clinical_variants({', '.join(parts)})"
 
 
 # ─── models ──────────────────────────────────────────────────────────────────
@@ -664,37 +656,8 @@ class ClinicalVariantsOut(Capped):
     notes: list[str] = []
     next: list[str] = []
 
-    _page_args: dict | None = PrivateAttr(None)
-    _limit: int = PrivateAttr(10)
-
-    def cap(self, budget: int, offset: int = 0):
-        """Capped.cap with an honest paging hook and truncation text.
-
-        Before measuring, a paging call is put into `next` when the page has none (a
-        shed last page still needs one), so its size is part of the measurement. After
-        shedding, the paging call is pointed at the first shed finding; its offset only
-        ever decreases, so the string never grows. The truncation text is rewritten to
-        name the returned range at any offset; a small slack, reserved before measuring,
-        covers its length difference. If nothing was shed the added call is dropped."""
-        offset = self.offset      # the page this response is for
-        added = None
-        if self._page_args is not None and not any(_PAGE_RE.search(n) for n in self.next):
-            added = page_call(self._page_args, self._limit, self.offset + self.returned)
-            self.next = self.next + [added]
-        n = len(self.findings)
-        slack = 8 + 2 * len(str(offset + n + 1))
-        first = super().cap(budget - slack, offset)
-        if first is not None:
-            return first
-        if self.truncated:
-            k = self.returned
-            self.next = [_PAGE_RE.sub(f"offset={offset + k})", x) for x in self.next]
-            self.truncation = (
-                f"response capped at {budget} chars: returned matches {offset + 1}-"
-                f"{offset + k} of {self.total_matches}; continue from offset={offset + k}")
-        elif added is not None:
-            self.next = [x for x in self.next if x != added]
-        return None
+    def page_hook(self, call: str) -> None:
+        self.next = [*self.next, call]
 
 
 # ─── pipeline ────────────────────────────────────────────────────────────────
@@ -1201,8 +1164,6 @@ def _clinical_variants(min_stars=1, gene=None, acmg_only=False, include_sensitiv
     if held.sensitive_genes:
         held.sensitive_genes_call = held_back_call(args, {"include_sensitive": True})
         nxt.append(held.sensitive_genes_call)
-    if offset + len(page) < total:
-        nxt.append(page_call(args, limit, offset + len(page)))
 
     notes.insert(0, SOURCE_NOTE.format(date=meta["clinvar_release"],
                                        gencc=meta.get("gencc_run_date") or "unknown"))
@@ -1258,7 +1219,7 @@ def _clinical_variants(min_stars=1, gene=None, acmg_only=False, include_sensitiv
     if acmg is None:
         notes.append(ACMG_DEGRADED_NOTE)
 
-    out = ClinicalVariantsOut(
+    return ClinicalVariantsOut(
         clinvar_release=meta["clinvar_release"], catalog_built_at=meta.get("built_at"),
         gencc_run_date=meta.get("gencc_run_date"), total_matches=total,
         returned=len(page), offset=offset,
@@ -1271,9 +1232,7 @@ def _clinical_variants(min_stars=1, gene=None, acmg_only=False, include_sensitiv
               if acmg is not None else None),
         sex_check=sex,
         statement=STATEMENT.format(date=meta["clinvar_release"]),
-        cannot_see=list(CANNOT_SEE), findings=page, notes=notes, next=nxt[:3])
-    out._page_args, out._limit = args, limit
-    return out
+        cannot_see=list(CANNOT_SEE), findings=page, notes=notes, next=nxt)
 
 
 @mcp.tool()
@@ -1282,7 +1241,8 @@ async def clinical_variants(min_stars: int = 1, gene: str | None = None,
                             acmg_only: bool = False, include_sensitive: bool = True,
                             show_withheld_condition_names: bool = False,
                             limit: int = 10,
-                            offset: int = 0) -> ClinicalVariantsOut | ErrorOut:
+                            offset: int = 0, *,
+                            continuation: str | None = None) -> ClinicalVariantsOut | ErrorOut:
     """Use when a question bears on disease-causing or clinically classified variants,
     cancer or other disease risk, carrier status or ACMG findings. Returns the ClinVar
     pathogenic / likely pathogenic variants found (matched by position and alleles, so
@@ -1297,7 +1257,7 @@ async def clinical_variants(min_stars: int = 1, gene: str | None = None,
     `include_sensitive` true (false hides BRCA1/2 and neurodegeneration genes, counted
     only if unfiltered), `show_withheld_condition_names` false (true unredacts a
     withheld condition name, nothing else), `limit` 10 (1-25) with `offset` 0;
-    `more_results` gives the next call.
+    copy `continuation` from `more_results`.
     Failures: `min_stars`, `limit` and `offset` are validated, never clamped: out of
     range is an error. A missing catalog is a not_found error with the build command.
     A missing finding was not detected by this method: `cannot_see` lists what it

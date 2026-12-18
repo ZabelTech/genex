@@ -53,7 +53,8 @@ async def query_findings(rsid: str | None = None, gene: str | None = None,
                          clump: bool = False,
                          include_retracted: bool = True,
                          population: str | None = None,
-                         genoset: str | None = None) -> FindingsOut | ErrorOut:
+                         genoset: str | None = None, *,
+                         continuation: str | None = None) -> FindingsOut | ErrorOut:
     """Use when you want the person's annotated genotypes for an rsID, gene, chromosome,
     genoset or keyword. For open-ended "what is interesting" use `discover`: this sorts
     by SNPedia magnitude, a wiki editor's subjective score.
@@ -70,7 +71,7 @@ async def query_findings(rsid: str | None = None, gene: str | None = None,
     `keyword`, a string or a list (items OR'd, words within an item AND'd), which
     snpedia and genoset findings must match too; `population` EUR/EAS/AFR/SAS/AMR from
     `infer_ancestry`, adding `population_geno_freq`, a `rarity_phrase` to quote as given
-    and `frequency_flag`; `limit` 25, clamped 1-100, + `offset` 0 (`more_results` gives the next call);
+    and `frequency_flag`; `limit` 25, clamped 1-100, + `offset` 0 (copy `continuation` from `more_results`);
     `order_by`
     'magnitude_desc' (default), 'magnitude_asc', 'gene', 'chrom_pos'; `clump` false
     (uses the population's LD map, default EUR, or warns and leaves sites ungrouped);
@@ -112,7 +113,8 @@ async def search_literature(query: list[str] | str | None = None,
                             include_abstract: bool = True, pmid: str | None = None,
                             offset: int = 0,
                             include_retracted: bool = True,
-                            order_by: str = "relevance") -> LiteratureOut | ErrorOut:
+                            order_by: str = "relevance", *,
+                            continuation: str | None = None) -> LiteratureOut | ErrorOut:
     """Use when you need the paper behind a claim: fetch a PMID a result cites, or
     search the local literature on a topic. Local only, about a second; the mirror is a
     subset of PubMed, so say so when it has nothing.
@@ -127,7 +129,7 @@ async def search_literature(query: list[str] | str | None = None,
     Parameters: `query`, default none, a string or a list (items OR'd, words within an
     item AND'd); `pmid`, default none, digits with or without a 'PMID:' prefix;
     `order_by` 'relevance' (default), 'year' or 'evidence'; `max_results` 10, clamped
-    1-50, + `offset` 0 page `query` (`more_results` gives the next call); `include_abstract` true;
+    1-50, + `offset` 0 page `query` (copy `continuation` from `more_results`); `include_abstract` true;
     `include_retracted` true, flagged `retracted`; false drops them, counted.
     A lay `query` term that finds nothing should be retried with the clinical name.
     Failures: neither `query` nor `pmid` -> "provide query or pmid"; a malformed
@@ -144,7 +146,8 @@ async def polygenic_scores(topics: list[str] | str | None = None,
                            min_coverage: float = 0.0, population: str | None = None,
                            order_by: str = "percentile_then_coverage",
                            limit: int = 25, offset: int = 0,
-                           best_per_trait: bool = False) -> PrsOut | ErrorOut:
+                           best_per_trait: bool = False, *,
+                           continuation: str | None = None) -> PrsOut | ErrorOut:
     """Use when the person asks about the polygenic score for a specific trait or
     condition, or a topic's scores. For "where do I stand out" across all traits use
     `discover(lens='polygenic_extremes')` (tails and `base_rate`). Under a second.
@@ -160,7 +163,7 @@ async def polygenic_scores(topics: list[str] | str | None = None,
     EFO_0001645, or a label like 'height'), `population` (EUR/EAS/AFR/SAS/AMR, from
     `infer_ancestry`; picks the panel), `min_coverage` 0.0 (raise to drop sparse),
     `order_by` 'percentile_then_coverage' (default), 'coverage_desc' or 'trait',
-    `limit` 25 (clamped 1-100) + `offset` 0 (`more_results` gives the next call),
+    `limit` 25 (clamped 1-100) + `offset` 0 (copy `continuation` from `more_results`),
     `best_per_trait` false (true keeps the
     best-graded score per trait).
     Failures: an unknown topic -> rejected with the valid list; an invalid `order_by`
@@ -193,7 +196,8 @@ async def genome_summary() -> GenomeSummaryOut | ErrorOut:
 @tool_guard
 async def discover(lens: str = "highlights", min_evidence: str = "D",
                    population: str | None = None, limit: int | None = None,
-                   offset: int = 0) -> DiscoverOut | ErrorOut:
+                   offset: int = 0, *,
+                   continuation: str | None = None) -> DiscoverOut | ErrorOut:
     """Use when the user asks what is interesting, surprising, good or notable about
     their genome and you don't know what to look up. Returns a short, varied deck
     (title, why, evidence grade, actionability, sensitivity, `next` drill-down calls).
@@ -206,7 +210,7 @@ async def discover(lens: str = "highlights", min_evidence: str = "D",
     (default 'D') keeps grade A-D at or above it. `population` (EUR/EAS/AFR/SAS/AMR) is
     inferred when omitted. Genotypes outside the population's LD map stay ungrouped
     with a warning in `notes`. `limit` (8 for highlights, else 5; max 25) + `offset` 0 page;
-    `more_results` gives the next call.
+    copy `continuation` from `more_results`.
     Rules: `evidence.basis` starts claim-level: (grade is the claim's own),
     paper-type proxy: (a PROXY from cited paper types) or score-level:. Read extremes
     against `base_rate`. A `low_confidence_call` or `clump_size`>1 is not an

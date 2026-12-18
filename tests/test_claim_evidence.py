@@ -22,6 +22,7 @@ import unittest
 from contextlib import contextmanager
 from unittest import mock
 
+from tests.interface_contract import next_args
 from mcp_server import trait_panel
 from mcp_server import clinical, config, discovery, pgx
 from mcp_server.errors import GenoscopeError, NotFound
@@ -798,8 +799,8 @@ class DeckShapeTests(unittest.TestCase):
         self.assertEqual(default.lens, "highlights")
         # `more_results` echoes the call it was given, so it is the one field that
         # differs: each names its own next page, at the same offset.
-        self.assertIn("Next page: discover(offset=8).", default.more_results)
-        self.assertIn("Next page: discover(limit=8, offset=8).", explicit.more_results)
+        self.assertIn("Next page: discover(offset=8, continuation=", default.more_results)
+        self.assertIn("Next page: discover(limit=8, offset=8, continuation=", explicit.more_results)
         default.more_results = explicit.more_results = None
         self.assertEqual(default.model_dump_json(), explicit.model_dump_json())
 
@@ -831,7 +832,7 @@ class DeckShapeTests(unittest.TestCase):
         so no caller and no future edit can turn one on."""
         schema = {t.name: t for t in run(mcp.list_tools())}["discover"].inputSchema
         self.assertEqual(set(schema["properties"]),
-                         {"lens", "min_evidence", "population", "limit", "offset"})
+                         {"lens", "min_evidence", "population", "limit", "offset", "continuation"})
 
 
 class RoundRobinTests(unittest.TestCase):
@@ -966,7 +967,8 @@ class DeckNoteTests(unittest.TestCase):
         false, and the person already knows the total."""
         src = stub_result([stub_insight(f"a{i}") for i in range(3)])
         with stub_sources(surprising=src):
-            out = self.deck(offset=50)
+            with use(self.paths):
+                out = run(discovery.discover(offset=50))
         self.assertEqual((out.insights, out.total_matches), ([], 3))
         self.assertNotIn("no candidates in any highlights source", out.notes)
         self.assertFalse([n for n in out.notes if "withheld" in n])
@@ -1153,7 +1155,8 @@ class DeckPagingTests(unittest.TestCase):
             with stub_sources(surprising=src):
                 full = run(discover(limit=25))
             with stub_sources(surprising=src):
-                page2 = run(discover(offset=8))
+                page1 = run(discover())
+                page2 = run(discover(**next_args(page1)))
         self.assertEqual([i.id for i in page2.insights],
                          [i.id for i in full.insights[8:16]])
 
@@ -1234,7 +1237,8 @@ class ActionableTests(unittest.TestCase):
         self.assertIn("no candidates for lens 'actionable'", out.notes)
 
     def test_an_out_of_range_offset_emits_neither_note(self):
-        out = self.act(self.world("e"), min_evidence="D", offset=50)
+        with use(self.world("e")):
+            out = run(discovery.discover(lens="actionable", min_evidence="D", offset=50))
         self.assertEqual((out.insights, out.total_matches), ([], 1))
         self.assertFalse([n for n in out.notes
                           if "no candidates" in n or "withheld" in n], out.notes)

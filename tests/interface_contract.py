@@ -12,6 +12,7 @@ accepts the original 96b6e7e capture directory as the first argument.
 """
 
 import argparse
+import ast
 from contextlib import closing, contextmanager
 import json
 import os
@@ -21,6 +22,14 @@ import subprocess
 import sys
 import tempfile
 from unittest.mock import patch
+
+
+def next_args(page):
+    """Treat the call as data, including quoted/delimited filter values."""
+    text = page["more_results"] if isinstance(page, dict) else page.more_results
+    call = text.split("Next page: ", 1)[1].rsplit(").", 1)[0] + ")"
+    parsed = ast.parse(call, mode="eval").body
+    return {kw.arg: ast.literal_eval(kw.value) for kw in parsed.keywords}
 
 
 def sample_results(send, genome):

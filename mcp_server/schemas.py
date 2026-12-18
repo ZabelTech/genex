@@ -23,7 +23,7 @@ class Capped(BaseModel):
     response-size cap (response-size-limit spec). A subclass declares its sheddable
     list (`LIST_FIELD`) and, if it has a per-page count to keep in sync, `COUNT_FIELD`
     (`total_matches` always stays the true full count and is never touched). When a
-    response is over budget, `tool_guard` calls `cap()`, which drops trailing items;
+    response is over budget, `Page.fit` or the unpaged `cap()` drops trailing items;
     `truncated`/`truncation` surface that so it's never a silent drop (Rule 11).
 
     `_cap_exempt` marks an exact by-id result (e.g. search_literature(pmid=...)) the
@@ -42,6 +42,9 @@ class Capped(BaseModel):
     LIST_FIELD: ClassVar[str | None] = None
     COUNT_FIELD: ClassVar[str | None] = None
     _cap_exempt: bool = PrivateAttr(False)
+
+    def page_hook(self, call: str) -> None:
+        """Adjust tool-specific fields for a page with more results."""
 
     def cap(self, budget: int, offset: int = 0):
         """Shed trailing items from the declared list until the serialized JSON is
@@ -619,6 +622,10 @@ class DiscoverOut(Capped):
     # other lens, 'highlights' included, leaves this empty. Not the LIST_FIELD, so
     # capping never sheds it.
     next: list[str] = []
+
+    def page_hook(self, call: str) -> None:
+        if not any(i.kind == "polygenic_score" for i in self.insights):
+            self.base_rate = None
 
     def cap(self, budget: int, offset: int = 0):
         """Shed trailing insights like the base class, then drop `base_rate` if no

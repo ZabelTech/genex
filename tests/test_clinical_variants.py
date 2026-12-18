@@ -29,12 +29,13 @@ from contextlib import closing, contextmanager
 from unittest import mock
 
 import build_clinvar
+from tests.interface_contract import next_args
 from mcp_server import clinical, config
 from mcp_server.clinical import (CANNOT_SEE, CAVEAT_TEXT, INTERPRETATION_TEXT,
                                  ClinicalFinding, RULE_NOTES,
                                  SENSITIVE_GENES, acmg_rule_met, caveats_for, chrom_class,
                                  clinical_variants, held_back_call, interpret, is_common,
-                                 page_call, parse_gt)
+                                 parse_gt)
 from mcp_server.errors import GenoscopeError
 from mcp_server.schemas import ErrorOut
 from mcp_server.server import mcp   # registers every tool
@@ -987,11 +988,6 @@ class MiscPureTests(unittest.TestCase):
                          "clinical_variants(acmg_only=True, include_sensitive=False)")
         self.assertEqual(held_back_call(acmg, {"include_sensitive": True}),
                          "clinical_variants(acmg_only=True)")
-        self.assertEqual(page_call(dict(base, gene="HFE"), 5, 5),
-                         "clinical_variants(gene='HFE', limit=5, offset=5)")
-        self.assertEqual(page_call(base, 10, 10), "clinical_variants(offset=10)")
-        self.assertEqual(page_call(dict(base, min_stars=2, include_sensitive=False), 10, 10),
-                         "clinical_variants(min_stars=2, include_sensitive=False, offset=10)")
         # D28: the narrow opt-in is written last, so every example above is unchanged by
         # it, and a response built with it points at calls that keep it. Since D29 that
         # opt-in only does anything on a gate-closed call, so that is the caller shown
@@ -1002,16 +998,13 @@ class MiscPureTests(unittest.TestCase):
                          "show_withheld_condition_names=True)")
         self.assertEqual(held_back_call(narrow, {"include_sensitive": True}),
                          "clinical_variants(show_withheld_condition_names=True)")
-        self.assertEqual(page_call(narrow, 10, 10),
-                         "clinical_variants(include_sensitive=False, "
-                         "show_withheld_condition_names=True, offset=10)")
 
     def test_lower_case_gene_is_echoed_as_given(self):
         """Why: the spec writes the caller's string as given; rewriting it would change
         what the person typed (string construction only; matching is a Part C test)."""
         a = {"gene": "hfe", "acmg_only": False, "min_stars": 2, "include_sensitive": True}
         for s in (held_back_call(a, {"min_stars": 1}),
-                  held_back_call(a, {"include_sensitive": True}), page_call(a, 10, 10)):
+                  held_back_call(a, {"include_sensitive": True})):
             self.assertIn("gene='hfe'", s)
             self.assertNotIn("HFE", s)
 
@@ -1409,11 +1402,12 @@ class MainWorldTests(_World):
             pages = [n for n in out.next if "offset=" in n]
             if not pages:
                 break
-            self.assertEqual(pages[0], f"clinical_variants(limit=4, offset={len(seen)})")
-            kw = {"limit": 4, "offset": len(seen)}
+            self.assertIn(pages[0], out.more_results)
+            kw = next_args(out)
+            self.assertEqual((kw["limit"], kw["offset"]), (4, len(seen)))
         self.assertEqual(seen, full)
         out = call(self.W)
-        self.assertEqual(out.next[-1], "clinical_variants(offset=10)")
+        self.assertIn("clinical_variants(offset=10, continuation=", out.next[-1])
 
     def test_invalid_parameters_raise(self):
         """Why: out-of-range values must be refused with the valid range named, not
@@ -1500,15 +1494,15 @@ class MainWorldTests(_World):
         # a page that carries a paging hook: the hook is corrected to the first shed
         # finding (no gap) and the final payload still fits
         paged = call(self.W)
-        self.assertEqual(paged.next[-1], "clinical_variants(offset=10)")
+        self.assertIn("clinical_variants(offset=10, continuation=", paged.next[-1])
         n2 = len(paged.model_dump_json()) - 3000
         with budget(n2):
             out = call(self.W)
         self.assertTrue(out.truncated)
         self.assertLess(out.returned, 10)
         self.assertLessEqual(len(out.model_dump_json()), n2)
-        self.assertEqual(out.next[-1], f"clinical_variants(offset={out.returned})")
-        rest = call(self.W, offset=out.returned, limit=25)
+        self.assertIn(f"clinical_variants(offset={out.returned}, continuation=", out.next[-1])
+        rest = call(self.W, **next_args(out))
         self.assertEqual([f.id for f in out.findings + rest.findings],
                          [f.id for f in full.findings])
         with budget(3000):
@@ -1534,7 +1528,7 @@ class MainWorldTests(_World):
         self.assertLessEqual(len(" ".join(d.split())), 2000)
         self.assertEqual(set(tools["clinical_variants"].inputSchema["properties"]),
                          {"min_stars", "gene", "acmg_only", "include_sensitive",
-                          "show_withheld_condition_names", "limit", "offset"})
+                          "show_withheld_condition_names", "limit", "offset", "continuation"})
 
     def test_structured_errors_through_call_tool(self):
         """Why: FastMCP validates the result against the return annotation; without
@@ -2134,15 +2128,27 @@ class ReviewFixTests(_World):
                    {"gene": "SOD1-DT"}, {"gene": "LOC106627981"}, {"acmg_only": True},
                    {"gene": "LOC126862571", "acmg_only": True}, {"gene": "APC"},
                    {"gene": "LINC00373"}]      # D26: a withheld condition name
-        paging = [{}, {"limit": 1}, {"limit": 1, "offset": 1}, {"offset": 5}]
-        for f, stars, pg in itertools.product(filters, (1, 2, 3, 4), paging):
+        def visible_pages(paths, kw):
+            pages = []
+            while kw:
+                out = call(paths, **kw)
+                self.assertEqual(out.held_back.sensitive_genes, 0, kw)
+                self.assertIsNone(out.held_back.sensitive_genes_call, kw)
+                self.assertFalse(any("include_sensitive=True" in n for n in out.next), kw)
+                self.assertEqual(sum(n.startswith(D18_SENTENCE[:40]) for n in out.notes), 1, kw)
+                current = out.model_dump_json()
+                kw = next_args(out) if out.more_results else {}
+                if kw:
+                    # Each fixture has its own generation. Verify each token
+                    # by following it before comparing the two sequences.
+                    self.assertIn(out.next[-1], out.more_results)
+                    current = current.replace(kw["continuation"], "<continuation>")
+                pages.append(current)
+            return pages
+
+        for f, stars, pg in itertools.product(filters, (1, 2, 3, 4), [{}, {"limit": 1}]):
             kw = dict(f, min_stars=stars, **pg, **shut)
-            a = call(with_hidden, **kw)
-            self.assertEqual(a.model_dump_json(), call(without, **kw).model_dump_json(), kw)
-            self.assertEqual(a.held_back.sensitive_genes, 0, kw)
-            self.assertIsNone(a.held_back.sensitive_genes_call, kw)
-            self.assertFalse(any("include_sensitive=True" in n for n in a.next), kw)
-            self.assertEqual(sum(n.startswith(D18_SENTENCE[:40]) for n in a.notes), 1, kw)
+            self.assertEqual(visible_pages(with_hidden, kw), visible_pages(without, kw), kw)
         out = call(with_hidden, gene="SOD1-DT", min_stars=1, **shut)
         self.assertIn(D18_SENTENCE.format(
             call="clinical_variants(gene='SOD1-DT')"), out.notes)
@@ -2248,6 +2254,29 @@ class ReviewFixTests(_World):
         self.assertNotIn("condition_not_specified", one(out, "RECA").caveats)
         self.assertIn("condition_not_specified", one(out, "RECB").caveats)
 
+    def test_filtered_page_replays_quoted_input_and_rejects_changed_gates(self):
+        rows = [("chr7", 1000 + i, None, "G", "A", "0/1") for i in range(3)]
+        records = [rec(7, 1000 + i, 70000 + i, "G", "A", gene="GEN'E:1", stars=stars)
+                   for i, stars in enumerate([1, 2, 3])]
+        world = self.world(rows, records, [], "quoted")
+        filters = dict(gene="gen'e", min_stars=2, include_sensitive=False,
+                       show_withheld_condition_names=True, limit=1)
+        first = call(world, **filters)
+        self.assertEqual(first.total_matches, 2)
+        self.assertIn(first.next[-1], first.more_results)
+        request = next_args(first)
+        self.assertEqual(request, dict(filters, offset=1, continuation=request["continuation"]))
+        rest = call(world, **request)
+        self.assertIsNone(rest.more_results)
+        self.assertNotEqual(first.findings[0].id, rest.findings[0].id)
+        with mock.patch.object(clinical, "_matches", side_effect=AssertionError("read rows")):
+            for change in (dict(gene="OTHER"), dict(min_stars=1), dict(acmg_only=True),
+                           dict(include_sensitive=True), dict(show_withheld_condition_names=False),
+                           dict(limit=2), dict(offset=2)):
+                with self.subTest(change=change):
+                    error = call(world, **(request | change))
+                    self.assertEqual(error.error_type, "invalid_continuation")
+
     def test_capped_pages_walk_every_finding_once(self):
         """Why: a capped last page used to drop its paging call, silently losing the
         shed findings, and the truncation text named the wrong range past offset 0.
@@ -2258,7 +2287,13 @@ class ReviewFixTests(_World):
                 for i in range(60)]
         w = self.world([("chr7", 1000 + i, None, "G", "A", "0/1") for i in range(60)],
                        recs, [], "walk")
-        full = [f.id for o in (0, 25, 50) for f in call(w, limit=25, offset=o).findings]
+        full = []
+        with budget(10 ** 6):
+            kw = {"limit": 25}
+            for _ in range(3):
+                out = call(w, **kw)
+                full.extend(f.id for f in out.findings)
+                kw = next_args(out) if out.more_results else {}
         self.assertEqual(len(full), 60)
         visited, kw, pages = [], {"limit": 25}, 0
         while True:
@@ -2716,11 +2751,10 @@ class NarrowConditionNameOptInTests(_World):
                          "clinical_variants(min_stars=2, "
                          "show_withheld_condition_names=True)")
         paged = call(w, min_stars=1, limit=2, show_withheld_condition_names=True, **shut)
-        self.assertEqual(paged.next[-1], "clinical_variants(include_sensitive=False, "
-                                         "show_withheld_condition_names=True, limit=2, "
-                                         "offset=2)")
-        rest = call(w, min_stars=1, limit=2, show_withheld_condition_names=True, offset=2,
-                    **shut)
+        self.assertIn("clinical_variants(include_sensitive=False, "
+                      "show_withheld_condition_names=True, limit=2, offset=2, continuation=",
+                      paged.next[-1])
+        rest = call(w, **next_args(paged))
         self.assertNotIn(D26_PHRASE, rest.model_dump_json())
         plain = call(w, min_stars=1, limit=2, **shut)
         for s in plain.next + [plain.held_back.below_min_stars_call or "",
@@ -2767,8 +2801,7 @@ class NarrowConditionNameOptInTests(_World):
         self.assertTrue(out.truncated)
         self.assertIn(f"offset={out.returned}", out.truncation)
         with env:
-            rest = call(w, limit=25, offset=out.returned, include_sensitive=False,
-                        show_withheld_condition_names=True)
+            rest = call(w, **next_args(out))
         self.assertLessEqual(len(rest.model_dump_json()), cap)
         self.assertEqual(len({f.id for f in out.findings + rest.findings}),
                          out.returned + rest.returned)
@@ -2807,14 +2840,12 @@ class NarrowConditionNameOptInTests(_World):
             self.assertTrue(any(x.symbol.upper() in SENSITIVE_GENES for x in f.genes),
                             f.id)
         # paging reaches the rest, and each page fits too
-        seen, offset = [], 0
-        while True:
-            page = call(w, limit=25, offset=offset)
+        seen, kw = [], {"limit": 25}
+        while kw:
+            page = call(w, **kw)
             self.assertLessEqual(len(page.model_dump_json()), cap)
             seen += [f.id for f in page.findings]
-            offset += page.returned
-            if offset >= page.total_matches or not page.returned:
-                break
+            kw = next_args(page) if page.more_results else {}
         self.assertEqual(len(set(seen)), 26)
         # and the same world with the gate closed shows nothing at all, which is the
         # size difference the flip buys

@@ -90,7 +90,7 @@ def fun_traits() -> str:
         "result is a likely answer rather than a measured one.\n"
         "Keep it light and playful. A predicted blood group is predicted from DNA, not "
         "measured. Offer another round with "
-        "discover(lens='fun', offset=5), then offset=10, and so on."
+        "the exact call in `more_results`, including `offset` and `continuation`."
     )
 
 
@@ -324,7 +324,9 @@ clinical_variants whenever a question bears on disease risk, cancer or carrier \
 status, and \
 list_vocabulary when you cannot read this server's resources. Follow the `next` calls \
 results offer. If a result has `more_results`, it is one page of a longer list and \
-names the call for the next page. When the person asks for all, every, a full, \
+names the call for the next page. Copy it exactly, including the offset and any \
+continuation. On invalid_continuation discard earlier pages and restart at offset 0. \
+When the person asks for all, every, a full, \
 complete, exhaustive or comprehensive answer, fetch every page before you answer. \
 Otherwise page until you have what the question needs, and tell the person how many \
 results you left unread.

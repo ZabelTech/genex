@@ -19,6 +19,7 @@ import unittest
 from unittest import mock
 from contextlib import contextmanager
 
+from tests.interface_contract import next_args
 from mcp_server.resources import _cap_region, mesh_vocabulary_resource
 from mcp_server.schemas import (Article, ErrorOut, Finding, FindingsOut,
                                 LiteratureOut, VariantOut, VariantsOut)
@@ -751,7 +752,7 @@ class ToolTests(unittest.TestCase):
         full = [f.id for f in run(query_findings(limit=100)).findings]
         self.assertGreaterEqual(len(full), 6)
         a = run(query_findings(limit=3, offset=0))
-        b = run(query_findings(limit=3, offset=3))
+        b = run(query_findings(**next_args(a)))
         self.assertEqual([f.id for f in a.findings], full[:3])
         self.assertEqual([f.id for f in b.findings], full[3:6])
         self.assertEqual((a.total_matches, b.total_matches), (len(full), len(full)))
@@ -782,7 +783,8 @@ class ToolTests(unittest.TestCase):
         both = [a.pmid for a in run(search_literature(query="pagingdoc",
                                                       max_results=10)).articles]
         self.assertEqual(both, ["125", "126"])          # 2021 before 2020
-        pg = run(search_literature(query="pagingdoc", max_results=1, offset=1))
+        first = run(search_literature(query="pagingdoc", max_results=1))
+        pg = run(search_literature(**next_args(first)))
         self.assertEqual((pg.total_matches, [a.pmid for a in pg.articles]),
                          (2, ["126"]))
 

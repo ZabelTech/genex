@@ -33,6 +33,7 @@ import numpy as np
 import build_prs_distributions
 import build_prs_models
 import build_prs_precomputed
+from tests.interface_contract import next_args
 from mcp_server import ancestry, config, prs_refresh, prs_store, scoring
 from mcp_server.coverage import build_callable_lookup
 from mcp_server.resources import prs_topics_resource
@@ -208,7 +209,7 @@ class PrsToolTests(unittest.TestCase):
 
     def test_pagination_is_stable(self):
         a = run(polygenic_scores(min_coverage=0.0, population="EUR", limit=2, offset=0))
-        b = run(polygenic_scores(min_coverage=0.0, population="EUR", limit=2, offset=2))
+        b = run(polygenic_scores(**next_args(a)))
         self.assertEqual(a.total_matches, 4)
         ids = [f.score_id for f in a.factors] + [f.score_id for f in b.factors]
         self.assertEqual(len(set(ids)), 4)   # no overlap, full coverage across pages
