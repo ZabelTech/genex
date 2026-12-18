@@ -6,40 +6,20 @@ MCP server that exposes personal-genome analysis tools, derived from the
 decisions taken in review (below). Where this spec and the design document
 disagree, **this spec wins** — it folds in the review fixes.
 
-## 0. Decisions taken (deltas from the design document)
+## 0. Current contracts
 
-| # | Decision | Consequence |
-|---|----------|-------------|
-| D1 | **FastMCP** (`mcp.server.fastmcp.FastMCP`), not the low-level `Server`. | Schemas are derived from Pydantic models / type hints, not hand-written JSON (see §6). |
-| D2 | **Mounted into the existing FastAPI/uvicorn webapp — same process.** | One uvicorn serves both the VCF webapp and the MCP endpoint; MCP tools share the web app's event loop (see §3, §12, §15). |
-| D3 | **`mcp` 1.30+ on the 1.x line (`<2`).** | Coexists with the webapp's FastAPI/Starlette **only with a `starlette<0.47` guard** (see §4). |
-| D4 | **Degrade gracefully when a data source is absent.** | The `/opt/genoscope/*` DBs are not present in dev; every tool returns a structured `not_found`/empty result instead of crashing. No PRS distribution-drift machinery for v1 — percentile is simply `null` when the distribution is missing. |
-| D5 | **New code lives under `mcp/`** (per request) — ⚠ see §5 naming caveat. | |
-| D6 | Caching **never stores error payloads**; a per-host **async rate throttle** is added (the design doc had TTL caching only). | §11. |
-| D7 | SQLite access moved **off the event loop** for non-trivial queries (`asyncio.to_thread`). | Required because we share the webapp's loop (§12). |
+Use this specification for the MCP interface and the
+[backend contract](userbackend.spec.md) for uploads, selection and downloads.
+The [operator guide](../DEPLOY.md#deploying-the-current-upload-format) covers
+upgrade, credential retirement and rollback.
 
 ## 1. Overview & scope
 
-`genoscope-mcp` is a **read-only** Model Context Protocol server over a user's
-personal genome. The design document defines ten tools spanning local data and
-external biomedical databases (ClinVar, gnomAD, GWAS Catalog, PharmGKB, PubMed,
-Reactome, STRING, UniProt); **v1 (this spec) ships only the three tools that run
-purely on local session data** (§8) — `query_variant`, `query_findings`, and
-`search_literature` (over our downloaded PubMed metadata) — plus their resources.
-**The seven external-API tools and every feature needing data we don't have are
-deferred to §17.**
-
-> **Post-v1 change.** A fourth local tool, `search_snpedia`, was implemented and
-> then **removed** as redundant with `query_findings`: its by-rsID page lookup
-> (full wikitext + cited PMIDs) is exactly what a `query_findings(rsid=…)` finding
-> already carries, so that call became the by-id SNPedia retrieval (and the
-> cap-exempt escape hatch — §8). The one capability not retained is
-> `search_snpedia`'s **whole-encyclopedia keyword search** over SNPedia pages the
-> user does *not* carry; `query_findings`' keyword leg is scoped to carried
-> variants. Mentions below are kept for historical context and flagged.
-
-Scope: **read-only, single-user, localhost.** No writes, no ingestion, no auth,
-not a medical device. (Full out-of-scope list: §17.)
+Genoscope is a single-operator service. Its read-only MCP tools query the
+selected genome and local catalogs. The web app handles ingestion and uses
+authentication on public installations. The current tool surface is listed
+in §8. The web worker can make literature requests with separate,
+per-upload permission. See [upload enrichment](userbackend.spec.md#41-literature-pipeline).
 
 ## 2. Runtime
 
@@ -52,72 +32,24 @@ not a medical device. (Full out-of-scope list: §17.)
 
 ## 3. Architecture
 
-```
-                       ┌─────────────────────────── uvicorn (one process) ──┐
-  browser ── HTTP ───▶ │  FastAPI app (webapp.py)                           │
-                       │    /upload /status /download ...  (VCF pipeline)   │
-  MCP client ─ HTTP ─▶ │    app.mount("/mcp", FastMCP.streamable_http_app)  │
-                       │            │                                        │
-                       │            ▼                                        │
-                       │   FastMCP("genoscope-mcp")                          │
-                       │     tools/  resources  prompts                      │
-                       └───────┬───────────────────────┬────────────────────┘
-                  local (ro)   │                        │  external (httpx + throttle + cache)
-            ┌──────────────────┴───┐         ┌──────────┴───────────────────────────┐
-            genome.db  SNPedia.db  prs.db    ClinVar gnomAD GWAS PharmGKB PubMed
-            reports/*.md                      Reactome STRING UniProt
-```
+See the [upload, session and export diagram](../docs/architecture.md).
 
 ## 4. Dependencies & compatibility
 
-Added to `requirements.txt` (installed and verified in `.venv`):
-
-```
-mcp>=1.30,<2
-diskcache>=5.6
-httpx>=0.28          # also pulled transitively by mcp
-pyliftover>=0.4      # optional: only the query_variant/region build="GRCh38" path
-                     # uses it (+ ref/hg38ToHg19.over.chain.gz); see §8, §14
-```
-
-**Compatibility note (verified by dry-run).** A bare `pip install mcp` upgrades
-`starlette 0.46 → 1.2`, which violates `fastapi==0.115.*` (`starlette<0.47`) and
-would break the webapp. With the `fastapi==0.115.*` pin present in
-`requirements.txt`, `pip` keeps `starlette` at 0.46 and installs `mcp 1.30.0` +
-`sse-starlette 3.0.3` cleanly — **none of fastapi/starlette/pydantic/uvicorn/anyio
-change.** Always install via `pip install -r requirements.txt` (which carries the
-fastapi pin), never a bare `pip install mcp`.
+Use Python 3.12 and install the pinned application environment with
+`python -m pip install -c constraints.txt -r requirements.txt`.
+The runtime uses FastAPI 0.115 and the MCP 1.x SDK. Session initialization
+and the Streamable HTTP mount use the v1 FastMCP integration. GRCh38
+coordinate queries also need a local GRCh38-to-GRCh37 chain.
 
 ## 5. Packaging & layout
 
-**Directory name (resolved): `mcp_server/`.** A top-level `mcp/` package would
-shadow the installed `mcp` SDK — uvicorn runs from the repo root, so the repo
-root is on `sys.path[0]`, and `from mcp.server.fastmcp import FastMCP` would
-import `./mcp/` instead of the SDK. `mcp_server/` is the closest non-colliding
-name; the layout below uses it.
-
-As-built layout (flat module — v1 has only the three local tools, so no `tools/`
-subpackage; `cache.py`/`http.py` are deferred with the external tools, §17):
-
-```
-mcp_server/
-├── __init__.py
-├── __main__.py        # stdio entry: python -m mcp_server
-├── app.py             # the FastMCP instance, isolated (avoids an import cycle)
-├── server.py          # imports tools/resources/prompts to register; re-exports `mcp`
-├── config.py          # env vars + lazy (per-call) read-only SQLite accessors + dbSNP path
-├── errors.py          # GenoscopeError hierarchy + error_payload()
-├── schemas.py         # Pydantic OUTPUT models (→ outputSchema / structuredContent)
-├── tools.py           # query_variant, query_findings, search_literature
-├── resources.py       # genome:// variants / findings / region / literature (§9)
-└── prompts.py         # menu prompts: genome_overview, surprise_me, fun_traits, … (§10)
-build_snpedia_db.py     # builds data/snpedia.db (+ genotype_attrs w/ orientation)
-build_gene_lookup.py    # builds gene_lookup(rsid,gene) + snpedia_loci into data/snpedia.db from dbSNP
-build_callable_regions.py  # ingests a coverage/callability BED -> genome callable_regions (§7.2)
-build_ld_blocks.py      # ingests an LD-block BED -> ld_blocks in data/snpedia.db (§7.2)
-tests/test_tools.py     # 45 hermetic unittest tests over fixture DBs
-webapp.py               # mounts mcp.streamable_http_app() at /mcp (§15)
-```
+The package is `mcp_server/`. `app.py` owns the FastMCP instance, and
+`server.py` loads registrations from `tools.py`, `resources.py` and
+`prompts.py`. Feature implementations live in their own modules as listed
+in §8. `schemas.py` defines output models and `config.py` resolves local
+inputs. `python -m mcp_server` starts the stdio transport. The HTTP mount is
+in `webapp.py`.
 
 ## 6. Schema strategy (FastMCP)
 
@@ -132,54 +64,44 @@ webapp.py               # mounts mcp.streamable_http_app() at /mcp (§15)
   `outputSchema` and populates `structuredContent`. Because the return type is a
   `success | error` union, FastMCP wraps `structuredContent` as `{"result": …}`
   (its standard handling of non-single-object outputs); the clean unwrapped JSON is
-  also in the text `content`, and the structured error payload (§7) is preserved
+  also in the text `content`, and the structured error payload (§13) is preserved
   inside the envelope.
 
 `schemas.py` is the single source of truth for output shapes; they are simplified
 from the design document §3 to the fields v1 actually serves (e.g. no `vaf`).
 
-The MCP server reads **this repository's own data** (produced by the VCF +
-literature pipeline this session), **not** the design document's `/opt/genoscope/*`
-paths. That data is consolidated into a dedicated subdirectory, separate from the
-reference data the setup script downloads.
+## 7. Data sources
 
-### 7.1 On-disk layout — two dedicated subdirectories
+### 7.1 Catalog and reference directories
 
 ```
-data/                      # session data the MCP server reads (gitignored)
+data/                      # local catalogs and source dumps
 ├── snpedia.db             # SNPedia wiki + genotype_attrs/gene_lookup/snpedia_loci/
 │                          #   ld_blocks tables (built; see §7.2)
-├── snpedia_mirror.sql.gz  # SNPedia source dump (moved out of ref/)
+├── snpedia_mirror.sql.gz  # SNPedia source dump
 ├── snpedia_rsid2pmid.sqlite   # curated rsID->PMID index (build_snpedia.py)
 ├── litvar_rsid2pmid.sqlite    # text-mined rsID->PMID index (build_litvar.py)
 ├── litvar2_variants.json.gz   # LitVar source dump
-├── pubmed.sqlite          # PubMed metadata — search_literature source (§8)
-└── pmids.tsv              # rsID->PMID table (rsid_to_pmid.py)
+└── pubmed.sqlite          # optional shared PubMed metadata
 
 ref/                       # setup-script downloads — reference data (gitignored)
 ├── GRCh37_chr.fa.gz(+.fai/.gzi)   # reference genome (prepare_reference.sh)
-└── dbsnp_GRCh37_chr.vcf.gz(+.tbi) # dbSNP cache (moved in from repo root)
+└── dbsnp_GRCh37_chr.vcf.gz(+.tbi or .csi) # normalized dbSNP reference
 ```
 
-The **genome is not copied into `data/`** — `GENOME_DB` points directly at the
-webapp's existing per-run output:
-`uploads/166a93774a2f47a884c04e449e92bf67/result.sqlite` (465 M; set this to the
-chosen run's `result.sqlite`). Full-text papers, if a future tool needs them,
-likewise stay where the pipeline wrote them: `uploads/<job_id>/fulltext/` (+
-`manifest.sqlite`). `data/prs.db` (PGS weights + topics + 1000G reference
-distributions) backs the local `polygenic_scores` tool ([[prs-scoring]]); a score with
-no built distribution returns percentile `null`. `data/prs_performance.db` (PGS Catalog
-published evaluations per score, built by `build_prs_performance.py`; a separate file so
-prs.db and its `catalog_sig` stay untouched) fills `RiskFactor.validation`; absent, the
-field is `null` and a `notes` line says so ([[api-upgrades]]).
+Uploads write one `uploads/<job_id>/result.sqlite` per completed job. The
+registry selects the active result. A configured `GENOME_DB` overrides that
+selection and requires a compatible uploader schema and GRCh37 build.
+Job-local PubMed and full-text files need verified completion as described
+in §14. Shared catalog locations can be configured independently.
 
 ### 7.2 Local sources mapped to session files
 
-| genoscope ID | Env var | Backed by (this session) | Notes / gaps |
+| Source | Environment variable | Default location | Purpose |
 |---|---|---|---|
-| `genome_db` | `GENOME_DB` | the run's `uploads/<job_id>/result.sqlite` (referenced in place, not copied) | variants present; SNPedia `findings` computed live (§7.2) |
-| `snpedia_db` | `SNPEDIA_DB` | `data/snpedia.db` (from `snpedia_mirror.sql.gz`) | schema is `snpedia_pages/variants/genotypes/references`, **not** the doc's `snps(content,…)` — `query_findings` adapts |
-| `pubmed_db` | `PUBMED_DB` | shared `data/pubmed.sqlite` if present, otherwise the selected job’s `pubmed.sqlite` | metadata + abstracts — backs the local `search_literature` (§8) |
+| `genome_db` | `GENOME_DB` | registry-selected `uploads/<job_id>/result.sqlite` or explicit GRCh37 database | Stored variants for lookups and live annotation |
+| `snpedia_db` | `SNPEDIA_DB` | `data/snpedia.db` (from `snpedia_mirror.sql.gz`) | SNPedia pages, variants, genotypes and references for `query_findings` |
+| `pubmed_db` | `PUBMED_DB` | shared `data/pubmed.sqlite` if present, otherwise the selected job’s verified `pubmed.sqlite` | metadata + abstracts — backs the local `search_literature` (§8) |
 | `prs` | `PRS_DB` | `data/prs.db` (built by `build_prs_models.py` + `build_prs_distributions.py`) | PGS Catalog weights + topics + 1000G reference distributions — backs `polygenic_scores` ([[prs-scoring]]) |
 | `prs_performance` | `PRS_PERF_DB` | `data/prs_performance.db` (built by `build_prs_performance.py` from the PGS Catalog bulk metadata CSVs) | one row per published evaluation (ancestry, sample size, headline metric, external-or-not); optional, read-only — backs `RiskFactor.validation` and the validation part of the polygenic grade |
 | `gwas` | `GWAS_DB` | `data/gwas.db` (built by `build_gwas.py` from the GWAS Catalog associations + studies + EFO map) | replicated (rsID, EFO) pairs only — rule R2: ≥2 distinct PMIDs at p<5e-8 with ≥1 not UK Biobank; optional, read-only — backs `Evidence.associations` on `discover`'s SNPedia genotype insights ([[claim-evidence]]). **`clinvar.db` is deliberately NOT a `discover` source** (claim-evidence D3): ClinVar-derived content reaches the person only through `clinical_variants` |
@@ -187,7 +109,7 @@ field is `null` and a `notes` line says so ([[api-upgrades]]).
 | `reports` | `REPORTS_DIR` | absent | out of scope (§17) |
 
 Connections: `?mode=ro` URI, `check_same_thread=False`, `row_factory=sqlite3.Row`,
-lazy + cached; a missing file raises `NotFound` at the accessor (D4).
+opened on demand against the resolved input. A missing file raises `NotFound`.
 
 **SNPedia "findings" — feasible live (resolves §18.3).** The design doc's
 `genome_db.findings` (rsid, gene, magnitude, repute, genotype, summary) comes from
@@ -204,7 +126,7 @@ magnitude, repute, summary)` table built once from `raw_json` (so the fragile
 wiki-template parse happens once, not per call). The join is local + live; only
 the attribute extract is a build step.
 
-**Implemented (`build_snpedia_db.py` + `mcp_server/tools.py`).** The build parses
+**Implemented in `build_snpedia_db.py` and the findings modules.** The build parses
 100,207 genotype attrs (with per-rsID `StabilizedOrientation`) into
 `data/snpedia.db`. Gene is **not** taken from SNPedia — it comes from the dbSNP
 `gene_lookup` table (below).
@@ -352,9 +274,8 @@ lead, listing the suppressed `clump_members` and a correlation warning in
 
 ### 7.3 External sources
 
-`httpx`, via the §11 per-host throttle + cache: ClinVar & PubMed
-(`eutils.ncbi.nlm.nih.gov`, API key optional, ≤10/s w/ key), PharmGKB, Reactome,
-STRING (≤1/s), gnomAD (GraphQL), GWAS Catalog, UniProt.
+MCP lookups use local inputs. For upload requests and data destinations,
+see [the literature pipeline](userbackend.spec.md#41-literature-pipeline).
 
 ### 7.4 Migration (moves the existing files into 7.1; touches webapp code)
 
@@ -375,9 +296,9 @@ the previous installation with its matching image until recovery is proven.
 
 ## 8. Tools (in scope — local data only)
 
-v1 ships only the tools answerable from **local session data** (§7). Every tool
-that needs an **external API** or **data we don't have** is deferred to §17; the
-caching/throttle/`httpx` scaffolding is still built so they drop in later.
+Tools query local genomes and catalogs. See §17 for deferred external tools.
+The [discovery specification](implemented/insight-discover.spec.md) identifies
+the modules and tests that own its evidence and ordering rules.
 
 ### At a glance (the finished surface)
 
@@ -395,7 +316,7 @@ caching/throttle/`httpx` scaffolding is still built so they drop in later.
 | `polygenic_scores` | `polygenic_scores.py` | `result.sqlite` × `data/prs.db` (+ `prs_performance.db`) | **0.80 s** | published PGS Catalog scores for a trait, score or topic | no |
 | `pharmacogenomics` | `pgx.py` | `result.sqlite` × `mcp_server/pgx_panel.json` | **0.02 s** | CPIC diplotypes, phenotypes and drug pairs for 11 genes | no |
 | `lineage` | `lineage.py` | `result.sqlite` × `lineage_mt.json` / `lineage_y.json` / `archaic_panel.json` / `finer_ancestry.db` | **1.77 s** | deep ancestry: haplogroups, archaic alleles, closest reference groups (see "Lineage (deep ancestry)" below) | no |
-| `clinical_variants` | `clinical.py` | `result.sqlite` × `data/clinvar.db` × `acmg_sf.json` | not measured | ClinVar pathogenic / likely pathogenic findings, ACMG SF v3.3 status | **yes (both gates)** |
+| `clinical_variants` | `clinical.py` | `result.sqlite` × `data/clinvar.db` × `acmg_sf.json` | not measured | ClinVar pathogenic / likely pathogenic findings, ACMG SF v3.3 status | **yes (explicit tool call)** |
 | `list_vocabulary` | `vocabulary.py` | `data/prs.db` / `data/pubmed.sqlite` | **0.02 s** | the PRS-topic and MeSH words, for clients that cannot read resources | no |
 
 The order of work the server's own `INSTRUCTIONS` asks for follows from that column:
@@ -677,17 +598,13 @@ Implementation notes:
   and the same sentence reads the same through `query_findings`, which never filtered it.
   What protects the person is the standing limit on what the assistant may *say* — never
   suggest starting, stopping or changing a medicine without a clinician or pharmacist —
-  which is steering text and is pinned by tests in two places. The two
-  `clinical_variants` opt-in gates and the `pharmacogenomics` CPIC framing are separate
-  and unaffected.
+  which is steering text and is pinned by tests in two places.
   **The `serious` hold-back on `highlights` is also gone** (D49, owner): the
   default deck shows what its sources find, whatever each item's `sensitivity`, so no
   response carries a held-back count, a held-back note or a `discover(lens='risks')`
   pointer. `sensitivity` stays on every insight as a label. The `min_evidence` grade
-  floor, the two clinical gates, `show_withheld_condition_names` and `min_stars` are
-  untouched by this; so is every standing limit in the model-facing text, which is now
-  the only thing shaping how a heavy finding is told. Only lens `actionable` carries a
-  page-level `next` entry; `highlights` and the five single lenses leave it empty (D40).
+  floor still applies. Only `actionable` offers a page-level `next` entry.
+  `highlights` and the five single lenses leave it empty (D40).
 
 - **genome_summary** — returns **`GenomeSummaryOut`** (no parameters): stored-row counts and
   kinds (`total` is rows, not carried variants; SNV/indel, het/hom, `hom_ref_rows`, Ti/Tv,
@@ -902,30 +819,17 @@ deterministic post-check in the consuming app, outside this server.
 
 ## 11. Caching & rate limiting
 
-**Cache (`cache.py`, `diskcache`).** TTL per tool (§8 table); local-DB tools pass
-`ttl=None`. The decorator sits **inside** `@mcp.tool()` so FastMCP registers the
-wrapper, and uses `functools.wraps` so signature introspection still works. Key =
-`sha256` of the JSON-encoded `(args, kwargs)` (deterministic across processes).
-**Correction (D6): error payloads are never cached** — `if not result.get("error")`
-— so a transient `ExternalAPIError` can't be served stale for days.
+The upload worker's NCBI rate limits apply to permitted literature requests.
+Genome summary statistics and precomputed PRS results are stored locally
+and checked for compatibility before use. The operator guide describes
+[PRS refresh and distribution versions](../DEPLOY.md#prs-catalog-rollout-prs-scoring-spec).
 
-**Rate limiting (`http.py`, NEW — D6).** The design doc had no throttle, only
-caching; first/uncached calls would still breach limits (STRING 1/s,
-`gene_interactions` fans out heavily). A per-host **async throttle**
-(reserve-next-slot under an `asyncio.Lock`, then `await asyncio.sleep` outside the
-lock — the async analogue of this repo's `ncbi_eutils._throttle`) enforces a
-min-interval per host; bounded retries with backoff on 429/5xx; failures raise
-`ExternalAPIError`. NCBI interval tightens to 0.11s when `NCBI_API_KEY` is set.
+## 12. Concurrency & event-loop discipline
 
-## 12. Concurrency & event-loop discipline (D2/D7)
-
-Because MCP tools share the **webapp's** event loop, a blocking call stalls VCF
-uploads too. Therefore: `sqlite3` calls that aren't trivial point lookups
-(`region`, `polygenic_risk` batched `IN`, `query_findings` scans) run via
-`asyncio.to_thread`; external I/O is already async (`httpx`). A shared
-`sqlite3` connection (`check_same_thread=False`) is safe only for serialized
-access — use a connection-per-thread or a small lock if concurrency shows
-contention.
+MCP and the web app share an event loop. Blocking tool queries use
+`asyncio.to_thread` and open SQLite connections against the resolved
+request inputs. Publication switches are serialized with upload
+admission and cleanup. See §14 for in-flight request behavior.
 
 ## 13. Error handling
 
@@ -943,19 +847,17 @@ Tools wrap their body and `return error_payload(exc)`.
 
 ## 14. Configuration
 
-Env vars (with dev-friendly handling when unset/absent — D4), defaulting to the
-§7.1 subdirs relative to `SCRIPT_DIR`:
+These environment variables override the local defaults in §7.1.
 
 | var | default |
 |---|---|
 | `GENOME_DB` | the registry-selected `uploads/<job_id>/result.sqlite` |
 | `SNPEDIA_DB` | `data/snpedia.db` |
-| `PUBMED_DB` | shared `data/pubmed.sqlite` if present, otherwise the selected job’s `pubmed.sqlite` |
+| `PUBMED_DB` | shared `data/pubmed.sqlite` if present, otherwise the selected job’s verified `pubmed.sqlite` |
 | `PRS_PERF_DB` | `data/prs_performance.db` (optional; absent -> `validation` null) |
 | `FINER_ANCESTRY_DB` | `data/finer_ancestry.db` (optional; absent -> `lineage().finer_ancestry` is `available: false` with its reason — §8) |
-| `FULLTEXT_MANIFEST` | the genome run's sibling `fulltext/manifest.sqlite` (search_literature full-text restriction — §8) |
+| `FULLTEXT_MANIFEST` | the selected upload's verified `fulltext/manifest.sqlite`, when available |
 | `LIFTOVER_CHAIN` | `ref/hg38ToHg19.over.chain.gz` (only read for a `build="GRCh38"` query — §8) |
-| `CACHE_DIR` | under the user's home, **not** `/tmp` (§16) |
 | `NCBI_API_KEY` / `NCBI_EMAIL` | from `.env` (shared with the webapp) |
 
 ### Continuing a list
@@ -1008,20 +910,9 @@ has invalidated an upload's proof.
 
 ## 15. Webapp mount integration
 
-`webapp.py` imports the FastMCP instance and mounts its Streamable-HTTP app:
-
-```python
-# from mcp_server.server import mcp
-# app.mount("/mcp", mcp.streamable_http_app())
-```
-
-FastMCP's HTTP app carries its **own lifespan** (session manager). When mounting
-into FastAPI, that lifespan must be chained into the parent app's lifespan or the
-session manager won't start. **Approach (accepted):** compose FastMCP's lifespan
-into the webapp's existing lifespan handler, for example through
-an `asynccontextmanager` that enters `mcp.session_manager`'s context around the
-current startup/shutdown body — so both run under the one uvicorn process. Still
-validated first with a one-tool vertical slice (increment 3, §19).
+`webapp.py` mounts the auth-wrapped FastMCP Streamable HTTP app at `/mcp`.
+The FastAPI lifespan runs the FastMCP session manager alongside web startup
+and shutdown. The same tool and resource implementations serve stdio.
 
 ## 16. Security & privacy
 
@@ -1041,11 +932,8 @@ validated first with a one-tool vertical slice (increment 3, §19).
 
 ## 17. Out of scope (v1)
 
-Two buckets — **(A) anything that calls an external API**, and **(B) features we
-can't serve from the data we have** — plus the design doc's standing exclusions
-(C). All deferred; §11's cache+throttle and §7.3's `httpx` are built so these drop
-in later without rework. Full schemas + behaviour for the A-tools live in the
-design document §3.4–§3.10.
+External query-time tools and features requiring additional sources are
+deferred. The original design document contains their proposed schemas.
 
 ### A. External-API tools (no network tools in v1)
 
@@ -1104,7 +992,10 @@ is **in scope** — [[prs-scoring]] narrows this exclusion to query-time generat
 All build-gating decisions are resolved. **v1 is implemented** (`mcp_server/`,
 `build_snpedia_db.py`, mounted in `webapp.py`).
 
-## 19. Build increments — status
+## 19. Build increments — history
+
+These entries describe the implementation at each increment. Use §8 through
+§16 for current behavior.
 
 1. **Foundation** ✅ — `app` (FastMCP instance, isolated in its own module to
    avoid an import cycle), `config` (lazy per-call path resolution), `errors`,

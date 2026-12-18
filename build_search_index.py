@@ -16,7 +16,7 @@ Indexes, one shared population function each:
     (via the same `_wikitext()` the tools use), keyed by rsID/title, in
     snpedia.db. NOT external-content: the body is a transform of `raw_json`, not
     a stored column, so it's a plain FTS5 table populated by inserts.
-    `_snpedia_keyword_rsids` (the query_findings keyword leg) queries it.
+    `mcp_server.finding_evidence.snpedia_keyword_rsids` queries it for findings.
 
 Both are idempotent: each builder DROPs and recreates its table, so re-running
 (`build_search_index.py`, or the in-builder calls) rebuilds from scratch. For the

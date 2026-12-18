@@ -1,13 +1,37 @@
 # Spec: `discover` tool + insight envelope
 
-Status: **implemented.** Additive: one new MCP tool (`discover`) and new output models. The
-five existing tools, their output models (`Finding`, `RiskFactor`, ...), `INSTRUCTIONS`,
-`GoodBasePrompt` and existing tool descriptions are unchanged. Local data only: no
-external call, no new build step, no new data file. Touches `mcp_server/tools.py`,
-`mcp_server/schemas.py`, a new `tests/test_discover.py`, and (after implementation)
-`specs/mcp.spec.md` §8. Builds on [[evidence-tier]], [[ancestry-frequencies]],
-[[prs-scoring]], [[response-size-limit]], [[usage-logging]]. Relates to
-`specs/backlog/genotype-confidence.spec.md` (see "Call confidence").
+## Current contract
+
+`discover` ranks insights from the selected genome and its local catalogs.
+The default lens is `highlights` with a limit of 8. The six other lenses
+default to 5, and the maximum limit is 25. The minimum evidence grade defaults
+to D. The `sensitivity` field labels items and leaves them eligible for all
+lenses. ClinVar findings are available through `clinical_variants`. The
+`evidence.basis` prefix identifies whether the grade describes the claim,
+the cited paper types or a score's validation and coverage.
+[Current lenses and evidence contract](../mcp.spec.md#8-tools-in-scope--local-data-only)
+
+Follow the exact call in `more_results` when paging. Genome-dependent queries
+require the issued continuation for positive offsets. Reinitialize if the
+selection changes. [Continuation and session rules](../mcp.spec.md#continuing-a-list)
+
+`mcp_server/discovery.py` and `mcp_server/findings.py` coordinate queries
+and assemble responses. `mcp_server/finding_evidence.py` handles SNPedia
+annotation membership, citations, PMID matching, retractions and the
+minimum grade. `mcp_server/discovery_ranking.py` selects genotype clump
+leads and owns the PRS, pharmacogenomics and panel keys and deck ordering.
+`mcp_server/schemas.py` owns the output shapes.
+
+Run `python -m unittest -v tests.test_discover tests.test_review_evidence
+tests.test_import_boundaries tests.test_claim_evidence_review` in the
+[isolated contributor environment](../../tests/README.md).
+
+## Original four-lens design
+
+The sections below record the initial design for `surprising`, `good_news`,
+`risks` and `polygenic_extremes`. Their defaults, module layout, test plan
+and calibration describe that revision. Use the current contract above
+for implementation and operations.
 
 ## Goal
 
@@ -30,7 +54,7 @@ best-per-trait collapse option on `polygenic_scores`; rewriting `INSTRUCTIONS`,
 2.x work; adding `dp`/`gq` to the existing `Finding` model or `min_dp`/`pass_only` filters
 to `query_findings`; new prompts or resources.
 
-## Current behaviour (grounded)
+## Behavior before discovery
 
 - Five tools in `mcp_server/tools.py`, each `@mcp.tool()` over `@tool_guard`, blocking
   SQLite work via `asyncio.to_thread`, errors via `GenoscopeError` -> `ErrorOut`
@@ -585,27 +609,9 @@ here because `instructions` may be dropped by clients. Required content:
 | empty page, `offset >= total_matches > 0` | empty `insights`; the zero-result cause note (`no candidates for lens ...`) is **not** emitted (not a zero-result case; `total_matches` shows the size). Every other note follows its own rule: the §4 withheld-below-evidence note is emitted when `withheld_below_evidence > 0` (the page is short), and the inferred-population and degradation notes are present as usual, so `notes` need not be empty |
 | genome DB absent | `ErrorOut` as for existing tools (`config.connect_ro`) |
 
-## Files in play
+## Original verification cases
 
-- `mcp_server/schemas.py`: `Rarity`, `Evidence`, `CallQuality`, `Insight`, `BaseRate`,
-  `DiscoverOut`.
-- `mcp_server/tools.py`: `_carried_genotypes` extraction from `_query_findings`;
-  `_discover` + helpers (`_rarity_phrase`, `_grade_from_tiers`, `_snpedia_basis`,
-  `_grade_prs`, `_lens_key`, `_genotype_title`, `_genoset_title`, `_prs_title`, `_why`);
-  the `discover` tool; constants `_DP_MIN`, `_GQ_MIN`, `_DISCOVER_RARE_FREQ`, `_DISCOVER_MIN_MAGNITUDE`,
-  `_DISCOVER_TAIL_PERCENT`, `_DISCOVER_LIMIT_MAX`; helpers also `_trait_key`.
-- `tests/test_discover.py` (new, self-contained fixtures; also holds the two
-  `_carried_genotypes` regression tests of §6, independent filtering of a firing genoset and the
-  `kw_snpedia` split; do **not** edit
-  `tests/test_tools.py`, which has an unrelated pending merge).
-- After implementation: copy to `specs/implemented/insight-discover.spec.md`; add the tool
-  entry to `specs/mcp.spec.md` §8; one-line note on `genotype-confidence.spec.md`.
-
-## Verification
-
-Tests are hermetic over fixture DBs and run the CI way:
-`GENOSCOPE_USAGE_LOG=off python -m unittest discover -s tests -v` and
-`GENOSCOPE_REQUIRE_AUTH=0 python tests/test_upload.py`. Each test encodes the reason:
+These cases record expectations for the original four lenses.
 
 1. **Regression guard (why the refactor is safe):** the full existing `test_tools.py` /
    `test_prs.py` suites pass unmodified; `query_findings` output shape has no new fields;
@@ -721,9 +727,7 @@ Tests are hermetic over fixture DBs and run the CI way:
   `polygenic_extremes` call returns nothing for them until `min_evidence='C'`; the note says
   why. Panels may be EUR-only (`panel_build_eur.sh`).
 
-## Open questions
-
-All earlier open questions are resolved by `decisions.md` (2026-12-10); none remain.
+## Original design decisions
 
 - **MCP SDK bump:** out of scope. `mcp>=1.30,<2` is already committed on `integration`
   (`68d0fd7`) and ships with this feature in one later pull request; this spec does not

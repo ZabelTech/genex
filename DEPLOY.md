@@ -20,6 +20,9 @@ the already-built local artifacts onto the volume once (step 3).
 
 For an existing installation, start with the
 [upgrade and rollback procedure](#deploying-the-current-upload-format).
+The [architecture guide](docs/architecture.md#troubleshooting) covers selection,
+session and lookup errors. The [synthetic quickstart](README.md#try-a-synthetic-query)
+exercises a local query without an installation or personal genome.
 
 The uploader builds per-genome data from the original VCF using the installed catalogs.
 Every step below has its own section later in this file with the details; this

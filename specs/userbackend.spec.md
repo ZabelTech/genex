@@ -1,7 +1,9 @@
 # Backend Specification — VCF Annotation Web App
 
 [The upload page](userinterface.spec.md) calls the FastAPI application in
-[webapp.py](../webapp.py). This document covers the running service. See the
+[webapp.py](../webapp.py). The
+[architecture diagram](../docs/architecture.md) follows uploads through
+selection, session reads and export. See the
 [operator guide](../DEPLOY.md#deploying-the-current-upload-format) for
 upgrading old uploads, verifying backups and rolling back.
 
@@ -29,8 +31,8 @@ upgrading old uploads, verifying backups and rolling back.
 
 | Constant | Value | Meaning |
 |---|---|---|
-| `MAX_UPLOAD_BYTES` | 500 MB | Hard upload size cap |
-| `CHUNK` | 1 MB | Upload streaming chunk size |
+| `MAX_UPLOAD_BYTES` | 500 MiB | Hard upload size cap |
+| `CHUNK` | 1 MiB | Upload streaming chunk size |
 | `PIPELINE_TIMEOUT` | 2 h | Watchdog kill ceiling for the pipeline subprocess |
 | `LIT_TIMEOUT` | 6 h | Backstop per literature step (`_run_step`, §4.1) |
 | `LOG_TAIL_LINES` | 50 | Lines returned in `/status` `log_tail` |
@@ -344,7 +346,7 @@ Pending work recovers as an error. Reprocess the original inputs when needed.
 
 MCP pins the selection at initialization. Reconnect after a switch and
 restart any paged query. A direct `GENOME_DB` overrides the upload registry
-and requires valid GRCh37 metadata. See the
+and requires the uploader schema and valid GRCh37 build metadata. See the
 [session contract](mcp.spec.md#session-lifetime-and-switching-genomes).
 
 ## 10. On-disk layout

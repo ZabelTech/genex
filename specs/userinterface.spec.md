@@ -7,7 +7,8 @@ Scope is the UI; the annotation pipeline itself is out of scope.
 ## 1. Overview
 
 The single-operator page accepts one GRCh37 VCF with `chr`-prefixed
-contigs. The server filters, normalizes and annotates the calls, builds
+contigs. The HTTP upload endpoint also accepts a coverage BED. The browser
+form takes the VCF and optional demographics. The server filters, normalizes and annotates the calls, builds
 the genome database and runs eligible enrichment steps. The UI displays
 progress, the selection served by MCP and completed downloads.
 
@@ -94,10 +95,12 @@ Upload rejections surface in the message line (no stepper):
   When `job_id` is present, fetch its status and resume polling if it is
   queued or running. A completed job can have downloads even when inactive.
 - **Clear jobs:** the "Clear jobs & start new" button `POST`s `/clean`, which
-  deletes all jobs server-side. On success the UI hides the result area, clears
+  clears the active selection and removes all jobs. On success the UI hides
+  the result area, clears
   the file input, and re-enables the form for a fresh upload. If a job is still
   queued/running the server returns `409` and the UI shows "cannot clear: …" in
-  the (red) message line without resetting.
+  the (red) message line without resetting. A 503 can mean the selection has
+  cleared while some files remain. Refresh `/current` to check selection.
 
 ## 5. Progress display
 
