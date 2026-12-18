@@ -67,23 +67,23 @@ Use the Python environment and command-line tools above. Run from the root of
 a clean checkout with synthetic fixtures and no local genome data or service
 credentials. The upload group includes a POSIX process-group test and the
 service tests need access to loopback. Run each group with
-`python -m unittest -v` followed by its module names. For example, to check a
+`python -m unittest -v` followed by its module or class names. For example, to check a
 change to how contradictory observations are resolved, run
 
 ```sh
 python -m unittest -v tests.test_decisions tests.test_review_clinical
 ```
 
-| Change | Starting points | Modules to run | Baseline cases |
+| Change | Starting points | Modules and classes to run | Cases |
 |---|---|---|---:|
-| Resolving contradictory observations | `mcp_server/call_quality.py`, `mcp_server/clinical.py`, `mcp_server/pgx.py` | `tests.test_decisions` `tests.test_review_clinical` | 35 |
-| Loci and coverage provenance | `mcp_server/loci.py`, `mcp_server/coverage.py`, `build_callable_regions.py`, `estimate_callable_regions.py` | `tests.test_locus_decisions` `tests.test_coverage_decisions` | 13 |
-| PRS scoring or cache validity | `build_prs_precomputed.py`, `build_prs_distributions.py`, `mcp_server/prs_refresh.py`, `polygenic_scores` in `mcp_server/tools.py` | `tests.test_review_prs` `tests.test_independent_evidence` | 35 |
+| Resolving contradictory observations | `mcp_server/call_quality.py`, `mcp_server/clinical.py`, `mcp_server/pgx.py` | `tests.test_decisions` `tests.test_review_clinical` | 36 |
+| Loci and coverage provenance | `mcp_server/loci.py`, `mcp_server/coverage.py`, `build_callable_regions.py`, `estimate_callable_regions.py` | `tests.test_locus_decisions` `tests.test_coverage_decisions` | 15 |
+| PRS scoring or cache validity | `build_prs_precomputed.py`, `build_prs_distributions.py`, `mcp_server/prs_refresh.py`, `polygenic_scores` in `mcp_server/tools.py` | `tests.test_review_prs` `tests.test_independent_evidence` `tests.test_prs_lock` `tests.test_prs.PrsAutoRefreshTests` | 53 |
 | Summary reads or pagination | `build_genome_summary.py`, `genome_summary` and response caps in `mcp_server/tools.py`, `mcp_server/resources.py` | `tests.test_summary_hooks` `tests.test_api_upgrades` | 158 |
-| Upload state or startup | `webapp.py`, `upload_publication` in `mcp_server/config.py` | `tests.test_review_ingest` `tests.test_publication_decisions` `tests.test_prepare_catalogs` | 52 |
-| Public MCP surface | `mcp_server/server.py` and registrations in `mcp_server/resources.py` and `mcp_server/tools.py` | `tests.test_service_auth` `tests.test_steering_text` | 53 |
+| Upload state or startup | `webapp.py`, `upload_jobs.py`, `upload_publication` in `mcp_server/config.py` | `tests.test_review_ingest` `tests.test_publication_decisions` `tests.test_prepare_catalogs` | 57 |
+| Public MCP surface | `mcp_server/server.py` and registrations in `mcp_server/resources.py` and `mcp_server/tools.py` | `tests.test_service_auth` `tests.test_steering_text` `tests.test_import_boundaries` `tests.test_interface_contract` | 61 |
 
-The counts are from the roadmap baseline at `96b6e7e`.
+Counts refer to the reviewed IDs in [inventory.txt](inventory.txt).
 
 For changes to interpretation or availability, record the old failure,
 the input that exposed it and the expected public result in the regression.
@@ -96,6 +96,26 @@ auth disabled and checks their reviewed IDs and outcomes alongside unittest
 discovery. For the container restart and recovery probes, commit the files
 under test and run `python -m tests.check_image` with Docker as described
 below. The probe scripts and build context both come from Git HEAD.
+
+## Comparing public interfaces
+
+Use two clean checkouts and the same pinned test environment. Set `BEFORE`
+and `AFTER` to their absolute paths. Run the same script against each
+checkout, including when the older revision predates the script.
+
+```sh
+out=$(mktemp -d)
+script="$AFTER/tests/interface_contract.py"
+(cd "$BEFORE" && python "$script" capture "$out/before")
+(cd "$AFTER" && python "$script" capture "$out/after")
+python "$script" compare "$out/before" "$out/after"
+```
+
+The captures use synthetic metadata, both refresh outcomes and fresh stdio
+and mounted HTTP processes. Review each reported field, including list order,
+schema defaults and both representations of tool results. Keep reviewed
+captures separate from the candidate. To isolate a package change, first
+compare the same checkout under each environment.
 
 ## Updating dependencies and release inputs
 
@@ -186,7 +206,9 @@ Substitute the candidate job's seed for 37. The first command requires
 the named assertion to fail for each deliberate fault. The second runs
 the in-repository mutation tool v1 on CPython 3.12. It negates equality
 and membership comparisons, toggles inclusive bounds and replaces score
-multiplication with addition. It records each target's totals and fails
+multiplication with addition. It checks each target against the reviewed
+[operators and expressions](data/interface/mutations.tsv), including repeated
+sites. It records each target's totals and fails
 on invalid, unexecuted or unexplained changes. Review the four equivalent
 expressions in [check_mutations.py](check_mutations.py) when changing
 these functions. The image check builds Git HEAD and verifies the commit
