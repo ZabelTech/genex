@@ -1,11 +1,11 @@
 # Deploying genoscope to Fly.io
 
-Hosts the full app (annotation webapp + `/upload` pipeline + `/mcp`) on one
-always-on Fly machine, behind auth, with the reference/corpus data on a volume.
-Implements `specs/backlog/public-mcp-deploy.spec.md` §5 increments 2–4. Auth
-(§1) is assumed already built and configured.
+Hosts the full app (annotation webapp + `/upload` pipeline + `/mcp`) behind
+auth on one Fly machine per app, with the reference/corpus data on a volume.
+The checked-in configuration allows the machine to stop when idle and start on
+an incoming request. See the [deployment spec](specs/implemented/public-mcp-deploy.spec.md).
 
-Artifacts: `Dockerfile`, `.dockerignore`, `entrypoint.sh`, `fly.toml`.
+Artifacts: `Dockerfile`, `.dockerignore`, `entrypoint.sh`, `fly.toml`, `fly.rz2.toml`.
 
 ## Layout
 
@@ -95,12 +95,26 @@ fly secrets set GENOSCOPE_ALLOWED_SUBJECTS=<you>     # = GENOSCOPE_AS_USERNAME
 fly secrets set NCBI_EMAIL=<email> NCBI_API_KEY=<key>
 ```
 
-The OAuth gate + self-hosted AS are backed by the shared `mcp_oauth` package (extracted
-from this repo). Refresh tokens are **on in prod** via `GENOSCOPE_AS_REFRESH_ENABLED = "1"`
-in `fly.toml`'s `[env]`: the access token is short-lived (1h) and the client renews it
-silently with a 30-day refresh token instead of re-running the browser login. The source
-default is off, so local runs and the hermetic tests are unaffected. Tune with
-`GENOSCOPE_AS_ACCESS_TTL` (default 1 year) and `GENOSCOPE_AS_REFRESH_TTL` (default 30d).
+### Credential lifetimes
+
+The OAuth gate and self-hosted authorization server use the `mcp_oauth` package
+pinned in [requirements.txt](requirements.txt). These are the repository defaults.
+Each lifetime override is in seconds.
+
+| Credential | Default | Lifetime override |
+| --- | --- | --- |
+| Browser session cookie | 8 hours (28,800 seconds) | `GENOSCOPE_AS_TOKEN_TTL` |
+| OAuth access token | 365 days (31,536,000 seconds) | `GENOSCOPE_AS_ACCESS_TTL` |
+| OAuth refresh token, when issued | 30 days (2,592,000 seconds) | `GENOSCOPE_AS_REFRESH_TTL` |
+
+Both Fly files set `GENOSCOPE_AS_REFRESH_ENABLED = "1"`. The application default
+is off. With refresh enabled, the server advertises and accepts the refresh
+grant and issues refresh tokens alongside access tokens. With refresh disabled,
+it omits the grant and issues access tokens only. The pinned adapter uses
+Genoscope's `as_access_ttl()` in both modes. `GENOSCOPE_AS_REFRESH_ROTATION`
+defaults to off. The pinned adapter returns the same refresh token on renewal,
+even if rotation is requested. Under the defaults, the refresh token expires
+before the access token, so 30 days is the refresh window.
 
 ## 3. Seed the volume (one-time, ~29 GB)
 
@@ -321,9 +335,19 @@ curl -fsS https://<app>.fly.dev/health       # 200 without auth
 curl -s -o /dev/null -w '%{http_code}\n' https://<app>.fly.dev/upload   # 401 (no auth)
 ```
 
-Then in a browser: log in at `/login`, upload a VCF, watch the job, and confirm
-`result.sqlite` lands in `/data/uploads/<id>/`. The MCP server serves the
-newest upload automatically (`genome_db_path()` → newest `result.sqlite`).
+Then in a browser, log in at `/login`, upload a VCF and watch the job.
+Verify that status is `done` and that the SQLite download and MCP results are
+available. With automatic selection, MCP serves the genome with the newest
+publication marker. The web status page can reattach to a newer unfinished job
+while MCP continues to serve the last published genome.
+
+The single-machine idle-stop settings in both Fly files supersede the
+deployment spec's original always-on guidance. The app makes best-effort public
+`/health` requests through the Fly proxy while annotation or a PRS refresh runs.
+A stop or restart interrupts in-memory work. On restart, completed jobs recover
+status and downloads from the volume. An interrupted annotation can appear in
+the status UI as an error without downloads. Reprocess the original VCF and
+any supplied coverage BED as a new job.
 
 The same job also **builds the PubMed corpus on the box**: the literature
 pipeline resolves the genome's rsIDs → PMIDs against the seeded maps, fetches
@@ -334,6 +358,16 @@ genome-sibling resolution (`config.pubmed_db_path`) — no manual step. Verify
 afterwards by calling `search_literature` and confirming it returns ranked hits.
 Note: metadata fetching is windowed to bound memory (`pmid_metadata.py`); an
 unbounded earlier version OOM-killed the 8 GB host at whole-genome scale.
+
+### Rehearse locally before deployment
+
+Run `python -m tests.check_image` from the candidate commit. The image check
+uses fresh Docker volumes and synthetic fixtures. It checks the served commit
+through `/health`, publishes a synthetic upload, restarts the container on the
+same volume and checks that MCP still serves the published result. It also
+interrupts a second upload before publication and checks recovery on restart.
+The [candidate checks](tests/README.md#candidate-checks) include the Docker
+rehearsal, the shuffled suite and the mutation checks.
 
 ## Deploying the current upload format
 

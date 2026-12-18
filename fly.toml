@@ -1,5 +1,5 @@
-# Fly.io config — full genoscope app (webapp + /upload + /mcp), single always-on
-# machine. public-mcp-deploy.spec.md §3. Rename `app` and pick `primary_region`
+# Fly.io config — full genoscope app (webapp + /upload + /mcp), one machine
+# that stops when idle. Rename `app` and pick `primary_region`
 # before first deploy. Secrets (auth + NCBI) are set via `fly secrets`, see DEPLOY.md.
 app = "genoscope-rz"
 primary_region = "fra"
@@ -8,9 +8,8 @@ primary_region = "fra"
   dockerfile = "Dockerfile"
 
 [env]
-  # Issue refresh tokens so the Claude client renews silently instead of re-running the
-  # full browser login each time the access token lapses. Access token is short (1h,
-  # as_access_ttl default); the refresh token lasts 30d (as_refresh_ttl), static/non-rotating.
+  # Enable the refresh grant. Default lifetimes are 365d for access tokens and
+  # 30d for static refresh tokens. See DEPLOY.md for overrides and cookie lifetime.
   GENOSCOPE_AS_REFRESH_ENABLED = "1"
 
 [http_service]
@@ -20,10 +19,9 @@ primary_region = "fra"
   # always-on, and after the initial annotation the app only serves sporadic MCP/web
   # requests. The proxy wakes the machine on the next request (a few seconds' delay).
   #
-  # The proxy stops the machine once no requests arrive, even while a multi-hour
-  # annotation or PRS refresh runs in the background (spec §3). The app handles this
-  # itself: while such work runs it requests its own /health through the proxy every
-  # minute (mcp_server/prs_refresh.py keep_awake), so no manual --autostop=off is needed.
+  # A background job alone does not count as proxy activity. During annotation
+  # or PRS refresh, keep_awake sends best-effort /health requests through the
+  # proxy every minute by default. See DEPLOY.md for restart recovery.
   auto_stop_machines = "stop"
   auto_start_machines = true
   min_machines_running = 0
