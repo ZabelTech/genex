@@ -16,7 +16,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
-from mcp_server import config, publication
+from mcp_server import artifacts, config, publication
 from tests import interface_contract
 
 
@@ -29,6 +29,19 @@ def corpus(path, label):
         db.execute("UPDATE mesh SET descriptor=? || descriptor", (label + " ",))
         if label == "Beta":
             db.execute("DELETE FROM articles WHERE pmid='124'")
+
+
+def complete_literature(job):
+    import tarfile
+
+    with tarfile.open(job / "fulltext.tgz", "w:gz") as archive:
+        archive.add(job / "fulltext", arcname="fulltext")
+    with closing(sqlite3.connect(job / "pubmed.sqlite")) as db:
+        count = db.execute("SELECT count(*) FROM articles").fetchone()[0]
+    artifacts.save(job, {
+        "metadata": artifacts.Stage.verified(job, "metadata", artifacts.Counts(count, count, 0, 0)),
+        "fulltext": artifacts.Stage.verified(job, "fulltext", artifacts.Counts(8, 6, 2, 0)),
+    })
 
 
 def stage(root, label, gt):
@@ -49,6 +62,7 @@ def stage(root, label, gt):
     corpus(job / "pubmed.sqlite", label)
     (job / "fulltext").mkdir()
     _build_manifest(job / "fulltext/manifest.sqlite")
+    complete_literature(job)
     return job
 
 
@@ -411,6 +425,27 @@ class SessionScopeTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(genome_summary, "meta_values", side_effect=remove_after_first_read):
             self.stale(await tools.genome_summary())
+
+    async def test_proof_loss_discards_in_flight_literature(self):
+        from mcp_server import tools
+        from mcp_server.tool_guard import tool_guard
+
+        publication.publish(self.alpha)
+        self.initialize()
+
+        @tool_guard
+        async def nested():
+            result = await tools.search_literature(**self.search)
+            self.assertEqual(result.total_matches, 2)
+            with closing(sqlite3.connect(self.alpha / "result.sqlite")) as db, db:
+                db.execute("DELETE FROM meta WHERE key='literature_v1'")
+            return result
+
+        self.stale(await nested())
+        with config.session_scope() as restarted:
+            restarted.initialize()
+            self.assertTrue((await tools.search_literature(pmid="125")).error)
+            self.assertIsNone((await tools.genome_summary()).annotation.literature_articles)
 
     async def test_removal_before_return_discards_an_in_flight_result(self):
         from mcp_server import tools

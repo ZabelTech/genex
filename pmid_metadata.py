@@ -28,6 +28,7 @@ from itertools import islice
 
 import build_pubtypes
 import ncbi_eutils as ncbi
+from mcp_server.artifacts import Counts
 
 USER_AGENT = "pmid_metadata/1.0 (+https://github.com/; stdlib urllib)"
 
@@ -190,6 +191,8 @@ def fetch_batch(pmids: list[str], params: dict[str, str],
     raw = ncbi.request(f"{ncbi.EUTILS}/efetch.fcgi", data=data,
                        user_agent=USER_AGENT, min_interval=min_interval)
     root = ET.fromstring(raw)
+    if root.tag != "PubmedArticleSet" or root.find(".//ERROR") is not None:
+        raise ValueError("Invalid PubMed batch response")
     records = []
     for article in root.findall("PubmedArticle") + root.findall("PubmedBookArticle"):
         rec = parse_article(article)
@@ -280,6 +283,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--workers", type=int, default=6,
                     help="concurrent efetch batches (default 6). The shared "
                          "throttle still caps the aggregate at NCBI's rate limit.")
+    ap.add_argument("--report", metavar="PATH", help="write JSON item counts for the upload worker")
     args = ap.parse_args(argv)
 
     try:
@@ -344,6 +348,8 @@ def main(argv: list[str] | None = None) -> int:
                     done_n += 1
                     try:
                         records = fut.result()
+                        if any(rec["pmid"] not in batch for rec in records):
+                            raise ValueError("Unexpected PMID")
                         for rec in records:
                             upsert(conn, rec, now)
                         conn.commit()
@@ -393,6 +399,9 @@ def main(argv: list[str] | None = None) -> int:
         preview = ", ".join(missing[:20]) + (" ..." if len(missing) > 20 else "")
         print(f"WARNING: no PubMed record returned for: {preview}", file=sys.stderr)
 
+    # An omitted record is not proof of unavailability. Without an explicit
+    # negative response we cannot tell an incomplete batch from a deleted ID.
+    Counts(len(pmids), len(fetched), 0, len(missing)).write(args.report)
     # Fail loud only if nothing at all was fetched.
     if not fetched:
         print("ERROR: no records fetched.", file=sys.stderr)

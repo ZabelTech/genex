@@ -38,6 +38,7 @@ import urllib.error
 import urllib.parse
 
 import ncbi_eutils as ncbi
+from mcp_server.artifacts import Counts
 from mcp_server.coverage import chrom_aliases
 
 LITVAR = "https://www.ncbi.nlm.nih.gov/research/litvar2-api"
@@ -151,17 +152,27 @@ def _fetch_elink_batch(nums: list[str], params: dict[str, str], min_interval: fl
         data = ncbi.get_json(url, user_agent=USER_AGENT, min_interval=min_interval)
     except Exception:  # noqa: BLE001 — caller decides whether to bisect/abort
         return False
+    if data.get("error"):
+        return False
+    # Do not keep links from a failed response when retrying smaller batches.
+    batch: dict[str, set[str]] = {}
     for linkset in data.get("linksets", []):
         ls_ids = linkset.get("ids") or []
-        if not ls_ids:
-            continue
-        rsid = num_to_rsid.get(str(ls_ids[0]))
-        if rsid is None:
-            continue
+        if len(ls_ids) != 1 or linkset.get("error"):
+            return False
+        key = str(ls_ids[0])
+        if key not in nums or key in batch:
+            return False
+        batch[key] = set()
         for ldb in linkset.get("linksetdbs", []):
             if str(ldb.get("linkname", "")).startswith("snp_pubmed"):
-                for pmid in ldb.get("links", []):
-                    results[rsid].add(str(pmid))
+                if not isinstance(ldb.get("links"), list):
+                    return False
+                batch[key].update(str(pmid) for pmid in ldb["links"])
+    if batch.keys() != set(nums):
+        return False
+    for key, pmids in batch.items():
+        results[num_to_rsid[key]].update(pmids)
     return True
 
 
@@ -244,7 +255,7 @@ def query_litvar(rsid: str, min_interval: float) -> set[str]:
         if e.code in (400, 404):
             return set()
         raise
-    return {str(p) for p in data.get("pmids", [])}
+    return {str(p) for p in data["pmids"]}
 
 
 # ─── Orchestration ────────────────────────────────────────────────────────
@@ -334,6 +345,7 @@ def main(argv: list[str] | None = None) -> int:
                     help="NCBI API key for a higher rate limit (or $NCBI_API_KEY)")
     ap.add_argument("-o", "--output", metavar="PATH",
                     help="write TSV here instead of stdout")
+    ap.add_argument("--report", metavar="PATH", help="write JSON item counts for the upload worker")
     args = ap.parse_args(argv)
 
     # Read + normalize rsIDs.
@@ -352,6 +364,8 @@ def main(argv: list[str] | None = None) -> int:
             extra = colocated_rsids(args.from_sqlite, args.loci_db)
         except sqlite3.Error as e:
             print(f"WARNING: co-located rsID expansion failed: {e}", file=sys.stderr)
+            if args.report:
+                return 1
             extra = []
         seen = set(rsids)
         added = [r for r in extra if r not in seen]
@@ -361,9 +375,13 @@ def main(argv: list[str] | None = None) -> int:
 
     # A genome without any stored IDs can still have catalog matches by locus.
     if not rsids:
+        Counts(0, 0, 0, 0).write(args.report)
         print("ERROR: no valid rsIDs to query "
               f"({skipped} unparseable token(s)).", file=sys.stderr)
         return 2
+
+    # Preserve the denominator if this child dies before the final report.
+    Counts(len(rsids), 0, 0, len(rsids)).write(args.report)
 
     # Local-join mode: resolve against prebuilt index(es), no NCBI calls. LitVar
     # (text-mined) and SNPedia (curated) can be combined; write_tsv unions and
@@ -381,6 +399,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.output:
                 out_fh.close()
         with_hits = sum(1 for r in rsids if any(h.get(r) for h in hits.values()))
+        Counts(len(rsids), with_hits, len(rsids) - with_hits, 0).write(args.report)
         tot_str = ", ".join(f"{s} links={n}" for s, n in totals.items())
         print(f"Done (local): {rows} pmid row(s) across {with_hits}/{len(rsids)} "
               f"rsID(s) ({tot_str}) — no NCBI calls.", file=sys.stderr)
@@ -416,6 +435,9 @@ def main(argv: list[str] | None = None) -> int:
                 and ("litvar" not in sources or r in litvar_failed))
 
     any_failed = dbsnp_failed | litvar_failed
+    completed = sum(1 for r in rsids if r not in any_failed and (dbsnp[r] or litvar[r]))
+    Counts(len(rsids), completed, len(rsids) - completed - len(any_failed),
+           len(any_failed)).write(args.report)
     full_failed = [r for r in rsids if fully_failed(r)]
     with_hits = sum(1 for r in rsids if (dbsnp.get(r) or litvar.get(r)))
     print(f"Done: {rows} pmid row(s) across {with_hits}/{len(rsids)} rsID(s) "

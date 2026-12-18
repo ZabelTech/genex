@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from mcp_server import config, publication
 from tests.interface_contract import next_args
-from tests.test_publication_sessions import Connection, corpus, stage, transport, verify_reconnect
+from tests.test_publication_sessions import Connection, complete_literature, corpus, stage, transport, verify_reconnect
 
 
 class PageBindingTests(unittest.IsolatedAsyncioTestCase):
@@ -99,6 +99,7 @@ def prepare_pages(root):
         db.execute("UPDATE articles SET abstract=?", ("pagingdoc " + "x" * 800,))
         db.executemany("INSERT INTO mesh VALUES ('125',?,1,'D000')",
                        [(f"Alpha {i:02} " + "y" * 180,) for i in range(16)])
+    complete_literature(alpha)
     publication.publish(alpha)
     return beta
 

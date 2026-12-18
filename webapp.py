@@ -13,6 +13,7 @@ bundle is an offline operator task.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -26,7 +27,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import asynccontextmanager, contextmanager, suppress
+from contextlib import asynccontextmanager, closing, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
@@ -39,7 +40,7 @@ from fastapi.templating import Jinja2Templates
 from starlette.requests import Request
 
 import ncbi_eutils as ncbi
-from mcp_server import config, prs_lock, prs_refresh, publication
+from mcp_server import artifacts, config, prs_lock, prs_refresh, publication
 from mcp_server.errors import GenoscopeError
 from upload_jobs import (
     Demographics, Job, JobFields, JobState, Outcome, Phase, SubmittedJob, TerminalJob,
@@ -304,12 +305,18 @@ _ARTIFACTS: dict[str, tuple[str, str, str]] = {
 }
 
 
-def _artifact_path(job_id: str, key: str) -> Path | None:
+def _artifact_path(job_id: str, key: str,
+                   stages: dict[str, artifacts.Stage] | None = None) -> Path | None:
     """Existing file for a download key, or None if unknown/absent."""
     job_dir = _job_dir(job_id)
     spec = _ARTIFACTS.get(key)
     if spec is None:
         return None
+    if key in artifacts.STAGES:
+        if stages is None:
+            stages = artifacts.read(job_dir)
+        if not artifacts.available(stages, artifacts.STAGES[key]):
+            return None
     p = job_dir / spec[0]
     return p if p.is_file() else None
 
@@ -505,7 +512,7 @@ def _safe_step(job_id: str, phase: Phase, log_path: Path, job_dir: Path,
     try:
         rc = _run_step(job_id, phase, log_path, job_dir, script, *args)
         outcome: Outcome = "done" if rc == 0 else ("skipped" if rc == 2 else "failed")
-        log(f"{phase}: exit {rc} -> {outcome}")
+        log(f"{phase}: exit {rc}" if phase in LIT_SCRIPTS else f"{phase}: exit {rc} -> {outcome}")
     except Exception as e:  # noqa: BLE001 — best-effort; degrade this step
         outcome = "failed"
         if phase == Phase.PRS_PRECOMPUTE:
@@ -518,11 +525,13 @@ def _safe_step(job_id: str, phase: Phase, log_path: Path, job_dir: Path,
         # Later enrichment steps need to open the result read-only.
         if not prs_lock.recover_prs_journal(_result_db(job_dir)):
             log("PRS journal recovery deferred")
-    _finish_phase(job_id, phase, outcome)
+    # Literature phases finish after the parent verifies the child report.
+    if phase not in LIT_SCRIPTS:
+        _finish_phase(job_id, phase, outcome)
     return outcome
 
 
-def _make_tgz(src_dir: Path, dest: Path, log) -> None:
+def _make_tgz(src_dir: Path, dest: Path) -> None:
     """Tar+gzip src_dir/ into dest using `gzip -1` in a dedicated process.
 
     The full-text bundle is a regenerable convenience artifact, not archival, and
@@ -530,81 +539,118 @@ def _make_tgz(src_dir: Path, dest: Path, log) -> None:
     level 9 is pathologically slow (CPU- and GIL-bound — observed ~70 KB/s);
     `gzip -1` in a subprocess runs off the GIL at ~15 MB/s (~200x). `tar -C parent
     name` preserves the same `<dir>/...` layout the previous tarfile call produced.
-    Writes to a .tmp and renames on success, so an interrupted run never leaves a
-    partial .tgz that the (existence-based) download endpoint would serve as
-    complete."""
-    if not src_dir.is_dir():
-        return
-    tmp = dest.with_name(dest.name + ".tmp")
-    try:
-        subprocess.run(
-            ["tar", "-C", str(src_dir.parent), "--use-compress-program", "gzip -1",
-             "-cf", str(tmp), src_dir.name],
-            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-        tmp.replace(dest)
-    except Exception as e:  # noqa: BLE001 — best-effort bundle; record and move on
-        tmp.unlink(missing_ok=True)
-        detail = getattr(e, "stderr", "") or str(e)
-        log(f"failed to build {dest.name}: {str(detail).strip()[:300]}")
+    Both source and destination are private to this attempt."""
+    subprocess.run(
+        ["tar", "-C", str(src_dir.parent), "--use-compress-program", "gzip -1",
+         "-cf", str(dest), src_dir.name],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    with dest.open("rb") as archive:
+        if archive.read(3) != b"\x1f\x8b\x08":
+            raise ValueError("Missing gzip archive")
 
 
-def _count_ro(db: Path, sql: str) -> int | None:
-    if not db.is_file():
-        return None
-    try:
-        conn = sqlite3.connect(str(db))
-        try:
-            return conn.execute(sql).fetchone()[0]
-        finally:
-            conn.close()
-    except sqlite3.Error:
-        return None
+def _verify_pmids(path: Path, counts: artifacts.Counts) -> set[str]:
+    # The writer emits each rsID as one contiguous group and a single
+    # empty row for a confirmed miss. Stream the millions of links.
+    pmids: set[str] = set()
+    hits = misses = 0
+    previous = None
+    with path.open() as rows:
+        if next(rows, "") != "rsid\tpmid\tsource\n":
+            raise ValueError("Missing PMID header")
+        for line in rows:
+            rsid, pmid, source = line.rstrip("\n").split("\t")
+            if not rsid or bool(pmid) != bool(source) or not line.endswith("\n"):
+                raise ValueError("Malformed PMID row")
+            if pmid:
+                if not pmid.isascii() or not pmid.isdigit():
+                    raise ValueError("Invalid PMID")
+                pmids.add(pmid)
+                hits += rsid != previous
+            else:
+                misses += 1
+            previous = rsid
+    if (hits, misses) != (counts.completed, counts.unavailable):
+        raise ValueError("Incomplete PMID output")
+    return pmids
 
 
-def _lit_summary(job_dir: Path) -> str:
-    parts: list[str] = []
-    pmids_tsv = job_dir / "pmids.tsv"
-    if pmids_tsv.is_file():
-        # Stream the file (one row per (rsid, pmid) — millions at WGS scale) and
-        # count distinct PMIDs without reading it all into memory.
-        seen: set[str] = set()
-        try:
-            with open(pmids_tsv, encoding="utf-8", errors="replace") as fh:
-                for line in fh:
-                    line = line.rstrip("\n")
-                    if not line or line == "rsid\tpmid\tsource":
-                        continue
-                    cols = line.split("\t")
-                    pmid = cols[1].strip() if len(cols) > 1 else ""
-                    if pmid:
-                        seen.add(pmid)
-            parts.append(f"{len(seen)} PMIDs")
-        except OSError:
-            pass
-    n_meta = _count_ro(job_dir / "pubmed.sqlite", "SELECT count(*) FROM articles")
-    if n_meta is not None:
-        parts.append(f"{n_meta} metadata records")
-    n_ft = _count_ro(job_dir / "fulltext" / "manifest.sqlite",
-                     "SELECT count(*) FROM fulltext WHERE status='downloaded'")
-    if n_ft is not None:
-        parts.append(f"{n_ft} full-text")
-    return "Literature: " + (", ".join(parts) if parts else "no results") + "."
+def _verify_database(work: Path, phase: Phase, counts: artifacts.Counts, pmids: set[str]) -> None:
+    path = work / artifacts.FILES[phase][0]
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        if db.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
+            raise ValueError("Corrupt literature database")
+        if phase == Phase.METADATA:
+            db.execute("SELECT evidence_tier,retracted FROM articles LIMIT 0")
+            db.execute("SELECT ui FROM mesh LIMIT 0")
+            ids = {row[0] for row in db.execute("SELECT pmid FROM articles")}
+            if ids != pmids or len(ids) != counts.completed:
+                raise ValueError("Incomplete metadata")
+        else:
+            ids = set()
+            downloaded = 0
+            for pmid, status, name, size in db.execute("SELECT pmid,status,path,bytes FROM fulltext"):
+                ids.add(pmid)
+                if status == "downloaded":
+                    if (not re.fullmatch(r"PMC[0-9]+[.]xml", name, re.I) or not size
+                            or (path.parent / name).stat().st_size != size):
+                        raise ValueError("Incomplete XML")
+                    downloaded += 1
+                elif status not in ("no_pmcid", "not_open_access"):
+                    raise ValueError("Full-text request failed")
+            if ids != pmids or downloaded != counts.completed:
+                raise ValueError("Incomplete full text")
 
 
 def _run_literature(job_id: str, job_dir: Path, log_path: Path, log,
                     with_rsid: int) -> str:
     """Run rsID->PMID->metadata->full-text after annotation. Best-effort: each
     step records its own phase outcome and the job still finishes 'done'."""
-    # The SNPedia loci catalog is distinct from its rsID->PMID mapping. Pass
-    # it in either mode to include allele-compatible IDs at the same locus.
+    empty = artifacts.Counts(0, 0, 0, 0)
+    stages = {str(ph): artifacts.Stage("skipped", empty) for ph in LIT_SCRIPTS}
+    # Fresh attempt prevents stale reports, rows or archives from being
+    # carried into a new run. Leave interrupted databases private for repair.
+    work = Path(tempfile.mkdtemp(prefix=".literature-", dir=job_dir)).resolve()
+    pmids: set[str] = set()
+
+    def run(phase: Phase, *args: str) -> bool:
+        report = work / f"{phase}.json"
+        outcome = _safe_step(job_id, phase, log_path, job_dir, log, LIT_SCRIPTS[phase],
+                             *args, "--report", str(report))
+        counts = None
+        try:
+            counts = artifacts.Counts(**json.loads(report.read_text()))
+            if outcome == "skipped" and not counts.requested:
+                stages[phase] = artifacts.Stage("skipped", counts)
+                return False
+            if (outcome != "done" or counts.failed or not counts.requested
+                    or (phase != Phase.PMIDS and counts.requested != len(pmids))):
+                raise ValueError("Incomplete request batch")
+            if phase == Phase.PMIDS:
+                pmids.update(_verify_pmids(work / "pmids.tsv", counts))
+                (work / "pmids.tsv").replace(job_dir / "pmids.tsv")
+            else:
+                _verify_database(work, phase, counts, pmids)
+                if phase == Phase.FULLTEXT:
+                    _make_tgz(work / "fulltext", work / "fulltext.tgz")
+                    (work / "fulltext").replace(job_dir / "fulltext")
+                    (work / "fulltext.tgz").replace(job_dir / "fulltext.tgz")
+                else:
+                    (work / "pubmed.sqlite").replace(job_dir / "pubmed.sqlite")
+            stages[phase] = artifacts.Stage.verified(job_dir, phase, counts)
+            return True
+        except Exception as exc:
+            # Without a final report, no attempted item is confirmed.
+            if counts is None and phase != Phase.PMIDS:
+                counts = artifacts.Counts(len(pmids), 0, 0, len(pmids))
+            stages[phase] = artifacts.Stage("failed", counts)
+            log(f"{phase}: incomplete output withheld ({exc})")
+            return False
+        finally:
+            _finish_phase(job_id, phase, stages[phase].status)
+
     loci = Path(config.snpedia_db_path()).resolve()
     loci_args = ["--loci-db", str(loci)] if loci.is_file() else []
-    if with_rsid <= 0 and not loci_args:
-        for ph in (Phase.PMIDS, Phase.METADATA, Phase.FULLTEXT):
-            _finish_phase(job_id, ph, "skipped")
-        log("No rsIDs annotated — skipping literature pipeline.")
-        return "Literature: skipped (no rsIDs)."
-
     # Prefer the local joins (instant, no NCBI, no cap) when the prebuilt indexes
     # exist; LitVar (text-mined) and SNPedia (curated) are unioned + deduped by
     # rsid_to_pmid.py. With neither index, fall back to the dbSNP elink path.
@@ -617,32 +663,19 @@ def _run_literature(job_id: str, job_dir: Path, log_path: Path, log,
         srcs = ", ".join(p.name for p in (LITVAR_DB, SNPEDIA_DB) if p.is_file())
         log(f"pmids: local join against {srcs} (no NCBI calls)")
     source_args = local_args or ["--source", "dbsnp"]
-    pmids = _safe_step(job_id, Phase.PMIDS, log_path, job_dir, log,
-                       LIT_SCRIPTS[Phase.PMIDS], "--from-sqlite", "result.sqlite",
-                       *source_args, *loci_args, "-o", "pmids.tsv")
-    if pmids != "done":
-        for ph in (Phase.METADATA, Phase.FULLTEXT):
+    if with_rsid > 0 or loci_args:
+        run(Phase.PMIDS, "--from-sqlite", "result.sqlite", *source_args, *loci_args,
+            "-o", str(work / "pmids.tsv"))
+    if stages["pmids"].complete() and pmids:
+        metadata = run(Phase.METADATA, "pmids.tsv", "-o", str(work / "pubmed.sqlite"))
+        # Only a verified metadata DB can be authoritative for PMCID lookup.
+        reuse = ["--from-sqlite", "pubmed.sqlite"] if metadata else []
+        run(Phase.FULLTEXT, "pmids.tsv", "--outdir", str(work / "fulltext"), *reuse)
+    for ph in LIT_SCRIPTS:
+        if stages[ph].status == "skipped":
             _finish_phase(job_id, ph, "skipped")
-        return f"Literature: PMID lookup {pmids}; metadata/full-text skipped."
-
-    # metadata and full text both read pmids.tsv and are independent of each other.
-    # pmid_metadata.py builds the articles_fts relevance index itself after the
-    # upsert, so the MCP-served corpus (config.pubmed_db_path → genome sibling)
-    # ranks well with no extra step here.
-    _safe_step(job_id, Phase.METADATA, log_path, job_dir, log,
-               LIT_SCRIPTS[Phase.METADATA], "pmids.tsv", "-o", "pubmed.sqlite")
-    # When metadata produced pubmed.sqlite, reuse the PMCIDs it already captured
-    # (authoritative) so fulltext skips the slow PMID->PMCID ID-Converter pass —
-    # only PMIDs metadata missed get resolved. If the DB is absent (metadata
-    # failed/skipped), fulltext resolves them all itself.
-    ft_args = ["pmids.tsv", "--outdir", "fulltext"]
-    if (job_dir / "pubmed.sqlite").is_file():
-        ft_args += ["--from-sqlite", "pubmed.sqlite"]
-    ft = _safe_step(job_id, Phase.FULLTEXT, log_path, job_dir, log,
-                    LIT_SCRIPTS[Phase.FULLTEXT], *ft_args)
-    if ft == "done":
-        _make_tgz(job_dir / "fulltext", job_dir / "fulltext.tgz", log)
-    return _lit_summary(job_dir)
+    artifacts.save(job_dir, stages)
+    return "Literature: " + ", ".join(f"{ph} {s.status}" for ph, s in stages.items()) + "."
 
 
 # ─── Worker ───────────────────────────────────────────────────────────────
@@ -1160,8 +1193,10 @@ def status(job_id: str):
     # Only offer downloads once the job is done — outputs are written
     # incrementally, so exposing them mid-run would serve partial files.
     downloads = []
+    stages = {}
     if state == "done":
-        downloads = [k for k in _ARTIFACTS if _artifact_path(job_id, k) is not None]
+        stages = artifacts.read(job_dir)
+        downloads = [k for k in _ARTIFACTS if _artifact_path(job_id, k, stages) is not None]
 
     phases, elapsed_total = phase_view(j, time.time())
 
@@ -1174,6 +1209,7 @@ def status(job_id: str):
         "elapsed_total": elapsed_total,
         "log_tail": _read_log_tail(job_dir),
         "downloads": downloads,
+        **({"literature": {key: value.public() for key, value in stages.items()}} if stages else {}),
     })
 
 

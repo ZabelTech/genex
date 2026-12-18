@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
-from . import publication
+from . import artifacts, publication
 from .publication import require_genome_schema as require_genome_schema
 from .publication import upload_publication as upload_publication
 from .errors import GenoscopeError, NotFound, ReconnectRequired
@@ -164,6 +164,7 @@ class _Source:
     local: bool
     identity: tuple[int, int, int] | None
     wrong_job: bool = False
+    upload: tuple[Path, str] | None = None
 
     @staticmethod
     def identify(path: Path | None) -> tuple[int, int, int] | None:
@@ -174,6 +175,12 @@ class _Source:
             except OSError:
                 pass
         return None
+
+    def permitted(self) -> bool:
+        if self.upload is None:
+            return True
+        job, stage = self.upload
+        return self.identity is not None and artifacts.available(artifacts.read(job), stage)
 
     def check(self) -> None:
         if self.wrong_job or self.identify(self.path) != self.identity:
@@ -198,10 +205,18 @@ def _source(selected: publication.Selection, env: str, sibling: str,
     try:
         resolved = path.resolve()
         uploads = (SCRIPT_DIR / "uploads").resolve()
-        in_uploads = resolved.is_relative_to(uploads)
+        in_uploads = (resolved.is_relative_to(uploads)
+                      or path.absolute().is_relative_to((SCRIPT_DIR / "uploads").absolute()))
         same_job = bool(directory and directory.resolve().parent == uploads
                         and resolved.is_relative_to(directory.resolve()))
         is_local = in_uploads or bool(local and resolved == local.resolve())
+        if in_uploads and same_job and directory and local:
+            # Even explicit overrides within this upload need proof. Never
+            # accept a scratch file or redirect a sibling through a symlink.
+            if resolved != directory.resolve() / sibling:
+                return _Source(None, True, None)
+            stage = "metadata" if env == "PUBMED_DB" else "fulltext"
+            return _Source(local, True, _Source.identify(local), upload=(directory, stage))
         return _Source(path, is_local, _Source.identify(path), in_uploads and not same_job)
     except (OSError, RuntimeError):
         return _Source(path, True, None, wrong_job=True)
@@ -247,7 +262,7 @@ class _Read:
     """One validated, in-flight request. Nested tools share this object."""
     inputs: SessionInputs
     checked: bool = False
-    used: set[_Source] = field(default_factory=set)
+    used: dict[_Source, bool] = field(default_factory=dict)
 
     def begin(self, name: str, arguments: Mapping[str, object]) -> None:
         if not self.checked and self.inputs.genome_bound(name, arguments):
@@ -267,8 +282,10 @@ class _Read:
         # to turn a disappeared input into a seemingly successful partial read.
         if self.checked:
             self.inputs.selected.connect().close()
-        for source in self.used:
+        for source, permitted in self.used.items():
             source.check()
+            if source.permitted() != permitted:
+                raise ReconnectRequired()
 
 
 _session = ContextVar[GenomeSession | None]("genome_session", default=None)
@@ -310,17 +327,18 @@ async def request_scope(name: str, arguments: Mapping[str, object]) -> AsyncIter
 
 
 def _source_path(source: _Source) -> str | None:
+    # Defer proof lookup until a tool actually uses this upload's literature.
+    permitted = source.permitted()
     if read := _read.get():
-        read.used.add(source)
+        if read.used.setdefault(source, permitted) != permitted:
+            raise ReconnectRequired()
     source.check()
-    return str(source.path) if source.path else None
+    return str(source.path) if source.path and permitted else None
 
 
 def pubmed_db_path() -> str:
     """Explicit override, shared mirror, then the pinned upload's corpus."""
-    path = _source_path(current_inputs().corpus)
-    assert path is not None
-    return path
+    return _source_path(current_inputs().corpus) or ""
 
 
 def manifest_db_path() -> str | None:

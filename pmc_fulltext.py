@@ -52,6 +52,7 @@ from datetime import datetime, timezone
 from itertools import islice
 
 import ncbi_eutils as ncbi
+from mcp_server.artifacts import Counts
 
 IDCONV = "https://www.ncbi.nlm.nih.gov/pmc/utils/idconv/v1.0/"
 USER_AGENT = "pmc_fulltext/1.0 (+https://github.com/; stdlib urllib)"
@@ -128,10 +129,9 @@ def read_sqlite_pmids(path: str) -> list[tuple[str, str | None]]:
 
 # ─── PMID -> PMCID via the ID Converter ───────────────────────────────────
 def resolve_pmcids(pmids: list[str], params: dict[str, str],
-                   interval: float) -> dict[str, str]:
-    """Map PMID -> PMCID for as many as PMC knows. Missing ones are simply absent
-    from the result. A failed batch warns and is skipped."""
-    found: dict[str, str] = {}
+                   interval: float) -> dict[str, str | None]:
+    """Return None for a confirmed miss. Omitted IDs failed resolution."""
+    found: dict[str, str | None] = {}
     for i in range(0, len(pmids), IDCONV_BATCH):
         batch = pmids[i:i + IDCONV_BATCH]
         q = {**params, "ids": ",".join(batch), "idtype": "pmid",
@@ -143,10 +143,17 @@ def resolve_pmcids(pmids: list[str], params: dict[str, str],
             print(f"WARNING: ID Converter batch failed ({len(batch)} PMIDs): {e}",
                   file=sys.stderr)
             continue
+        if data.get("status", "ok") != "ok":
+            continue
         for rec in data.get("records", []):
-            pmid, pmcid = rec.get("pmid"), rec.get("pmcid")
-            if pmid and pmcid:
-                found[str(pmid)] = str(pmcid)
+            pmid = str(rec.get("pmid") or rec.get("requested-id"))
+            if pmid not in batch:
+                continue
+            if rec.get("pmcid"):
+                found[pmid] = str(rec["pmcid"])
+            elif (rec.get("errmsg") == "not found"
+                  or (not rec.get("errmsg") and rec.get("status", "ok") == "ok")):
+                found[pmid] = None
     return found
 
 
@@ -230,8 +237,8 @@ def _s3_latest_xml_key(pmc: str) -> str | None:
     # happen in practice; not worth a continuation-token loop.
     url = f"{S3_BASE}/?list-type=2&prefix={urllib.parse.quote(pmc + '.')}"
     code, body = _s3_http(url)
-    if code != 200 or not body:
-        return None
+    if code != 200 or not body or not ET.fromstring(body).tag.endswith("ListBucketResult"):
+        raise ValueError(f"S3 listing failed (HTTP {code})")
     best_ver, best_key = -1, None
     for key in re.findall(r"<Key>([^<]+)</Key>", body.decode("utf-8", "replace")):
         m = _S3_VER_RE.match(key)
@@ -263,15 +270,16 @@ def s3_fetch_fulltext(pmcid: str) -> tuple[str, bytes | None, str | None,
         code, raw = _s3_http(f"{S3_BASE}/{urllib.parse.quote(key)}")
     if code != 200 or raw is None:
         return "error", None, None, None, f"S3 HTTP {code}"
-    # Best-effort license; the bytes are saved regardless (bucket == OA).
+    # Reject truncated downloads even on HTTP success.
     lic = lic_url = None
     try:
         root = ET.fromstring(raw)
         article = root if root.tag == "article" else root.find(".//article")
-        if article is not None:
-            lic, lic_url = extract_license(article)
+        if article is None:
+            return "error", None, None, None, "no article"
+        lic, lic_url = extract_license(article)
     except ET.ParseError:
-        pass
+        return "error", None, None, None, "invalid XML"
     return "downloaded", raw, lic, lic_url, None
 
 
@@ -325,6 +333,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--workers", type=int, default=0,
                     help="concurrent fetches (default: 200 for s3, 1 for efetch; "
                          "efetch stays under NCBI's global rate cap regardless)")
+    ap.add_argument("--report", metavar="PATH", help="write JSON item counts for the upload worker")
     args = ap.parse_args(argv)
     workers = args.workers or (S3_WORKERS if args.source == "s3" else 1)
 
@@ -361,10 +370,12 @@ def main(argv: list[str] | None = None) -> int:
     # idconv pass entirely when metadata (which captures pmcid) ran first; only
     # PMIDs that metadata missed fall through to resolution.
     need = [p for p, c in pmcid_map.items() if not c and p not in sqlite_pmids]
+    unresolved = set(need)
     if need:
         print(f"Resolving PMCIDs for {len(need)} PMID(s) ...", file=sys.stderr)
         for pmid, pmcid in resolve_pmcids(need, params, interval).items():
             pmcid_map[pmid] = pmcid
+            unresolved.discard(pmid)
 
     outdir = args.outdir
     os.makedirs(outdir, exist_ok=True)
@@ -379,6 +390,9 @@ def main(argv: list[str] | None = None) -> int:
         No SQLite/file I/O here — the main thread is the sole writer."""
         pmcid = pmcid_map[pmid]
         row = {"pmid": pmid, "pmcid": pmcid, "fetched_utc": now}
+        if pmid in unresolved or (pmcid and not re.fullmatch(r"(?:PMC)?[0-9]+", pmcid)):
+            row.update(status="error", note="PMCID resolution failed")
+            return row, None
         if not pmcid:
             row["status"] = "no_pmcid"
             return row, None
@@ -465,6 +479,8 @@ def main(argv: list[str] | None = None) -> int:
               "open-access full text, verify the PMC XML format (namespace?).",
               file=sys.stderr)
 
+    Counts(len(pmids), counts["downloaded"], counts["not_open_access"] + counts["no_pmcid"],
+           counts["error"]).write(args.report)
     # Fail loud only if every attempt errored.
     if counts["error"] == len(pmids):
         print("ERROR: all PMIDs errored.", file=sys.stderr)

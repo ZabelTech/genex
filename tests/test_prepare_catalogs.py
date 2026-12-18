@@ -242,7 +242,9 @@ class PipelineWiringTests(unittest.TestCase):
         publish = webapp._publish_result
 
         def step(job, phase, log_path, job_dir, script, *args):
+            from tests.test_optional_outputs import successful_step
             calls.append((phase, script))
+            successful_step(script, args)
             return 0
 
         def record_publication(path):

@@ -22,7 +22,7 @@ from unittest.mock import Mock, patch
 import build_callable_regions
 import estimate_callable_regions
 import webapp
-from mcp_server import config, genome_summary, pgx, prs_refresh, publication, resources, tools
+from mcp_server import artifacts, config, genome_summary, pgx, prs_refresh, publication, resources, tools
 from mcp_server.errors import NotFound
 from mcp_server.tool_guard import tool_guard
 
@@ -312,13 +312,18 @@ class IngestReview(unittest.TestCase):
 
     def test_summary_cannot_mix_genomes_during_publication(self):
         os.environ.pop("PUBMED_DB", None)
-        for job, stamp, count in (("first", "1", 3), ("second", "pending", 7)):
-            path = self._upload(job, stamp=stamp)
+        for job, count in (("first", 3), ("second", 7)):
+            path = self._upload(job, stamp="pending")
             with closing(sqlite3.connect(path)) as db, db:
                 db.execute("INSERT INTO meta VALUES ('subject_name', ?)", (job,))
             with closing(sqlite3.connect(path.parent / "pubmed.sqlite")) as db, db:
                 db.execute("CREATE TABLE articles(pmid, evidence_tier, retracted)")
                 db.executemany("INSERT INTO articles(pmid) VALUES (?)", [(i,) for i in range(count)])
+
+            artifacts.save(path.parent, {
+                "metadata": artifacts.Stage.verified(path.parent, "metadata", artifacts.Counts(count, count, 0, 0))})
+            if job == "first":
+                publication.publish(path.parent)
 
         async def run():
             loop = asyncio.get_running_loop()
@@ -881,12 +886,18 @@ class IngestReview(unittest.TestCase):
             live = []
 
             def run(command, **kwargs):
-                if Path(command[1]).name != script:
-                    return SimpleNamespace(returncode=0)
-                live.append(json.loads(webapp.status(failed).body))
-                if failed == "prs_precompute":
-                    raise subprocess.TimeoutExpired(command, kwargs["timeout"])
-                return SimpleNamespace(returncode=1)
+                from tests.test_optional_outputs import successful_step
+                if command[0] == "tar":
+                    import gzip
+                    Path(command[command.index("-cf") + 1]).write_bytes(gzip.compress(b"synthetic"))
+                elif Path(command[1]).name == script:
+                    live.append(json.loads(webapp.status(failed).body))
+                    if failed == "prs_precompute":
+                        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+                    return SimpleNamespace(returncode=1)
+                else:
+                    successful_step(Path(command[1]).name, command[2:])
+                return SimpleNamespace(returncode=0)
 
             with self.subTest(failed=failed), synthetic_annotation(directory), \
                     patch.object(subprocess, "run", side_effect=run):
@@ -943,13 +954,14 @@ class IngestReview(unittest.TestCase):
     def test_r14_loci_catalog_is_optional_in_dbsnp_fallback(self):
         loci = self.root / "snpedia.db"
         os.environ["SNPEDIA_DB"] = str(loci)
+        directory = self._upload("demo", stamp="pending").parent
         with patch.object(webapp, "SNPEDIA_DB", self.root / "no-index"), \
                 patch.object(webapp, "LITVAR_DB", self.root / "no-litvar"), \
                 patch.object(webapp, "_safe_step", return_value="skipped") as run:
             for available in (False, True):
                 if available:
                     loci.touch()
-                webapp._run_literature("demo", self.root, self.root / "log", lambda *_: None, 1)
+                webapp._run_literature("demo", directory, self.root / "log", lambda *_: None, 1)
                 args = run.call_args.args[6:]
                 self.assertEqual(args[args.index("--source") + 1], "dbsnp")
                 self.assertEqual("--loci-db" in args, available)

@@ -370,6 +370,9 @@ def _switch(uploads: Path, job: str, *, publishing: bool, adopt_legacy: bool = F
             if previous.job_id == job:
                 _check(previous.publication_id == pid)
         if publishing or (adopt_legacy and pid is None and bound_job is None):
+            if not publishing:
+                # A legacy result cannot attest to optional output completion.
+                db.execute("DELETE FROM meta WHERE key='literature_v1'")
             pid = uuid.uuid4().hex
             db.executemany("INSERT INTO meta VALUES (?,?)",
                            [("publication_id", pid), ("publication_job", job)])
