@@ -79,7 +79,7 @@ python -m unittest -v tests.test_decisions tests.test_review_clinical
 | Resolving contradictory observations | `mcp_server/call_quality.py`, `mcp_server/clinical.py`, `mcp_server/pgx.py` | `tests.test_decisions` `tests.test_review_clinical` | 36 |
 | Loci and coverage provenance | `mcp_server/loci.py`, `mcp_server/coverage.py`, `build_callable_regions.py`, `estimate_callable_regions.py` | `tests.test_locus_decisions` `tests.test_coverage_decisions` | 15 |
 | PRS scoring or cache validity | `build_prs_precomputed.py`, `mcp_server/prs_lock.py`, `build_prs_distributions.py`, `mcp_server/prs_refresh.py`, `polygenic_scores` in `mcp_server/tools.py` | `tests.test_review_prs` `tests.test_independent_evidence` `tests.test_prs_lock` `tests.test_prs.PrsAutoRefreshTests` | 58 |
-| Summary reads or pagination | `build_genome_summary.py`, `genome_summary` and response caps in `mcp_server/tools.py`, `mcp_server/resources.py` | `tests.test_summary_hooks` `tests.test_api_upgrades` | 158 |
+| Summary reads or pagination | `mcp_server/sqlite_checks.py`, `build_genome_summary.py`, `genome_summary` and response caps in `mcp_server/tools.py`, `mcp_server/resources.py` | `tests.test_summary_hooks` `tests.test_api_upgrades` `tests.test_sqlite_checks` | 160 |
 | Upload state or startup | `webapp.py`, `upload_jobs.py`, `upload_publication` in `mcp_server/config.py` | `tests.test_review_ingest` `tests.test_publication_decisions` `tests.test_prepare_catalogs` `tests.test_allele_frequencies.WiringTests` | 59 |
 | Public MCP surface | `mcp_server/server.py` and registrations in `mcp_server/resources.py` and `mcp_server/tools.py` | `tests.test_service_auth` `tests.test_steering_text` `tests.test_import_boundaries` `tests.test_interface_contract` | 61 |
 

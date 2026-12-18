@@ -9,6 +9,7 @@ import time
 from contextlib import closing
 
 from . import config, tools, usage
+from .sqlite_checks import has_table
 from .app import mcp
 from .coverage import chrom_aliases
 from .errors import GenoscopeError, error_payload
@@ -134,7 +135,7 @@ def _prs_topics() -> dict:
     label, most scores first. Capped to the response budget (never a silent cut)."""
     try:
         with closing(config.connect_ro("prs")) as prs:
-            if not tools._has_table(prs, "prs_score_topics"):
+            if not has_table(prs, "prs_score_topics"):
                 return {"total": 0, "topics": [],
                         "note": "no PRS source built (run build_prs_models.py)"}
             rows = prs.execute(
@@ -164,7 +165,7 @@ def _mesh_vocabulary() -> dict:
     silent cut. {total_descriptors:0, descriptors:[]} when the corpus has no MeSH."""
     try:
         with tools._pubmed() as pm:
-            if not tools._has_table(pm, "mesh"):
+            if not has_table(pm, "mesh"):
                 return {"total_descriptors": 0, "descriptors": [],
                         "note": "this corpus carries no MeSH data"}
             rows = pm.execute(

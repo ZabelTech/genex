@@ -22,7 +22,8 @@ from pathlib import Path
 
 from mcp_server import config
 from mcp_server.errors import GenoscopeError
-from mcp_server.tools import _has_table, _variant_stats
+from mcp_server.sqlite_checks import has_table
+from mcp_server.tools import _variant_stats
 
 KEY = "genome_summary_stats"
 
@@ -43,7 +44,7 @@ def main(argv=None) -> int:
         with closing(sqlite3.connect(uri + "?mode=ro", uri=True)) as gn:
             gn.row_factory = sqlite3.Row
             gn.execute("BEGIN")  # one snapshot, including frequency counts and their stamp
-            if not _has_table(gn, "variants"):
+            if not has_table(gn, "variants"):
                 print(f"no variants table in {path!r} — nothing to summarise")
                 return 2
             config.require_genome_schema(gn)

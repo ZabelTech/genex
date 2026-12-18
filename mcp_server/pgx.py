@@ -29,7 +29,8 @@ from .app import mcp
 from .call_quality import clear_winner, independent_references
 from .errors import GenoscopeError, NotFound
 from .schemas import Capped, ErrorOut
-from .tools import (_PLACEHOLDER_ALTS, _callable_status, _gt_alleles, _has_table,
+from .sqlite_checks import has_table
+from .tools import (_PLACEHOLDER_ALTS, _callable_status, _gt_alleles,
                     _looks_like_wgs, _low_confidence, tool_guard)
 
 _log = logging.getLogger("genoscope.pgx")
@@ -459,7 +460,7 @@ class _Ctx:
     @property
     def track(self) -> bool:
         if self._track is None:
-            self._track = _has_table(self.conn, "callable_regions")
+            self._track = has_table(self.conn, "callable_regions")
         return self._track
 
 

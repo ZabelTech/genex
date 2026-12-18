@@ -1317,10 +1317,11 @@ class _SectionBase(_TmpBase):
     def section(self, dosages=None, *, name="g.db", has_track=None, looks_wgs=None,
                 **kw):
         from mcp_server import tools
+        from mcp_server.sqlite_checks import has_table
         path = write_genome(os.path.join(self.tmp, name), dosages=dosages, **kw)
         con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
         try:
-            track = (tools._has_table(con, "callable_regions") if has_track is None
+            track = (has_table(con, "callable_regions") if has_track is None
                      else has_track)
             wgs = (tools._looks_like_wgs(con) if looks_wgs is None else looks_wgs)
             return FA.compute(con, looks_wgs=wgs, has_track=track)

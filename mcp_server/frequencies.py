@@ -11,6 +11,8 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
+from .sqlite_checks import has_table
+
 # The single home of the rarity thresholds (decisions D5); lower edges are inclusive.
 COMMON_MIN = 0.05
 LOW_FREQ_MIN = 0.01
@@ -77,11 +79,6 @@ def _chrom_key(c) -> str:
     return "MT" if c == "M" else c
 
 
-def _has_table(conn, name) -> bool:
-    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-                        (name,)).fetchone() is not None
-
-
 def band(af) -> str:
     """Only an observed rate can establish rarity. A measured zero is valid."""
     if not valid_rate(af):
@@ -98,7 +95,7 @@ def band(af) -> str:
 def freq_state(conn) -> FreqState | None:
     """The build's stamps, or None when frequencies are not built (no table, no meta, or an
     unreadable covered-contig list). May raise sqlite3.Error on a damaged database."""
-    if not _has_table(conn, "variant_freq"):
+    if not has_table(conn, "variant_freq"):
         return None
     meta = {r[0]: r[1] for r in conn.execute(
         "SELECT key, value FROM meta WHERE key IN ('variant_freq_contigs',"
@@ -114,7 +111,7 @@ def freq_state(conn) -> FreqState | None:
         return None
     if samples <= 0 or not source or not built_at:
         return None
-    return FreqState(keys, source, samples, built_at, _has_table(conn, "variant_freq_rejected"))
+    return FreqState(keys, source, samples, built_at, has_table(conn, "variant_freq_rejected"))
 
 
 def _result(status, **kw) -> dict:

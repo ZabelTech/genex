@@ -16,7 +16,8 @@ from . import config
 from .app import mcp
 from .errors import GenoscopeError
 from .schemas import Capped, ErrorOut
-from .tools import _has_table, _pubmed, tool_guard
+from .sqlite_checks import has_table
+from .tools import _pubmed, tool_guard
 
 KINDS = ("prs_topics", "mesh")
 _DEFAULT_LIMIT = 50
@@ -82,7 +83,7 @@ class VocabularyOut(Capped):
 
 def _prs_topics(contains) -> tuple[list[VocabularyEntry], list[str]]:
     with closing(config.connect_ro("prs")) as prs:
-        if not _has_table(prs, "prs_score_topics"):
+        if not has_table(prs, "prs_score_topics"):
             return [], [NOTE_NO_PRS]
         rows = prs.execute(
             "SELECT topic, count(DISTINCT score_id) AS score_count "
@@ -106,7 +107,7 @@ def _prs_topics(contains) -> tuple[list[VocabularyEntry], list[str]]:
 
 def _mesh(contains) -> tuple[list[VocabularyEntry], list[str]]:
     with _pubmed() as pm:
-        if not _has_table(pm, "mesh"):
+        if not has_table(pm, "mesh"):
             return [], [NOTE_NO_MESH]
         rows = pm.execute(
             "SELECT descriptor, MAX(ui) AS ui, count(*) AS n, "

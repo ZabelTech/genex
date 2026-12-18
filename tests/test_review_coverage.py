@@ -10,6 +10,7 @@ from unittest.mock import patch
 import build_callable_regions as coverage
 import estimate_callable_regions as estimator
 from mcp_server import tools
+from mcp_server.sqlite_checks import has_table
 from mcp_server.coverage import coverage_source
 from mcp_server.errors import GenoscopeError, NotFound
 from webapp import DDL
@@ -100,7 +101,7 @@ class CoverageReview(unittest.TestCase):
             self.assertEqual(tools._callable_status(db, [("chr1", 1)])[1], 40)
         self.load("chr1\t0\t3\t0\n")
         self.assertNotEqual(db.execute(revision).fetchone(), old)
-        self.assertFalse(tools._has_table(db, "prs_precomputed"))
+        self.assertFalse(has_table(db, "prs_precomputed"))
 
     def raw_without_depth(self):
         raw = self.db.with_suffix(".vcf")

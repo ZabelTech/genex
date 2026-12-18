@@ -40,7 +40,8 @@ from .app import mcp
 from .call_quality import clear_winner, independent_references
 from .errors import GenoscopeError, NotFound
 from .schemas import CallQuality, Capped, ErrorOut
-from .tools import (_LIVE_NOTE, _PAR_GRCH37, _PLACEHOLDER_ALTS, _fold_stats, _has_columns,
+from .sqlite_checks import has_columns
+from .tools import (_LIVE_NOTE, _PAR_GRCH37, _PLACEHOLDER_ALTS, _fold_stats,
                     _looks_like_wgs, _low_confidence, _meta_values, _sex_check,
                     _stored_stats, _variant_stats, tool_guard)
 
@@ -777,7 +778,7 @@ def _open_catalog():
             if not set(_REQUIRED_COLUMNS) <= tables:
                 raise _unknown_build()
             for table, cols in _REQUIRED_COLUMNS.items():
-                if not _has_columns(cv, table, *cols):
+                if not has_columns(cv, table, *cols):
                     raise _unknown_build()
             meta = {r[0]: r[1] for r in cv.execute("SELECT key, value FROM meta")}
             if not meta.get("clinvar_release") or meta.get("schema_version") != "1":

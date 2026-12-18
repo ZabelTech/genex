@@ -23,6 +23,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from itertools import pairwise
 
 from . import config, frequencies, usage
+from .sqlite_checks import has_columns, has_table
 from .app import mcp
 from .coverage import chrom_aliases, chrom_key, coverage_source
 from .errors import GenoscopeError, NotFound
@@ -301,17 +302,6 @@ async def query_variant(rsid: str | None = None, chrom: str | None = None,
     return await asyncio.to_thread(_query_variant, rsid, chrom, pos, build)
 
 
-def _has_table(conn, name) -> bool:
-    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
-                        "AND name=?", (name,)).fetchone() is not None
-
-
-def _has_columns(conn, table, *cols) -> bool:
-    """True iff `table` exists and carries every named column."""
-    have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
-    return bool(have) and all(c in have for c in cols)
-
-
 def _terms(value) -> list[str]:
     """Normalize a keyword argument (None | str | list[str]) to a list of non-empty,
     stripped item strings. Each item is one AND-group (its whitespace tokens combine
@@ -398,7 +388,7 @@ def _snpedia_loci(rsid):
     co-located variants."""
     try:
         with closing(config.connect_ro("snpedia")) as sn:
-            if not _has_table(sn, "snpedia_loci"):
+            if not has_table(sn, "snpedia_loci"):
                 return []
             return [(r["chrom"], r["pos"], r["ref"], r["alt"]) for r in sn.execute(
                 "SELECT chrom,pos,ref,alt FROM snpedia_loci WHERE rsid=?", (rsid,))]
@@ -424,7 +414,7 @@ def _callable_status(conn, sites):
     Uploaded intervals are validated across aliases, so only the most recent start
     for each spelling can cover a position.
     """
-    if not _has_table(conn, "callable_regions"):
+    if not has_table(conn, "callable_regions"):
         return None
     source = coverage_source(conn)
     for ch, p in dict.fromkeys((chrom_key(c), int(pos)) for c, pos in sites):
@@ -670,7 +660,7 @@ def _ld_population(population):
 
 def _load_ld_blocks(sn, population=None):
     """Return one population's blocks, {} if missing or None for conflicting maps."""
-    if not _has_table(sn, "ld_blocks"):
+    if not has_table(sn, "ld_blocks"):
         return {}
     rows = sn.execute("SELECT chrom,start,end,block_id,population FROM ld_blocks "
                       "WHERE trim(population, ?)=? COLLATE NOCASE",
@@ -746,7 +736,7 @@ def _findings_pmids(sn, rsids):
     §8). Joins each rsID's SNPedia page (title 'Rs<digits>') to
     `snpedia_references`, so a finding ships with its evidence
     handles. {} if the citation tables aren't present."""
-    if not (_has_table(sn, "snpedia_references") and _has_table(sn, "snpedia_pages")):
+    if not (has_table(sn, "snpedia_references") and has_table(sn, "snpedia_pages")):
         return {}
     title_to_rsid = {f"Rs{r[2:]}": r for r in rsids}
     titles, out = list(title_to_rsid), {}
@@ -784,7 +774,7 @@ def _snpedia_keyword_rsids(sn, keyword) -> set:
             f"SELECT DISTINCT rsid FROM genotype_attrs WHERE {sclause}", sparams):
         if r:
             rsids.add(r)
-    if _has_table(sn, "snpedia_fts"):
+    if has_table(sn, "snpedia_fts"):
         match = _fts_query(keyword)
         if match:
             try:
@@ -796,7 +786,7 @@ def _snpedia_keyword_rsids(sn, keyword) -> set:
                         rsids.add(rr)
             except sqlite3.OperationalError:
                 pass  # malformed MATCH -> no page-text matches (summary leg stands)
-    elif _has_table(sn, "snpedia_pages"):
+    elif has_table(sn, "snpedia_pages"):
         pclause, pparams = _like_or(terms, "title", "raw_json")
         for (title,) in sn.execute(
                 f"SELECT title FROM snpedia_pages WHERE {pclause}", pparams):
@@ -810,8 +800,8 @@ def _snpedia_keyword_rsids(sn, keyword) -> set:
 def _pubmed():
     """An absent corpus is optional. A present corpus must support retraction checks."""
     with closing(config.connect_ro("pubmed")) as pm:
-        if (not _has_columns(pm, "articles", "evidence_tier", "retracted")
-                or (_has_table(pm, "mesh") and not _has_columns(pm, "mesh", "ui"))):
+        if (not has_columns(pm, "articles", "evidence_tier", "retracted")
+                or (has_table(pm, "mesh") and not has_columns(pm, "mesh", "ui"))):
             raise GenoscopeError("incompatible PubMed corpus schema", entity="pubmed",
                                  suggestion="rebuild the corpus with pmid_metadata.py")
         yield pm
@@ -825,7 +815,7 @@ def _mesh_match_pmids(pm, keyword) -> set | None:
     `mesh` table when the index isn't built. Returns the matching PMID set, an empty
     set when the keyword has no usable tokens, or None when the corpus carries no
     MeSH data at all (so the caller skips the MeSH leg rather than claiming a miss)."""
-    if _has_table(pm, "mesh_fts"):
+    if has_table(pm, "mesh_fts"):
         m = _fts_query(keyword)
         if not m:
             return set()
@@ -834,7 +824,7 @@ def _mesh_match_pmids(pm, keyword) -> set | None:
                 "SELECT pmid FROM mesh_fts WHERE mesh_fts MATCH ?", (m,))}
         except sqlite3.OperationalError:
             pass  # malformed MATCH -> fall through to the LIKE scan
-    if _has_table(pm, "mesh"):
+    if has_table(pm, "mesh"):
         # per item: token-AND over descriptor; items OR'd (mirrors _fts_query).
         groups, params = [], []
         for item in _terms(keyword):
@@ -873,8 +863,8 @@ def _pmid_findings(carried, keyword, include_retracted=True):
     titles = {f"Rs{r[2:]}": r for r in anchor}
     cited = {}  # pmid -> set(rsid) of carried variants citing it
     with closing(config.connect_ro("snpedia")) as sn:
-        if not (_has_table(sn, "snpedia_pages")
-                and _has_table(sn, "snpedia_references")):
+        if not (has_table(sn, "snpedia_pages")
+                and has_table(sn, "snpedia_references")):
             return [], 0
         page_rsid = {}  # page_id -> rsid
         tl = list(titles)
@@ -925,7 +915,7 @@ def _pmid_findings(carried, keyword, include_retracted=True):
                     meta[str(r["pmid"])] = (
                         r["title"], r["abstract"], r["year"], r["journal"],
                         r["evidence_tier"], retracted)
-            if meta and _has_table(pm, "pub_types"):
+            if meta and has_table(pm, "pub_types"):
                 matched = sorted(meta)
                 for i in range(0, len(matched), 900):
                     ch = matched[i:i + 900]; ph = ",".join("?" * len(ch))
@@ -955,7 +945,7 @@ def _attach_content_and_pmids(snpedia_findings):
         return
     by_title = {f"Rs{f.id[2:]}": f for f in snpedia_findings}
     with closing(config.connect_ro("snpedia")) as sn:
-        if _has_table(sn, "snpedia_pages"):
+        if has_table(sn, "snpedia_pages"):
             tl = list(by_title)
             for i in range(0, len(tl), 900):
                 ch = tl[i:i + 900]; ph = ",".join("?" * len(ch))
@@ -1118,7 +1108,7 @@ def _genoset_findings(min_mag, max_mag, repute, keyword, genoset=None) -> list:
     is NOT pruned to the one id, because a genoset's criteria may reference other
     genosets and pruning would make a nested rule silently false."""
     with closing(config.connect_ro("snpedia")) as sn:
-        if not _has_table(sn, "genoset_attrs"):
+        if not has_table(sn, "genoset_attrs"):
             if genoset:
                 raise NotFound("genoset table not built", entity="genoset_attrs",
                                suggestion="run build_snpedia.py")
@@ -1182,7 +1172,7 @@ def _attach_genoset_content(genoset_findings):
         return
     by_title = {f"Gs{f.id[2:]}": f for f in genoset_findings}
     with closing(config.connect_ro("snpedia")) as sn:
-        if not _has_table(sn, "snpedia_pages"):
+        if not has_table(sn, "snpedia_pages"):
             return
         page_f = {}  # page_id -> finding
         tl = list(by_title)
@@ -1194,7 +1184,7 @@ def _attach_genoset_content(genoset_findings):
                 if f:
                     f.content = _wikitext_to_text(_wikitext(row["raw_json"]))
                     page_f[row["page_id"]] = f
-        if page_f and _has_table(sn, "snpedia_references"):
+        if page_f and has_table(sn, "snpedia_references"):
             pids = list(page_f)
             for i in range(0, len(pids), 900):
                 ch = pids[i:i + 900]; ph = ",".join("?" * len(ch))
@@ -1267,7 +1257,7 @@ def _infer_ancestry() -> AncestryOut:
     """Load SNPedia's `pop_freq` + the genome's genotypes at those markers, then score
     (via `_score_ancestry`). NotFound when pop_freq isn't built."""
     with closing(config.connect_ro("snpedia")) as sn:
-        if not _has_table(sn, "pop_freq"):
+        if not has_table(sn, "pop_freq"):
             raise NotFound("population frequencies not built", entity="pop_freq",
                            suggestion="run build_pop_freq.py")
         freq = {}            # rsid -> {genotype -> {pop -> af}}
@@ -1286,7 +1276,7 @@ def _attach_population_freq(pairs, population):
     if not pairs or pop not in _SUPERPOPS:
         return
     with closing(config.connect_ro("snpedia")) as sn:
-        if not _has_table(sn, "pop_freq"):
+        if not has_table(sn, "pop_freq"):
             return
         rsids = [f.id for f, _ in pairs]
         freq = {}  # rsid -> {genotype -> af}
@@ -1320,7 +1310,7 @@ def _carried_genotypes(rsid, gene, chrom, min_mag, max_mag, repute, *, ambiguous
     `genotype_attrs` candidate rows before the genome join (0 -> nothing matched the
     filters at all). Shared by `_query_findings` and `discover`."""
     with closing(config.connect_ro("snpedia")) as sn:
-        has_genes = _has_table(sn, "gene_lookup")
+        has_genes = has_table(sn, "gene_lookup")
         where, params = [], []
         if rsid:
             where.append("g.rsid=?"); params.append(_norm_rsid(rsid))
@@ -1573,7 +1563,7 @@ def _search_literature(query, max_results, offset, include_abstract,
         else:
             ft = " AND 0"
         ret = "" if include_retracted else " AND COALESCE(a.retracted,0)=0"
-        if _has_table(pm, "articles_fts"):
+        if has_table(pm, "articles_fts"):
             out = _search_literature_fts(pm, query, max_results, offset,
                                          include_abstract, order_by, ft, ret)
             if out is not None:
@@ -1622,7 +1612,7 @@ def _search_literature_fts(pm, query, max_results, offset, include_abstract,
     if match is None:
         return LiteratureOut(query=_qdisplay(query), total_matches=0, returned=0,
                              articles=[])
-    mesh_on = _has_table(pm, "mesh_fts")
+    mesh_on = has_table(pm, "mesh_fts")
     # Candidate = text hit (LEFT JOIN matched -> t.rowid not null) OR MeSH hit.
     cand = "t.rowid IS NOT NULL"
     mesh_p = []
@@ -1893,7 +1883,7 @@ def _prs_validation(score_ids, pop_known):
     precomputed", so a leaked NotFound here would produce a false note there."""
     try:
         with closing(config.connect_ro("prs_performance")) as pf:
-            if not _has_table(pf, "prs_performance"):
+            if not has_table(pf, "prs_performance"):
                 return {}, _PERF_MISSING_NOTE
             by: dict[str, list] = {sid: [] for sid in score_ids}
             ids = list(by)
@@ -1919,7 +1909,7 @@ def _build_callable_lookup(conn):
     `status='callable'` intervals count as "sequenced"; low/no-coverage intervals and
     gaps are treated as no-data, so the caller mean-imputes there instead of asserting
     hom-ref. The builder validates non-overlap across contig spellings."""
-    if not _has_table(conn, "callable_regions"):
+    if not has_table(conn, "callable_regions"):
         return None
     coverage_source(conn)
     starts, ends = {}, {}
@@ -2133,7 +2123,7 @@ def _polygenic_scores(topics, score_id, trait, min_coverage, population,
         # hom-ref) at precompute, so percentiles are calibrated. Without it, reference-
         # allele-dominated scores (high precomputed ref_frac) can be skewed toward the
         # extremes by the hom-ref assumption -> flag with a "homref_sensitive" caveat.
-        has_callable = _has_table(gn, "callable_regions")
+        has_callable = has_table(gn, "callable_regions")
         estimated = has_callable and coverage_source(gn) == "estimated"
         try:
             pre = {r["score_id"]: r for r in gn.execute(_PRS_PRECOMPUTED_SQL, (sig,))}
@@ -2304,7 +2294,7 @@ def _has_genotype_attrs(rsid=None) -> bool:
     """snpedia.db has `genotype_attrs` (and, given `rsid`, a row for it)."""
     def check():
         with closing(config.connect_ro("snpedia")) as sn:
-            if not _has_table(sn, "genotype_attrs"):
+            if not has_table(sn, "genotype_attrs"):
                 return False
             if rsid is None:
                 return True
@@ -2316,7 +2306,7 @@ def _has_genotype_attrs(rsid=None) -> bool:
 def _has_pop_freq() -> bool:
     def check():
         with closing(config.connect_ro("snpedia")) as sn:
-            return _has_table(sn, "pop_freq")
+            return has_table(sn, "pop_freq")
     return bool(_hint("pop_freq", check))
 
 
@@ -2961,7 +2951,7 @@ def _int_or_none(v):
 
 
 def _coverage(gn) -> CoverageSummary:
-    if not _has_table(gn, "callable_regions"):
+    if not has_table(gn, "callable_regions"):
         return CoverageSummary(
             available=False,
             note="no coverage track for this genome: a site absent from the variant "
@@ -2991,8 +2981,8 @@ def _annotation(notes) -> AnnotationSummary:
     snp = pgs = arts = anc = None
     try:
         with closing(config.connect_ro("snpedia")) as sn:
-            has_gt = _has_table(sn, "genotype_attrs")
-            has_gs = has_gt and _has_table(sn, "genoset_attrs")
+            has_gt = has_table(sn, "genotype_attrs")
+            has_gs = has_gt and has_table(sn, "genoset_attrs")
     except NotFound:
         has_gt = has_gs = False
     if has_gt:
@@ -3585,7 +3575,7 @@ def _discover_population(population, lens):
     Missing snpedia.db / pop_freq degrade, they do not raise."""
     try:
         with closing(config.connect_ro("snpedia")) as sn:
-            present = _has_table(sn, "pop_freq")
+            present = has_table(sn, "pop_freq")
     except NotFound:
         present = False
     if population:
@@ -3686,7 +3676,7 @@ def _discover_evidence(rsids, genoset_findings):
     if not rsids and not genoset_findings:
         return {}, {}, []
     with closing(config.connect_ro("snpedia")) as sn:
-        cite_ok = _has_table(sn, "snpedia_pages") and _has_table(sn, "snpedia_references")
+        cite_ok = has_table(sn, "snpedia_pages") and has_table(sn, "snpedia_references")
         cited = _findings_pmids(sn, rsids) if (cite_ok and rsids) else {}
     gcited = {}
     if cite_ok and genoset_findings:
@@ -4950,7 +4940,7 @@ def _missing_row_geno(gn, snp, ctx) -> _Geno:
     models (an indel site has no ref_freq entry, so it has no plausibility guard)."""
     ref_gt = f"({snp['ref']};{snp['ref']})"
     c = snp["chrom"]
-    if _has_table(gn, "callable_regions"):                # case 2: the track decides
+    if has_table(gn, "callable_regions"):                # case 2: the track decides
         st = _callable_status(gn, [(c, snp["pos"]), (f"chr{c}", snp["pos"])])
         if st and st[0] == "homozygous_reference":
             r = gn.execute("SELECT chrom FROM callable_regions WHERE chrom IN (?, ?) AND "
@@ -5108,7 +5098,7 @@ def _fun_pop_freq(pop, rsids):
         return {}
     try:
         with closing(config.connect_ro("snpedia")) as sn:
-            if not _has_table(sn, "pop_freq"):
+            if not has_table(sn, "pop_freq"):
                 return {}
             ph = ",".join("?" * len(rsids))
             out = {}

@@ -32,8 +32,9 @@ from .coverage import coverage_source
 from .errors import GenoscopeError
 from .finer_ancestry import FinerAccuracy, FinerProvenance
 from .schemas import Capped, ErrorOut
+from .sqlite_checks import has_table
 from .tools import (Y_CALLS_MALE_MIN, _determine_genotype, _fold_stats,
-                    _FunCtx, _gt_alleles, _has_pop_freq, _has_table, _hint,
+                    _FunCtx, _gt_alleles, _has_pop_freq, _hint,
                     _HAP, _HET, _infer_ancestry, _load_panel, _looks_like_wgs,
                     _low_confidence, _meta_values, _PAR_GRCH37, _PLACEHOLDER_ALTS,
                     _sex_check, _stored_stats,
@@ -1692,7 +1693,7 @@ def _lineage(population):
                 notes.append("population could not be inferred; archaic allele frequencies "
                              "and the informative-population check are not shown")
         ctx = _Ctx(population=pop, fun_ctx=_FunCtx(),
-                   has_track=_has_table(gn, "callable_regions"))
+                   has_track=has_table(gn, "callable_regions"))
         sections = {name: _isolated(name, fn, model, gn, ctx, notes)
                     for name, fn, model in _SECTIONS}
     try:
