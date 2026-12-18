@@ -9,7 +9,6 @@ from collections.abc import Iterator
 from contextlib import closing
 
 from . import ancestry_inference, availability, config, prs_store, scoring, trait_rules
-from . import prs_refresh
 from .coverage import coverage_source
 from .errors import GenoscopeError, NotFound
 from .schemas import PrsHeadline, PrsOut, PrsValidation, RiskFactor
@@ -237,6 +236,8 @@ def read_scores(
     if not any(sid in pre for sid in sids):
         # A deploy or catalog swap can invalidate scores. Trigger the refresh
         # without promising a completion time.
+        # Only the refresh path needs the POSIX lock. Keep stdio startup portable.
+        from . import prs_refresh
         running = prs_refresh.refresh_prs_precompute()
         raise GenoscopeError(
             "matched PRS scores are not precomputed for the current catalog",

@@ -75,6 +75,19 @@ def probe(name):
 
 
 class ImportBoundaryTests(unittest.TestCase):
+    def test_stdio_registration_does_not_require_refresh_lock(self):
+        """Only stale scores need the refresh worker and its POSIX file lock."""
+        probe = """
+import sys
+sys.modules["fcntl"] = None
+import mcp_server.server
+assert "mcp_server.prs_refresh" not in sys.modules
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", probe], cwd=ROOT, capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_import_forms(self):
         source = """
 import mcp.types as types, mcp_server.config
