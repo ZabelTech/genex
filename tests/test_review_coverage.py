@@ -5,12 +5,12 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import build_callable_regions as coverage
 import estimate_callable_regions as estimator
 
-from mcp_server import tools
+from mcp_server import variant_lookup
 from mcp_server.sqlite_checks import has_table
 from mcp_server.coverage import build_callable_lookup, callable_status, coverage_source
 from mcp_server.errors import GenoscopeError, NotFound
@@ -181,11 +181,12 @@ class CoverageReview(unittest.TestCase):
                 VALUES ('chr1',10,'rs10','A','T','0/1',40,30,99,'PASS');
             """)
         with patch.dict(os.environ, GENOME_DB=str(self.db)), patch.object(
-                tools, "_snpedia_loci", return_value=[("1", 10, "A", "G")]) as loci:
+                variant_lookup, "_snpedia_loci", return_value=[("1", 10, "A", "G")]) as loci:
             with self.assertRaises(NotFound):
-                tools._query_variant("rs20", None, None)
+                variant_lookup._query_variant("rs20", None, None)
             loci.return_value = [("1", 10, "A", "T")]
-            observed = tools._query_variant("rs30", None, None)
+            observed = variant_lookup._query_variant("rs30", None, None)
+            self.assertEqual(loci.call_args_list, [call("rs20"), call("rs30")])
             self.assertEqual((observed.variants[0].rsid, observed.variants[0].chrom),
                              ("rs10", "chr1"))
 
