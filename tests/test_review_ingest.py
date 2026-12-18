@@ -10,8 +10,10 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import unittest
-from contextlib import closing, contextmanager
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import asynccontextmanager, closing, contextmanager
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -20,7 +22,7 @@ from unittest.mock import Mock, patch
 import build_callable_regions
 import estimate_callable_regions
 import webapp
-from mcp_server import config, genome_summary, pgx, publication, resources, tools
+from mcp_server import config, genome_summary, pgx, prs_refresh, publication, resources, tools
 from mcp_server.errors import NotFound
 from mcp_server.tool_guard import tool_guard
 
@@ -427,6 +429,207 @@ class IngestReview(unittest.TestCase):
         self.assertEqual(config.resolve_selection().state, "empty")
         submit.assert_not_called()
         publish.assert_not_called()
+
+    def _submit_fixture(self):
+        source = webapp.UploadFile(io.BytesIO(VCF.encode()), filename="synthetic.vcf")
+        return asyncio.run(webapp.upload(source, None, None, None, None))["job_id"]
+
+    def _worker_fixture(self):
+        def annotate(worker):
+            return worker.input_path, 0, None
+
+        def build(worker, *_):
+            with closing(sqlite3.connect(webapp._result_db(worker.directory))) as db, db:
+                db.executescript(webapp.DDL)
+                db.execute("INSERT INTO meta VALUES ('published_ns', 'pending')")
+            return 0, 0
+
+        self.enterContext(patch.object(webapp._Upload, "validate", return_value=("GRCh37", "chr")))
+        self.enterContext(patch.object(webapp._Upload, "annotate", annotate))
+        self.enterContext(patch.object(webapp._Upload, "build_database", build))
+        self.enterContext(patch.object(webapp._Upload, "enrich", return_value=""))
+        self.enterContext(patch.dict(os.environ, GENOSCOPE_KEEPAWAKE_URL="http://localhost/health",
+                                     GENOSCOPE_KEEPAWAKE_INTERVAL="0.01"))
+        self.enterContext(patch.object(prs_refresh.urllib.request, "urlopen"))
+        pool = self.enterContext(ThreadPoolExecutor(max_workers=1, thread_name_prefix="fixture-upload"))
+        self.enterContext(patch.object(webapp, "_executor", pool))
+        return pool
+
+    def _assert_worker_idle(self):
+        with prs_refresh._awake_lock:
+            pinger = prs_refresh._awake_thread
+            self.assertEqual(prs_refresh._awake_n, 0)
+        if pinger is not None:
+            pinger.join(timeout=5)
+            self.assertFalse(pinger.is_alive())
+        self.assertIsNone(prs_refresh._awake_thread)
+
+    def test_bad_keep_awake_intervals_fail_startup_and_reject_upload_before_reservation(self):
+        @asynccontextmanager
+        async def session():
+            yield
+
+        self.enterContext(patch.object(webapp.genoscope_mcp.session_manager, "run", session))
+
+        async def start():
+            async with webapp.lifespan(webapp.app):
+                pass
+
+        for value in ("invalid", "NaN", "inf", "0", "-1"):
+            with patch.dict(os.environ,
+                    GENOSCOPE_KEEPAWAKE_URL="http://localhost/health",
+                    GENOSCOPE_KEEPAWAKE_INTERVAL=value):
+                with self.subTest(value=value, boundary="startup"), \
+                        patch.object(webapp, "UPLOADS", self.root / "startup"):
+                    with self.assertRaisesRegex(ValueError, "GENOSCOPE_KEEPAWAKE_INTERVAL"):
+                        asyncio.run(start())
+                    self.assertFalse(webapp.UPLOADS.exists())
+                with self.subTest(value=value, boundary="upload"), \
+                        patch.object(webapp._executor, "submit") as submit:
+                    with self.assertRaises(webapp.HTTPException) as unavailable:
+                        self._submit_fixture()
+                    self.assertEqual(unavailable.exception.status_code, 503)
+                    self.assertFalse(webapp._jobs)
+                    self.assertFalse(webapp.UPLOADS.exists())
+                    submit.assert_not_called()
+        self._assert_worker_idle()
+
+    def test_rejected_submission_cannot_replay_after_executor_thread_start_failure(self):
+        pool = self._worker_fixture()
+        old = self._upload("previous")
+        prior = config.resolve_selection()
+        start = threading.Thread.start
+
+        def fail_executor_start(thread):
+            if thread.name.startswith("fixture-upload"):
+                raise RuntimeError("could not start executor thread")
+            start(thread)
+
+        with patch.object(pool, "submit", side_effect=RuntimeError("rejected")):
+            with self.assertRaises((webapp.HTTPException, RuntimeError)) as rejected:
+                self._submit_fixture()
+        with patch.object(threading.Thread, "start", fail_executor_start):
+            with self.assertRaises((webapp.HTTPException, RuntimeError)) as failed_start:
+                self._submit_fixture()
+        self.assertEqual(config.resolve_selection(), prior)
+        self.assertEqual([p for p in webapp.UPLOADS.iterdir() if p.is_dir()], [old.parent])
+        self.assertFalse(webapp._jobs)
+        self._assert_worker_idle()
+        self.assertEqual(webapp.clean()["removed"], 1)
+
+        validate = webapp._Upload.validate
+        job = self._submit_fixture()
+        pool.submit(lambda: None).result(timeout=5)
+        validate.assert_called_once()
+        self.assertEqual(list(webapp._jobs), [job])
+        self.assertEqual(webapp._job_status(job)["state"], "done")
+        self.assertEqual(config.resolve_selection().job_id, job)
+        self._assert_worker_idle()
+        for error in (rejected.exception, failed_start.exception):
+            self.assertIsInstance(error, webapp.HTTPException)
+            self.assertEqual(error.status_code, 503)
+
+    def test_keep_awake_thread_failure_finishes_accepted_job_and_allows_retry(self):
+        pool = self._worker_fixture()
+        self._upload("previous")
+        prior = config.resolve_selection()
+        start = threading.Thread.start
+
+        def fail_ping_start(thread):
+            if thread.name == "keep-awake":
+                raise RuntimeError("could not start ping thread")
+            start(thread)
+
+        with patch.object(threading.Thread, "start", fail_ping_start):
+            job = self._submit_fixture()
+            pool.submit(lambda: None).result(timeout=5)
+        webapp._Upload.validate.assert_not_called()
+        failed = webapp._job_status(job)
+        self.assertEqual(failed["state"], "error")
+        self.assertIn("ended_at", failed)
+        self.assertEqual(config.resolve_selection(), prior)
+        self._assert_worker_idle()
+        self.assertEqual(webapp.clean()["removed"], 2)
+
+        retry = self._submit_fixture()
+        pool.submit(lambda: None).result(timeout=5)
+        self.assertEqual(webapp._job_status(retry)["state"], "done")
+        self.assertEqual(config.resolve_selection().job_id, retry)
+        self._assert_worker_idle()
+
+    def test_future_completion_observes_cancellation_and_unhandled_worker_exit(self):
+        pool = self._worker_fixture()
+        self._upload("previous")
+        prior = config.resolve_selection()
+        for event in ("cancelled", "returned"):
+            with self.subTest(event=event):
+                future = Future()
+                if event == "cancelled":
+                    future.cancel()
+                else:
+                    future.set_result(None)
+                with patch.object(pool, "submit", return_value=future):
+                    job = self._submit_fixture()
+                self.assertEqual(webapp._job_status(job)["state"], "error")
+                self.assertEqual(config.resolve_selection(), prior)
+        with patch.object(webapp._Upload, "validate", side_effect=SystemExit("synthetic worker exit")), \
+                self.assertLogs(webapp.__name__, "ERROR") as messages:
+            job = self._submit_fixture()
+            pool.submit(lambda: None).result(timeout=5)
+        self.assertIn("SystemExit", messages.output[0])
+        self.assertEqual(webapp._job_status(job)["state"], "error")
+        self.assertEqual(config.resolve_selection(), prior)
+        self._assert_worker_idle()
+        self.assertEqual(webapp.clean()["removed"], 4)
+
+        def inline(fn, *args):
+            future = Future()
+            future.set_result(fn(*args))
+            return future
+
+        with patch.object(pool, "submit", inline):
+            retry = self._submit_fixture()
+        self.assertEqual(webapp._job_status(retry)["state"], "done")
+        self._assert_worker_idle()
+
+    def test_keep_awake_teardown_failure_keeps_committed_result(self):
+        pool = self._worker_fixture()
+        self._upload("previous")
+        teardown = Event()
+        release = Event()
+
+        @contextmanager
+        def fail_after_release():
+            with prs_refresh.keep_awake():
+                yield
+                teardown.set()
+                if not release.wait(5):
+                    raise TimeoutError("test did not release teardown")
+            raise RuntimeError("synthetic teardown failure")
+
+        with patch.object(webapp, "keep_awake", fail_after_release):
+            job = self._submit_fixture()
+            try:
+                self.assertTrue(teardown.wait(5))
+                self.assertEqual(config.resolve_selection().job_id, job)
+                self.assertEqual(webapp._job_status(job)["state"], "running")
+                with self.assertRaises(webapp.HTTPException) as busy:
+                    webapp.clean()
+                self.assertEqual(busy.exception.status_code, 409)
+            finally:
+                release.set()
+                pool.submit(lambda: None).result(timeout=5)
+        self.assertEqual(webapp._job_status(job)["state"], "done")
+        self.assertEqual(config.resolve_selection().job_id, job)
+        self.assertEqual(Path(webapp.download(job, "sqlite").path),
+                         webapp._result_db(webapp._job_dir(job)))
+        self._assert_worker_idle()
+        retry = self._submit_fixture()
+        pool.submit(lambda: None).result(timeout=5)
+        self.assertEqual(webapp._job_status(retry)["state"], "done")
+        self.assertEqual(config.resolve_selection().job_id, retry)
+        self._assert_worker_idle()
+        self.assertEqual(webapp.clean()["removed"], 3)
 
     def test_worker_releases_busy_state_even_when_the_log_is_unwritable(self):
         webapp._job_dir("failed").mkdir(parents=True)
