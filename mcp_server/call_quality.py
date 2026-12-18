@@ -1,8 +1,11 @@
-"""Compare repeat observations of one allele from the same sample."""
+"""Flag low-confidence calls and compare repeat observations from the same sample."""
 
 from collections.abc import Iterable, Sequence
 from typing import Literal, Protocol, TypeVar, cast, overload
 
+
+DP_MIN = 10
+GQ_MIN = 20
 
 _CountField = Literal["dp", "gq"]
 _COUNT_FIELDS: tuple[_CountField, _CountField] = ("dp", "gq")
@@ -56,3 +59,10 @@ def clear_winner(rows: Sequence[_QualityRow[object]]) -> int | None:
     winners = [i for i, row in enumerate(rows)
                if row["filter"] == "PASS" and row["dp"] == max_dp and row["gq"] == max_gq]
     return winners[0] if len(winners) == 1 else None
+
+
+def low_confidence(dp: object, gq: object, filt: object) -> bool:
+    """Missing counts are unknown. Malformed counts cannot establish quality."""
+    return (filt not in (None, "PASS")
+            or (dp is not None and (type(dp) is not int or dp < DP_MIN))
+            or (gq is not None and (type(gq) is not int or gq < GQ_MIN)))

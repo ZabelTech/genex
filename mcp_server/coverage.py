@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import sqlite3
 from bisect import bisect_right
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from itertools import pairwise
 from typing import Literal, cast
 
@@ -11,6 +11,7 @@ from .errors import GenoscopeError
 from .sqlite_checks import has_table
 
 _CoverageSource = Literal["estimated", "provided"]
+_CoverageStatus = Literal["filtered", "no_coverage", "estimated_coverage", "homozygous_reference"]
 
 
 def chrom_key(chrom: object) -> str:
@@ -51,6 +52,33 @@ def coverage_metadata(conn: sqlite3.Connection) -> tuple[_CoverageSource, str]:
 
 def coverage_source(conn: sqlite3.Connection) -> _CoverageSource:
     return coverage_metadata(conn)[0]
+
+
+def callable_status(
+    conn: sqlite3.Connection, sites: Iterable[tuple[str, int]],
+) -> tuple[_CoverageStatus, float | None] | None:
+    """Distinguish a confirmed reference, estimated depth and an excluded site.
+
+    Uploaded intervals are validated across aliases, so only the most recent start
+    for each spelling can cover a position.
+    """
+    if not has_table(conn, "callable_regions"):
+        return None
+    source = coverage_source(conn)
+    for ch, p in dict.fromkeys((chrom_key(c), int(pos)) for c, pos in sites):
+        for name in chrom_aliases(ch):
+            row = conn.execute(
+                "SELECT status,mean_dp,end FROM callable_regions "
+                "WHERE chrom=? AND start<=? ORDER BY start DESC LIMIT 1", (name, p)).fetchone()
+            if row and row[2] >= p:
+                if row[0] == "filtered":
+                    return "filtered", None
+                if row[0] != "callable":
+                    return "no_coverage", row[1]
+                if source == "estimated":
+                    return "estimated_coverage", row[1]
+                return "homozygous_reference", row[1]
+    return None
 
 
 def build_callable_lookup(conn: sqlite3.Connection) -> Callable[[str, int], bool] | None:
