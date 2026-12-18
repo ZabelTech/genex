@@ -78,17 +78,23 @@ unchanged. (`tests/test_webapp_auth.py`.)
 - Budget a **~64 GB+ volume**: ~34 GB static + headroom for uploads and the full-text
   bundles (the `_make_tgz` path can produce tens of GB).
 
-## 3. Fly topology — bigger, always-on, single machine
+## 3. Fly topology — one machine per app, with idle stop
 
 - **Dockerfile**: `webapp/` + `mcp_server/` + the annotation/literature tooling; run
   `uvicorn webapp:app --host 0.0.0.0 --port 8080`.
 - **Machine size**: annotation is CPU/RAM-heavy and **multi-hour**; size for a real
   `bcftools` pass + the literature fetch — not the "one small machine" of the slim plan.
-- **Single machine, always on.** Two in-memory states force this: FastMCP's
-  streamable-HTTP session manager **and** the webapp's job registry (`_jobs`). Set
-  `min_machines_running = 1` and **no scale-to-zero** — a scale-down mid-annotation
-  would kill a running job. After restart, status and download requests recover
-  published jobs on demand from the `uploads/` volume.
+- **One machine per app.** The checked-in Fly files supersede this spec's
+  original always-on guidance. They set `auto_stop_machines = "stop"`,
+  `auto_start_machines = true` and `min_machines_running = 0`. During annotation
+  or PRS refresh, the app sends best-effort public `/health` requests through
+  the Fly proxy every minute by default.
+- **Restart recovery.** FastMCP sessions and the webapp's job registry are in
+  memory. Status and downloads recover published jobs from the `uploads/`
+  volume. A newer incomplete upload can appear in the web status UI with an
+  error and no downloads. Automatic MCP selection continues to serve the
+  newest published genome. Reprocess interrupted annotations from the original
+  VCF and any supplied coverage BED. See the [deployment guide](../../DEPLOY.md).
 - Long jobs don't fight Fly request timeouts: `/upload` returns **202** and the pipeline
   runs as a background subprocess (existing webapp design), so the HTTP request is
   short-lived.
@@ -99,6 +105,11 @@ unchanged. (`tests/test_webapp_auth.py`.)
   resource-server side (`GENOSCOPE_OAUTH_ISSUER`/`_JWKS_URL`/`_RESOURCE` pointed at our
   own URL, `GENOSCOPE_ALLOWED_SUBJECTS`); and `NCBI_EMAIL`/`NCBI_API_KEY` for the
   literature pipeline. **Never** set the `GENOSCOPE_REQUIRE_AUTH` bypass.
+- **Credential lifetimes.** Both Fly files enable the refresh grant. Genoscope's
+  source default is off. The browser session cookie defaults to eight hours,
+  the OAuth access token to 365 days in either refresh mode, and the static
+  refresh token to 30 days when issued. See the
+  [lifetime overrides](../../DEPLOY.md#credential-lifetimes).
 
 ## 4. Security hardening (inbound, expanded for upload)
 

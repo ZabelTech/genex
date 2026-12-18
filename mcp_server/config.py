@@ -277,9 +277,10 @@ def as_signing_key() -> str | None:
 
 
 def as_token_ttl() -> int:
-    """Webapp session-cookie lifetime in seconds (default 8 h). Also the access-token
-    fallback TTL when refresh is OFF; when refresh is ON, the access token uses
-    as_access_ttl() instead. $GENOSCOPE_AS_TOKEN_TTL."""
+    """Webapp session-cookie lifetime in seconds (default 8 h). $GENOSCOPE_AS_TOKEN_TTL.
+
+    The OAuth adapter uses as_access_ttl() for access tokens in both refresh modes.
+    """
     v = os.environ.get("GENOSCOPE_AS_TOKEN_TTL")
     try:
         return int(v) if v else 28_800
