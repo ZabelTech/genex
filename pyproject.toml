@@ -10,6 +10,7 @@ include = [
     "mcp_server/prs_store.py",
     "mcp_server/scoring.py",
     "mcp_server/sqlite_checks.py",
+    "mcp_server/variant_stats.py",
 ]
 
 [tool.ruff.lint]
@@ -27,6 +28,7 @@ files = [
     "mcp_server/prs_store.py",
     "mcp_server/scoring.py",
     "mcp_server/sqlite_checks.py",
+    "mcp_server/variant_stats.py",
 ]
 follow_imports = "silent"
 disallow_untyped_defs = true

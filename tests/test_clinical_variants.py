@@ -38,7 +38,7 @@ from mcp_server.clinical import (CANNOT_SEE, CAVEAT_TEXT, INTERPRETATION_TEXT,
 from mcp_server.errors import GenoscopeError
 from mcp_server.schemas import ErrorOut
 from mcp_server.server import mcp   # registers every tool
-from mcp_server.tools import STATS_VERSION
+from mcp_server.variant_stats import STATS_VERSION
 
 PINNED = "2026-01-01T00:00:00Z"
 RELEASE = "2026-12-08"
@@ -1913,7 +1913,7 @@ class SexChromosomeTests(_World):
                                 ("female", "homozygous", "consistent_with_affected"),
                                 ("undetermined", "homozygous", "consistent_with_affected")):
             w = self.world(X_GENOME, X_RECORDS, X_GENCC, f"x_{sex}", sex=sex)
-            with mock.patch.object(clinical, "_variant_stats",
+            with mock.patch.object(clinical, "variant_stats",
                                    side_effect=AssertionError("live scan")):
                 out = call(w)
             self.assertEqual(out.sex_check.inferred, sex)
@@ -1929,8 +1929,8 @@ class SexChromosomeTests(_World):
         """Why: positive control for the tests below: with a non-PAR chrX match and no
         stored stats, the live scan is what supplies the sex check (and is noted)."""
         w = self.world(X_GENOME, X_RECORDS, X_GENCC, "x_live")
-        real = clinical._variant_stats
-        with mock.patch.object(clinical, "_variant_stats", side_effect=real) as m:
+        real = clinical.variant_stats
+        with mock.patch.object(clinical, "variant_stats", side_effect=real) as m:
             out = call(w)
         m.assert_called()
         self.assertIn(clinical._LIVE_NOTE, out.notes)
@@ -1945,7 +1945,7 @@ class SexChromosomeTests(_World):
         par = self.world([("chrX", 100000, None, "G", "A", "1/1")], X_RECORDS[1:2],
                          X_GENCC, "x_par")
         for w in (auto, par):
-            with mock.patch.object(clinical, "_variant_stats",
+            with mock.patch.object(clinical, "variant_stats",
                                    side_effect=AssertionError("live scan")) as m:
                 out = call(w)
             m.assert_not_called()

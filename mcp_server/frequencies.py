@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
+from .genotypes import SNV_BASES_SQL
 from .sqlite_checks import has_table
 
 # The single home of the rarity thresholds (decisions D5); lower edges are inclusive.
@@ -36,8 +37,6 @@ NO_REFERENCE_NOTE = ("the 1000 Genomes reference set has no data for this contig
 UNUSABLE_NOTE = ("the reference record for this allele has missing or invalid "
                  "frequency data, so rarity cannot be judged")
 
-# Same single-base rule as tools._BASES (tools cannot be imported here).
-_BASES = "('A','C','G','T','a','c','g','t')"
 _BASE_SET = set("ACGTacgt")
 
 
@@ -203,7 +202,7 @@ def band_counts(conn, state: FreqState | None = None) -> dict | None:
     # ordinary scan free of an extra join. Code 2 means unusable evidence.
     rejected = ("WHEN v.id IN (SELECT variant_id FROM variant_freq_rejected) THEN 2 "
                 if state.has_rejected else "")
-    sql = (f"SELECT v.chrom, (v.ref IN {_BASES} AND v.alt IN {_BASES}), "
+    sql = (f"SELECT v.chrom, (v.ref IN {SNV_BASES_SQL} AND v.alt IN {SNV_BASES_SQL}), "
            f"CASE {rejected}WHEN f.variant_id IS NULL THEN 1 "
            "WHEN typeof(f.ac)='integer' AND typeof(f.an)='integer' AND f.an>0 "
            "AND f.ac BETWEEN 0 AND f.an AND f.af BETWEEN 0 AND 1 "

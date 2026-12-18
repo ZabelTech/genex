@@ -13,6 +13,7 @@ import tempfile
 import unittest
 from contextlib import closing, contextmanager
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -304,15 +305,30 @@ class IngestReview(unittest.TestCase):
                 db.execute("CREATE TABLE articles(pmid, evidence_tier, retracted)")
                 db.executemany("INSERT INTO articles(pmid) VALUES (?)", [(i,) for i in range(count)])
 
-        original = tools._annotation
-
-        def publish_between_demographics_and_annotations(notes):
-            webapp._publish_result(webapp._job_dir("second"))
-            return original(notes)
-
         async def run():
-            with patch.object(tools, "_annotation", publish_between_demographics_and_annotations):
-                first = await tools.genome_summary()
+            loop = asyncio.get_running_loop()
+            metadata_read = loop.create_future()
+            resume = Event()
+            read_meta = tools.meta_values
+
+            def after_first_read(gn):
+                meta = read_meta(gn)
+                loop.call_soon_threadsafe(metadata_read.set_result, meta.get("subject_name"))
+                if not resume.wait(15):
+                    raise TimeoutError("release summary after metadata read")
+                return meta
+
+            with patch.object(tools, "meta_values", after_first_read):
+                summary = asyncio.create_task(tools.genome_summary())
+                try:
+                    subject = await asyncio.wait_for(asyncio.shield(metadata_read), timeout=10)
+                    self.assertEqual(subject, "first")
+                    pending = webapp._job_dir("second")
+                    webapp._publish_result(pending)
+                    self.assertEqual(config.genome_db_path(), str(webapp._result_db(pending)))
+                finally:
+                    resume.set()
+                    first = await summary
             second = await tools.genome_summary()
             self.assertEqual((first.subject.name, first.annotation.literature_articles), ("first", 3))
             self.assertEqual((second.subject.name, second.annotation.literature_articles), ("second", 7))

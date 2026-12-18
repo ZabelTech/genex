@@ -31,7 +31,7 @@ except ImportError:
     from tests import test_discover as td
 
 import build_lineage_data as B
-from mcp_server import config, finer_ancestry, lineage as L, tools
+from mcp_server import config, finer_ancestry, lineage as L, tools, variant_stats
 from mcp_server.schemas import ErrorOut
 from mcp_server.server import mcp
 from mcp_server.tools import discover, genome_summary, infer_ancestry
@@ -1657,7 +1657,7 @@ class PaternalTests(_Base):
                    for i in range(40)])
 
     def test_sex_check_answers_without_the_full_table_aggregate(self):
-        """Why: D28 - `tools._variant_stats` is one grouped scan over every row of the
+        """Why: D28 - `variant_stats.variant_stats` is one grouped scan over every row of the
         genome, and on the real 85-million-row genome it cost 14.6 s of a 17.4 s
         `lineage()` call, to answer two questions about chrX and chrY whose own marker work
         costs 0.1 s. With no precomputed statistics the section answers them from bounded
@@ -1665,16 +1665,17 @@ class PaternalTests(_Base):
         path = self.genome(self.MALE + _filler() + self.SEX_ROWS)
         with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as gn:
             gn.row_factory = sqlite3.Row
-            _, sx_full, _ = L._fold_stats(tools._variant_stats(gn))
+            _, sx_full, _ = variant_stats.fold_stats(
+                variant_stats.variant_stats(gn), no_rsid_note=tools._NO_RSID_NOTE)
             sx_cheap, sampled = L._sex_inputs_bounded(gn)
             self.assertFalse(sampled)          # this fixture fits in the sample: exact
             for k, v in sx_full.items():          # every input the sex check reads
                 self.assertEqual(sx_cheap[k], v, k)
             self.assertEqual(L._sex_check(sx_cheap, None), L._sex_check(sx_full, None))
         # and the aggregate is not reachable from this module at all
-        self.assertFalse(hasattr(L, "_variant_stats"),
+        self.assertFalse(hasattr(L, "variant_stats"),
                          "lineage must not hold a reference to the full-table aggregate")
-        with mock.patch.object(tools, "_variant_stats",
+        with mock.patch.object(variant_stats, "variant_stats",
                                side_effect=AssertionError("full-table aggregate called")):
             p = self.paternal(self.MALE + _filler() + self.SEX_ROWS)
         self.assertEqual(p.y_check.y_calls, 1006)      # 6 markers + 1,000 filler rows
@@ -1684,13 +1685,12 @@ class PaternalTests(_Base):
         """Why: D28 - the cheap path is for genomes with nothing precomputed; where
         `genome_summary` has already stored the statistics they are exact and paid for, so
         they are used and the sampled path is not."""
-        from mcp_server import tools
         self.genome(self.MALE + _filler() + self.SEX_ROWS)
         path = os.environ["GENOME_DB"]
         with sqlite3.connect(path) as w:
             w.row_factory = sqlite3.Row
-            stats = tools._variant_stats(w)
-            stats["stats_version"] = tools.STATS_VERSION
+            stats = variant_stats.variant_stats(w)
+            stats["stats_version"] = variant_stats.STATS_VERSION
             stats["row_count"] = w.execute("SELECT count(*) FROM variants").fetchone()[0]
             w.execute("INSERT OR REPLACE INTO meta VALUES ('genome_summary_stats', ?)",
                       (json.dumps(stats),))
@@ -1732,7 +1732,7 @@ class PaternalTests(_Base):
         `build_genome_summary.py` does."""
         with sqlite3.connect(path) as w:
             w.row_factory = sqlite3.Row
-            stats = tools._variant_stats(w)
+            stats = variant_stats.variant_stats(w)
             stats["row_count"] = w.execute(
                 "SELECT count(*) FROM variants").fetchone()[0] + bump_rows
             w.execute("INSERT OR REPLACE INTO meta VALUES ('genome_summary_stats', ?)",
@@ -1753,27 +1753,27 @@ class PaternalTests(_Base):
             gn.row_factory = sqlite3.Row
             seen = []
             gn.set_trace_callback(seen.append)
-            self.assertIsNotNone(tools._stored_stats(gn, raw))        # fresh: accepted
+            self.assertIsNotNone(variant_stats.stored_stats(gn, raw))        # fresh: accepted
             self.assertFalse([s for s in seen if "count(*) from variants" in
                               " ".join(s.split()).lower()], seen)
             # a wrong row count is still stale, in both directions
-            self.assertIsNone(tools._stored_stats(gn, json.dumps(
+            self.assertIsNone(variant_stats.stored_stats(gn, json.dumps(
                 dict(stats, row_count=stats["row_count"] + 1))))
-            self.assertIsNone(tools._stored_stats(gn, json.dumps(
+            self.assertIsNone(variant_stats.stored_stats(gn, json.dumps(
                 dict(stats, row_count=stats["row_count"] - 1))))
-            self.assertIsNone(tools._stored_stats(gn, json.dumps(
+            self.assertIsNone(variant_stats.stored_stats(gn, json.dumps(
                 dict(stats, row_count=None))))
-            self.assertIsNone(tools._stored_stats(gn, json.dumps(
-                dict(stats, stats_version=tools.STATS_VERSION + 1))))
+            self.assertIsNone(variant_stats.stored_stats(gn, json.dumps(
+                dict(stats, stats_version=variant_stats.STATS_VERSION + 1))))
         # a row appended after the statistics were stored: detected
         with sqlite3.connect(path) as w:
             w.execute("INSERT INTO variants(chrom,pos,ref,alt,gt) VALUES ('1',99,'A','G','0/1')")
             w.execute("UPDATE meta SET value=? WHERE key='total_variants'", (stats["row_count"]+1,))
         with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as gn:
             gn.row_factory = sqlite3.Row
-            self.assertIsNone(tools._stored_stats(gn, raw))
+            self.assertIsNone(variant_stats.stored_stats(gn, raw))
             # and the statistics for the new state are accepted again
-            self.assertIsNotNone(tools._stored_stats(gn, json.dumps(
+            self.assertIsNotNone(variant_stats.stored_stats(gn, json.dumps(
                 dict(stats, row_count=stats["row_count"] + 1))))
 
     def test_the_recorded_upload_count_is_the_free_witness(self):
@@ -1791,7 +1791,7 @@ class PaternalTests(_Base):
             gn.row_factory = sqlite3.Row
             seen = []
             gn.set_trace_callback(seen.append)
-            self.assertFalse(tools._row_count_matches(gn, stats["row_count"]))
+            self.assertFalse(variant_stats.row_count_matches(gn, stats["row_count"]))
             self.assertFalse([s for s in seen if "from variants" in s.lower()], seen)
         with closing(sqlite3.connect(path)) as w:            # agreeing again: accepted
             w.execute("INSERT OR REPLACE INTO meta VALUES ('total_variants', ?)",
@@ -1799,7 +1799,7 @@ class PaternalTests(_Base):
             w.commit()
         with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as gn:
             gn.row_factory = sqlite3.Row
-            self.assertTrue(tools._row_count_matches(gn, stats["row_count"]))
+            self.assertTrue(variant_stats.row_count_matches(gn, stats["row_count"]))
 
     def test_statistics_for_a_table_with_gaps_in_its_ids_are_still_checked(self):
         """Why: D30 - `max(rowid)` decides the dense table every upload produces, but it is
@@ -1815,10 +1815,10 @@ class PaternalTests(_Base):
         self.assertNotEqual(n, m)                       # gaps: the cheap fact cannot decide
         with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as gn:
             gn.row_factory = sqlite3.Row
-            self.assertTrue(tools._row_count_matches(gn, n))
-            self.assertFalse(tools._row_count_matches(gn, n + 1))
-            self.assertFalse(tools._row_count_matches(gn, n - 1))
-            self.assertFalse(tools._row_count_matches(gn, 0))
+            self.assertTrue(variant_stats.row_count_matches(gn, n))
+            self.assertFalse(variant_stats.row_count_matches(gn, n + 1))
+            self.assertFalse(variant_stats.row_count_matches(gn, n - 1))
+            self.assertFalse(variant_stats.row_count_matches(gn, 0))
 
     def test_the_one_stale_state_the_bounded_check_cannot_see(self):
         """Why: D30 asks for the contract kept, and this is the single place it is narrowed,
@@ -1837,13 +1837,13 @@ class PaternalTests(_Base):
             w.commit()
         with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as gn:
             gn.row_factory = sqlite3.Row
-            self.assertTrue(tools._row_count_matches(gn, before))   # the accepted narrowing
+            self.assertTrue(variant_stats.row_count_matches(gn, before))   # the accepted narrowing
         with closing(sqlite3.connect(path)) as w:
             w.execute("DELETE FROM variants WHERE rowid = (SELECT max(rowid) FROM variants)")
             w.commit()
         with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as gn:
             gn.row_factory = sqlite3.Row
-            self.assertFalse(tools._row_count_matches(gn, before))  # still detected
+            self.assertFalse(variant_stats.row_count_matches(gn, before))  # still detected
 
     def test_sex_check_genotype_reads_are_bounded_per_contig(self):
         """Why: D28 - "bounded" has to mean bounded: the genotype column is not in any index,
@@ -2712,7 +2712,7 @@ class ToolTests(_Base):
                 self.assertIn(" limit ", one, f"unbounded SUM over variants: {one[:160]}")
 
     def test_no_statement_in_a_call_aggregates_the_whole_variants_table(self):
-        """Why: D28 - a single full-table aggregate (`_variant_stats`, for the chrX/chrY
+        """Why: D28 - a single full-table aggregate (`variant_stats`, for the chrX/chrY
         signal) was 14.6 s of a 17.4 s call on the real genome, and nothing in the result
         said so: the cost is invisible until someone profiles it. This traces every SQL
         statement a whole call issues and fails if any of them scans the table to the end,

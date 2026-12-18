@@ -21,19 +21,21 @@ from dataclasses import dataclass, field
 from decimal import ROUND_HALF_UP, Decimal
 
 from . import config, frequencies, prs_store, scoring, usage
+from .variant_stats import (fold_stats, int_or_none, meta_values, stored_stats, upload_count,
+                            variant_stats)
 from .sqlite_checks import has_columns, has_table
 from .app import mcp
 from .coverage import chrom_aliases, chrom_key, coverage_source
 from .errors import GenoscopeError, NotFound
 from .genotypes import COMPLEMENT, gt_alleles
 from .schemas import (AncestryOut, AncestrySummary, AnnotationSummary, Article, BaseRate,
-                      CallQuality, CallQualityStats, Capped, CoverageSummary, DiscoverOut,
+                      CallQuality, Capped, CoverageSummary, DiscoverOut,
                       ErrorOut, Evidence, Finding, FindingsOut, FrequencyBands,
                       FrequencyOut, FrequencyPopulation, FrequencySummary,
                       GenomeSummaryOut, GwasStatement, Insight, LiteratureOut,
                       PrsHeadline, PrsOut,
                       PrsValidation, Rarity, RiskFactor, SexCheck, SnpediaCounts,
-                      SummarySubject, VariantCounts, VariantOut, VariantsOut)
+                      SummarySubject, VariantOut, VariantsOut)
 
 _log = logging.getLogger("genoscope.tools")
 
@@ -2401,8 +2403,6 @@ def _wikitext_to_text(wikitext) -> str | None:
     return text or None
 
 
-# ── variant statistics (spec 1.3, 1.4) ───────────────────────────────────────
-STATS_VERSION = 3       # v2 counted missing population frequencies as very rare
 # Sex-check bands (D8). With two X chromosomes the het share among non-reference calls
 # on non-PAR X is expected near the autosomal share (ratio near 1); with one X every het
 # call is a diploid-calling artefact (paralogous / X-transposed regions), measured 0.28 on
@@ -2412,100 +2412,9 @@ STATS_VERSION = 3       # v2 counted missing population frequencies as very rare
 X_RATIO_MALE_MAX = 0.4
 X_RATIO_FEMALE_MIN = 0.7
 Y_CALLS_MALE_MIN = 1000
-_PAR_GRCH37 = {"X": ((60001, 2699520), (154931044, 155260560)),
-               "Y": ((10001, 2649520), (59034050, 59363566))}
 _NO_RSID_NOTE = ("variants not matched to a dbSNP record by the annotation step; this "
                  "includes genuinely uncatalogued variants and annotation misses, so it "
                  "is not a count of novel or private mutations.")
-_BASES = "('A','C','G','T','a','c','g','t')"
-_HET = "('0/1','1/0','0|1','1|0')"
-_HAP = ("gt IS NOT NULL AND gt NOT IN ('','.') "
-        "AND instr(gt,'/')=0 AND instr(gt,'|')=0")
-
-
-def _variant_stats(gn) -> dict:
-    """Every variant statistic from one grouped scan (plus four indexed PAR range
-    queries); the single implementation shared by build_genome_summary.py and the live
-    fallback. JSON-safe dict (the stored form, spec 1.3)."""
-    snv = f"ref IN {_BASES} AND alt IN {_BASES}"
-    sql = ("SELECT chrom, COUNT(*) n, "
-           f"SUM({snv}) snv, "
-           f"SUM(upper(ref||alt) IN ('AG','GA','CT','TC') AND {snv}) ti, "
-           f"SUM(gt IN {_HET}) het, SUM(gt IN ('1/1','1|1')) homalt, "
-           f"SUM(gt IN ('0/0','0|0')) homref, SUM({_HAP}) hap, "
-           "SUM(rsid IS NULL OR rsid IN ('','.')) norsid"
-           ", SUM(dp) dp_sum, COUNT(dp) dp_n, SUM(gq) gq_sum, COUNT(gq) gq_n"
-           " FROM variants GROUP BY chrom")
-    chroms = []
-    for r in gn.execute(sql):
-        d = {k: (r[k] or 0) for k in r.keys() if k != "chrom"}
-        d["chrom"] = r["chrom"]
-        d["par"] = None
-        key = chrom_key(r["chrom"]).upper()
-        if key in _PAR_GRCH37:
-            par = {"n": 0, "het": 0, "homalt": 0, "hap": 0}
-            for lo, hi in _PAR_GRCH37[key]:
-                q = gn.execute(
-                    f"SELECT COUNT(*), SUM(gt IN {_HET}), SUM(gt IN ('1/1','1|1')), "
-                    f"SUM({_HAP}) FROM variants WHERE chrom=? AND pos BETWEEN ? AND ?",
-                    (r["chrom"], lo, hi)).fetchone()
-                for k, v in zip(("n", "het", "homalt", "hap"), q):
-                    par[k] += v or 0
-            d["par"] = par
-        chroms.append(d)
-    freq, freq_built_at = None, None
-    try:                      # a missing or damaged variant_freq must not fail the stats
-        fstate = frequencies.freq_state(gn)
-        if fstate is not None:
-            freq, freq_built_at = frequencies.band_counts(gn, fstate), fstate.built_at
-    except sqlite3.Error:
-        freq, freq_built_at = None, None
-    return {"stats_version": STATS_VERSION, "row_count": sum(c["n"] for c in chroms),
-            "chroms": chroms,
-            "frequency": freq, "freq_built_at": freq_built_at}
-
-
-def _fold_stats(stats):
-    """Pure fold of the stats dict into (VariantCounts, sex-check inputs,
-    CallQualityStats); shared by the stored and live paths."""
-    t = {k: 0 for k in ("n", "snv", "ti", "het", "homalt", "homref", "hap", "norsid",
-                        "dp_sum", "dp_n", "gq_sum", "gq_n")}
-    cls = {"A": 0, "X": 0, "Y": 0, "M": 0, "O": 0}
-    sx = {"x_rows": 0, "x_n": 0, "x_het": 0, "x_homalt": 0, "x_hap": 0,
-          "y_calls": 0, "a_het": 0, "a_homalt": 0}
-    autosomes = {str(i) for i in range(1, 23)}
-    for c in stats["chroms"]:
-        for k in t:
-            t[k] += c.get(k, 0)
-        key = chrom_key(c["chrom"]).upper()
-        par = c.get("par") or {"n": 0, "het": 0, "homalt": 0, "hap": 0}
-        if key in autosomes:
-            cls["A"] += c["n"]; sx["a_het"] += c["het"]; sx["a_homalt"] += c["homalt"]
-        elif key == "X":
-            cls["X"] += c["n"]; sx["x_rows"] += c["n"]
-            sx["x_n"] += c["n"] - par["n"]; sx["x_het"] += c["het"] - par["het"]
-            sx["x_homalt"] += c["homalt"] - par["homalt"]
-            sx["x_hap"] += c["hap"] - par["hap"]
-        elif key == "Y":
-            cls["Y"] += c["n"]; sx["y_calls"] += c["n"] - par["n"]
-        elif key in ("M", "MT"):
-            cls["M"] += c["n"]
-        else:
-            cls["O"] += c["n"]
-    tv = t["snv"] - t["ti"]
-    counts = VariantCounts(
-        total=t["n"], snv=t["snv"], indel_other=t["n"] - t["snv"],
-        heterozygous=t["het"], homozygous_alt=t["homalt"], hom_ref_rows=t["homref"],
-        other_gt=t["n"] - t["het"] - t["homalt"] - t["homref"], haploid=t["hap"],
-        transitions=t["ti"], transversions=tv,
-        ti_tv=round(t["ti"] / tv, 3) if tv else None,
-        autosomes=cls["A"], chr_x=cls["X"], chr_y=cls["Y"], chr_m=cls["M"],
-        other_contigs=cls["O"], no_rsid=t["norsid"], no_rsid_note=_NO_RSID_NOTE)
-    quality = CallQualityStats(
-        mean_dp=round(t["dp_sum"] / t["dp_n"], 1) if t["dp_n"] else None,
-        mean_gq=round(t["gq_sum"] / t["gq_n"], 1) if t["gq_n"] else None,
-        rows_with_dp=t["dp_n"], rows_with_gq=t["gq_n"])
-    return counts, sx, quality
 
 
 def _sex_kind(recorded):
@@ -2576,83 +2485,6 @@ def _sex_check(sx, recorded) -> SexCheck:
 _LIVE_NOTE = ("variant statistics were computed live because they are not precomputed "
               "for this genome (or are out of date); run `python "
               "build_genome_summary.py --genome <path>` to precompute them")
-
-
-def _meta_values(gn) -> dict:
-    """The upload metadata used by the summary."""
-    keys = ("subject_name", "subject_sex", "subject_age", "genome_summary_stats",
-            "total_variants", "variants_with_rsid")
-    return {r["key"]: r["value"] for r in gn.execute(
-        f"SELECT key,value FROM meta WHERE key IN ({','.join('?' * len(keys))})", keys)}
-
-
-def _upload_count(gn) -> int | None:
-    """Only the decimal count written by the uploader supports cache or WGS decisions."""
-    row = gn.execute("SELECT value FROM meta WHERE key='total_variants'").fetchone()
-    if row is None or not re.fullmatch(r"[0-9]+", str(row[0])):
-        return None
-    return _int_or_none(row[0])
-
-
-def _row_count_matches(gn, stored) -> bool:
-    """Does `variants` still hold the `stored` rows the statistics were computed from?
-    (D30) `count(*) FROM variants` answers it by scanning an index over every row - 2.02 s
-    cold at 10 million rows against 0.011 s for the `max(rowid)` seek below, and seconds
-    more at 85 million - and this is the path taken *because*
-    the statistics are precomputed, so the cost would be paid exactly where it was meant to
-    be saved. Three bounded facts decide it instead:
-
-    - `meta.total_variants`, the row count the uploader wrote with the rows themselves:
-      free, and it catches a reload that rewrote the table;
-    - `max(rowid)`, one b-tree seek: rows are inserted in one sequential pass and nothing
-      in this codebase deletes a variant row, so `max(rowid) == count` on every genome it
-      writes. Below `stored` it proves rows are missing whatever the ids look like;
-    - for anything else (ids with gaps, or rows added), a count bounded at `stored + 1`,
-      which decides exactly as the full count did at a cost bounded by the stats' own claim.
-
-    The contract is kept for every change these statistics can see: a different row count,
-    a reloaded genome, a truncated table. The one case the full count caught and this does
-    not is a hand-made deletion that leaves the greatest rowid in place (ids with gaps are
-    otherwise counted); an in-place UPDATE of a row was invisible to the full count too."""
-    if type(stored) is not int or stored < 0 or _upload_count(gn) != stored:
-        return False
-    m = gn.execute("SELECT max(rowid) FROM variants").fetchone()[0]
-    if m == stored:                 # the dense table every upload produces
-        return True
-    if m is None:                   # no rows at all
-        return stored == 0
-    if m < stored:                  # fewer rows than the statistics claim
-        return False
-    return gn.execute("SELECT count(*) FROM (SELECT 1 FROM variants LIMIT ?)",
-                      (stored + 1,)).fetchone()[0] == stored
-
-
-def _stored_stats(gn, raw):
-    """The stored stats dict when it parses, carries this STATS_VERSION and still describes
-    a table of the same size (`_row_count_matches`, bounded - D30); else None."""
-    if not raw:
-        return None
-    try:
-        st = json.loads(raw)
-    except (TypeError, ValueError):
-        return None
-    if not isinstance(st, dict) or st.get("stats_version") != STATS_VERSION:
-        return None
-    if not _row_count_matches(gn, st.get("row_count")):
-        return None
-    # Frequencies built (or rebuilt) after the stats were stored invalidate the cache.
-    r = gn.execute("SELECT value FROM meta WHERE key='variant_freq_built_at'").fetchone()
-    current = r[0] if r else None
-    if st.get("freq_built_at") != current:
-        return None
-    return st if isinstance(st.get("chroms"), list) else None
-
-
-def _int_or_none(v):
-    try:
-        return int(str(v).strip())
-    except (TypeError, ValueError):
-        return None
 
 
 def _coverage(gn) -> CoverageSummary:
@@ -2790,18 +2622,18 @@ def _any_highlights_source(annotation) -> bool:
 def _genome_summary() -> GenomeSummaryOut:
     notes: list[str] = []
     with closing(config.connect_ro("genome")) as gn:       # NotFound -> standard ErrorOut
-        meta = _meta_values(gn)
-        stats = _stored_stats(gn, meta.get("genome_summary_stats"))
+        meta = meta_values(gn)
+        stats = stored_stats(gn, meta.get("genome_summary_stats"))
         if stats is None:
-            stats = _variant_stats(gn)
+            stats = variant_stats(gn)
             notes.append(_LIVE_NOTE)
         coverage = _coverage(gn)
         try:
             fstate = frequencies.freq_state(gn)
         except sqlite3.Error:
             fstate = None
-    counts, sx, quality = _fold_stats(stats)
-    mt, mr = _int_or_none(meta.get("total_variants")), _int_or_none(
+    counts, sx, quality = fold_stats(stats, no_rsid_note=_NO_RSID_NOTE)
+    mt, mr = int_or_none(meta.get("total_variants")), int_or_none(
         meta.get("variants_with_rsid"))
     if mt is not None and mr is not None and (
             mt != counts.total or mt - mr != counts.no_rsid):
@@ -4520,7 +4352,7 @@ def _read_panel() -> _Panel:
 
 def _looks_like_wgs(conn) -> bool:
     """Require the uploader's row count and at least one row on every autosome."""
-    total = _upload_count(conn)
+    total = upload_count(conn)
     if total is None or total < _WGS_MIN_VARIANTS:
         return False
     return all(conn.execute("SELECT 1 FROM variants WHERE chrom IN (?, ?) LIMIT 1",

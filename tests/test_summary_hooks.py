@@ -32,13 +32,14 @@ except ImportError:  # pragma: no cover — `python -m unittest tests.test_summa
 import build_genome_summary
 from mcp_server import config, prs_store, tools
 from mcp_server.app import mcp
-from mcp_server.schemas import (AncestrySummary, ErrorOut, Finding, GenomeSummaryOut)
-from mcp_server.tools import (_TIER_LABEL, STATS_VERSION, X_RATIO_FEMALE_MIN,
-                              X_RATIO_MALE_MAX, Y_CALLS_MALE_MIN, _fold_stats,
+from mcp_server.schemas import AncestrySummary, ErrorOut, Finding, GenomeSummaryOut, VariantCounts
+from mcp_server.tools import (_TIER_LABEL, _NO_RSID_NOTE, X_RATIO_FEMALE_MIN,
+                              X_RATIO_MALE_MAX, Y_CALLS_MALE_MIN,
                               _genome_summary, _rarity_phrase, _sex_check,
-                              _variant_stats, _wikitext_to_text, discover,
+                              _wikitext_to_text, discover,
                               genome_summary, infer_ancestry, polygenic_scores,
                               query_findings, query_variant, search_literature)
+from mcp_server.variant_stats import STATS_VERSION, fold_stats, variant_stats
 from mcp_server.vocabulary import list_vocabulary
 from tests import stamp_coverage
 
@@ -175,8 +176,8 @@ class VariantStatsTests(unittest.TestCase):
         make_genome(cls.path, cls.rows)
         with closing(sqlite3.connect(cls.path)) as c:
             c.row_factory = sqlite3.Row
-            cls.stats = _variant_stats(c)
-        cls.counts, cls.sx, cls.quality = _fold_stats(cls.stats)
+            cls.stats = variant_stats(c)
+        cls.counts, cls.sx, cls.quality = fold_stats(cls.stats, no_rsid_note=_NO_RSID_NOTE)
         cls.o = _oracle(cls.rows)
 
     @classmethod
@@ -224,7 +225,7 @@ class VariantStatsTests(unittest.TestCase):
         make_genome(p, rows)
         with closing(sqlite3.connect(p)) as c:
             c.row_factory = sqlite3.Row
-            cnt, *_ = _fold_stats(_variant_stats(c))
+            cnt, *_ = fold_stats(variant_stats(c), no_rsid_note=_NO_RSID_NOTE)
         self.assertEqual((cnt.snv, cnt.indel_other, cnt.transitions, cnt.transversions),
                          (1, 3, 0, 1))
 
@@ -235,7 +236,7 @@ class VariantStatsTests(unittest.TestCase):
         make_genome(p, rows)
         with closing(sqlite3.connect(p)) as c:
             c.row_factory = sqlite3.Row
-            cnt, _sx, q = _fold_stats(_variant_stats(c))
+            cnt, _sx, q = fold_stats(variant_stats(c), no_rsid_note=_NO_RSID_NOTE)
         self.assertEqual(cnt.ti_tv, 2.0)
         self.assertEqual((q.mean_dp, q.mean_gq), (11.0, 20.3))   # 20.333.. -> 1 decimal
         self.assertEqual((q.rows_with_dp, q.rows_with_gq), (3, 3))
@@ -246,7 +247,7 @@ class VariantStatsTests(unittest.TestCase):
         make_genome(p, [("1", 1, "rs1", "A", "G", "0/1", 1, 1)])
         with closing(sqlite3.connect(p)) as c:
             c.row_factory = sqlite3.Row
-            cnt, *_ = _fold_stats(_variant_stats(c))
+            cnt, *_ = fold_stats(variant_stats(c), no_rsid_note=_NO_RSID_NOTE)
         self.assertIsNone(cnt.ti_tv)
 
     def test_missing_dp_gq_values_give_null_means(self):
@@ -254,7 +255,7 @@ class VariantStatsTests(unittest.TestCase):
         make_genome(p, [("1", 1, "rs1", "A", "G", "0/1", None, None)])
         with closing(sqlite3.connect(p)) as c:
             c.row_factory = sqlite3.Row
-            _c, _sx, q = _fold_stats(_variant_stats(c))
+            _c, _sx, q = fold_stats(variant_stats(c), no_rsid_note=_NO_RSID_NOTE)
         self.assertEqual((q.mean_dp, q.mean_gq, q.rows_with_dp, q.rows_with_gq),
                          (None, None, 0, 0))
 
@@ -262,7 +263,7 @@ class VariantStatsTests(unittest.TestCase):
         back = json.loads(json.dumps(self.stats))
         self.assertEqual(back["stats_version"], STATS_VERSION)
         self.assertEqual(back["row_count"], len(self.rows))
-        self.assertEqual(_fold_stats(back)[0], self.counts)
+        self.assertEqual(fold_stats(back, no_rsid_note=_NO_RSID_NOTE)[0], self.counts)
         self.assertTrue(all(c["par"] is None or set(c["par"]) == {"n", "het", "homalt", "hap"}
                             for c in back["chroms"]))
 
@@ -284,7 +285,7 @@ class VariantStatsTests(unittest.TestCase):
             if s != out.variants.no_rsid_note:
                 self.assertNotIn("novel", low)
                 self.assertNotIn("private mutation", low)
-        for f in (tools.VariantCounts, GenomeSummaryOut):
+        for f in (VariantCounts, GenomeSummaryOut):
             self.assertNotIn("carries", json.dumps(f.model_json_schema()).lower()
                              .replace("carried", ""))
 
@@ -388,7 +389,7 @@ class SexCheckTests(unittest.TestCase):
 
 
 class SexScenarioTests(unittest.TestCase):
-    """End-to-end: fixture genome -> _variant_stats -> _fold_stats -> _sex_check (V3)."""
+    """End-to-end: fixture genome -> variant_stats -> fold_stats -> _sex_check (V3)."""
 
     @classmethod
     def setUpClass(cls):
@@ -409,7 +410,7 @@ class SexScenarioTests(unittest.TestCase):
         make_genome(p, rows)
         with closing(sqlite3.connect(p)) as c:
             c.row_factory = sqlite3.Row
-            _c, sx, _q = _fold_stats(_variant_stats(c))
+            _c, sx, _q = fold_stats(variant_stats(c), no_rsid_note=_NO_RSID_NOTE)
         return _sex_check(sx, recorded)
 
     def test_a_diploid_only_male_like(self):
@@ -434,7 +435,7 @@ class SexScenarioTests(unittest.TestCase):
         make_genome(p, rows)
         with closing(sqlite3.connect(p)) as c:
             c.row_factory = sqlite3.Row
-            _c, sx, _q = _fold_stats(_variant_stats(c))
+            _c, sx, _q = fold_stats(variant_stats(c), no_rsid_note=_NO_RSID_NOTE)
         out = _sex_check(sx, "female")
         self.assertEqual((out.inferred, out.x_het_ratio), ("undetermined", None))
         self.assertEqual(out.note, "recorded sex is female; the chrX/chrY signal is "

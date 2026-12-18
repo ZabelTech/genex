@@ -34,12 +34,10 @@ from .finer_ancestry import FinerAccuracy, FinerProvenance
 from .schemas import Capped, ErrorOut
 from .genotypes import gt_alleles
 from .sqlite_checks import has_table
-from .tools import (Y_CALLS_MALE_MIN, _determine_genotype, _fold_stats,
-                    _FunCtx, _has_pop_freq, _hint,
-                    _HAP, _HET, _infer_ancestry, _load_panel, _looks_like_wgs,
-                    _low_confidence, _meta_values, _PAR_GRCH37, _PLACEHOLDER_ALTS,
-                    _sex_check, _stored_stats,
-                    tool_guard)
+from .tools import (Y_CALLS_MALE_MIN, _determine_genotype, _FunCtx, _has_pop_freq, _hint,
+                    _infer_ancestry, _load_panel, _looks_like_wgs, _low_confidence,
+                    _NO_RSID_NOTE, _PLACEHOLDER_ALTS, _sex_check, tool_guard)
+from .variant_stats import HAP, HET, PAR_GRCH37, fold_stats, meta_values, stored_stats
 
 _log = logging.getLogger("genoscope.lineage")
 
@@ -933,9 +931,9 @@ _FORBIDDEN_SAFE_NOT_WGS = ("This does not look like whole-genome data, so a miss
 
 
 def _nonpar_sql(key):
-    """SQL excluding the GRCh37 pseudo-autosomal blocks of chrX or chrY, as `_variant_stats`
+    """SQL excluding the GRCh37 pseudo-autosomal blocks of chrX or chrY, as `variant_stats`
     excludes them by subtracting its own PAR counts."""
-    return "".join(f" AND NOT (pos BETWEEN {lo} AND {hi})" for lo, hi in _PAR_GRCH37[key])
+    return "".join(f" AND NOT (pos BETWEEN {lo} AND {hi})" for lo, hi in PAR_GRCH37[key])
 
 
 def _contig_rows(gn, chroms, key=None):
@@ -950,8 +948,8 @@ def _gt_counts(gn, chroms, key=None, limit=SEX_SAMPLE_ROWS):
     and every test fixture; above that it is a sample, which is all the sex check needs
     because it uses these counts as a *share* (D28). `rows read == limit` is how the caller
     knows the cap was reached, and so whether to call the result sampled (D29)."""
-    r = gn.execute(f"SELECT count(*), SUM(gt IN {_HET}), SUM(gt IN ('1/1','1|1')), "
-                   f"SUM({_HAP}) FROM "
+    r = gn.execute(f"SELECT count(*), SUM(gt IN {HET}), SUM(gt IN ('1/1','1|1')), "
+                   f"SUM({HAP}) FROM "
                    "(SELECT gt FROM variants WHERE chrom IN (?,?)"
                    + (_nonpar_sql(key) if key else "") + " LIMIT ?)",
                    (*chroms, limit)).fetchone()
@@ -959,7 +957,7 @@ def _gt_counts(gn, chroms, key=None, limit=SEX_SAMPLE_ROWS):
 
 
 def _sex_inputs_bounded(gn) -> tuple[dict, bool]:
-    """D28: the sex check's inputs without `_variant_stats`, whose one grouped scan over
+    """D28: the sex check's inputs without `variant_stats`, whose one grouped scan over
     every row cost 14.6 s of a 17.4 s `lineage()` call on a real 85-million-row genome -
     to decide whether a genome has a Y and how heterozygous its X is. Both chrY and chrX
     row counts are exact (an indexed count on two contigs); the genotype shares come from
@@ -982,10 +980,10 @@ def _sex_inputs_bounded(gn) -> tuple[dict, bool]:
 
 
 def _y_check(gn) -> YCheck:
-    meta = _meta_values(gn)
-    stats = _stored_stats(gn, meta.get("genome_summary_stats"))
+    meta = meta_values(gn)
+    stats = stored_stats(gn, meta.get("genome_summary_stats"))
     if stats is not None:                      # precomputed: exact, and already paid for
-        _, sx, _ = _fold_stats(stats)
+        _, sx, _ = fold_stats(stats, no_rsid_note=_NO_RSID_NOTE)
         sampled = False
     else:                                      # D28: never the full-table aggregate
         sx, sampled = _sex_inputs_bounded(gn)

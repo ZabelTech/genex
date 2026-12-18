@@ -35,7 +35,7 @@ except ImportError:  # pragma: no cover
 
 import build_allele_freq
 import build_genome_summary
-from mcp_server import config, frequencies, tools
+from mcp_server import config, frequencies, tools, variant_stats
 from mcp_server.errors import GenoscopeError
 from mcp_server.schemas import GenomeSummaryOut, VariantsOut
 
@@ -492,13 +492,13 @@ class BuildTests(Base):
             self.built()
         c = self.conn()
         old = meta(self.genome)["genome_summary_stats"]
-        self.assertIsNone(tools._stored_stats(c, old))
+        self.assertIsNone(variant_stats.stored_stats(c, old))
         self.assertEqual(frequencies.band_counts(c)["overall"]["snv"]["common"], 0)
 
     def test_replaced_genome_cannot_inherit_staged_frequencies_or_summary(self):
         """IDs are local to a single upload. A second genome can reuse all of them."""
         for module, target in ((build_allele_freq, "_stream_sites"),
-                               (build_genome_summary, "_variant_stats")):
+                               (build_genome_summary, "variant_stats")):
             g = self.genome + target
             make_genome(g, [("chr1", 100, "A", "G")])
             make_genome(g + ".new", [("chr3", 42, "T", "C")])
@@ -510,13 +510,14 @@ class BuildTests(Base):
                 os.replace(g + ".new", g)
                 return result
 
-            with self.subTest(target=target), mock.patch.object(module, target, replace):
+            with self.subTest(target=target), mock.patch.object(module, target, side_effect=replace) as patched:
                 if module is build_allele_freq:
                     rc = build(g, self.sites)[0]
                 else:
                     with redirect_stderr(io.StringIO()):
                         rc = module.main(["--genome", g])
                 self.assertEqual(rc, 1)
+                patched.assert_called_once()
                 self.assertEqual(meta(g), replacement_meta)
                 with closing(sqlite3.connect(g)) as c:
                     self.assertIsNone(frequencies.freq_state(c))
@@ -990,7 +991,7 @@ class GenomeSummaryTests(ToolBase):
         """Stats stored before the frequencies were built (or at the old version) must
         be recomputed live, and a rebuild of the frequencies alone invalidates them
         until build_genome_summary runs again."""
-        self.assertEqual(tools.STATS_VERSION, 3)
+        self.assertEqual(variant_stats.STATS_VERSION, 3)
         live = tools._LIVE_NOTE
         with redirect_stdout(io.StringIO()):
             build_genome_summary.main(["--genome", self.genome])   # stored, no frequencies
@@ -1022,7 +1023,7 @@ class GenomeSummaryTests(ToolBase):
             c.commit()
         with closing(sqlite3.connect(self.genome)) as c:
             c.row_factory = sqlite3.Row
-            self.assertIsNone(tools._stored_stats(c, c.execute(
+            self.assertIsNone(variant_stats.stored_stats(c, c.execute(
                 "SELECT value FROM meta WHERE key='genome_summary_stats'").fetchone()[0]))
 
 

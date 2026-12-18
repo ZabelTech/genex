@@ -41,9 +41,9 @@ from .call_quality import clear_winner, independent_references
 from .errors import GenoscopeError, NotFound
 from .schemas import CallQuality, Capped, ErrorOut
 from .sqlite_checks import has_columns
-from .tools import (_LIVE_NOTE, _PAR_GRCH37, _PLACEHOLDER_ALTS, _fold_stats,
-                    _looks_like_wgs, _low_confidence, _meta_values, _sex_check,
-                    _stored_stats, _variant_stats, tool_guard)
+from .tools import (_LIVE_NOTE, _NO_RSID_NOTE, _PLACEHOLDER_ALTS, _looks_like_wgs,
+                    _low_confidence, _sex_check, tool_guard)
+from .variant_stats import PAR_GRCH37, fold_stats, meta_values, stored_stats, variant_stats
 
 _log = logging.getLogger("genoscope.acmg")
 
@@ -410,7 +410,7 @@ def chrom_class(chrom, pos) -> str:
     if chrom == "chrM":
         return "Mt"
     if chrom == "chrX":
-        if any(lo <= pos <= hi for lo, hi in _PAR_GRCH37["X"]):
+        if any(lo <= pos <= hi for lo, hi in PAR_GRCH37["X"]):
             return "A"
         return "X"
     return "A"
@@ -791,12 +791,12 @@ def _open_catalog():
 
 def _sex_inferred(gn, notes):
     """`_sex_check(...).inferred` from stored stats, else the live scan (noted)."""
-    meta = _meta_values(gn)
-    stats = _stored_stats(gn, meta.get("genome_summary_stats"))
+    meta = meta_values(gn)
+    stats = stored_stats(gn, meta.get("genome_summary_stats"))
     if stats is None:
-        stats = _variant_stats(gn)
+        stats = variant_stats(gn)
         notes.append(_LIVE_NOTE)
-    _, sx, _ = _fold_stats(stats)
+    _, sx, _ = fold_stats(stats, no_rsid_note=_NO_RSID_NOTE)
     return _sex_check(sx, meta.get("subject_sex")).inferred
 
 

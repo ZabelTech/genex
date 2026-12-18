@@ -81,7 +81,7 @@ def paused_app():
             (DATA / (point + ".ready")).write_text(value)
             wait_until("release " + point, lambda: not lock.exists(), timeout=90)
 
-    publish, read_meta = webapp._publish_result, tools._meta_values
+    publish, read_meta = webapp._publish_result, tools.meta_values
 
     def before_publication(job_dir):
         pause("publish", job_dir.name)
@@ -93,7 +93,7 @@ def paused_app():
         return meta
 
     webapp._publish_result = before_publication
-    tools._meta_values = after_first_read
+    tools.meta_values = after_first_read
     return webapp.app
 
 

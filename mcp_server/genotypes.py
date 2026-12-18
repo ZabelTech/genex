@@ -2,6 +2,7 @@
 
 import re
 
+SNV_BASES_SQL = "('A','C','G','T','a','c','g','t')"
 COMPLEMENT = {"A": "T", "T": "A", "C": "G", "G": "C"}
 
 

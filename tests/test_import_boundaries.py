@@ -13,19 +13,14 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-BLOCKED = ("mcp", "mcp_server.app", "mcp_server.server", "mcp_server.tools", "webapp")
+BLOCKED = ("mcp", "fastapi", "mcp_server.app", "mcp_server.server", "mcp_server.tools", "webapp")
 OFFLINE = ("build_prs_distributions", "build_prs_precomputed", "mcp_server.prs_refresh",
            "build_genome_summary", "mcp_server.config", "mcp_server.coverage",
            "mcp_server.call_quality", "mcp_server.loci", "mcp_server.errors",
            "mcp_server.prs_lock", "mcp_server.sqlite_checks",
            "mcp_server.genotypes", "mcp_server.scoring", "mcp_server.prs_store",
-           "mcp_server.finer_ancestry")
-
-# Delete the final entry with A2 summary. This also enables
-# the runtime block for that consumer without changing its test ID.
-LEGACY_TOOLS = {
-    "build_genome_summary": ("_variant_stats",),
-}
+           "mcp_server.finer_ancestry", "mcp_server.frequencies", "mcp_server.schemas",
+           "mcp_server.variant_stats")
 
 
 def blocked(name):
@@ -66,10 +61,9 @@ def exercise_refresh(module):
 
 
 def probe(name):
-    if name not in LEGACY_TOOLS:
-        if loaded := [mod for mod in sys.modules if blocked(mod)]:
-            raise AssertionError(f"unexpected preloaded modules: {loaded}")
-        sys.meta_path.insert(0, RejectServer())
+    if loaded := [mod for mod in sys.modules if blocked(mod)]:
+        raise AssertionError(f"unexpected preloaded modules: {loaded}")
+    sys.meta_path.insert(0, RejectServer())
     module = importlib.import_module(name)
     if name == "mcp_server.prs_refresh":
         exercise_refresh(module)
@@ -94,8 +88,7 @@ def deferred():
             with self.subTest(module=name):
                 path = ROOT.joinpath(*name.split(".")).with_suffix(".py")
                 source_imports = imports(path.read_text(), name.rpartition(".")[0])
-                expected = ["mcp_server.tools." + fn for fn in LEGACY_TOOLS.get(name, ())]
-                self.assertCountEqual(filter(blocked, source_imports), expected)
+                self.assertEqual(list(filter(blocked, source_imports)), [])
 
     def test_fresh_process_imports_and_refresh(self):
         for name in OFFLINE:
