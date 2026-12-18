@@ -26,18 +26,20 @@ import tempfile
 import threading
 import time
 import uuid
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager, closing, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
-from typing import Annotated, Unpack
+from typing import IO, Annotated, Literal, Unpack
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.templating import Jinja2Templates
 from starlette.requests import Request
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 import ncbi_eutils as ncbi
 import sqlite_export
@@ -166,8 +168,8 @@ def _reference_bundle() -> _ReferenceBundle:
     if contigs.get("chr1") != _GRCH37_CHR1_LENGTH or _chr_style(contigs) != _UPLOAD_STYLE:
         raise ValueError(f"dbSNP {dbsnp.name} is not a GRCh37 chr-prefixed cache.")
     # Cache headers can retain scaffolds whose records were excluded during setup.
-    for name, length in contigs.items():
-        if length is not None and name in lengths and length != lengths[name]:
+    for name, size_in_cache in contigs.items():
+        if size_in_cache is not None and name in lengths and size_in_cache != lengths[name]:
             raise ValueError(f"dbSNP and FASTA lengths differ for {name}.")
     return _ReferenceBundle(fasta, dbsnp, lengths)
 
@@ -262,7 +264,9 @@ def _orig_stem(job_id: str) -> str:
     return re.sub(r"\.vcf(\.gz)?$", "", name, flags=re.IGNORECASE) or "result"
 
 
-def _publication(job_dir: Path, *, validate_schema=False):
+def _publication(
+    job_dir: Path, *, validate_schema: bool = False,
+) -> int | Literal["pending"] | None:
     try:
         return config.upload_publication(_result_db(job_dir), validate_schema=validate_schema)
     except (sqlite3.Error, OSError) as exc:
@@ -356,8 +360,10 @@ def _float_or_none(v: str) -> float | None:
     return None if v in (".", "") else float(v)
 
 
-def parse_to_sqlite(vcf: Path, db_path: Path, meta: dict,
-                    progress_cb=None) -> tuple[int, int]:
+def parse_to_sqlite(
+    vcf: Path, db_path: Path, meta: Mapping[str, str],
+    progress_cb: Callable[[int], None] | None = None,
+) -> tuple[int, int]:
     """Parse the annotated VCF into db_path. Returns (total, with_rsid).
 
     progress_cb, if given, is called with the running parsed-row count after
@@ -375,7 +381,7 @@ def parse_to_sqlite(vcf: Path, db_path: Path, meta: dict,
 
 
 @contextmanager
-def _query_lines(vcf: Path, fmt: str):
+def _query_lines(vcf: Path, fmt: str) -> Iterator[IO[str]]:
     # A stderr pipe could fill up while we stream stdout. Collect it separately
     # and read it only after waiting for the exit status.
     with tempfile.TemporaryFile() as errors:
@@ -408,8 +414,10 @@ def _require_declared_contigs(vcf: Path, contigs: dict[str, int | None]) -> None
                 raise ValueError(f"VCF contig {name} is not declared in the header.")
 
 
-def _write_variants(vcf: Path, db_path: Path, meta: dict, header: list[str],
-                    progress_cb) -> tuple[int, int]:
+def _write_variants(
+    vcf: Path, db_path: Path, meta: Mapping[str, str], header: list[str],
+    progress_cb: Callable[[int], None] | None,
+) -> tuple[int, int]:
     present = format_tags(header)
     have_dp = "DP" in present
     have_gq = "GQ" in present
@@ -427,7 +435,10 @@ def _write_variants(vcf: Path, db_path: Path, meta: dict, header: list[str],
 
         total = with_rsid = 0
         with _query_lines(vcf, fmt) as lines:
-            batch: list[tuple] = []
+            batch: list[tuple[
+                str, int, str | None, str, str, float | None, str,
+                str | None, int | None, int | None, str,
+            ]] = []
             for line in lines:
                 line = line.rstrip("\n")
                 if not line:
@@ -506,8 +517,10 @@ def _run_step(job_id: str, phase: Phase, log_path: Path, job_dir: Path,
             text=True, timeout=timeout).returncode
 
 
-def _safe_step(job_id: str, phase: Phase, log_path: Path, job_dir: Path,
-               log, script: str, *args: str) -> Outcome:
+def _safe_step(
+    job_id: str, phase: Phase, log_path: Path, job_dir: Path,
+    log: Callable[[str], None], script: str, *args: str,
+) -> Outcome:
     """Run a step and record its outcome. rc 0 -> done, 2 -> skipped (nothing to
     do), anything else (or an exception/timeout) -> failed. Never raises."""
     try:
@@ -603,8 +616,9 @@ def _verify_database(work: Path, phase: Phase, counts: artifacts.Counts, pmids: 
                 raise ValueError("Incomplete full text")
 
 
-def _run_literature(job_id: str, job_dir: Path, log_path: Path, log,
-                    with_rsid: int) -> str:
+def _run_literature(
+    job_id: str, job_dir: Path, log_path: Path, log: Callable[[str], None], with_rsid: int,
+) -> str:
     """Run rsID->PMID->metadata->full-text after annotation. Best-effort: each
     step records its own phase outcome and the job still finishes 'done'."""
     empty = artifacts.Counts(0, 0, 0, 0)
@@ -700,7 +714,8 @@ def _worker_failed(job_id: str, detail: str | None) -> None:
     with _jobs_lock:
         job = _jobs.get(job_id)
         if job is not None and job["state"] in ("queued", "running"):
-            job.update(ended_at=time.time(), message="Upload worker failed. Please retry.")
+            job["ended_at"] = time.time()
+            job["message"] = "Upload worker failed. Please retry."
             _jobs[job_id] = job_record("error", job)
             detail = detail or "returned without a terminal state"
     if detail is not None:
@@ -954,7 +969,7 @@ _mcp_app = genoscope_mcp.streamable_http_app()
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     prs_refresh.keep_awake_settings()
     UPLOADS.mkdir(exist_ok=True)
     sqlite_export.recover(UPLOADS)
@@ -994,10 +1009,10 @@ class _McpSlashNormalizer:
     across that redirect, so the connection silently fails. Rewrite an exact /mcp
     request to /mcp/ in process (no HTTP redirect) so both forms reach the handler."""
 
-    def __init__(self, app):
+    def __init__(self, app: ASGIApp) -> None:
         self.app = app
 
-    async def __call__(self, scope, receive, send):
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope.get("type") == "http" and scope.get("path") == "/mcp":
             scope = dict(scope)
             scope["path"] = "/mcp/"
@@ -1038,12 +1053,12 @@ def _public_base_url(request: Request) -> str:
 
 
 @app.get("/", response_class=HTMLResponse)
-def index(request: Request):
+def index(request: Request) -> HTMLResponse:
     return TEMPLATES.TemplateResponse("index.html", {"request": request})
 
 
 @app.get("/connect", response_class=HTMLResponse)
-def connect(request: Request):
+def connect(request: Request) -> HTMLResponse:
     """How to point an AI assistant at this genome: the MCP address and the steps.
 
     The upload UI links here once a job reaches `done`, so the moment the pipeline
@@ -1057,8 +1072,8 @@ def connect(request: Request):
         {"request": request, "mcp_url": f"{_public_base_url(request)}/mcp"})
 
 
-@app.get("/health")
-def health():
+@app.get("/health", response_model=None)
+def health() -> dict[str, bool | str]:
     # Report readiness for the build the prepared reference targets (GRCh37/chr).
     return {"ok": True, "commit": os.environ.get("GIT_COMMIT_SHA", "unknown"),
             "dbsnp_ready": dbsnp_ready()}
@@ -1121,18 +1136,20 @@ def _discard_upload(job_id: str, job_dir: Path, cancelled: threading.Event) -> N
         shutil.rmtree(job_dir, ignore_errors=True)
 
 
-@app.post("/upload", status_code=202)
-async def upload(file: UploadFile,
-                 coverage: UploadFile | None = File(None),
-                 name: str | None = Form(None),
-                 sex: str | None = Form(None),
-                 age: str | None = Form(None),
-                 remote_dbsnp: Annotated[bool, Form(
-                     description="Send rsIDs to NCBI dbSNP if no local index exists")] = False,
-                 remote_metadata: Annotated[bool, Form(
-                     description="Send PMIDs to NCBI PubMed")] = False,
-                 remote_fulltext: Annotated[bool, Form(
-                     description="Send PMIDs to NCBI as needed and PMCIDs to Amazon S3")] = False):
+@app.post("/upload", status_code=202, response_model=None)
+async def upload(
+    file: UploadFile,
+    coverage: UploadFile | None = File(None),
+    name: str | None = Form(None),
+    sex: str | None = Form(None),
+    age: str | None = Form(None),
+    remote_dbsnp: Annotated[bool, Form(
+        description="Send rsIDs to NCBI dbSNP if no local index exists")] = False,
+    remote_metadata: Annotated[bool, Form(
+        description="Send PMIDs to NCBI PubMed")] = False,
+    remote_fulltext: Annotated[bool, Form(
+        description="Send PMIDs to NCBI as needed and PMCIDs to Amazon S3")] = False,
+) -> dict[str, str]:
     if not file or not file.filename:
         raise HTTPException(400, "no file provided")
     # Validate the optional subject fields before creating any job state.
@@ -1199,7 +1216,7 @@ async def upload(file: UploadFile,
 
 
 @app.get("/status/{job_id}")
-def status(job_id: str):
+def status(job_id: str) -> JSONResponse:
     job_dir = _job_dir(job_id)
     j = _job_status(job_id)
 
@@ -1227,8 +1244,8 @@ def status(job_id: str):
     })
 
 
-@app.get("/current")
-def current():
+@app.get("/current", response_model=None)
+def current() -> dict[str, str | None]:
     """Show upload progress separately from the genome served by MCP."""
     selected = (publication.direct(path).verified() if (path := os.getenv("GENOME_DB"))
                 else publication.resolve(UPLOADS))
@@ -1253,8 +1270,8 @@ def current():
     return {"job_id": job, "active_job_id": active, "selection_state": selected.state}
 
 
-@app.post("/clean")
-def clean():
+@app.post("/clean", response_model=None)
+def clean() -> dict[str, bool | int]:
     """Durably clear the selection before removing any job, even on partial failure."""
     try:
         with publication.writer(UPLOADS):
@@ -1284,7 +1301,7 @@ def clean():
 
 
 @app.get("/download/{job_id}/{artifact}")
-def download(job_id: str, artifact: str):
+def download(job_id: str, artifact: str) -> Response:
     """Serve any registered artifact (sqlite, vcf, pmids, pubmed, fulltext).
     Gated on the job being done so a still-being-written file is never served."""
     if artifact not in _ARTIFACTS:

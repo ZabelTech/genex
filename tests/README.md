@@ -56,14 +56,15 @@ After setup, run the same offline command as the required push and pull request 
 python -m ruff check && python -m mypy
 ```
 
-The checked paths and lint rules live in `pyproject.toml`. Add each new shared
-module to both path lists as it lands. On the M1 baseline, Ruff reported no
-pilot diagnostics and mypy reported 16. To review legacy lint diagnostics
-separately, run `python -m ruff check --config 'include = ["*.py"]' .`.
-Ruff covers all seven feature modules. The existing findings and discovery
-implementations still have untyped functions. Review those diagnostics with
-`python -m mypy mcp_server/findings.py mcp_server/discovery.py` separately
-from the required typed paths.
+The explicit path lists in [pyproject.toml](../pyproject.toml) cover the
+shared decisions, discovery and findings request handling, their ranking
+and evidence modules, and the upload endpoints and job state. Add each new
+shared module to both lists as it lands. To check a proposed configuration
+change, run the commands above in disposable checkouts with one fault at a
+time. Renaming the imported `phase_view` in `webapp.py` to `phase_views`
+should flag the undefined use in Ruff and the missing import in mypy.
+Passing `len(kept)` as the second argument to `rank_genotypes` in
+`mcp_server/discovery.py` should report an incompatible argument in mypy.
 
 ## Focused checks
 
@@ -83,11 +84,19 @@ python -m unittest -v tests.test_decisions tests.test_review_clinical
 | Resolving contradictory observations | `mcp_server/genotypes.py`, `mcp_server/lineage.py`, `mcp_server/call_quality.py`, `mcp_server/clinical.py`, `mcp_server/pgx.py` | `tests.test_decisions` `tests.test_review_clinical` `tests.test_review_loci` `tests.test_lineage` | 188 |
 | Loci and coverage provenance | `mcp_server/variant_lookup.py`, `mcp_server/genome_context.py`, `mcp_server/trait_panel.py`, `mcp_server/ancestry.py`, `mcp_server/ancestry_inference.py`, `mcp_server/genotype_calls.py`, `mcp_server/coordinates.py`, `mcp_server/genotypes.py`, `mcp_server/loci.py`, `mcp_server/coverage.py`, `mcp_server/finer_ancestry.py`, `build_callable_regions.py`, `estimate_callable_regions.py` | `tests.test_coordinates` `tests.test_ancestry_parity` `tests.test_genotype_calls` `tests.test_call_validation` `tests.test_locus_decisions` `tests.test_coverage_decisions` `tests.test_review_coverage` | 49 |
 | PRS scoring or cache validity | `mcp_server/trait_rules.py`, `mcp_server/scoring.py`, `mcp_server/prs_store.py`, `build_prs_precomputed.py`, `mcp_server/prs_lock.py`, `build_prs_distributions.py`, `mcp_server/prs_refresh.py`, `mcp_server/polygenic_scores.py` | `tests.test_decisions.ScoreTests` `tests.test_decisions.SplitTests` `tests.test_prs_store` `tests.test_review_prs` `tests.test_independent_evidence` `tests.test_prs_lock` `tests.test_prs.PrsAutoRefreshTests` | 70 |
-| Summary reads or pagination | `mcp_server/findings.py`, `mcp_server/rarity.py`, `mcp_server/summary_checks.py`, `mcp_server/availability.py`, `mcp_server/variant_stats.py`, `mcp_server/sqlite_checks.py`, `build_genome_summary.py`, `mcp_server/genome_summary.py`, `mcp_server/tool_guard.py`, `mcp_server/pagination.py`, `mcp_server/resources.py` | `tests.test_review_ingest.IngestReview.test_summary_cannot_mix_genomes_during_publication` `tests.test_review_evidence` `tests.test_tool_guard` `tests.test_pagination` `tests.test_variant_stats` `tests.test_summary_hooks` `tests.test_api_upgrades` `tests.test_sqlite_checks` | 200 |
+| Summary reads or pagination | `mcp_server/findings.py`, `mcp_server/finding_evidence.py`, `mcp_server/rarity.py`, `mcp_server/summary_checks.py`, `mcp_server/availability.py`, `mcp_server/variant_stats.py`, `mcp_server/sqlite_checks.py`, `build_genome_summary.py`, `mcp_server/genome_summary.py`, `mcp_server/tool_guard.py`, `mcp_server/pagination.py`, `mcp_server/resources.py` | `tests.test_review_ingest.IngestReview.test_summary_cannot_mix_genomes_during_publication` `tests.test_review_evidence` `tests.test_tool_guard` `tests.test_pagination` `tests.test_variant_stats` `tests.test_summary_hooks` `tests.test_api_upgrades` `tests.test_sqlite_checks` | 201 |
 | Upload state or startup | `webapp.py`, `upload_jobs.py`, `mcp_server/publication.py`, `mcp_server/config.py`, `mcp_server/artifacts.py`, `sqlite_export.py` | `tests.test_active_publication` `tests.test_review_ingest` `tests.test_publication_decisions` `tests.test_prepare_catalogs` `tests.test_allele_frequencies.WiringTests` `tests.test_reference_bundle` `tests.test_optional_outputs` `tests.test_sqlite_download` `tests.test_enrichment_policy` `tests.test_migration` | 111 |
-| Public MCP surface | `mcp_server/discovery.py`, `mcp_server/literature.py`, `mcp_server/retrieval.py`, `mcp_server/server.py`, `mcp_server/app.py` and registrations in `mcp_server/resources.py` and `mcp_server/tools.py` | `tests.test_discover` `tests.test_retrieval` `tests.test_service_auth` `tests.test_publication_sessions` `tests.test_steering_text` `tests.test_import_boundaries` `tests.test_interface_contract` | 178 |
+| Public MCP surface | `mcp_server/discovery.py`, `mcp_server/discovery_ranking.py`, `mcp_server/literature.py`, `mcp_server/retrieval.py`, `mcp_server/server.py`, `mcp_server/app.py` and registrations in `mcp_server/resources.py` and `mcp_server/tools.py` | `tests.test_discover` `tests.test_retrieval` `tests.test_service_auth` `tests.test_publication_sessions` `tests.test_steering_text` `tests.test_import_boundaries` `tests.test_interface_contract` | 179 |
 
 Counts refer to the reviewed IDs in [inventory.txt](inventory.txt).
+For the carried-citation and rank-key rules, run the focused cases directly.
+
+```sh
+python -m unittest -v \
+  tests.test_review_evidence.EvidenceReview.test_keyword_mesh_only_match_requires_a_carried_citation \
+  tests.test_discover.PureHelperTests.test_lens_keys_distinguish_magnitude_grade_and_id_ties
+python -m unittest -v tests.test_claim_evidence tests.test_claim_evidence_review
+```
 
 Run `python -m unittest -v tests.test_usage tests.test_auth_wiring tests.test_release`
 for access expiry, refresh, event privacy and stale releases. The enrichment
@@ -219,10 +228,12 @@ python -m tests.check_image
 ```
 
 Substitute the candidate job's seed for 37. The first command requires
-the named assertion to fail for each deliberate fault. The second runs
+the named assertion to fail for each of the 11 deliberate faults, including
+the retraction filter in `finding_evidence.pmid_findings` and the clump lead
+in `discovery_ranking.rank_genotypes`. The second runs
 the in-repository mutation tool v1 on CPython 3.12. It negates equality
 and membership comparisons, toggles inclusive bounds and replaces score
-multiplication with addition. It checks each target against the reviewed
+multiplication with addition. It checks all 68 mutation sites against the reviewed
 [operators and expressions](data/interface/mutations.tsv), including repeated
 sites. It records each target's totals and fails
 on invalid, unexecuted or unexplained changes. Review the four equivalent

@@ -5,8 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import sqlite3
 import string
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import closing
+from typing import Literal, cast
 
 from . import (ancestry_inference, availability, call_quality, config, coordinates,
                finding_evidence, genotype_calls, retrieval)
@@ -18,10 +21,16 @@ from .schemas import CallQuality, Finding, FindingsOut
 from .sqlite_checks import has_table
 
 
+type CarriedGenotype = tuple[Finding, sqlite3.Row]
+type _LdBlocks = dict[str, list[tuple[int, int, int]]]
+type _ClumpKey = tuple[str, str, int]
+type _OrderKey = tuple[float, str] | tuple[str, str] | tuple[str, int, str]
+
+
 _GENOSET = re.compile(r"gs(\d+)", re.IGNORECASE | re.ASCII)
 
 
-def _norm_genoset(v) -> str | None:
+def _norm_genoset(v: object) -> str | None:
     """The canonical genoset id (`gs123`) for a caller-supplied value, or None when the
     value is not one.
 
@@ -41,7 +50,9 @@ def _norm_genoset(v) -> str | None:
     return None
 
 
-def _wikitext(raw_json) -> str | None:
+def _wikitext(raw_json: str | bytes | bytearray | None) -> str | None:
+    if raw_json is None:
+        return None
     try:
         j = json.loads(raw_json)
     except (json.JSONDecodeError, TypeError):
@@ -55,7 +66,7 @@ def _wikitext(raw_json) -> str | None:
 
 # Each key ends with `id` so the order is TOTAL (deterministic ties) — required for
 # stable offset pagination: without it, tied findings could reshuffle between pages.
-_ORDER = {
+_ORDER: dict[str, Callable[[Finding], _OrderKey]] = {
     "magnitude_desc": lambda f: (-(f.magnitude or 0.0), f.id),
     "magnitude_asc": lambda f: ((f.magnitude or 0.0), f.id),
     "gene": lambda f: ((f.gene or ""), f.id),
@@ -106,18 +117,18 @@ async def query_findings(rsid: str | None = None, gene: str | None = None,
     return out
 
 
-def _ld_population(population):
+def _ld_population(population: str | None) -> str:
     return (population or "EUR").strip().upper()
 
 
-def _load_ld_blocks(sn, population=None):
+def _load_ld_blocks(sn: sqlite3.Connection, population: str | None = None) -> _LdBlocks | None:
     """Return one population's blocks, {} if missing or None for conflicting maps."""
     if not has_table(sn, "ld_blocks"):
         return {}
     rows = sn.execute("SELECT chrom,start,end,block_id,population FROM ld_blocks "
                       "WHERE trim(population, ?)=? COLLATE NOCASE",
                       (string.whitespace, _ld_population(population)))
-    blocks = {}
+    blocks: _LdBlocks = {}
     labels = set()
     for r in rows:
         # Legacy imports could keep both EUR and eur. There is no timestamp
@@ -130,7 +141,7 @@ def _load_ld_blocks(sn, population=None):
     return blocks
 
 
-def _clump_key(f, blocks):
+def _clump_key(f: Finding, blocks: _LdBlocks) -> _ClumpKey | None:
     """An uncovered marker has no known LD block, even if another shares its gene."""
     chrom = chrom_key(f.chrom)
     for s, e, bid in blocks.get(chrom, []):
@@ -139,7 +150,9 @@ def _clump_key(f, blocks):
     return None
 
 
-def assign_clumps(findings, blocks, population):
+def assign_clumps(
+    findings: Sequence[Finding], blocks: _LdBlocks | None, population: str | None,
+) -> str | None:
     """Stamp only mapped findings, returning a warning for sites left ungrouped."""
     from collections import Counter
     if not findings:
@@ -148,7 +161,8 @@ def assign_clumps(findings, blocks, population):
         return (f"Conflicting {_ld_population(population)} LD maps. SNPedia genotype "
                 "findings are ungrouped until this population is reimported.")
     keys = [_clump_key(f, blocks) for f in findings]
-    sizes, ids = Counter(keys), {}
+    sizes = Counter(keys)
+    ids: dict[_ClumpKey, int] = {}
     for f, k in zip(findings, keys):
         if k is None:
             continue
@@ -162,10 +176,11 @@ def assign_clumps(findings, blocks, population):
     return None
 
 
-def _collapse_clumps(findings):
+def _collapse_clumps(findings: Iterable[Finding]) -> list[Finding]:
     """One lead per clump (highest magnitude); the lead lists its suppressed
     members + a note. Findings must already carry clump_id (via assign_clumps)."""
-    groups, leads = {}, []
+    groups: dict[int, list[Finding]] = {}
+    leads: list[Finding] = []
     for f in findings:
         if f.clump_id is None:
             leads.append(f)
@@ -183,7 +198,7 @@ def _collapse_clumps(findings):
     return leads
 
 
-def _attach_content_and_pmids(snpedia_findings):
+def _attach_content_and_pmids(snpedia_findings: Sequence[Finding]) -> None:
     """For type='snpedia' findings (the returned set): content = the SNPedia page
     prose as plain text (`_wikitext_to_text`, always), pmids = the page's cited PMIDs (evidence handles)."""
     if not snpedia_findings:
@@ -208,7 +223,15 @@ def _attach_content_and_pmids(snpedia_findings):
 _GS_ATOM = re.compile(r"(rs\d+|gs\d+|i\d+)", re.I)
 
 
-def _parse_criteria(s, i=0):
+type _Criteria = (
+    tuple[Literal["op"], str, list[_Criteria], int | None]
+    | tuple[Literal["geno"], str, str, str]
+    | tuple[Literal["allele"], str, str]
+    | tuple[Literal["gs"], str]
+)
+
+
+def _parse_criteria(s: str, i: int = 0) -> tuple[_Criteria, int]:
     """Parse a genoset /criteria expression into a node, returning (node, next_index):
       ('op', 'and'|'or'|'not'|'atleast', [nodes], threshold)  — combinator (threshold
                                           is the N for atleast(N, ...); None otherwise)
@@ -218,7 +241,7 @@ def _parse_criteria(s, i=0):
     Tolerant of whitespace/newlines and trailing commas (both occur in the mirror)."""
     n = len(s)
 
-    def ws(j):
+    def ws(j: int) -> int:
         while j < n and s[j] in " \t\r\n":
             j += 1
         return j
@@ -266,12 +289,12 @@ def _parse_criteria(s, i=0):
         if len(parts) > 2 or any(not re.fullmatch(r"[a-zA-Z0-9+-]+", a) for a in parts):
             raise ValueError("expected one allele or a pair separated by ';'")
         if len(parts) == 2:
-            return ("geno", ident, *parts), k + 1
+            return ("geno", ident, parts[0], parts[1]), k + 1
         return ("allele", ident, parts[0]), k + 1
     return ("gs", ident), i            # bare reference (a nested genoset)
 
 
-def _allele_carried(user, allele, orientation) -> bool:
+def _allele_carried(user: Iterable[str], allele: str, orientation: str | None) -> bool:
     """True iff the user's plus-strand genotype carries `allele`, normalising the
     SNPedia allele to the plus strand via StabilizedOrientation (reverse-complement
     when 'minus'; single-base only) — same convention as `genotype_calls.alleles_match`."""
@@ -281,10 +304,16 @@ def _allele_carried(user, allele, orientation) -> bool:
     return a in [x.upper() for x in user]
 
 
-def _eval_node(node, alleles, orient, gcrit, cache, stack) -> bool | None:
+def _eval_node(
+    node: _Criteria,
+    alleles: Mapping[str, Sequence[str]],
+    orient: Mapping[str, str | None],
+    gcrit: Mapping[str, str],
+    cache: dict[str, bool | None],
+    stack: set[str],
+) -> bool | None:
     """None means undetermined. Only a known mismatch can satisfy a negation."""
-    kind = node[0]
-    if kind == "op":
+    if node[0] == "op":
         op, args = node[1], node[2]
         if not args:
             return None
@@ -296,27 +325,35 @@ def _eval_node(node, alleles, orient, gcrit, cache, stack) -> bool | None:
         vals = [_eval_node(a, alleles, orient, gcrit, cache, stack) for a in args]
         # AND and OR are threshold rules too. Unknown votes matter only if
         # they could change the result.
-        threshold = {"and": len(vals), "or": 1, "atleast": node[3]}[op]
+        # The parser requires an explicit count for "atleast".
+        threshold = {"and": len(vals), "or": 1, "atleast": cast(int, node[3])}[op]
         yes = vals.count(True)
         if yes >= threshold:
             return True
         if yes + vals.count(None) < threshold:
             return False
         return None
-    if kind == "geno":
+    if node[0] == "geno":
         _, rsid, a1, a2 = node
         u = alleles.get(rsid)
         return genotype_calls.alleles_match(u, a1, a2, orient.get(rsid)) if u else None
-    if kind == "allele":
+    if node[0] == "allele":
         _, rsid, a = node
         u = alleles.get(rsid)
         return _allele_carried(u, a, orient.get(rsid)) if u else None
-    if kind == "gs":
+    if node[0] == "gs":
         return _gs_fires(node[1], alleles, orient, gcrit, cache, stack)
     return None
 
 
-def _gs_fires(gs, alleles, orient, gcrit, cache, stack) -> bool | None:
+def _gs_fires(
+    gs: str,
+    alleles: Mapping[str, Sequence[str]],
+    orient: Mapping[str, str | None],
+    gcrit: Mapping[str, str],
+    cache: dict[str, bool | None],
+    stack: set[str],
+) -> bool | None:
     """Preserve unknown results through nested rules, including reference cycles."""
     if gs in cache:
         return cache[gs]
@@ -339,7 +376,10 @@ def _gs_fires(gs, alleles, orient, gcrit, cache, stack) -> bool | None:
     return res
 
 
-def genoset_findings(min_mag, max_mag, repute, keyword, genoset=None) -> list:
+def genoset_findings(
+    min_mag: float | None, max_mag: float | None, repute: str | None,
+    keyword: finding_evidence.Keyword, genoset: str | None = None,
+) -> list[Finding]:
     """type='genoset' Findings for SNPedia genosets that FIRE against the genome —
     boolean rules (`genoset_attrs.criteria`) over the same resolved genotypes as
     SNPedia findings. Filtered by magnitude/repute and (by summary) keyword. [] when genoset_attrs
@@ -360,7 +400,7 @@ def genoset_findings(min_mag, max_mag, repute, keyword, genoset=None) -> list:
             return []
         rows = sn.execute("SELECT genoset,magnitude,repute,summary,criteria "
                           "FROM genoset_attrs").fetchall()
-        gcrit = {r["genoset"]: r["criteria"] for r in rows if r["criteria"]}
+        gcrit: dict[str, str] = {r["genoset"]: r["criteria"] for r in rows if r["criteria"]}
         if genoset and genoset not in gcrit:
             known = any(r["genoset"] == genoset for r in rows)
             raise NotFound(
@@ -373,8 +413,10 @@ def genoset_findings(min_mag, max_mag, repute, keyword, genoset=None) -> list:
         if not gcrit:
             return []
         attrs = {r["genoset"]: r for r in rows}
-        orient = {r["rsid"]: r["orientation"] for r in
-                  sn.execute("SELECT DISTINCT rsid,orientation FROM genotype_attrs")}
+        orient: dict[str, str | None] = {
+            r["rsid"]: r["orientation"]
+            for r in sn.execute("SELECT DISTINCT rsid,orientation FROM genotype_attrs")
+        }
     # Resolve co-located aliases and split rows exactly as for direct findings.
     rsids = {r for c in gcrit.values()
              for r in (coordinates.norm_rsid(x) for x in re.findall(r"rs\d+", c, re.I)) if r}
@@ -389,7 +431,8 @@ def genoset_findings(min_mag, max_mag, repute, keyword, genoset=None) -> list:
             raise      # D47: a by-id fetch must not read "no genome" as "it did not fire"
         return []
     terms = retrieval.terms(keyword)
-    cache, out = {}, []
+    cache: dict[str, bool | None] = {}
+    out: list[Finding] = []
     for gs in ([genoset] if genoset else gcrit):
         if _gs_fires(gs, alleles, orient, gcrit, cache, set()) is not True:
             continue
@@ -410,7 +453,7 @@ def genoset_findings(min_mag, max_mag, repute, keyword, genoset=None) -> list:
     return out
 
 
-def attach_genoset_content(genoset_findings):
+def attach_genoset_content(genoset_findings: Sequence[Finding]) -> None:
     """For type='genoset' findings (the returned set): content = the genoset page
     as plain text (lists its constituent genotypes), pmids = the page's cited PMIDs."""
     if not genoset_findings:
@@ -419,7 +462,7 @@ def attach_genoset_content(genoset_findings):
     with closing(config.connect_ro("snpedia")) as sn:
         if not has_table(sn, "snpedia_pages"):
             return
-        page_f = {}  # page_id -> finding
+        page_f: dict[int, Finding] = {}  # page_id -> finding
         tl = list(by_title)
         for i in range(0, len(tl), 900):
             ch = tl[i:i + 900]; ph = ",".join("?" * len(ch))
@@ -432,10 +475,11 @@ def attach_genoset_content(genoset_findings):
         if page_f and has_table(sn, "snpedia_references"):
             pids = list(page_f)
             for i in range(0, len(pids), 900):
-                ch = pids[i:i + 900]; ph = ",".join("?" * len(ch))
+                chunk = pids[i:i + 900]
+                ph = ",".join("?" * len(chunk))
                 for row in sn.execute("SELECT page_id,pmid FROM snpedia_references "
                                       f"WHERE page_id IN ({ph}) AND pmid IS NOT NULL "
-                                      "AND pmid<>''", ch):
+                                      "AND pmid<>''", chunk):
                     f = page_f.get(row["page_id"])
                     if f is not None:
                         f.pmids = (f.pmids or []) + [str(row["pmid"])]
@@ -445,7 +489,7 @@ def attach_genoset_content(genoset_findings):
 
 
 # ─── ancestry + ancestry-matched frequencies (ancestry-frequencies.spec) ─────
-def _attach_population_freq(pairs, population):
+def _attach_population_freq(pairs: Sequence[CarriedGenotype], population: str) -> None:
     """Annotate snpedia findings with the user's genotype frequency in `population`
     (a superpopulation: EUR/EAS/AFR/SAS/AMR) and a frequency_flag when it's rare/
     absent there. Uses the genome's plus-strand genotype at each finding's position,
@@ -457,7 +501,7 @@ def _attach_population_freq(pairs, population):
         if not has_table(sn, "pop_freq"):
             return
         rsids = [f.id for f, _ in pairs]
-        freq = {}  # rsid -> {genotype -> af}
+        freq: dict[str, dict[str, float]] = {}  # rsid -> {genotype -> af}
         for i in range(0, len(rsids), 900):
             ch = rsids[i:i + 900]; ph = ",".join("?" * len(ch))
             for r in sn.execute("SELECT rsid,genotype,freq FROM pop_freq "
@@ -479,8 +523,11 @@ def _attach_population_freq(pairs, population):
             f.frequency_flag = "rare_in_population"
 
 
-def carried_genotypes(rsid, gene, chrom, min_mag, max_mag, repute, *, ambiguous=None,
-                       population=None):
+def carried_genotypes(
+    rsid: str | None, gene: str | None, chrom: str | None, min_mag: float | None,
+    max_mag: float | None, repute: str | None, *, ambiguous: set[str] | None = None,
+    population: str | None = None,
+) -> tuple[list[CarriedGenotype], _LdBlocks | None, int]:
     """The SNPedia genotypes the genome carries under the gene/chrom/magnitude/repute/
     rsid filters (NOT keyword): returns (pairs, blocks, n_candidates) where `pairs` is
     [(Finding(type='snpedia'), genome_row), ...] (the genome row that matched, so callers
@@ -489,7 +536,8 @@ def carried_genotypes(rsid, gene, chrom, min_mag, max_mag, repute, *, ambiguous=
     filters at all). Shared by `_query_findings` and `discover`."""
     with closing(config.connect_ro("snpedia")) as sn:
         has_genes = has_table(sn, "gene_lookup")
-        where, params = [], []
+        where: list[str] = []
+        params: list[str | float | None] = []
         if rsid:
             where.append("g.rsid=?"); params.append(coordinates.norm_rsid(rsid))
         if repute:
@@ -527,7 +575,8 @@ def carried_genotypes(rsid, gene, chrom, min_mag, max_mag, repute, *, ambiguous=
         v = calls.get(r["rsid"])
         if v is None or (chrom and chrom_key(v["chrom"]) != chrom_key(chrom)):
             continue
-        alleles = gt_alleles(v["gt"], v["ref"], v["alt"])
+        # The resolver has already accepted the same decoder's diploid call.
+        alleles = cast(list[str], gt_alleles(v["gt"], v["ref"], v["alt"]))
         if not genotype_calls.alleles_match(alleles, r["allele1"], r["allele2"], r["orientation"]):
             continue
         carried.append((Finding(
@@ -538,11 +587,16 @@ def carried_genotypes(rsid, gene, chrom, min_mag, max_mag, repute, *, ambiguous=
     return carried, blocks, len(cand)
 
 
-def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
-                    limit, offset, order_by, clump=False,
-                    include_retracted=True, population=None,
-                    genoset=None) -> FindingsOut:
-    ambiguous = set()
+def _query_findings(
+    rsid: str | None, gene: str | None, chrom: str | None, min_mag: float | None,
+    max_mag: float | None, repute: str | None, keyword: finding_evidence.Keyword,
+    limit: int, offset: int, order_by: str, clump: bool = False,
+    include_retracted: bool = True, population: str | None = None,
+    genoset: str | None = None,
+) -> FindingsOut:
+    ambiguous: set[str] = set()
+    blocks: _LdBlocks | None
+    pairs: list[CarriedGenotype]
     if genoset:
         # D47: a by-id genoset fetch. The snpedia and pmid legs are about carried
         # genotypes at a site, which this query is not asking for, so they are skipped
@@ -565,15 +619,13 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
     # page index and the cited abstracts) have nothing to read; `keyword` still filters
     # the genoset's own summary, inside `genoset_findings`.
     kw_terms = bool(retrieval.terms(keyword)) and not genoset
-    kw_snpedia = None
-    if kw_terms:
-        with closing(config.connect_ro("snpedia")) as sn:
-            kw_snpedia = finding_evidence.snpedia_keyword_rsids(sn, keyword)
 
     # Keyword splits the result: snpedia findings whose own annotation matches, PLUS
     # pmid findings for cited papers whose abstract/title matches (both returned).
     retracted_excluded = 0
     if kw_terms:
+        with closing(config.connect_ro("snpedia")) as sn:
+            kw_snpedia = finding_evidence.snpedia_keyword_rsids(sn, keyword)
         results = [f for f in carried if f.id in kw_snpedia]
         pmid_findings, retracted_excluded = finding_evidence.pmid_findings(
             carried, keyword, include_retracted)
@@ -625,10 +677,10 @@ def _query_findings(rsid, gene, chrom, min_mag, max_mag, repute, keyword,
     return out
 
 
-def _pmids_in_corpus(pmids) -> set:
+def _pmids_in_corpus(pmids: Iterable[str]) -> set[str]:
     """The subset of `pmids` present in the pubmed `articles` table (chunked by 900).
     Empty when there is no corpus or the check fails."""
-    def check():
+    def check() -> set[str]:
         want = sorted({str(p) for p in pmids})
         found = set()
         with retrieval.pubmed() as pm:
@@ -641,8 +693,10 @@ def _pmids_in_corpus(pmids) -> set:
     return availability.hint("articles", check) or set()
 
 
-def _findings_next(returned, rsid, gene, chrom, keyword, population,
-                   genoset=None) -> list[str]:
+def _findings_next(
+    returned: Sequence[Finding], rsid: str | None, gene: str | None, chrom: str | None,
+    keyword: finding_evidence.Keyword, population: str | None, genoset: str | None = None,
+) -> list[str]:
     """First-item-only rules, so the strings are stable when the response cap sheds
     trailing findings. An empty page gives []."""
     if not returned:
@@ -672,7 +726,7 @@ _LINK_DROP = ("file:", "image:", "category:")
 _EXT_LINK = re.compile(r"\[(https?://[^\s\]]+)(?:\s+([^\]]*))?\]")
 
 
-def _match_close(text, i, opener, closer):
+def _match_close(text: str, i: int, opener: str, closer: str) -> int | None:
     """Index just past the closer matching the opener at text[i], depth-counted; None
     when unbalanced (the caller then treats the opener as literal text)."""
     depth, j, n = 0, i, len(text)
@@ -688,7 +742,7 @@ def _match_close(text, i, opener, closer):
     return None
 
 
-def _replace_templates(text, fn) -> str:
+def _replace_templates(text: str, fn: Callable[[str], str]) -> str:
     """Replace each balanced `{{...}}` by fn(body); an unbalanced `{{` stays literal."""
     out, i, n = [], 0, len(text)
     while i < n:
@@ -704,7 +758,7 @@ def _replace_templates(text, fn) -> str:
     return "".join(out)
 
 
-def _links(text) -> str:
+def _links(text: str) -> str:
     """Rule 4: `[[target|label]]` -> label, `[[target]]` -> target, File/Image/Category
     links dropped, external links to their label (or URL). Unbalanced `[[` stays literal."""
     out, i, n = [], 0, len(text)
@@ -724,7 +778,7 @@ def _links(text) -> str:
     return _EXT_LINK.sub(lambda m: (m.group(2) or m.group(1)).strip(), "".join(out))
 
 
-def _split_template(body) -> list[str]:
+def _split_template(body: str) -> list[str]:
     """Split a template body on top-level `|` (nesting-aware for `{{ }}` and `[[ ]]`)."""
     parts, cur, depth, i, n = [], [], 0, 0, len(body)
     while i < n:
@@ -741,7 +795,7 @@ def _split_template(body) -> list[str]:
     return parts
 
 
-def _clean_arg(value) -> str:
+def _clean_arg(value: str) -> str:
     """A template argument value as plain text: nested templates dropped, links per
     rule 4, quote marks removed, whitespace collapsed. 'None' counts as empty."""
     v = _links(_replace_templates(value, lambda _b: ""))
@@ -750,11 +804,15 @@ def _clean_arg(value) -> str:
     return "" if v.lower() == "none" else v
 
 
-def _parse_args(parts, continuation=False):
+def _parse_args(
+    parts: Iterable[str], continuation: bool = False,
+) -> tuple[dict[str, str], list[str]]:
     """(named, positional) from split args. Named keys lower-cased and trimmed, split at
     the first `=` (only when the key part holds no markup). With `continuation`
     (ClinVar), a positional argument after a named one is re-joined to it with `|`."""
-    named, pos, last = {}, [], None
+    named: dict[str, str] = {}
+    pos: list[str] = []
+    last = None
     for p in parts:
         k, eq, v = p.partition("=")
         if eq and "{{" not in k and "[[" not in k and k.strip():
@@ -768,12 +826,12 @@ def _parse_args(parts, continuation=False):
             [_clean_arg(p) for p in pos])
 
 
-def _digits(v) -> str:
+def _digits(v: str | None) -> str:
     m = re.search(r"\d+", v or "")
     return m.group(0) if m else ""
 
 
-def _seg_line(head, segs, n, no_n_head) -> str:
+def _seg_line(head: str, segs: Iterable[str], n: str, no_n_head: str) -> str:
     """`<head> (PMID n): s1; s2` / `<head> (PMID n)` / `<no_n_head>: s1; s2`; '' if empty."""
     segs = [s for s in segs if s]
     if n:
@@ -781,7 +839,7 @@ def _seg_line(head, segs, n, no_n_head) -> str:
     return f"{no_n_head}: " + "; ".join(segs) if segs else ""
 
 
-def _vals(raw) -> list[str]:
+def _vals(raw: str | None) -> list[str]:
     """`|`-joined ClinVar value parts: empty and not_provided dropped, deduplicated."""
     out = []
     for p in (raw or "").split("|"):
@@ -791,7 +849,7 @@ def _vals(raw) -> list[str]:
     return out
 
 
-def _clinvar_line(a) -> str:
+def _clinvar_line(a: Mapping[str, str]) -> str:
     sig = "/".join(_CLNSIG_WORDS.get(p.strip(), p.strip())
                    for p in a.get("clnsig", "").split("|") if p.strip())
     cond = ", ".join(_vals(a.get("clndbn") or a.get("disease")))
@@ -808,7 +866,7 @@ def _clinvar_line(a) -> str:
         (f"; {acc}" if acc else "")
 
 
-def _render_template(body):
+def _render_template(body: str) -> tuple[str, bool] | None:
     """(text, is_block) for an allow-listed template, else None (dropped, never raw)."""
     parts = _split_template(body)
     name = " ".join(parts[0].strip().lower().split())
@@ -885,7 +943,7 @@ _LIST_RUN = re.compile(r"^[*#;:]+")
 _HEADING = re.compile(r"^(={1,5})\s*(.*?)\s*\1\s*$")
 
 
-def _line_text(line) -> str:
+def _line_text(line: str) -> str:
     """Rule 5 for one line (line-start constructs only)."""
     m = _HEADING.match(line.strip())
     if m:
@@ -904,7 +962,7 @@ def _line_text(line) -> str:
         f"{rest}:" if rest else "")
 
 
-def _wikitext_to_text(wikitext) -> str | None:
+def _wikitext_to_text(wikitext: object) -> str | None:
     """SNPedia / genoset page wikitext -> plain text (spec 2.2). Pure, deterministic and
     total: scanners with explicit depth counters, an unbalanced opener stays literal,
     unknown templates are dropped (never rendered raw). None when nothing is left."""
@@ -922,7 +980,7 @@ def _wikitext_to_text(wikitext) -> str | None:
     text = re.sub(r"__[A-Z]+__", "", text)
     pieces: list[tuple[str, bool]] = []
 
-    def tpl(body):                                                  # rule 2
+    def tpl(body: str) -> str:                                      # rule 2
         r = _render_template(body)
         if r is None or not r[0]:
             return ""
@@ -936,7 +994,7 @@ def _wikitext_to_text(wikitext) -> str | None:
     text = re.sub(r"<br\s*/?>", "\n", text, flags=re.IGNORECASE)
     text = re.sub(r"</?[A-Za-z][^>]*>", "", text)
 
-    def put(mm):
+    def put(mm: re.Match[str]) -> str:
         t, block = pieces[int(mm.group(1))]
         return f"\n{t}\n" if block else t
     text = re.sub(f"{_SENT_OPEN}(\\d+){_SENT_CLOSE}", put, text)
