@@ -27,7 +27,7 @@ import os
 import sqlite3
 import sys
 import time
-from contextlib import closing
+from contextlib import ExitStack, closing
 
 from mcp_server import config
 from mcp_server.coverage import coverage_metadata
@@ -71,26 +71,32 @@ def main(argv=None) -> int:
         print(f"PRS catalog DB not found: {prs_path!r} — nothing to precompute")
         return 2
 
-    # Serialise with any concurrent run on the same genome (the upload pipeline's step vs
-    # a background refresh from mcp_server.prs_refresh): wait for it, then re-check.
-    try:
-        lock = open(genome_path + ".prs-precompute.lock", "w")
-        fcntl.flock(lock, fcntl.LOCK_EX)
-    except OSError:
-        lock = None                       # unwritable dir: run unserialised
-    try:
-        if args.if_stale and precompute_fresh(genome_path, prs_path):
-            with closing(sqlite3.connect(f"file:{genome_path}?mode=ro", uri=True)) as gn:
-                config.require_genome_schema(gn)
-            print(f"precompute already fresh for {genome_path} — nothing to do")
-            return 0
-        return _precompute(genome_path, prs_path)
-    except GenoscopeError as exc:
-        print(exc.message, file=sys.stderr)
-        return 1
-    finally:
-        if lock is not None:
-            lock.close()
+    # Upload and refresh must share a persistent, writable sidecar. Unlinking
+    # it could split waiters across different inodes and allow two writers.
+    with ExitStack() as stack:
+        try:
+            lock = stack.enter_context(open(genome_path + ".prs-precompute.lock", "a"))
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        except OSError:
+            stack.close()
+            locked = False
+        else:
+            locked = True
+
+        try:
+            # Recheck after waiting. Even without a lock, a read-only skip is safe.
+            if args.if_stale and precompute_fresh(genome_path, prs_path):
+                with closing(sqlite3.connect(f"file:{genome_path}?mode=ro", uri=True)) as gn:
+                    config.require_genome_schema(gn)
+                print(f"precompute already fresh for {genome_path} — nothing to do")
+                return 0
+            if not locked:
+                print("Cannot acquire PRS precompute lock. No scores written.", file=sys.stderr)
+                return 1
+            return _precompute(genome_path, prs_path)
+        except GenoscopeError as exc:
+            print(exc.message, file=sys.stderr)
+            return 1
 
 
 def _coverage_revision(conn: sqlite3.Connection) -> str | None:
