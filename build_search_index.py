@@ -6,7 +6,7 @@ Indexes, one shared population function each:
 
   * `articles_fts(title, abstract)` — an external-content FTS5 table over
     `articles` in pubmed.sqlite. `journal` is deliberately NOT indexed (journal
-    names match everywhere and add noise). `_search_literature` queries it and
+    names match everywhere and add noise). `search_literature` queries it and
     ranks by bm25 with the title weighted above the abstract.
   * `mesh_fts(pmid, descriptor)` — an FTS5 table over the `mesh` descriptors in
     pubmed.sqlite (`pmid` UNINDEXED — it rides along for retrieval, not matching).

@@ -591,7 +591,7 @@ Implementation notes:
   Abstract-only discovery moves to `query_findings`'s keyword (above). A `pmid=`
   argument does an **exact, UNrestricted fetch of one article by PubMed ID** (the
   model-driven counterpart to the addressable `genome://literature/{pmid}` resource,
-  §9; both share `_fetch_article`). `has_fulltext` reflects only whether a **PMCID**
+  §9, both use `literature._fetch_article`). `has_fulltext` reflects only whether a **PMCID**
   exists, not whether full text was cached. The keyword search pages with
   `max_results` (≤50) + `offset`, ordered newest-first with `pmid` as a tiebreaker
   (total/stable).
@@ -813,8 +813,8 @@ loop** (§12). A second **build-aware** template
 endpoints) to GRCh37 before the lookup (§8); the 3-segment form defaults to GRCh37,
 so neither breaks the other (distinct segment counts). `genome://literature/{pmid}`
 is the addressable GET-by-PMID counterpart to the `search_literature` keyword tool
-(§8) — both thin over `_fetch_article`, mirroring how `variants`/`findings` wrap
-their tools. (Per MCP, resource reads are host/app-controlled; the `pmid=` tool
+(§8). The resource calls the guarded tool, which delegates exact lookups to
+`literature._fetch_article`. (Per MCP, resource reads are host/app-controlled; the `pmid=` tool
 branch covers model-driven fetch where a client only exposes tools.)
 `genome://report/{rsid}` is **out of scope** — no allele-match `*.md` reports in
 our data (§17). (If reports are added later, validate `rsid` against `^rs\d+$`

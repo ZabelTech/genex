@@ -1001,6 +1001,11 @@ class NextHookTests(_LitCase):
         self.assertIsNotNone(fts.articles[0].score)                   # FTS5 path
         self.assertEqual(fts.next, [f"search_literature(pmid={fts.articles[0].pmid!r})",
                                     "query_findings(keyword='zebrafishword')"])
+        # A malformed MATCH must still return the same page as the LIKE path.
+        with mock.patch.object(retrieval, "fts_query", return_value='"') as malformed:
+            fallback = run(search_literature(query="zebrafishword", include_abstract=False))
+        malformed.assert_called_once_with("zebrafishword")
+        self.assertEqual(fallback, like)
 
     def test_search_literature_with_abstract_omits_the_pmid_hint(self):
         out = run(search_literature(query=["zebrafishword", "other"]))

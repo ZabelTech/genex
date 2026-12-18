@@ -13,7 +13,7 @@ Method (MeSH descriptor = relevance oracle, no human labels):
     recall_lexical = relevant reachable by a substring match of the SYNONYM
                      (what search_literature's text leg does)
     recall_current = relevant reachable by text OR the MeSH leg on the SYNONYM
-                     (the SHIPPED _search_literature candidate set)
+                     (the search_literature candidate set)
     recall_reform  = relevant reachable by the MeSH leg on the FORMAL term
                      (what one reformulation recovers via the EXISTING MeSH index —
                       the cheap, local alternative to dense retrieval)
