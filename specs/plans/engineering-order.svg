@@ -1,0 +1,474 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="888" height="1997" viewBox="0 0 888 1997" role="img" aria-labelledby="name description">
+<title id="name">Genoscope implementation order and owners</title>
+<desc id="description">Read down from starting revision B. Branches show work that can proceed together. The lead integrates each checkpoint C1 through C4. Extra dependencies appear below the task name. Each node describes its owner and acceptance check.</desc>
+<style>
+  svg { --paper:#fff; --ink:#192733; --quiet:#455766; --line:#71818d; --gate:#195687; --on-gate:#fff;
+    --blue:#145595; --blue-bg:#eef6ff; --orange:#8f4819; --orange-bg:#fff4e9;
+    --green:#226338; --green-bg:#edf9ef; --purple:#67449c; --purple-bg:#f5f0ff; }
+  @media (prefers-color-scheme:dark) {
+    svg { --paper:#15191f; --ink:#f3f5fa; --quiet:#ccd5de; --line:#9faab5; --gate:#add7ff; --on-gate:#132543;
+      --blue:#98cdff; --blue-bg:#1a293a; --orange:#ffc58c; --orange-bg:#33251c;
+      --green:#99dfa8; --green-bg:#1b2f24; --purple:#c7afff; --purple-bg:#2b253a; }
+  }
+  text {font:14px Arial,Helvetica,sans-serif;fill:var(--ink)}
+  .head {font-size:23px;font-weight:bold}
+  .sub {fill:var(--quiet);font-size:13px}
+  .section {font-weight:bold}
+  .links {fill:none;stroke:var(--line);stroke-width:1.45;stroke-linecap:round;stroke-linejoin:round}
+  .lead {--color:var(--blue);--tint:var(--blue-bg)}
+  .runtime {--color:var(--orange);--tint:var(--orange-bg)}
+  .delivery {--color:var(--green);--tint:var(--green-bg)}
+  .contracts {--color:var(--purple);--tint:var(--purple-bg)}
+  .gate {--color:var(--on-gate);--tint:var(--gate)}
+  .gate text {fill:var(--on-gate);font-weight:bold}
+  .job rect {fill:var(--tint);stroke:var(--color);stroke-opacity:.36}
+  .gate rect {stroke:none}
+  .owner {fill:var(--color);font-size:12px;font-weight:bold}
+  .number {fill:var(--blue);font-size:12px;font-weight:bold}
+</style>
+<rect width="888" height="1997" fill="var(--paper)"/>
+<g transform="translate(24 86)">
+<text class="head" x="2" y="-48">Genoscope implementation order</text>
+<text class="sub" x="2" y="-22">Arrows show dependencies   ·   Branches can run in parallel   ·   Diamonds mark verification checkpoints</text>
+<g class="links">
+<path d="M102.8 60H737.2"/>
+<path d="M420 50V60"/>
+<path d="M102.8 60V70"/>
+<path d="M99.2 66l3.5 4 3.5 -4"/>
+<path d="M314.2 60V70"/>
+<path d="M310.8 66l3.5 4 3.5 -4"/>
+<path d="M525.8 60V70"/>
+<path d="M522.2 66l3.5 4 3.5 -4"/>
+<path d="M737.2 60V70"/>
+<path d="M733.8 66l3.5 4 3.5 -4"/>
+<path d="M102.8 138V148"/>
+<path d="M102.8 148V158"/>
+<path d="M99.2 154l3.5 4 3.5 -4"/>
+<path d="M314.2 138V148H316.9"/>
+<path d="M316.9 148V158"/>
+<path d="M313.4 154l3.5 4 3.5 -4"/>
+<path d="M483.4 138V148H425.7"/>
+<path d="M425.7 148V158"/>
+<path d="M422.2 154l3.5 4 3.5 -4"/>
+<path d="M568.1 138V148H567.4"/>
+<path d="M567.4 148V158"/>
+<path d="M563.9 154l3.5 4 3.5 -4"/>
+<path d="M737.2 138V148H755.8"/>
+<path d="M755.8 148V158"/>
+<path d="M752.3 154l3.5 4 3.5 -4"/>
+<path d="M82.6 226V236H82.6"/>
+<path d="M82.6 236V290"/>
+<path d="M79.1 286l3.5 4 3.5 -4"/>
+<path d="M159.2 226V236H261.9"/>
+<path d="M261.9 236V290"/>
+<path d="M258.4 286l3.5 4 3.5 -4"/>
+<path d="M308.7 226V236H366.6"/>
+<path d="M366.6 236V290"/>
+<path d="M363.1 286l3.5 4 3.5 -4"/>
+<path d="M420.2 226V236H521.7"/>
+<path d="M521.7 236V246"/>
+<path d="M518.2 242l3.5 4 3.5 -4"/>
+<path d="M752.4 226V236H747.1"/>
+<path d="M747.1 236V334"/>
+<path d="M743.6 330l3.5 4 3.5 -4"/>
+<path d="M525.8 314V324H524.1"/>
+<path d="M524.1 324V334"/>
+<path d="M520.6 330l3.5 4 3.5 -4"/>
+<path d="M102.8 426.2H631.5"/>
+<path d="M102.8 372.2V426.2"/>
+<path d="M314.2 372.2V426.2"/>
+<path d="M631.5 416.2V426.2"/>
+<path d="M420 426.2V436.2"/>
+<path d="M416.5 432.2l3.5 4 3.5 -4"/>
+<path d="M420 489.2V499.2"/>
+<path d="M420 499.2V509.2"/>
+<path d="M416.5 505.2l3.5 4 3.5 -4"/>
+<path d="M420 608.5V618.5"/>
+<path d="M420 618.5V628.5"/>
+<path d="M416.5 624.5l3.5 4 3.5 -4"/>
+<path d="M420 681.5V691.5"/>
+<path d="M420 691.5V701.5"/>
+<path d="M416.5 697.5l3.5 4 3.5 -4"/>
+<path d="M138 764.5H702"/>
+<path d="M420 754.5V764.5"/>
+<path d="M138 764.5V774.5"/>
+<path d="M134.5 770.5l3.5 4 3.5 -4"/>
+<path d="M420 764.5V774.5"/>
+<path d="M416.5 770.5l3.5 4 3.5 -4"/>
+<path d="M702 764.5V774.5"/>
+<path d="M698.5 770.5l3.5 4 3.5 -4"/>
+<path d="M138 852.5H702"/>
+<path d="M138 842.5V852.5"/>
+<path d="M420 842.5V852.5"/>
+<path d="M702 842.5V852.5"/>
+<path d="M420 852.5V862.5"/>
+<path d="M416.5 858.5l3.5 4 3.5 -4"/>
+<path d="M208.5 925.5H631.5"/>
+<path d="M420 915.5V925.5"/>
+<path d="M208.5 925.5V935.5"/>
+<path d="M205 931.5l3.5 4 3.5 -4"/>
+<path d="M631.5 925.5V935.5"/>
+<path d="M628 931.5l3.5 4 3.5 -4"/>
+<path d="M208.5 1013.5H631.5"/>
+<path d="M208.5 1003.5V1013.5"/>
+<path d="M631.5 1003.5V1013.5"/>
+<path d="M420 1013.5V1023.5"/>
+<path d="M416.5 1019.5l3.5 4 3.5 -4"/>
+<path d="M420 1076.5V1086.5"/>
+<path d="M420 1086.5V1096.5"/>
+<path d="M416.5 1092.5l3.5 4 3.5 -4"/>
+<path d="M420 1149.5V1159.5"/>
+<path d="M420 1159.5V1169.5"/>
+<path d="M416.5 1165.5l3.5 4 3.5 -4"/>
+<path d="M138 1232.5H702"/>
+<path d="M420 1222.5V1232.5"/>
+<path d="M138 1232.5V1242.5"/>
+<path d="M134.5 1238.5l3.5 4 3.5 -4"/>
+<path d="M420 1232.5V1242.5"/>
+<path d="M416.5 1238.5l3.5 4 3.5 -4"/>
+<path d="M702 1232.5V1242.5"/>
+<path d="M698.5 1238.5l3.5 4 3.5 -4"/>
+<path d="M138 1320.5H702"/>
+<path d="M138 1310.5V1320.5"/>
+<path d="M420 1310.5V1320.5"/>
+<path d="M702 1310.5V1320.5"/>
+<path d="M420 1320.5V1330.5"/>
+<path d="M416.5 1326.5l3.5 4 3.5 -4"/>
+<path d="M138 1393.5H702"/>
+<path d="M420 1383.5V1393.5"/>
+<path d="M138 1393.5V1403.5"/>
+<path d="M134.5 1399.5l3.5 4 3.5 -4"/>
+<path d="M420 1393.5V1403.5"/>
+<path d="M416.5 1399.5l3.5 4 3.5 -4"/>
+<path d="M702 1393.5V1403.5"/>
+<path d="M698.5 1399.5l3.5 4 3.5 -4"/>
+<path d="M138 1481.5H702"/>
+<path d="M138 1471.5V1481.5"/>
+<path d="M420 1471.5V1481.5"/>
+<path d="M702 1471.5V1481.5"/>
+<path d="M420 1481.5V1491.5"/>
+<path d="M416.5 1487.5l3.5 4 3.5 -4"/>
+<path d="M208.5 1554.5H631.5"/>
+<path d="M420 1544.5V1554.5"/>
+<path d="M208.5 1554.5V1564.5"/>
+<path d="M205 1560.5l3.5 4 3.5 -4"/>
+<path d="M631.5 1554.5V1564.5"/>
+<path d="M628 1560.5l3.5 4 3.5 -4"/>
+<path d="M208.5 1632.5V1642.5H211"/>
+<path d="M211 1642.5V1652.5"/>
+<path d="M207.5 1648.5l3.5 4 3.5 -4"/>
+<path d="M631.5 1632.5V1642.5H629"/>
+<path d="M629 1642.5V1652.5"/>
+<path d="M625.5 1648.5l3.5 4 3.5 -4"/>
+<path d="M420 1737.2V1747.2"/>
+<path d="M420 1747.2V1757.2"/>
+<path d="M416.5 1753.2l3.5 4 3.5 -4"/>
+<path d="M420 1810.2V1820.2"/>
+<path d="M420 1820.2V1830.2"/>
+<path d="M416.5 1826.2l3.5 4 3.5 -4"/>
+</g>
+<text x="3" y="531.2" class="section">At every checkpoint · C1–C4 · four checks on the same commit</text>
+<text x="3" y="1674.5" class="section">Feature order · one review per family</text>
+<text x="4" y="1701.8" class="number">01</text>
+<text x="26" y="1701.8">Variant lookup</text>
+<text x="214" y="1701.8" class="number">02</text>
+<text x="236" y="1701.8">Findings and genosets</text>
+<text x="424" y="1701.8" class="number">03</text>
+<text x="446" y="1701.8">Literature</text>
+<text x="634" y="1701.8" class="number">04</text>
+<text x="656" y="1701.8">Ancestry</text>
+<text x="4" y="1727" class="number">05</text>
+<text x="26" y="1727">Polygenic scores</text>
+<text x="214" y="1727" class="number">06</text>
+<text x="236" y="1727">Summary</text>
+<text x="424" y="1727" class="number">07</text>
+<text x="446" y="1727">Discovery</text>
+<g id="B" class="job lead" transform="translate(2 1)">
+<title>B · Lead · Pin the fixes revision · Start</title>
+<desc>Confirm the fixes branch, freeze the starting commit and give each active owner a separate worktree.</desc>
+<rect width="836" height="47" rx="8"/>
+<text x="13" y="28" class="owner">B · Lead</text>
+<text x="133" y="28">Pin the fixes revision</text>
+</g>
+<g id="T1" class="job runtime" transform="translate(2 74)">
+<title>T1 · Runtime · Serialize PRS writes · After B</title>
+<desc>Test failed locks, contention and interrupted writes. Keep the compatible, fresh cache readable.</desc>
+<rect width="201.5" height="62" rx="8"/>
+<text x="12" y="21" class="owner">T1 · Runtime</text>
+<text x="12" y="42">Serialize PRS writes</text>
+</g>
+<g id="M1" class="job delivery" transform="translate(213.5 74)">
+<title>M1 · Delivery · Map focused tests · After B</title>
+<desc>Check the six test groups against the original inventory and document the separate upload and Docker checks.</desc>
+<rect width="201.5" height="62" rx="8"/>
+<text x="12" y="21" class="owner">M1 · Delivery</text>
+<text x="12" y="42">Map focused tests</text>
+</g>
+<g id="snap" class="job lead" transform="translate(425 74)">
+<title>B · Lead · Capture baseline · After B</title>
+<desc>Record the original mutations, fault locations, test inventory and both public interfaces while the three other owners start work.</desc>
+<rect width="201.5" height="62" rx="8"/>
+<text x="12" y="21" class="owner">B · Lead</text>
+<text x="12" y="42">Capture baseline</text>
+</g>
+<g id="T3a" class="job contracts" transform="translate(636.5 74)">
+<title>T3a · Contracts · Audit runbooks · After B</title>
+<desc>Reconcile token lifetimes, idle stop and restart guidance with the current configuration. Keep authentication behavior unchanged.</desc>
+<rect width="201.5" height="62" rx="8"/>
+<text x="12" y="21" class="owner">T3a · Contracts</text>
+<text x="12" y="42">Audit runbooks</text>
+</g>
+<g id="T2" class="job runtime" transform="translate(2 162)">
+<title>T2 · Runtime · Bound PRS refresh · After T1</title>
+<desc>Test timeouts, worker cleanup, duplicate requests and retries. Record the intended change to the public retry message.</desc>
+<rect width="201.5" height="62" rx="8"/>
+<text x="12" y="21" class="owner">T2 · Runtime</text>
+<text x="12" y="42">Bound PRS refresh</text>
+</g>
+<g id="M2" class="job delivery" transform="translate(213.5 162)">
+<title>M2 · Delivery · Add lint and type checks · M1 + mutation record</title>
+<desc>Check three pilot modules, wire the checks into CI and prove both tools catch deliberate errors.</desc>
+<rect width="272" height="62" rx="8"/>
+<text x="12" y="21" class="owner">M2 · Delivery</text>
+<text x="12" y="42">Add lint and type checks</text>
+</g>
+<g id="A0" class="job contracts" transform="translate(495.5 162)">
+<title>A0 · Contracts · Test API and import boundaries · T3a + baseline</title>
+<desc>Compare both transports, guard against imports from the server and verify each original mutation target.</desc>
+<rect width="342.5" height="62" rx="8"/>
+<text x="12" y="21" class="owner">A0 · Contracts</text>
+<text x="12" y="42">Test API and import boundaries</text>
+</g>
+<g id="T3b" class="job lead" transform="translate(2 294)">
+<title>T3b · Lead · Finish recovery guide · T3a + T1 + T2</title>
+<desc>Document lock failures, waiting and retries from observed behavior. Rehearse the instructions at C1.</desc>
+<rect width="201.5" height="76.2" rx="8"/>
+<text x="12" y="21" class="owner">T3b · Lead</text>
+<text x="12" y="42">Finish recovery guide</text>
+<text x="12" y="61" class="sub">Needs T3a + T1 + T2</text>
+</g>
+<g id="M3" class="job runtime" transform="translate(213.5 294)">
+<title>M3 · Runtime · Split upload worker · T2 + M2</title>
+<desc>Verify actual call order first. Preserve 11 outcomes, nine visible rows, cleanup and publication rules.</desc>
+<rect width="201.5" height="76.2" rx="8"/>
+<text x="12" y="21" class="owner">M3 · Runtime</text>
+<text x="12" y="42">Split upload worker</text>
+<text x="12" y="61" class="sub">Needs T2 + M2</text>
+</g>
+<g id="T4" class="job delivery" transform="translate(425 250)">
+<title>T4 · Delivery · Pin build inputs · After M2</title>
+<desc>Compare clean Python and image installs. Keep the release filter and test a conflicting constraint.</desc>
+<rect width="201.5" height="62" rx="8"/>
+<text x="12" y="21" class="owner">T4 · Delivery</text>
+<text x="12" y="42">Pin build inputs</text>
+</g>
+<g id="compare" class="job contracts" transform="translate(425 338)">
+<title>A0 · Contracts · Compare pinned environments · A0 + T2 + T4</title>
+<desc>Compare B under old and new packages, then compare the two revisions with identical pins. Separate package effects from T2 changes.</desc>
+<rect width="413" height="76.2" rx="8"/>
+<text x="12" y="21" class="owner">A0 · Contracts</text>
+<text x="12" y="42">Compare pinned environments</text>
+<text x="12" y="61" class="sub">Needs A0 + T2 + T4</text>
+</g>
+<g id="C1" class="job gate" transform="translate(2 440.2)">
+<title>C1 · Lead · Verify behavior and builds, then freeze the interface · All work above</title>
+<desc>Recheck with M3 integrated. Confirm the recovery guide, container packages, restart and short scale rehearsal. Approve only intentional differences.</desc>
+<rect width="836" height="47" rx="8"/>
+<path d="M17 17l6 6-6 6-6-6z" fill="none" stroke="var(--on-gate)" stroke-width="1.7"/>
+<text x="34" y="28" class="owner">C1 · Lead</text>
+<text x="133" y="28">Verify behavior and builds, then freeze the interface</text>
+</g>
+<g id="ordered" class="job lead" transform="translate(3 545.5)">
+<title>Lead · Ordered suite</title>
+<desc>Run lint, types, API comparison and the ordered suite. Compare coverage and test IDs, then integrate only the checked commit.</desc>
+<rect width="201" height="58" rx="8"/>
+<text x="12" y="21" class="owner">Lead</text>
+<text x="12" y="42">Ordered suite</text>
+</g>
+<g id="controls" class="job runtime" transform="translate(214 545.5)">
+<title>Verifier · Faults and shuffle</title>
+<desc>Run nine deliberate faults, compare mutation operators and check that the shuffled suite matches the ordered inventory.</desc>
+<rect width="201" height="58" rx="8"/>
+<text x="12" y="21" class="owner">Verifier</text>
+<text x="12" y="42">Faults and shuffle</text>
+</g>
+<g id="image" class="job delivery" transform="translate(425 545.5)">
+<title>Service verifier · Docker and restart</title>
+<desc>Test the served commit, upload, publication and restart on clean volumes. Include the short benchmark at C1 and after affected changes.</desc>
+<rect width="201" height="58" rx="8"/>
+<text x="12" y="21" class="owner">Service verifier</text>
+<text x="12" y="42">Docker and restart</text>
+</g>
+<g id="review" class="job contracts" transform="translate(636 545.5)">
+<title>Reviewer · Independent review</title>
+<desc>Reproduce defects on the integrated revision. The owner fixes them, the lead integrates and all checks repeat on the new commit.</desc>
+<rect width="201" height="58" rx="8"/>
+<text x="12" y="21" class="owner">Reviewer</text>
+<text x="12" y="42">Independent review</text>
+</g>
+<g id="M4" class="job lead" transform="translate(2 632.5)">
+<title>M4 · Code owners + lead · Move tests with each change in A1–A4 · Throughout A1–A4</title>
+<desc>Each owner moves direct tests and confirms patches run. The lead updates shared tests, fault locations, mutation targets, checked paths and the inventory.</desc>
+<rect width="836" height="47" rx="8" stroke-dasharray="5 3"/>
+<text x="13" y="28" class="owner">M4 · Code owners + lead</text>
+<text x="179" y="28">Move tests with each change in A1–A4</text>
+</g>
+<g id="A1base" class="job lead" transform="translate(2 705.5)">
+<title>A1 · Lead · Extract SQLite checks, then genotype decoding and scoring version · After C1</title>
+<desc>Publish the exact helper names and call signatures before the three owners branch.</desc>
+<rect width="836" height="47" rx="8"/>
+<text x="13" y="28" class="owner">A1 · Lead</text>
+<text x="133" y="28">Extract SQLite checks, then genotype decoding and scoring version</text>
+</g>
+<g id="score" class="job runtime" transform="translate(2 778.5)">
+<title>A1 · Runtime · Extract PRS scoring · After A1 base</title>
+<desc>Keep dosage, split sites, scoring and percentiles together. Compare scalar and panel results.</desc>
+<rect width="272" height="62" rx="8"/>
+<text x="12" y="21" class="owner">A1 · Runtime</text>
+<text x="12" y="42">Extract PRS scoring</text>
+</g>
+<g id="track" class="job delivery" transform="translate(284 778.5)">
+<title>A1 · Delivery · Move coverage lookup · After A1 base</title>
+<desc>Switch finer ancestry to the callable lookup. Keep gaps, missing tracks and filtered sites distinct.</desc>
+<rect width="272" height="62" rx="8"/>
+<text x="12" y="21" class="owner">A1 · Delivery</text>
+<text x="12" y="42">Move coverage lookup</text>
+</g>
+<g id="store" class="job contracts" transform="translate(566 778.5)">
+<title>A1 · Contracts · Extract PRS storage · After A1 base</title>
+<desc>Move the cache signature, projection, frequency SQL and freshness. Test catalog and coverage invalidation.</desc>
+<rect width="272" height="62" rx="8"/>
+<text x="12" y="21" class="owner">A1 · Contracts</text>
+<text x="12" y="42">Extract PRS storage</text>
+</g>
+<g id="A1switch" class="job lead" transform="translate(2 866.5)">
+<title>A1 · Lead · Switch both PRS builders, refresh and public callers · All three A1 jobs</title>
+<desc>Block MCP imports and compare worksheet, vectorized and cached values. Verify that changed inputs invalidate the cache.</desc>
+<rect width="836" height="47" rx="8"/>
+<text x="13" y="28" class="owner">A1 · Lead</text>
+<text x="133" y="28">Switch both PRS builders, refresh and public callers</text>
+</g>
+<g id="stats" class="job runtime" transform="translate(2 939.5)">
+<title>A2 · Runtime · Share summary statistics · After A1 switch</title>
+<desc>Use one version 3 implementation for stored and live results. Test the stale frequency fallback.</desc>
+<rect width="413" height="62" rx="8"/>
+<text x="12" y="21" class="owner">A2 · Runtime</text>
+<text x="12" y="42">Share summary statistics</text>
+</g>
+<g id="race" class="job delivery" transform="translate(425 939.5)">
+<title>A2 · Delivery · Test publication during a read · A1 switch + M3</title>
+<desc>Prove the pause runs between the two reads. In a disposable copy, removing request pinning must expose a mixed genome.</desc>
+<rect width="413" height="62" rx="8"/>
+<text x="12" y="21" class="owner">A2 · Delivery</text>
+<text x="12" y="42">Test publication during a read</text>
+</g>
+<g id="A2switch" class="job lead" transform="translate(2 1027.5)">
+<title>A2 · Lead · Switch summary consumers and retarget the pause · Both A2 jobs</title>
+<desc>Update the clinical, lineage and live summary consumers. Ensure the pause still intercepts the live read.</desc>
+<rect width="836" height="47" rx="8"/>
+<text x="13" y="28" class="owner">A2 · Lead</text>
+<text x="133" y="28">Switch summary consumers and retarget the pause</text>
+</g>
+<g id="C2" class="job gate" transform="translate(2 1100.5)">
+<title>C2 · Lead · Verify all three offline builders and publication consistency · After A2 switch</title>
+<desc>Check score parity, stored and live statistics, and the request race. Run the four checkpoint jobs on this SHA.</desc>
+<rect width="836" height="47" rx="8"/>
+<path d="M17 17l6 6-6 6-6-6z" fill="none" stroke="var(--on-gate)" stroke-width="1.7"/>
+<text x="34" y="28" class="owner">C2 · Lead</text>
+<text x="133" y="28">Verify all three offline builders and publication consistency</text>
+</g>
+<g id="A3base" class="job lead" transform="translate(2 1173.5)">
+<title>A3 · Lead · Extract the tool guard, paging and response limits · After C2</title>
+<desc>Preserve signatures, decorator order and genome scope. Assign every shared helper and test to one owner.</desc>
+<rect width="836" height="47" rx="8"/>
+<text x="13" y="28" class="owner">A3 · Lead</text>
+<text x="133" y="28">Extract the tool guard, paging and response limits</text>
+</g>
+<g id="calls" class="job runtime" transform="translate(2 1246.5)">
+<title>A3 · Runtime · Resolve genotype calls · After A3 base</title>
+<desc>Extract strand, quality and frequency logic while preserving each domain’s interpretation.</desc>
+<rect width="272" height="62" rx="8"/>
+<text x="12" y="21" class="owner">A3 · Runtime</text>
+<text x="12" y="42">Resolve genotype calls</text>
+</g>
+<g id="coords" class="job delivery" transform="translate(284 1246.5)">
+<title>A3 · Delivery · Normalize coordinates · After A3 base</title>
+<desc>Extract liftover and normalization. Test strict IDs and the missing-chain error.</desc>
+<rect width="272" height="62" rx="8"/>
+<text x="12" y="21" class="owner">A3 · Delivery</text>
+<text x="12" y="42">Normalize coordinates</text>
+</g>
+<g id="text" class="job contracts" transform="translate(566 1246.5)">
+<title>A3 · Contracts · Extract text search · After A3 base</title>
+<desc>Move PubMed access, retractions, keyword and full-text query parsing. Preserve frozen retrieval inputs.</desc>
+<rect width="272" height="62" rx="8"/>
+<text x="12" y="21" class="owner">A3 · Contracts</text>
+<text x="12" y="42">Extract text search</text>
+</g>
+<g id="helpers" class="job lead" transform="translate(2 1334.5)">
+<title>A3 · Lead · Join helpers and extract shared context and trait rules · Three A3 extractions</title>
+<desc>Move upload, panel and genotype context, then grade and direction rules. Make each new import executable.</desc>
+<rect width="836" height="47" rx="8"/>
+<text x="13" y="28" class="owner">A3 · Lead</text>
+<text x="133" y="28">Join helpers and extract shared context and trait rules</text>
+</g>
+<g id="clinical" class="job runtime" transform="translate(2 1407.5)">
+<title>A3 · Runtime · Clinical and PGx callers · After A3 helpers</title>
+<desc>Switch both callers. Check conflicts, weak references, placeholders and failed nested calls.</desc>
+<rect width="272" height="62" rx="8"/>
+<text x="12" y="21" class="owner">A3 · Runtime</text>
+<text x="12" y="42">Clinical and PGx callers</text>
+</g>
+<g id="ancestry" class="job delivery" transform="translate(284 1407.5)">
+<title>A3 · Delivery · Lineage and ancestry · After A3 helpers</title>
+<desc>Migrate cached and live reads, check lineage weights and remove private tool dependencies.</desc>
+<rect width="272" height="62" rx="8"/>
+<text x="12" y="21" class="owner">A3 · Delivery</text>
+<text x="12" y="42">Lineage and ancestry</text>
+</g>
+<g id="retrieval" class="job contracts" transform="translate(566 1407.5)">
+<title>A3 · Contracts · Resources and retrieval · After A3 helpers</title>
+<desc>Switch vocabulary, resource handlers and evaluation imports. Preserve guarded calls, paging and usage events.</desc>
+<rect width="272" height="62" rx="8"/>
+<text x="12" y="21" class="owner">A3 · Contracts</text>
+<text x="12" y="42">Resources and retrieval</text>
+</g>
+<g id="C3" class="job gate" transform="translate(2 1495.5)">
+<title>C3 · Lead · Remove reverse imports and verify both transports · All three migrations</title>
+<desc>Check deferred imports, registrations, error handling, one usage event per tool call and restoration of the previous genome.</desc>
+<rect width="836" height="47" rx="8"/>
+<path d="M17 17l6 6-6 6-6-6z" fill="none" stroke="var(--on-gate)" stroke-width="1.7"/>
+<text x="34" y="28" class="owner">C3 · Lead</text>
+<text x="133" y="28">Remove reverse imports and verify both transports</text>
+</g>
+<g id="move" class="job lead" transform="translate(2 1568.5)">
+<title>A4 · Lead · Move one feature family · C3 or prior review</title>
+<desc>Keep the seven public adapters in place. Integrate one family per commit, with its tests and caller changes.</desc>
+<rect width="413" height="62" rx="8"/>
+<text x="12" y="21" class="owner">A4 · Lead</text>
+<text x="12" y="42">Move one feature family</text>
+</g>
+<g id="scan" class="job contracts" transform="translate(425 1568.5)">
+<title>A4 · Contracts · Scan one family ahead · Alongside each move</title>
+<desc>Trace upcoming callers, shared functions, fault locations and patches. Send the lead only the references that need action.</desc>
+<rect width="413" height="62" rx="8"/>
+<text x="12" y="21" class="owner">A4 · Contracts</text>
+<text x="12" y="42">Scan one family ahead</text>
+</g>
+<g id="familyReview" class="job contracts" transform="translate(2 1761.2)">
+<title>A4 · Reviewer · Review each commit before the next move · Each family commit</title>
+<desc>Compare with C1 and trace the new callers. Return defects to the owner, then recheck the corrected commit before the lead proceeds.</desc>
+<rect width="836" height="47" rx="8"/>
+<text x="13" y="28" class="owner">A4 · Reviewer</text>
+<text x="133" y="28">Review each commit before the next move</text>
+</g>
+<g id="C4" class="job gate" transform="translate(2 1834.2)">
+<title>C4 · Lead · Final verification and integration · All seven reviews</title>
+<desc>Confirm the clean dependency graph, seven thin adapters and four other registered tools. Close only when all four reports agree on one commit.</desc>
+<rect width="836" height="47" rx="8"/>
+<path d="M17 17l6 6-6 6-6-6z" fill="none" stroke="var(--on-gate)" stroke-width="1.7"/>
+<text x="34" y="28" class="owner">C4 · Lead</text>
+<text x="133" y="28">Final verification and integration</text>
+</g>
+</g>
+</svg>
