@@ -1,0 +1,13 @@
+Initialization  Alpha. next tool genotype 1/1
+Active before corruption {'job_id': 'Beta'}
+After corruption {'job_id': 'Alpha'} {'name': 'Alpha'}
+One live row, cached total returned 0
+Committed table in live / downloaded file 1 0
+Oversized position escaped guard OverflowError
+rs99 [('1', 15, 'A', 'C'), ('2', 15, 'A', 'C')] homozygous_reference
+rs99 [('2', 15, 'A', 'C'), ('1', 15, 'A', 'C')] no_coverage
+rs99 [('1', 100, 'G', 'A'), ('1', 15, 'G', 'A')] homozygous_reference
+rs99 [('1', 15, 'G', 'A'), ('1', 100, 'G', 'A')] homozygous_reference
+Contradictory calls, trait ('G', 'T') catalog None
+Downloads after PMID failure ['sqlite', 'pmids']
+Keep-awake setup failed, job state {'state': 'queued'}
