@@ -1,9 +1,11 @@
 """Container-side synthetic fixtures and probes for tests.check_image only."""
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
+import pwd
 import re
 import sqlite3
 import subprocess
@@ -16,6 +18,7 @@ from pathlib import Path
 
 import httpx
 
+from mcp_server import prs_store
 from mcp_server.schemas import ErrorOut, GenomeSummaryOut, VariantsOut
 from tests import test_e2e_ingest as fixture
 from tests.service_client import Session, bearer, client, expect, initialize
@@ -23,6 +26,8 @@ from tests.service_client import Session, bearer, client, expect, initialize
 BASE = "http://127.0.0.1:8080"
 DATA = Path("/data/data")
 UPLOADS = Path("/data/uploads")
+OWNERSHIP_PROBE = DATA / "ownership-probe"
+SYMLINK_TARGET = Path("/data/symlink-target")
 A = fixture.INPUT_VCF.replace("chr1,length=15>", f"chr1,length={fixture.GRCH37_CHR1_LENGTH}>")
 B = A.replace("\tA\tG\t60", "\tA\tT\t60").replace("0/1:30", "1/1:30")
 # Catalogs are seeded, PRS absent, and the local PMID index deliberately has no hits.
@@ -61,6 +66,43 @@ def seed():
     fixture._build_snpedia(DATA / "snpedia.db")
     with closing(sqlite3.connect(DATA / "snpedia_rsid2pmid.sqlite")) as db:
         db.execute("CREATE TABLE rsid2pmid (rsid TEXT, pmid TEXT)")
+
+
+def seed_ownership_probe():
+    app = pwd.getpwnam("appuser")
+    OWNERSHIP_PROBE.mkdir()
+    os.chown(OWNERSHIP_PROBE, app.pw_uid, app.pw_gid)
+    wrong_group = OWNERSHIP_PROBE / "wrong-group"
+    wrong_group.touch()
+    os.chown(wrong_group, app.pw_uid, 0)
+    SYMLINK_TARGET.mkdir()
+    (SYMLINK_TARGET / "untouched").touch()
+    (OWNERSHIP_PROBE / "link").symlink_to(SYMLINK_TARGET, target_is_directory=True)
+
+
+def check_catalog_ownership(*, restarted):
+    catalog = DATA / "snpedia.db"
+    owner = (os.geteuid(), os.getegid())
+    for path in (catalog, Path("/data/ref/GRCh37_chr.fa.gz"), OWNERSHIP_PROBE / "wrong-group"):
+        stat = path.stat()
+        assert (stat.st_uid, stat.st_gid) == owner, f"startup did not repair ownership of {path}"
+    for path in (SYMLINK_TARGET, SYMLINK_TARGET / "untouched"):
+        stat = path.stat()
+        assert (stat.st_uid, stat.st_gid) == (0, 0), f"ownership repair followed a symlink to {path}"
+
+    identity = {
+        "sha256": hashlib.sha256(catalog.read_bytes()).hexdigest(),
+        "signature": prs_store.precompute_sig(str(catalog)),
+    }
+    snapshot = OWNERSHIP_PROBE / "catalog-identity.json"
+    if restarted:
+        before = json.loads(snapshot.read_text())
+        assert identity["sha256"] == before["sha256"], "restart changed catalog bytes"
+        assert identity["signature"] == before["signature"], "restart invalidated the catalog signature"
+        print("Restart preserved catalog ownership, bytes and PRS signature")
+    else:
+        snapshot.write_text(json.dumps(identity))
+        print("Startup repaired root and group ownership without following the symlink")
 
 
 def wait_until(description, predicate, timeout=45):
@@ -258,6 +300,8 @@ def resume(http):
 def run(step, commit):
     with client(BASE) as http:
         health(http, commit)
+        if step in ("publish-a", "interrupt-b", "resume-b"):
+            check_catalog_ownership(restarted=step != "publish-a")
         if step in ("publish-a", "broken-schema"):
             job = upload(http, "A")
             published(http, job, "A")
@@ -297,5 +341,6 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["seed"]:
         print("Expected worker outcomes", PHASES)
         seed()
+        seed_ownership_probe()
     else:
         run(*sys.argv[1:])
