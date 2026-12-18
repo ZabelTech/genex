@@ -467,25 +467,37 @@ lookup.
   track drops the old scores in the same transaction. The precompute captures
   the track revision together with the intervals, then checks the revision again
   under a write lock before publishing. A changed revision aborts publication.
-- **Query-time policy (skip-misses, degrade gracefully):** the tool reads only rows whose
-  `catalog_sig` matches the served `prs.db`. A score with no fresh precompute is **skipped**
-  (not scored live — the live scan is gone); but if matched scores exist and *none* are
-  precomputed, that is stale/missing precompute, not "no matches", so the tool raises an
-  actionable error pointing at this script. The query, follow-up hints and automatic
+- **Query-time policy.** The tool reads only rows whose `catalog_sig` matches
+  the served `prs.db`. It returns available matches and skips individual
+  missing scores. An empty query result stays empty. When scores match but
+  *none* have a fresh precompute, the tool returns a `prs_precomputed` error.
+  Its suggestion says to retry later if a refresh started or was already
+  running. Otherwise it suggests retrying the query and running the builder
+  if the problem persists. The query, follow-up hints and automatic
   refresh require every column listed above, even with a matching signature. Missing
   `ref_frac` or `abs_sum` makes the table stale. Percentile, coverage caveats and
   ancestry flags are computed at query time. A catalog rebuild changes the file
   signature and triggers the automatic refresh below.
-- **Automatic refresh** (`mcp_server/prs_refresh.py`). The webapp's startup, and a query
-  that hits the stale/missing case above, call `refresh_prs_precompute()`. It runs this
-  script with `--if-stale` for the served genome in a background thread (deduplicated
-  in-process); the error's suggestion then says a refresh is running. The script takes
-  an exclusive lock file next to the genome, so it serialises with the upload pipeline's
-  own precompute step, and `--if-stale` skips when a fresh precompute (all scores, current
-  signature) already exists. While it (or an upload pipeline) runs, `keep_awake()` pings
-  the app's public `/health` through the Fly proxy, so a scale-to-zero machine is not
-  stopped mid-job.
-- **CLI:** `--genome`, `--prs`, `--if-stale`.
+- **Automatic refresh.** Web startup and the stale query case above call
+  `mcp_server.prs_refresh.refresh_prs_precompute()`. One background thread
+  per genome path runs the builder with `--if-stale` in each process.
+  Finishing workers remove their own entries, so a later trigger can retry.
+  Both upload and background precompute allow six hours including lock
+  wait. On timeout the supervisor kills and reaps the child. SQLite retains
+  the last committed result. The next trigger rechecks freshness, including
+  a commit that completed just before timeout. The web worker treats PRS
+  enrichment as optional. Keep-awake requests are best effort.
+- **Writer contract.** Every writer takes an exclusive `flock` on
+  `<genome>.prs-precompute.lock` before scoring and holds it through
+  publication. Keep the file in place. The app user must be able to create
+  or reopen it for writing. After waiting, `--if-stale` checks the complete
+  catalog again. If the lock cannot be opened or acquired, only a read-only
+  `--if-stale` check with a fresh cache and compatible genome can succeed.
+- **CLI.** `--genome`, `--prs` and `--if-stale` select the inputs and skip
+  policy. Exit 0 means rebuilt or verified fresh. With an existing genome,
+  a missing catalog returns 2. A required write without a lock, an invalid
+  upload schema or an input change at publication returns 1. See the
+  [recovery procedure](../../DEPLOY.md#automatic-scoring-and-recovery).
 
 Run order: `build_prs_models.py`, then `build_prs_distributions.py` (reads the former's
 output), then — **per genome** — `build_prs_precomputed.py` (reads the catalog + that

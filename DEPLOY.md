@@ -418,26 +418,58 @@ new result has been verified. There is no in-place upgrade of an old upload.
 
 ## PRS catalog rollout (prs-scoring spec)
 
-What runs **automatically**:
+### Automatic scoring and recovery
 
-- **New upload.** The pipeline estimates a coverage track from the VCF's own depth
-  (`estimate_callable_regions.py`, 20 kb gap default), or ingests an uploaded
-  mosdepth/BED one. It then precomputes every PRS (`build_prs_precomputed.py`).
-- **Deploy / prs.db swap.** At startup, and whenever a `polygenic_scores` query
-  finds the served genome's precompute stale, a background
-  `build_prs_precomputed.py --if-stale` rebuilds it (112 min measured on rz2 for 2.7k
-  scores, not the ~30 min this used to say). It
-  is serialised with the pipeline by a lock file. Its log is
-  `uploads/<id>/prs_refresh.log`.
-- **Scale-to-zero.** While a pipeline job or refresh runs, the app requests its own
-  public `/health` every minute through the Fly proxy (`mcp_server/prs_refresh.py`
-  `keep_awake`). This stops `auto_stop_machines` from halting the job. No manual
-  `--autostop=off` is needed. The URL is `https://$FLY_APP_NAME.fly.dev/health`;
-  override it with `GENOSCOPE_KEEPAWAKE_URL`.
+After ingesting a supplied coverage BED or estimating coverage from the VCF
+(20 kb gap by default), the upload worker attempts to score the catalog. A
+missing catalog marks this step `skipped`. A blocked write or timeout marks it
+`failed`. Either way, an otherwise successful annotation can still publish.
 
-**Manual and off-box (heavy):** rebuilding the reference distributions. It needs
-the 1000G panel and hours of CPU, so it runs on a build box (e.g. rz1, which keeps
-the EUR panel under `/srv/genex/panel`), never on Fly:
+Web startup checks the served genome against the installed catalog. A
+`polygenic_scores` query also triggers a check if it matches scores but none
+has a usable cached result. The `prs_precomputed` error reports whether
+a refresh started or was already running. In either case, check progress
+before retrying. If no refresh started, retry the query and investigate a persistent
+error using the steps below. One refresh on rz2 took 112 minutes for about 2,700
+scores. Duration varies with the inputs and any wait for another writer.
+
+1. Check `uploads/<id>/prs_refresh.log` for `started`, `succeeded`,
+   `skipped (no catalog)`, `failed` or `timed out`. Success also covers a
+   cache that became fresh while waiting. The application logger records
+   skipped triggers, thread startup failures and local log failures.
+   The upload step reports its outcome separately in `run.log`.
+2. Verify that every writer uses the same genome path on a filesystem that
+   supports `flock`. The app user needs permission to create the sidecar
+   `result.sqlite.prs-precompute.lock` beside the genome and open it for
+   writing. **Leave the sidecar in place.** Its presence alone does not mean
+   a writer is active. Deleting it can let writers lock different files.
+3. Both managed PRS commands have a six-hour limit including lock wait.
+   After a timeout or restart, keep the last committed cache. A new trigger
+   rechecks freshness and can reuse a commit that finished just before the
+   timeout. For a manual retry, set `JOB_ID` to the published job's ID.
+   Run this from the app root as the app user, using the final catalog path.
+
+   ```sh
+   python build_prs_precomputed.py --if-stale \
+       --genome "uploads/$JOB_ID/result.sqlite" --prs data/prs.db
+   ```
+
+   The direct CLI waits for the lock without the web worker's deadline.
+   Exit 0 means rebuilt or already fresh, 2 means the catalog is missing,
+   and 1 indicates failure. Resolve permission or input errors before
+   retrying. For an incompatible genome, reprocess the original VCF and
+   any supplied coverage BED as a new upload. Verify the result with
+   `polygenic_scores` before retiring any inputs.
+
+During upload or refresh, the app makes best-effort requests to
+`https://$FLY_APP_NAME.fly.dev/health` every minute by default to reduce
+idle stops. Override the URL with `GENOSCOPE_KEEPAWAKE_URL`. A restart
+can still interrupt a job.
+
+### Rebuild reference distributions off the serving machine
+
+This step needs the 1000G panel and hours of CPU. Run it on a build box
+such as rz1, which keeps the EUR panel under `/srv/genex/panel`.
 
 ```sh
 python build_prs_distributions.py --prs-db prs.db --panel eur.vcf.gz \
