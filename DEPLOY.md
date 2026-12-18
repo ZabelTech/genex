@@ -18,6 +18,9 @@ the already-built local artifacts onto the volume once (step 3).
 
 ## 0. This release, in order
 
+For an existing installation, start with the
+[upgrade and rollback procedure](#deploying-the-current-upload-format).
+
 The uploader builds per-genome data from the original VCF using the installed catalogs.
 Every step below has its own section later in this file with the details; this
 is the order and what it costs. Nothing here is optional unless marked: a
@@ -41,7 +44,7 @@ files already, so they need no build.
 
 | # | Step | Cost |
 |---|---|---|
-| 6 | **Automatic since 2026-12-14** — the same `catalogs` phase prepares this before `build_allele_freq.py` runs. Manually: `FREQ_ONLY=1 bash setup.sh` | the prepared 1000 Genomes sites file | 3 m 44 s measured on rz; 5 m 46 s on rz2 including the 1.4 GB download. Output 881 MB + 2.2 MB index; the raw download is deleted afterwards. **Without it `build_allele_freq.py` exits 2 and the genome silently gets no population frequencies** — that is what happened to the 2026-12-12 rz2 upload, and why this is no longer a step anyone has to remember |
+| 6 | **Operator step before upload** — stage sites and index as described in §3, or run `FREQ_ONLY=1 bash setup.sh` | the prepared 1000 Genomes sites file | ~1.4 GB download, 881 MB + 2.2 MB index. Uploads skip missing default sites and have no population frequencies. |
 | 7 | `build_allele_freq.py --genome uploads/<id>/result.sqlite`, per genome | 4 m 38 s measured; 3 m 47 s on rz2 (4,870,614 rows, 4,072,980 with a frequency, 797,622 not in the sites file). The genome file grows 486 MB → 761 MB (504 → 779 MB on rz2) |
 | 8 | `build_genome_summary.py --genome uploads/<id>/result.sqlite`, per genome | **not optional in practice**: without it `genome_summary` takes 20.7 s on a real genome, and `lineage` pays a bounded probe instead of the stored statistics. 29 s to run on rz2. The "well under a second" this used to claim did **not** hold there: with a valid cache (`meta.genome_summary_stats`, row_count matching `variants` exactly) the tool still answers in **2.8 s warm**, so the remaining cost is in the other sections, not the variant scan |
 
@@ -91,7 +94,7 @@ fly secrets set GENOSCOPE_OAUTH_JWKS_URL="$APP/.well-known/jwks.json"
 fly secrets set GENOSCOPE_OAUTH_RESOURCE="$APP/mcp"
 fly secrets set GENOSCOPE_ALLOWED_SUBJECTS=<you>     # = GENOSCOPE_AS_USERNAME
 
-# Literature pipeline (NCBI E-utilities / PMC)
+# Optional literature pipeline credentials. Upload permissions are separate.
 fly secrets set NCBI_EMAIL=<email> NCBI_API_KEY=<key>
 ```
 
@@ -165,8 +168,8 @@ query data and remove expired copies under your retention policy.
 The volume is empty after creation. Push the pre-built local `ref/` plus the
 **universal** query DBs — no re-download, no re-normalize. **Do not push
 `pubmed.sqlite`:** it's genome-specific (only papers cited for the served
-genome's rsIDs), so the box builds it on first upload (step 4) by fetching the
-metadata from NCBI itself. The seeded `snpedia.db` / `litvar_rsid2pmid.sqlite` /
+genome's rsIDs). Fetching metadata needs explicit upload permission (step 4).
+The seeded `snpedia.db` / `litvar_rsid2pmid.sqlite` /
 `snpedia_rsid2pmid.sqlite` are universal — they're the rsID→PMID maps the on-box
 literature pipeline joins against (and `snpedia.db` is queried directly).
 
@@ -381,9 +384,9 @@ curl -s -o /dev/null -w '%{http_code}\n' https://<app>.fly.dev/upload   # 401 (n
 
 Then in a browser, log in at `/login`, upload a VCF and watch the job.
 Verify that status is `done` and that the SQLite download and MCP results are
-available. With automatic selection, MCP serves the genome with the newest
-publication marker. The web status page can reattach to a newer unfinished job
-while MCP continues to serve the last published genome.
+available. Check `/current` for `selection_state` and `active_job_id`. The
+`job_id` field can point to an unfinished upload while MCP continues to serve
+the previous activation. Direct mode overrides the registry.
 
 The single-machine idle-stop settings in both Fly files supersede the
 deployment spec's original always-on guidance. The app makes best-effort public
@@ -393,15 +396,10 @@ status and downloads from the volume. An interrupted annotation can appear in
 the status UI as an error without downloads. Reprocess the original VCF and
 any supplied coverage BED as a new job.
 
-The same job also **builds the PubMed corpus on the box**: the literature
-pipeline resolves the genome's rsIDs → PMIDs against the seeded maps, fetches
-~158k PMIDs' metadata from NCBI (multi-hour — sized for in spec §3), writes
-`uploads/<id>/pubmed.sqlite`, and `pmid_metadata.py` builds its `articles_fts`
-relevance index in the same file. The MCP then serves that file via the
-genome-sibling resolution (`config.pubmed_db_path`) — no manual step. Verify
-afterwards by calling `search_literature` and confirming it returns ranked hits.
-Note: metadata fetching is windowed to bound memory (`pmid_metadata.py`); an
-unbounded earlier version OOM-killed the 8 GB host at whole-genome scale.
+For uploads with permission to fetch metadata and matching PMIDs, check
+the metadata stage and verify ranked hits with `search_literature`. A full
+corpus build may take hours. See the [outbound settings](#3-prepare-catalogs-and-control-outbound-access)
+before authorizing any disclosure.
 
 ### Rehearse locally before deployment
 
@@ -415,56 +413,208 @@ rehearsal, the shuffled suite and the mutation checks.
 
 ## Deploying the current upload format
 
-**Keep the original single-sample VCF and matching coverage BED, if supplied.**
-Reprocess incompatible uploads as new jobs. Keep the previous files until the
-new result has been verified. There is no in-place upgrade of an old upload.
+**Keep the old image, installation and original single-sample VCFs with their
+matching coverage BEDs. Work on a private copy with public traffic disabled.**
+The registry controls which upload MCP serves. Completed jobs can still be
+downloaded by ID independently of selection. Keep jobs outside the serving
+tree if their identity, ownership or release status is uncertain.
 
-- Automatic selection requires a positive `meta.published_ns` written by the
-  worker. Jobs without the marker are ignored. `pending` never qualifies.
-- The server expects the complete `variants` and `meta` tables produced by
-  `webapp.py`. A VCF may lack DP or GQ. The parser stores those values as NULL.
-  An explicit `GENOME_DB` selects a database directly and uses the same schema.
-- Direct `GENOME_DB` reads require `meta.build` to identify GRCh37. The aliases
-  `hg19`, `b37`, and `37` are accepted. Missing, unknown, and incompatible values
-  return a structured error. Reprocess the original VCF with the current uploader
-  against the supported GRCh37 reference. Obtain a GRCh37 VCF first if the source
-  uses a different assembly. Verify the new result, then point `GENOME_DB` at its
-  `result.sqlite` and reconnect MCP clients.
-- Coverage is optional. A supplied or estimated track must include its source
-  and revision in `callable_regions_meta`. A nearby BED filename cannot establish
-  how the track was made.
-- A per-upload PubMed corpus requires the current evidence and MeSH columns.
-  Recreate incompatible corpora from their source data. Stale or incomplete
-  per-genome PRS caches can be regenerated against the installed catalog.
+### 1. Freeze and inventory
 
-### Catalogs and verification
-
-1. For a catalog built with the old coordinate fallback, ingest the original
-   GRCh37-harmonised PGS files into a fresh database with `build_prs_models.py`,
-   preserving the category map. Check the skipped scores and dropped rows.
-   Incremental mode retains existing models. Rebuild any model previously
-   imported from a partial file from its complete source. For every upgrade
-   from scoring v2 to v3, regenerate reference distributions with
-   `--force --population EUR --fill-eaf` as shown below. The server withholds
-   percentiles from earlier scoring versions until this step succeeds.
-2. Run `python build_pop_freq.py data/snpedia.db` to apply the strand and
-   missing-cell corrections. Install the final PRS catalog at its serving
-   path before refreshing genome scores. The freshness check includes file
-   identity.
-3. Upload the original VCF and any matching coverage BED. The pipeline
-   generates the coverage track, scores, frequencies, summary and literature
-   corpus when their inputs are available. Review failed or skipped steps.
-4. Verify the selected job, its coverage source and its score freshness.
-   Check known filtered positions if the raw input contains any. Confirm that
-   the summary's row count matches the new genome.
-5. If the same LD map was imported under different population labels such
-   as `EUR` and `eur`, reload that population once from its authoritative BED.
-   The reader leaves affected findings ungrouped until the ambiguity is
-   removed. A single existing label needs no migration.
+1. Pause automatic deployment and drain queued and running releases. Stop
+   admission, drain workers, refreshes and exports, then stop all writers.
+   Record the running image ID or immutable registry digest, commit, settings,
+   secrets **references**, volume identity, selected subject and known calls
+   from the old installation. Include direct database and catalog overrides.
+   Protect these records, inventories, logs, backups and exports as sensitive.
+2. Take a consistent offline snapshot of the **whole** tree including hidden
+   files, locks and SQLite sidecars. Keep the original read-only. Test the
+   old image against its own isolated restore before proceeding. Never attach
+   old selectors to mixed or upgraded data. If a journal, WAL or SHM remains,
+   preserve it and use SQLite recovery and checkpointing on a separate repair
+   copy with the old software. Do not remove sidecars to pass the check.
+3. From a separate checkout with candidate dependencies, run the following
+   twice on a stopped, read-only mount of the standalone data. Write reports
+   **outside** that mount. Set the destination to the existing filesystem
+   for copies. Supply scratch and concurrent download estimates as described
+   below. For direct mode add `--direct path/under/root.sqlite`. For each
+   intended rebuild add `--reprocess JOB_ID provided` or `--reprocess JOB_ID none`
+   according to the original coverage record. Missing, empty or ambiguous
+   source files for those jobs block the command.
 
    ```sh
-   python build_ld_blocks.py eur_ld_blocks.bed --snpedia data/snpedia.db --population EUR
+   set -eu
+   umask 077
+   for n in 1 2; do
+     python -B -m tests.rehearse_migration inventory "$SOURCE" \
+       --destination "$DEST" --scratch-bytes "$SCRATCH" --transfers "$CONCURRENT" \
+       > "$REPORTS/inventory-$n.json"
+   done
+   cmp "$REPORTS/inventory-1.json" "$REPORTS/inventory-2.json"
    ```
+
+   Review every job, input and coverage hash, row count, build, coverage
+   source and revision, publication ID, registry and catalog versions. The
+   manifest covers relative names and file SHA-256s. It rejects symlinks,
+   so inventory the actual volume root, e.g. `/data`, outside the app's
+   symlink tree. Include external inputs and catalogs separately. Record
+   upstream releases alongside checksums when SQLite has no version stamp.
+   Check source hashes against independent upload records. A successful
+   scan alone cannot establish consent, identity or compatibility.
+4. Reserve at least **two additional full copies** (isolated rollback and
+   candidate), plus scratch and one `page_count × page_size` copy per concurrent
+   SQLite transfer, including resumes. The command uses the largest current
+   genome for each transfer. Include projected growth of those exports,
+   extra restores, catalog builds, new jobs, temporary outputs, journals,
+   writes and WAL retained during backups, allocation overhead and a safety
+   margin in `SCRATCH` (bytes). Check space and inodes per filesystem, quotas
+   and snapshot growth separately. Unlinked transfers consume space until
+   close. On any shortfall, stop and provision more space before copying.
+   Verify each copy's manifest before changing it.
+
+### 2. Choose the recovery path on the candidate copy
+
+Run commands as the app user on the final candidate filesystem with write
+access to working directories and SQLite sidecars. Check ownership inside
+restored job directories. The entrypoint only changes the owner of the
+top-level uploads directory. Unset `GENOME_DB`
+for upload mode. Run one path at a time, keeping the service isolated.
+Never infer selection from timestamps, directory order or `.last-upload`.
+
+| Inventory | Action |
+| --- | --- |
+| Empty or deliberately cleared | Keep it empty until an intended new upload. |
+| Old result with a positive `meta.published_ns`, no publication ID or job binding | After identity and schema checks, explicitly adopt only the chosen compatible ID. Adoption writes an ID and job binding on the copy and discards unverified literature proof. |
+| Modern completed result | Check the bound job and publication ID against the saved record. A copied registry may point to a different inode. Verify and explicitly activate the selected ID on the final volume when required. |
+| Missing, invalid or nonpositive marker, incompatible schema, interrupted or `pending` job | Never adopt, stamp or edit it into service. Reprocess the original inputs as a new job. If inputs are missing, recover verified originals first or keep that result unavailable. |
+| Mixed jobs, missing registry with `.registry-created`, damaged registry, mismatch or ambiguous identity | Stop admission. Preserve the evidence. Establish the intended selection from independent records. Resolve busy databases under the existing lock first. Recover a verified copy or explicitly activate the verified ID. Withhold service if identity cannot be proved. |
+
+Compare the subject, expected variant count, known genotypes and GRCh37
+reference against trusted records before acting. Check `PRAGMA integrity_check`,
+the complete uploader schema and any `callable_regions_meta` source and
+revision. A nearby BED cannot establish coverage provenance. For upload mode
+choose **one** command, substituting the verified ID.
+
+```sh
+python -m mcp_server.publication activate "$JOB_ID" --uploads /data/uploads --adopt-legacy
+python -m mcp_server.publication activate "$JOB_ID" --uploads /data/uploads
+```
+
+A populated pre-registry tree can reject new submissions. If there is no
+verified target, start with a **fresh empty uploads directory** on another
+working copy, keeping the old tree intact outside serving paths. Prepare the
+catalogs below first. Submit each original VCF and matching BED via authenticated
+`/upload`. Require GRCh37, chr naming, declared chr1 length 249250621 and
+contig declarations matching the indexed FASTA and normalized dbSNP bundle.
+Obtain compatible originals if needed. Record the old-to-new job mapping and
+verify optional demographics. The worker activates each completed upload
+on this isolated copy. Explicitly select the intended final job before
+cutover. Recheck the mapping and active ID on reruns to avoid duplicate
+uploads or needless generation changes.
+
+**Direct installations.** `GENOME_DB` overrides the registry. A direct
+database needs the complete uploader schema and exactly one nonempty
+`meta.build` identifying GRCh37 (`hg19`, `b37` and `37` also work). Reprocess
+missing, unknown or incompatible builds via the isolated uploader. Verify the
+result, then change the override to its new path while stopped, or atomically
+replace a standalone database after draining clients and writers. Never
+rewrite a subject in place. Keep the old path and database for rollback.
+In-place PRS refresh is supported.
+
+### 3. Prepare catalogs and control outbound access
+
+- Seed frequency sites and index before uploads (§3). The uploader passes
+  `--skip-sites`. It never fetches missing sites.
+- For catalogs built with coordinate fallback or partial files, import
+  complete GRCh37-harmonised PGS files into a fresh database with
+  `build_prs_models.py`, preserving the category map. Check skipped scores
+  and dropped rows. Incremental mode retains existing models.
+- Scoring **v4** abstains on selected symbolic split siblings and handles
+  mixed-case genotypes consistently. Rebuild reference distributions on a
+  catalog copy using the panel procedure below with `--force --fill-eaf` and
+  the correct population. Old distributions withhold percentiles even after
+  genome refresh. Install the final catalog **before** running the following
+  for every retained genome. A copy can change the catalog identity.
+
+  ```sh
+  python build_prs_precomputed.py --genome "$GENOME" --prs data/prs.db --if-stale
+  ```
+
+- Run `python build_pop_freq.py data/snpedia.db` for strand and missing-cell
+  corrections. If an LD map has duplicate population spellings, reload it
+  once from the authoritative BED, e.g.
+  `python build_ld_blocks.py eur_ld_blocks.bed --snpedia data/snpedia.db --population EUR`.
+- Uploads default to local processing. Each job requires separate explicit
+  permission for each outbound stage. Omitted fields mean false. Do not
+  reuse prior consent. Missing, invalid or wrong-job `enrichment.json`
+  grants nothing. Interrupted uploads need a new submission. Configured
+  keep-awake health requests are separate. If enabled, set
+  `GENOSCOPE_KEEPAWAKE_INTERVAL` to a finite positive number of seconds
+  or leave it unset. An invalid interval blocks startup and admission.
+
+| Form field | Allowed outbound use when enabled |
+| --- | --- |
+| `remote_dbsnp` | rsIDs to NCBI dbSNP only if both local indexes are absent. An empty local result never triggers a fallback. |
+| `remote_metadata` | PMIDs to NCBI PubMed for article metadata. |
+| `remote_fulltext` | PMIDs to the NCBI ID Converter as needed and PMCIDs to PMC Open Access on Amazon S3. |
+
+A local index can still generate `pmids.tsv`. Check stage outcomes and counts.
+Job-local PMID lists, PubMed databases, full-text manifests and archives need
+valid `meta.literature_v1` completion proof. Adoption or reactivation cannot
+recreate it. Inode, size or ctime changes can invalidate it. Reprocess on the
+final volume to restore those outputs. Verify current evidence and MeSH
+columns. Explicit shared mirrors outside uploads remain independent.
+
+### 4. Verify, switch and roll back
+
+1. Before opening traffic, check `/health` commit, auth, `/current`, subject,
+   variant count and known calls, filtered sites, coverage source and revision,
+   summary row count, frequencies, fresh scores and expected percentile
+   availability. Check status and download rights for **all** retained jobs.
+   Reopen the downloaded SQLite file alone, run `PRAGMA integrity_check` and
+   compare publication identity and data. For resume, send the strong ETag
+   as `If-Range`. Append only on a matching 206. Replace partial files on 200.
+   Resolve 507 space or 503 preparation errors before retrying.
+2. Restart and repeat checks. If a switch fails or its reply is lost, inspect
+   the actual registry and result before retrying. The pointer may already
+   have committed. A completed file alone does not prove selection. Keep
+   traffic closed on uncertainty. For a selection-only rollback use
+   `python -m mcp_server.publication rollback "$PREVIOUS_ID" --uploads /data/uploads`
+   with a verified bound job.
+3. Switch traffic only to the verified image and matching volume. Require
+   fresh MCP sessions after any switch, replacement, clear or rollback.
+   On `reconnect_required`, reinitialize and restart at page one. Follow
+   `more_results` exactly, including filters, page size, offset and any
+   continuation. On `invalid_continuation`, discard prior pages and restart.
+   Use `genome_summary` for demographics. Check connector renewal and log
+   retention in §2.
+4. For a release rollback, keep releases paused, stop traffic and writers,
+   preserve the failed candidate and reconcile any post-cutover submissions.
+   Restore the **previous image and its own pre-upgrade volume**, catalogs
+   and settings together. Preserve credential retirements. Verify the saved
+   commit, selected subject, calls, counts, coverage, scores and downloads
+   before reopening. Record recovery time and peak disk consumption. Resolve
+   queued deployment intent before resuming automation.
+
+### Disposable upgrade exercise
+
+From a clean checkout run `python -m unittest -v tests.test_migration`.
+With two locally built tracked-archive images, use their full local
+`sha256:…` IDs and full source commits. The runner archives probes from HEAD,
+uses disposable keys and Docker with networking disabled, creates a legacy
+fixture, exercises two fresh copies and verifies the unchanged rollback
+manifest and old result. To reuse a retained **synthetic** fixture, append
+`--volume "$FIXTURE" --sha256 "$MANIFEST"`. Never pass production data.
+
+```sh
+python -m tests.rehearse_migration rehearse "$OLD_IMAGE" "$NEW_IMAGE" \
+  --old-commit "$OLD_SHA" --candidate-commit "$NEW_SHA"
+```
+
+Keep the printed rollback volume ID, manifest hash and old image until
+recovery testing finishes. The tiny fixture checks raw score refresh against
+a stale v3 distribution stamp. A full reference panel rebuild, interruption
+drill and peak storage measurement are separate release checks.
 
 ## PRS catalog rollout (prs-scoring spec)
 
@@ -501,9 +651,8 @@ scores. Duration varies with the inputs and any wait for another writer.
    catalog. If `GENOME_DB` is set, startup checks only that database.
 4. If the log says `journal recovery deferred` or `/current` keeps
    returning 503, check for an active writer and verify write access to
-   the database and its directory. Until the app can read publication
-   timestamps, automatic selection cannot safely choose a genome. Once
-   the writer has finished, restart the app or retry the published job
+   the database and its directory. Selection remains blocked while the active
+   result cannot be verified. Once the writer has finished, restart the app or retry the published job
    directly. A fresh commit made just before timeout needs no rebuild.
    Set `JOB_ID` to the published job's ID and run this from the app root
    as the app user, using the final catalog path.
@@ -542,7 +691,7 @@ also backfills `ref_allele`, rebuilds every distribution, and stamps
 resumable transfer (see §3) and `fly machine restart <id>`. The startup refresh
 then re-precomputes the served genome by itself.
 
-Deploy order does not matter. Code whose scoring version doesn't match prs.db's
+Code whose scoring version doesn't match prs.db's
 stamp **withholds percentiles** (`reference_distribution_outdated` caveat) instead of
 serving miscalibrated ones. Raw scores keep working once the automatic refresh has
 run. Never use an incremental precompute that reuses old rows (the old off-repo
@@ -562,9 +711,13 @@ detect deliberate faults in a disposable copy. To reproduce it locally, check
 out the logged SHA and run `python -m tests.check_candidate` with the logged
 `PYTHONHASHSEED`.
 
-[Deploy](.github/workflows/deploy.yml) runs `flyctl deploy --remote-only` for
-that commit only after the push workflow succeeds. Nightly and manual candidate
-runs also measure ancestry latency and cannot trigger deployment.
+[Deploy](.github/workflows/deploy.yml) admits successful tests from pushes
+to `main` only. It queues releases without canceling a running deploy and
+checks the current tip immediately before `flyctl deploy --remote-only`.
+A stale run skips deployment and a failed lookup blocks it. The tip can
+still change after the check. A remote build is a separate image from the
+local rehearsal. Verify the deployed digest and commit. PRs, nightly runs
+and manual candidate checks cannot trigger this deployment.
 
 For one-time setup, add a deploy-scoped
 Fly token as the `FLY_API_TOKEN` repo secret:
@@ -579,16 +732,12 @@ auto-deploy assumes already exists.
 
 ## Notes
 
-- **Newest-wins genome:** a new upload silently becomes the served genome
-  (`mcp_server/config.py::_newest_result`). Intended (spec §6).
-- **PubMed corpus is genome-specific and not seeded:** `config.pubmed_db_path`
-  resolves it as the served genome's sibling `pubmed.sqlite` (built per upload),
-  falling back to `data/pubmed.sqlite` only if that file is seeded — which the
-  deploy deliberately doesn't. So the served corpus always matches the served
-  genome, and a new upload swaps both together.
+- **Selection** persists in `uploads/.active.json` with a separate
+  `.registry-created` marker. Keep both in backups. A new successful upload
+  changes the selection atomically. Legacy jobs require deliberate migration.
 - **Retention:** `uploads/` (per-job genomes + full-text bundles) can reach tens
   of GB; the 80 GB volume has headroom but isn't unbounded — prune old job dirs
-  under `/data/uploads/` as needed (spec §6 open item).
+  under `/data/uploads/` only after verifying active selection, backup and retention obligations.
 - **Reference auto-download is preflighted off:** `webapp.py` fails a job fast if
   the dbSNP cache is missing rather than triggering the multi-hour download, so a
   missing seed surfaces immediately instead of hanging a request.
