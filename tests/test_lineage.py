@@ -23,6 +23,7 @@ import tempfile
 import unittest
 import zipfile
 from contextlib import closing, contextmanager
+from itertools import permutations
 from unittest import mock
 
 try:                      # one module object under both run modes (as test_fun_traits.py)
@@ -671,6 +672,43 @@ class PlaceYTests(unittest.TestCase):
 
 # ── maternal line (shipped tree) ──────────────────────────────────────────────────────
 class MaternalTests(_Base):
+    def test_conflicting_maternal_calls_do_not_support_a_mutation(self):
+        tree = _mt()
+        observed = _mrow(8860, "A", "G", "1")
+        for alt, gt, usable in [("G", "0/0", False), ("G", "0/1", False),
+                                ("C", "1", False), ("G", "1/1", True),
+                                ("C", "0", True), ("<NON_REF>", "0/0", True),
+                                ("<NON_REF>", "0/1", False)]:
+            for rows in permutations([observed, _mrow(8860, "A", alt, gt)]):
+                with self.subTest(rows=rows):
+                    result = L.maternal_from_rows(rows, tree)
+                    self.assertEqual(result.profile.used, int(usable))
+                    self.assertEqual("8860G" in result.supporting, usable)
+                    if not usable:
+                        self.assertFalse(result.available)
+
+    def test_disputed_mutation_cannot_favor_the_reference_branch(self):
+        tree = self._mini_tree([["H2a2a1", -1, []], ["A", 0, ["100G"]], ["A1", 1, ["200T"]]],
+                               {"100G": 5.0, "200T": 5.0})
+        shared = _mrow(100, "A", "G")
+        mutation = _mrow(200, "A", "T")
+        self.assertEqual(L.maternal_from_rows([shared], tree).haplogroup, "A")
+        self.assertEqual(L.maternal_from_rows([shared, mutation], tree).haplogroup, "A1")
+        for gt in ("1/1", "0/1"):
+            for rows in permutations([shared, _mrow(200, "A", "T", gt), _mrow(200, "A", "T", "0/0")]):
+                result = L.maternal_from_rows(rows, tree)
+                self.assertFalse(result.available)
+                self.assertIn("Conflicting", result.reason)
+                self.assertEqual(result.profile.used, 1)
+                self.assertIsNone(result.haplogroup)
+        # A filtered row, an unweighted mutation or an ignored hotspot cannot
+        # suppress a placement that rests on independent evidence.
+        for extra in [[_mrow(200, "A", "T", "0/0", filt="q10")],
+                      [_mrow(300, "A", "G"), _mrow(300, "A", "G", "0/0")],
+                      [_mrow(16519, "A", "C"), _mrow(16519, "A", "C", "0/0")]]:
+            result = L.maternal_from_rows([shared, mutation, *extra], tree)
+            self.assertEqual(result.haplogroup, "A1")
+
     def test_empty_profile_scores_rcrs_root_but_section_never_does(self):
         """Why: the rCRS is H2a2a1, so an empty call set scores H2a2a1 at 0.5; reporting that
         for a genome with no chrM rows would invent a haplogroup."""
@@ -1232,6 +1270,20 @@ class PaternalTests(_Base):
         self.assertNotIn("inferred", section.y_check.model_dump() if section.y_check else {})
 
     MALE = [_der("b1"), _der("c1"), _der("c2"), _der("d1"), _der("d2"), _der("d3")]
+
+    def test_conflicts_cannot_count_as_observed_or_assumed_y_markers(self):
+        pos = M["d1"][1]
+        base = self.MALE[:3] + [_der("d2"), _der("d3")] + _filler()
+        for alt, gt, usable in [("G", "0/0", False), ("C", "1", False),
+                                ("G", "1/1", True), ("C", "0/0", True),
+                                ("<NON_REF>", "0", True), ("<NON_REF>", "1", False)]:
+            for rows in permutations([_der("d1", gt="1"), ("Y", pos, "A", alt, gt)]):
+                with self.subTest(rows=rows):
+                    result = self.paternal(base + list(rows), callable=[("Y", pos, pos, "callable")])
+                    step = next(s for s in result.path if s.haplogroup == "B1a")
+                    self.assertEqual((step.derived_called, step.derived_assumed, step.no_call_count),
+                                     (2 + usable, 0, int(not usable)))
+                    self.assertEqual(result.stats.nonhet_calls_in_mask, len(base) + usable)
 
     def test_path_places_at_the_deepest_reportable_node(self):
         """Why: the walk must reach the deepest well-supported branch and word it as a branch,
@@ -2023,6 +2075,17 @@ class ArchaicTests(_Base):
 
     def item(self, out, id_):
         return next(i for i in out.archaic.items if i.id == id_)
+
+    def test_contradiction_at_an_archaic_tag_is_not_coverage_confirmed(self):
+        for alt, gt, copies in [("C", "0/0", None), ("C", "1/1", None),
+                                ("C", "1|0", 1), ("G", "0/0", 1), ("<*>", "0/0", 1)]:
+            for rows in permutations([("3", 1000, "T", "C", "0/1"), ("chr3", 1000, "T", alt, gt)]):
+                with self.subTest(rows=rows):
+                    out = self.arch([_item()], rows, callable=[("3", 1000, 1000, "callable")])
+                    tag = self.item(out, "synthetic_haplo")
+                    self.assertEqual((tag.copies, tag.basis), (copies, "called" if copies else None))
+                    if copies is None:
+                        self.assertIn("conflicting", tag.reason)
 
     def test_zero_one_two_copies(self):
         """Why: the count of the archaic allele is the whole result for an item."""

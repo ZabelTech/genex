@@ -408,6 +408,17 @@ class DeterminationTests(unittest.TestCase):
         self.assertEqual(self.r(("G", "A", "0/1"), ("G", "A", "1/1")).reason,
                          "conflicting_rows")
 
+    def test_duplicates_keep_the_failed_filter_and_cannot_outvote_a_conflict(self):
+        strong = ("G", "A", "0/1", 30, 40, "rs1", "PASS")
+        weak = ("G", "A", "1|0", 30, 40, "rs1", "LowQual")
+        for rows in [(weak, strong), (strong, weak)]:
+            result = self.r(*rows)
+            self.assertEqual((result.genotype, result.call_row["filter"]), ("(A;G)", "LowQual"))
+            disputed = self.r(*rows, ("G", "a", "0/0", 50, 80),
+                              autosomes=True, meta=2_000_000)
+            self.assertEqual(disputed.reason, "conflicting_rows")
+            self.assertFalse(disputed.assumed)
+
     def test_no_call_and_third_allele(self):
         self.assertEqual(self.r(("G", "A", "./.")).reason, "no_call")
         self.assertEqual(self.r(("G", "A", "0/2")).reason, "no_call")   # index outside ALT

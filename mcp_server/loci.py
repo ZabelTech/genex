@@ -5,14 +5,15 @@ from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from typing import TypeVar
 
-from .coverage import chrom_aliases, chrom_key
+from .coverage import chrom_key, variant_chrom_aliases
+from .genotypes import PLACEHOLDER_ALTS, resolved_pair
 
 _Item = TypeVar("_Item", int, str)
 _Allele = tuple[str, str]
 _Sites = defaultdict[str, defaultdict[int, defaultdict[str, set[_Allele]]]]
 _DecodeAlleles = Callable[[str | None, str, str], Sequence[str] | None]
 _LowConfidence = Callable[[object, object, object], bool]
-_QualityKey = tuple[bool, bool, bool, int | None, bool, int | None, str, str, str]
+_QualityKey = tuple[bool, bool, bool, int | None, bool, int | None, str, str, str, str, str]
 
 
 def _batches(items: Iterable[_Item], size: int = 900) -> Iterator[tuple[list[_Item], str]]:
@@ -51,12 +52,8 @@ def _one_call(
     gt_alleles: _DecodeAlleles,
     low_confidence: _LowConfidence,
 ) -> sqlite3.Row | None:
-    """Return one observed row. A 0/0 for an unused ALT is evidence only when
-    no non-reference allele was called. Distinct non-reference calls cannot be
-    reconstructed safely without their original multiallelic record.
-    """
-    calls: dict[tuple[str, tuple[str, ...]], sqlite3.Row] = {}
-    unused: set[str] = set()
+    """Keep the weakest compatible observation of the resolved pair."""
+    calls = []
     for row in rows:
         ref: str = (row["ref"] or "").upper()
         alt: str = (row["alt"] or "").upper()
@@ -64,37 +61,30 @@ def _one_call(
         if not compatible:
             # An unrelated anchored indel can coexist with a SNP. Another SNP at
             # this position, even under a different rsID, may be the other ALT.
-            if not (len(ref) == len(alt) == 1 and
+            if not (len(ref) == 1 and all(len(a) == 1 or a in PLACEHOLDER_ALTS
+                                          for a in alt.split(",")) and
                     any(r == ref and len(a) == 1 for r, a in records)):
                 continue
         gt: str | None = row["gt"]
-        if "-" in (gt or ""):
+        if not ref or "-" in (gt or ""):
             return None
         alleles = gt_alleles(gt, ref, alt)
         if not alleles or len(alleles) != 2 or any(
                 not a or a in (".", "*") or a.startswith("<") for a in alleles):
             return None
-        pair = tuple(sorted(alleles))
+        first, second = sorted(alleles)
+        pair = first, second
         if any(a != ref and (ref, a) not in records for a in pair):
             return None
         if not compatible:
             continue
-        if pair == (ref, ref):
-            unused.update(alt.split(","))
-        # Identical observations yield one call, keeping the weakest evidence.
-        key = (ref, pair)
-        if key not in calls or _quality_key(row, low_confidence) < _quality_key(calls[key], low_confidence):
-            calls[key] = row
-    if len(calls) > 1:
-        refs = {ref for ref, _ in calls}
-        if len(refs) != 1:
-            return None
-        # A reference row for the very same ALT contradicts a called copy.
-        if any(a in unused for ref, pair in calls for a in pair if a != ref):
-            return None
-        reference = refs.pop()
-        calls.pop((reference, (reference, reference)), None)
-    return next(iter(calls.values())) if len(calls) == 1 else None
+        calls.append((row, pair))
+    if len(calls) == 1:
+        return calls[0][0]
+    result = resolved_pair((r["ref"], r["alt"], p) for r, p in calls)
+    if result is None:
+        return None
+    return min((r for r, p in calls if p == result), key=lambda r: _quality_key(r, low_confidence))
 
 
 def _quality_key(row: sqlite3.Row, low_confidence: _LowConfidence) -> _QualityKey:
@@ -103,7 +93,7 @@ def _quality_key(row: sqlite3.Row, low_confidence: _LowConfidence) -> _QualityKe
     filt: object = row["filter"]
     return (not low_confidence(dp, gq, filt), filt in (None, "PASS"),
             gq is None, gq, dp is None, dp,
-            row["chrom"], row["alt"] or "", row["rsid"] or "")
+            row["chrom"], row["alt"] or "", row["rsid"] or "", str(filt), row["gt"])
 
 
 def resolve_rows(
@@ -121,7 +111,7 @@ def resolve_rows(
     resolved: dict[str, sqlite3.Row] = {}
     blocked: set[str] = set()
     for chrom, positions in sites.items():
-        names = chrom_aliases(chrom)
+        names = variant_chrom_aliases(chrom)
         ph = ",".join("?" * len(names))
         for chunk, marks in _batches(positions, 900 - len(names)):
             rows: defaultdict[int, list[sqlite3.Row]] = defaultdict(list)

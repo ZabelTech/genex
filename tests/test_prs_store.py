@@ -37,13 +37,13 @@ class PrsCatalogStorageTests(unittest.TestCase):
             self.assertFalse(prs_store.distributions_current(db))
             db.execute("CREATE TABLE prs_meta (key TEXT, value TEXT)")
             self.assertFalse(prs_store.distributions_current(db))
-            db.execute("INSERT INTO prs_meta VALUES ('distributions_version', '2')")
+            db.execute("INSERT INTO prs_meta VALUES ('distributions_version', '3')")
             self.assertFalse(prs_store.distributions_current(db))
-            db.execute("UPDATE prs_meta SET value='3'")
+            db.execute("UPDATE prs_meta SET value='4'")
             self.assertTrue(prs_store.distributions_current(db))
             with patch.object(prs_store, "COVERAGE_VERSION", 2):
                 self.assertTrue(prs_store.distributions_current(db))
-            with patch.object(scoring, "SCORING_VERSION", 4):
+            with patch.object(scoring, "SCORING_VERSION", 3):
                 self.assertFalse(prs_store.distributions_current(db))
 
 
@@ -83,11 +83,11 @@ class PrsPrecomputeFreshnessTests(unittest.TestCase):
     def test_scoring_and_coverage_versions_invalidate_precompute(self):
         self._create_precomputed("one", "two")
         self.assertEqual(prs_store.precompute_sig(self.catalog),
-                         f"{config.catalog_sig(self.catalog)}:v3:coverage1")
+                         f"{config.catalog_sig(self.catalog)}:v4:coverage1")
         self.assertTrue(prs_store.precompute_fresh(self.genome, self.catalog))
         with patch.object(prs_store, "COVERAGE_VERSION", 2):
             self.assertFalse(prs_store.precompute_fresh(self.genome, self.catalog))
-        with patch.object(scoring, "SCORING_VERSION", 4):
+        with patch.object(scoring, "SCORING_VERSION", 3):
             self.assertFalse(prs_store.precompute_fresh(self.genome, self.catalog))
 
     def test_freshness_rejects_catalog_replaced_after_initial_signature(self):

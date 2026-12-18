@@ -6,11 +6,12 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Literal, Protocol, overload
 
 from .coverage import chrom_key
-from .genotypes import COMPLEMENT as _COMP, gt_alleles
+from .genotypes import COMPLEMENT as _COMP, PLACEHOLDER_ALTS, gt_alleles, resolved_pair
 
 # Bump this when raw scores change. Genome coverage has a separate version.
-# Version 3 covers split calls, missing panel genotypes and refreshed references.
-SCORING_VERSION = 3
+# Version 4 reconciles mixed-case observations and withholds split genotypes
+# selecting a symbolic placeholder. Rebuild panel distributions with --fill-eaf.
+SCORING_VERSION = 4
 
 
 # Rows can be named database rows or dictionaries.
@@ -98,28 +99,24 @@ def split_dosage(
     ea = (effect or "").upper()
     others = {a for a in (other or "").upper().replace(",", "/").split("/") if a} - {ea}
     indel = any(len(a) != len(ea) for a in others) if others else len(ea) > 1
-    calls, unused, refs = {}, set(), set()
+    matching, mixed = [], []
     for ref, alt, alleles in records:
         alts = (alt or "").split(",")
         if any(len(a) != len(ref) for a in alts) != indel:
+            # A selected gVCF placeholder is unknown evidence at this site.
+            # Its string length must not make it an unrelated indel.
+            if any(a.upper() in PLACEHOLDER_ALTS for a in (alleles or alts)):
+                return None, False
+            # A mixed SNP/indel row cannot supply an SNV call on its own,
+            # but a 0/0 for G,AT still contradicts a called G.
+            if not indel and any(len(a) == len(ref) for a in alts):
+                mixed.append((ref, alt, alleles))
             continue
-        if not alleles or len(alleles) != 2:
-            return None, False
-        refs.add(ref)
-        pair = tuple(sorted(alleles))
-        if pair == (ref, ref):
-            unused.update(alts)
-        else:
-            calls[pair] = (ref, alt)
-    if len(refs) != 1 or len(calls) > 1:
+        matching.append((ref, alt, alleles))
+    pair = resolved_pair(matching)
+    if pair is None or (mixed and resolved_pair(matching + mixed) != pair):
         return None, False
-    ref = refs.pop()
-    if not calls:
-        return effect_dosage((ref, ref), effect, other)
-    pair, site = calls.popitem()
-    if any(a != ref and a in unused for a in pair):
-        return None, False
-    return effect_dosage(pair, effect, other, site)
+    return effect_dosage(pair, effect, other)
 
 
 def prs_percentile(raw: float, lattice: Sequence[float], abs_sum: float) -> float | None:
