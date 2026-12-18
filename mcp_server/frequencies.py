@@ -70,7 +70,7 @@ def valid_counts(ac, an, af) -> bool:
 
 
 def _chrom_key(c) -> str:
-    """Drop a leading 'chr' (any case); M is MT. Local, deliberately not tools._norm_chrom."""
+    """Strip a leading 'chr', map M to MT and uppercase all frequency contig names."""
     c = str(c)
     if c.lower().startswith("chr"):
         c = c[3:]

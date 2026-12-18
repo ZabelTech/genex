@@ -93,6 +93,23 @@ def deferred():
                 source_imports = imports(path.read_text(), name.rpartition(".")[0])
                 self.assertEqual(list(filter(blocked, source_imports)), [])
 
+    def test_feature_imports_avoid_adapter_helpers(self):
+        # Only the server registers tools. Resources invoke the public handlers to
+        # preserve validation, request isolation, response limits and usage events.
+        allowed = {
+            "semantic_retrieval_eval": {"mcp_server.tools.search_literature"},
+            "server": {"mcp_server.tools"},
+            "resources": {"mcp_server.tools.query_variant", "mcp_server.tools.query_findings",
+                          "mcp_server.tools.search_literature"},
+        }
+        paths = list((ROOT / "mcp_server").glob("*.py"))
+        paths.append(ROOT / "evals" / "semantic_retrieval_eval.py")
+        for path in paths:
+            with self.subTest(module=path.stem):
+                refs = {ref for ref in imports(path.read_text(), path.parent.name)
+                        if ref == "mcp_server.tools" or ref.startswith("mcp_server.tools.")}
+                self.assertEqual(refs, allowed.get(path.stem, set()))
+
     def test_fresh_process_imports_and_refresh(self):
         for name in OFFLINE:
             with self.subTest(module=name):

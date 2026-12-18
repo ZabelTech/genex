@@ -54,3 +54,35 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError, "unhandled"):
                 await broken()
             self.assertEqual(config.genome_db_path(), "second.db")
+
+    async def test_registered_tools_enter_one_scope_and_emit_one_event_each(self):
+        from mcp_server.server import mcp
+
+        cases = {
+            "query_variant": {"rsid": "invalid"},
+            "query_findings": {"order_by": "invalid"},
+            "infer_ancestry": {},
+            "search_literature": {"order_by": "invalid"},
+            "polygenic_scores": {"order_by": "invalid"},
+            "genome_summary": {},
+            "discover": {"lens": "invalid"},
+            "clinical_variants": {},
+            "list_vocabulary": {"kind": "invalid"},
+            "pharmacogenomics": {},
+            "lineage": {},
+        }
+        self.assertCountEqual([tool.name for tool in await mcp.list_tools()], cases)
+        for name, args in cases.items():
+            with self.subTest(tool=name), \
+                    patch.object(config, "connect_ro", side_effect=NotFound("fixture")), \
+                    patch.object(config, "genome_scope", wraps=config.genome_scope) as scope, \
+                    patch.object(usage, "record") as record:
+                response = await mcp.call_tool(name, args)
+                payload = response[1] if isinstance(response, tuple) else response
+                result = payload.get("result", payload)
+                self.assertTrue(result["error"])
+                scope.assert_called_once_with()
+                record.assert_called_once()
+                self.assertEqual(record.call_args.args[0], name)
+                self.assertIsInstance(record.call_args.args[2], ErrorOut)
+                self.assertEqual(record.call_args.args[2].message, result["message"])

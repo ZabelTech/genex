@@ -357,7 +357,7 @@ class RiskFactor(BaseModel):
     # scoring code; the percentile is withheld until they are rebuilt), or (only when the
     # PGS Catalog performance data is built) "no_published_evaluation" /
     # "not_evaluated_in_population" (the person's superpopulation was never evaluated).
-    # Every token here is registered in tools._PRS_CAVEAT_CAP with the grade cap its
+    # Every token here is registered in trait_rules.PRS_CAVEAT_CAP with the grade cap its
     # meaning justifies: at most C where the published evidence is weak or this genome's
     # reading of the score is unreliable, no cap for "palindromic", and D for the two that
     # leave no percentile at all. A token NOT in that table is graded D, fail closed —

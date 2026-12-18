@@ -35,22 +35,6 @@ from .schemas import (AncestryOut, AncestrySummary, AnnotationSummary, Article, 
                       PrsValidation, Rarity, RiskFactor, SnpediaCounts,
                       SummarySubject, VariantOut, VariantsOut)
 
-# Remaining imports used by clinical, lineage, PGx, resources, vocabulary and the evaluator.
-from .ancestry_inference import infer_population as _infer_ancestry
-from .availability import has_pop_freq as _has_pop_freq, hint as _hint
-from .call_quality import low_confidence as _low_confidence
-from .coordinates import lift_to_grch37 as _lift_to_grch37, normalize_build as _normalize_build
-from .coverage import callable_status as _callable_status
-from .genome_context import (GenotypeContext as _FunCtx,
-                             determine_genotype as _determine_genotype,
-                             looks_like_wgs as _looks_like_wgs)
-from .genotype_calls import PLACEHOLDER_ALTS as _PLACEHOLDER_ALTS
-from .retrieval import fts_query as _fts_query, pubmed as _pubmed
-from .sqlite_checks import row_dict as _row
-from .summary_checks import (LIVE_NOTE as _LIVE_NOTE, NO_RSID_NOTE as _NO_RSID_NOTE,
-                             Y_CALLS_MALE_MIN as Y_CALLS_MALE_MIN, sex_check as _sex_check)
-from .trait_panel import load_panel as _load_panel
-
 _log = logging.getLogger("genoscope.tools")
 
 _GENOSET = re.compile(r"gs(\d+)", re.IGNORECASE | re.ASCII)
@@ -2082,7 +2066,7 @@ def _pgx_bundle_loads() -> bool:
     """Whether the pharmacogenomics bundle parses, without calling any gene (D10). A
     cheap check: `load_bundle` caches on (path, mtime)."""
     try:
-        from . import pgx                   # function-local: pgx imports .tools
+        from . import pgx  # Defer registration until server.py has loaded all adapters.
         pgx.load_bundle()
         return True
     except GenoscopeError:
@@ -2282,7 +2266,7 @@ def _acmg_genes() -> frozenset:
     a missing or unparsable list is a loud `GenoscopeError` here: `sensitivity` must never
     quietly decide that an ACMG gene is not serious. Cached by (path, mtime)."""
     global _ACMG_GENES_CACHE
-    from . import clinical           # function-local: clinical imports .tools
+    from . import clinical  # Defer registration until server.py has loaded all adapters.
     path = clinical.ACMG_PATH
     try:
         key = (path, os.path.getmtime(path))
@@ -3081,7 +3065,7 @@ def _pgx_gap_note() -> str:
     was evaluated, including when it raised, so the gap is never hidden by a failure —
     which is why it must not depend on that call's result."""
     try:
-        from . import pgx               # function-local: pgx imports .tools
+        from . import pgx  # Defer registration until server.py has loaded all adapters.
         names = sorted(pgx.NOT_CALLABLE)
     except Exception:                   # noqa: BLE001 — a note must never fail a call
         _log.exception("pharmacogenomics not-callable list unavailable")
@@ -3243,7 +3227,7 @@ def _discover_pgx(min_evidence) -> _LensResult:
     """At most one insight per gene, from ONE `pharmacogenomics()` evaluation (no new
     genome work). A `GenoscopeError` (bundle unavailable, genome error) propagates: the
     deck turns it into one "source unavailable" note, never a partial insight."""
-    from . import pgx                   # function-local: pgx imports .tools
+    from . import pgx  # Defer registration until server.py has loaded all adapters.
     out = pgx._pharmacogenomics(None)
     bundle = pgx.load_bundle()
     cands, undetermined, no_comparison = [], [], []
