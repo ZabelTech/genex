@@ -73,6 +73,7 @@ def fixture(root, n):
 
 
 async def queries(n):
+    from mcp_server.schemas import VariantsOut
     from mcp_server.tools import query_variant
     timings = []
     for c in CHROMS:
@@ -80,23 +81,32 @@ async def queries(n):
             start = time.perf_counter()
             result = await query_variant(chrom=str(c), pos=5 * i)
             timings.append(time.perf_counter() - start)
+            if not isinstance(result, VariantsOut):
+                raise AssertionError(f"unexpected lookup result for chr{c}:{5 * i}: {result}")
             row, = result.variants
-            actual = (result.total_matches, row.chrom, row.pos, row.ref, row.alt,
-                      row.gt, row.dp, row.gq, row.rsid)
-            expected = (1, f"chr{c}", 5 * i, "A", "G", "0/1" if i % 2 else "1/1",
-                        30, 99, f"rs{1000000+c}" if i == 1 else None)
+            actual = (result.total_matches, result.status, result.query_build,
+                      row.chrom, row.pos, row.ref, row.alt, row.gt, row.dp,
+                      row.gq, row.qual, row.filter, row.rsid)
+            expected = (1, "variant", "GRCh37", f"chr{c}", 5 * i, "A", "G",
+                        "0/1" if i % 2 else "1/1", 30, 99, 60.0, "PASS",
+                        f"rs{1000000+c}" if i == 1 else None)
             if actual != expected:
                 raise AssertionError((c, actual, expected))
-    return median(timings)
+    return median(timings), len(timings)
 
 
 def measure(n):
     # Import the snapshot under test, never modules or data from the caller's checkout.
-    if Path.cwd() == ROOT or not Path("scale.vcf.gz").is_file() or Path("uploads").exists():
+    repo = Path.cwd()
+    if repo == ROOT or not Path("scale.vcf.gz").is_file() or Path("uploads").exists():
         raise RuntimeError("run the benchmark from the parent process")
-    sys.path.insert(0, str(Path.cwd()))
+    sys.path.insert(0, str(repo))
     from fastapi.testclient import TestClient
     import webapp
+    from mcp_server import config
+
+    if Path(webapp.__file__).resolve().parent != repo or config.SCRIPT_DIR != repo:
+        raise RuntimeError("worker imported code outside the trial archive")
     with TestClient(webapp.app, follow_redirects=False) as client, open("scale.vcf.gz", "rb") as vcf:
         client.cookies.set("genoscope_session", webapp.mcp_auth_server.make_session("benchmark"))
         start = time.perf_counter()
@@ -108,9 +118,13 @@ def measure(n):
             time.sleep(0.05)
         elapsed = time.perf_counter() - start
         path = webapp._job_dir(job)
-        if status["state"] != "done" or not webapp._publication(path, validate_schema=True):
+        if status["state"] != "done":
             raise AssertionError(f"publication failed: {status.get('message')}")
-        outcomes = {key: value for key, (value, _) in status["phase_outcomes"].items()}
+        stamp = webapp._publication(path, validate_schema=True)
+        db_path = webapp._result_db(path)
+        if not isinstance(stamp, int) or stamp <= 0 or config.genome_db_path() != str(db_path):
+            raise AssertionError("the completed upload was not published and selected")
+        outcomes = {key: value for key, (value, _) in sorted(status["phase_outcomes"].items())}
         required = {"normalize", "annotate", "build_db", "callable", "allele_freq", "genome_summary", "pmids"}
         skipped = {"catalogs", "prs_precompute", "metadata", "fulltext"}
         if outcomes != {**dict.fromkeys(required, "done"), **dict.fromkeys(skipped, "skipped")}:
@@ -119,16 +133,19 @@ def measure(n):
         visible = ["normalize", "annotate", "build_db", "callable", "catalogs",
                    "prs_precompute", "pmids", "metadata", "fulltext"]
         rows = [(row["key"], row["status"]) for row in view["phases"]]
-        if view["phase"] != "done" or rows != [(key, outcomes[key]) for key in visible]:
+        if (view["state"], view["phase"]) != ("done", "done") or rows != [(key, outcomes[key]) for key in visible]:
             raise AssertionError(f"unexpected phase projection: {rows}")
-        with closing(sqlite3.connect(webapp._result_db(path))) as db:
+        with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
             counts = db.execute("SELECT COUNT(*), COUNT(rsid) FROM variants").fetchone()
             if counts != (n, 22):
                 raise AssertionError(f"unexpected variant counts: {counts}")
-        latency = asyncio.run(queries(n))
+        latency, query_count = asyncio.run(queries(n))
     # Linux ru_maxrss reports the largest process, including reaped children.
     peak = max(resource.getrusage(who).ru_maxrss for who in (resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN))
-    Path("measure.json").write_text(json.dumps(dict(upload_s=elapsed, peak_kib=peak, query_s=latency)))
+    Path("measure.json").write_text(json.dumps(dict(
+        upload_s=elapsed, peak_kib=peak, query_s=latency, published=True,
+        variant_rows=counts[0], rsid_rows=counts[1], phases=outcomes, typed_queries=query_count,
+    )))
 
 
 def trial(work, revision, n):
@@ -147,13 +164,20 @@ def trial(work, revision, n):
         return json.loads((repo / "measure.json").read_text())
 
 
-def benchmark(n):
+def benchmark(n, baseline):
+    try:
+        baseline = subprocess.check_output(
+            ["git", "rev-parse", "--verify", "--end-of-options", f"{baseline}^{{commit}}"],
+            cwd=ROOT, text=True, stderr=subprocess.PIPE,
+        ).strip()
+    except subprocess.CalledProcessError as exc:
+        raise SystemExit(f"invalid local baseline revision: {baseline!r}") from exc
     cpus = sorted(os.sched_getaffinity(0))[:2]
     if len(cpus) != 2:
         raise RuntimeError("two CPUs required")
     os.sched_setaffinity(0, cpus)
     candidate = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-    print(f"python -m tests.check_scale --variants {n} | {BASE=} {candidate=} seed=37 "
+    print(f"python -m tests.check_scale --variants {n} --baseline {baseline} | {candidate=} seed=37 "
           f"{platform.platform()} {cpus=} Python {platform.python_version()}", flush=True)
     results = {"baseline": [], "candidate": []}
     with tempfile.TemporaryDirectory() as tmp:
@@ -165,8 +189,11 @@ def benchmark(n):
             if path.is_file():
                 print(path.relative_to(source), hashlib.sha256(path.read_bytes()).hexdigest(), flush=True)
         for index in range(RUNS):
-            for name, revision in (("baseline", BASE), ("candidate", candidate)):
-                metrics = trial(work, revision, n)
+            for name, revision in (("baseline", baseline), ("candidate", candidate)):
+                try:
+                    metrics = trial(work, revision, n)
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+                    raise RuntimeError(f"{name} trial {index + 1} ({revision}): {exc}") from exc
                 results[name].append(metrics)
                 print(name, index + 1, metrics, flush=True)
     for key in ("upload_s", "peak_kib", "query_s"):
@@ -178,8 +205,12 @@ def benchmark(n):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--variants", type=int, default=VARIANTS, help="smaller counts for smoke runs")
+    parser.add_argument("--baseline", default=BASE, help="local comparison revision (default: %(default)s)")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not 66 <= args.variants <= VARIANTS:
         parser.error("expected 66 to 4000000 variants")
-    (measure if args.worker else benchmark)(args.variants)
+    if args.worker:
+        measure(args.variants)
+    else:
+        benchmark(args.variants, args.baseline)
