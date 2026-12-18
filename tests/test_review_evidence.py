@@ -164,6 +164,22 @@ class EvidenceReview(unittest.TestCase):
         self.edit("genome", "UPDATE variants SET rsid='marker101' WHERE rsid='rs101'")
         self.assertEqual(run(tools.query_variant(chrom="1", pos=1010)).next, [])
 
+    def test_keyword_mesh_only_match_requires_a_carried_citation(self):
+        self.edit("pubmed", "CREATE TABLE mesh (pmid TEXT, descriptor TEXT, ui TEXT)")
+        for pmid in ("1001", "1005"):  # 1005 is only cited by genosets
+            self.edit("pubmed", "INSERT INTO mesh VALUES (?, 'Synthetic marker', 'D0001')",
+                      (pmid,))
+        for indexed in (False, True):
+            with self.subTest(indexed=indexed):
+                if indexed:
+                    self.edit("pubmed", "CREATE VIRTUAL TABLE mesh_fts USING "
+                              "fts5(pmid UNINDEXED, descriptor, tokenize='porter')")
+                    self.edit("pubmed", "INSERT INTO mesh_fts SELECT pmid, descriptor FROM mesh")
+                    self.edit("pubmed", "DELETE FROM mesh")
+                out = run(tools.query_findings(keyword="synthetic marker"))
+                self.assertEqual([(f.type, f.id, f.variant_id) for f in out.findings],
+                                 [("pmid", "1001", "rs106")])
+
     def test_retractions_remain_visible_with_a_null_tier(self):
         self.edit("pubmed", "UPDATE articles SET evidence_tier=NULL")
         # A retraction remains known when the quality annotation is unavailable.

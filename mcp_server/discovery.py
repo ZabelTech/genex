@@ -13,7 +13,7 @@ from decimal import Decimal
 
 from . import (ancestry_inference, call_quality, config, genome_context, genotype_calls,
                retrieval, trait_panel, trait_rules)
-from . import findings
+from . import finding_evidence, findings
 from . import polygenic_scores as prs_feature
 from . import rarity as rarity_text
 from .errors import GenoscopeError, NotFound
@@ -238,31 +238,6 @@ def _why(lens, kind=None, magnitude=None, pop=None, rarity_phrase=None,
     return text + _ARTIFACT_SENTENCE if outside else text
 
 
-def _grade_from_tiers(usable_tiers) -> str:
-    """A/B/C/D from the tiers of the non-retracted, in-corpus cited papers."""
-    if not usable_tiers:
-        return "D"
-    t = max(usable_tiers)
-    return "A" if t >= 4 else "B" if t == 3 else "C"
-
-
-def _snpedia_basis(n, m, r, best_tier) -> str:
-    """The exact genotype/genoset evidence basis string (spec §4). n = distinct cited
-    PMIDs, m = those in the corpus (retracted included), r = retracted among m,
-    best_tier = max tier over the usable (m - r) papers or None."""
-    if n == 0:
-        return "cites no papers"
-    head = f"cites {n} {'paper' if n == 1 else 'papers'}"
-    if m == 0:
-        return f"{head}; none in local corpus"
-    out = f"{head}; {m} in local corpus"
-    if r > 0:
-        out += f" ({r} retracted, excluded)"
-    if m - r <= 0 or best_tier is None:
-        return out + ", none usable"
-    return out + f", best is {retrieval.TIER_LABEL[best_tier]} (tier {best_tier})"
-
-
 def _prs_basis(coverage, caveats, ancestry_flag, validation=None, population=None) -> str:
     """`validation` (a PrsValidation, present only when the performance file is built)
     replaces the fixed "no validation metric stored" with what was measured; metric values
@@ -289,10 +264,6 @@ def _prs_basis(coverage, caveats, ancestry_flag, validation=None, population=Non
         if c not in trait_rules.PRS_KNOWN_CAVEATS:
             out += f"; unrecognised caveat '{c}' (graded D, fail closed)"
     return out
-
-
-def _pmid_sort(pmid) -> int:
-    return int(pmid) if str(pmid).isdigit() else 10 ** 18
 
 
 def _ancestry_decisive(anc) -> bool:
@@ -377,35 +348,6 @@ def _discover_rarity(pairs, pop):
     return out
 
 
-def _pubmed_tier_map(pmids):
-    """pmid -> (tier, retracted) for local articles, or None without a corpus."""
-    try:
-        with retrieval.pubmed() as pm:
-            out = {}
-            allp = sorted(pmids)
-            for i in range(0, len(allp), 900):
-                ch = allp[i:i + 900]; ph = ",".join("?" * len(ch))
-                for r in pm.execute("SELECT pmid,evidence_tier,retracted FROM articles "
-                                    f"WHERE pmid IN ({ph})", ch):
-                    t = r["evidence_tier"]
-                    out[str(r["pmid"])] = (int(t) if t is not None else 1,
-                                           bool(r["retracted"]))
-            return out
-    except NotFound:
-        return None
-
-
-def _evidence_for(cited, tiers) -> Evidence:
-    """Evidence for one genotype/genoset from its cited PMIDs and the tier map."""
-    found = {p: tiers[p] for p in cited if p in tiers}
-    usable = {p: t for p, (t, ret) in found.items() if not ret}
-    r = len(found) - len(usable)
-    best = max(usable.values()) if usable else None
-    pmids = sorted(usable, key=lambda p: (-usable[p], _pmid_sort(p)))
-    return Evidence(grade=_grade_from_tiers(list(usable.values())),
-                    basis=_snpedia_basis(len(cited), len(found), r, best), pmids=pmids)
-
-
 def _discover_evidence(rsids, genoset_findings):
     """-> (ev_by_rsid, ev_by_genoset_id, notes). Degrades (grade None, min_evidence not
     applied, a note) when the citation tables or corpus are absent."""
@@ -413,7 +355,7 @@ def _discover_evidence(rsids, genoset_findings):
         return {}, {}, []
     with closing(config.connect_ro("snpedia")) as sn:
         cite_ok = has_table(sn, "snpedia_pages") and has_table(sn, "snpedia_references")
-        cited = findings.findings_pmids(sn, rsids) if (cite_ok and rsids) else {}
+        cited = finding_evidence.findings_pmids(sn, rsids) if (cite_ok and rsids) else {}
     gcited = {}
     if cite_ok and genoset_findings:
         findings.attach_genoset_content(genoset_findings)  # content is discarded, never emitted
@@ -422,7 +364,7 @@ def _discover_evidence(rsids, genoset_findings):
     tiers = None
     if cite_ok:
         allp = {p for v in cited.values() for p in v} | {p for v in gcited.values() for p in v}
-        tiers = _pubmed_tier_map(allp)
+        tiers = finding_evidence.pubmed_tier_map(allp)
     if not cite_ok:
         basis = ("citation tables unavailable (snpedia_references / snpedia_pages "
                  "not built)")
@@ -434,8 +376,8 @@ def _discover_evidence(rsids, genoset_findings):
         deg = Evidence(grade=None, basis=basis, pmids=[])
         return ({r: deg for r in rsids},
                 {f.id: deg for f in genoset_findings}, notes)
-    return ({r: _evidence_for(cited.get(r, []), tiers) for r in rsids},
-            {f.id: _evidence_for(gcited.get(f.id, []), tiers) for f in genoset_findings},
+    return ({r: finding_evidence.grade_citations(cited.get(r, []), tiers) for r in rsids},
+            {f.id: finding_evidence.grade_citations(gcited.get(f.id, []), tiers) for f in genoset_findings},
             notes)
 
 
@@ -678,8 +620,8 @@ def _discover_genotype_lenses(lens, min_evidence, pop, has_pf, limit, offset):
     for c in cands:
         c.evidence = (ev_rs if c.kind == "genotype" else ev_gs)[c.id]
     # min_evidence: keep grade >= it; a null grade (degraded) is never filtered.
-    bar = trait_rules.GRADE_ORDER[min_evidence]
-    kept = [c for c in cands if c.evidence.grade is None or trait_rules.GRADE_ORDER[c.evidence.grade] <= bar]
+    kept = [c for c in cands if c.evidence.grade is None or
+            finding_evidence.meets_minimum_grade(c.evidence.grade, min_evidence)]
     withheld = len(cands) - len(kept)
     kept_ids = {id(c) for c in kept}
     withheld_ids = [c.id for c in cands if id(c) not in kept_ids]
@@ -776,9 +718,10 @@ def _discover_prs(pop, min_evidence, limit, offset) -> _PrsResult:
                    f"{_DISCOVER_TAIL_PERCENT:g}% of the reference distribution; about "
                    f"{expected:.1f} would be expected for anyone by chance (more if "
                    "scores are correlated). Being extreme on some traits is normal."))
-    bar = trait_rules.GRADE_ORDER[min_evidence]
-    eligible = [(f, k) for f, k in tails if trait_rules.GRADE_ORDER[grade[f.score_id]] <= bar]
-    withheld = [(f, k) for f, k in tails if trait_rules.GRADE_ORDER[grade[f.score_id]] > bar]
+    eligible = [(f, k) for f, k in tails
+                if finding_evidence.meets_minimum_grade(grade[f.score_id], min_evidence)]
+    withheld = [(f, k) for f, k in tails
+                if not finding_evidence.meets_minimum_grade(grade[f.score_id], min_evidence)]
     eligible.sort(key=lambda fk: (-abs(fk[0].percentile - 50),
                                   trait_rules.GRADE_ORDER[grade[fk[0].score_id]], fk[0].score_id))
     total = len(eligible)
@@ -1100,10 +1043,11 @@ def _discover_pgx(min_evidence) -> _LensResult:
             "standard-care phenotype in the reference bundle to compare against "
             f"({', '.join(sorted(no_comparison))}), so discover cannot say whether the "
             "result differs from ordinary care; pharmacogenomics(gene=...) reports them")
-    bar = trait_rules.GRADE_ORDER[min_evidence]
-    kept = sorted((i for i in cands if trait_rules.GRADE_ORDER[i.evidence.grade] <= bar),
+    kept = sorted((i for i in cands
+                   if finding_evidence.meets_minimum_grade(i.evidence.grade, min_evidence)),
                   key=lambda i: (trait_rules.GRADE_ORDER[i.evidence.grade], i.id))
-    below_bar = [i.id for i in cands if trait_rules.GRADE_ORDER[i.evidence.grade] > bar]
+    below_bar = [i.id for i in cands
+                 if not finding_evidence.meets_minimum_grade(i.evidence.grade, min_evidence)]
     # total_matches is the count AFTER the min_evidence filter, as every other source
     # reports it (`total = len(ordered)` / `len(eligible)` / `len(ranked)`).
     return _LensResult(kept, len(kept), len(below_bar), notes,
@@ -1408,9 +1352,10 @@ def _discover_fun(pop, gate_pop, min_evidence, limit, offset, only_ids=None,
                      + "); the rest are shown")
     traits = [t for t in panel.traits if only_ids is None or t["id"] in only_ids]
     models = [m for m in panel.models if only_ids is None or m["id"] in only_ids]
-    bar = trait_rules.GRADE_ORDER[min_evidence]
-    kept = [t for t in traits if trait_rules.GRADE_ORDER[t["evidence"]["grade"]] <= bar]
-    kept_models = [m for m in models if trait_rules.GRADE_ORDER[m["evidence"]["grade"]] <= bar]
+    kept = [t for t in traits
+            if finding_evidence.meets_minimum_grade(t["evidence"]["grade"], min_evidence)]
+    kept_models = [m for m in models
+                   if finding_evidence.meets_minimum_grade(m["evidence"]["grade"], min_evidence)]
     withheld = len(traits) + len(models) - len(kept) - len(kept_models)
     kept_ids = {e["id"] for e in kept} | {e["id"] for e in kept_models}
     withheld_ids = [e["id"] for e in [*traits, *models] if e["id"] not in kept_ids]

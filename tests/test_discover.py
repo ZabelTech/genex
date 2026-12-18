@@ -25,7 +25,7 @@ import build_prs_models
 import build_prs_precomputed
 import build_pubtypes
 from tests.interface_contract import next_args
-from mcp_server import findings, rarity
+from mcp_server import finding_evidence, findings, rarity
 from mcp_server import call_quality, trait_rules
 from mcp_server import discovery, scoring, usage
 from mcp_server.polygenic_scores import PERF_MISSING_NOTE
@@ -577,7 +577,7 @@ class PureHelperTests(unittest.TestCase):
         self.assertFalse(lc(10, 20, "PASS"))         # thresholds are strict <
 
     def test_snpedia_basis_strings(self):
-        b = discovery._snpedia_basis
+        b = finding_evidence._snpedia_basis
         self.assertEqual(b(6, 5, 0, 4), "cites 6 papers; 5 in local corpus, best is a "
                                         "meta-analysis, systematic review or guideline (tier 4)")
         self.assertEqual(b(3, 0, 0, None), "cites 3 papers; none in local corpus")
@@ -593,7 +593,7 @@ class PureHelperTests(unittest.TestCase):
                                         "controlled or comparative study (tier 3)")
 
     def test_grade_from_tiers(self):
-        g = discovery._grade_from_tiers
+        g = finding_evidence._grade_from_tiers
         self.assertEqual([g([4, 1]), g([3]), g([2, 1]), g([1]), g([])],
                          ["A", "B", "C", "C", "D"])
 
@@ -602,13 +602,13 @@ class PureHelperTests(unittest.TestCase):
         coerces); pmids list excludes retracted + absent, tier desc then NUMERIC pmid."""
         tiers = {"999": (4, False), "1001": (4, False), "1002": (3, False),
                  "1010": (1, False), "1007": (4, True)}
-        ev = discovery._evidence_for(["1010", "1002", "1001", "999", "1007", "1099"], tiers)
+        ev = finding_evidence.grade_citations(["1010", "1002", "1001", "999", "1007", "1099"], tiers)
         self.assertEqual(ev.pmids, ["999", "1001", "1002", "1010"])  # 999 < 1001 numerically
         self.assertEqual(ev.grade, "A")
         self.assertEqual(ev.basis, "cites 6 papers; 5 in local corpus (1 retracted, "
                                    "excluded), best is a meta-analysis, systematic review "
                                    "or guideline (tier 4)")
-        only_null = discovery._evidence_for(["1010"], tiers)
+        only_null = finding_evidence.grade_citations(["1010"], tiers)
         self.assertEqual(only_null.grade, "C")
 
     def test_grade_prs_table(self):

@@ -25,6 +25,7 @@ OFFLINE = ("build_prs_distributions", "build_prs_precomputed", "mcp_server.prs_r
            "mcp_server.ancestry_inference", "mcp_server.availability", "mcp_server.genome_context",
            "mcp_server.summary_checks", "mcp_server.trait_panel", "mcp_server.trait_rules",
            "mcp_server.rarity", "mcp_server.variant_lookup", "mcp_server.findings",
+           "mcp_server.finding_evidence",
            "mcp_server.literature", "mcp_server.ancestry", "mcp_server.polygenic_scores",
            "mcp_server.genome_summary", "mcp_server.discovery")
 
