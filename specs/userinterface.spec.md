@@ -93,7 +93,7 @@ Upload rejections surface in the message line (no stepper):
 {
   "job_id": "...",
   "state": "queued|running|done|error",
-  "phase": "preparing|normalize|annotate|build_db|pmids|metadata|fulltext|done",
+  "phase": "preparing|normalize|annotate|build_db|callable|catalogs|prs_precompute|allele_freq|genome_summary|pmids|metadata|fulltext|done",
   "message": "string",
   "phases": [ {phase row}, ... ],
   "elapsed_total": 55.4,            // seconds, or null if no timing
@@ -105,23 +105,29 @@ Upload rejections surface in the message line (no stepper):
 
 ### 5.1 Phase stepper
 
-Six canonical work phases are shown as rows, always in this order:
+The worker records up to 11 outcomes. The stepper displays nine rows in this order.
 
-| key         | label          | group        |
-|-------------|----------------|--------------|
-| `normalize` | Normalize      | annotation   |
-| `annotate`  | Annotate rsIDs | annotation   |
-| `build_db`  | Build database | annotation   |
-| `pmids`     | Find PubMed IDs| literature   |
-| `metadata`  | PubMed metadata| literature   |
-| `fulltext`  | Full text      | literature   |
+| Key | Label | Group |
+|---|---|---|
+| `normalize` | Normalize | Annotation |
+| `annotate` | Annotate rsIDs | Annotation |
+| `build_db` | Build database | Annotation |
+| `callable` | Callable regions | Coverage |
+| `catalogs` | Prepare catalogs | Enrichment |
+| `prs_precompute` | PRS precompute | Enrichment |
+| `pmids` | Find PubMed IDs | Literature |
+| `metadata` | PubMed metadata | Literature |
+| `fulltext` | Full text | Literature |
 
-The first three produce the annotation result; the last three are the
-**best-effort** literature pipeline. Because the annotation result is already
-saved before they run, a literature step that fails (or is skipped) shows on its
-own row without failing the whole job — the job still ends `done`. (The brief
-`preparing` step — input validation + dbSNP preflight — and the terminal `done`
-state are not stepper rows.)
+The live `phase` may advance through `allele_freq` and `genome_summary` between
+PRS precompute and PMID lookup. Neither has a row in `phases`. Validation
+(`preparing`) and completion (`done`) also have no rows. A queued or
+disk-recovered job has an empty `phase` string and an empty `phases` list.
+
+Coverage failure prevents publication. Estimation can skip when there is
+neither usable depth nor a filtered call to mask. Enrichment and literature
+are best-effort. Their rows can show failures or skips even when the job
+finishes successfully.
 
 Each phase row carries a `status` and `elapsed` (seconds) and renders:
 
