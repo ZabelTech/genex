@@ -452,18 +452,17 @@ class E2EIngestTests(unittest.TestCase):
         self.assertIsNone(a.superpopulation)
         self.assertLess(a.markers_used, 20)
 
-    def test_demographics_in_mcp_description(self):
-        # The subject captured at upload flows to the genome meta, then into the MCP
-        # server's initialize-time `instructions` (the description) right away.
+    def test_demographics_available_only_on_genome_reads(self):
+        # Demographics are scoped to this genome and never enter session instructions.
         import mcp_server.config as config
         from mcp_server.app import mcp
         self.assertEqual(
             config.genome_demographics(),
             {"name": "Ada Lovelace", "sex": "female", "age": "36"})
         instructions = mcp._mcp_server.create_initialization_options().instructions
-        self.assertIn("Ada Lovelace", instructions)
-        self.assertIn("female", instructions)
-        self.assertIn("age 36", instructions)
+        self.assertNotIn("Ada Lovelace", instructions)
+        self.assertNotIn("female", instructions)
+        self.assertNotIn("age 36", instructions)
 
 
 if __name__ == "__main__":

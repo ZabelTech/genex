@@ -786,18 +786,13 @@ class NoDisclaimerTests(unittest.TestCase):
 
 
 class SubjectLineTests(unittest.TestCase):
-    def test_subject_line_is_appended_at_initialize(self):
-        """Why: the model should know whose genome it is reading; the line is computed per
-        connection so a new upload shows up without a restart."""
-        demo = {"name": "Test Person", "sex": "female", "age": "40"}
-        with mock.patch.object(config, "genome_demographics", return_value=demo):
+    def test_instructions_never_read_subject_details(self):
+        """Hosts can keep initialization text after the active genome changes."""
+        with mock.patch.object(config, "genome_demographics") as read:
             got = mcp._mcp_server.create_initialization_options().instructions
-        self.assertEqual(got, app.INSTRUCTIONS
-                         + " The genome under analysis belongs to Test Person "
-                           "(female, age 40).")
-        with mock.patch.object(config, "genome_demographics", return_value={}):
-            got = mcp._mcp_server.create_initialization_options().instructions
+        read.assert_not_called()
         self.assertEqual(got, app.INSTRUCTIONS)
+        self.assertIn("reconnect_required", got)
 
 
 if __name__ == "__main__":

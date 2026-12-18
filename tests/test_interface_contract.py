@@ -41,7 +41,10 @@ class InterfaceContractTests(unittest.TestCase):
         expected = json.loads(path.read_text())
         for key, doc in self.docs.items():
             with self.subTest(capture=key):
-                self.assertIn("Fixture", doc["initialize"]["instructions"])
+                instructions = doc["initialize"]["instructions"]
+                self.assertNotIn("Fixture", instructions)
+                self.assertNotIn("age 41", instructions)
+                self.assertIn("reconnect_required", instructions)
                 self.assertEqual(list(contract.differences(expected, registrations(doc))), [])
                 for tool in doc["tools"]["tools"]:
                     self.assertTrue(tool["description"])

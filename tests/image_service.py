@@ -227,7 +227,10 @@ def resume(http):
         # Subject comes from the first connection. SNPedia opens the genome
         # again, after B became current. Both reads must still describe A.
         assert future.result(timeout=15) == before, "mixed genomes in one summary"
-    after = summary(session)
+    stale = session.call("genome_summary", ErrorOut)
+    assert stale.error_type == "reconnect_required" and stale.entity == "genome"
+    assert "new MCP session" in stale.suggestion
+    after = summary(Session(http))
     assert (after.subject.name, after.annotation.snpedia.genotypes_carried) == ("B", 1)
     assert (before.variants.heterozygous, after.variants.heterozygous) == (1, 0)
     check_variant(http, "B")

@@ -28,7 +28,8 @@ def tool_guard(
     async def wrapper(*a: _P.args, **k: _P.kwargs) -> _Result | ErrorOut:
         t0 = time.perf_counter()
         try:
-            with config.genome_scope():
+            arguments = sig.bind_partial(*a, **k).arguments
+            async with config.request_scope(fn.__name__, arguments):
                 result = await fn(*a, **k)
                 final = _cap_and_flag(result, fn.__name__, sig, a, k)
         except GenoscopeError as e:

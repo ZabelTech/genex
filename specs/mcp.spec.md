@@ -179,7 +179,7 @@ field is `null` and a `notes` line says so ([[api-upgrades]]).
 |---|---|---|---|
 | `genome_db` | `GENOME_DB` | the run's `uploads/<job_id>/result.sqlite` (referenced in place, not copied) | variants present; SNPedia `findings` computed live (§7.2) |
 | `snpedia_db` | `SNPEDIA_DB` | `data/snpedia.db` (from `snpedia_mirror.sql.gz`) | schema is `snpedia_pages/variants/genotypes/references`, **not** the doc's `snps(content,…)` — `query_findings` adapts |
-| `pubmed_db` | `PUBMED_DB` | `data/pubmed.sqlite` | metadata + abstracts — backs the local `search_literature` (§8) |
+| `pubmed_db` | `PUBMED_DB` | shared `data/pubmed.sqlite` if present, otherwise the selected job’s `pubmed.sqlite` | metadata + abstracts — backs the local `search_literature` (§8) |
 | `prs` | `PRS_DB` | `data/prs.db` (built by `build_prs_models.py` + `build_prs_distributions.py`) | PGS Catalog weights + topics + 1000G reference distributions — backs `polygenic_scores` ([[prs-scoring]]) |
 | `prs_performance` | `PRS_PERF_DB` | `data/prs_performance.db` (built by `build_prs_performance.py` from the PGS Catalog bulk metadata CSVs) | one row per published evaluation (ancestry, sample size, headline metric, external-or-not); optional, read-only — backs `RiskFactor.validation` and the validation part of the polygenic grade |
 | `gwas` | `GWAS_DB` | `data/gwas.db` (built by `build_gwas.py` from the GWAS Catalog associations + studies + EFO map) | replicated (rsID, EFO) pairs only — rule R2: ≥2 distinct PMIDs at p<5e-8 with ≥1 not UK Biobank; optional, read-only — backs `Evidence.associations` on `discover`'s SNPedia genotype insights ([[claim-evidence]]). **`clinvar.db` is deliberately NOT a `discover` source** (claim-evidence D3): ClinVar-derived content reaches the person only through `clinical_variants` |
@@ -296,9 +296,19 @@ intervals. A successful replacement updates the track, provenance and revision
 in one transaction and invalidates precomputed genome scores. Empty, malformed
 and overlapping supplied tracks leave the previous data intact.
 
-**Current upload contract.** The newest positive `meta.published_ns` wins
-automatic selection, independently of score refreshes. An explicit `GENOME_DB`
-selects a database directly. Both paths require the complete `variants` and
+**Current upload contract.** The uploader commits the result with a publication
+ID and job ID, verifies the database, then atomically advances
+`uploads/.active.json`. Every activation gets a fresh generation, including a
+rollback to the same job. A missing or damaged selection on a populated volume
+leaves genome reads unavailable. Earlier jobs remain accessible by explicit ID.
+After verifying a target, run `python -m mcp_server.publication activate JOB_ID`
+or `python -m mcp_server.publication rollback JOB_ID`. A compatible marked
+pre-registry job needs `activate JOB_ID --adopt-legacy`. A volume copy that
+changes file inodes requires explicit reactivation.
+
+An explicit `GENOME_DB` selects a database independently of uploads. Replace it
+atomically when switching genomes. In-place score refreshes preserve the
+selection. Both paths require the complete `variants` and
 `meta` schema from the uploader, including nullable `dp` and `gq` columns.
 The uploader records `total_variants`. Missing or invalid counts cannot
 support a whole-genome reference assumption. A coverage track is optional.
@@ -854,11 +864,11 @@ because the web chat frontend reaches the model through it and never sees
 `instructions`.
 
 **Server `instructions` (implemented).** The FastMCP instance (`app.py`) sets an
-`instructions` string — **4,508 characters** as measured, with a 5,000-character test
-ceiling (raised from 3,000 by `specs/original-feel` O8 and O11) — returned to the host at `initialize`
-and *optionally* injected into the model's system prompt. In priority order (D3) it
-says: whose genome this is and that it is information, not medical advice; **the order
-of work** (`genome_summary`, then `discover()`, then the specific tool, following each
+`instructions` string with a 5,000-character test
+ceiling (raised from 3,000 by `specs/original-feel` O8 and O11). The host receives it at
+`initialize` and may inject it into the model's system prompt. It names no subject.
+Read the optional name, sex and age from `genome_summary().subject`.
+The instructions explain **the order of work** (`genome_summary`, then `discover()`, then the specific tool, following each
 result's `next` calls and `notes`), with the seven lenses and all 11 tool names; the
 **cost** of each tool, so the order is justified rather than asserted; **when to call
 `clinical_variants`** (whenever a question bears on disease risk; the ask-first gate was
@@ -876,7 +886,7 @@ and treat an assumed reference genotype as likely, not measured; **do not multip
 clumped odds ratios** (§7.2); read a polygenic percentile as a rank against a reference
 panel, against `base_rate`; retry lay keywords with the clinical term; prefer
 `genome://prs/topics` for PRS topics, with `list_vocabulary` as the fallback for clients
-that cannot read resources. The subject line is appended per connection at initialize.
+that cannot read resources.
 `tests/test_steering_text.py` pins the budgets, the exact tool set, every parameter and
 its default, the tool and lens references, the limits in both full statements and their
 sources, the prompt-to-tool coverage, the clinical ask ordering and the no-dosing rule.
@@ -919,6 +929,7 @@ Structured payloads, never raised across the MCP boundary (design doc §7):
 | Exception | `error_type` |
 |-----------|--------------|
 | `NotFound` | `not_found` |
+| `ReconnectRequired` | `reconnect_required` |
 | `ExternalAPIError` | `external_api_error` |
 | `InsufficientEvidence` | `insufficient_evidence` |
 
@@ -932,9 +943,9 @@ Env vars (with dev-friendly handling when unset/absent — D4), defaulting to th
 
 | var | default |
 |---|---|
-| `GENOME_DB` | the run's `uploads/<job_id>/result.sqlite` (no default copy) |
+| `GENOME_DB` | the registry-selected `uploads/<job_id>/result.sqlite` |
 | `SNPEDIA_DB` | `data/snpedia.db` |
-| `PUBMED_DB` | `data/pubmed.sqlite` |
+| `PUBMED_DB` | shared `data/pubmed.sqlite` if present, otherwise the selected job’s `pubmed.sqlite` |
 | `PRS_PERF_DB` | `data/prs_performance.db` (optional; absent -> `validation` null) |
 | `FINER_ANCESTRY_DB` | `data/finer_ancestry.db` (optional; absent -> `lineage().finer_ancestry` is `available: false` with its reason — §8) |
 | `FULLTEXT_MANIFEST` | the genome run's sibling `fulltext/manifest.sqlite` (search_literature full-text restriction — §8) |
@@ -942,7 +953,30 @@ Env vars (with dev-friendly handling when unset/absent — D4), defaulting to th
 | `CACHE_DIR` | under the user's home, **not** `/tmp` (§16) |
 | `NCBI_API_KEY` / `NCBI_EMAIL` | from `.env` (shared with the webapp) |
 
-Loaded once in `config.py`.
+### Session lifetime and switching genomes
+
+HTTP and stdio bind the selected generation when the server receives
+`initialize`, including when the volume is empty. Each genome-dependent tool
+and resource checks that generation before reading. A request already in
+progress may finish with its pinned inputs, including nested tools, worker
+threads and literature files. If an input disappears, the request fails.
+A busy database can be retried on the same session.
+
+After a switch, including the first upload or rollback, clients receive a
+structured error with `error_type="reconnect_required"` and `entity="genome"`.
+Start a fresh HTTP session without the previous session header, or restart the
+stdio connection. Initialize again, read the new summary and repeat the query
+from its first page. Discard earlier results before explaining the new genome.
+Closing a transport or restarting the server discards its session binding.
+
+PRS topics are global. MeSH and exact PMID reads use only their corpus. A
+keyword search also uses its full-text manifest. A shared corpus with a
+job-local manifest therefore needs the original generation for keyword
+searches. Explicit `PUBMED_DB` and `FULLTEXT_MANIFEST` overrides are resolved
+independently at initialization. A path inside another upload is rejected.
+A query using only shared catalogs can run without an active genome and after
+a switch. A changed or removed file cannot silently redirect an existing
+session to a different source.
 
 ## 15. Webapp mount integration
 

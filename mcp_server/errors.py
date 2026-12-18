@@ -15,6 +15,17 @@ class GenoscopeError(Exception):
         self.suggestion = suggestion
 
 
+class ReconnectRequired(GenoscopeError):
+    """The client must initialize again before using these inputs."""
+
+    error_type = "reconnect_required"
+
+    def __init__(self) -> None:
+        super().__init__("The genome or its literature has changed since initialization.",
+                         entity="genome",
+                         suggestion="Start a new MCP session and repeat the query from the first page.")
+
+
 class NotFound(GenoscopeError):
     error_type = "not_found"
 
