@@ -13,10 +13,15 @@ mcp>=1.30,<2
 # resource-server gate + self-hosted authorization server now live in the standalone,
 # public auth-mcp repo and are imported as `mcp_oauth` (mcp_server/auth.py and
 # auth_server.py bind genoscope's config + branding into it). Pinned to a commit for a
-# reproducible build; bump the ref to pick up package changes. Brings pyjwt[crypto]
-# (the RS256 `cryptography` backend) transitively, so it is not pinned separately here.
+# reproducible build; bump the ref to pick up package changes.
 # Needs `git` at install time (added to the Dockerfile; present on CI runners).
 mcp-oauth @ git+https://github.com/ZabelTech/auth-mcp@9c82690fe78e6d1f911ba617b9ebd73b4341608e
+
+# Imported by the shared MCP client in the runtime image probes.
+cryptography>=3.4
+httpx>=0.27.1,<1
+httpx-sse>=0.4
+PyJWT[crypto]>=2.10.1,<3
 
 # Optional: only used by query_variant(build="GRCh38") to lift a GRCh38 coordinate
 # to the genome's GRCh37 before lookup (mcp.spec.md §8). Needs the UCSC

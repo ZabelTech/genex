@@ -58,6 +58,9 @@ class ReleaseTest(unittest.TestCase):
         job = deploy["jobs"]["deploy"]
         ref = "${{ github.event.workflow_run.head_sha }}"
         self.assertEqual(job["steps"][0]["with"]["ref"], ref)
+        setup = job["steps"][1]
+        self.assertRegex(setup["uses"], r"\Asuperfly/flyctl-actions/setup-flyctl@[0-9a-f]{40}\Z")
+        self.assertRegex(setup["with"]["version"], r"\A[0-9]+\.[0-9]+\.[0-9]+\Z")
         command, = [step["run"] for step in job["steps"] if "run" in step]
         self.assertEqual(command, f"flyctl deploy --remote-only --build-arg GIT_COMMIT_SHA={ref}")
 
