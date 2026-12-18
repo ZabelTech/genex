@@ -1,10 +1,14 @@
-"""Shared chromosome keys and coverage provenance for builders and read-only tools."""
+"""Shared chromosome keys, coverage lookups and provenance."""
 from __future__ import annotations
 
 import sqlite3
+from bisect import bisect_right
+from collections.abc import Callable
+from itertools import pairwise
 from typing import Literal, cast
 
 from .errors import GenoscopeError
+from .sqlite_checks import has_table
 
 _CoverageSource = Literal["estimated", "provided"]
 
@@ -47,3 +51,39 @@ def coverage_metadata(conn: sqlite3.Connection) -> tuple[_CoverageSource, str]:
 
 def coverage_source(conn: sqlite3.Connection) -> _CoverageSource:
     return coverage_metadata(conn)[0]
+
+
+def build_callable_lookup(conn: sqlite3.Connection) -> Callable[[str, int], bool] | None:
+    """Index callable intervals by canonical chromosome key and 1-based position.
+
+    Return None if the track is absent. In a measured track, only `callable`
+    intervals can support a reference call at a site without a stored genotype.
+    Gaps, filtered sites and low or no coverage all return False. The coverage
+    builder validates that intervals do not overlap across chromosome aliases.
+    """
+    if not has_table(conn, "callable_regions"):
+        return None
+    coverage_source(conn)
+    starts: dict[str, list[int]] = {}
+    ends: dict[str, list[int]] = {}
+    for chrom, start, end in conn.execute(
+            "SELECT chrom,start,end FROM callable_regions WHERE status='callable' "
+            "ORDER BY chrom,start"):
+        key = chrom_key(chrom)
+        starts.setdefault(key, []).append(int(start))
+        ends.setdefault(key, []).append(int(end))
+    for key, coords in starts.items():
+        # A BED can mix '1' and 'chr1', which sort separately in SQLite.
+        if any(a > b for a, b in pairwise(coords)):
+            pairs = sorted(zip(coords, ends[key]))
+            starts[key] = [start for start, _ in pairs]
+            ends[key] = [end for _, end in pairs]
+
+    def callable_at(key: str, pos: int) -> bool:
+        coords = starts.get(key)
+        if not coords:
+            return False
+        index = bisect_right(coords, pos) - 1
+        return index >= 0 and pos <= ends[key][index]
+
+    return callable_at

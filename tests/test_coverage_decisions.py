@@ -12,7 +12,8 @@ from unittest.mock import patch
 
 import build_callable_regions as builder
 import estimate_callable_regions as estimator
-from mcp_server.coverage import coverage_metadata
+from mcp_server.coverage import build_callable_lookup, coverage_metadata
+from tests import stamp_coverage
 
 
 HEADER = ("##fileformat=VCFv4.2\n"
@@ -47,6 +48,29 @@ class CoverageDecisions(unittest.TestCase):
                 with self.subTest(row_factory=row_factory):
                     db.row_factory = row_factory
                     self.assertEqual(coverage_metadata(db), ("provided", "example-revision"))
+
+    def test_callable_lookup_distinguishes_absence_from_measured_noncallability(self):
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertIsNone(build_callable_lookup(db))
+            db.execute("CREATE TABLE callable_regions(chrom, start, end, status)")
+            stamp_coverage(db)
+            empty = build_callable_lookup(db)
+            self.assertIsNotNone(empty)
+            self.assertFalse(empty("1", 10))
+
+            rows = [("1", 20, 22, "callable"), ("chr1", 10, 12, "callable"),
+                    ("chr1", 14, 14, "filtered"), ("chr1", 15, 15, "low_coverage"),
+                    ("chr1", 16, 16, "no_coverage"), ("chrUn_KI", 10, 12, "callable")]
+            db.executemany("INSERT INTO callable_regions VALUES (?,?,?,?)", rows)
+            for row_factory in (None, sqlite3.Row):
+                with self.subTest(row_factory=row_factory):
+                    db.row_factory = row_factory
+                    lookup = build_callable_lookup(db)
+                    self.assertIsNotNone(lookup)
+                    self.assertEqual([pos for pos in range(9, 24) if lookup("1", pos)],
+                                     [10, 11, 12, 20, 21, 22])
+                    self.assertTrue(lookup("Un_KI", 10))
+                    self.assertFalse(lookup("Un_ki", 10))
 
     def test_cli_masks_the_gap_before_the_bed_and_the_last_included_base(self):
         command = [sys.executable, "-m", "build_callable_regions", str(self.bed),

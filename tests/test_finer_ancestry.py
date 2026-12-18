@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import ast
 import json
-import math
 import os
 import random
 import re
@@ -23,6 +22,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import closing
+from unittest.mock import patch
 
 from mcp_server import finer_ancestry as FA
 from tests import stamp_coverage
@@ -1277,7 +1277,7 @@ def write_genome(path, *, dosages=None, markers=None, callable_rows=None,
     con.execute("INSERT INTO meta VALUES ('total_variants', ?)", (str(total_variants),))
     if callable_rows is not None:
         # the production schema (build_callable_regions.py): the primary key is what
-        # makes tools._build_callable_lookup's ordered scan free of a sort
+        # makes the callable lookup's ordered scan free of a sort
         con.executescript(
             "CREATE TABLE callable_regions (chrom TEXT, start INTEGER, end INTEGER, "
             "status TEXT, mean_dp REAL, PRIMARY KEY(chrom, start));"
@@ -1771,6 +1771,16 @@ class MarkerReadingTests(_SectionBase):
         on_three = sum(1 for m in markers if m[0] == 3)
         self.assertEqual(out["markers_missed"], on_three)
         self.assertNotIn(FA.CAVEAT_NO_TRACK, out["caveats"])
+
+    def test_marker_reading_preserves_nonstandard_contig_case(self):
+        markers = [("Un_KI", pos, "A", "G", []) for pos in (10, 11, 12, 13)]
+        markers.append(("Un_ki", 10, "A", "G", []))
+        track = [("chrUn_KI", 10, 11, "callable"), ("chrUn_KI", 13, 13, "filtered")]
+        path = write_genome(self.path("contigs.db"), autosomes=False, callable_rows=track,
+                            extra_rows=[("chrUn_KI", 10, "A", "G", "0/1")])
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(FA.read_genome(db, markers, has_track=True),
+                             ([1, 0, None, None, None], 2, 3))
 
     def test_estimated_coverage_discloses_reference_assumption(self):
         self.panel()
@@ -2526,41 +2536,25 @@ class SizeAndSpeedTests(_SectionBase):
     def test_the_callable_track_is_scanned_exactly_once_per_call(self):
         # A deterministic guard beside the wall-clock one: a per-marker query against
         # callable_regions would not show up as a timing regression on a fast runner.
-        from mcp_server import tools
         markers = self.big_panel()
         track = [(f"chr{1 + i // 5000}", 1 + 400 * i, 300 + 400 * i, "callable")
                  for i in range(20000)]
         path = write_genome(os.path.join(self.tmp, "count.db"), dosages=[0] * len(markers),
                             markers=markers, callable_rows=track)
-        calls = {"build": 0, "callable_queries": 0}
-        real_build = tools._build_callable_lookup
+        queries = []
 
-        def counting_build(conn):
-            calls["build"] += 1
-            return real_build(conn)
+        def count_track_query(sql):
+            if re.search(r"\bFROM\s+callable_regions\b", sql, re.IGNORECASE):
+                queries.append(sql)
 
-        class _Counting:
-            def __init__(self, con):
-                self._con = con
-
-            def __getattr__(self, name):
-                return getattr(self._con, name)
-
-            def execute(self, sql, *a, **kw):
-                if "callable_regions" in sql and "callable_regions_meta" not in sql:
-                    calls["callable_queries"] += 1
-                return self._con.execute(sql, *a, **kw)
-
-        raw = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-        con = _Counting(raw)
-        tools._build_callable_lookup = counting_build
-        try:
+        with (
+            closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as con,
+            patch.object(FA, "build_callable_lookup", wraps=FA.build_callable_lookup) as build,
+        ):
+            con.set_trace_callback(count_track_query)
             FA.compute(con, looks_wgs=True, has_track=True)
-        finally:
-            tools._build_callable_lookup = real_build
-            raw.close()
-        self.assertEqual(calls["build"], 1)
-        self.assertEqual(calls["callable_queries"], 1)
+            build.assert_called_once_with(con)
+        self.assertEqual(len(queries), 1)
 
 
 # ── verification 1 and 2: the section through lineage() and the MCP layer ──
