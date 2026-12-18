@@ -444,10 +444,19 @@ scores. Duration varies with the inputs and any wait for another writer.
    writing. **Leave the sidecar in place.** Its presence alone does not mean
    a writer is active. Deleting it can let writers lock different files.
 3. Both managed PRS commands have a six-hour limit including lock wait.
-   After a timeout or restart, keep the last committed cache. A new trigger
-   rechecks freshness and can reuse a commit that finished just before the
-   timeout. For a manual retry, set `JOB_ID` to the published job's ID.
-   Run this from the app root as the app user, using the final catalog path.
+   If a writer dies, **leave `result.sqlite-journal` in place**. SQLite
+   may need it to restore the previous commit. After a failed PRS step and
+   at web startup, the app tries to recover under the same lock without
+   waiting for another writer. Startup checks uploads even without a PRS
+   catalog. If `GENOME_DB` is set, startup checks only that database.
+4. If the log says `journal recovery deferred` or `/current` keeps
+   returning 503, check for an active writer and verify write access to
+   the database and its directory. Until the app can read publication
+   timestamps, automatic selection cannot safely choose a genome. Once
+   the writer has finished, restart the app or retry the published job
+   directly. A fresh commit made just before timeout needs no rebuild.
+   Set `JOB_ID` to the published job's ID and run this from the app root
+   as the app user, using the final catalog path.
 
    ```sh
    python build_prs_precomputed.py --if-stale \

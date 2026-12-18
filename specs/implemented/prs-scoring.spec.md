@@ -483,13 +483,20 @@ lookup.
   per genome path runs the builder with `--if-stale` in each process.
   Finishing workers remove their own entries, so a later trigger can retry.
   Both upload and background precompute allow six hours including lock
-  wait. On timeout the supervisor kills and reaps the child. SQLite retains
-  the last committed result. The next trigger rechecks freshness, including
+  wait. On timeout the supervisor kills and reaps the child. After a failed
+  run it tries to acquire the writer lock without waiting. If a rollback
+  journal remains, SQLite can then restore the last committed result.
+  Web startup tries recovery before automatic selection, even without
+  a catalog. An explicit `GENOME_DB` limits startup recovery to that file.
+  An unreadable publication marker blocks automatic selection until it
+  can be checked. The next trigger rechecks freshness, including
   a commit that completed just before timeout. The web worker treats PRS
   enrichment as optional. Keep-awake requests are best effort.
 - **Writer contract.** Every writer takes an exclusive `flock` on
-  `<genome>.prs-precompute.lock` before scoring and holds it through
-  publication. Keep the file in place. The app user must be able to create
+  `<genome>.prs-precompute.lock` beside the resolved genome before scoring
+  and holds it through publication. The builder encodes literal paths in
+  SQLite URIs so filenames containing `#`, `?` or `%` reach the intended
+  database. Keep the lock file in place. The app user must be able to create
   or reopen it for writing. After waiting, `--if-stale` checks the complete
   catalog again. If the lock cannot be opened or acquired, only a read-only
   `--if-stale` check with a fresh cache and compatible genome can succeed.
