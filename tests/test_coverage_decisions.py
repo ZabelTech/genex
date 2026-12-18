@@ -38,6 +38,16 @@ class CoverageDecisions(unittest.TestCase):
                 "SELECT chrom,start,end,status,mean_dp FROM callable_regions ORDER BY start"
             ).fetchall())
 
+    def test_metadata_accepts_tuple_and_sqlite_rows(self):
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("CREATE TABLE callable_regions_meta(key, value)")
+            db.execute("INSERT INTO callable_regions_meta VALUES "
+                       "('source', 'provided'), ('revision', 'example-revision')")
+            for row_factory in (None, sqlite3.Row):
+                with self.subTest(row_factory=row_factory):
+                    db.row_factory = row_factory
+                    self.assertEqual(coverage_metadata(db), ("provided", "example-revision"))
+
     def test_cli_masks_the_gap_before_the_bed_and_the_last_included_base(self):
         command = [sys.executable, "-m", "build_callable_regions", str(self.bed),
                    "--genome", str(self.db), "--vcf", str(self.raw)]

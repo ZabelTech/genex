@@ -1,8 +1,29 @@
 """Compare repeat observations of one allele from the same sample."""
 
+from collections.abc import Iterable, Sequence
+from typing import Literal, Protocol, TypeVar, cast, overload
 
-def _quality(row):
-    if any(type(row[k]) is not int or row[k] < 0 for k in ("dp", "gq")):
+
+_CountField = Literal["dp", "gq"]
+_COUNT_FIELDS: tuple[_CountField, _CountField] = ("dp", "gq")
+_Count = TypeVar("_Count", covariant=True)
+
+
+class _QualityRow(Protocol[_Count]):
+    @overload
+    def __getitem__(self, key: _CountField, /) -> _Count: ...
+
+    @overload
+    def __getitem__(self, key: str, /) -> object: ...
+
+
+_Row = TypeVar("_Row", bound=_QualityRow[object])
+
+
+def _quality(row: _QualityRow[object]) -> tuple[int, int, str] | None:
+    # Each count's type is checked before its numerical value is used.
+    row = cast(_QualityRow[int], row)
+    if any(type(row[k]) is not int or row[k] < 0 for k in _COUNT_FIELDS):
         return None
     filt = row["filter"]
     if not isinstance(filt, str) or filt.strip() in ("", ".", "0"):
@@ -10,7 +31,9 @@ def _quality(row):
     return row["dp"], row["gq"], filt
 
 
-def independent_references(placeholders, calls):
+def independent_references(
+    placeholders: Iterable[_Row], calls: Iterable[_QualityRow[object]],
+) -> list[_Row]:
     """Splitting a gVCF record copies DP, GQ and FILTER to its 0/0 placeholder.
     Treat exact matches as split siblings. Missing values cannot establish a match.
     """
@@ -19,7 +42,7 @@ def independent_references(placeholders, calls):
     return [row for row in placeholders if _quality(row) not in qualities]
 
 
-def clear_winner(rows) -> int | None:
+def clear_winner(rows: Sequence[_QualityRow[object]]) -> int | None:
     """Index of the unique PASS row at both quality maxima, or None.
 
     Compare complete observations only. Depth cannot compensate for worse
@@ -27,6 +50,7 @@ def clear_winner(rows) -> int | None:
     """
     if not rows or any(_quality(row) is None for row in rows):
         return None
+    rows = cast(Sequence[_QualityRow[int]], rows)
     max_dp = max(row["dp"] for row in rows)
     max_gq = max(row["gq"] for row in rows)
     winners = [i for i, row in enumerate(rows)

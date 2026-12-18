@@ -1,22 +1,32 @@
 """Indexed resolution of SNPedia markers to one diploid call per catalog rsID."""
 
+import sqlite3
 from collections import defaultdict
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
+from typing import TypeVar
 
 from .coverage import chrom_aliases, chrom_key
 
+_Item = TypeVar("_Item", int, str)
+_Allele = tuple[str, str]
+_Sites = defaultdict[str, defaultdict[int, defaultdict[str, set[_Allele]]]]
+_DecodeAlleles = Callable[[str | None, str, str], Sequence[str] | None]
+_LowConfidence = Callable[[object, object, object], bool]
+_QualityKey = tuple[bool, bool, bool, int | None, bool, int | None, str, str, str]
 
-def _batches(items, size=900):
+
+def _batches(items: Iterable[_Item], size: int = 900) -> Iterator[tuple[list[_Item], str]]:
     items = sorted(items)
     for start in range(0, len(items), size):
         chunk = items[start:start + size]
         yield chunk, ",".join("?" * len(chunk))
 
 
-def _placements(sn, gn, rsids):
+def _placements(sn: sqlite3.Connection, gn: sqlite3.Connection, rsids: Collection[str]) -> _Sites:
     """Group catalog alleles by normalized position. Without a catalog location the
     stored rsID identifies the site, but other rows there can still be split siblings.
     """
-    sites = defaultdict(lambda: defaultdict(lambda: defaultdict(set)))
+    sites: _Sites = defaultdict(lambda: defaultdict(lambda: defaultdict(set)))
     unplaced = set(rsids)
     if sn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
                   "AND name='snpedia_loci'").fetchone():
@@ -35,15 +45,21 @@ def _placements(sn, gn, rsids):
     return sites
 
 
-def _one_call(rows, records, gt_alleles, low_confidence):
+def _one_call(
+    rows: Iterable[sqlite3.Row],
+    records: set[_Allele],
+    gt_alleles: _DecodeAlleles,
+    low_confidence: _LowConfidence,
+) -> sqlite3.Row | None:
     """Return one observed row. A 0/0 for an unused ALT is evidence only when
     no non-reference allele was called. Distinct non-reference calls cannot be
     reconstructed safely without their original multiallelic record.
     """
-    calls = {}
-    unused = set()
+    calls: dict[tuple[str, tuple[str, ...]], sqlite3.Row] = {}
+    unused: set[str] = set()
     for row in rows:
-        ref, alt = (row["ref"] or "").upper(), (row["alt"] or "").upper()
+        ref: str = (row["ref"] or "").upper()
+        alt: str = (row["alt"] or "").upper()
         compatible = any((ref, a) in records for a in alt.split(","))
         if not compatible:
             # An unrelated anchored indel can coexist with a SNP. Another SNP at
@@ -51,9 +67,10 @@ def _one_call(rows, records, gt_alleles, low_confidence):
             if not (len(ref) == len(alt) == 1 and
                     any(r == ref and len(a) == 1 for r, a in records)):
                 continue
-        if "-" in (row["gt"] or ""):
+        gt: str | None = row["gt"]
+        if "-" in (gt or ""):
             return None
-        alleles = gt_alleles(row["gt"], ref, alt)
+        alleles = gt_alleles(gt, ref, alt)
         if not alleles or len(alleles) != 2 or any(
                 not a or a in (".", "*") or a.startswith("<") for a in alleles):
             return None
@@ -80,23 +97,34 @@ def _one_call(rows, records, gt_alleles, low_confidence):
     return next(iter(calls.values())) if len(calls) == 1 else None
 
 
-def _quality_key(row, low_confidence):
-    return (not low_confidence(row["dp"], row["gq"], row["filter"]),
-            row["filter"] in (None, "PASS"), row["gq"] is None, row["gq"],
-            row["dp"] is None, row["dp"], row["chrom"], row["alt"] or "", row["rsid"] or "")
+def _quality_key(row: sqlite3.Row, low_confidence: _LowConfidence) -> _QualityKey:
+    dp: int | None = row["dp"]
+    gq: int | None = row["gq"]
+    filt: object = row["filter"]
+    return (not low_confidence(dp, gq, filt), filt in (None, "PASS"),
+            gq is None, gq, dp is None, dp,
+            row["chrom"], row["alt"] or "", row["rsid"] or "")
 
 
-def resolve_rows(sn, gn, rsids, gt_alleles, low_confidence, ambiguous=None):
+def resolve_rows(
+    sn: sqlite3.Connection,
+    gn: sqlite3.Connection,
+    rsids: Collection[str],
+    gt_alleles: _DecodeAlleles,
+    low_confidence: _LowConfidence,
+    ambiguous: set[str] | None = None,
+) -> dict[str, sqlite3.Row]:
     """Batch indexed lookups by chromosome and position, retaining only one
     unambiguous placement per rsID. Never choose between loci by SQLite row order.
     """
     sites = _placements(sn, gn, rsids)
-    resolved, blocked = {}, set()
+    resolved: dict[str, sqlite3.Row] = {}
+    blocked: set[str] = set()
     for chrom, positions in sites.items():
         names = chrom_aliases(chrom)
         ph = ",".join("?" * len(names))
         for chunk, marks in _batches(positions, 900 - len(names)):
-            rows = defaultdict(list)
+            rows: defaultdict[int, list[sqlite3.Row]] = defaultdict(list)
             for row in gn.execute("SELECT chrom,pos,ref,alt,gt,filter,dp,gq,rsid FROM variants "
                                   f"WHERE chrom IN ({ph}) AND pos IN ({marks})", [*names, *chunk]):
                 rows[int(row["pos"])].append(row)

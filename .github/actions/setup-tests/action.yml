@@ -7,6 +7,9 @@ runs:
       with:
         python-version: "3.12"
         cache: pip
+        cache-dependency-path: |
+          requirements.txt
+          requirements-dev.txt
 
     # bcftools/samtools/tabix/bgzip are required by the VCF-ingest tests
     # (test_upload, test_e2e_ingest); bgzip ships in the tabix package.
@@ -20,4 +23,4 @@ runs:
       shell: bash
       run: |
         python -m pip install --upgrade pip
-        python -m pip install -r requirements.txt coverage==7.10.7
+        python -m pip install -r requirements.txt -r requirements-dev.txt

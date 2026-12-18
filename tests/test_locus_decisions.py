@@ -40,6 +40,15 @@ class LocusDecisions(unittest.TestCase):
             self.assertEqual(self.resolve(("rs1", "A", "G", "0/1", 30),
                                           ("rs1", "A", "G", bad, 30)), ({}, {"rs1"}))
 
+    def test_missing_genotype_blocks_a_reference_observation(self):
+        self.place(("A", "G"))
+        reference = ("rs1", "A", "G", "0/0", 30)
+        missing = ("rs1", "A", "G", None, 30)
+        self.assertEqual(self.resolve(reference), ({"rs1": ("rs1", "0/0", 30)}, set()))
+        self.assertEqual(self.resolve(missing), ({}, {"rs1"}))
+        for rows in ((reference, missing), (missing, reference)):
+            self.assertEqual(self.resolve(*rows), ({}, {"rs1"}))
+
     def test_unrelated_reference_row_cannot_supply_a_catalog_call(self):
         self.place(("A", "G"))
         unused = ("rs2", "A", "T", "0/0", 1)
