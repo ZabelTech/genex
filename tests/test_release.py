@@ -29,6 +29,39 @@ def matches(condition, context):
     return any(groups)
 
 
+TESTED_SHA = "${{ github.event.workflow_run.head_sha }}"
+
+
+def rehearse_deploy(sha, tip, *, lookup_status=0, name="tests", branch="main",
+                    event="push", conclusion="success"):
+    deploy = workflow("deploy")
+    trigger = deploy["on"]["workflow_run"]
+    job = deploy["jobs"]["deploy"]
+    context = {"github.event.workflow_run.event": event,
+               "github.event.workflow_run.conclusion": conclusion}
+    if (name not in trigger["workflows"] or branch not in trigger["branches"]
+            or not matches(job["if"], context)):
+        return None
+
+    # Execute the final step without inherited credentials or external commands.
+    # Only flyctl writes to stdout outside the lookup's command substitution.
+    step = job["steps"][-1]
+    stub = r'''
+    git() {
+        [[ "$*" == "ls-remote --exit-code origin refs/heads/main" ]] || return 96
+        printf '%s\trefs/heads/main\n' "$TIP"
+        return "$LOOKUP_STATUS"
+    }
+    flyctl() { printf '%s\n' "$*"; }
+    '''
+    return subprocess.run(
+        ["/bin/bash", "--noprofile", "--norc", "-eo", "pipefail", "-c",
+         stub + step["run"]],
+        env={"PATH": "", "TESTED_SHA": sha, "TIP": tip, "LOOKUP_STATUS": str(lookup_status)},
+        capture_output=True, text=True, check=False,
+    )
+
+
 class ReleaseTest(unittest.TestCase):
     def test_candidate_checks_run_on_the_expected_events(self):
         tests = workflow("tests")
@@ -92,40 +125,60 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(result.returncode, 37, result.stderr)
         self.assertEqual(result.stderr, "synthetic publication failed")
 
-    def test_only_the_successful_push_sha_reaches_flyctl(self):
+    def test_deploy_trigger_and_checkout(self):
         deploy = workflow("deploy")
         self.assertEqual(list(deploy["on"]), ["workflow_run"])
         trigger = deploy["on"]["workflow_run"]
         self.assertEqual(trigger, {"workflows": [workflow("tests")["name"]],
                                    "branches": ["main"], "types": ["completed"]})
-        job = deploy["jobs"]["deploy"]
-        ref = "${{ github.event.workflow_run.head_sha }}"
-        self.assertEqual(job["steps"][0]["with"]["ref"], ref)
-        setup = job["steps"][1]
+        self.assertEqual(deploy["permissions"], {"contents": "read"})
+        self.assertEqual(list(deploy["jobs"]), ["deploy"])
+        checkout, setup, release = deploy["jobs"]["deploy"]["steps"]
+        self.assertTrue(checkout["uses"].startswith("actions/checkout@"))
+        self.assertEqual(checkout["with"]["ref"], TESTED_SHA)
         self.assertRegex(setup["uses"], r"\Asuperfly/flyctl-actions/setup-flyctl@[0-9a-f]{40}\Z")
         self.assertRegex(setup["with"]["version"], r"\A[0-9]+\.[0-9]+\.[0-9]+\Z")
-        command, = [step["run"] for step in job["steps"] if "run" in step]
-        self.assertEqual(command, f"flyctl deploy --remote-only --build-arg GIT_COMMIT_SHA={ref}")
+        self.assertEqual(release["env"]["TESTED_SHA"], TESTED_SHA)
+        self.assertEqual(release["shell"], "bash")
 
-        def rehearse(name, branch, event, conclusion, sha):
-            context = {"github.event.workflow_run.event": event,
-                       "github.event.workflow_run.conclusion": conclusion}
-            if (name not in trigger["workflows"] or branch not in trigger["branches"]
-                    or not matches(job["if"], context)):
-                return ""
-            # Run the actual command with an empty PATH and no inherited credentials.
-            stub = 'flyctl() { printf "%s" "$*"; }\n'
-            return subprocess.check_output(["/bin/bash", "-ec", stub + command.replace(ref, sha)],
-                                           env={"PATH": ""}, text=True)
+    def test_a_rerun_cannot_cancel_running_or_displace_pending_releases(self):
+        deploy = workflow("deploy")
+        self.assertNotIn("concurrency", deploy)
+        self.assertEqual(deploy["jobs"]["deploy"]["concurrency"],
+                         {"group": "deploy-fly", "queue": "max"})
 
-        nightly = workflow("candidate")["name"]
-        push = workflow("tests")["name"]
+    def test_only_successful_main_pushes_enter_the_deploy_step(self):
         sha = "0123456789" * 4
-        self.assertEqual(rehearse(nightly, "main", "schedule", "success", "a" * 40), "")
-        # Actions propagates failure of a required reusable job to the caller.
-        self.assertEqual(rehearse(push, "main", "push", "failure", sha), "")
-        self.assertEqual(rehearse(push, "main", "push", "cancelled", sha), "")
-        self.assertEqual(rehearse(push, "main", "pull_request", "success", sha), "")
-        self.assertEqual(rehearse(push, "fix", "push", "success", sha), "")
-        self.assertEqual(rehearse(push, "main", "push", "success", sha),
-                         f"deploy --remote-only --build-arg GIT_COMMIT_SHA={sha}")
+        for change in (
+            {"name": workflow("candidate")["name"]},
+            {"event": "schedule"},
+            {"event": "pull_request"},
+            {"event": "workflow_dispatch"},
+            {"branch": "fix"},
+            {"conclusion": "failure"},
+            {"conclusion": "cancelled"},
+            {"conclusion": "skipped"},
+        ):
+            with self.subTest(**change):
+                self.assertIsNone(rehearse_deploy(sha, sha, **change))
+
+    def test_out_of_order_successes_deploy_only_the_tip(self):
+        old, current = "a" * 40, "b" * 40
+        # The older tests can finish last on rerun, or wait behind a running
+        # deployment while main advances. Both orders must ship only current.
+        for order in ((current, old), (old, current)):
+            with self.subTest(order=order):
+                releases = [rehearse_deploy(sha, current) for sha in order]
+                for result in releases:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual("".join(result.stdout for result in releases),
+                                 f"deploy --remote-only --build-arg GIT_COMMIT_SHA={current}\n")
+
+    def test_unverified_tip_blocks_deployment(self):
+        sha = "a" * 40
+        # Even a matching SHA cannot be trusted if the lookup exits nonzero.
+        for tip, status in ((sha, 37), ("", 0), (sha[:7], 0), (sha + "\n" + sha, 0)):
+            with self.subTest(tip=tip, status=status):
+                result = rehearse_deploy(sha, tip, lookup_status=status)
+                self.assertEqual(result.stdout, "")
+                self.assertNotEqual(result.returncode, 0)
