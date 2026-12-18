@@ -7,10 +7,8 @@ from typing import TypedDict
 
 from . import config, frequencies
 from .call_quality import low_confidence
-from .genotypes import COMPLEMENT, gt_alleles
+from .genotypes import COMPLEMENT, PLACEHOLDER_ALTS as PLACEHOLDER_ALTS, gt_alleles
 from .loci import resolve_rows
-
-PLACEHOLDER_ALTS = {".", "<NON_REF>", "<*>"}
 
 
 class _GenotypeRow(TypedDict):

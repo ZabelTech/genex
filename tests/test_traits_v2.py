@@ -308,6 +308,34 @@ class ReferenceTrapTests(ModelCase):
 
 # ─── C. the six ABO conditions ───────────────────────────────────────────────
 class AboConditionTests(ModelCase):
+    def test_split_sibling_at_a_model_site_requires_a_compatible_call(self):
+        self.setup_world()
+        observed = row(ABO_B, "0/1")
+        covered = cover(*ABO_SITES)
+        other = [row(ABO_F, "0/1"), row(ABO_B2, "0/1")]
+        expected = self.one("abo_blood_group", other + [observed], callable=covered)
+        self.assertIn("Blood group B", expected.title)
+        for alt, gt, reason in [("A", "0/0", None), ("T", "1|0", None),
+                                (".", "0/0", None), ("<NON_REF>", "0/0", None),
+                                ("T", "0/0", "conflicting_rows"),
+                                ("T", "1/1", "conflicting_rows"),
+                                ("A", "0/1", "unexpected_allele")]:
+            sibling = ("9", ABO_B[1], "G", alt, gt)
+            for order in itertools.permutations([observed, sibling]):
+                with self.subTest(order=order):
+                    result = self.one("abo_blood_group", other + list(order), callable=covered)
+                    if reason:
+                        self.assertNotDetermined(result, reason)
+                    else:
+                        self.assertEqual(result.title, expected.title)
+        for extra in [("9", ABO_B[1], "G", "A", "0/0"),
+                      ("9", ABO_B[1], "G", "GA", "0/0")]:
+            result = self.one("abo_blood_group", other + [extra], callable=covered)
+            self.assertNotDetermined(result, "unexpected_allele")
+        conflict = ("Chr9", ABO_B[1], "g", "t", "0/0")
+        result = self.one("abo_blood_group", other + [observed, conflict], callable=covered)
+        self.assertNotDetermined(result, "conflicting_rows")
+
     def test_1_exact_insertion_row_only(self):
         """Why (J1.1): only the exact T>TC row is the insertion; any other ALT at the
         site (longer, deletion, other base, spanning) must not be read as a genotype."""

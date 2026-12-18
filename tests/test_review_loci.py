@@ -14,7 +14,7 @@ from itertools import permutations
 from pathlib import Path
 from unittest.mock import patch
 
-from mcp_server import genotype_calls
+from mcp_server import genome_context, genotype_calls
 from mcp_server.schemas import ErrorOut
 from tests import stamp_coverage
 
@@ -69,6 +69,54 @@ class LocusTests(unittest.TestCase):
             db.execute("DELETE FROM snpedia_loci WHERE rsid='rs99'")
             db.executemany("INSERT INTO snpedia_loci VALUES ('rs99',?,?,?,?)", sites)
         return asyncio.run(self.tools.query_variant(rsid="rs99"))
+
+    def test_trait_and_findings_resolve_the_same_observation(self):
+        """Only an absent site may use coverage, even when both calls pass QC."""
+        self.genome.row_factory = sqlite3.Row
+        self.genome.executescript("""
+            CREATE TABLE callable_regions(chrom, start, end, status, mean_dp);
+            INSERT INTO callable_regions VALUES ('chr1',100,100,'callable',30);
+        """)
+        with self.genome as db:
+            stamp_coverage(db)
+        with self.ref as db:
+            db.execute("INSERT INTO snpedia_loci VALUES ('rs2','1',100,'G','T')")
+            db.executemany("INSERT INTO genotype_attrs VALUES "
+                           "('rs2',?,?,2.5,'Good','test','plus')",
+                           [("G", "G"), ("G", "T"), ("T", "T")])
+        trait = {"id": "test", "snp": {"rsid": "rs2", "chrom": "1", "pos": 100,
+                                       "ref": "G", "alt": "T"}}
+        ctx = genome_context.GenotypeContext()
+        missing = genome_context.determine_genotype(self.genome, trait, ctx)
+        self.assertEqual((missing.genotype, missing.confirmed), ("(G;G)", True))
+        observed = ("1", "T", "0/1")
+        cases = [
+            (("1", "T", "0/0"), None, "conflicting_rows"),
+            (("ChR1", "t", "0|0"), None, "conflicting_rows"),
+            (("chr1", "T", "1/1"), None, "conflicting_rows"),
+            (("chr1", "A", "0/1"), None, "unexpected_allele"),
+            (("chr1", "T", "1|0"), "(G;T)", None),
+            (("chr1", "A", "0/0"), "(G;T)", None),
+        ]
+        for symbol in (".", "<NON_REF>", "<*>"):
+            cases.extend([(("1", symbol, "0/0"), "(G;T)", None),
+                          (("1", symbol, "0/1"), None, "unexpected_allele")])
+        for sibling, expected, reason in cases:
+            for order in permutations([observed, sibling]):
+                with self.genome as db:
+                    db.execute("DELETE FROM variants")
+                    db.executemany("INSERT INTO variants(chrom,pos,rsid,ref,alt,gt,dp,gq) "
+                                   "VALUES (?,100,'rs2','G',?,?,30,40)", order)
+                with self.subTest(order=order, consumer="trait"):
+                    call = genome_context.determine_genotype(self.genome, trait, ctx)
+                    self.assertEqual((call.genotype, call.reason), (expected, reason))
+                    self.assertFalse(call.confirmed or call.assumed)
+                with self.subTest(order=order, consumer="findings"):
+                    findings = self.findings("rs2")
+                    self.assertEqual([g for g, _, _ in findings], [expected] if expected else [])
+                    ambiguous = set()
+                    genotype_calls.resolved_genotypes({"rs2"}, ambiguous=ambiguous)
+                    self.assertEqual(ambiguous, set() if expected else {"rs2"})
 
     def test_multiple_placements_cannot_select_a_reference_by_coverage(self):
         self.genome.executescript("""

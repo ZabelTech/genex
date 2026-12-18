@@ -4,7 +4,7 @@ import sqlite3
 from dataclasses import dataclass, field
 
 from . import coverage, genotype_calls, trait_panel
-from .genotypes import gt_alleles
+from .genotypes import gt_alleles, resolved_pair
 from .sqlite_checks import has_table
 from .variant_stats import upload_count
 
@@ -48,13 +48,19 @@ def classify_site_row(row: sqlite3.Row, snp: dict) -> str:
     return "unexpected_allele"                            # 5: catch-all
 
 
-def _site_rows(gn: sqlite3.Connection, snp: dict) -> list[sqlite3.Row]:
-    c = snp["chrom"]
+def site_rows(gn: sqlite3.Connection, chrom: str, start: int, end: int) -> list[sqlite3.Row]:
+    """Fetch possible observations across aliases, weakest evidence first.
+
+    At equal depth and genotype quality prefer a failed filter, then break
+    ties by the observation itself so the input order cannot affect grading.
+    """
+    names = coverage.variant_chrom_aliases(chrom)
+    marks = ",".join("?" * len(names))
     return gn.execute(
         "SELECT rsid, chrom, pos, ref, alt, gt, filter, dp, gq "
-        "FROM variants WHERE chrom IN (?, ?) AND pos = ? "
-        "ORDER BY gq IS NULL, gq, dp IS NULL, dp, rowid",
-        (c, f"chr{c}", snp["pos"])).fetchall()
+        f"FROM variants WHERE chrom IN ({marks}) AND pos BETWEEN ? AND ? "
+        "ORDER BY gq IS NULL, gq, dp IS NULL, dp, COALESCE(filter,'PASS') = 'PASS', "
+        "filter, chrom, ref, alt, gt, rsid", (*names, start, end)).fetchall()
 
 
 @dataclass
@@ -98,7 +104,7 @@ def _class_of(pair: tuple[str, str], snp: dict) -> str:
 
 def determine_genotype(gn: sqlite3.Connection, trait: dict, ctx: GenotypeContext) -> Genotype:
     snp = trait["snp"]
-    rows = _site_rows(gn, snp)
+    rows = site_rows(gn, snp["chrom"], snp["pos"], snp["pos"])
     kinds = [classify_site_row(r, snp) for r in rows]
     if "ref_mismatch" in kinds:
         if trait["id"] not in REF_MISMATCH_LOGGED:
@@ -134,11 +140,11 @@ def reduce_matching_rows(
         pairs.append((row, (first, second)))
     if any(x not in allowed for _, p in pairs for x in p):
         return "unexpected_allele"
-    nonref = [(r, p) for r, p in pairs if p != (ref, ref)]
-    use = nonref or pairs      # 0/0 split siblings never conflict with a non-ref row
-    if len({p for _, p in use}) > 1:
+    result = resolved_pair((r["ref"], r["alt"], p) for r, p in pairs)
+    if result is None:
         return "conflicting_rows"
-    return use[0]              # rows are ordered weakest evidence first
+    # Input is ordered weakest evidence first. Ignore unused split siblings.
+    return next((r, p) for r, p in pairs if p == result)
 
 
 def missing_row_geno(gn: sqlite3.Connection, snp: dict, ctx: GenotypeContext) -> Genotype:

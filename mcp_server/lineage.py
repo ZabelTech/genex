@@ -31,12 +31,12 @@ from .ancestry_inference import infer_population
 from .app import mcp
 from .availability import has_pop_freq, hint
 from .call_quality import low_confidence
-from .coverage import coverage_source
+from .coverage import coverage_source, variant_chrom_aliases
 from .errors import GenoscopeError
 from .finer_ancestry import FinerAccuracy, FinerProvenance
 from .genome_context import GenotypeContext, determine_genotype
 from .genotype_calls import PLACEHOLDER_ALTS
-from .genotypes import gt_alleles
+from .genotypes import gt_alleles, resolved_pair
 from .schemas import Capped, ErrorOut
 from .sqlite_checks import has_table
 from .summary_checks import NO_RSID_NOTE, Y_CALLS_MALE_MIN, sex_check
@@ -532,9 +532,11 @@ def _cap(items, n, label, caveats):
 
 
 def _mt_rows(gn):
+    names = variant_chrom_aliases("MT")
+    marks = ",".join("?" * len(names))
     return gn.execute("SELECT chrom, pos, ref, alt, gt, filter, dp, gq FROM variants "
-                      "WHERE chrom IN (?,?,?,?) ORDER BY pos, rowid",
-                      _MT_CHROMS).fetchall()
+                      f"WHERE chrom IN ({marks}) ORDER BY pos, ref, alt, gt, chrom",
+                      names).fetchall()
 
 
 def _mt_reference_covered(gn, tree, looks_wgs):
@@ -595,6 +597,17 @@ def _lineage_alleles(row):
     return al
 
 
+def _lineage_pair(rows):
+    """Compare haploid 1 with diploid 1/1 as the same lineage observation."""
+    records = []
+    for r in rows:
+        called = _lineage_alleles(r)
+        if not called:
+            return None
+        records.append((r["ref"], r["alt"], (called[0], called[-1])))
+    return resolved_pair(records)
+
+
 def _mt_profile(rows, tree):
     """Steps 1-8. -> (unavailable section or None, profile set, stats, uncertain, caveats)."""
     st = ProfileStats(rows_read=len(rows))
@@ -637,8 +650,13 @@ def _mt_profile(rows, tree):
     if mism:
         caveats.append(f"{mism} chrM {'calls' if mism > 1 else 'call'} did not match the rCRS "
                        "reference base and were left out.")
-    # step 3: genotype class
-    tokens, uncertain = [], []
+    # step 3: genotype class. Reconcile calls before emitting mutation tokens.
+    by_pos = {}
+    for r in good:
+        by_pos.setdefault(int(r["pos"]), []).append(r)
+    conflicts = {p for p, rows_at_p in by_pos.items()
+                 if len(rows_at_p) > 1 and _lineage_pair(rows_at_p) is None}
+    tokens, disputed, uncertain = [], [], []
     for r in good:
         ref = (r["ref"] or "").upper()
         al = _lineage_alleles(r)
@@ -652,11 +670,19 @@ def _mt_profile(rows, tree):
             if toks is None:
                 st.unconvertible += 1
                 continue
+            if int(r["pos"]) in conflicts:
+                disputed.extend(toks)
+                continue
             if low_confidence(r["dp"], r["gq"], None):  # FILTER already judged above
                 st.low_confidence_rows_used += 1
             tokens.extend(toks)
         else:
             st.heterozygous_excluded += 1
+            if int(r["pos"]) in conflicts:
+                # The disputed ALT must not become an implicit reference
+                # just because heterozygous chrM calls cannot add support.
+                for allele in set(al) - {ref}:
+                    disputed.extend(row_tokens(int(r["pos"]), ref, allele) or [])
             if len(uncertain) < MT_LIST_MAX:
                 uncertain.append(UncertainCall(position=int(r["pos"]), ref=(r["ref"] or "")[:10],
                                                alt=(r["alt"] or "")[:10],
@@ -665,13 +691,23 @@ def _mt_profile(rows, tree):
     profile, dropped = normalise_profile(tokens, tree)
     st.ignored_positions = dropped
     st.used = len(profile)
-    if not profile:
+    if disputed:
+        # Dropping a scored mutation would favor branches carrying the reference.
+        # Compare after the same token rules and hotspot exclusions as scoring.
+        alternative, _ = normalise_profile(tokens + disputed, tree)
+        if any(t in tree.weights for t in alternative ^ profile):
+            sec.reason = ("Conflicting chrM calls affect the scored mutations. "
+                          "The maternal haplogroup cannot be determined.")
+        else:
+            caveats.append("Conflicting chrM calls outside the scored mutations were omitted.")
+    if not profile or sec.reason:
         sec.profile = st
         sec.uncertain_heterozygous = uncertain
         sec.caveats = caveats
-        sec.reason = ("the chrM calls in this genome were all heterozygous, in unreliable "
-                      "positions or could not be expressed as mutations, so no haplogroup "
-                      "can be scored")
+        sec.reason = sec.reason or (
+            "the chrM calls in this genome were all heterozygous, in unreliable "
+            "positions or could not be expressed as mutations, so no haplogroup "
+            "can be scored")
         return sec, None, st, uncertain, caveats
     return None, profile, st, uncertain, caveats
 
@@ -1001,10 +1037,12 @@ def _y_check(gn) -> YCheck:
 
 def _y_rows_by_pos(gn, mask):
     by_pos = {}
+    names = variant_chrom_aliases("Y")
+    marks = ",".join("?" * len(names))
     for s, e in mask:
         for r in gn.execute("SELECT pos, ref, alt, gt, filter, dp, gq FROM variants "
-                            "WHERE chrom IN (?,?) AND pos BETWEEN ? AND ?",
-                            (*_Y_CHROMS, s, e)):
+                            f"WHERE chrom IN ({marks}) AND pos BETWEEN ? AND ?",
+                            (*names, s, e)):
             by_pos.setdefault(int(r["pos"]), []).append(r)
     return by_pos
 
@@ -1073,6 +1111,21 @@ def _y_row_kind(r):
     return "homref" if al[0] == (r["ref"] or "").upper() else "homalt"
 
 
+def _y_observations(rows):
+    """Return whether the site is heterozygous and its usable hom-alt rows.
+
+    Apply the same conflict check to individual markers and the evidence floor.
+    Even a stored reference by itself remains a no-call under the chrY policy.
+    """
+    usable = [r for r in rows if _row_passes_filter(r["filter"])]
+    kinds = [_y_row_kind(r) for r in usable]
+    if "het" in kinds:
+        return True, []
+    if "homalt" not in kinds or (len(usable) > 1 and _lineage_pair(usable) is None):
+        return False, []
+    return False, [r for r, k in zip(usable, kinds) if k == "homalt"]
+
+
 def _marker_state(m, rows, gn, ctx, st, track=None, deleted=()):
     """Spec precedence 0-6 for one marker. -> (state, assumed, rule) with state in
     derived | ancestral | no_call; rule names the assumed-reference rule used."""
@@ -1090,14 +1143,10 @@ def _marker_state(m, rows, gn, ctx, st, track=None, deleted=()):
             return "no_call", False, None
         obs = m["ref"]
         return ("derived" if obs == m["der"] else "ancestral"), True, rule
-    usable = [r for r in rows if _row_passes_filter(r["filter"])]
-    if not usable:                                          # 2
-        st.no_call_rows += 1
+    heterozygous, usable = _y_observations(rows)
+    if heterozygous:                                        # 3 (site counted elsewhere)
         return "no_call", False, None
-    kinds = [_y_row_kind(r) for r in usable]
-    if "het" in kinds:                                      # 3 (site counted elsewhere)
-        return "no_call", False, None
-    if "nocall" in kinds or "homref" in kinds:              # 4
+    if not usable:                                          # 2, 4
         st.no_call_rows += 1
         return "no_call", False, None
     for r in usable:                                        # 5
@@ -1176,9 +1225,9 @@ def _section_paternal(gn, ctx) -> PaternalSection:
     by_pos = _y_rows_by_pos(gn, ytree.mask)
     het_sites = nonhet = 0
     for rows in by_pos.values():
-        kinds = [_y_row_kind(r) for r in rows if _row_passes_filter(r["filter"])]
-        het_sites += "het" in kinds
-        nonhet += "homalt" in kinds
+        heterozygous, usable = _y_observations(rows)
+        het_sites += heterozygous
+        nonhet += bool(usable)
     st.heterozygous_sites_ignored, st.nonhet_calls_in_mask = het_sites, nonhet
     track = _y_track(gn, ytree.mask) if ctx.has_track else {}     # D17: one bulk read
     deleted = _y_deleted_spans(by_pos)                           # D24

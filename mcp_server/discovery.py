@@ -1178,13 +1178,9 @@ def _classify_model_row(row, site) -> str:
 
 def _model_site_rows(gn, site):
     """Rows whose span overlaps the site's span, weakest evidence first."""
-    c, W = site["chrom"], _MODEL_OVERLAP_WINDOW
+    start = site["pos"] - _MODEL_OVERLAP_WINDOW
     end = site["pos"] + len(site["ref"]) - 1
-    rows = gn.execute(
-        "SELECT rsid, chrom, pos, ref, alt, gt, filter, dp, gq "
-        "FROM variants WHERE chrom IN (?, ?) AND pos BETWEEN ? AND ? "
-        "ORDER BY gq IS NULL, gq, dp IS NULL, dp, rowid",
-        (c, f"chr{c}", site["pos"] - W, end)).fetchall()
+    rows = genome_context.site_rows(gn, site["chrom"], start, end)
     return [r for r in rows if r["pos"] + max(len(r["ref"] or ""), 1) - 1 >= site["pos"]]
 
 
@@ -1198,13 +1194,20 @@ def _determine_model_site(gn, site, ctx) -> _SiteRes:
     kinds = [_classify_model_row(r, site) for r in rows]
     if "ref_mismatch" in kinds:
         return _SiteRes("ref_mismatch", reason="ref_mismatch")
-    if "unexpected_allele" in kinds:
+    # A different unused SNP may accompany the observed SNP at this exact
+    # position. It cannot supply a model call alone or excuse a spanning row.
+    unexpected = [r for r, k in zip(rows, kinds) if k == "unexpected_allele"]
+    if unexpected and not (len(site["ref"]) == len(site["alt"]) == 1
+                           and all(r["pos"] == site["pos"] and r["gt"] in ("0/0", "0|0")
+                                   and genome_context.classify_site_row(r, site) == "match"
+                                   for r in unexpected)):
         return _SiteRes("unread", reason="unexpected_allele")
-    res = genome_context.reduce_matching_rows([r for r, k in zip(rows, kinds) if k == "match"],
-                                site["ref"], site["alt"])
+    res = genome_context.reduce_matching_rows(rows, site["ref"], site["alt"])
     if isinstance(res, str):
         return _SiteRes("unread", reason=res)
     row, pair = res
+    if unexpected and site["alt"] not in pair:
+        return _SiteRes("unread", reason="unexpected_allele")
     return _SiteRes("called", copies=pair.count(site["alt"]), call_row=row,
                     stored_chrom=row["chrom"])
 

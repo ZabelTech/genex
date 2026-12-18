@@ -132,6 +132,19 @@ class DosageTests(unittest.TestCase):
 
 
 class SplitTests(unittest.TestCase):
+    def test_selected_placeholder_cannot_hide_as_an_unrelated_indel(self):
+        used = ("A", "G", ("A", "G"))
+        for extra, expected in [(("A", "AT", ("A", "AT")), 1),
+                                (("A", "<*>", ("A", "A")), 1),
+                                (("A", "G,AT", ("A", "A")), None),
+                                (("A", "T,AT", ("A", "A")), 1),
+                                (("A", "<NON_REF>", ("A", "<NON_REF>")), None)]:
+            with self.subTest(extra=extra):
+                self.assertEqual(scoring.split_dosage([used, extra], "G", "A")[0], expected)
+        mixed = ("A", "G,AT", ("A", "G"))
+        unused = ("A", "T", ("A", "A"))
+        self.assertIsNone(scoring.split_dosage([mixed, unused], "G", "A")[0])
+
     def test_unused_alt_and_competing_calls(self):
         def dose(*rows):
             return scoring.split_dosage(rows, "G", "A")[0]

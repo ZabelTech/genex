@@ -19,8 +19,11 @@ import sqlite3
 import tempfile
 import unittest
 from contextlib import closing, redirect_stderr, redirect_stdout
+from itertools import permutations
 from pathlib import Path
 from unittest.mock import patch
+
+import numpy as np
 
 import build_callable_regions as coverage
 import build_prs_distributions as panel
@@ -272,6 +275,26 @@ class PrsRegressionTests(unittest.TestCase):
         self.assertIsInstance(out, ErrorOut)
         self.assertEqual(out.entity, "prs_precomputed")
 
+    def test_v3_scores_and_distributions_require_separate_refreshes(self):
+        with patch.object(scoring, "SCORING_VERSION", 3):
+            self.build_catalog()
+            self.score_genome()
+            self.assertIsNotNone(self.factor().percentile)
+        self.assertFalse(precompute_fresh(self.genome, self.prs))
+        self.assert_stale_score_withheld()
+        self.assertEqual(self.refresh(), 0)
+        current = self.factor()
+        self.assertEqual(current.raw_score, 2)
+        self.assertIsNone(current.percentile)
+        self.assertIsNone(current.reference_population)
+        self.assertIn("reference_distribution_outdated", current.caveats)
+
+        panel.build(self.prs, str(self.root / "panel.vcf"), str(self.root / "samples.panel"),
+                    "synthetic", 100, True, fill_eaf=True)
+        self.assert_stale_score_withheld()
+        self.assertEqual(self.refresh(), 0)
+        self.assertEqual(self.factor().percentile, 75)
+
     def test_r12_coverage_cache(self):
         """An added no-coverage interval changes the score and invalidates the cache."""
         self.build_catalog(pos="4000", effect="A", other="G")
@@ -440,6 +463,53 @@ class PrsRegressionTests(unittest.TestCase):
                     self.assertEqual(factor.coverage, int(expected is not None))
                     self.assertEqual(factor.raw_score, 2 if expected is None else expected)
                     self.assertEqual(factor.percentile, 50 if expected is None else 25)
+
+    def test_conflict_is_imputed_even_with_coverage_on_scalar_panel_and_cache(self):
+        # A/A is 2 copies, A/G is 1, and an unresolved site imputes 0.5.
+        self.build_catalog(effect="A", other="G")
+        self.score_genome()
+        bed = self.root / "coverage.bed"
+        bed.write_text("1\t99\t100\tcallable\n")
+        coverage.build(bed, self.genome)
+        with closing(sqlite3.connect(self.genome)) as db, db:
+            db.execute("DELETE FROM variants")
+        self.assertEqual(self.refresh(), 0)
+        absent = self.factor()
+        self.assertEqual((absent.raw_score, absent.variants_used), (2, 1))
+
+        model = dict(chrom="1", pos=100, effect_allele="A", other_allele="G",
+                     ref_allele="A", weight=1, effect_allele_freq=0.25)
+        for sibling, used in [(("G", "0/0"), 0), (("g", "0|0"), 0),
+                              (("G", "1/1"), 0), (("T", "0/1"), 0),
+                              (("G", "1|0"), 1), (("T", "0/0"), 1),
+                              (("G,<NON_REF>", "0/0"), 0), (("G,AT", "0/0"), 0),
+                              (("T,<NON_REF>", "0/0"), 1),
+                              (("<NON_REF>", "0/0"), 1), (("<NON_REF>", "0/1"), 0),
+                              (("<*>", "1/1"), 0), ((".", "0/1"), 0)]:
+            for order in permutations([("G", "0/1"), sibling]):
+                expected = 1 if used else 0.5
+                calls = [dict(ref="A", alt=alt, gt=gt) for alt, gt in order]
+                with self.subTest(order=order, path="scalar"):
+                    raw = scoring.score_models([model], {("1", 100): calls}, "beta",
+                                               callable_at=lambda *_: True)
+                    self.assertEqual(raw[:3], (expected, used, 1))
+                with self.subTest(order=order, path="panel"):
+                    sites = {}
+                    for alt, gt in order:
+                        fields = ["1", "100", ".", "A", alt, ".", ".", ".", "GT", gt]
+                        panel._add_site(sites, panel._parse_site(fields, {("1", 100)}))
+                    weights = [("1", 100, "A", "G", 1, 0.25)]
+                    self.assertEqual(panel._accumulate(weights, "beta", np.zeros(1), sites)[0],
+                                     expected)
+                with self.subTest(order=order, path="cached"):
+                    with closing(sqlite3.connect(self.genome)) as db, db:
+                        db.execute("DELETE FROM variants")
+                        db.executemany("INSERT INTO variants(chrom,pos,ref,alt,gt) "
+                                       "VALUES ('1',100,'A',?,?)", order)
+                    self.assertEqual(self.refresh(), 0)
+                    factor = self.factor()
+                    self.assertEqual((factor.raw_score, factor.variants_used), (expected, used))
+                    self.assertEqual("low_coverage" in factor.caveats, not used)
 
     def test_failed_panel_preflight_preserves_last_good_distribution(self):
         self.build_catalog()
