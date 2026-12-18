@@ -376,7 +376,7 @@ caching/throttle/`httpx` scaffolding is still built so they drop in later.
 
 | Tool | Module | Sources | Cost | Use it for | Gated |
 |---|---|---|---|---|---|
-| `genome_summary` | `tools.py` | `result.sqlite` × `snpedia.db` × `pubmed.sqlite` × `prs.db`; stored stats in `meta` | ms from stored stats, **20.7 s** on a live scan | the opening overview, and `next` calls to make | no |
+| `genome_summary` | `genome_summary.py` | `result.sqlite` × `snpedia.db` × `pubmed.sqlite` × `prs.db`; stored stats in `meta` | ms from stored stats, **20.7 s** on a live scan | the opening overview, and `next` calls to make | no |
 | `discover` | `tools.py` | `result.sqlite` × `snpedia.db` × `pubmed.sqlite` × `prs.db` × `gwas.db` × `pgx_panel.json` (**never** `clinvar.db`) | **1.2–3.7 s**, by lens | "what is interesting about my genome", through seven lenses | no |
 | `query_variant` | `variant_lookup.py` | `result.sqlite` (+ `variant_freq`, `callable_regions`) | **0.00 s** | the raw call at one rsID or position | no |
 | `query_findings` | `findings.py` | `result.sqlite` × `snpedia.db` × `pubmed.sqlite` | **6.17 s** | annotated genotypes by rsID, gene, chrom or keyword; one genoset by id; the by-id SNPedia page | no |

@@ -73,7 +73,7 @@ def wait_until(description, predicate, timeout=45):
 def paused_app():
     """Uvicorn factory used only in the throwaway interruption container."""
     import webapp
-    from mcp_server import tools
+    from mcp_server import genome_summary
 
     def pause(point, value):
         lock = DATA / (point + ".pause")
@@ -81,7 +81,7 @@ def paused_app():
             (DATA / (point + ".ready")).write_text(value)
             wait_until("release " + point, lambda: not lock.exists(), timeout=90)
 
-    publish, read_meta = webapp._publish_result, tools.meta_values
+    publish, read_meta = webapp._publish_result, genome_summary.meta_values
 
     def before_publication(job_dir):
         pause("publish", job_dir.name)
@@ -93,7 +93,7 @@ def paused_app():
         return meta
 
     webapp._publish_result = before_publication
-    tools.meta_values = after_first_read
+    genome_summary.meta_values = after_first_read
     return webapp.app
 
 

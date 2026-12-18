@@ -125,17 +125,12 @@ with an objectively better answer.
   and the failure is logged.
 - **D-b. Means, not medians**, for `dp`/`gq`. A median needs a full sort of ~4.9 M rows or a
   second pass; the mean is one more `SUM`/`COUNT` in the same scan. Labelled `mean_`.
-- **D-c. `next` is computed in each tool's blocking worker**, from the returned result and
-  the call arguments, so the unit tests can call the worker directly and the string is present
-  before `_cap_response` runs. The prerequisite checks are blocking SQLite, so they never run
-  on the event loop: `query_variant`, `query_findings` and `search_literature` build `next`
-  inside their existing workers; `infer_ancestry` and `polygenic_scores` get new thin blocking
-  workers in the new section (`_infer_ancestry_hooked`, `_polygenic_scores_hooked`) run via
-  `asyncio.to_thread`. The shared internals `_infer_ancestry`, `_score_ancestry` and
-  `_polygenic_scores` stay **unchanged**, because discover (`_discover_population`, its PRS
-  path) and `genome_summary` (1.6) call them and must not pay for hook checks. At most
-  three strings; only calls whose prerequisite data source is present are emitted (the
-  per-string prerequisites and checks are in 2.1).
+- **D-c. Each tool computes `next` in its blocking worker** using the returned result
+  and call arguments before the response cap runs. SQLite checks run off the event loop.
+  `ancestry._infer_ancestry_hooked` and `polygenic_scores._polygenic_scores_hooked`
+  add hints for their respective tools. Discovery and summary call
+  `ancestry_inference.infer_population` and `polygenic_scores.read_scores` directly
+  to avoid extra prerequisite checks. Each tool returns at most three hints (2.1).
 - **D-d. New fields are additive and default to `None`/`[]`**, so existing constructors are
   unaffected. One existing assertion is not: `tests/test_discover.py:425-430`
   (`test_output_models_gain_no_fields`) asserts set-equality of `FindingsOut.model_fields`
@@ -242,11 +237,10 @@ Every field is built by code from templates; the model narrates, it computes not
 
 #### 1.3 Variant statistics (one scan plus four indexed range queries)
 
-One function, `_variant_stats(gn)` (a connection in, a plain dict out), computes every
-variant statistic. It is the single implementation: `build_genome_summary.py` (1.7) imports
-it, and the live fallback in `_genome_summary` calls the same function (no second copy). It
-lives in `mcp_server/tools.py` in the new section (the build scripts already import helpers
-from `mcp_server.tools`, as `build_prs_precomputed.py` does).
+Both `build_genome_summary.py` (1.7) and the live fallback in
+`genome_summary._genome_summary` call `variant_stats(gn)` from
+`mcp_server/variant_stats.py`. It takes a database connection and returns the
+statistics as a dictionary. The builder can run without loading MCP.
 
 **Scan statement** (grouped by the raw stored `chrom`; no CTE, no per-row `upper()` on
 `chrom`, no PAR flag; plan `SCAN variants USING INDEX idx_variants_pos`, no temp b-tree;
@@ -501,38 +495,25 @@ they cost about 4 s (1.5 / 1.2 / 1.0 / 0.2 s measured on the production genome) 
 "stop"` and `min_machines_running = 0`, so the process is gone after every idle period and
 the first `genome_summary` of almost every session would pay the full scan.)
 
-**Script.** New `build_genome_summary.py --genome <result.sqlite>` at the repo root, modelled
-on `build_prs_precomputed.py`: imports `_variant_stats` (1.3) from `mcp_server.tools`; opens
-the genome read-only to compute it; then writes the result as one JSON value in the genome
-`meta` table, key `genome_summary_stats`, with `INSERT OR REPLACE INTO meta(key, value)` in a
-short write transaction. The uploader creates the required metadata table. `--genome` defaults to `config.genome_db_path()`. Exit codes follow
-the PRS script: 0 written; 1 genome not found (message on stderr); 2 nothing to do (genome has
-no `variants` table). The JSON carries `stats_version`: a module constant `STATS_VERSION` (an
-integer, initially 1) in `tools.py`, to be bumped whenever the set or meaning of the statistics
-changes, so a later change invalidates old rows. No new table.
+**Building the cache.** Run `build_genome_summary.py --genome <result.sqlite>`
+from the repository root. The path defaults to `config.genome_db_path()`. The
+builder computes statistics from one read-only snapshot. A short write transaction
+checks that the file identity still matches and writes the JSON value to
+`meta` under `genome_summary_stats`. The JSON includes the row count and
+`mcp_server.variant_stats.STATS_VERSION`. Increase this version when the set
+or meaning of the statistics changes.
 
-**Pipeline.** `webapp.py` runs it right after the PRS precompute step (after the
-`_safe_step(..., "prs_precompute", ...)` call at about line 664), as another `_safe_step`
-with phase name `"genome_summary"`, script `build_genome_summary.py`, args `"--genome",
-"result.sqlite"`. Failure semantics are exactly those of that step (read from `_safe_step`,
-webapp.py:382): rc 0 -> done, rc 2 -> skipped, any other rc, exception or timeout -> failed;
-it never raises and never fails the job, because the annotation result already stands, and
-the tool then uses the live fallback below. The change is the minimum number of lines (the
-one call, two physical lines, plus its comment; no other edit in `webapp.py`; another session
-has uncommitted edits to `webapp.py` on `main` that will be merged later). It does **not** add an entry to `WORK_PHASES` (decided, no tuple). `_phase_view`
-(webapp.py:763-800) iterates `WORK_PHASES` only, so `starts`/`outcomes` entries for the
-unknown key `genome_summary` are never read; the only other consumer of the phase is the raw
-`"phase": j.get("phase")` string in the status JSON (webapp.py:937), which simply carries the
-new name. The one visible effect: the stepper shows no running step for the roughly 13 s the
-script takes (`prs_precompute` already shows its outcome and `pmids` is still pending). The
-`webapp.py` diff is therefore exactly the one `_safe_step` call and its comment.
+**Upload pipeline.** The upload worker in `webapp.py` runs `Phase.GENOME_SUMMARY`
+after PRS precomputation. Exit code 0 marks success and 2 indicates there was no
+variants table. An error or timeout records a failed phase. The upload can continue
+and the tool can compute the statistics live.
 
 **Read path.** `genome_summary` reads `meta.genome_summary_stats` with a keyed read on the
 genome connection. A cache entry needs valid JSON, the current statistics version,
 a row count matching the upload metadata and the bounded table check, and a
 matching allele-frequency build stamp. A missing metadata table requires reprocessing.
 Otherwise (key absent, unparsable, other version, or row count differs) `_genome_summary`
-calls `_variant_stats` live on the same connection (shared code) and adds exactly one `notes`
+calls `variant_stats` live on the same connection (shared code) and adds exactly one `notes`
 entry: "variant statistics were computed live because they are not precomputed for this
 genome (or are out of date); run `python build_genome_summary.py --genome <path>` to
 precompute them". A live-path failure (`sqlite3.OperationalError`) propagates as in 1.5. The
@@ -674,12 +655,9 @@ or other `GenoscopeError` from `config.connect_ro` meaning "source absent", and 
 during an upload, I/O errors, anything) the affected `next` string is omitted and the result is
 returned intact. Only the genuinely-absent case (`NotFound`/`GenoscopeError`) is silent; every
 other exception is logged server-side with `logging.Logger.warning(..., exc_info=True)` naming
-the string it suppressed. `mcp_server/tools.py` has no logger today (`usage.py`
-has `genoscope.usage`), so the new section adds `import logging` at the top of `tools.py` and
-one module-level `_log = logging.getLogger("genoscope.tools")`, the same stdlib pattern as
-`usage.py`. The wrapper is one helper in the new section used by every prerequisite check;
-it does not raise. The 1.5 degradation guards for the summary's own data sources are unchanged (they
-decide notes, not hints). Each presence check is computed once per call and shared between
+the string it suppressed. `availability.hint` uses the `genoscope.tools` logger.
+The summary handles unavailable data sources separately in its degradation notes (1.5).
+Each presence check is computed once per call and shared between
 candidates. This replaces the earlier "locked database raises out of the tool" behaviour for
 hook checks, so the five existing tools cannot newly fail because of an unreadable
 `snpedia.db`.
@@ -907,18 +885,12 @@ is not `Capped`.
 
 - `mcp_server/schemas.py`: new summary models (before the discover block); `next` on five
   outputs; `rarity_phrase`, `evidence_label` on `Finding`; `evidence_label` on `Article`.
-- `mcp_server/tools.py`: new `# ─── genome_summary ───` section before the discover header
-  (tool, `_genome_summary`, `_variant_stats`, `STATS_VERSION`, `_wikitext_to_text`, `_tier_label`, `next` builders and
-  source-presence helpers); surgical edits in `_query_variant`, `_query_findings`,
-  `_attach_content_and_pmids`, `_attach_genoset_content` ,
-  `_attach_population_freq`, `_pmid_findings`, `_article_from_row`,
-  `_search_literature*`/`_fetch_article` return sites, and the `infer_ancestry` /
-  `polygenic_scores` tool bodies (which call the new `_infer_ancestry_hooked` /
-  `_polygenic_scores_hooked` workers in the new section). `_infer_ancestry`,
-  `_score_ancestry` and `_polygenic_scores` are **not** edited. Nothing inside the discover
-  section.
-- `build_genome_summary.py` (new, repo root; imports `_variant_stats` from `mcp_server.tools`).
-  `webapp.py`: one `_safe_step` call after the PRS precompute (1.7), nothing else.
+- `mcp_server/tools.py` registers the public handlers. The summary worker lives
+  in `mcp_server/genome_summary.py`. Each feature builds its own follow-up hints.
+  `findings.py` renders page content, `retrieval.py` supplies tier labels and
+  `availability.py` checks prerequisites.
+- `build_genome_summary.py` and the live summary share `mcp_server/variant_stats.py`.
+  The upload worker runs the summary phase after PRS precomputation (1.7).
 - `tests/test_summary_hooks.py` (new). `tests/test_discover.py`: one-line edit adding `"next"` to
   the expected set in `test_output_models_gain_no_fields` (:425-430, D5); nothing else in that
   file. `specs/mcp.spec.md` §8 updated after implementation.

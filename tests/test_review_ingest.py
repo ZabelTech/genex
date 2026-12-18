@@ -20,7 +20,7 @@ from unittest.mock import Mock, patch
 import build_callable_regions
 import estimate_callable_regions
 import webapp
-from mcp_server import config, pgx, resources, tools
+from mcp_server import config, genome_summary, pgx, resources, tools
 from mcp_server.errors import NotFound
 from mcp_server.tool_guard import tool_guard
 
@@ -311,7 +311,7 @@ class IngestReview(unittest.TestCase):
             loop = asyncio.get_running_loop()
             metadata_read = loop.create_future()
             resume = Event()
-            read_meta = tools.meta_values
+            read_meta = genome_summary.meta_values
 
             def after_first_read(gn):
                 meta = read_meta(gn)
@@ -320,7 +320,7 @@ class IngestReview(unittest.TestCase):
                     raise TimeoutError("release summary after metadata read")
                 return meta
 
-            with patch.object(tools, "meta_values", after_first_read):
+            with patch.object(genome_summary, "meta_values", after_first_read):
                 summary = asyncio.create_task(tools.genome_summary())
                 try:
                     subject = await asyncio.wait_for(asyncio.shield(metadata_read), timeout=10)

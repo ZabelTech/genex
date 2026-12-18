@@ -21,6 +21,7 @@ from unittest import mock
 
 import build_gwas
 from mcp_server import findings
+from mcp_server import genome_summary as summary_feature
 from mcp_server import ancestry_inference, coordinates, genome_context, trait_panel
 from mcp_server import pgx, tools
 from mcp_server.errors import GenoscopeError
@@ -587,7 +588,7 @@ class GenosetParameterTests(unittest.TestCase):
         self.assertEqual(err["entity"], "genoset_attrs")
 
     def test_a_by_id_genoset_fetch_without_a_genome_is_not_silence(self):
-        """`_genoset_findings` swallows a missing genome because a whole-genome query has
+        """`findings.genoset_findings` swallows a missing genome because a whole-genome query has
         other sources to report; an explicit by-id fetch has none, so the same condition
         must reach the caller."""
         with use(dict(self.paths, genome=os.path.join(self.tmp, "absent.db"))):
@@ -1535,9 +1536,10 @@ class RealSourceDeckTests(unittest.TestCase):
         trait_panel.PANEL_PATH = os.path.join(d, "no-panel.json")
         trait_panel._PANEL_CACHE = None
         try:
-            with use(paths), mock.patch.object(tools, "_pgx_bundle_loads",
-                                               return_value=False):
+            with use(paths), mock.patch.object(
+                    summary_feature, "_pgx_bundle_loads", return_value=False) as bundle:
                 self.assertNotIn("discover()", run(genome_summary()).next)
+            bundle.assert_called_once_with()
         finally:
             trait_panel.PANEL_PATH = panel
             trait_panel._PANEL_CACHE = None
@@ -1560,9 +1562,14 @@ class RealSourceDeckTests(unittest.TestCase):
             trait_panel.PANEL_PATH = (panel_path if panel
                                  else os.path.join(d, "no-panel.json"))
             trait_panel._PANEL_CACHE = None
-            with use(paths), mock.patch.object(tools, "_pgx_bundle_loads",
-                                               return_value=pgx_ok):
-                return run(genome_summary()).next
+            with use(paths), mock.patch.object(
+                    summary_feature, "_pgx_bundle_loads", return_value=pgx_ok) as bundle:
+                hints = run(genome_summary()).next
+            if name in {"pgx", "none"}:
+                bundle.assert_called_once_with()
+            else:
+                bundle.assert_not_called()
+            return hints
 
         # SNPedia alone
         got = hook("snp", prs=None, panel=False, pgx_ok=False)
