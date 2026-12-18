@@ -1285,7 +1285,7 @@ class GenosetEvalTests(unittest.TestCase):
     atom types, boolean combinators, orientation handling, nesting and edge cases."""
 
     def _fires(self, criteria, alleles, orient=None, gcrit=None):
-        from mcp_server.tools import _gs_fires
+        from mcp_server.findings import _gs_fires
         g = {"gs1": criteria}
         if gcrit:
             g.update(gcrit)

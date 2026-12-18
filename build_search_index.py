@@ -45,7 +45,7 @@ import sys
 
 def _wikitext(raw_json):
     """Extract the page wikitext from a snpedia_pages.raw_json blob — the first
-    revision's main slot text. Kept in sync with mcp_server.tools._wikitext /
+    revision's main slot text. Kept in sync with mcp_server.findings._wikitext /
     build_snpedia_db.wikitext (same shape)."""
     try:
         j = json.loads(raw_json)

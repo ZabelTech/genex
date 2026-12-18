@@ -4,9 +4,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from mcp_server import findings
 from mcp_server import coordinates
 from mcp_server.errors import NotFound
-from mcp_server import tools
 from mcp_server.genotypes import gt_alleles
 
 
@@ -35,5 +35,5 @@ class IndexTests(unittest.TestCase):
 
     def test_genoset_id_rejects_nonascii_and_oversized_input(self):
         for value in ("gs１２", "gs" + "1" * 5000):
-            self.assertIsNone(tools._norm_genoset(value))
-        self.assertEqual(tools._norm_genoset("Gs00012"), "gs12")
+            self.assertIsNone(findings._norm_genoset(value))
+        self.assertEqual(findings._norm_genoset("Gs00012"), "gs12")

@@ -5,9 +5,10 @@ single-trait sketch. Ships `build_prs_models.py` + `build_prs_distributions.py`,
 `prs` data source (`mcp_server/config.py`), `RiskFactor`/`PrsOut` (`schemas.py`), the
 `polygenic_scores` tool (`tools.py`) and directional dosage helper (`scoring.py`), the
 `genome://prs/topics` resource (`resources.py`), a server-instructions line (`app.py`),
-and `tests/test_prs.py`. Reuses the existing position-join + strand machinery
-(`genotypes.gt_alleles` + the `genotypes.COMPLEMENT` complement and the `snpedia_loci` position-join in
-`_query_findings`); effect-allele *dosage* uses a new directional helper (Design step 2).
+and `tests/test_prs.py`. Scoring reuses `genotypes.gt_alleles`, `genotypes.COMPLEMENT`
+and the position-join pattern that `findings.carried_genotypes` uses through
+`genotype_calls.resolved_genotypes`. A directional helper computes effect-allele
+*dosage* (Design step 2).
 
 ## Motivation
 
@@ -113,7 +114,7 @@ through and are summed as-is. Stored, not inferred. Scores whose `weight_type` i
 
 2. **Score at query time, by position.** Resolve all in-scope scores' model variants to
    the genome in **one bulk position-join** over the union of their GRCh37 positions (the
-   `_query_findings` candidate pattern, `tools.py:1107-1129`), then aggregate per score —
+   `findings.carried_genotypes` candidate pattern), then aggregate per score —
    not 5,000 per-score loops (the no-filter call scores every model, so this is the hot
    path). For each model variant compute the **effect-allele dosage** — the *count* of
    `effect_allele` copies (0/1/2), strand-aware: reuse `genotypes.gt_alleles` to read the called
@@ -571,7 +572,7 @@ precompute is a per-genome step (run on upload / when the catalog changes), not 
   traits but not *within* one. A later opt-in `best_per_trait` flag could collapse a
   trait's scores to one lead `RiskFactor` (proposed rule: **highest coverage** per
   `trait_efo`, with the folded `score_id`s named in a note — modelled on the existing
-  LD-clump collapse, `_collapse_clumps`). **Deliberately deferred:** the first build
+  LD-clump collapse, `findings._collapse_clumps`). **Deliberately deferred:** the first build
   returns all scores, ordered and paginated; revisit only if the redundancy proves
   unwieldy in practice.
 

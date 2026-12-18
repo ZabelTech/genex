@@ -24,6 +24,7 @@ from unittest import mock
 import build_prs_models
 import build_prs_precomputed
 import build_pubtypes
+from mcp_server import findings, rarity
 from mcp_server import call_quality, trait_rules
 from mcp_server import scoring, tools, usage
 from mcp_server.app import mcp
@@ -433,7 +434,7 @@ class CarriedGenotypesRegressionTests(_WorldCase):
     def test_genosets_qualify_independently_of_single_site_candidates(self):
         """A rule's magnitude is independent of every single-site annotation.
         A site-filtered query still excludes multi-site rules."""
-        self.assertEqual([g.id for g in tools._genoset_findings(99, None, None, None)],
+        self.assertEqual([g.id for g in findings.genoset_findings(99, None, None, None)],
                          ["gs4"])
         out = run(query_findings(min_magnitude=99))
         self.assertEqual([f.id for f in out.findings], ["gs4"])
@@ -467,7 +468,7 @@ class CarriedGenotypesRegressionTests(_WorldCase):
     def test_pairs_carry_the_matched_genome_row_by_position(self):
         """The helper hands back the genome row that matched (ACTN3 keyed rs1857733425
         in the genome, rs1815739 in SNPedia), so dp/gq come from that exact row."""
-        pairs, _blocks, n = tools._carried_genotypes("rs1815739", None, None, None,
+        pairs, _blocks, n = findings.carried_genotypes("rs1815739", None, None, None,
                                                      None, None)
         self.assertEqual(n, 1)
         (f, row), = pairs
@@ -478,7 +479,7 @@ class CarriedGenotypesRegressionTests(_WorldCase):
 # ─── pure helpers ────────────────────────────────────────────────────────────
 class PureHelperTests(unittest.TestCase):
     def test_rarity_phrase_examples(self):
-        f = tools._rarity_phrase
+        f = rarity.rarity_phrase
         self.assertEqual(f(0.025, "EUR"), "about 1 in 40 people of EUR ancestry")
         self.assertEqual(f(0.6, "EUR"), "about 60% of people of EUR ancestry")
         # 1/0.08 = 12.5 exactly -> half-up 13. Decimal(0.08) (a float) would give 12.4999.
@@ -496,10 +497,10 @@ class PureHelperTests(unittest.TestCase):
         """freq <= 0 would divide by zero; the contract is that callers never pass it."""
         for bad in (0, 0.0, -0.1):
             with self.assertRaises(ValueError):
-                tools._rarity_phrase(bad, "EUR")
+                rarity.rarity_phrase(bad, "EUR")
 
     def test_prs_rarity_phrase(self):
-        f = tools._prs_rarity_phrase
+        f = rarity.prs_rarity_phrase
         self.assertEqual(f(0.0, "EUR"), "lower than about 100% of EUR reference individuals")
         self.assertEqual(f(50.0, "EUR"), "higher than about 50% of EUR reference individuals")
         self.assertEqual(f(100.0, "EUR"),
@@ -1191,9 +1192,13 @@ class DiscoverDegradationTests(unittest.TestCase):
     def test_citation_tables_absent_is_null_not_grade_d(self):
         """Without snpedia_references/snpedia_pages 'cites no papers' would be false: the
         grade is null (genotypes AND genosets), min_evidence B still returns insights, and
-        _attach_genoset_content is never called."""
+        findings.attach_genoset_content is never called."""
+        with use(self.world("with-citations")), mock.patch.object(
+                findings, "attach_genoset_content", wraps=findings.attach_genoset_content) as attach:
+            self.assertIsInstance(run(discover(lens="good_news", limit=25)), DiscoverOut)
+            attach.assert_called_once()
         with use(self.world("g", citation_tables=False)):
-            with mock.patch.object(tools, "_attach_genoset_content") as m:
+            with mock.patch.object(findings, "attach_genoset_content") as m:
                 out = run(discover(lens="good_news", limit=25))
             m.assert_not_called()
             self.assertIsInstance(out, DiscoverOut)

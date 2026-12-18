@@ -19,6 +19,7 @@ import pmid_metadata
 import rsid_to_pmid
 import webapp
 from build_gene_lookup import gene_symbol
+from mcp_server import findings
 from mcp_server import tools
 from mcp_server.schemas import ErrorOut
 from tests.test_discover import build_world, use, run
@@ -42,7 +43,7 @@ class EvidenceReview(unittest.TestCase):
             with self.subTest(rule=rule):
                 rules = {"gs1": rule, "gs2": "not(gs1)"}
                 for gs in rules:
-                    self.assertIsNone(tools._gs_fires(gs, {"rs101": ["A", "G"]},
+                    self.assertIsNone(findings._gs_fires(gs, {"rs101": ["A", "G"]},
                                                       {}, rules, {}, set()))
 
     def test_genoset_only_page_needs_no_single_site_frequencies(self):
@@ -323,7 +324,7 @@ class EvidenceReview(unittest.TestCase):
             with self.subTest(rule=rule):
                 rules = {"gs1": rule, "gs3": "rs2(A)", "gs4": "and(",
                          "gs5": "gs6", "gs6": "gs5"}
-                self.assertIs(tools._gs_fires("gs1", {"rs1": ["A", "G"]},
+                self.assertIs(findings._gs_fires("gs1", {"rs1": ["A", "G"]},
                                              {}, rules, {}, set()), expected)
 
     def test_r07_rule_and_direct_lookups_agree_on_aliases(self):

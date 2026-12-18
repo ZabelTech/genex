@@ -20,6 +20,7 @@ import unittest
 from unittest import mock
 
 import build_gwas
+from mcp_server import findings
 from mcp_server import ancestry_inference, coordinates, genome_context, trait_panel
 from mcp_server import pgx, tools
 from mcp_server.errors import GenoscopeError
@@ -464,10 +465,10 @@ class GenosetParameterTests(unittest.TestCase):
         self.assertEqual(coordinates.norm_rsid("gs1"), "rs1")           # permissive: a SEARCH
         for good, want in (("gs1", "gs1"), ("GS1", "gs1"), ("Gs123", "gs123"),
                            ("  gs7 ", "gs7"), ("gs007", "gs7")):
-            self.assertEqual(tools._norm_genoset(good), want, good)
+            self.assertEqual(findings._norm_genoset(good), want, good)
         for bad in ("1", "123", "rs1", "rs1815739", "gs", "gs1x", "x gs1", "gs1 and gs2",
                     "PGS000018", "CYP2C19", "", None):
-            self.assertIsNone(tools._norm_genoset(bad), bad)
+            self.assertIsNone(findings._norm_genoset(bad), bad)
 
     def test_a_genoset_query_returns_that_genoset_with_its_source_text(self):
         out = self.find(genoset="gs1")

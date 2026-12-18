@@ -30,6 +30,7 @@ except ImportError:  # pragma: no cover — `python -m unittest tests.test_summa
                                      _build_prs, _spec, budget, build_world, run, use)
 
 import build_genome_summary
+from mcp_server import findings
 from mcp_server import ancestry_inference, availability, retrieval, summary_checks, trait_panel
 from mcp_server import config, prs_store, tools
 from mcp_server.app import mcp
@@ -37,9 +38,10 @@ from mcp_server.schemas import AncestrySummary, ErrorOut, Finding, GenomeSummary
 from mcp_server.retrieval import TIER_LABEL
 from mcp_server.summary_checks import (NO_RSID_NOTE, X_RATIO_FEMALE_MIN, X_RATIO_MALE_MAX,
                                        Y_CALLS_MALE_MIN, sex_check)
-from mcp_server.tools import (_rarity_phrase, _wikitext_to_text, discover,
-                              genome_summary, infer_ancestry, polygenic_scores, query_findings,
-                              query_variant, search_literature)
+from mcp_server.findings import _wikitext_to_text
+from mcp_server.rarity import rarity_phrase
+from mcp_server.tools import (discover, genome_summary, infer_ancestry, polygenic_scores,
+                              query_findings, query_variant, search_literature)
 from mcp_server.variant_stats import STATS_VERSION, fold_stats, variant_stats
 from mcp_server.vocabulary import list_vocabulary
 from tests import stamp_coverage
@@ -583,10 +585,11 @@ class DegradationTests(unittest.TestCase):
     def test_operational_error_is_raised_not_an_error_out(self):
         paths = build_world(os.path.join(self.tmp, "w"))
         with use(paths), mock.patch.object(
-                tools, "_carried_genotypes",
-                side_effect=sqlite3.OperationalError("database is locked")):
+                findings, "carried_genotypes",
+                side_effect=sqlite3.OperationalError("database is locked")) as carried:
             with self.assertRaises(sqlite3.OperationalError):
                 run(genome_summary())
+            carried.assert_called_once()
 
     def test_coverage_three_cases(self):
         out, paths = self.summary()
@@ -890,15 +893,15 @@ class NextHookTests(_LitCase):
         out = run(query_findings(rsid="rs110"))      # cites only 1099, not in articles
         self.assertEqual([s for s in out.next if s.startswith("search_literature")], [])
         f = Finding(type="snpedia", id="rs1", pmids=["555", "1001", "1003"])
-        nxt = tools._findings_next([f], "rs1", None, None, None, "EUR")
+        nxt = findings._findings_next([f], "rs1", None, None, None, "EUR")
         self.assertEqual(nxt, ["search_literature(pmid='1001')"])   # later present wins
 
     def test_pmid_lookup_is_chunked_and_str_typed(self):
         pm = [str(i) for i in range(2000, 3500)] + ["1001", "1002"]
-        self.assertEqual(tools._pmids_in_corpus(pm), {"1001", "1002"})
-        self.assertEqual(tools._pmids_in_corpus([1001, 424242]), {"1001"})
+        self.assertEqual(findings._pmids_in_corpus(pm), {"1001", "1002"})
+        self.assertEqual(findings._pmids_in_corpus([1001, 424242]), {"1001"})
         f = Finding(type="snpedia", id="rs1", pmids=pm)
-        self.assertEqual(tools._findings_next([f], "rs1", None, None, None, "EUR"),
+        self.assertEqual(findings._findings_next([f], "rs1", None, None, None, "EUR"),
                          ["search_literature(pmid='1001')"])
 
     def test_pubmed_without_articles_table_is_no_corpus(self):
@@ -907,7 +910,7 @@ class NextHookTests(_LitCase):
             c.execute("CREATE TABLE x (y)")
             c.commit()
         os.environ["PUBMED_DB"] = odd
-        self.assertEqual(tools._pmids_in_corpus(["1001"]), set())
+        self.assertEqual(findings._pmids_in_corpus(["1001"]), set())
         out = run(query_findings(rsid="rs101"))
         self.assertEqual([s for s in out.next if s.startswith("search_literature")], [])
 
@@ -1203,15 +1206,16 @@ class HookFailureTests(_LitCase):
             if label == "pubmed" and state["on"]:
                 raise sqlite3.OperationalError("database is locked")
             return real(label)
-        orig = tools._findings_next
+        orig = findings._findings_next
 
         def arm(*a, **k):
             state["on"] = True
             return orig(*a, **k)
         with mock.patch.object(config, "connect_ro", fake), \
-                mock.patch.object(tools, "_findings_next", arm), \
+                mock.patch.object(findings, "_findings_next", arm), \
                 self.assertLogs("genoscope.tools", "WARNING"):
             out = run(query_findings(rsid="rs101"))
+        self.assertTrue(state["on"])
         self.assertEqual(out.total_matches, 1)
         self.assertEqual([s for s in out.next if s.startswith("search_literature")], [])
 
@@ -1240,7 +1244,7 @@ class HookContentTests(_LitCase):
         for f in got.values():
             if f.population_geno_freq:
                 self.assertEqual(f.rarity_phrase,
-                                 _rarity_phrase(f.population_geno_freq, "EUR"))
+                                 rarity_phrase(f.population_geno_freq, "EUR"))
                 checked += 1
         self.assertGreaterEqual(checked, 3)
         zero = got["rs104"]                 # stored with frequency 0.0
@@ -1337,7 +1341,7 @@ class WikitextToTextTests(unittest.TestCase):
         self.assertEqual(cv("4|5"),
                          "ClinVar (SNPedia snapshot, allele A): likely pathogenic/pathogenic")
         self.assertEqual(cv("42"), "ClinVar (SNPedia snapshot, allele A): 42")  # raw code
-        for code, word in tools._CLNSIG_WORDS.items():
+        for code, word in findings._CLNSIG_WORDS.items():
             self.assertIn(word, cv(code))
         self.check("{{ClinVar|CLNSIG=4|5|CLNDBN=Cond1|Cond2|CLNREVSTAT=a|b|"
                    "CLNACC=RCV1|RCV2|ALT=A|REF=G|VP=zzz|CAF=0.1}}",
