@@ -5,6 +5,9 @@ on:
     branches: ["**"]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: tests-${{ github.ref }}
   cancel-in-progress: true
@@ -29,8 +32,10 @@ jobs:
       - name: Check lint and types with loopback only
         run: tests/offline.sh bash -ec 'python -m ruff check && python -m mypy'
 
-  # Gate every main push, including merges and pushes that follow cancelled runs.
-  # A separate successful run on another commit cannot satisfy this job.
+  # Gate PR merge revisions and every main push with the image probe.
+  # Main also runs the full candidate verification.
   candidate:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main')
     uses: ./.github/workflows/candidate.yml
