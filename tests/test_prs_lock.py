@@ -12,7 +12,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import build_prs_precomputed as builder
-from mcp_server import config, prs_lock
+from mcp_server import config, prs_lock, publication
+from mcp_server.errors import GenoscopeError, NotFound
 from tests.test_prs import _build_genome, _build_prs
 
 WAIT = 30
@@ -250,6 +251,33 @@ class PrsLockTests(unittest.TestCase):
         self.assertEqual(first.exitcode, -signal.SIGKILL)
         self.assert_hot_journal()
 
+    def test_direct_generation_survives_refresh_but_rejects_replaced_or_missing_input(self):
+        path = Path(self.genome)
+        self.enterContext(patch.dict(os.environ, GENOME_DB=self.genome))
+        self.enterContext(patch.object(config, "SCRIPT_DIR", path.parent))
+        first = config.resolve_selection()
+        self.assertEqual(first.state, "direct")
+        self.make_stale()
+        self.check_run(0, writes=1)
+        self.assertEqual(config.resolve_selection(), first)
+        with config.genome_scope(first):
+            with closing(config.connect_ro("genome")) as db:
+                self.assertEqual(len(db.execute("SELECT * FROM prs_precomputed").fetchall()), 4)
+            replacement = path.with_suffix(".new")
+            _build_genome(replacement)
+            replacement.replace(path)
+            with self.assertRaises(GenoscopeError):
+                config.connect_ro("genome")
+        second = config.resolve_selection()
+        self.assertNotEqual(first.generation, second.generation)
+        path.unlink()
+        self.assertEqual(config.resolve_selection().state, "unavailable")
+        with self.assertRaises(NotFound):
+            config.connect_ro("genome")
+        _build_genome(path)
+        self.assertNotEqual(config.resolve_selection().generation, second.generation)
+        self.assertFalse((path.parent / "uploads").exists())
+
     def test_default_cli_recovers_before_automatic_selection(self):
         root = Path(self.genome).parent
         latest = root / "uploads" / "new" / "result.sqlite"
@@ -259,6 +287,7 @@ class PrsLockTests(unittest.TestCase):
             _build_genome(path)
             with closing(sqlite3.connect(path)) as db, db:
                 db.execute("INSERT INTO meta VALUES ('published_ns', ?)", (stamp,))
+        publication.activate(root / "uploads", "new", adopt_legacy=True)
         self.genome = self.args[1] = str(latest)
         self.expand_cache()
         self.make_stale()

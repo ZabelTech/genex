@@ -152,12 +152,15 @@ def published(http, job, name):
     wait_until(f"publication of {name}", finished)
     values = meta(job)
     assert int(values["published_ns"]) > 0
+    assert re.fullmatch("[a-f0-9]{32}", values["publication_id"])
+    assert values["publication_job"] == job
     assert values["subject_name"] == name and values["build"] == "GRCh37"
     assert json.loads(values["genome_summary_stats"])["row_count"] == 2
     assert json.loads(values["variant_freq_counts"])["seen"] == 2
     pmids = expect(http.get(f"/download/{job}/pmids"), 200).text.splitlines()
     assert sorted(pmids) == ["rs1801133\t\t", "rs53576\t\t", "rsid\tpmid\tsource"]
-    assert get(http, "/current")["job_id"] == job
+    assert get(http, "/current") == {
+        "job_id": job, "active_job_id": job, "selection_state": "active"}
     with client(BASE) as anonymous:
         expect(anonymous.get(f"/status/{job}"), 401)
         expect(anonymous.get(f"/download/{job}/sqlite"), 401)
@@ -195,7 +198,9 @@ def summary(session):
 def resume(http):
     interrupted = (DATA / "publish.ready").read_text()
     assert meta(interrupted)["published_ns"] == "pending"
-    assert get(http, "/current") == {"job_id": interrupted}
+    assert get(http, "/current") == {
+        "job_id": interrupted, "active_job_id": (DATA / "previous").read_text(),
+        "selection_state": "active"}
     status = get(http, "/status/" + interrupted)
     assert status["state"] == "error" and status["downloads"] == []
     assert status["phase"] == "" and status["phases"] == [] and status["elapsed_total"] is None
@@ -246,7 +251,8 @@ def run(step, commit):
             assert error.error is True and error.entity == "genome"
         elif step == "interrupt-b":
             previous = (DATA / "previous").read_text()
-            assert get(http, "/current") == {"job_id": previous}
+            assert get(http, "/current") == {
+                "job_id": previous, "active_job_id": previous, "selection_state": "active"}
             status = get(http, "/status/" + previous)
             assert status["state"] == "done" and "sqlite" in status["downloads"]
             assert status["phase"] == "" and status["phases"] == [] and status["elapsed_total"] is None

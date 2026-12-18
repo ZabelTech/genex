@@ -59,6 +59,7 @@ fine); detected by content, so the file extension doesn't matter. 500&nbsp;MB
 compressed max.</p>
 
 <div id="dbsnp-banner" class="banner" hidden></div>
+<p id="selection" role="status">Checking which genome MCP serves…</p>
 
 <form id="upload-form">
   <input type="file" id="file" accept=".vcf,.vcf.gz,.gz,application/gzip" required>
@@ -77,6 +78,7 @@ compressed max.</p>
 </form>
 
 <div id="result" hidden>
+  <h2 id="upload-label">Upload progress</h2>
   <div id="stepper"></div>
   <div id="total-elapsed"></div>
   <p id="message"></p>
@@ -103,6 +105,7 @@ const logEl = document.getElementById('log');
 
 let pollTimer = null;   // fetches /status
 let tickTimer = null;   // smooths displayed timers between polls
+let activeJob = null;
 let current = null;     // last /status payload
 let polledAt = 0;       // ms timestamp of last successful poll
 
@@ -224,10 +227,9 @@ function render() {
   if (running && (current.phases || []).length > 0) msg = '';
   messageEl.textContent = msg;
   messageEl.className = current.state === 'error' ? 'error' : '';
-  // The connect link is the point of the whole pipeline, so it appears the moment the
-  // job lands. render() also covers the reset on a new upload, since the state leaves
-  // 'done' before the next render.
-  readyEl.hidden = current.state !== 'done';
+  document.getElementById('upload-label').textContent =
+    current.job_id ? 'Upload ' + current.job_id : 'Upload progress';
+  readyEl.hidden = current.state !== 'done' || current.job_id !== activeJob;
   renderDownloads(current.job_id, current.downloads);
 }
 
@@ -242,6 +244,7 @@ async function poll(job_id) {
     submitBtn.disabled = false; return;
   }
   current = await r.json();
+  await refreshSelection();
   polledAt = Date.now();
   logEl.textContent = current.log_tail || '(no log yet)';
   render();
@@ -295,12 +298,36 @@ form.addEventListener('submit', async (e) => {
   tickTimer = setInterval(render, 1000);
 });
 
-// On load, reattach to the most recent job (running or completed) if any.
+async function refreshSelection() {
+  const selection = document.getElementById('selection');
+  activeJob = null;
+  try {
+    const response = await fetch('/current');
+    const data = await response.json();
+    if (!response.ok) {
+      selection.textContent = data.detail || 'MCP genome unavailable.';
+      return null;
+    }
+    activeJob = data.active_job_id;
+    const descriptions = {
+      active: 'MCP serves upload ' + activeJob + '. Reconnect after a switch.',
+      direct: 'MCP serves the configured direct database.',
+      empty: 'MCP has no genome yet.',
+      cleared: 'The MCP genome has been cleared.',
+      migration_required: 'MCP genome unavailable. Verify and migrate the uploads.',
+      unavailable: 'MCP genome unavailable. Verify the active selection.'
+    };
+    selection.textContent = descriptions[data.selection_state] || 'MCP genome unavailable.';
+    return data.job_id;
+  } catch (e) {
+    selection.textContent = 'Could not verify the MCP genome.';
+    return null;
+  }
+}
+
+// Reattach to the last submission or the active job.
 async function reattach() {
-  let r;
-  try { r = await fetch('/current'); } catch (e) { return; }
-  if (!r.ok) return;
-  const { job_id } = await r.json();
+  const job_id = await refreshSelection();
   if (!job_id) return;
   resultBox.hidden = false;
   await poll(job_id);  // sets current, renders, downloads; stops timers if terminal
@@ -330,6 +357,7 @@ document.getElementById('clean-btn').addEventListener('click', async () => {
   }
   stopTimers();
   current = null;
+  await refreshSelection();
   resultBox.hidden = true;
   readyEl.hidden = true;
   downloadsEl.innerHTML = '';

@@ -1,0 +1,325 @@
+"""Durable selection and crash recovery on disposable synthetic volumes."""
+
+import asyncio
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import sqlite3
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
+
+from fastapi import HTTPException, UploadFile
+
+import webapp
+from mcp_server import config
+from mcp_server.errors import GenoscopeError
+
+
+def in_child(*args, expected=0):
+    child = subprocess.run([sys.executable, *args], capture_output=True, text=True, timeout=30)
+    if child.returncode != expected:
+        raise AssertionError((child.returncode, child.stderr))
+    return child.stdout.strip()
+
+
+class ActivePublicationTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.uploads = self.root / "uploads"
+        self.uploads.mkdir()
+        self.enterContext(patch.object(config, "SCRIPT_DIR", self.root))
+        self.enterContext(patch.object(webapp, "UPLOADS", self.uploads))
+        self.enterContext(patch.object(webapp, "_jobs", {}))
+        self.enterContext(patch.dict(os.environ, GENOME_DB=""))
+
+    def stage(self, name, stamp="pending"):
+        job = self.uploads / name
+        job.mkdir()
+        with closing(sqlite3.connect(job / "result.sqlite")) as db, db:
+            db.executescript(webapp.DDL)
+            db.execute("INSERT INTO meta VALUES ('published_ns', ?)", (stamp,))
+            db.execute("INSERT INTO meta VALUES ('subject_name', ?)", (name,))
+        return job
+
+    def publish(self, name):
+        job = self.stage(name)
+        webapp._publish_result(job)
+        return job / "result.sqlite"
+
+    def test_corrupt_selected_database_never_reactivates_an_older_job(self):
+        alpha = self.publish("Alpha")
+        beta = self.publish("Beta")
+        self.assertEqual(config.genome_db_path(), str(beta))
+        beta.write_bytes(b"not sqlite")
+        webapp._jobs.clear()
+        with self.subTest("MCP"):
+            self.assertIsNone(config.genome_db_path())
+        with self.subTest("UI"):
+            self.assertNotEqual(webapp.current()["job_id"], "Alpha")
+        self.assertEqual(webapp.download("Alpha", "sqlite").path, str(alpha))
+
+    def after_restart(self):
+        return json.loads(in_child("-c", """
+import json, sys
+from pathlib import Path
+from mcp_server import config
+
+config.SCRIPT_DIR = Path(sys.argv[1])
+s = config.resolve_selection()
+print(json.dumps([s.state, s.job_id, s.generation, s.path]))
+""", str(self.root)))
+
+    def test_worker_exit_at_either_side_of_registry_commit(self):
+        self.publish("Alpha")
+        before = self.after_restart()
+        script = """
+import os, sys
+from pathlib import Path
+from mcp_server import publication
+
+original = publication._advance
+def interrupt(uploads, selected):
+    if sys.argv[2] == "after":
+        original(uploads, selected)
+    os._exit(71)
+
+publication._advance = interrupt
+publication.publish(Path(sys.argv[1]))
+"""
+        beta = self.stage("Beta")
+        in_child("-c", script, str(beta), "before", expected=71)
+        self.assertEqual(self.after_restart(), before)
+        self.assertTrue(webapp._is_done("Beta"))
+        self.assertEqual(webapp.current()["active_job_id"], "Alpha")
+        gamma = self.stage("Gamma")
+        in_child("-c", script, str(gamma), "after", expected=71)
+        state, job, generation, path = self.after_restart()
+        self.assertEqual((state, job, path), ("active", "Gamma", str(gamma / "result.sqlite")))
+        self.assertNotEqual(generation, before[2])
+        self.assertTrue(webapp._is_done("Gamma"))
+        self.assertEqual(webapp.current()["active_job_id"], "Gamma")
+
+    def test_worker_can_lose_return_value_after_committing_activation(self):
+        from tests.test_review_ingest import VCF, synthetic_annotation
+
+        job = self.uploads / "Alpha"
+        job.mkdir()
+        source = job / "input.vcf"
+        source.write_text(VCF)
+        publish = webapp._publish_result
+
+        def lost_reply(directory):
+            publish(directory)
+            raise OSError("no reply")
+
+        with synthetic_annotation(job), patch.object(webapp, "_run_step", return_value=2), \
+                patch.object(webapp, "_publish_result", side_effect=lost_reply):
+            webapp._run_job_body("Alpha", source)
+        self.assertTrue(webapp._is_done("Alpha"))
+        self.assertEqual(self.after_restart()[:2], ["active", "Alpha"])
+
+    def test_registry_loss_and_corruption_require_deliberate_recovery(self):
+        self.publish("Alpha")
+        self.publish("Beta")
+        registry = self.uploads / webapp.publication.REGISTRY
+        damaged = json.loads(registry.read_bytes())
+        damaged["generation"] = "0" * 32
+        for data in (None, b"not-json", b"[]", (json.dumps(damaged, sort_keys=True) + "\n").encode()):
+            with self.subTest(data=data):
+                if data is None:
+                    registry.unlink()
+                else:
+                    registry.write_bytes(data)
+                self.assertEqual(self.after_restart(), ["unavailable", None, None, None])
+                self.assertIsNone(webapp.current()["active_job_id"])
+                with self.assertRaisesRegex(GenoscopeError, "unavailable"):
+                    config.connect_ro("genome")
+                with self.assertRaises(HTTPException) as error:
+                    asyncio.run(webapp.upload(UploadFile(io.BytesIO(b"data"), filename="x.vcf"),
+                                              None, None, None, None))
+                self.assertEqual(error.exception.status_code, 503)
+                self.assertTrue(webapp._is_done("Alpha"))
+        webapp.publication.activate(self.uploads, "Beta")
+        self.assertEqual(self.after_restart()[:2], ["active", "Beta"])
+
+    def test_missing_replaced_and_mismatched_results_rejected_on_every_open(self):
+        alpha = self.publish("Alpha")
+        beta = self.publish("Beta")
+        selected = config.resolve_selection()
+        self.assertEqual(selected.state, "active")
+        with config.genome_scope(selected):
+            with closing(config.connect_ro("genome")) as db:
+                self.assertEqual(dict(db.execute("SELECT * FROM meta"))["subject_name"], "Beta")
+            with closing(sqlite3.connect(beta)) as db, db:
+                db.execute("UPDATE meta SET value=? WHERE key='publication_id'", ("0" * 32,))
+            for action in ("mismatch", "missing", "replacement"):
+                if action == "missing":
+                    beta.unlink()
+                if action == "replacement":
+                    shutil.copyfile(alpha, beta)
+                with self.subTest(action=action):
+                    with self.assertRaises(GenoscopeError):
+                        config.connect_ro("genome")
+                    self.assertEqual(self.after_restart()[:2], ["unavailable", "Beta"])
+                    self.assertIsNone(webapp.current()["active_job_id"])
+                    self.assertFalse(webapp._is_done("Beta"))
+                    self.assertTrue(webapp._is_done("Alpha"))
+                    with self.assertRaises(GenoscopeError):
+                        webapp.publication.activate(self.uploads, "Beta")
+        self.assertEqual(self.after_restart()[:2], ["unavailable", "Beta"])
+
+    def test_busy_retries_same_selection_and_unrelated_jobs_are_never_opened(self):
+        older = self.publish("Alpha")
+        selected = self.publish("Beta")
+        before = config.resolve_selection()
+        stray = self.uploads / "stray"
+        stray.mkdir()
+        (stray / "result.sqlite").write_bytes(b"broken")
+        with closing(sqlite3.connect(older)) as writer:
+            writer.execute("BEGIN EXCLUSIVE")
+            with patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connections:
+                self.assertEqual(config.resolve_selection(), before)
+                self.assertEqual(webapp.current()["active_job_id"], "Beta")
+                self.assertTrue(all(call.args[0].startswith(selected.as_uri())
+                                    for call in connections.call_args_list))
+        with closing(sqlite3.connect(selected)) as writer:
+            writer.execute("BEGIN EXCLUSIVE")
+            self.assertEqual(config.resolve_selection().state, "busy")
+            with self.assertRaisesRegex(GenoscopeError, "busy"):
+                config.connect_ro("genome")
+            with self.assertRaises(HTTPException) as error:
+                webapp.current()
+            self.assertEqual(error.exception.status_code, 503)
+        self.assertEqual(config.resolve_selection(), before)
+
+    def cli(self, action, job, *options, expected=0):
+        return in_child("-m", "mcp_server.publication", "--uploads", str(self.uploads),
+                        action, job, *options, expected=expected)
+
+    def test_legacy_migration_requires_explicit_target_and_intent(self):
+        self.assertEqual(config.resolve_selection().state, "empty")
+        marked = self.stage("legacy", "17")
+        self.stage("pending")
+        self.stage("unmarked", None)
+        self.assertEqual(self.after_restart(), ["migration_required", None, None, None])
+        with self.assertRaisesRegex(GenoscopeError, "migration"):
+            config.connect_ro("genome")
+        self.cli("activate", "legacy", expected=2)
+        for job in ("pending", "unmarked", "../legacy", "missing"):
+            with self.subTest(job=job):
+                self.cli("activate", job, "--adopt-legacy", expected=2)
+                self.assertEqual(config.resolve_selection().state, "migration_required")
+        self.cli("activate", "legacy", "--adopt-legacy")
+        selected = config.resolve_selection()
+        self.assertEqual(selected.path, str(marked / "result.sqlite"))
+        self.assertRegex(selected.publication_id, r"^[0-9a-f]{32}$")
+        self.assertNotEqual(selected.publication_id, selected.generation)
+        self.assertEqual(webapp.clean()["removed"], 3)
+        cleared = config.resolve_selection()
+        self.assertEqual(cleared.state, "cleared")
+        self.assertEqual(self.after_restart(), ["cleared", None, cleared.generation, None])
+        (self.uploads / webapp.publication.REGISTRY).unlink()
+        self.assertEqual(config.resolve_selection().state, "unavailable")
+
+    def test_rollback_creates_a_fresh_generation_and_validates_before_switching(self):
+        alpha = self.publish("Alpha")
+        first = config.resolve_selection()
+        beta = self.publish("Beta")
+        second = config.resolve_selection()
+        self.cli("rollback", "Alpha")
+        third = config.resolve_selection()
+        self.assertEqual(first.publication_id, third.publication_id)
+        self.assertNotEqual(first.publication_id, second.publication_id)
+        self.assertEqual(len({first.generation, second.generation, third.generation}), 3)
+        self.assertEqual(config.genome_db_path(), str(alpha))
+        self.assertTrue(webapp._is_done("Beta"))
+        with closing(sqlite3.connect(beta)) as db:
+            db.execute("ALTER TABLE variants DROP COLUMN gq")
+        self.cli("rollback", "Beta", expected=2)
+        self.assertEqual(config.resolve_selection(), third)
+        copied = self.root / "copy"
+        shutil.copytree(self.uploads, copied)
+        self.assertEqual(webapp.publication.resolve(copied).state, "unavailable")
+        restored = webapp.publication.activate(copied, "Alpha")
+        self.assertEqual(restored.publication_id, first.publication_id)
+        self.assertNotEqual(restored.generation, third.generation)
+        self.assertEqual(webapp.publication.resolve(copied), restored)
+
+    def test_atomic_replace_failure_preserves_previous_selection(self):
+        self.publish("Alpha")
+        beta = self.stage("Beta")
+        first = config.resolve_selection()
+        with patch.object(os, "replace", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            webapp._publish_result(beta)
+        self.assertEqual(config.resolve_selection(), first)
+        self.assertTrue(webapp._is_done("Beta"))
+        self.assertFalse(list(self.uploads.glob(".new-*")))
+        self.cli("activate", "Beta")
+        self.assertEqual(config.resolve_selection().job_id, "Beta")
+
+    def test_cleanup_racing_new_upload_keeps_new_files_and_activation(self):
+        self.publish("Alpha")
+        removing, resume = threading.Event(), threading.Event()
+        remove = shutil.rmtree
+
+        def pause(path):
+            removing.set()
+            if not resume.wait(10):
+                raise TimeoutError("cleanup not released")
+            remove(path)
+
+        async def run():
+            cleanup = asyncio.create_task(asyncio.to_thread(webapp.clean))
+            try:
+                self.assertTrue(await asyncio.to_thread(removing.wait, 10))
+                self.assertEqual(config.resolve_selection().state, "cleared")
+                source = UploadFile(io.BytesIO(b"synthetic"), filename="test.vcf")
+                submit = asyncio.create_task(webapp.upload(source, None, None, None, None))
+                await asyncio.sleep(0)
+                self.assertFalse(submit.done())
+            finally:
+                resume.set()
+            self.assertEqual((await cleanup)["removed"], 1)
+            return (await submit)["job_id"]
+
+        with patch.object(shutil, "rmtree", side_effect=pause), patch.object(webapp._executor, "submit"):
+            job = asyncio.run(run())
+        self.assertEqual(webapp._get(job)["state"], "queued")
+        path = self.uploads / job
+        self.assertEqual((path / "input.vcf").read_bytes(), b"synthetic")
+        with closing(sqlite3.connect(path / "result.sqlite")) as db, db:
+            db.executescript(webapp.DDL)
+            db.execute("INSERT INTO meta VALUES ('published_ns', 'pending')")
+        webapp._publish_result(path)
+        self.assertEqual(config.resolve_selection().job_id, job)
+
+    def test_cancellation_during_reservation_does_not_leave_a_queued_job(self):
+        reserving, resume = threading.Event(), threading.Event()
+
+        def pause(*args):
+            reserving.set()
+            if not resume.wait(10):
+                raise TimeoutError("reservation not released")
+
+        async def run():
+            source = UploadFile(io.BytesIO(b"synthetic"), filename="test.vcf")
+            submit = asyncio.create_task(webapp.upload(source, None, None, None, None))
+            try:
+                self.assertTrue(await asyncio.to_thread(reserving.wait, 10))
+                submit.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await submit
+            finally:
+                resume.set()
+
+        with patch.object(webapp.publication, "reserve", side_effect=pause):
+            asyncio.run(run())
+        self.assertFalse(webapp._jobs)
+        self.assertEqual(list(self.uploads.iterdir()), [])

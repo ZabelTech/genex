@@ -1273,6 +1273,7 @@ class PrsAutoRefreshTests(unittest.TestCase):
             _build_genome(path)
             with closing(sqlite3.connect(path)) as db, db:
                 db.execute("INSERT INTO meta VALUES ('published_ns', ?)", (stamp,))
+        webapp.publication.activate(uploads, "older" if pending else "latest", adopt_legacy=True)
         genome, prs = str(latest), config.prs_db_path()
         _build_prs(prs)
         _precompute(genome, prs)
@@ -1356,7 +1357,7 @@ time.sleep(60)
                     self.assertEqual(unavailable.exception.status_code, 503)
                     continue
                 self.assertEqual(config.genome_db_path(), genome)
-                self.assertEqual(webapp.current(), {"job_id": "latest"})
+                self.assertEqual(webapp.current()["active_job_id"], "latest")
                 self.assertEqual(self._signatures(genome), [(sig if mode == "commit" else "old",)] * 4)
                 with mock.patch.object(subprocess, "run") as retry:
                     retry.return_value.returncode = 0
@@ -1392,7 +1393,7 @@ time.sleep(60)
             self.assertIsNone(config.genome_db_path())
             run(restart())
             self.assertEqual(config.genome_db_path(), genome)
-            self.assertEqual(webapp.current(), {"job_id": "latest"})
+            self.assertEqual(webapp.current()["active_job_id"], "latest")
             self.assertEqual(self._signatures(genome), [("old",)] * 4)
             with crash() as child:
                 self.assertEqual(child.wait(timeout=10), -signal.SIGKILL)

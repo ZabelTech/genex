@@ -20,7 +20,7 @@ from unittest.mock import Mock, patch
 import build_callable_regions
 import estimate_callable_regions
 import webapp
-from mcp_server import config, genome_summary, pgx, resources, tools
+from mcp_server import config, genome_summary, pgx, publication, resources, tools
 from mcp_server.errors import NotFound
 from mcp_server.tool_guard import tool_guard
 
@@ -162,7 +162,12 @@ class IngestReview(unittest.TestCase):
                 publish.assert_not_called()
                 self.assertEqual(config.genome_db_path(), str(old))
 
-    def _upload(self, job, *, total=1, stamp="1"):
+    def _reserve(self, job):
+        with publication.writer(webapp.UPLOADS):
+            publication.reserve(webapp.UPLOADS, job)
+
+    def _upload(self, job, *, total=1, stamp="1", activate=True):
+        self._reserve(job)
         directory = webapp._job_dir(job)
         directory.mkdir(parents=True)
         path = webapp._result_db(directory)
@@ -174,6 +179,8 @@ class IngestReview(unittest.TestCase):
                 ("pipeline_exit_code", "0")])
             if stamp is not None:
                 db.execute("INSERT INTO meta VALUES ('published_ns',?)", (stamp,))
+        if activate and stamp and stamp.isdigit() and int(stamp) > 0:
+            publication.activate(webapp.UPLOADS, job, adopt_legacy=True)
         return path
 
     def test_r02_failed_parse_must_not_publish_and_recover_as_done(self):
@@ -223,7 +230,7 @@ class IngestReview(unittest.TestCase):
         # are insufficient. Unmarked files must not reappear as new failed jobs.
         for job, stamp in (("unstamped", None), ("invalid", "invalid"),
                            ("zero", "0"), ("negative", "-1"), ("broken", "1")):
-            path = self._upload(job, stamp=stamp)
+            path = self._upload(job, stamp=stamp, activate=False)
             if job == "broken":
                 path.write_bytes(b"not sqlite")
             (path.parent / "input.vcf").touch()
@@ -249,8 +256,9 @@ class IngestReview(unittest.TestCase):
         webapp._set("latest", state="done")
         for state in ("running server", "after restart"):
             with self.subTest(state=state):
-                self.assertEqual(config.genome_db_path(), str(latest))
-                self.assertEqual(webapp.current()["job_id"], "latest")
+                self.assertIsNone(config.genome_db_path())
+                self.assertEqual(webapp.current(), {"job_id": "latest", "active_job_id": None,
+                                                    "selection_state": "unavailable"})
                 detail = json.loads(webapp.status("latest").body)
                 self.assertEqual(detail["state"], "error")
                 self.assertIn("reprocess", detail["message"].lower())
@@ -348,7 +356,7 @@ class IngestReview(unittest.TestCase):
             raise NotFound("fixture", entity="test")
 
         async def run():
-            with patch.object(config, "_newest_result", wraps=config._newest_result) as select:
+            with patch.object(config, "resolve_selection", wraps=config.resolve_selection) as select:
                 await tools.query_variant(rsid="gs1")  # fails validation before reading the genome
                 select.assert_not_called()
                 self.assertEqual((await synthetic()).error_type, "not_found")
@@ -415,7 +423,8 @@ class IngestReview(unittest.TestCase):
         with patch.object(webapp, "_save_upload", cancel), self.assertRaises(asyncio.CancelledError):
             asyncio.run(webapp.upload(SimpleNamespace(filename="a.vcf"), None, None, None, None))
         self.assertFalse(webapp._jobs)
-        self.assertEqual(list(webapp.UPLOADS.iterdir()), [])
+        self.assertFalse(any(f.is_dir() for f in webapp.UPLOADS.iterdir()))
+        self.assertEqual(config.resolve_selection().state, "empty")
         submit.assert_not_called()
         publish.assert_not_called()
 
@@ -562,6 +571,7 @@ class IngestReview(unittest.TestCase):
         self.assertEqual(webapp.current()["job_id"], "latest")
         self.assertEqual(json.loads(webapp.status("latest").body)["state"], "done")
         self.assertEqual(webapp.download("latest", "sqlite").path, str(latest))
+        self._reserve("uploading")
         uploading = webapp._job_dir("uploading")
         uploading.mkdir()
         (uploading / "input.vcf.gz").touch()
@@ -574,6 +584,7 @@ class IngestReview(unittest.TestCase):
         source = old.parent / "input.vcf"
         source.touch()
         os.utime(source, (1000, 1000))
+        self._reserve("second")
         second = webapp._job_dir("second")
         second.mkdir()
         (second / "input.vcf.gz").touch()
@@ -584,7 +595,9 @@ class IngestReview(unittest.TestCase):
                 self.assertEqual(webapp.current()["job_id"], "second")
                 self.assertEqual(config.genome_db_path(), str(old))
         os.utime(second / "input.vcf.gz", (900, 900))
-        self.assertEqual(webapp.current()["job_id"], "first")
+        # Touches and clock skew cannot overwrite the last submission.
+        self.assertEqual(webapp.current(), {"job_id": "second", "active_job_id": "first",
+                                            "selection_state": "active"})
 
     def test_r02_coverage_failure_keeps_previous_genome_even_after_restart(self):
         old = self._upload("old")
@@ -622,6 +635,7 @@ class IngestReview(unittest.TestCase):
 
     def test_publication_error_leaves_pending_result_unavailable_after_restart(self):
         old = self._upload("previous")
+        self._reserve("interrupted")
         directory = webapp._job_dir("interrupted")
         directory.mkdir()
         source = directory / "input.vcf"
@@ -637,7 +651,8 @@ class IngestReview(unittest.TestCase):
                 webapp._jobs.clear()
             status = json.loads(webapp.status("interrupted").body)
             self.assertEqual((status["state"], status["downloads"]), ("error", []))
-            self.assertEqual(webapp.current(), {"job_id": "interrupted"})
+            self.assertEqual(webapp.current(), {"job_id": "interrupted", "active_job_id": "previous",
+                                                "selection_state": "active"})
             self.assertEqual(config.genome_db_path(), str(old))
             with self.assertRaises(webapp.HTTPException) as unavailable:
                 webapp.download("interrupted", "sqlite")
