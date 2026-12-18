@@ -22,7 +22,7 @@ from tests.service_client import Session, bearer, client, expect, initialize
 BASE = "http://127.0.0.1:8080"
 DATA = Path("/data/data")
 UPLOADS = Path("/data/uploads")
-A = fixture.INPUT_VCF.replace("chr1,length=15>", "chr1,length=249250621>")
+A = fixture.INPUT_VCF.replace("chr1,length=15>", f"chr1,length={fixture.GRCH37_CHR1_LENGTH}>")
 B = A.replace("\tA\tG\t60", "\tA\tT\t60").replace("0/1:30", "1/1:30")
 # Catalogs are seeded, PRS absent, and the local PMID index deliberately has no hits.
 PHASES = [
@@ -42,8 +42,8 @@ def seed():
     ref = Path("/data/ref")
     ref.mkdir()
     DATA.mkdir()
-    fixture._build_reference(ref / "GRCh37_chr.fa")
-    records = fixture.DBSNP_VCF.replace("chr1,length=15>", "chr1,length=249250621>")
+    fixture._build_reference(ref / "GRCh37_chr.fa", chr1_length=fixture.GRCH37_CHR1_LENGTH)
+    records = fixture.DBSNP_VCF.replace("chr1,length=15>", f"chr1,length={fixture.GRCH37_CHR1_LENGTH}>")
     records = records.replace("chr1\t10\t", "chr3\t5\trs53576\tA\tT\t.\t.\t.\nchr1\t10\t")
     sites = records.replace("#CHROM", """##genoscope_freq_source=synthetic
 ##genoscope_freq_samples=5

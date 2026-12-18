@@ -96,6 +96,12 @@ def genome_demographics() -> dict:
     return out
 
 
+def annotation_reference_paths() -> tuple[Path, Path]:
+    """The GRCh37/chr FASTA and normalized dbSNP cache deployed together."""
+    reference = (SCRIPT_DIR / "ref").resolve()
+    return reference / "GRCh37_chr.fa.gz", reference / "dbsnp_GRCh37_chr.vcf.gz"
+
+
 def allele_freq_sites_path() -> str:
     """The prepared 1000 Genomes sites file build_allele_freq.py reads (prepared once by
     setup.sh): $ALLELE_FREQ_SITES, else ref/1000G_phase3_sites_GRCh37_chr.vcf.gz."""

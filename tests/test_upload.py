@@ -16,18 +16,20 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import webapp  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-# Minimal valid VCF with a GRCh37-recognizable chr1 contig (nochr style).
+# Minimal valid one-sample GRCh37 VCF.
 VCF = (
     "##fileformat=VCFv4.2\n"
-    "##contig=<ID=1,length=249250621>\n"
-    "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
-    "1\t100\t.\tA\tG\t50\tPASS\t.\n"
+    "##contig=<ID=chr1,length=249250621>\n"
+    '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+    "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tSAMPLE\n"
+    "chr1\t100\t.\tA\tG\t50\tPASS\t.\tGT\t0/1\n"
 ).encode()
 
 
@@ -207,23 +209,20 @@ def test_corrupt_gzip_distinct_error():
 
 
 def test_valid_gzip_passes_validation():
-    """A valid gzipped VCF clears gzip+VCF validation (reaches dbSNP preflight)."""
+    """A valid gzipped VCF clears gzip+VCF validation (reaches bundle preflight)."""
     job_id = "_verify_valid"
     job = webapp.UPLOADS / job_id
     job.mkdir(parents=True, exist_ok=True)
-    orig_ready = webapp.dbsnp_ready
-    webapp.dbsnp_ready = lambda *a, **k: False  # stop before the real pipeline
     try:
         (job / "input.vcf.gz").write_bytes(gzip.compress(VCF))
         webapp._set(job_id, state="queued", source_filename="x.vcf.gz")
-        webapp.run_job(job_id, job / "input.vcf.gz")
+        with patch.object(webapp, "_reference_bundle", side_effect=ValueError("Reference bundle not ready")):
+            webapp.run_job(job_id, job / "input.vcf.gz")
         j = webapp._get(job_id)
-        # Got past gzip integrity + VCF header parse: the only error is dbSNP.
         assert j["state"] == "error", j
-        assert "dbSNP not ready" in j["message"], j["message"]
+        assert "Reference bundle not ready" in j["message"], j["message"]
         assert j.get("build") == "GRCh37", j
     finally:
-        webapp.dbsnp_ready = orig_ready
         shutil.rmtree(job, ignore_errors=True)
         with webapp._jobs_lock:
             webapp._jobs.pop(job_id, None)

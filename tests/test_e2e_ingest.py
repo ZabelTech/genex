@@ -70,6 +70,7 @@ chr1\t10\t.\tG\tA\t55\tPASS\t.\tGT:DP:GQ\t1/1:25:90
 # Tiny reference whose bases at the variant positions match the input REF
 # (chr3:5=A, chr1:10=G) so `bcftools norm -f` doesn't flag a ref mismatch.
 REFERENCE = {"chr3": "GGGG" + "A" + "T" * 7, "chr1": "C" * 9 + "G" + "C" * 5}
+GRCH37_CHR1_LENGTH = 249250621
 
 # Tiny dbSNP cache: records at the variant sites carrying the rsIDs annotate copies
 # into the ID column (matched by CHROM/POS/REF/ALT).
@@ -83,18 +84,32 @@ chr1\t10\trs1801133\tG\tA\t.\t.\t.
 """
 
 
-def _build_reference(fa: Path) -> Path:
+def _write_fasta(fa: Path, sequences: dict[str, str], *, chr1_length: int | None = None) -> None:
+    """Optionally pad chr1 with Ns using short lines and bounded memory."""
+    with fa.open("wb") as out:
+        for chrom, sequence in sequences.items():
+            length = chr1_length if chrom == "chr1" and chr1_length else len(sequence)
+            if length < len(sequence):
+                raise ValueError("FASTA length would truncate the fixture")
+            bases = sequence.encode("ascii")
+            out.write(f">{chrom}\n".encode("ascii"))
+            for start in range(0, length, 80):
+                line = bases[start:start + 80]
+                out.write(line.ljust(min(80, length - start), b"N") + b"\n")
+
+
+def _build_reference(fa: Path, *, chr1_length: int | None = None) -> Path:
     """Write + bgzip + faidx a tiny reference FASTA; return the .fa.gz path."""
-    fa.write_text("".join(f">{c}\n{s}\n" for c, s in REFERENCE.items()))
+    _write_fasta(fa, REFERENCE, chr1_length=chr1_length)
     subprocess.run(["bgzip", "-f", str(fa)], check=True)
     gz = fa.with_name(fa.name + ".gz")
     subprocess.run(["samtools", "faidx", str(gz)], check=True)  # .fai + .gzi
     return gz
 
 
-def _build_dbsnp(vcf: Path) -> Path:
+def _build_dbsnp(vcf: Path, records: str = DBSNP_VCF) -> Path:
     """Write + sort/bgzip + index a tiny dbSNP cache; return the .vcf.gz path."""
-    vcf.write_text(DBSNP_VCF)
+    vcf.write_text(records)
     gz = vcf.with_name(vcf.name + ".gz")
     subprocess.run(["bcftools", "sort", str(vcf), "-O", "z", "-o", str(gz)], check=True)
     subprocess.run(["bcftools", "index", "-t", str(gz)], check=True)

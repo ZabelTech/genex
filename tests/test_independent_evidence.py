@@ -28,6 +28,7 @@ from mcp_server import clinical, config, pgx, scoring, tools
 from mcp_server.coverage import build_callable_lookup
 from mcp_server.schemas import PrsOut, VariantsOut
 from tests.test_clinical_variants import g, make_gencc, make_vcf, rec
+from tests.test_e2e_ingest import GRCH37_CHR1_LENGTH, _write_fasta
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "tests" / "data" / "evidence"
@@ -86,14 +87,15 @@ class IndependentEvidence(unittest.TestCase):
         self.assertEqual(len(sequence), 1667371 - 1663395)
         for pos in (1665613, 1665632, 1665659):
             self.assertEqual(sequence[pos - 1663396], "A", f"PRS reference at {pos}")
-        reference.write_text(">chr1\n" + "N" * 1663395 + sequence + "\n")
+        _write_fasta(reference, {"chr1": "N" * 1663395 + sequence},
+                     chr1_length=GRCH37_CHR1_LENGTH)
         run("bgzip", reference)
         run("samtools", "faidx", job / "hg19.fa.gz")
 
         expected = {}
         cache = job / "sites.vcf"
         with (DATA / "truth.tsv").open() as truth, cache.open("w") as out:
-            out.write("##fileformat=VCFv4.2\n##contig=<ID=chr1,length=249250621>\n"
+            out.write(f"##fileformat=VCFv4.2\n##contig=<ID=chr1,length={GRCH37_CHR1_LENGTH}>\n"
                       "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n")
             for chrom, pos, rsid, ref, alt, gt, dp, gq in csv.reader(truth, delimiter="\t"):
                 chrom = "chr" + chrom

@@ -5,10 +5,9 @@ Flow: upload a VCF -> background job runs annotate_vcf.sh -> the annotated
 result is parsed into a per-upload SQLite DB -> the SQLite file and the
 annotated VCF are offered for download.
 
-This app deliberately PREFLIGHTS the dbSNP cache and fails a job fast if the
-final dbsnp_<build>_<style>.vcf.gz(.tbi) is missing, so a web request can never
-trigger annotate_rsids.sh's multi-hour 25 GB auto-download. Completing that
-cache is an offline operator task.
+Uploads use the deployed GRCh37/chr reference. Preflight checks the indexed
+FASTA and dbSNP cache and passes those paths to the annotator. Preparing the
+bundle is an offline operator task.
 """
 
 from __future__ import annotations
@@ -65,9 +64,14 @@ LIT_TIMEOUT = 6 * 60 * 60  # generous backstop per literature step ("no cap" cho
 LOG_TAIL_LINES = 50
 INSERT_BATCH = 5000
 
-# ─── Build/style detection (mirrors annotate_rsids.sh) ────────────────────
-_BUILD_BY_LEN = {"249250621": "GRCh37", "248956422": "GRCh38"}
+# ─── Upload reference ──────────────────────────────────────────────────
+_UPLOAD_BUILD = "GRCh37"
+_UPLOAD_STYLE = "chr"
+_GRCH37_CHR1_LENGTH = 249250621
+_BUILD_BY_LEN = {_GRCH37_CHR1_LENGTH: _UPLOAD_BUILD, 248956422: "GRCh38"}
 _CONTIG_RE = re.compile(r"^(chr)?([0-9]+|X|Y|MT?)$")
+_CONTIG_ID = re.compile(r"(?:^|,)ID=([^,>]+)")
+_CONTIG_LENGTH = re.compile(r"(?:^|,)length=([0-9]+)(?:,|$)")
 
 
 def _header_lines(vcf: Path) -> list[str]:
@@ -79,20 +83,29 @@ def _header_lines(vcf: Path) -> list[str]:
     return out.stdout.splitlines()
 
 
-def detect_build(header: list[str]) -> str:
+def _vcf_contigs(header: list[str]) -> dict[str, int | None]:
+    contigs = {}
     for line in header:
-        m = re.search(r"ID=(?:chr)?1,length=([0-9]+)", line)
-        if m:
-            return _BUILD_BY_LEN.get(m.group(1), f"UNKNOWN_LEN_{m.group(1)}")
+        if line.startswith("##contig=<") and line.endswith(">"):
+            fields = line.removeprefix("##contig=<").removesuffix(">")
+            name, length = _CONTIG_ID.search(fields), _CONTIG_LENGTH.search(fields)
+            if name:
+                contigs[name[1]] = int(length[1]) if length else None
+    return contigs
+
+
+def detect_build(header: list[str]) -> str:
+    contigs = _vcf_contigs(header)
+    for chrom in ("chr1", "1"):
+        if (length := contigs.get(chrom)) is not None:
+            return _BUILD_BY_LEN.get(length, f"UNKNOWN_LEN_{length}")
     return "UNKNOWN_NO_CONTIG"
 
 
-def detect_chr_style(header: list[str]) -> str:
-    for line in header:
-        m = re.match(r"##contig=<ID=([^,]+)", line)
-        if m and _CONTIG_RE.match(m.group(1)):
-            return "chr" if m.group(1).startswith("chr") else "nochr"
-    return "nochr"
+def _chr_style(contigs: dict[str, int | None]) -> str:
+    styles = {"chr" if name.startswith("chr") else "nochr"
+              for name in contigs if _CONTIG_RE.fullmatch(name)}
+    return "mixed" if len(styles) > 1 else next(iter(styles), "nochr")
 
 
 def format_tags(header: list[str]) -> set[str]:
@@ -112,13 +125,57 @@ def _require_one_sample(header: list[str]) -> None:
         raise ValueError(f"expected exactly one VCF sample, found {len(samples)}")
 
 
-def dbsnp_ready(build: str, style: str) -> bool:
-    """True iff the exact cache annotate_rsids.sh needs exists and is indexed."""
-    if build.startswith("UNKNOWN"):
+@dataclass(frozen=True)
+class _ReferenceBundle:
+    fasta: Path
+    dbsnp: Path
+    lengths: dict[str, int]
+
+
+def _reference_bundle() -> _ReferenceBundle:
+    fasta, dbsnp = config.annotation_reference_paths()
+    fai = fasta.with_suffix(".gz.fai")
+    gzi = fasta.with_suffix(".gz.gzi")
+    for path in (fasta, fai, gzi, dbsnp):
+        if not path.is_file():
+            raise ValueError(f"Reference bundle not ready: missing {path.name}. Prepare it offline.")
+    if not any(dbsnp.with_suffix(f".gz.{suffix}").is_file() for suffix in ("tbi", "csi")):
+        raise ValueError(f"Reference bundle not ready: missing {dbsnp.name}.tbi or .csi. "
+                         "Prepare it offline.")
+
+    lengths: dict[str, int] = {}
+    try:
+        with fai.open() as index:
+            for line in index:
+                name, length, _, _, _ = line.rstrip("\n").split("\t")
+                size = int(length)
+                if name in lengths or size <= 0:
+                    raise ValueError("Invalid FASTA index entry")
+                lengths[name] = size
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Cannot read FASTA index {fai.name}.") from exc
+    if lengths.get("chr1") != _GRCH37_CHR1_LENGTH:
+        raise ValueError(f"FASTA {fasta.name} does not have the GRCh37 chr1 length.")
+
+    try:
+        contigs = _vcf_contigs(_header_lines(dbsnp))
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(f"Cannot read dbSNP header from {dbsnp.name}.") from exc
+    if contigs.get("chr1") != _GRCH37_CHR1_LENGTH or _chr_style(contigs) != _UPLOAD_STYLE:
+        raise ValueError(f"dbSNP {dbsnp.name} is not a GRCh37 chr-prefixed cache.")
+    # Cache headers can retain scaffolds whose records were excluded during setup.
+    for name, length in contigs.items():
+        if length is not None and name in lengths and length != lengths[name]:
+            raise ValueError(f"dbSNP and FASTA lengths differ for {name}.")
+    return _ReferenceBundle(fasta, dbsnp, lengths)
+
+
+def dbsnp_ready() -> bool:
+    try:
+        _reference_bundle()
+    except (OSError, ValueError, RuntimeError):
         return False
-    db = SCRIPT_DIR / "ref" / f"dbsnp_{build}_{style}.vcf.gz"
-    return db.is_file() and ((db.with_suffix(db.suffix + ".tbi")).is_file()
-                             or (db.with_suffix(db.suffix + ".csi")).is_file())
+    return True
 
 
 # ─── Job registry ─────────────────────────────────────────────────────────
@@ -332,6 +389,15 @@ def _query_lines(vcf: Path, fmt: str):
             errors.seek(0)
             err = errors.read().decode(errors="replace").strip()
             raise RuntimeError(f"bcftools query failed (rc={rc}): {err}")
+
+
+def _require_declared_contigs(vcf: Path, contigs: dict[str, int | None]) -> None:
+    # VCF bodies can contain contigs without a matching header declaration.
+    with _query_lines(vcf, "%CHROM\n") as rows:
+        for row in rows:
+            name = row.rstrip("\n")
+            if name not in contigs:
+                raise ValueError(f"VCF contig {name} is not declared in the header.")
 
 
 def _write_variants(vcf: Path, db_path: Path, meta: dict, header: list[str],
@@ -633,7 +699,7 @@ class _Upload:
     def step(self, phase: Phase, script: str, *args: str) -> Outcome:
         return _safe_step(self.job_id, phase, self.log_path, self.directory, self.log, script, *args)
 
-    def validate(self) -> tuple[str, str]:
+    def validate(self) -> _ReferenceBundle:
         # If gzip, check integrity first so a truncated/corrupt upload gives a
         # clear error instead of a generic bcftools "not a readable VCF".
         if self.input_path.name.endswith(".gz"):
@@ -650,29 +716,37 @@ class _Upload:
             raise RuntimeError(f"not a readable VCF: {e.stderr.strip()}") from e
 
         build = detect_build(header)
-        style = detect_chr_style(header)
+        contigs = _vcf_contigs(header)
+        style = _chr_style(contigs)
         self.log(f"Detected build={build}, chr_style={style}")
         _set(self.job_id, build=build, chr_style=style)
 
-        # Preflight dbSNP — never trigger the 25 GB auto-download from here.
-        if not dbsnp_ready(build, style):
-            db = f"ref/dbsnp_{build}_{style}.vcf.gz"
-            msg = (f"dbSNP not ready for {build}/{style}: missing {db}(.tbi). "
-                   "The cache is incomplete or absent; complete it offline. "
-                   "The app will not download 25 GB.")
-            self.log("PREFLIGHT FAILED: " + msg)
-            raise _InputRejected(msg)
-
         _require_one_sample(header)
-        return build, style
+        try:
+            if style == "mixed":
+                raise ValueError("VCF uses mixed chromosome names. Use GRCh37 with chr-prefixed chromosomes.")
+            if (build, style) != (_UPLOAD_BUILD, _UPLOAD_STYLE):
+                raise ValueError("Uploads require GRCh37 with chr-prefixed chromosomes.")
+            bundle = _reference_bundle()
+            for name, length in contigs.items():
+                if name not in bundle.lengths:
+                    raise ValueError(f"VCF contig {name} is absent from the reference FASTA.")
+                if length is not None and length != bundle.lengths[name]:
+                    raise ValueError(f"VCF and reference FASTA lengths differ for {name}.")
+            _require_declared_contigs(self.input_path, contigs)
+        except ValueError as exc:
+            self.log(f"PREFLIGHT FAILED: {exc}")
+            raise _InputRejected(str(exc)) from exc
+        return bundle
 
-    def annotate(self) -> tuple[Path, int, str | None]:
+    def annotate(self, bundle: _ReferenceBundle) -> tuple[Path, int, str | None]:
         input_path, job_id = self.input_path, self.job_id
         # Stream stdout line-by-line so we can detect phase markers and capture
         # the post-normalization variant count live, while still teeing to run.log.
         self.log(f"Launching annotate_vcf.sh on {input_path.name} ...")
+        output = self.directory / _ARTIFACTS["vcf"][0]
         proc = subprocess.Popen(
-            ["bash", str(ANNOTATE), str(input_path)],
+            ["bash", str(ANNOTATE), str(input_path), str(output), str(bundle.fasta), str(bundle.dbsnp)],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=str(self.directory),
             text=True, bufsize=1, start_new_session=True,
         )
@@ -790,9 +864,9 @@ class _Upload:
             return "Literature: error (see log)."
 
     def process(self) -> str:
-        build, style = self.validate()
-        final, rc, warning = self.annotate()
-        total, with_rsid = self.build_database(final, build, style, rc)
+        bundle = self.validate()
+        final, rc, warning = self.annotate(bundle)
+        total, with_rsid = self.build_database(final, _UPLOAD_BUILD, _UPLOAD_STYLE, rc)
         literature = self.enrich(with_rsid)
 
         message = f"Done: {total} variants, {with_rsid} with rsID."
@@ -950,7 +1024,7 @@ def connect(request: Request):
 def health():
     # Report readiness for the build the prepared reference targets (GRCh37/chr).
     return {"ok": True, "commit": os.environ.get("GIT_COMMIT_SHA", "unknown"),
-            "dbsnp_ready": dbsnp_ready("GRCh37", "chr")}
+            "dbsnp_ready": dbsnp_ready()}
 
 
 def _clean_demographics(name: str | None, sex: str | None,
