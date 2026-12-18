@@ -37,6 +37,8 @@ chr1\t100\trs10\tA\tG\t100\tPASS\t.\tGT:DP\t1/1:30
 chr1\t200\t.\tA\tT\t5\tLowQual\t.\tGT:DP\t0/1:30
 chr1\t300\trs30\tA\tT\t50\tPASS\t.\tGT:DP\t0/1:30
 """
+TEST_BUNDLE = webapp._ReferenceBundle(Path("synthetic.fa.gz"), Path("synthetic.vcf.gz"),
+                                      {"chr1": 249250621})
 
 
 @contextmanager
@@ -49,7 +51,8 @@ def synthetic_annotation(directory):
         SimpleNamespace(stdout=io.StringIO("chr1\t100\trs10\tA\tG\t100\tPASS\t.\t1/1\t30\n"),
                         wait=lambda: 0)]
     with patch.object(webapp, "_header_lines", return_value=header), \
-            patch.object(webapp, "dbsnp_ready", return_value=True), \
+            patch.object(webapp, "_reference_bundle", return_value=TEST_BUNDLE), \
+            patch.object(webapp, "_require_declared_contigs"), \
             patch.object(webapp.subprocess, "Popen", side_effect=commands):
         yield
 
@@ -153,7 +156,6 @@ class IngestReview(unittest.TestCase):
                 columns.extend(["FORMAT", "SAMPLE1", "SAMPLE2"])
             header = [*self.header[:-1], "\t".join(columns)]
             with self.subTest(count=count), patch.object(webapp, "_header_lines", return_value=header), \
-                    patch.object(webapp, "dbsnp_ready", return_value=True), \
                     patch.object(webapp.subprocess, "Popen") as start:
                 webapp._run_job_body(job, self.raw)
                 self.assertEqual(webapp._get(job)["state"], "error")
@@ -435,7 +437,7 @@ class IngestReview(unittest.TestCase):
         return asyncio.run(webapp.upload(source, None, None, None, None))["job_id"]
 
     def _worker_fixture(self):
-        def annotate(worker):
+        def annotate(worker, bundle):
             return worker.input_path, 0, None
 
         def build(worker, *_):
@@ -444,7 +446,7 @@ class IngestReview(unittest.TestCase):
                 db.execute("INSERT INTO meta VALUES ('published_ns', 'pending')")
             return 0, 0
 
-        self.enterContext(patch.object(webapp._Upload, "validate", return_value=("GRCh37", "chr")))
+        self.enterContext(patch.object(webapp._Upload, "validate", return_value=TEST_BUNDLE))
         self.enterContext(patch.object(webapp._Upload, "annotate", annotate))
         self.enterContext(patch.object(webapp._Upload, "build_database", build))
         self.enterContext(patch.object(webapp._Upload, "enrich", return_value=""))
@@ -704,7 +706,8 @@ class IngestReview(unittest.TestCase):
             return processes[-1]
 
         with patch.object(webapp, "_header_lines", return_value=self.header), \
-                patch.object(webapp, "dbsnp_ready", return_value=True), \
+                patch.object(webapp, "_reference_bundle", return_value=TEST_BUNDLE), \
+                patch.object(webapp, "_require_declared_contigs"), \
                 patch.object(webapp.subprocess, "Popen", side_effect=capture), \
                 patch.object(webapp, "_publish_result") as publish, \
                 patch.object(webapp, "ANNOTATE", script), patch.object(webapp, "PIPELINE_TIMEOUT", 0.1):

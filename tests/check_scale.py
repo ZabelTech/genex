@@ -35,15 +35,18 @@ def sites(n, chrom):
 
 def fixture(root, n):
     """Fixed A>G SNVs, alternating het/hom-alt. Only the first on each contig has an rsID."""
+    from tests.test_e2e_ingest import GRCH37_CHR1_LENGTH, _write_fasta
+
     ref = root / "ref"
     ref.mkdir()
     fasta = ref / "GRCh37_chr.fa"
     catalog = ref / "dbsnp_GRCh37_chr.vcf"
     header = "##fileformat=VCFv4.2\n" + "".join(
-        f"##contig=<ID=chr{c},length={249250621 if c == 1 else 5 * sites(n, c)}>\n"
+        f"##contig=<ID=chr{c},length={GRCH37_CHR1_LENGTH if c == 1 else 5 * sites(n, c)}>\n"
         for c in CHROMS)
     columns = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO"
-    fasta.write_text("".join(f">chr{c}\n" + "A" * (5 * sites(n, c)) + "\n" for c in CHROMS))
+    _write_fasta(fasta, {f"chr{c}": "A" * (5 * sites(n, c)) for c in CHROMS},
+                 chr1_length=GRCH37_CHR1_LENGTH)
     catalog.write_text(header
                        + '##INFO=<ID=AC,Number=A,Type=Integer,Description="Allele count">\n'
                        '##INFO=<ID=AN,Number=1,Type=Integer,Description="Total alleles">\n'
