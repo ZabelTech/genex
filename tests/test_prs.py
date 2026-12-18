@@ -13,13 +13,18 @@ import gzip
 import json
 import math
 import os
+import select
 import shutil
+import signal
 import sqlite3
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import closing
+from pathlib import Path
 from unittest import mock
 
 import numpy as np
@@ -27,6 +32,7 @@ import numpy as np
 import build_prs_distributions
 import build_prs_models
 import build_prs_precomputed
+from mcp_server import prs_refresh
 from mcp_server.resources import prs_topics_resource
 from mcp_server.schemas import ErrorOut, PrsOut
 from mcp_server.tools import polygenic_scores
@@ -667,7 +673,9 @@ class PrsBuildTests(unittest.TestCase):
                     e = run(polygenic_scores(score_id="PGS_TEST", min_coverage=0.0))
                 refresh.assert_called_once()
                 self.assertIsInstance(e, ErrorOut)
-                self.assertIn("background precompute", (e.suggestion or "").lower())
+                self.assertEqual(e.entity, "prs_precomputed")
+                self.assertEqual(e.suggestion, "a background precompute for this genome was "
+                                 "started or is already running — retry later")
             finally:
                 for k, v in (("GENOME_DB", prev_g), ("PRS_DB", prev_p)):
                     if v is None:
@@ -1082,7 +1090,11 @@ class PrsAlleleMatchingTests(unittest.TestCase):
                                 return_value=False):
                     e = run(polygenic_scores(score_id="PGS_BETA", min_coverage=0.0))
                 self.assertIsInstance(e, ErrorOut)
-                self.assertIn("build_prs_precomputed", (e.suggestion or ""))
+                self.assertEqual(e.entity, "prs_precomputed")
+                self.assertEqual(e.suggestion, "no background precompute was started — retry "
+                                 "the query and, if the error persists, run "
+                                 "build_prs_precomputed.py for this genome against the "
+                                 "served prs.db")
             finally:
                 for k, v in (("GENOME_DB", prev_g), ("PRS_DB", prev_p)):
                     if v is None:
@@ -1103,22 +1115,224 @@ class PrsAutoRefreshTests(unittest.TestCase):
         genome = os.path.join(tmp, "genome.db"); _build_genome(genome)
         return genome, prs
 
+    def _watch_workers(self):
+        """Join actual workers even if a fast one unregisters before the call returns."""
+        self.enterContext(mock.patch.dict(os.environ, {
+            "GENOSCOPE_KEEPAWAKE_URL": "http://example.invalid/health",
+            "GENOSCOPE_KEEPAWAKE_INTERVAL": "0.01",
+        }))
+        self.enterContext(mock.patch("urllib.request.urlopen"))
+        start = threading.Thread.start
+        self.workers, self.pingers = [], []
+        self.fail_start = None
+
+        def watch(thread):
+            if thread.name == self.fail_start:
+                self.fail_start = None
+                raise RuntimeError("/private/subject?secret")
+            start(thread)
+            if thread.name == "prs-refresh":
+                self.workers.append(thread)
+            elif thread.name == "keep-awake":
+                self.pingers.append(thread)
+
+        self.enterContext(mock.patch.object(threading.Thread, "start", watch))
+
+    def _wait(self, genome):
+        for group in (self.workers, self.pingers):
+            for thread in group:
+                thread.join(timeout=30)
+                self.assertFalse(thread.is_alive())
+        self.assertNotIn(genome, prs_refresh._refreshing)
+        self.assertEqual(prs_refresh._awake_n, 0)
+        self.assertIsNone(prs_refresh._awake_thread)
+
     def test_stale_genome_is_refreshed_in_background(self):
-        from mcp_server import prs_refresh
+        self._watch_workers()
         with tempfile.TemporaryDirectory() as tmp:
             genome, prs = self._dbs(tmp)
             self.assertFalse(prs_refresh.precompute_fresh(genome, prs))   # never computed
             self.assertTrue(prs_refresh.refresh_prs_precompute(genome, prs))
-            prs_refresh._refreshing[genome].join(timeout=120)
+            self._wait(genome)
+            self.assertEqual((len(self.workers), len(self.pingers)), (1, 1))
+            log = Path(tmp, "prs_refresh.log").read_text()
+            self.assertIn("PRS refresh started", log)
+            self.assertIn("PRS refresh succeeded", log)
+            self.assertNotIn(tmp, log)
+            self.assertNotIn("PGS_", log)
             self.assertTrue(prs_refresh.precompute_fresh(genome, prs))
-            self.assertFalse(prs_refresh.refresh_prs_precompute(genome, prs))  # fresh: no-op
+            with self.assertLogs(prs_refresh.__name__, "INFO") as messages:
+                self.assertFalse(prs_refresh.refresh_prs_precompute(genome, prs))
+                self.assertFalse(prs_refresh.refresh_prs_precompute(genome, prs + ".missing"))
+            self.assertIn("skipped (fresh)", messages.output[0])
+            self.assertIn("skipped (missing input)", messages.output[1])
             # a scoring-code change makes it stale again
             with mock.patch("mcp_server.tools._PRS_SCORING_VERSION", 999):
                 self.assertFalse(prs_refresh.precompute_fresh(genome, prs))
 
+    def test_deduplicates_while_running_and_retries_after_failures(self):
+        self._watch_workers()
+        entered, release = threading.Event(), threading.Event()
+        awake = []
+
+        def blocked(*args, **kwargs):
+            awake.append(prs_refresh._awake_n)
+            entered.set()
+            return subprocess.CompletedProcess(args, 1 if release.wait(10) else 99)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(subprocess, "run", side_effect=blocked) as child:
+            genome, prs = self._dbs(tmp)
+            try:
+                self.assertTrue(prs_refresh.refresh_prs_precompute(genome, prs))
+                self.assertTrue(entered.wait(10))
+                self.assertTrue(prs_refresh.refresh_prs_precompute(genome, prs))
+                self.assertEqual(len(self.workers), 1)
+                self.assertEqual(awake, [1])
+            finally:
+                release.set()
+                self._wait(genome)
+            child.assert_called_once()
+            self.assertEqual(child.call_args.kwargs["timeout"], 6 * 60 * 60)
+            child.side_effect = [OSError("/private/subject?secret"),
+                                 subprocess.CompletedProcess([], 2),
+                                 subprocess.CompletedProcess([], 0)]
+            for attempt in range(2, 5):
+                self.assertTrue(prs_refresh.refresh_prs_precompute(genome, prs))
+                self._wait(genome)
+                self.assertEqual(child.call_count, attempt)
+            log = Path(tmp, "prs_refresh.log").read_text()
+            self.assertIn("failed (exit 1)", log)
+            self.assertIn("failed (worker setup or execution)", log)
+            self.assertIn("skipped (no catalog)", log)
+            self.assertIn("succeeded", log)
+            self.assertNotIn("secret", log)
+
+    def test_thread_start_failures_release_state_and_allow_retry(self):
+        self._watch_workers()
+        for name in ("prs-refresh", "keep-awake"):
+            with self.subTest(thread=name), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(subprocess, "run") as child:
+                self.fail_start = name
+                child.return_value.returncode = 0
+                genome, prs = self._dbs(tmp)
+                if name == "prs-refresh":
+                    with self.assertLogs(prs_refresh.__name__, "ERROR") as messages:
+                        self.assertFalse(prs_refresh.refresh_prs_precompute(genome, prs))
+                    log = messages.output[0]
+                else:
+                    self.assertTrue(prs_refresh.refresh_prs_precompute(genome, prs))
+                    self._wait(genome)
+                    log = Path(tmp, "prs_refresh.log").read_text()
+                self.assertIn("failed", log)
+                self.assertNotIn("secret", log)
+                self._wait(genome)
+                child.assert_not_called()
+                self.assertTrue(prs_refresh.refresh_prs_precompute(genome, prs))
+                self._wait(genome)
+                child.assert_called_once()
+
+    def test_log_errors_are_sanitized_and_do_not_repeat_work(self):
+        self._watch_workers()
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(subprocess, "run", return_value=mock.Mock(returncode=0)) as child:
+            genome, prs = self._dbs(tmp)
+            broken = mock.mock_open()
+            broken().write.side_effect = OSError("/private/subject?secret")
+            with mock.patch.object(prs_refresh, "open", create=True,
+                                   side_effect=[PermissionError(genome), broken()]), \
+                    self.assertLogs(prs_refresh.__name__, "ERROR") as messages:
+                self.assertTrue(prs_refresh.refresh_prs_precompute(genome, prs))
+                self._wait(genome)
+            child.assert_called_once()
+            self.assertEqual([m.getMessage() for m in messages.records], [
+                "PRS refresh log unavailable. PRS refresh started",
+                "PRS refresh log unavailable. PRS refresh succeeded",
+            ])
+
+    def test_finished_worker_does_not_remove_a_replacement(self):
+        self._watch_workers()
+        replacement = threading.Thread()
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(prs_refresh._refreshing):
+            genome, prs = self._dbs(tmp)
+
+            def replace(*args, **kwargs):
+                with prs_refresh._refresh_lock:
+                    prs_refresh._refreshing[genome] = replacement
+                return subprocess.CompletedProcess(args, 0)
+
+            with mock.patch.object(subprocess, "run", side_effect=replace):
+                self.assertTrue(prs_refresh.refresh_prs_precompute(genome, prs))
+                self.workers[0].join(timeout=30)
+                self.assertFalse(self.workers[0].is_alive())
+                self.assertIs(prs_refresh._refreshing.pop(genome), replacement)
+                self._wait(genome)
+
+    def test_timeout_reaps_child_and_respects_commit_boundary(self):
+        # Substitute a real child that pauses on either side of COMMIT. Wait for
+        # its signal before run() begins its short timeout, even on a slow host.
+        self._watch_workers()
+        popen = subprocess.Popen
+        script = """
+import sqlite3, sys, time
+db = sqlite3.connect(sys.argv[1])
+db.execute('UPDATE prs_precomputed SET catalog_sig=?', (sys.argv[2],))
+if sys.argv[3] == 'commit':
+    db.commit()
+print('ready', flush=True)
+time.sleep(60)
+"""
+        for mode in ("pending", "commit"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                genome, prs = self._dbs(tmp)
+                _precompute(genome, prs)
+                with closing(sqlite3.connect(genome)) as db, db:
+                    sig = db.execute("SELECT catalog_sig FROM prs_precomputed").fetchone()[0]
+                    db.execute("UPDATE prs_precomputed SET catalog_sig='old'")
+                children = []
+
+                def ready(*args, **kwargs):
+                    proc = popen([sys.executable, "-c", script, genome, sig, mode],
+                                 stdout=subprocess.PIPE)
+                    children.append(proc)
+                    if (select.select([proc.stdout], [], [], 20)[0]
+                            and proc.stdout.readline() == b"ready\n"):
+                        return proc
+                    proc.kill()
+                    proc.wait()
+                    proc.stdout.close()
+                    raise AssertionError("child did not reach transaction barrier")
+
+                with mock.patch.object(subprocess, "Popen", side_effect=ready), \
+                        mock.patch.object(prs_refresh, "PRS_TIMEOUT", 0.1):
+                    self.assertTrue(prs_refresh.refresh_prs_precompute(genome, prs))
+                    self._wait(genome)
+                self.assertEqual(len(children), 1)
+                self.assertEqual(children[0].returncode, -signal.SIGKILL)
+                with self.assertRaises(ChildProcessError):
+                    os.waitpid(children[0].pid, os.WNOHANG)
+                self.assertIn("timed out", Path(tmp, "prs_refresh.log").read_text())
+                with closing(sqlite3.connect(genome)) as db:
+                    rows = db.execute("SELECT catalog_sig FROM prs_precomputed").fetchall()
+                self.assertEqual(rows, [(sig if mode == "commit" else "old",)] * 4)
+                with mock.patch.object(subprocess, "run") as retry:
+                    retry.return_value.returncode = 0
+                    self.assertEqual(prs_refresh.refresh_prs_precompute(genome, prs),
+                                     mode == "pending")
+                    self._wait(genome)
+                    self.assertEqual(retry.call_count, int(mode == "pending"))
+
+    def test_upload_and_refresh_share_prs_timeout(self):
+        import webapp
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(webapp, "_enter_phase"), \
+                mock.patch.object(prs_refresh, "PRS_TIMEOUT", 0.25), \
+                mock.patch.object(subprocess, "run") as child:
+            for phase, limit in (("prs_precompute", 0.25), ("pmids", webapp.LIT_TIMEOUT)):
+                webapp._run_step("test", phase, Path(tmp, "log"), Path(tmp), "script.py")
+                self.assertEqual(child.call_args.kwargs["timeout"], limit)
+
     def test_if_stale_skips_fresh_precompute(self):
-        """The refresh path must not redo ~30 min of work another run (e.g. the upload
-        pipeline's step) just finished — it waits on the lock, then re-checks."""
+        """After acquiring the lock, skip work that another run already finished."""
         with tempfile.TemporaryDirectory() as tmp:
             genome, prs = self._dbs(tmp)
             _precompute(genome, prs)
@@ -1131,7 +1345,7 @@ class PrsAutoRefreshTests(unittest.TestCase):
     def test_incomplete_precompute_is_unavailable_even_with_a_matching_signature(self):
         """Without ref_frac a caveat could vanish. Without abs_sum a tie could change
         rank. A matching catalog signature alone cannot make either result usable."""
-        from mcp_server import prs_refresh, tools
+        from mcp_server import tools
 
         for column in ("ref_frac", "abs_sum"):
             with self.subTest(column=column), tempfile.TemporaryDirectory() as tmp:
@@ -1153,7 +1367,6 @@ class PrsAutoRefreshTests(unittest.TestCase):
                     self.assertTrue(tools._has_precomputed_prs())
 
     def test_keep_awake_pings_only_while_work_runs(self):
-        from mcp_server import prs_refresh
         env = {"GENOSCOPE_KEEPAWAKE_URL": "http://example.invalid/health",
                "GENOSCOPE_KEEPAWAKE_INTERVAL": "0.05"}
         with mock.patch.dict(os.environ, env), \
@@ -1173,7 +1386,6 @@ class PrsAutoRefreshTests(unittest.TestCase):
             ping.assert_called_with("http://example.invalid/health", timeout=10)
 
     def test_keep_awake_is_a_no_op_off_fly(self):
-        from mcp_server import prs_refresh
         env = {k: v for k, v in os.environ.items()
                if k not in ("FLY_APP_NAME", "GENOSCOPE_KEEPAWAKE_URL")}
         with mock.patch.dict(os.environ, env, clear=True), \
