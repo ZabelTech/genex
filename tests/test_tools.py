@@ -286,7 +286,7 @@ def _build_manifest(path):
 class ToolTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tmp = tempfile.mkdtemp(prefix="genoscope-test-")
+        cls.tmp = cls.enterClassContext(tempfile.TemporaryDirectory(prefix="genoscope-test-"))
         cls.genome = os.path.join(cls.tmp, "genome.db")
         cls.snpedia = os.path.join(cls.tmp, "snpedia.db")
         cls.pubmed = os.path.join(cls.tmp, "pubmed.db")
@@ -301,10 +301,9 @@ class ToolTests(unittest.TestCase):
         import build_search_index
         build_search_index.build_pubmed_index(cls.pubmed)
         build_search_index.build_snpedia_index(cls.snpedia)
-        os.environ["GENOME_DB"] = cls.genome
-        os.environ["SNPEDIA_DB"] = cls.snpedia
-        os.environ["PUBMED_DB"] = cls.pubmed
-        os.environ["FULLTEXT_MANIFEST"] = cls.manifest
+        cls.enterClassContext(mock.patch.dict(
+            os.environ, GENOME_DB=cls.genome, SNPEDIA_DB=cls.snpedia,
+            PUBMED_DB=cls.pubmed, FULLTEXT_MANIFEST=cls.manifest))
 
     # ── query_variant ──
     def test_variant_by_rsid(self):

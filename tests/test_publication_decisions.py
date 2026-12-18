@@ -1,5 +1,6 @@
 """Publication edge cases. Run python -m unittest tests.test_publication_decisions."""
 import json
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -16,6 +17,7 @@ from mcp_server import config
 class PublicationDecisionTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, GENOME_DB=""))
         self.enterContext(patch.object(webapp, "UPLOADS", self.root))
         self.enterContext(patch.object(webapp, "_jobs", {}))
 
