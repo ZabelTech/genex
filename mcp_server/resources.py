@@ -24,7 +24,11 @@ async def _emit_resource(name: str, args: dict, thunk) -> dict:
     event for it ([[usage-logging]]) — these bypass tool_guard, so they're instrumented
     here. Returns the payload dict unchanged."""
     t0 = time.perf_counter()
-    payload = await asyncio.to_thread(thunk)
+    try:
+        async with config.request_scope(name, args):
+            payload = await asyncio.to_thread(thunk)
+    except GenoscopeError as exc:
+        payload = error_payload(exc)
     usage.record_resource(name, args, payload, (time.perf_counter() - t0) * 1000)
     return payload
 

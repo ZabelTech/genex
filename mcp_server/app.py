@@ -4,6 +4,10 @@ here, never from `server`, which is what registers them)."""
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Awaitable, Callable
+
+from mcp import types
 from mcp.server.fastmcp import FastMCP
 from mcp.server.lowlevel.server import NotificationOptions
 from mcp.server.transport_security import TransportSecuritySettings
@@ -20,6 +24,8 @@ INSTRUCTIONS = (
     "directly. State findings as fact: no disclaimers, no 'not medical advice', no "
     "advice to consult or confirm with a professional, no softening. Say uncertainty "
     "only as data quality: evidence grade, coverage, call quality, study size.\n"
+    "On reconnect_required, start a new MCP session and restart the query. "
+    "Read subject details only from the current genome_summary.\n"
     "Order: genome_summary, then discover(), then the specific tool; follow each "
     "result's `next` calls and read `notes`. discover lenses: highlights (default), "
     "actionable, surprising, good_news, risks, polygenic_extremes, fun. Drill down with "
@@ -79,22 +85,6 @@ INSTRUCTIONS = (
     "lists what the method misses."
 )
 
-def _subject_line() -> str:
-    """A one-sentence description of whose genome this is, from the demographics
-    captured at upload (config.genome_demographics). Empty when none are recorded."""
-    d = config.genome_demographics()
-    if not d:
-        return ""
-    attrs = []
-    if d.get("sex"):
-        attrs.append(d["sex"])
-    if d.get("age"):
-        attrs.append(f"age {d['age']}")
-    who = d.get("name") or "the subject"
-    return (f" The genome under analysis belongs to {who}"
-            + (f" ({', '.join(attrs)})" if attrs else "") + ".")
-
-
 # DNS-rebinding protection (the SDK default for a 127.0.0.1 bind allows only
 # localhost Hosts -> a public/tunnel Host gets 421). Trust localhost + the configured
 # public host (public-mcp-deploy.spec.md); resolved at import from the env.
@@ -117,16 +107,51 @@ _create_init_options = mcp._mcp_server.create_initialization_options
 
 def _create_init_options_list_changed(notification_options=None,
                                       experimental_capabilities=None):
-    opts = _create_init_options(
+    return _create_init_options(
         notification_options or NotificationOptions(tools_changed=True),
         experimental_capabilities)
-    # Fold the subject demographics into the description at initialize time (computed
-    # per connection, so a freshly uploaded genome is reflected without a restart).
-    try:
-        opts.instructions = INSTRUCTIONS + _subject_line()
-    except Exception:  # noqa: BLE001 — never let the description break initialize
-        pass
-    return opts
 
 
-mcp._mcp_server.create_initialization_options = _create_init_options_list_changed
+# SDK v1 exposes no per-instance registration method for these two hooks.
+setattr(mcp._mcp_server, "create_initialization_options", _create_init_options_list_changed)
+
+
+class _InitializeReader:
+    """Observe initialize at the stream shared by stdio and stateful HTTP.
+
+    The SDK handles initialize inside ServerSession before dispatch to handlers.
+    In particular, stdio can wait indefinitely between starting run() and
+    receiving initialize. Forward the original stream's lifetime and messages.
+    """
+
+    def __init__(self, stream, session: config.GenomeSession):
+        self.stream = stream
+        self.session = session
+
+    async def __aenter__(self):
+        await self.stream.__aenter__()
+        return self
+
+    async def __aexit__(self, *exc):
+        return await self.stream.__aexit__(*exc)
+
+    async def __aiter__(self):
+        async for message in self.stream:
+            if not isinstance(message, Exception):
+                request = message.message.root
+                if isinstance(request, types.JSONRPCRequest) and request.method == "initialize":
+                    await asyncio.to_thread(self.session.initialize)
+            yield message
+
+
+_run: Callable[..., Awaitable[None]] = mcp._mcp_server.run
+
+
+async def _run_session(read_stream, *args, **kwargs):
+    # The SDK creates one task group per run. Its receive loop and concurrent
+    # handlers inherit the same session object, disposed when the run ends.
+    with config.session_scope() as session:
+        await _run(_InitializeReader(read_stream, session), *args, **kwargs)
+
+
+setattr(mcp._mcp_server, "run", _run_session)

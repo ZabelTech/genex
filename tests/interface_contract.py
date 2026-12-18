@@ -12,7 +12,7 @@ accepts the original 96b6e7e capture directory as the first argument.
 """
 
 import argparse
-from contextlib import closing
+from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
@@ -60,9 +60,12 @@ def sample_results(send, genome):
     return results
 
 
-def stdio(genome, running):
+@contextmanager
+def stdio_connection(running=False, setup=""):
+    """Keep the original transport live while a test changes its inputs."""
     code = ("import mcp_server.prs_refresh as refresh\n"
             f"refresh.refresh_prs_precompute = lambda: {running!r}\n"
+            f"{setup}\n"
             "from mcp_server.server import main\nmain()")
     command = [sys.executable, "-c", code]
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
@@ -72,7 +75,7 @@ def stdio(genome, running):
                 return json.loads(proc.stdout.readline())
 
         try:
-            result = sample_results(send, genome)
+            yield send
         finally:
             proc.stdin.close()
             try:
@@ -82,25 +85,41 @@ def stdio(genome, running):
                 raise
         if proc.returncode:
             raise subprocess.CalledProcessError(proc.returncode, command)
-        return result
+
+
+def stdio(genome, running):
+    with stdio_connection(running) as send:
+        return sample_results(send, genome)
+
+
+@contextmanager
+def http_connection(client):
+    """Keep distinct session headers even when connections share a TestClient."""
+    headers = {"accept": "application/json, text/event-stream"}
+
+    def send(request):
+        response = client.post("/mcp", json=request, headers=headers)
+        response.raise_for_status()
+        if session := response.headers.get("mcp-session-id"):
+            headers["mcp-session-id"] = session
+        if "id" in request:
+            return json.loads(next(line[6:] for line in response.text.splitlines()
+                                   if line.startswith("data: ")))
+
+    try:
+        yield send
+    finally:
+        if "mcp-session-id" in headers:
+            client.delete("/mcp", headers=headers).raise_for_status()
 
 
 def http(genome, running):
     import webapp
     from fastapi.testclient import TestClient
 
-    headers = {"accept": "application/json, text/event-stream"}
     with patch("mcp_server.prs_refresh.refresh_prs_precompute", return_value=running), \
-            TestClient(webapp.app, base_url="http://127.0.0.1:8000") as client:
-        def send(request):
-            response = client.post("/mcp", json=request, headers=headers)
-            response.raise_for_status()
-            if session := response.headers.get("mcp-session-id"):
-                headers["mcp-session-id"] = session
-            if "id" in request:
-                return json.loads(next(line[6:] for line in response.text.splitlines()
-                                       if line.startswith("data: ")))
-
+            TestClient(webapp.app, base_url="http://127.0.0.1:8000") as client, \
+            http_connection(client) as send:
         return sample_results(send, genome)
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sqlite3
+from pathlib import Path
 
 from . import availability, config, retrieval
 from .errors import GenoscopeError, NotFound
@@ -99,7 +100,10 @@ def _search_literature(
         # full-text, so the search returns nothing rather than silently widening.
         man = config.manifest_db_path()
         if man and os.path.exists(man):
-            pm.execute("ATTACH ? AS man", (man,))
+            try:
+                pm.execute("ATTACH ? AS man", (Path(man).resolve().as_uri() + "?mode=ro",))
+            except sqlite3.Error as exc:
+                raise GenoscopeError("Full-text manifest unavailable", entity="pubmed") from exc
             ft = (" AND a.pmid IN (SELECT pmid FROM man.fulltext "
                   "WHERE status='downloaded')")
         else:

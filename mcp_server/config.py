@@ -6,19 +6,21 @@ env var is picked up without restarting the process."""
 
 from __future__ import annotations
 
+import asyncio
 import os
 import sqlite3
 import threading
-from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from contextlib import asynccontextmanager, closing, contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
 from . import publication
 from .publication import require_genome_schema as require_genome_schema
 from .publication import upload_publication as upload_publication
-from .errors import GenoscopeError, NotFound
+from .errors import GenoscopeError, NotFound, ReconnectRequired
 
 SCRIPT_DIR = Path(__file__).resolve().parent.parent  # repo root (mcp_server/ lives under it)
 
@@ -35,33 +37,41 @@ def resolve_selection() -> publication.Selection:
     return publication.resolve(SCRIPT_DIR / "uploads")
 
 
-_genome_resolver = ContextVar[Callable[[], publication.Selection] | None](
-    "genome_resolver", default=None)
+_inputs_resolver = ContextVar[Callable[[], "SessionInputs"] | None](
+    "genome_inputs", default=None)
+
+
+def current_inputs() -> SessionInputs:
+    """One view of the selection, its corpus and its full-text manifest."""
+    return (_inputs_resolver.get() or SessionInputs.capture)()
 
 
 def current_selection() -> publication.Selection:
     """Use a request pin, even if a different upload is now active."""
-    return (_genome_resolver.get() or resolve_selection)()
+    if resolver := _inputs_resolver.get():
+        return resolver().selected
+    return resolve_selection()
 
 
 @contextmanager
-def genome_scope(selection: publication.Selection | None = None) -> Iterator[None]:
+def genome_scope(selection: publication.Selection | None = None, *,
+                 inputs: SessionInputs | None = None) -> Iterator[None]:
     """Resolve once, even across nested calls and concurrent to_thread readers."""
-    parent = _genome_resolver.get() or resolve_selection
+    parent = _inputs_resolver.get() or SessionInputs.capture
     lock = threading.Lock()
 
-    def once() -> publication.Selection:
-        nonlocal selection
+    def once() -> SessionInputs:
+        nonlocal inputs
         with lock:
-            if selection is None:
-                selection = parent()
-            return selection
+            if inputs is None:
+                inputs = SessionInputs.capture(selection) if selection else parent()
+            return inputs
 
-    token = _genome_resolver.set(once)
+    token = _inputs_resolver.set(once)
     try:
         yield
     finally:
-        _genome_resolver.reset(token)
+        _inputs_resolver.reset(token)
 
 
 def genome_db_path() -> str | None:
@@ -70,10 +80,7 @@ def genome_db_path() -> str | None:
 
 
 def genome_demographics() -> dict:
-    """Subject name/sex/age recorded at upload (result.sqlite `meta` table), surfaced
-    in the MCP server description (app.py). Keys: name, sex, age — only those present.
-    Resolved per call (a new upload is picked up) and best-effort: returns {} when the
-    genome / meta is unavailable rather than raising."""
+    """Read optional name, sex and age from the selected genome, best effort."""
     try:
         with closing(connect_ro("genome")) as c:
             rows = dict(c.execute(
@@ -145,32 +152,174 @@ def catalog_sig(path: str) -> str:
     return f"{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}"
 
 
+@dataclass(frozen=True)
+class _Source:
+    path: Path | None
+    local: bool
+    identity: tuple[int, int, int] | None
+    wrong_job: bool = False
+
+    @staticmethod
+    def identify(path: Path | None) -> tuple[int, int, int] | None:
+        if path is not None:
+            try:
+                info = path.stat()
+                return info.st_dev, info.st_ino, info.st_ctime_ns
+            except OSError:
+                pass
+        return None
+
+    def check(self) -> None:
+        if self.wrong_job or self.identify(self.path) != self.identity:
+            raise ReconnectRequired()
+
+
+def _source(selected: publication.Selection, env: str, sibling: str,
+            default: Path | None = None) -> _Source:
+    directory = Path(selected.path).parent if selected.path else None
+    local = directory / sibling if directory else None
+    path: Path | None
+    if override := os.getenv(env):
+        path = Path(override)
+    elif default and default.is_file():
+        path = default
+    else:
+        path = local
+    if path is None:
+        # Even a session initialized with no genome must not acquire its first
+        # job's corpus or manifest on a subsequent request.
+        return _Source(default, True, None)
+    try:
+        resolved = path.resolve()
+        uploads = (SCRIPT_DIR / "uploads").resolve()
+        in_uploads = resolved.is_relative_to(uploads)
+        same_job = bool(directory and directory.resolve().parent == uploads
+                        and resolved.is_relative_to(directory.resolve()))
+        is_local = in_uploads or bool(local and resolved == local.resolve())
+        return _Source(path, is_local, _Source.identify(path), in_uploads and not same_job)
+    except (OSError, RuntimeError):
+        return _Source(path, True, None, wrong_job=True)
+
+
+@dataclass(frozen=True)
+class SessionInputs:
+    selected: publication.Selection
+    corpus: _Source
+    manifest: _Source
+
+    @classmethod
+    def capture(cls, selected: publication.Selection | None = None) -> SessionInputs:
+        selected = selected or resolve_selection()
+        corpus = _source(selected, "PUBMED_DB", "pubmed.sqlite", SCRIPT_DIR / "data/pubmed.sqlite")
+        manifest = _source(selected, "FULLTEXT_MANIFEST", "fulltext/manifest.sqlite")
+        return cls(selected, corpus, manifest)
+
+    def genome_bound(self, name: str, arguments: Mapping[str, object]) -> bool:
+        if name == "genome://prs/topics":
+            return False
+        if name == "list_vocabulary":
+            return arguments.get("kind") == "mesh" and self.corpus.local
+        if name == "genome://mesh":
+            return self.corpus.local
+        if name == "search_literature":
+            return self.corpus.local or (arguments.get("pmid") is None and self.manifest.local)
+        return True
+
+
+@dataclass
+class GenomeSession:
+    inputs: SessionInputs | None = None
+
+    def initialize(self) -> None:
+        # A second initialize on the same connection cannot rebind it.
+        if self.inputs is None:
+            self.inputs = SessionInputs.capture()
+
+
+@dataclass
+class _Read:
+    """One validated, in-flight request. Nested tools share this object."""
+    inputs: SessionInputs
+    checked: bool = False
+    used: set[_Source] = field(default_factory=set)
+
+    def begin(self, name: str, arguments: Mapping[str, object]) -> None:
+        if not self.checked and self.inputs.genome_bound(name, arguments):
+            fresh = resolve_selection()
+            if fresh.generation != self.inputs.selected.generation:
+                raise ReconnectRequired()
+            if fresh.state == "busy":
+                fresh.connect()  # transient, the session can retry
+            if fresh != self.inputs.selected:
+                raise ReconnectRequired()
+            if fresh.state not in ("active", "direct"):
+                fresh.connect()  # preserve empty, migration and unavailable errors
+            self.checked = True
+
+    def finish(self) -> None:
+        # Optional feature probes can catch GenoscopeError. Never allow one
+        # to turn a disappeared input into a seemingly successful partial read.
+        if self.checked:
+            self.inputs.selected.connect().close()
+        for source in self.used:
+            source.check()
+
+
+_session = ContextVar[GenomeSession | None]("genome_session", default=None)
+_read = ContextVar[_Read | None]("genome_read", default=None)
+
+
+@contextmanager
+def session_scope() -> Iterator[GenomeSession]:
+    session = GenomeSession()
+    token = _session.set(session)
+    try:
+        yield session
+    finally:
+        session.inputs = None
+        _session.reset(token)
+
+
+@asynccontextmanager
+async def request_scope(name: str, arguments: Mapping[str, object]) -> AsyncIterator[None]:
+    session = _session.get()
+    if session is None:
+        # Direct Python and offline builder callers have no transport session.
+        with genome_scope():
+            yield
+        return
+    if session.inputs is None:
+        raise ReconnectRequired()
+    outer = _read.get()
+    read = outer or _Read(session.inputs)
+    await asyncio.to_thread(read.begin, name, arguments)
+    token = _read.set(read)
+    try:
+        with genome_scope(inputs=read.inputs):
+            yield
+            if outer is None:
+                await asyncio.to_thread(read.finish)
+    finally:
+        _read.reset(token)
+
+
+def _source_path(source: _Source) -> str | None:
+    if read := _read.get():
+        read.used.add(source)
+    source.check()
+    return str(source.path) if source.path else None
+
+
 def pubmed_db_path() -> str:
-    """The PubMed corpus search_literature reads. It is genome-specific — built per
-    upload, holding only papers cited for that genome's rsIDs. Resolution order:
-    $PUBMED_DB; else a manually-built global data/pubmed.sqlite if present (local
-    dev); else the served genome's sibling pubmed.sqlite (the per-upload build the
-    webapp produces — the public deploy, where data/pubmed.sqlite is not seeded).
-    Resolved per call, so a new upload's corpus is served without a restart."""
-    env = os.environ.get("PUBMED_DB")
-    if env:
-        return env
-    default = str(SCRIPT_DIR / "data" / "pubmed.sqlite")
-    if os.path.exists(default):
-        return default
-    g = genome_db_path()
-    return os.path.join(os.path.dirname(g), "pubmed.sqlite") if g else default
+    """Explicit override, shared mirror, then the pinned upload's corpus."""
+    path = _source_path(current_inputs().corpus)
+    assert path is not None
+    return path
 
 
 def manifest_db_path() -> str | None:
-    """The full-text manifest (pmid -> download status) for `search_literature`'s
-    full-text restriction: $FULLTEXT_MANIFEST, else the genome run's sibling
-    `fulltext/manifest.sqlite`. None if neither is resolvable."""
-    p = os.environ.get("FULLTEXT_MANIFEST")
-    if p:
-        return p
-    g = genome_db_path()
-    return os.path.join(os.path.dirname(g), "fulltext", "manifest.sqlite") if g else None
+    """The full-text manifest is selected independently from the corpus."""
+    return _source_path(current_inputs().manifest)
 
 
 def liftover_chain_path() -> str:
@@ -412,10 +561,17 @@ def connect_ro(label: str) -> sqlite3.Connection:
         raise NotFound(f"{label} data is not available on this server",
                        entity=label,
                        suggestion=f"set ${_ENV[label]} to a valid path")
-    conn = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True,
-                           check_same_thread=False)
+    try:
+        conn = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True,
+                               check_same_thread=False)
+    except (sqlite3.Error, OSError) as exc:
+        if label == "pubmed":
+            raise GenoscopeError("Literature corpus unavailable", entity="pubmed") from exc
+        raise
     try:
         conn.row_factory = sqlite3.Row
+        if label == "pubmed" and _inputs_resolver.get():
+            current_inputs().corpus.check()
     except BaseException:
         conn.close()
         raise
