@@ -1,0 +1,700 @@
+{
+  "title": "Genex release readiness",
+  "workers": 3,
+  "branch": "codex/genoscope-review-fixes",
+  "reference": "208d2df50d828cb61d21fce465ffda317020ba4c",
+  "source": "specs/plans/release-readiness.plan.md",
+  "scope": "Plan for local engineering and verification through a release recommendation. Use test-results/release-readiness/ for a future run. The lead integrates inventory changes. Refine proposed paths before assigning work and reserve each file for one writer. No production deployment.",
+  "tasks": [
+    {
+      "id": "BASE",
+      "title": "Capture the failures",
+      "owner": "Lead",
+      "model": "Astra",
+      "effort": "high",
+      "after": [],
+      "files": [],
+      "brief": "#base-capture-the-failures",
+      "accept": "Record the integration base, reviewed inventory and both baseline interface captures. Match the review observations and reproduce the connected session, resource and paging failures with synthetic inputs."
+    },
+    {
+      "id": "PRCHECK",
+      "title": "Test the image before merge",
+      "owner": "Delivery",
+      "model": "Sol",
+      "effort": "medium",
+      "after": [
+        "BASE"
+      ],
+      "files": [
+        ".github/workflows/tests.yml",
+        ".github/workflows/candidate.yml",
+        "tests/test_release.py"
+      ],
+      "brief": "#prcheck-test-the-image-before-merge",
+      "accept": "Rehearse the PR trigger and a failing image scenario locally without deployment credentials. Preserve main and scheduled checks. Distinguish local workflow tests from hosted evidence."
+    },
+    {
+      "id": "ACTIVE",
+      "title": "Give the active genome a durable identity",
+      "owner": "Publication",
+      "model": "Astra",
+      "effort": "xhigh",
+      "after": [
+        "BASE"
+      ],
+      "files": [
+        "webapp.py",
+        "mcp_server/config.py",
+        "mcp_server/publication.py",
+        "tests/test_publication_decisions.py",
+        "tests/test_review_ingest.py",
+        "tests/test_active_publication.py",
+        "templates/index.html",
+        "mcp_server/prs_refresh.py",
+        "tests/test_prs_lock.py",
+        "tests/test_upload.py",
+        "tests/image_service.py"
+      ],
+      "brief": "#active-give-the-active-genome-a-durable-identity",
+      "accept": "Verify crash recovery on either side of activation, missing and corrupt selection, explicit rollback, busy readers, cleanup races and fresh or legacy volumes. Distinguish direct database replacement from an ordinary refresh."
+    },
+    {
+      "id": "SESSION",
+      "title": "Bind clients to one publication",
+      "owner": "Publication",
+      "model": "Astra",
+      "effort": "xhigh",
+      "after": [
+        "ACTIVE"
+      ],
+      "files": [
+        "mcp_server/app.py",
+        "mcp_server/config.py",
+        "mcp_server/publication.py",
+        "mcp_server/tool_guard.py",
+        "mcp_server/resources.py",
+        "mcp_server/tools.py",
+        "mcp_server/vocabulary.py",
+        "mcp_server/schemas.py",
+        "mcp_server/errors.py",
+        "tests/interface_contract.py",
+        "tests/test_interface_contract.py",
+        "tests/data/interface/registrations.json",
+        "tests/image_service.py",
+        "tests/test_publication_sessions.py",
+        "tests/test_e2e_ingest.py",
+        "tests/test_summary_hooks.py",
+        "tests/test_steering_text.py",
+        "specs/mcp.spec.md",
+        "mcp_server/server.py",
+        "webapp.py",
+        "tests/test_service_auth.py",
+        "tests/test_tool_guard.py",
+        "tests/test_publication_decisions.py",
+        "mcp_server/literature.py"
+      ],
+      "brief": "#session-bind-clients-to-one-publication",
+      "accept": "Bind at initialization. Test empty and concurrent sessions, replacement before the first call, live reads, literature overrides and rollback. Stop stale reads and preserve in-flight consistency across both transports. Keep global catalogs usable."
+    },
+    {
+      "id": "PAGES",
+      "title": "Keep continuations on the same genome",
+      "owner": "Publication",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "SESSION"
+      ],
+      "files": [
+        "mcp_server/tools.py",
+        "mcp_server/tool_guard.py",
+        "mcp_server/vocabulary.py",
+        "mcp_server/clinical.py",
+        "mcp_server/prompts.py",
+        "mcp_server/schemas.py",
+        "mcp_server/app.py",
+        "tests/test_tool_guard.py",
+        "tests/test_publication_sessions.py",
+        "tests/test_steering_text.py",
+        "tests/test_api_upgrades.py",
+        "tests/test_clinical_variants.py",
+        "tests/test_discover.py",
+        "tests/test_tools.py",
+        "tests/interface_contract.py",
+        "tests/test_interface_contract.py",
+        "tests/data/interface/registrations.json",
+        "specs/mcp.spec.md",
+        "specs/implemented/response-size-limit.spec.md",
+        "skills/genoscope/recipes.md",
+        "skills/genoscope/SKILL.md"
+      ],
+      "brief": "#pages-keep-continuations-on-the-same-genome",
+      "accept": "Verify all six paged tools on HTTP and stdio. Follow capped continuations to recover the full sequence. Reject bare, mismatched and stale genome continuations across reconnect and rollback. Preserve global lookups and update client recipes."
+    },
+    {
+      "id": "PLACE",
+      "title": "Resolve ambiguous variant locations",
+      "owner": "Genotypes",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "BASE"
+      ],
+      "files": [
+        "mcp_server/variant_lookup.py",
+        "mcp_server/coverage.py",
+        "tests/test_review_loci.py",
+        "tests/test_review_coverage.py",
+        "tests/test_coverage_decisions.py"
+      ],
+      "brief": "#place-resolve-ambiguous-variant-locations",
+      "accept": "All placement permutations agree, ambiguous reference inference abstains and valid raw multi-record results are retained."
+    },
+    {
+      "id": "CONFLICT",
+      "title": "Use one rule for contradictory observations",
+      "owner": "Genotypes",
+      "model": "Astra",
+      "effort": "xhigh",
+      "after": [
+        "PLACE"
+      ],
+      "files": [
+        "mcp_server/loci.py",
+        "mcp_server/genome_context.py",
+        "mcp_server/genotype_calls.py",
+        "mcp_server/call_quality.py",
+        "mcp_server/lineage.py",
+        "mcp_server/scoring.py",
+        "mcp_server/prs_store.py",
+        "build_prs_distributions.py",
+        "tests/test_locus_decisions.py",
+        "tests/test_fun_traits.py",
+        "tests/test_traits_v2.py",
+        "tests/test_review_loci.py",
+        "tests/test_lineage.py",
+        "tests/test_review_prs.py",
+        "build_prs_precomputed.py",
+        "mcp_server/trait_rules.py",
+        "mcp_server/genotypes.py",
+        "tests/test_prs_store.py",
+        "tests/test_call_validation.py",
+        "tests/test_review_clinical.py",
+        "tests/test_pharmacogenomics.py"
+      ],
+      "brief": "#conflict-use-one-rule-for-contradictory-observations",
+      "accept": "Preserve valid split observations and withhold contradictory ones across consumers. Verify no reference inference from a conflict, domain-specific quality controls, scalar, vector and cached outputs and the required cache and distribution versions."
+    },
+    {
+      "id": "G1",
+      "title": "Verify correctness",
+      "owner": "Lead",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "PAGES",
+        "CONFLICT",
+        "PRCHECK"
+      ],
+      "files": [
+        "tests/inventory.txt",
+        "tests/check_candidate.py",
+        "tests/check_mutations.py",
+        "tests/data/interface/mutations.tsv",
+        "pyproject.toml",
+        "tests/README.md",
+        "build_prs_precomputed.py",
+        "tests/test_prs_lock.py"
+      ],
+      "brief": "#g1-verify-correctness",
+      "accept": "Review findings 1 through 4 at the integrated SHA. Verify the score builder resolves the active publication after journal recovery. Run shared checks and account for every change in transport output."
+    },
+    {
+      "id": "WORKER",
+      "title": "Guarantee a terminal job state",
+      "owner": "Ingest",
+      "model": "Sol",
+      "effort": "high",
+      "after": [
+        "G1"
+      ],
+      "files": [
+        "webapp.py",
+        "upload_jobs.py",
+        "mcp_server/prs_refresh.py",
+        "tests/test_review_ingest.py",
+        "tests/test_prs.py",
+        "tests/test_upload.py"
+      ],
+      "brief": "#worker-guarantee-a-terminal-job-state",
+      "accept": "Reject invalid startup settings. For submission, thread or teardown failures verify cleanup, balanced keep-awake state, subsequent upload and preservation of committed activation."
+    },
+    {
+      "id": "REFERENCE",
+      "title": "Match preflight to annotation",
+      "owner": "Ingest",
+      "model": "Sol",
+      "effort": "high",
+      "after": [
+        "WORKER",
+        "ACCESS"
+      ],
+      "files": [
+        "webapp.py",
+        "annotate_vcf.sh",
+        "mcp_server/config.py",
+        "tests/test_e2e_ingest.py",
+        "tests/test_review_ingest.py",
+        "tests/test_reference_bundle.py",
+        "tests/test_health.py",
+        "tests/image_service.py",
+        "tests/test_upload.py"
+      ],
+      "brief": "#reference-match-preflight-to-annotation",
+      "accept": "Pass the validated GRCh37 bundle to annotation. Prove a tiny real bundle works, reject incomplete, mismatched and mixed inputs before launching annotation and retain coordinate liftover."
+    },
+    {
+      "id": "DIRECT",
+      "title": "Check the assembly of direct databases",
+      "owner": "Contracts",
+      "model": "Sol",
+      "effort": "high",
+      "after": [
+        "REFERENCE",
+        "INPUT",
+        "CACHE"
+      ],
+      "files": [
+        "mcp_server/config.py",
+        "tests/interface_contract.py",
+        "tests/test_allele_frequencies.py",
+        "tests/test_claim_evidence.py",
+        "tests/test_claim_evidence_review.py",
+        "tests/test_clinical_variants.py",
+        "tests/test_discover.py",
+        "tests/test_e2e_ingest.py",
+        "tests/test_finer_ancestry.py",
+        "tests/test_fun_traits.py",
+        "tests/test_genotype_calls.py",
+        "tests/test_independent_evidence.py",
+        "tests/test_lineage.py",
+        "tests/test_pharmacogenomics.py",
+        "tests/test_prs.py",
+        "tests/test_prs_lock.py",
+        "tests/test_review_clinical.py",
+        "tests/test_review_coverage.py",
+        "tests/test_review_ingest.py",
+        "tests/test_review_loci.py",
+        "tests/test_review_prs.py",
+        "tests/test_service_auth.py",
+        "tests/test_summary_hooks.py",
+        "tests/test_tools.py",
+        "tests/test_reference_bundle.py"
+      ],
+      "brief": "#direct-check-the-assembly-of-direct-databases",
+      "accept": "Require a supported build before serving direct databases. Update verified fixtures and both transport captures, test missing or mismatched metadata, preserve builder access to staged inputs and document reprocessing."
+    },
+    {
+      "id": "ARTIFACTS",
+      "title": "Publish only completed outputs",
+      "owner": "Ingest",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "DIRECT"
+      ],
+      "files": [
+        "webapp.py",
+        "upload_jobs.py",
+        "mcp_server/config.py",
+        "pmid_metadata.py",
+        "tests/test_review_ingest.py",
+        "tests/test_optional_outputs.py",
+        "rsid_to_pmid.py",
+        "pmc_fulltext.py",
+        "mcp_server/literature.py",
+        "mcp_server/genome_summary.py",
+        "tests/test_publication_decisions.py",
+        "tests/test_rsid_to_pmid.py",
+        "tests/image_service.py"
+      ],
+      "brief": "#artifacts-publish-only-completed-outputs",
+      "accept": "Distinguish valid no-hits, partial successes and failed artifacts even on zero exit. After restart only completed outputs can be read. Optional failure can preserve core publication, process interruption before activation cannot replace it."
+    },
+    {
+      "id": "EXPORT",
+      "title": "Serve consistent SQLite snapshots",
+      "owner": "Ingest",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "ARTIFACTS"
+      ],
+      "files": [
+        "webapp.py",
+        "tests/test_sqlite_download.py",
+        "tests/test_review_ingest.py",
+        "tests/image_service.py"
+      ],
+      "brief": "#export-serve-consistent-sqlite-snapshots",
+      "accept": "During simultaneous WAL commits and refresh, prove a consistent self-contained snapshot. Cover range validators, cancellation, disk pressure and cleanup across restart."
+    },
+    {
+      "id": "INPUT",
+      "title": "Validate public queries consistently",
+      "owner": "Contracts",
+      "model": "Sol",
+      "effort": "high",
+      "after": [
+        "G1"
+      ],
+      "files": [
+        "mcp_server/coordinates.py",
+        "mcp_server/variant_lookup.py",
+        "mcp_server/resources.py",
+        "mcp_server/discovery.py",
+        "tests/test_coordinates.py",
+        "tests/test_discover.py",
+        "tests/test_tools.py"
+      ],
+      "brief": "#input-validate-public-queries-consistently",
+      "accept": "Reject mixed queries, invalid bounds and reversed input before SQL or liftover. Preserve valid reverse mappings. Report a damaged SNPedia database once per call for both lenses and decks."
+    },
+    {
+      "id": "CACHE",
+      "title": "Reject impossible summary counts",
+      "owner": "Contracts",
+      "model": "Sol",
+      "effort": "medium",
+      "after": [
+        "G1"
+      ],
+      "files": [
+        "mcp_server/variant_stats.py",
+        "mcp_server/genome_summary.py",
+        "tests/test_variant_stats.py",
+        "tests/test_summary_hooks.py"
+      ],
+      "brief": "#cache-reject-impossible-summary-counts",
+      "accept": "Impossible nested counts use the live result. The corrupted one-row fixture returns one and a valid cache retains its fast path."
+    },
+    {
+      "id": "ACCESS",
+      "title": "Limit retained data and credential lifetime",
+      "owner": "Privacy",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "G1"
+      ],
+      "files": [
+        "mcp_server/config.py",
+        "mcp_server/auth.py",
+        "mcp_server/auth_server.py",
+        "mcp_server/usage.py",
+        "tests/test_usage.py",
+        "tests/test_auth_wiring.py",
+        "tests/test_service_auth.py",
+        "specs/implemented/usage-logging.spec.md",
+        "specs/implemented/self-hosted-oauth-as.spec.md"
+      ],
+      "brief": "#access-limit-retained-data-and-credential-lifetime",
+      "accept": "Document the selected policy and test value-free default telemetry, expiry, refresh, overrides, existing credentials and emergency retirement with local keys."
+    },
+    {
+      "id": "EGRESS",
+      "title": "Make remote enrichment explicit",
+      "owner": "Ingest",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "EXPORT"
+      ],
+      "files": [
+        "webapp.py",
+        "templates/index.html",
+        "rsid_to_pmid.py",
+        "pmid_metadata.py",
+        "pmc_fulltext.py",
+        "tests/test_rsid_to_pmid.py",
+        "tests/test_enrichment_policy.py",
+        "tests/test_e2e_ingest.py",
+        "upload_jobs.py",
+        "prepare_catalogs.py",
+        "tests/test_prepare_catalogs.py",
+        "tests/test_upload.py",
+        "tests/test_review_ingest.py",
+        "tests/image_service.py"
+      ],
+      "brief": "#egress-make-remote-enrichment-explicit",
+      "accept": "Enforce recorded choices for each job and check subprocess attempts under all index combinations. Default local work sends no enrichment requests, including when sites or indexes are missing. Opt-in tests allow only selected stages."
+    },
+    {
+      "id": "RELEASE",
+      "title": "Reject stale automatic releases",
+      "owner": "Delivery",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "G1"
+      ],
+      "files": [
+        ".github/workflows/deploy.yml",
+        "tests/test_release.py"
+      ],
+      "brief": "#release-reject-stale-automatic-releases",
+      "accept": "Only the current successful main push reaches the deployment stub. Stale, failed, unverified and PR runs cannot deploy. Rehearse out-of-order completion without cancelling a current deployment."
+    },
+    {
+      "id": "MIGRATE",
+      "title": "Prepare the upgrade and rollback procedure",
+      "owner": "Delivery",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "EGRESS",
+        "RELEASE"
+      ],
+      "files": [
+        "DEPLOY.md",
+        "tests/rehearse_migration.py",
+        "tests/test_migration.py"
+      ],
+      "brief": "#migrate-prepare-the-upgrade-and-rollback-procedure",
+      "accept": "A read-only inventory leaves sources unchanged. Test mixed and direct installations, reruns, explicit activation, insufficient storage and failed switches with an isolated rollback pair."
+    },
+    {
+      "id": "G2",
+      "title": "Verify reliability and privacy",
+      "owner": "Lead",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "MIGRATE"
+      ],
+      "files": [
+        "tests/inventory.txt",
+        "pyproject.toml",
+        "tests/README.md",
+        "specs/mcp.spec.md",
+        "specs/userbackend.spec.md",
+        "specs/userinterface.spec.md",
+        "tests/check_candidate.py",
+        "tests/check_mutations.py",
+        "tests/data/interface/mutations.tsv"
+      ],
+      "brief": "#g2-verify-reliability-and-privacy",
+      "accept": "Recheck G1 and shared checks. Record failure evidence for findings 5 through 13, including direct-mode upgrades, and the selected policy for existing installations."
+    },
+    {
+      "id": "EXTRACT",
+      "title": "Separate independently changing decisions",
+      "owner": "Genotypes",
+      "model": "Sol",
+      "effort": "high",
+      "after": [
+        "G2"
+      ],
+      "files": [
+        "mcp_server/discovery.py",
+        "mcp_server/findings.py",
+        "mcp_server/discovery_ranking.py",
+        "mcp_server/finding_evidence.py",
+        "tests/test_discover.py",
+        "tests/test_claim_evidence.py",
+        "tests/test_review_evidence.py",
+        "tests/test_import_boundaries.py",
+        "tests/check_candidate.py"
+      ],
+      "brief": "#extract-separate-independently-changing-decisions",
+      "accept": "Move filtering and ranking in separate reviewable changes. Prove each new owner is exercised without changing G2 ordering, errors, scores or pagination."
+    },
+    {
+      "id": "TYPES",
+      "title": "Expand enforceable checks",
+      "owner": "Contracts",
+      "model": "Sol",
+      "effort": "high",
+      "after": [
+        "EXTRACT"
+      ],
+      "files": [
+        "pyproject.toml",
+        "mcp_server/discovery.py",
+        "mcp_server/findings.py",
+        "mcp_server/discovery_ranking.py",
+        "mcp_server/finding_evidence.py",
+        "webapp.py",
+        "upload_jobs.py",
+        "tests/check_candidate.py",
+        "tests/check_mutations.py",
+        "tests/data/interface/mutations.tsv",
+        "tests/README.md"
+      ],
+      "brief": "#types-expand-enforceable-checks",
+      "accept": "Expand the configured checks for the remaining boundaries. Detect both deliberate errors and preserve fault and mutation coverage."
+    },
+    {
+      "id": "GUIDE",
+      "title": "Make the repository approachable",
+      "owner": "Delivery",
+      "model": "Sol",
+      "effort": "medium",
+      "after": [
+        "EXTRACT"
+      ],
+      "files": [
+        "README.md",
+        "docs/architecture.md",
+        "DEPLOY.md",
+        "specs/mcp.spec.md",
+        "specs/userbackend.spec.md",
+        "specs/userinterface.spec.md",
+        "specs/implemented/insight-discover.spec.md"
+      ],
+      "brief": "#guide-make-the-repository-approachable",
+      "accept": "Supply a synthetic quickstart and architecture diagram, trace decisions and document data flows, supported inputs, errors and limits."
+    },
+    {
+      "id": "G3",
+      "title": "Verify the contributor experience",
+      "owner": "Lead",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "TYPES",
+        "GUIDE"
+      ],
+      "files": [
+        "tests/inventory.txt"
+      ],
+      "brief": "#g3-verify-the-contributor-experience",
+      "accept": "Verify the README in a clean checkout. Check links and shared gates and compare each public contract to G2."
+    },
+    {
+      "id": "EVIDENCE",
+      "title": "Broaden independent comparisons",
+      "owner": "Evidence",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "G3"
+      ],
+      "files": [
+        "tests/data/evidence",
+        "tests/test_independent_evidence.py",
+        "tests/test_ancestry_parity.py",
+        "evals/ancestry_parity.py"
+      ],
+      "brief": "#evidence-broaden-independent-comparisons",
+      "accept": "Record provenance and independent expected outcomes for another chromosome, ambiguous placements and boundary examples. Document the applicability and inputs of full ancestry checks."
+    },
+    {
+      "id": "IMAGE",
+      "title": "Reuse the exact image under test",
+      "owner": "Delivery",
+      "model": "Sol",
+      "effort": "high",
+      "after": [
+        "G3"
+      ],
+      "files": [
+        "tests/check_image.py",
+        "tests/test_check_image.py"
+      ],
+      "brief": "#image-reuse-the-exact-image-under-test",
+      "accept": "Keep the existing CI build path. Verify an existing image by immutable ID and commit without rebuilding or deleting it. Reject mismatches and run the original checks on isolated volumes."
+    },
+    {
+      "id": "BENCH",
+      "title": "Prepare a comparable performance baseline",
+      "owner": "Performance",
+      "model": "Sol",
+      "effort": "high",
+      "after": [
+        "G3"
+      ],
+      "files": [
+        "tests/check_scale.py",
+        "tests/README.md"
+      ],
+      "brief": "#bench-prepare-a-comparable-performance-baseline",
+      "accept": "Retain the historical benchmark default and rehearse a second baseline at 12ce32d against identical small fixtures with all correctness checks active."
+    },
+    {
+      "id": "FREEZE",
+      "title": "Identify the release candidate",
+      "owner": "Lead",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "EVIDENCE",
+        "IMAGE",
+        "BENCH"
+      ],
+      "files": [
+        "tests/inventory.txt"
+      ],
+      "brief": "#freeze-identify-the-release-candidate",
+      "accept": "Record the integrated SHA, effective settings, version and fixture hashes. Build the tracked archive once, retain that exact image for VERIFY and DRILL and distinguish local image ID from registry digest."
+    },
+    {
+      "id": "VERIFY",
+      "title": "Repeat the release checks",
+      "owner": "Reviewer",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "FREEZE"
+      ],
+      "files": [],
+      "brief": "#verify-repeat-the-release-checks",
+      "accept": "Run shared checks at the frozen SHA with the retained image. Compare independent outcomes, run the full ancestry study when applicable and account for every interface change since BASE.",
+      "batch": "candidate"
+    },
+    {
+      "id": "DRILL",
+      "title": "Rehearse migration and rollback",
+      "owner": "Recovery",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "FREEZE"
+      ],
+      "files": [],
+      "brief": "#drill-rehearse-migration-and-rollback",
+      "accept": "On isolated volumes verify forward migration with the retained image, interruption recovery and deliberate rollback of matching code and data. Report recovery time and disk use.",
+      "batch": "candidate"
+    },
+    {
+      "id": "SCALE",
+      "title": "Measure production-sized workloads",
+      "owner": "Measurement",
+      "model": "Sol",
+      "effort": "high",
+      "after": [
+        "FREEZE"
+      ],
+      "files": [],
+      "brief": "#scale-measure-production-sized-workloads",
+      "accept": "Use isolated resources, both baselines, five full pairs per baseline, 66 lookups per trial and the cold and warm ancestry limits. Preserve metrics and investigate every warning.",
+      "batch": "candidate"
+    },
+    {
+      "id": "G4",
+      "title": "Issue the release recommendation",
+      "owner": "Lead",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "VERIFY",
+        "DRILL",
+        "SCALE"
+      ],
+      "files": [],
+      "brief": "#g4-issue-the-release-recommendation",
+      "accept": "Trace all findings to evidence for the frozen candidate. Report release or hold, benchmark dispositions, unresolved limitations, rollback target and any revalidation needed on merge or rebuild. Do not deploy."
+    }
+  ]
+}

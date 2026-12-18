@@ -1,5 +1,9 @@
 # Engineering roadmap
 
+**Next phase** — See the [release readiness roadmap](release-readiness.plan.md)
+for the four milestones following the review of `12ce32d`. The plan below
+preserves the original scope and baseline.
+
 **Status** — proposed work on `codex/genoscope-review-fixes`, reviewed
 against [3ea682c](https://github.com/ZabelTech/genex/commit/3ea682c2bd320eaec36d55407b8de90c100b18fe).
 The [earlier assessment](codebase-assessment.md) rated architecture and
