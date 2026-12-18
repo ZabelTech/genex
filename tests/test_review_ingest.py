@@ -11,7 +11,7 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -32,6 +32,21 @@ chr1\t100\trs10\tA\tG\t100\tPASS\t.\tGT:DP\t1/1:30
 chr1\t200\t.\tA\tT\t5\tLowQual\t.\tGT:DP\t0/1:30
 chr1\t300\trs30\tA\tT\t50\tPASS\t.\tGT:DP\t0/1:30
 """
+
+
+@contextmanager
+def synthetic_annotation(directory):
+    """Run real SQLite import and publication with synthetic bash and bcftools output."""
+    header = [line for line in VCF.splitlines() if line.startswith("#")]
+    (directory / "input.rsid.vcf.gz").touch()
+    commands = [
+        SimpleNamespace(stdout=io.StringIO("=== Stage 1\n=== Stage 2\n"), wait=lambda: 0),
+        SimpleNamespace(stdout=io.StringIO("chr1\t100\trs10\tA\tG\t100\tPASS\t.\t1/1\t30\n"),
+                        wait=lambda: 0)]
+    with patch.object(webapp, "_header_lines", return_value=header), \
+            patch.object(webapp, "dbsnp_ready", return_value=True), \
+            patch.object(webapp.subprocess, "Popen", side_effect=commands):
+        yield
 
 
 class IngestReview(unittest.TestCase):
@@ -469,11 +484,6 @@ class IngestReview(unittest.TestCase):
         directory.mkdir(parents=True)
         if bed:
             (directory / "callable.bed").touch()
-        (directory / "input.rsid.vcf.gz").touch()
-        commands = [
-            SimpleNamespace(stdout=io.StringIO(""), wait=lambda: 0),
-            SimpleNamespace(stdout=io.StringIO("chr1\t100\trs10\tA\tG\t100\tPASS\t.\t1/1\t30\n"),
-                            wait=lambda: 0)]
         observed = []
 
         def step(job_id, phase, log_path, job_dir, log, script, *args):
@@ -482,9 +492,7 @@ class IngestReview(unittest.TestCase):
                 return outcome
             return "skipped"
 
-        with patch.object(webapp, "_header_lines", return_value=self.header), \
-                patch.object(webapp, "dbsnp_ready", return_value=True), \
-                patch.object(webapp.subprocess, "Popen", side_effect=commands), \
+        with synthetic_annotation(directory), \
                 patch.object(webapp, "_safe_step", side_effect=step), \
                 patch.object(webapp, "_run_literature", return_value=""):
             webapp._run_job_body(job, self.raw)

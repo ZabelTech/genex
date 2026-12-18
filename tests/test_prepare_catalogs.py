@@ -229,17 +229,40 @@ class ExitCodeTests(unittest.TestCase):
 
 class PipelineWiringTests(unittest.TestCase):
     def test_the_phase_runs_before_the_steps_that_depend_on_it(self):
-        """`catalogs` prepares what allele_freq and the genoset findings need, so its
-        phase has to come first in WORK_PHASES (the UI stepper reads this order) and its
-        _safe_step call has to come first in the source."""
+        from pathlib import Path
+
         import webapp
-        names = [p[0] for p in webapp.WORK_PHASES]
-        self.assertIn("catalogs", names)
-        self.assertLess(names.index("catalogs"), names.index("allele_freq")
-                        if "allele_freq" in names else len(names))
-        with open(webapp.__file__, encoding="utf-8") as fh:
-            src = fh.read()
-        self.assertLess(src.index('"catalogs", log_path'),
-                        src.index('"allele_freq", log_path'))
-        self.assertLess(src.index('"catalogs", log_path'),
-                        src.index('"genome_summary", log_path'))
+        from tests.test_review_ingest import VCF, synthetic_annotation
+
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory())) / "job"
+        directory.mkdir()
+        source = directory / "input.vcf"
+        source.write_text(VCF)
+        calls = []
+        publish = webapp._publish_result
+
+        def step(job, phase, log_path, job_dir, script, *args):
+            calls.append((phase, script))
+            return 0
+
+        def record_publication(path):
+            calls.append(("publish", path))
+            publish(path)
+
+        with mock.patch.object(webapp, "UPLOADS", directory.parent), \
+                mock.patch.object(webapp, "_jobs", {}), synthetic_annotation(directory), \
+                mock.patch.object(webapp, "_run_step", side_effect=step), \
+                mock.patch.object(webapp, "_publish_result", side_effect=record_publication):
+            webapp._run_job_body("job", source)
+            self.assertEqual(webapp._get("job")["state"], "done")
+        self.assertEqual(calls, [
+            ("callable", "estimate_callable_regions.py"),
+            ("catalogs", "prepare_catalogs.py"),
+            ("prs_precompute", "build_prs_precomputed.py"),
+            ("allele_freq", "build_allele_freq.py"),
+            ("genome_summary", "build_genome_summary.py"),
+            ("pmids", "rsid_to_pmid.py"),
+            ("metadata", "pmid_metadata.py"),
+            ("fulltext", "pmc_fulltext.py"),
+            ("publish", directory),
+        ])
