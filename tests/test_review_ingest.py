@@ -138,6 +138,8 @@ class IngestReview(unittest.TestCase):
             webapp.parse_to_sqlite(self.raw, self.db, {})
 
     def test_r17_zero_or_multiple_samples_never_start_annotation(self):
+        old = self._upload("previous")
+        publish = self.enterContext(patch.object(webapp, "_publish_result"))
         for count in (0, 2):
             job = f"samples-{count}"
             webapp._job_dir(job).mkdir(parents=True)
@@ -154,6 +156,8 @@ class IngestReview(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "one VCF sample"):
                     webapp.parse_to_sqlite(self.raw, self.db, {})
                 start.assert_not_called()
+                publish.assert_not_called()
+                self.assertEqual(config.genome_db_path(), str(old))
 
     def _upload(self, job, *, total=1, stamp="1"):
         directory = webapp._job_dir(job)
@@ -384,6 +388,8 @@ class IngestReview(unittest.TestCase):
         self.assertEqual(webapp._get(result["job_id"])["state"], "queued")
 
     def test_cancelled_upload_releases_job_and_files(self):
+        publish = self.enterContext(patch.object(webapp, "_publish_result"))
+        submit = self.enterContext(patch.object(webapp._executor, "submit"))
         async def cancel(file, directory, *_):
             (directory / "partial").touch()
             raise asyncio.CancelledError
@@ -392,6 +398,8 @@ class IngestReview(unittest.TestCase):
             asyncio.run(webapp.upload(SimpleNamespace(filename="a.vcf"), None, None, None, None))
         self.assertFalse(webapp._jobs)
         self.assertEqual(list(webapp.UPLOADS.iterdir()), [])
+        submit.assert_not_called()
+        publish.assert_not_called()
 
     def test_worker_releases_busy_state_even_when_the_log_is_unwritable(self):
         webapp._job_dir("failed").mkdir(parents=True)
@@ -454,13 +462,28 @@ class IngestReview(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(os, "killpg"), "requires POSIX process groups")
     def test_timeout_stops_descendants_holding_the_output_pipe(self):
+        old = self._upload("previous")
         webapp._job_dir("slow").mkdir(parents=True)
         script = self.root / "slow.sh"
         script.write_text("(sleep 1 && touch survived) &\nwait\n")
+        processes = []
+        spawn = subprocess.Popen
+
+        def capture(*args, **kwargs):
+            processes.append(spawn(*args, **kwargs))
+            return processes[-1]
+
         with patch.object(webapp, "_header_lines", return_value=self.header), \
                 patch.object(webapp, "dbsnp_ready", return_value=True), \
+                patch.object(webapp.subprocess, "Popen", side_effect=capture), \
+                patch.object(webapp, "_publish_result") as publish, \
                 patch.object(webapp, "ANNOTATE", script), patch.object(webapp, "PIPELINE_TIMEOUT", 0.1):
             webapp._run_job_body("slow", self.raw)
+        publish.assert_not_called()
+        self.assertEqual(config.genome_db_path(), str(old))
+        proc, = processes
+        self.assertTrue(proc.stdout.closed)
+        self.assertLess(proc.returncode, 0)
         self.assertEqual(webapp._get("slow")["state"], "error")
         self.assertIn("timeout", webapp._get("slow")["message"])
         self.assertFalse((webapp._job_dir("slow") / "survived").exists())
@@ -486,16 +509,21 @@ class IngestReview(unittest.TestCase):
             (directory / "callable.bed").touch()
         observed = []
 
-        def step(job_id, phase, log_path, job_dir, log, script, *args):
+        def step(job_id, phase, log_path, job_dir, script, *args):
             if phase == "callable":
                 observed.append((config.genome_db_path(), args))
-                return outcome
-            return "skipped"
+                return {"done": 0, "skipped": 2, "failed": 1}[outcome]
+            return 2
 
         with synthetic_annotation(directory), \
-                patch.object(webapp, "_safe_step", side_effect=step), \
-                patch.object(webapp, "_run_literature", return_value=""):
+                patch.object(webapp, "_run_step", side_effect=step), \
+                patch.object(webapp, "_publish_result", wraps=webapp._publish_result) as publish:
             webapp._run_job_body(job, self.raw)
+        if outcome == "failed" or (bed and outcome == "skipped"):
+            publish.assert_not_called()
+        else:
+            publish.assert_called_once_with(directory)
+        self.assertEqual(webapp._get(job)["phase_outcomes"]["callable"][0], outcome)
         self.assertEqual(len(observed), 1)
         if bed:
             args = observed[0][1]
@@ -550,6 +578,98 @@ class IngestReview(unittest.TestCase):
             self.assertEqual(json.loads(webapp.status(job).body)["state"], "error")
             self.assertFalse(webapp._is_done(job))
             self.assertEqual(config.genome_db_path(), str(old))
+
+    def test_no_depth_or_filtered_calls_skips_without_inventing_coverage(self):
+        directory = webapp._job_dir("no-depth")
+        directory.mkdir(parents=True)
+        source = directory / "input.vcf"
+        source.write_text(VCF.replace(":30", ":.").replace("\tLowQual\t", "\tPASS\t"))
+
+        def run(command, **kwargs):
+            if Path(command[1]).name == "estimate_callable_regions.py":
+                rc = estimate_callable_regions.main(
+                    [str(directory / command[2]), command[3], str(directory / command[4])])
+                return SimpleNamespace(returncode=rc)
+            return SimpleNamespace(returncode=2)
+
+        with synthetic_annotation(directory), patch.object(subprocess, "run", side_effect=run), \
+                patch.object(estimate_callable_regions, "main", wraps=estimate_callable_regions.main) as estimate:
+            webapp._run_job_body("no-depth", source)
+        estimate.assert_called_once_with([str(source), "--genome", str(directory / "result.sqlite")])
+        job = webapp._get("no-depth")
+        self.assertEqual(job["state"], "done")
+        self.assertEqual(job["phase_outcomes"]["callable"][0], "skipped")
+        self.assertFalse((directory / "callable.estimated.bed").exists())
+        self.assertFalse(asyncio.run(tools.genome_summary()).coverage.available)
+
+    def test_publication_error_leaves_pending_result_unavailable_after_restart(self):
+        old = self._upload("previous")
+        directory = webapp._job_dir("interrupted")
+        directory.mkdir()
+        source = directory / "input.vcf"
+        source.write_text(VCF)
+        with synthetic_annotation(directory), patch.object(webapp, "_run_step", return_value=2), \
+                patch.object(webapp, "_publish_result", side_effect=sqlite3.OperationalError("disk full")) as publish:
+            webapp._run_job_body("interrupted", source)
+        publish.assert_called_once_with(directory)
+        self.assertEqual(webapp._get("interrupted")["message"], "disk full")
+        self.assertEqual(webapp._publication(directory), "pending")
+        for restart in (False, True):
+            if restart:
+                webapp._jobs.clear()
+            status = json.loads(webapp.status("interrupted").body)
+            self.assertEqual((status["state"], status["downloads"]), ("error", []))
+            self.assertEqual(webapp.current(), {"job_id": "interrupted"})
+            self.assertEqual(config.genome_db_path(), str(old))
+            with self.assertRaises(webapp.HTTPException) as unavailable:
+                webapp.download("interrupted", "sqlite")
+            self.assertEqual(unavailable.exception.status_code, 404)
+
+    def test_optional_failures_record_all_outcomes_and_still_publish(self):
+        scripts = {
+            "catalogs": "prepare_catalogs.py",
+            "prs_precompute": "build_prs_precomputed.py",
+            "allele_freq": "build_allele_freq.py",
+            "genome_summary": "build_genome_summary.py",
+            "pmids": "rsid_to_pmid.py",
+            "metadata": "pmid_metadata.py",
+            "fulltext": "pmc_fulltext.py",
+        }
+        for failed, script in scripts.items():
+            directory = webapp._job_dir(failed)
+            directory.mkdir(parents=True)
+            live = []
+
+            def run(command, **kwargs):
+                if Path(command[1]).name != script:
+                    return SimpleNamespace(returncode=0)
+                live.append(json.loads(webapp.status(failed).body))
+                if failed == "prs_precompute":
+                    raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+                return SimpleNamespace(returncode=1)
+
+            with self.subTest(failed=failed), synthetic_annotation(directory), \
+                    patch.object(subprocess, "run", side_effect=run):
+                webapp._run_job_body(failed, self.raw)
+                during, = live
+                self.assertEqual((during["state"], during["phase"], during["downloads"]),
+                                 ("running", failed, []))
+                expected = dict.fromkeys(["normalize", "annotate", "build_db", "callable", *scripts], "done")
+                expected[failed] = "failed"
+                if failed == "pmids":
+                    expected.update(metadata="skipped", fulltext="skipped")
+                outcomes = webapp._get(failed)["phase_outcomes"]
+                self.assertEqual({key: value for key, (value, _) in outcomes.items()}, expected)
+                status = json.loads(webapp.status(failed).body)
+                self.assertEqual((status["state"], status["phase"]), ("done", "done"))
+                self.assertIn("sqlite", status["downloads"])
+                self.assertEqual(config.genome_db_path(), str(directory / "result.sqlite"))
+                visible = [(k, v) for k, v in expected.items() if k not in ("allele_freq", "genome_summary")]
+                self.assertEqual([(r["key"], r["status"]) for r in status["phases"]], visible)
+                self.assertEqual([r["key"] for r in during["phases"]], [k for k, _ in visible])
+                summary = asyncio.run(tools.genome_summary())
+                self.assertEqual(summary.variants.total, 1)
+                self.assertIsNone(summary.frequency)
 
     def test_r14_zero_annotated_ids_still_harvests_by_position(self):
         genome = self._upload("unannotated")  # chr 1, pos 100, G>T, NULL rsid
