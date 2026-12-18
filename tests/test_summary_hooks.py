@@ -705,9 +705,33 @@ class StoredStatsTests(unittest.TestCase):
         self.assertEqual(build_genome_summary.main(["--genome", self.genome]), 0)
         st = json.loads(self.stored()[0][0])
         self.assertEqual(st["stats_version"], STATS_VERSION)
-        stored = self.get()
+        with mock.patch("mcp_server.genome_summary.variant_stats",
+                        side_effect=AssertionError("valid cache triggered a live scan")):
+            stored = self.get()
         self.assertNotIn(self.LIVE, stored.notes)
         self.assertEqual(self.core(stored), self.core(live))
+
+    def test_one_row_with_empty_cached_contigs_reports_the_live_count(self):
+        self.paths["genome"] = os.path.join(self.tmp, "one-row.db")
+        damaged = {"stats_version": STATS_VERSION, "row_count": 1, "chroms": []}
+        make_genome(self.paths["genome"], [("chr1", 1, "rs1", "A", "G", "0/1", 10, 20)],
+                    {"genome_summary_stats": json.dumps(damaged)})
+        out = self.get()
+        self.assertEqual(out.variants.total, 1)
+        self.assertIn(self.LIVE, out.notes)
+
+    def test_impossible_subgroup_counts_use_the_live_result(self):
+        live = self.get()
+        self.assertEqual(build_genome_summary.main(["--genome", self.genome]), 0)
+        damaged = json.loads(self.stored()[0][0])
+        contig = damaged["chroms"][0]
+        contig["ti"] = contig["snv"] + 1
+        with closing(sqlite3.connect(self.genome)) as c, c:
+            c.execute("UPDATE meta SET value=? WHERE key='genome_summary_stats'",
+                      (json.dumps(damaged),))
+        out = self.get()
+        self.assertEqual(self.core(out), self.core(live))
+        self.assertIn(self.LIVE, out.notes)
 
     def test_summary_replaces_the_cache_without_creating_a_missing_meta_table(self):
         for _ in range(2):
