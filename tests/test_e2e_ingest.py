@@ -278,7 +278,7 @@ class E2EIngestTests(unittest.TestCase):
         cls.genome = cls.job / "result.sqlite"
         cls.total, cls.with_rsid = webapp.parse_to_sqlite(
             annotated, cls.genome, meta={
-                "source": "e2e-test", "subject_name": "Ada Lovelace",
+                "source": "e2e-test", "build": "GRCh37", "subject_name": "Ada Lovelace",
                 "subject_sex": "female", "subject_age": "36"})
 
         # static reference data (snpedia.db) + the local rsid->PMID index

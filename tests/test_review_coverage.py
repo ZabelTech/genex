@@ -176,6 +176,7 @@ class CoverageReview(unittest.TestCase):
         self.load("1\t0\t20\t30\n")
         with closing(sqlite3.connect(self.db)) as db:
             db.executescript(DDL + """
+                INSERT INTO meta VALUES ('build', 'GRCh37');
                 INSERT INTO meta VALUES ('total_variants', '1');
                 INSERT INTO variants(chrom,pos,rsid,ref,alt,gt,gq,dp,qual,filter)
                 VALUES ('chr1',10,'rs10','A','T','0/1',40,30,99,'PASS');

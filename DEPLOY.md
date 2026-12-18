@@ -424,6 +424,12 @@ new result has been verified. There is no in-place upgrade of an old upload.
 - The server expects the complete `variants` and `meta` tables produced by
   `webapp.py`. A VCF may lack DP or GQ. The parser stores those values as NULL.
   An explicit `GENOME_DB` selects a database directly and uses the same schema.
+- Direct `GENOME_DB` reads require `meta.build` to identify GRCh37. The aliases
+  `hg19`, `b37`, and `37` are accepted. Missing, unknown, and incompatible values
+  return a structured error. Reprocess the original VCF with the current uploader
+  against the supported GRCh37 reference. Obtain a GRCh37 VCF first if the source
+  uses a different assembly. Verify the new result, then point `GENOME_DB` at its
+  `result.sqlite` and reconnect MCP clients.
 - Coverage is optional. A supplied or estimated track must include its source
   and revision in `callable_regions_meta`. A nearby BED filename cannot establish
   how the track was made.

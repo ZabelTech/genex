@@ -35,6 +35,7 @@ class LocusTests(unittest.TestCase):
         self.ref = self.enterContext(closing(sqlite3.connect(paths["SNPEDIA_DB"])))
         self.genome.executescript("""
             CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
+            INSERT INTO meta VALUES ('build', 'GRCh37');
             CREATE TABLE variants(id INTEGER PRIMARY KEY, chrom TEXT, pos INTEGER,
                 rsid TEXT, ref TEXT, alt TEXT, gt TEXT, qual REAL DEFAULT 60,
                 filter TEXT DEFAULT 'PASS', dp INTEGER DEFAULT 40, gq INTEGER DEFAULT 99,

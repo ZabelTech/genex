@@ -41,6 +41,7 @@ class ServiceTests(unittest.TestCase):
         genome = root / "synthetic.sqlite"
         with closing(sqlite3.connect(genome)) as db, db:
             db.executescript(webapp.DDL)
+            db.execute("INSERT INTO meta VALUES ('build', 'GRCh37')")
             db.execute("INSERT INTO variants (chrom,pos,rsid,ref,alt,gt,dp,gq) "
                        "VALUES ('chr3',5,'rs53576','A','G','0/1',30,99)")
         cls.enterClassContext(patch.dict(os.environ, {

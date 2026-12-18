@@ -75,7 +75,7 @@ def genome_scope(selection: publication.Selection | None = None, *,
 
 
 def genome_db_path() -> str | None:
-    """Explicit builder input or verified active upload. Never rank jobs."""
+    """Return the path for builders. Serving a direct database also checks its build."""
     return current_selection().path
 
 

@@ -56,7 +56,7 @@ def _precompute(genome, prs):
 def _build_genome(path):
     c = sqlite3.connect(path)
     c.executescript(DDL)
-    c.execute("INSERT INTO meta VALUES ('total_variants', '4')")
+    c.execute("INSERT INTO meta VALUES ('build', 'GRCh37'), ('total_variants', '4')")
     c.executemany("INSERT INTO variants(chrom,pos,rsid,ref,alt,filter,gt) "
                   "VALUES (?,?,?,?,?,?,?)", [
         ("1", 100, "rs1", "A", "G", "PASS", "1/1"),   # G/G

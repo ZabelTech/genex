@@ -143,7 +143,7 @@ def worker(mode, running, output):
         paths = build_topics_world(tmp, topics)
         with closing(sqlite3.connect(paths["genome"])) as db:
             db.executemany("INSERT OR REPLACE INTO meta VALUES (?,?)",
-                           [("subject_name", "Fixture"), ("subject_age", "41")])
+                           [("build", "GRCh37"), ("subject_name", "Fixture"), ("subject_age", "41")])
             db.commit()
         transport = http if mode == "http" else stdio
         with use(paths):

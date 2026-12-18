@@ -91,6 +91,7 @@ class PrsRegressionTests(unittest.TestCase):
     def score_genome(self):
         with closing(sqlite3.connect(self.genome)) as db:
             db.executescript(DDL + """
+                INSERT INTO meta VALUES ('build', 'GRCh37');
                 INSERT INTO meta VALUES ('total_variants', '1');
                 INSERT INTO variants(chrom,pos,ref,alt,gt) VALUES ('1', 100, 'A', 'G', '1/1');
             """)
@@ -590,7 +591,7 @@ class PrsRegressionTests(unittest.TestCase):
             db.execute("INSERT INTO prs_scores SELECT score_id,score_id,NULL,'beta',"
                        "count(*),'GRCh37',NULL FROM prs_models GROUP BY score_id")
         with closing(sqlite3.connect(self.genome)) as db:
-            db.executescript(DDL + "INSERT INTO meta VALUES ('total_variants', '0');")
+            db.executescript(DDL + "INSERT INTO meta VALUES ('build', 'GRCh37'), ('total_variants', '0');")
         samples = self.root / "samples.panel"
         samples.write_text("sample\tsuper_pop\nS1\tEUR\nS2\tEUR\n")
         plain = self.root / "panel.vcf"

@@ -94,7 +94,7 @@ def make_genome(path, rows, meta=None):
         CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);""")
     c.executemany("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt,dp,gq) "
                   "VALUES (?,?,?,?,?,60,'PASS',?,?,?)", rows)
-    values = {"total_variants": str(len(rows)), **(meta or {})}
+    values = {"build": "GRCh37", "total_variants": str(len(rows)), **(meta or {})}
     c.executemany("INSERT INTO meta VALUES (?,?)", values.items())
     c.commit()
     c.close()

@@ -212,6 +212,57 @@ def exercise(mode, root, *, restarted=False):
             check.assertEqual(gone.exception.response.status_code, 404)
 
 
+def exercise_direct_build(mode, root):
+    import build_genome_summary
+    import build_prs_precomputed
+    from tests.test_prs import _build_genome, _build_prs
+
+    check = unittest.TestCase()
+    genome = root / "direct.sqlite"
+    prs = root / "prs.db"
+    _build_genome(genome)
+    _build_prs(prs)
+
+    def set_build(value):
+        with closing(sqlite3.connect(genome)) as db, db:
+            db.execute("DELETE FROM meta WHERE key='build'")
+            if value is not None:
+                db.execute("INSERT INTO meta VALUES ('build', ?)", (value,))
+
+    set_build(None)
+    with patch.dict(os.environ, GENOME_DB=str(genome), PRS_DB=str(prs)):
+        # Offline callers can build either cache on a database still being staged.
+        check.assertEqual(build_genome_summary.main([]), 0)
+        check.assertEqual(build_prs_precomputed.main(["--genome", str(genome), "--prs", str(prs)]), 0)
+        set_build("GRCh37")
+        with transport(mode, root) as connect, connect() as send:
+            client = Connection(send)
+            client.initialize()
+            for value in ("GRCh37", " hg19 ", "b37", "37"):
+                set_build(value)
+                result = client.tool("query_variant", chrom="chr1", pos=100)
+                check.assertEqual(result["variants"][0]["rsid"], "rs1")
+            check.assertEqual(client.resource("region/1/100/100")["variants"][0]["rsid"], "rs1")
+            check.assertEqual(client.tool("genome_summary")["variants"]["total"], 4)
+            cached = client.tool("polygenic_scores", score_id="PGS_BETA")
+            check.assertEqual(cached["factors"][0]["score_id"], "PGS_BETA")
+            # The same initialized session and inode must recheck the metadata.
+            for value in (None, "", "unknown", "GRCh38"):
+                set_build(value)
+                results = [client.tool("query_variant", chrom="1", pos=100),
+                           client.resource("variants/rs1"), client.resource("region/1/100/100"),
+                           client.tool("genome_summary"),
+                           client.tool("polygenic_scores", score_id="PGS_BETA")]
+                for result in results:
+                    check.assertEqual((result.get("error_type"), result.get("entity")),
+                                      ("error", "genome"), (value, result))
+                    check.assertIn("meta.build", result["message"])
+                    check.assertIn("original VCF", result["suggestion"])
+                    check.assertIn("GRCh37", result["suggestion"])
+            set_build("GRCh37")
+            check.assertEqual(client.tool("query_variant", rsid="rs1")["total_matches"], 1)
+
+
 class SessionTransportTests(unittest.TestCase):
     def isolated(self, mode):
         # The SDK's HTTP session manager runs once per process. Isolate that
@@ -223,7 +274,7 @@ class SessionTransportTests(unittest.TestCase):
                        PYTHONPATH=os.pathsep.join([str(root / "tests/isolated"), str(root)]))
             if "COVERAGE_PROCESS_START" in os.environ:
                 env["COVERAGE_PROCESS_START"] = os.environ["COVERAGE_PROCESS_START"]
-            for step in ("start", "restart", "pages"):
+            for step in ("start", "restart", "pages", "direct"):
                 result = subprocess.run(
                     [sys.executable, "-m", "tests.test_publication_sessions", mode, step],
                     env=env, cwd=root, text=True, capture_output=True, timeout=180)
@@ -440,5 +491,7 @@ if __name__ == "__main__":
         from tests.test_pagination import exercise_pages
 
         exercise_pages(sys.argv[1], Path(os.environ["TMPDIR"]) / "pages")
+    elif sys.argv[2] == "direct":
+        exercise_direct_build(sys.argv[1], Path(os.environ["TMPDIR"]))
     else:
         exercise(sys.argv[1], Path(os.environ["TMPDIR"]), restarted=sys.argv[2] == "restart")

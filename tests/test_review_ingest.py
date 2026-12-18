@@ -78,7 +78,7 @@ class IngestReview(unittest.TestCase):
         filtered = self.root / "pass.vcf"
         subprocess.run(["bcftools", "view", "-f", "PASS", "-o", str(filtered),
                         str(self.raw)], check=True)
-        self.assertEqual(webapp.parse_to_sqlite(filtered, self.db, {}), (2, 2))
+        self.assertEqual(webapp.parse_to_sqlite(filtered, self.db, {"build": "GRCh37"}), (2, 2))
         os.environ["GENOME_DB"] = str(self.db)
 
     def test_r08_mixed_contig_styles_cannot_reverse_a_call(self):
@@ -114,7 +114,8 @@ class IngestReview(unittest.TestCase):
         split = self.root / "split.vcf"
         subprocess.run(["bcftools", "norm", "-m", "-any", "-o", str(split), str(self.raw)],
                        check=True, capture_output=True)
-        self.assertEqual(webapp.parse_to_sqlite(split, Path(paths["genome"]), {}), (3, 0))
+        self.assertEqual(webapp.parse_to_sqlite(split, Path(paths["genome"]),
+                                               {"build": "GRCh37"}), (3, 0))
         os.environ["GENOME_DB"] = paths["genome"]
         gene = pgx._pharmacogenomics("UGT1A1").genes[0]
         result = next(s for s in gene.sites if s.rsid == "rs3064744")

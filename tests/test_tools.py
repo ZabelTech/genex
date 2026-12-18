@@ -54,6 +54,7 @@ def _build_genome(path):
     c = sqlite3.connect(path)
     c.executescript("""
         CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+        INSERT INTO meta VALUES ('build', 'GRCh37');
         CREATE TABLE variants (id INTEGER PRIMARY KEY, chrom TEXT, pos INTEGER,
             rsid TEXT, ref TEXT, alt TEXT, qual REAL, filter TEXT, gt TEXT,
             dp INTEGER, gq INTEGER, info TEXT);

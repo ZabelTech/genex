@@ -57,6 +57,27 @@ def require_genome_schema(conn: sqlite3.Connection) -> None:
         coverage_source(conn)
 
 
+def _require_direct_build(db: sqlite3.Connection) -> None:
+    # coordinates imports config, which uses this module for genome selection.
+    from .coordinates import normalize_build
+
+    suggestion = ("Reprocess the original VCF with the current uploader. Obtain a GRCh37 "
+                  "VCF first if the source uses another assembly. Point $GENOME_DB at the "
+                  "resulting result.sqlite.")
+    rows = db.execute("SELECT value FROM meta WHERE key='build' LIMIT 2").fetchall()
+    if len(rows) != 1 or rows[0][0] is None or not str(rows[0][0]).strip():
+        raise GenoscopeError("Direct genome database must have one nonempty meta.build value",
+                             entity="genome", suggestion=suggestion)
+    try:
+        build = normalize_build(rows[0][0])
+    except GenoscopeError:
+        raise GenoscopeError("Direct genome database has an unknown meta.build value",
+                             entity="genome", suggestion=suggestion) from None
+    if build != "GRCh37":
+        raise GenoscopeError(f"Direct genome database has meta.build {build}. GRCh37 is required.",
+                             entity="genome", suggestion=suggestion)
+
+
 def _identity(db: sqlite3.Connection) -> tuple[str | None, str | None, str | None]:
     rows = db.execute("SELECT key,value FROM meta WHERE key IN "
                       "('published_ns', 'publication_id', 'publication_job')").fetchall()
@@ -153,6 +174,8 @@ class Selection:
             try:
                 db.row_factory = sqlite3.Row
                 require_genome_schema(db)
+                if self.state == "direct":
+                    _require_direct_build(db)
                 if self.job_id:
                     stamp, publication_id, job = _identity(db)
                     _check(_complete(stamp) and publication_id == self.publication_id and job == self.job_id)

@@ -54,6 +54,7 @@ class GenotypeCalls(unittest.TestCase):
         with closing(sqlite3.connect(root / "genome")) as gn:
             gn.executescript("""
                 CREATE TABLE meta(key,value);
+                INSERT INTO meta VALUES ('build', 'GRCh37');
                 CREATE TABLE variants(id,chrom,pos,rsid,ref,alt,gt,dp,gq,filter,qual,info);
                 INSERT INTO variants(chrom,pos,rsid,ref,alt,gt) VALUES
                     ('chr1',1,'rs9','t','a','0|1'),

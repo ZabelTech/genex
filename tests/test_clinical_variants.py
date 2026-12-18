@@ -123,8 +123,7 @@ def make_genome(path, rows, meta=None):
                   " VALUES (?,?,?,?,?,60,?,?,?,?,'.')",
                   (chrom, pos, rsid, ref, alt, filt, gt, dp, gq))
     c.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
-    if meta:
-        c.executemany("INSERT INTO meta VALUES (?,?)", list(meta.items()))
+    c.executemany("INSERT INTO meta VALUES (?,?)", {"build": "GRCh37", **(meta or {})}.items())
     c.commit()
     c.close()
 

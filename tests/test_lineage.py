@@ -78,6 +78,7 @@ def _write_genome(path, rows, *, total_variants=None, autosomes=False, callable=
         c.execute("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt,dp,gq) "
                   "VALUES (?,?,NULL,?,?,60,?,?,?,?)", (chrom, pos, ref, alt, filt, gt, dp, gq))
     c.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+    c.execute("INSERT INTO meta VALUES ('build', 'GRCh37')")
     count = len(allrows) if total_variants is None else total_variants
     c.execute("INSERT INTO meta VALUES ('total_variants', ?)", (str(count),))
     if callable is not None:

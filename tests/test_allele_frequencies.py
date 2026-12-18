@@ -91,7 +91,7 @@ def make_genome(path, rows, with_meta=True):
                       (r[0], r[1], r[4] if len(r) > 4 else None, r[2], r[3]))
         if with_meta:
             c.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
-            c.execute("INSERT INTO meta VALUES ('total_variants',?)", (str(len(rows)),))
+            c.execute("INSERT INTO meta VALUES ('build','GRCh37'), ('total_variants',?)", (str(len(rows)),))
         c.commit()
 
 

@@ -53,6 +53,25 @@ class ActivePublicationTests(unittest.TestCase):
         webapp._publish_result(job)
         return job / "result.sqlite"
 
+    def test_direct_build_is_checked_on_the_connection_returned_to_the_reader(self):
+        path = self.stage("direct") / "result.sqlite"
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("INSERT INTO meta VALUES ('build', 'GRCh37')")
+        selection = webapp.publication.direct(str(path))
+        with closing(selection.connect()) as db:
+            self.assertEqual(db.execute("SELECT value FROM meta WHERE key='build'").fetchone()[0],
+                             "GRCh37")
+        wrong = self.stage("wrong") / "result.sqlite"
+        with closing(sqlite3.connect(wrong)) as db, db:
+            db.execute("INSERT INTO meta VALUES ('build', 'GRCh38')")
+        with closing(sqlite3.connect(wrong)) as db, patch.object(
+                webapp.publication, "_open", return_value=db):
+            with self.assertRaisesRegex(GenoscopeError, "meta.build") as err:
+                selection.connect()
+            self.assertEqual(err.exception.entity, "genome")
+            with self.assertRaises(sqlite3.ProgrammingError):
+                db.execute("SELECT 1")
+
     def test_corrupt_selected_database_never_reactivates_an_older_job(self):
         alpha = self.publish("Alpha")
         beta = self.publish("Beta")

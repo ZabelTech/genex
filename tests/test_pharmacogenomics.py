@@ -94,7 +94,8 @@ class PgxCase(unittest.TestCase):
         c = sqlite3.connect(path)
         c.executescript("""CREATE TABLE variants (id INTEGER PRIMARY KEY, chrom TEXT,
             pos INTEGER, rsid TEXT, ref TEXT, alt TEXT, qual REAL, filter TEXT, gt TEXT,
-            dp INTEGER, gq INTEGER, info TEXT); CREATE TABLE meta (key TEXT, value TEXT);""")
+            dp INTEGER, gq INTEGER, info TEXT); CREATE TABLE meta (key TEXT, value TEXT);
+            INSERT INTO meta VALUES ('build', 'GRCh37');""")
 
         def ins(ch, pos, ref, alt, gt, dp=30, gq=50, filt="PASS"):
             c.execute("INSERT INTO variants(chrom,pos,ref,alt,filter,gt,dp,gq) "

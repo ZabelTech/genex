@@ -1275,6 +1275,7 @@ def write_genome(path, *, dosages=None, markers=None, callable_rows=None,
         con.executemany("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt,dp,gq)"
                         " VALUES (?,?,NULL,?,?,60,'PASS',?,40,99)", rows)
     con.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+    con.execute("INSERT INTO meta VALUES ('build', 'GRCh37')")
     con.execute("INSERT INTO meta VALUES ('total_variants', ?)", (str(total_variants),))
     if callable_rows is not None:
         # the production schema (build_callable_regions.py): the primary key is what

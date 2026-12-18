@@ -338,6 +338,7 @@ def _genome(rows, *, meta=None, callable=None, prefix=False, dpgq=True, autosome
     c = sqlite3.connect(":memory:")
     c.row_factory = sqlite3.Row
     c.executescript("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);"
+                    "INSERT INTO meta VALUES ('build', 'GRCh37');"
                     "CREATE TABLE variants (id INTEGER PRIMARY KEY, chrom TEXT, pos INTEGER,"
                     " rsid TEXT, ref TEXT, alt TEXT, qual REAL, filter TEXT, gt TEXT, dp INTEGER, gq INTEGER,"
                     " info TEXT); CREATE INDEX idx_pos ON variants(chrom,pos);")
