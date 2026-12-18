@@ -16,12 +16,14 @@ from .sqlite_checks import has_table
 async def query_variant(rsid: str | None = None, chrom: str | None = None,
                         pos: int | None = None,
                         build: str = "GRCh37") -> VariantsOut:
-    if rsid is not None:
+    if rsid is not None and chrom is None and pos is None:
         rsid = coordinates.public_rsid(rsid)
-    if not rsid and not (chrom and pos is not None):
+    elif rsid is None and chrom and chrom.strip() and pos is not None:
+        pos = coordinates.public_position(pos)
+    else:
         raise GenoscopeError(
             "provide either rsid, or both chrom and pos",
-            suggestion="e.g. rsid='rs53576', or chrom='3' and pos=8762685")
+            suggestion="Use only one form: rsid='rs53576', or chrom='3' and pos=8762685")
     return await asyncio.to_thread(_query_variant, rsid, chrom, pos, build)
 
 

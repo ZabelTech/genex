@@ -14,6 +14,7 @@ from .errors import GenoscopeError, NotFound
 _RSID = re.compile(r"(?:rs)?(\d+)$", re.IGNORECASE)
 _BUILDS = {"grch37": "GRCh37", "hg19": "GRCh37", "b37": "GRCh37", "37": "GRCh37",
            "grch38": "GRCh38", "hg38": "GRCh38", "b38": "GRCh38", "38": "GRCh38"}
+_MAX_POSITION = 2**31 - 1  # Same coordinate bound as the trait panel.
 
 
 class _CoordinateConverter(Protocol):
@@ -53,6 +54,21 @@ def public_rsid(value: str) -> str:
         f"invalid rsid {value!r}; expected digits with an optional 'rs' prefix",
         suggestion="Use rsid='rs123', query_findings(genoset='gs123') for a rule, "
                    "or query_variant(chrom='1', pos=123) for a coordinate.")
+
+
+def public_position(value: int | str) -> int:
+    """Validate a 1-based position from a tool argument or a resource URI."""
+    if isinstance(value, str):
+        try:
+            pos = int(value)
+        except ValueError:
+            pos = None
+    else:
+        pos = value
+    if type(pos) is int and 1 <= pos <= _MAX_POSITION:
+        return pos
+    raise GenoscopeError(f"coordinates must be integers between 1 and {_MAX_POSITION}",
+                         entity="coordinate")
 
 
 def normalize_build(build: object) -> str:

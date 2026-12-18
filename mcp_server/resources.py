@@ -86,13 +86,14 @@ async def region_resource_build(build: str, chrom: str, start: str,
         "genome://region", args, lambda: _region(chrom, start, end, build)))
 
 
-def _region(chrom, start, end, build="GRCh37") -> dict:
-    try:
-        s, e = int(start), int(end)
-    except (ValueError, TypeError):
-        return error_payload(GenoscopeError("start and end must be integers"))
+def _region(chrom: str, start: str | int, end: str | int, build: str = "GRCh37") -> dict:
     lifted_from = None
     try:
+        s = coordinates.public_position(start)
+        e = coordinates.public_position(end)
+        if s > e:
+            raise GenoscopeError("region start must be less than or equal to end",
+                                 entity="coordinate")
         b = coordinates.normalize_build(build)
         if b == "GRCh38":  # lift BOTH endpoints to GRCh37 before querying
             c1, s = coordinates.lift_to_grch37(chrom, s)
@@ -102,6 +103,7 @@ def _region(chrom, start, end, build="GRCh37") -> dict:
                     f"region endpoints lift to different chromosomes ({c1}, {c2})",
                     suggestion="query a smaller GRCh38 region, or use GRCh37")
             lifted_from, chrom = f"GRCh38 {chrom}:{start}-{end}", c1
+            # Reverse-strand mappings swap the order of valid input endpoints.
             s, e = min(s, e), max(s, e)
     except GenoscopeError as ex:
         return error_payload(ex)
