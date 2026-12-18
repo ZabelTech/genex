@@ -32,7 +32,7 @@ from tests.test_e2e_ingest import GRCH37_CHR1_LENGTH, _write_fasta
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "tests" / "data" / "evidence"
-MANIFEST_HASH = "0965bd174b9666159f8aded8384b27e78223ff49615c2169c8b8cbec1a806c0e"
+MANIFEST_HASH = "f1202ab3751a9a4b8b4ca301f291ea629b70e0365c786c558bd9058299dbebdc"
 
 
 def sha256(path):

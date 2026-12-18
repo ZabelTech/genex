@@ -49,6 +49,9 @@
     "literature": "13 fictional records written for this evaluation. One uncached."
   },
   "sha256": {
+    "placement.bed": "db944253b5369d9e013ee58edd773e7509d843316cafc69b77ef398476d31c7a",
+    "placement.json": "3867050761a4564d3ac255b32102c96ef081cfbd0076c9dc3651e4c4187d5e18",
+    "placement.vcf.in": "40bfaf432535a3290abc02f1c533d45dcb8da0cbb8c3318a8b2b21aac7f9b4f9",
     "hg002.vcf.in": "8be02c8412cf7e270ad51ea62ce76fd0eeba62c77de14c0e48687c6a9b662f57",
     "truth.tsv": "75453a01011c7e4116a42ca52f973c7cb85035d6e961a1402edb70b14ab531e2",
     "mask.bed": "ab99bd7372e5d22fbc32bd6cee2f8742b45cd73d29c4891f38311948dcdbfbe6",

@@ -60,6 +60,38 @@ only tests the arithmetic and replacement of cached scores. All counts
 must agree exactly, raw contributions and sums to six decimals and
 reported coverage to four decimals.
 
+## Synthetic cross-chromosome worksheet, version 1
+
+[placement.json](placement.json) is a hand-counted control for
+[PLACE](../../../specs/plans/release-readiness.plan.md#place-resolve-ambiguous-variant-locations).
+The authors specified one fictional sample, its coordinates, alleles, rsIDs and
+depths for this test. GRCh37 labels exercise the upload contract. These bases
+and placements make no claim about the reference sequence or dbSNP. The
+GIAB benchmark and its counts above remain confined to chromosome 1.
+The manifest pins the worksheet, [VCF](placement.vcf.in) and [BED](placement.bed).
+
+To reproduce the answers before running the tests, read all three VCF rows.
+Both PASS calls have G>T at position 103. Chromosome 1 carries one copy and
+chromosome 2 carries two. Exclude only the LowQual call at chromosome 2
+position 107 from the PASS store. Retain it in the raw input so it blocks
+reference inference. Include every query in the worksheet.
+
+* BED starts are zero-based. The first chromosome 2 interval covers bases
+  99 through 101 inclusive at depth 9. Depth 10 is the minimum for a
+  reference call. Bases 102 and 104 meet it on either side of the observed
+  call. Base 105 falls in a gap. Bases 106 and 108 flank the failed call
+  in a depth-31 interval. Depths 0, 1 and 10 cover one base each. Positions
+  98 and 112 are outside the track. Expect five references and eight
+  abstentions over 13 boundary queries, checking each depth where reported.
+* For each fictional rsID, use reference G and the stated ALT at every listed
+  site. Try every distinct ordering of the source rows. rs901 has one
+  placement after removing aliases and duplicates. rs902 through rs906
+  each require a coordinate lookup hint. A second site that is callable,
+  shallow, missing, filtered or occupied by a different ALT still counts.
+  rs907 must return both compatible observed calls exactly once. Count
+  seven decisions (two matches and five abstentions) regardless of how
+  many row orders are checked.
+
 ## Synthetic clinical and PGx controls
 
 These three separate VCFs contain no benchmark genotypes. The clinical
