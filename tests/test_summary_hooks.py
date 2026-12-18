@@ -34,7 +34,8 @@ from mcp_server import findings
 from mcp_server import ancestry_inference, availability, retrieval, summary_checks, trait_panel
 from mcp_server import config, prs_store, tools
 from mcp_server.app import mcp
-from mcp_server.schemas import AncestrySummary, ErrorOut, Finding, GenomeSummaryOut, VariantCounts
+from mcp_server.errors import NotFound
+from mcp_server.schemas import AncestryOut, AncestrySummary, ErrorOut, Finding, GenomeSummaryOut, VariantCounts
 from mcp_server.retrieval import TIER_LABEL
 from mcp_server.summary_checks import (NO_RSID_NOTE, X_RATIO_FEMALE_MIN, X_RATIO_MALE_MAX,
                                        Y_CALLS_MALE_MIN, sex_check)
@@ -952,9 +953,10 @@ class NextHookTests(_LitCase):
         self.assertEqual(len(attrs), len(_ATTRS))
 
     def test_infer_ancestry_null_population_has_no_next(self):
-        with mock.patch.object(ancestry_inference, "infer_population", return_value=tools.AncestryOut(
-                superpopulation=None, confidence=0.0, markers_used=3)):
+        unknown = AncestryOut(superpopulation=None, confidence=0.0, markers_used=3)
+        with mock.patch.object(ancestry_inference, "infer_population", return_value=unknown) as infer:
             self.assertEqual(run(infer_ancestry()).next, [])
+        infer.assert_called_once_with()
 
     def test_polygenic_scores_precompute_gate(self):
         for sig in ("missing table", "stale sig"):
@@ -1234,7 +1236,7 @@ class HookFailureTests(_LitCase):
     def test_hint_helper_contract(self):
         self.assertEqual(availability.hint("x", lambda: 5), 5)
         self.assertIsNone(availability.hint("x", lambda: (_ for _ in ()).throw(
-            tools.NotFound("absent"))))
+            NotFound("absent"))))
         with self.assertLogs("genoscope.tools", "WARNING") as cm:
             self.assertIsNone(availability.hint("lbl", lambda: 1 / 0))
         self.assertIn("'lbl'", cm.records[0].getMessage())

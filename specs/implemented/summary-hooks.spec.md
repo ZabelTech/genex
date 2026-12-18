@@ -625,8 +625,10 @@ arguments (first-item-only, so the strings are stable when the cap sheds trailin
 offset past the end) then `next == []`; rule 3 does not fire on an empty page (the existing
 `suggestion` field already steers).
 
-`infer_ancestry`: when `superpopulation` is not null: `query_findings(population='<pop>')`,
-`discover(population='<pop>')`, `polygenic_scores(population='<pop>')`. Null: none.
+When `infer_ancestry` returns a `superpopulation`, `ancestry._infer_ancestry_hooked` offers
+`query_findings(population='<pop>')`, `discover(lens='surprising', population='<pop>')` and
+`polygenic_scores(population='<pop>')` in that order, subject to the prerequisites below.
+A null population yields no suggestions.
 
 `search_literature`: for a keyword/list search with `total_matches > 0`:
 1. `search_literature(pmid='<first article pmid>')`, emitted only when the call used
@@ -658,9 +660,9 @@ emitted; the callee's own requirement is what is checked, not the calling tool's
 | `infer_ancestry()` (from `query_findings`, `polygenic_scores`) | `snpedia.db` with `pop_freq` | `connect_ro("snpedia")`; `_has_table(sn,'pop_freq')`. A missing `snpedia.db` (`NotFound` from `config.connect_ro`) omits the string, mirroring `_discover_population` (tools.py:1950-1954); the other four tools do not otherwise require `snpedia.db`, so this connection is opened solely for the check |
 | `search_literature(pmid=...)` (from `query_findings`) | the PMID in the pubmed `articles` table | the `articles` lookup above (`NotFound` -> omit) |
 | `search_literature(pmid=...)` (from `search_literature`) | pubmed corpus | none beyond the call having returned articles |
-| `discover()`, `discover(population=...)` | `snpedia.db` with `genotype_attrs` | as the `query_findings` rows (the 1.8 rule) |
+| `discover()`, `discover(lens='surprising', population=...)` | `snpedia.db` with `genotype_attrs` | as the `query_findings` rows (the 1.8 rule) |
 | `discover(lens='polygenic_extremes'...)` | precomputed scores | none from `polygenic_scores` (factors non-empty proves it); from `genome_summary`, `polygenic_scores_evaluated` positive |
-| `polygenic_scores(population=...)` (from `infer_ancestry`) | `prs.db` present, and `prs_precomputed` rows for the served catalog in the **genome** DB (otherwise `ErrorOut`, tools.py:1687) | In this order: (1) `config.connect_ro("prs")` succeeds (`NotFound` -> omit; first, because `config.catalog_sig` does a bare `os.stat` and would raise `FileNotFoundError` on an absent file); (2) on `closing(config.connect_ro("genome"))`: `_has_table(gn,'prs_precomputed')`, then `SELECT 1 FROM prs_precomputed WHERE catalog_sig=? LIMIT 1` with `config.catalog_sig(config.prs_db_path())` |
+| `polygenic_scores(population=...)` (from `infer_ancestry`) | The PRS catalog is present and the genome has readable precomputed rows for the current catalog and scoring version. | `ancestry._has_precomputed_prs` opens the catalog first so a missing file suppresses the hint. It queries the genome with `prs_store.PRECOMPUTED_SQL` plus `LIMIT 1`, using `prs_store.precompute_sig(config.prs_db_path())`. Missing columns or a stale signature suppress the hint. |
 
 Every check is a single `sqlite_master` lookup and at most one indexed `LIMIT 1` row read on a
 connection opened with `closing(config.connect_ro(...))`; none scans a table.

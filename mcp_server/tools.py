@@ -18,6 +18,7 @@ from decimal import Decimal
 from . import (ancestry_inference, availability, call_quality, config, frequencies,
                genome_context, genotype_calls, prs_store, retrieval, scoring, summary_checks,
                trait_panel, trait_rules)
+from . import ancestry
 from . import findings
 from . import literature
 from . import rarity as rarity_text
@@ -127,7 +128,7 @@ async def infer_ancestry() -> AncestryOut | ErrorOut:
     `genome_summary` already includes this estimate; `lineage` goes deeper.
     Failures: with too few informative markers `superpopulation` is null and the `note`
     says so, which is not a tool error. Limits are in the server instructions."""
-    return await asyncio.to_thread(_infer_ancestry_hooked)
+    return await ancestry.infer_ancestry()
 
 
 @mcp.tool()
@@ -507,42 +508,6 @@ async def polygenic_scores(topics: list[str] | str | None = None,
     return await asyncio.to_thread(
         _polygenic_scores_hooked, topics, score_id, trait, float(min_coverage), population,
         order_by, limit, offset, bool(best_per_trait))
-
-
-def _has_precomputed_prs() -> bool:
-    """prs.db present AND prs_precomputed rows in the genome for the served catalog.
-    prs.db first: catalog_sig does a bare os.stat and would raise on an absent file.
-    The same signature `_polygenic_scores` queries with (`prs_store.precompute_sig`, catalog +
-    scoring version) — a bare `config.catalog_sig` would never match a stamped row, so the
-    hint would vanish on every genome."""
-    def check():
-        with closing(config.connect_ro("prs")):
-            pass
-        with closing(config.connect_ro("genome")) as gn:
-            sig = prs_store.precompute_sig(config.prs_db_path())
-            try:
-                return gn.execute(prs_store.PRECOMPUTED_SQL + " LIMIT 1", (sig,)).fetchone() is not None
-            except sqlite3.OperationalError:
-                return False
-    return bool(availability.hint("prs_precomputed", check))
-
-
-# ── `next` builders (each takes the finished result and the call arguments) ──
-
-
-def _infer_ancestry_hooked() -> AncestryOut:
-    out = ancestry_inference.infer_population()
-    pop = out.superpopulation
-    if pop:
-        has_gt = availability.has_genotype_attrs()
-        if has_gt:
-            out.next.append(f"query_findings(population={pop!r})")
-            # the ancestry hooks exist to show RARITY, which the new default lens no
-            # longer foregrounds, so they name the lens that does (claim-evidence §11)
-            out.next.append(f"discover(lens='surprising', population={pop!r})")
-        if _has_precomputed_prs():
-            out.next.append(f"polygenic_scores(population={pop!r})")
-    return out
 
 
 def _polygenic_scores_hooked(topics, score_id, trait, min_coverage, population,

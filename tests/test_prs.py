@@ -33,7 +33,7 @@ import numpy as np
 import build_prs_distributions
 import build_prs_models
 import build_prs_precomputed
-from mcp_server import config, prs_refresh, prs_store, scoring
+from mcp_server import ancestry, config, prs_refresh, prs_store, scoring
 from mcp_server.coverage import build_callable_lookup
 from mcp_server.resources import prs_topics_resource
 from mcp_server.schemas import ErrorOut, PrsOut
@@ -1453,8 +1453,6 @@ time.sleep(60)
     def test_incomplete_precompute_is_unavailable_even_with_a_matching_signature(self):
         """Without ref_frac a caveat could vanish. Without abs_sum a tie could change
         rank. A matching catalog signature alone cannot make either result usable."""
-        from mcp_server import tools
-
         for column in ("ref_frac", "abs_sum"):
             with self.subTest(column=column), tempfile.TemporaryDirectory() as tmp:
                 genome, prs = self._dbs(tmp)
@@ -1463,7 +1461,7 @@ time.sleep(60)
                     with closing(sqlite3.connect(genome)) as db:
                         db.execute(f"ALTER TABLE prs_precomputed DROP COLUMN {column}")
                     self.assertFalse(prs_store.precompute_fresh(genome, prs))
-                    self.assertFalse(tools._has_precomputed_prs())
+                    self.assertFalse(ancestry._has_precomputed_prs())
                     with mock.patch.object(prs_refresh, "refresh_prs_precompute",
                                            return_value=True) as refresh:
                         error = run(polygenic_scores(score_id="PGS_BETA", min_coverage=0.0))
@@ -1472,7 +1470,7 @@ time.sleep(60)
                     self.assertEqual(build_prs_precomputed.main(
                         ["--genome", genome, "--prs", prs, "--if-stale"]), 0)
                     self.assertTrue(prs_store.precompute_fresh(genome, prs))
-                    self.assertTrue(tools._has_precomputed_prs())
+                    self.assertTrue(ancestry._has_precomputed_prs())
 
     def test_keep_awake_pings_only_while_work_runs(self):
         env = {"GENOSCOPE_KEEPAWAKE_URL": "http://example.invalid/health",
@@ -1597,7 +1595,7 @@ class PrsPrecomputeSignatureTests(unittest.TestCase):
     """One signature, every reader. `build_prs_precomputed` stamps
     `prs_store.precompute_sig` (catalog + scoring version) and BOTH readers — the
     `polygenic_scores` query and `genome_summary`/`infer_ancestry`'s `next` hint via
-    `_has_precomputed_prs` — must ask with the same string. They once did not: the hint
+    `ancestry._has_precomputed_prs` — must ask with the same string. They once did not: the hint
     compared against a bare `config.catalog_sig`, a comparison that can never be true
     against a stamped row, so the hint vanished on every genome and no test noticed."""
 
@@ -1640,24 +1638,22 @@ class PrsPrecomputeSignatureTests(unittest.TestCase):
     def test_both_readers_see_this_genome_as_precomputed(self):
         """The exact assertion that was false: a genome `polygenic_scores` can serve must
         also be `precomputed` to the `next`-hint reader."""
-        from mcp_server.tools import _has_precomputed_prs
         self.assertIsInstance(run(polygenic_scores(score_id="PGS_BETA",
                                                    min_coverage=0.0)), PrsOut)
-        self.assertTrue(_has_precomputed_prs())
+        self.assertTrue(ancestry._has_precomputed_prs())
 
     def test_both_readers_go_stale_together_on_a_version_bump(self):
         """The anti-drift guarantee: one helper feeds both readers, so a scoring-version
         change invalidates them in lock step. If a reader built its own signature, this
         is where the two would disagree."""
-        from mcp_server.tools import _has_precomputed_prs
         with mock.patch.object(scoring, "SCORING_VERSION", 9999), \
                 mock.patch("mcp_server.prs_refresh.refresh_prs_precompute",
                            return_value=False) as refresh:
-            self.assertFalse(_has_precomputed_prs())
+            self.assertFalse(ancestry._has_precomputed_prs())
             self.assertIsInstance(run(polygenic_scores(score_id="PGS_BETA",
                                                        min_coverage=0.0)), ErrorOut)
         refresh.assert_called_once()
-        self.assertTrue(_has_precomputed_prs())        # restored with the version
+        self.assertTrue(ancestry._has_precomputed_prs())        # restored with the version
 
 
 class PrsResponseBudgetTests(unittest.TestCase):

@@ -808,8 +808,7 @@ Rules:
 Pure Python and sqlite3; no numpy. The panel is read once per `catalog_sig(path)` and
 cached in process (rebuilt file invalidates, as `catalog_sig` is documented to do). `clear_panel_cache()` empties that cache (used by test 12's cold call).
 `config.catalog_sig(path)` does a bare `os.stat` and raises `FileNotFoundError` on an absent
-file (see the comment above `_has_precomputed_prs` in `mcp_server/tools.py`: "catalog_sig does
-a bare os.stat and would raise on an absent file"). `compute` therefore checks
+file (see `_has_precomputed_prs` in `mcp_server/ancestry.py`). `compute` therefore checks
 `os.path.exists(path)` (and returns `available: false` with `REASON_NOT_INSTALLED`) **before**
 it calls `catalog_sig`; otherwise a missing db would fall into S4's `_isolated` handler and
 read "this section could not be computed" instead of "not installed". Test 1 covers the

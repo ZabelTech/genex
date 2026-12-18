@@ -2,6 +2,7 @@
 target-version = "py312"
 include = [
     "upload_jobs.py",
+    "mcp_server/ancestry.py",
     "mcp_server/ancestry_inference.py",
     "mcp_server/availability.py",
     "mcp_server/call_quality.py",
@@ -34,6 +35,7 @@ select = ["F401", "F811", "F821", "F823"]
 python_version = "3.12"
 files = [
     "upload_jobs.py",
+    "mcp_server/ancestry.py",
     "mcp_server/ancestry_inference.py",
     "mcp_server/availability.py",
     "mcp_server/call_quality.py",
