@@ -24,7 +24,9 @@ jobs:
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
 
-      - uses: superfly/flyctl-actions/setup-flyctl@master
+      - uses: superfly/flyctl-actions/setup-flyctl@bbcd1a56a152a17ba6a0f72011ea586b7364cbaa
+        with:
+          version: "0.5.38"
 
       - name: Deploy
         run: flyctl deploy --remote-only --build-arg GIT_COMMIT_SHA=${{ github.event.workflow_run.head_sha }}

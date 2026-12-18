@@ -8,12 +8,15 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import os
+import re
 import subprocess
 import tarfile
 import tempfile
 import uuid
 from contextlib import ExitStack
+from importlib import metadata
 from pathlib import Path
 
 from tests.service_client import auth_environment, signing_key
@@ -24,6 +27,31 @@ BASE = "http://127.0.0.1:8080"
 
 def docker(*args, timeout=120, **kwargs):
     return subprocess.run(["docker", *args], check=True, timeout=timeout, **kwargs)
+
+
+def check_runtime(image, commit, scripts):
+    # Import the archived client using only the image's runtime dependencies.
+    # This container has no credentials, mounts or access to the network.
+    command = ('tar -C /tmp -xf - && PYTHONPATH=/tmp python -c "import tests.service_client" && '
+               'exec python -m pip --disable-pip-version-check list --exclude pip --format=json')
+    probe = docker("run", "--rm", "-i", "--network=none", "--user", "appuser",
+                   "--entrypoint", "sh", image, "-ec", command, input=scripts,
+                   stdout=subprocess.PIPE)
+    packages = {dist["name"]: dist["version"] for dist in json.loads(probe.stdout)}
+    report = ROOT / "test-results/image-runtime.json"
+    report.parent.mkdir(exist_ok=True)
+    report.write_text(json.dumps({"commit": commit, "packages": packages}, indent=2,
+                                 sort_keys=True) + "\n")
+
+    def normalized(name):
+        return re.sub(r"[-_.]+", "-", name).lower()
+
+    host = {normalized(dist.name): dist.version for dist in metadata.distributions()}
+    differences = [f"{name}: image {version}, tests {host.get(normalized(name), 'missing')}"
+                   for name, version in packages.items() if host.get(normalized(name)) != version]
+    if differences:
+        raise AssertionError("Runtime package versions differ:\n" + "\n".join(differences))
+    print(f"Image and test environment agree on {len(packages)} package versions", flush=True)
 
 
 def scenario(image, commit, scripts, *, interrupted):
@@ -88,6 +116,7 @@ def main():
     tag = "genoscope-check-" + uuid.uuid4().hex
     build(tag, commit)
     try:
+        check_runtime(tag, commit, scripts)
         scenario(tag, commit, scripts, interrupted=True)
         scenario(tag, commit, scripts, interrupted=False)
     finally:

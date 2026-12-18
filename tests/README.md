@@ -5,7 +5,8 @@ and tabix installed. From the checkout root install the same application and
 development requirements as CI.
 
 ```sh
-python -m pip install -r requirements.txt -r requirements-dev.txt
+python -m pip install -c constraints.txt -r requirements.txt -r requirements-dev.txt
+python -m pip check
 ```
 
 Run the required suites from the checkout root.
@@ -95,6 +96,75 @@ auth disabled and checks their reviewed IDs and outcomes alongside unittest
 discovery. For the container restart and recovery probes, commit the files
 under test and run `python -m tests.check_image` with Docker as described
 below. The probe scripts and build context both come from Git HEAD.
+
+## Updating dependencies and release inputs
+
+Generate a proposed `constraints.txt` with Python 3.12 on Linux. Keep direct
+requirements in `requirements.txt` and development tools in
+`requirements-dev.txt`. Keep the OAuth source commit in `requirements.txt`.
+The constraints lock the versions selected from those requirements for both
+the CI runner and the Python 3.12 slim image.
+
+```bash
+set -euo pipefail
+mkdir -p test-results
+work=$(mktemp -d test-results/dependencies.XXXXXX)
+python3.12 -m venv "$work/resolve" "$work/runtime" "$work/test" "$work/conflict"
+"$work/resolve/bin/python" -m pip install -r requirements.txt -r requirements-dev.txt
+"$work/resolve/bin/python" -m pip check
+{
+    echo '# Python 3.12 on Linux. Update procedure in tests/README.md.'
+    echo '# The OAuth source commit is in requirements.txt.'
+    "$work/resolve/bin/python" -m pip list --exclude pip --format=freeze | LC_ALL=C sort -f
+} > "$work/constraints.txt"
+diff -u constraints.txt "$work/constraints.txt" || test "$?" -eq 1
+```
+
+Review the changed versions and upstream releases, then copy the proposed
+file to `constraints.txt`. From the same shell, check the solution in two
+fresh environments and compare all installed runtime package versions.
+
+```bash
+"$work/runtime/bin/python" -m pip install -c constraints.txt -r requirements.txt
+"$work/test/bin/python" -m pip install -c constraints.txt -r requirements.txt -r requirements-dev.txt
+for target in runtime test; do
+    "$work/$target/bin/python" -m pip check
+    "$work/$target/bin/python" -m pip list --exclude pip --format=freeze |
+        LC_ALL=C sort > "$work/$target.txt"
+done
+LC_ALL=C comm -23 "$work/runtime.txt" "$work/test.txt" > "$work/differences.txt"
+cat "$work/differences.txt"
+test ! -s "$work/differences.txt"
+
+sed 's/^fastapi==.*/fastapi==0.114.2/' constraints.txt > "$work/conflict.txt"
+if "$work/conflict/bin/python" -m pip install -c "$work/conflict.txt" -r requirements.txt \
+        > "$work/conflict.log" 2>&1; then
+    echo 'Expected the conflicting FastAPI constraint to fail' >&2
+    exit 1
+fi
+grep -F '(constraint) fastapi==0.114.2' "$work/conflict.log"
+
+"$work/test/bin/python" -m unittest -v tests.test_independent_evidence \
+    tests.test_ancestry_parity tests.test_release
+```
+
+After committing, run `"$work/test/bin/python" -m tests.check_image`. It
+builds the candidate at HEAD, imports `tests.service_client` using only the
+image dependencies and compares the image packages with the test environment.
+The image manifest is saved to `test-results/image-runtime.json` before the
+publication and restart probes. Keep the prior dependency inputs in Git so
+the previous commit can be rebuilt or the dependency change reverted.
+
+Update the two Fly pins in `.github/workflows/deploy.yml` together as needed.
+Review `setup-flyctl/action.yml` and the installer at the proposed upstream
+commit, then put the full commit SHA after `setup-flyctl@`. Select a published
+stable CLI release and put its numeric version in `with.version`. Verify the
+commit and tag with `git ls-remote` and check that the Fly resolver returns the
+release's Linux x86_64 asset for that exact version. Re-run `tests.test_release`
+in the clean test environment to rehearse the successful-main-push filter,
+checkout SHA and build argument with the credential-free shell stub.
+[Fly action source](https://github.com/superfly/flyctl-actions/tree/master/setup-flyctl)
+[CLI releases](https://github.com/superfly/flyctl/releases)
 
 ## Candidate checks
 

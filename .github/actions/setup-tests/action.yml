@@ -10,6 +10,7 @@ runs:
         cache-dependency-path: |
           requirements.txt
           requirements-dev.txt
+          constraints.txt
 
     # bcftools/samtools/tabix/bgzip are required by the VCF-ingest tests
     # (test_upload, test_e2e_ingest); bgzip ships in the tabix package.
@@ -22,5 +23,5 @@ runs:
     - name: Install Python dependencies
       shell: bash
       run: |
-        python -m pip install --upgrade pip
-        python -m pip install -r requirements.txt -r requirements-dev.txt
+        python -m pip install -c constraints.txt -r requirements.txt -r requirements-dev.txt
+        python -m pip check
