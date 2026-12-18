@@ -62,7 +62,7 @@ def main(argv=None) -> int:
 
     genome_path = args.genome or config.genome_db_path()
     prs_path = args.prs or config.prs_db_path()
-    # A hot journal can prevent read-only discovery of the latest upload.
+    # A hot journal can block read-only validation of the active publication.
     # Retry normal selection after recovery, never guess which upload to use.
     if not genome_path and not os.getenv("GENOME_DB") and os.path.exists(prs_path):
         recover_upload_journals(config.SCRIPT_DIR / "uploads")

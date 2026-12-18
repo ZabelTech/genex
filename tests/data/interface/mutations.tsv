@@ -46,14 +46,17 @@ effect_dosage	Eq	NotEq	x == ce	x != ce
 effect_dosage	In	NotIn	x in cos	x not in cos
 split_dosage	Gt	GtE	len(ea) > 1	len(ea) >= 1
 split_dosage	NotEq	Eq	any((len(a) != len(ref) for a in alts)) != indel	any((len(a) != len(ref) for a in alts)) == indel
-split_dosage	Eq	NotEq	pair == (ref, ref)	pair != (ref, ref)
-split_dosage	NotEq	Eq	len(refs) != 1	len(refs) == 1
-split_dosage	Gt	GtE	len(calls) > 1	len(calls) >= 1
-split_dosage	NotEq	Eq	len(alleles) != 2	len(alleles) == 2
+split_dosage	NotEq	Eq	resolved_pair(matching + mixed) != pair	resolved_pair(matching + mixed) == pair
 split_dosage	NotEq	Eq	len(a) != len(ea)	len(a) == len(ea)
-split_dosage	NotEq	Eq	a != ref	a == ref
-split_dosage	In	NotIn	a in unused	a not in unused
 split_dosage	NotEq	Eq	len(a) != len(ref)	len(a) == len(ref)
+split_dosage	In	NotIn	a.upper() in PLACEHOLDER_ALTS	a.upper() not in PLACEHOLDER_ALTS
+split_dosage	Eq	NotEq	len(a) == len(ref)	len(a) != len(ref)
+resolved_pair	Eq	NotEq	pair == (ref, ref)	pair != (ref, ref)
+resolved_pair	NotEq	Eq	len(refs) != 1	len(refs) == 1
+resolved_pair	Gt	GtE	len(calls) > 1	len(calls) >= 1
+resolved_pair	NotEq	Eq	len(alleles) != 2	len(alleles) == 2
+resolved_pair	NotEq	Eq	a != ref	a == ref
+resolved_pair	In	NotIn	a in unused	a not in unused
 score_models	In	NotIn	wtype in ('OR', 'HR')	wtype not in ('OR', 'HR')
 score_models	Gt	GtE	len(recs) > 1	len(recs) >= 1
 score_models	Mult	Add	w * dosage	w + dosage

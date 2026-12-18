@@ -18,7 +18,7 @@ from collections import Counter
 from pathlib import Path
 from unittest.mock import patch
 
-from mcp_server import call_quality, clinical, pgx, scoring
+from mcp_server import call_quality, clinical, genotypes, pgx, scoring
 from tests import test_decisions as cases
 
 
@@ -26,6 +26,7 @@ VERSION = 1
 PRS_TARGETS = {
     scoring.effect_dosage: cases.DosageTests,
     scoring.split_dosage: cases.SplitTests,
+    genotypes.resolved_pair: cases.SplitTests,
     scoring.score_models: cases.ScoreTests,
     scoring.prs_percentile: cases.PercentileTests,
 }
@@ -79,7 +80,7 @@ def inventory():
 
 
 def check_inventory():
-    # From 96b6e7e. Repeated expressions at separate sites count separately.
+    # Track each occurrence, including comparisons moved to shared decisions.
     with Path(__file__).with_name("data").joinpath("interface/mutations.tsv").open() as f:
         rows = csv.reader(f, delimiter="\t")
         next(rows)

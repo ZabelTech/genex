@@ -282,7 +282,9 @@ class PrsLockTests(unittest.TestCase):
         root = Path(self.genome).parent
         latest = root / "uploads" / "new" / "result.sqlite"
         older = root / "uploads" / "old" / "result.sqlite"
-        for path, stamp in ((latest, "2"), (older, "1")):
+        # The unselected job has a larger stamp. Recovery must honor the
+        # registry even when activation order differs from completion order.
+        for path, stamp in ((latest, "2"), (older, "3")):
             path.parent.mkdir(parents=True)
             _build_genome(path)
             with closing(sqlite3.connect(path)) as db, db:
