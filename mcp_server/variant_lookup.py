@@ -7,8 +7,8 @@ import sqlite3
 from contextlib import closing
 
 from . import availability, config, coordinates, coverage, genotype_calls, sqlite_checks
-from .coverage import chrom_aliases, chrom_key
-from .errors import GenoscopeError, NotFound
+from .coverage import chrom_key, variant_chrom_aliases
+from .errors import GenoscopeError, InsufficientEvidence, NotFound
 from .schemas import FrequencyOut, VariantOut, VariantsOut
 from .sqlite_checks import has_table
 
@@ -66,7 +66,7 @@ def _query_variant(
     cols = "chrom,pos,rsid,ref,alt,gt,gq,dp,qual,filter"
 
     def at_position(conn: sqlite3.Connection, ch: str | None, p: int) -> list[sqlite3.Row]:
-        names = chrom_aliases(ch)
+        names = variant_chrom_aliases(ch)
         marks = ",".join("?" for _ in names)
         return conn.execute(f"SELECT {cols} FROM variants WHERE chrom IN ({marks}) AND pos=?",
                             (*names, int(p))).fetchall()
@@ -79,19 +79,24 @@ def _query_variant(
             rows = c.execute(f"SELECT {cols} FROM variants WHERE rsid=?",
                              (ent,)).fetchall()
             sites = []
-            if not rows:  # rsID miss: recover via the rsID's GRCh37 locus (the
-                by_loc: dict[tuple[str, int], list[tuple[str, str | None]]] = {}  # genome may key a co-located rsID here). Group dbSNP
-                for ch, p, ref, alt in _snpedia_loci(ent):  # records by position,
+            if not rows:
+                # The genome may use a different rsID for the same allele.
+                by_loc: dict[tuple[str, int], list[tuple[str, str | None]]] = {}
+                for ch, p, ref, alt in _snpedia_loci(ent):
                     by_loc.setdefault((chrom_key(ch), int(p)), []).append((ref, alt))
-                rows = []  # then keep only genome rows whose alleles match this
-                for (ch, p), recs in by_loc.items():  # rsID — drops co-located
+                for (ch, p), recs in sorted(by_loc.items()):
                     cand = at_position(c, ch, p)
-                    rows += [v for v in cand
-                             if _allele_compatible(v["ref"], v["alt"], recs)]
-                    # A different ALT at this position rules out inferring a
-                    # reference genotype from coverage alone.
+                    rows.extend(v for v in cand
+                                if _allele_compatible(v["ref"], v["alt"], recs))
                     if not cand:
                         sites.append((ch, p))
+                # Raw matches are reportable across locations. Without one, even
+                # sites occupied by an incompatible allele count toward ambiguity.
+                if not rows and len(by_loc) > 1:
+                    raise InsufficientEvidence(
+                        f"{ent} has multiple GRCh37 placements and no matching variant",
+                        entity="variant",
+                        suggestion="Specify the GRCh37 coordinate with query_variant(chrom=..., pos=...)")
         else:
             assert pos is not None  # validated by query_variant
             ent = f"{chrom}:{pos}"

@@ -4,7 +4,7 @@ from __future__ import annotations
 import sqlite3
 from bisect import bisect_right
 from collections.abc import Callable, Iterable
-from itertools import pairwise
+from itertools import pairwise, product
 from typing import Literal, cast
 
 from .errors import GenoscopeError
@@ -29,6 +29,24 @@ def chrom_aliases(chrom: object) -> tuple[str, ...]:
     if key == "MT":
         return ("MT", "M", "chrM", "chrMT")
     return (key, f"chr{key}")
+
+
+_VCF_PREFIXES = ("", *("".join(chars) for chars in product("Cc", "Hh", "Rr")))
+
+
+def variant_chrom_aliases(chrom: object) -> tuple[str, ...]:
+    """VCF rows retain their original case, unlike imported coverage intervals.
+    Enumerate spellings for indexed (chrom, pos) queries without folding contig IDs.
+    """
+    key = chrom_key(chrom)
+    names: tuple[str, ...]
+    if key == "MT":
+        names = ("M", "m", "MT", "Mt", "mT", "mt")
+    elif key in ("X", "Y"):
+        names = (key, key.lower())
+    else:
+        names = (key,)
+    return tuple(prefix + name for prefix in _VCF_PREFIXES for name in names)
 
 
 def coverage_metadata(conn: sqlite3.Connection) -> tuple[_CoverageSource, str]:
@@ -59,25 +77,27 @@ def callable_status(
 ) -> tuple[_CoverageStatus, float | None] | None:
     """Distinguish a confirmed reference, estimated depth and an excluded site.
 
+    Coverage describes a single site and cannot resolve competing placements.
     Uploaded intervals are validated across aliases, so only the most recent start
     for each spelling can cover a position.
     """
-    if not has_table(conn, "callable_regions"):
+    locations = {(chrom_key(ch), int(pos)) for ch, pos in sites}
+    if len(locations) != 1 or not has_table(conn, "callable_regions"):
         return None
+    ch, p = locations.pop()
     source = coverage_source(conn)
-    for ch, p in dict.fromkeys((chrom_key(c), int(pos)) for c, pos in sites):
-        for name in chrom_aliases(ch):
-            row = conn.execute(
-                "SELECT status,mean_dp,end FROM callable_regions "
-                "WHERE chrom=? AND start<=? ORDER BY start DESC LIMIT 1", (name, p)).fetchone()
-            if row and row[2] >= p:
-                if row[0] == "filtered":
-                    return "filtered", None
-                if row[0] != "callable":
-                    return "no_coverage", row[1]
-                if source == "estimated":
-                    return "estimated_coverage", row[1]
-                return "homozygous_reference", row[1]
+    for name in chrom_aliases(ch):
+        row = conn.execute(
+            "SELECT status,mean_dp,end FROM callable_regions "
+            "WHERE chrom=? AND start<=? ORDER BY start DESC LIMIT 1", (name, p)).fetchone()
+        if row and row[2] >= p:
+            if row[0] == "filtered":
+                return "filtered", None
+            if row[0] != "callable":
+                return "no_coverage", row[1]
+            if source == "estimated":
+                return "estimated_coverage", row[1]
+            return "homozygous_reference", row[1]
     return None
 
 

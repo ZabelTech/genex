@@ -10,10 +10,12 @@ import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
+from itertools import permutations
 from pathlib import Path
 from unittest.mock import patch
 
 from mcp_server import genotype_calls
+from mcp_server.schemas import ErrorOut
 from tests import stamp_coverage
 
 
@@ -61,6 +63,73 @@ class LocusTests(unittest.TestCase):
     def findings(self, rsid):
         out = asyncio.run(self.tools.query_findings(rsid=rsid, population="EUR"))
         return [(f.genotype, f.population_geno_freq, f.frequency_flag) for f in out.findings]
+
+    def lookup_placements(self, sites):
+        with self.ref as db:
+            db.execute("DELETE FROM snpedia_loci WHERE rsid='rs99'")
+            db.executemany("INSERT INTO snpedia_loci VALUES ('rs99',?,?,?,?)", sites)
+        return asyncio.run(self.tools.query_variant(rsid="rs99"))
+
+    def test_multiple_placements_cannot_select_a_reference_by_coverage(self):
+        self.genome.executescript("""
+            CREATE TABLE callable_regions(chrom, start, end, status, mean_dp);
+            INSERT INTO callable_regions VALUES
+                ('chr1',11,20,'callable',30), ('1',25,25,'filtered',NULL),
+                ('1',30,40,'callable',24), ('2',11,20,'no_coverage',0);
+            INSERT INTO variants(chrom,pos,rsid,ref,alt,gt,filter) VALUES
+                ('chr1',100,'rs10','A','T','0/1','PASS'),
+                ('1',101,'rs11','A','T','0/1','LowQual');
+        """)
+        for source in ("provided", "estimated"):
+            with self.genome as db:
+                stamp_coverage(db, source)
+            for chrom, pos in (("2", 15), ("1", 21), ("1", 25), ("1", 30),
+                               ("1", 100), ("chr1", 101)):
+                sites = [("1", 15, "A", "C"), ("CHR1", 15, "A", "C"), (chrom, pos, "A", "C")]
+                for order in permutations(sites):
+                    with self.subTest(source=source, order=order):
+                        result = self.lookup_placements(order)
+                        self.assertIsInstance(result, ErrorOut)
+                        self.assertEqual((result.error_type, result.entity),
+                                         ("insufficient_evidence", "variant"))
+                        self.assertIn("chrom", result.suggestion)
+                        self.assertIn("pos", result.suggestion)
+
+    def test_one_placement_aliases_share_coverage_but_cannot_hide_a_call(self):
+        self.genome.executescript("""
+            CREATE TABLE callable_regions(chrom, start, end, status, mean_dp);
+            INSERT INTO callable_regions VALUES ('chrM',1,20,'callable',30);
+        """)
+        sites = [("MT", 15, "A", "G"), ("chrm", 15, "A", "G"), ("MT", 15, "A", "G")]
+        for source, status in (("estimated", "estimated_coverage"), ("provided", "homozygous_reference")):
+            with self.genome as db:
+                stamp_coverage(db, source)
+            result = self.lookup_placements(sites)
+            self.assertEqual((result.status, result.region_mean_dp), (status, 30))
+        with self.genome as db:
+            db.execute("INSERT INTO variants(chrom,pos,rsid,ref,alt,gt,filter) "
+                       "VALUES ('ChrMt',15,'rs10','A','T','0/1','LowQual')")
+        result = self.lookup_placements(sites)
+        self.assertIsInstance(result, ErrorOut)
+        self.assertEqual(result.error_type, "not_found")
+
+    def test_raw_matches_across_placements_preserve_every_compatible_record(self):
+        self.genome.executescript("""
+            INSERT INTO variants(chrom,pos,rsid,ref,alt,gt,filter) VALUES
+                ('chr1',15,'rs10','A','C','0/1','PASS'),
+                ('chr1',15,'rs10','A','T','0/1','LowQual'),
+                ('chr1',15,'rs11','A','AT','1/1','PASS'),
+                ('2',15,'rs10','A','G','0/1','PASS');
+        """)
+        sites = [("1", 15, "A", "C,T"), ("chr1", 15, "A", "T"), ("chr2", 15, "A", "G")]
+        direct = asyncio.run(self.tools.query_variant(rsid="rs10"))
+        self.assertEqual([(v.chrom, v.alt) for v in direct.variants],
+                         [("chr1", "C"), ("2", "G"), ("chr1", "T")])
+        for order in permutations(sites):
+            with self.subTest(order=order):
+                result = self.lookup_placements(order)
+                self.assertEqual(result.total_matches, 3)
+                self.assertEqual(result.variants, direct.variants)
 
     def test_r04_split_findings(self):
         """A split-off unused ALT must not introduce a second genotype or change rarity."""

@@ -109,8 +109,13 @@ class GenotypeCalls(unittest.TestCase):
         self.assertIsNone(callable_status(db, [("M", 4)]))
         self.assertEqual(callable_status(db, [("M", 5)]), ("filtered", None))
         self.assertEqual(callable_status(db, [("M", 6)]), ("no_coverage", 0))
-        stamp_coverage(db, "estimated")
-        self.assertEqual(callable_status(db, [("M", 4), ("MT", 3)]), ("estimated_coverage", 18))
+        for source, status in (("provided", "homozygous_reference"), ("estimated", "estimated_coverage")):
+            stamp_coverage(db, source)
+            self.assertEqual(callable_status(db, [("M", 3), ("chrMT", 3)]), (status, 18))
+            for other in (4, 5, 6):
+                sites = [("M", other), ("MT", 3)]
+                self.assertIsNone(callable_status(db, sites))
+                self.assertIsNone(callable_status(db, reversed(sites)))
 
     def test_spanning_deletion_is_not_a_reference_placeholder(self):
         self.assertEqual(PLACEHOLDER_ALTS, {".", "<NON_REF>", "<*>"})
