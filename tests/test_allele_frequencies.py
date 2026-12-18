@@ -1196,14 +1196,28 @@ class SetupShTests(unittest.TestCase):
 
 class WiringTests(unittest.TestCase):
     def test_ingest_runs_allele_freq_before_genome_summary(self):
-        """The stored summary stats include frequency counts only if the frequencies are
-        built first, so the step order in webapp.py matters."""
-        with open(os.path.join(os.path.dirname(__file__), "..", "webapp.py")) as f:
-            src = f.read()
-        a = src.index('"allele_freq"')
-        b = src.index('"genome_summary", log_path')
-        self.assertLess(a, b)
-        self.assertIn('"build_allele_freq.py", "--genome", "result.sqlite"', src)
+        """Stored summary counts depend on frequencies built first in the same genome."""
+        from pathlib import Path
+
+        import webapp
+
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        upload = webapp._Upload("job", directory / "input.vcf", directory)
+        calls = []
+
+        def step(job, phase, log_path, job_dir, script, *args):
+            if phase in ("allele_freq", "genome_summary"):
+                calls.append((phase, job_dir, script, *args))
+            return 0
+
+        with mock.patch.object(webapp, "_jobs", {}), \
+                mock.patch.object(webapp, "_run_step", side_effect=step), \
+                mock.patch.object(webapp, "_run_literature", return_value=""):
+            upload.enrich(with_rsid=0)
+        self.assertEqual(calls, [
+            ("allele_freq", directory, "build_allele_freq.py", "--genome", "result.sqlite"),
+            ("genome_summary", directory, "build_genome_summary.py", "--genome", "result.sqlite"),
+        ])
 
     def test_default_sites_path(self):
         """The default prepared-file location and its env override are what setup.sh and
