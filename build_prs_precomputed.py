@@ -22,16 +22,17 @@ server serves. Override with --genome / --prs.
 from __future__ import annotations
 
 import argparse
-import fcntl
 import os
 import sqlite3
 import sys
 import time
-from contextlib import ExitStack, closing
+from contextlib import closing
+from pathlib import Path
 
 from mcp_server import config
 from mcp_server.coverage import coverage_metadata
 from mcp_server.errors import GenoscopeError
+from mcp_server.prs_lock import prs_writer_lock, recover_upload_journals
 from mcp_server.prs_refresh import precompute_fresh
 from mcp_server.tools import (_norm_chrom, _score_models, _build_callable_lookup,
                                _prs_precompute_sig, _prs_freq_expr)
@@ -62,6 +63,11 @@ def main(argv=None) -> int:
 
     genome_path = args.genome or config.genome_db_path()
     prs_path = args.prs or config.prs_db_path()
+    # A hot journal can prevent read-only discovery of the latest upload.
+    # Retry normal selection after recovery, never guess which upload to use.
+    if not genome_path and not os.getenv("GENOME_DB") and os.path.exists(prs_path):
+        recover_upload_journals(config.SCRIPT_DIR / "uploads")
+        genome_path = config.genome_db_path()
     if not genome_path or not os.path.exists(genome_path):
         print(f"genome DB not found: {genome_path!r}", file=sys.stderr)
         return 1
@@ -71,22 +77,13 @@ def main(argv=None) -> int:
         print(f"PRS catalog DB not found: {prs_path!r} — nothing to precompute")
         return 2
 
-    # Upload and refresh must share a persistent, writable sidecar. Unlinking
-    # it could split waiters across different inodes and allow two writers.
-    with ExitStack() as stack:
-        try:
-            lock = stack.enter_context(open(genome_path + ".prs-precompute.lock", "a"))
-            fcntl.flock(lock, fcntl.LOCK_EX)
-        except OSError:
-            stack.close()
-            locked = False
-        else:
-            locked = True
-
+    genome = Path(genome_path).resolve()
+    genome_path = str(genome)
+    with prs_writer_lock(genome) as locked:
         try:
             # Recheck after waiting. Even without a lock, a read-only skip is safe.
             if args.if_stale and precompute_fresh(genome_path, prs_path):
-                with closing(sqlite3.connect(f"file:{genome_path}?mode=ro", uri=True)) as gn:
+                with closing(sqlite3.connect(genome.as_uri() + "?mode=ro", uri=True)) as gn:
                     config.require_genome_schema(gn)
                 print(f"precompute already fresh for {genome_path} — nothing to do")
                 return 0
@@ -110,6 +107,7 @@ def _coverage_revision(conn: sqlite3.Connection) -> str | None:
 def _precompute(genome_path: str, prs_path: str) -> int:
     sig = _prs_precompute_sig(prs_path)
     genome_file = os.stat(genome_path)
+    genome_uri = Path(genome_path).as_uri()
     t0 = time.time()
     print(f"genome = {genome_path}\nprs    = {prs_path}\nsig    = {sig}", flush=True)
 
@@ -117,7 +115,7 @@ def _precompute(genome_path: str, prs_path: str) -> int:
     # plus the optional callable-regions track so no-coverage sites are mean-imputed
     # rather than asserted hom-ref (see _score_models / _build_callable_lookup).
     by_pos: dict = {}
-    with closing(sqlite3.connect(f"file:{genome_path}?mode=ro", uri=True)) as gn:
+    with closing(sqlite3.connect(genome_uri + "?mode=ro", uri=True)) as gn:
         gn.row_factory = sqlite3.Row
         # The variants, track revision and intervals must be one snapshot.
         gn.execute("BEGIN")
@@ -135,7 +133,7 @@ def _precompute(genome_path: str, prs_path: str) -> int:
 
     # 2) stream prs_models per score (PK-ordered index range scan) and score it.
     rows = []
-    with closing(sqlite3.connect(f"file:{prs_path}?mode=ro", uri=True)) as prs:
+    with closing(sqlite3.connect(Path(prs_path).resolve().as_uri() + "?mode=ro", uri=True)) as prs:
         prs.row_factory = sqlite3.Row
         scores = prs.execute(
             "SELECT score_id, weight_type FROM prs_scores").fetchall()
@@ -156,7 +154,7 @@ def _precompute(genome_path: str, prs_path: str) -> int:
     # 3) Serialize the revision check and publication with coverage replacement.
     # executescript would implicitly commit before doing the schema change.
     # mode=rw prevents a concurrent removal from creating an empty genome.
-    with closing(sqlite3.connect(f"file:{genome_path}?mode=rw", uri=True, timeout=120)) as out, out:
+    with closing(sqlite3.connect(genome_uri + "?mode=rw", uri=True, timeout=120)) as out, out:
         out.execute("BEGIN IMMEDIATE")
         if not os.path.samestat(genome_file, os.stat(genome_path)):
             print("Genome replaced during scoring. Discarding stale scores.", file=sys.stderr)

@@ -2,6 +2,7 @@
 import fcntl
 import io
 import multiprocessing
+import os
 import signal
 import sqlite3
 import tempfile
@@ -11,6 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import build_prs_precomputed as builder
+from mcp_server import config, prs_lock
 from tests.test_prs import _build_genome, _build_prs
 
 WAIT = 30
@@ -36,7 +38,7 @@ def _worker(args, channel, first):
         flock(lock, operation)
         if not first:
             channel.send("acquired")
-            wait_for_parent()  # parent inspects the last committed rows
+            wait_for_parent()  # parent probes the journal before recovery
 
     class Publication(sqlite3.Connection):
         def executemany(self, sql, rows):
@@ -50,11 +52,24 @@ def _worker(args, channel, first):
             return result
 
     def observe(*args, **kwargs):
-        return connect(*args, factory=Publication, **kwargs)
+        db = connect(*args, factory=Publication, **kwargs)
+        if first and args[0].endswith("?mode=rw"):
+            # Spill pages before commit even with a small synthetic catalog.
+            db.execute("PRAGMA cache_size=2")
+            db.execute("PRAGMA cache_spill=ON")
+        return db
+
+    precompute = builder._precompute
+
+    def calculate_scores(*args):
+        if not first:
+            channel.send("recovered")
+            wait_for_parent()  # inspect the previous cache before replacement
+        return precompute(*args)
 
     with channel, patch.object(fcntl, "flock", acquire), \
             patch.object(sqlite3, "connect", observe), redirect_stdout(io.StringIO()), \
-            patch.object(builder, "_precompute", wraps=builder._precompute) as calculate:
+            patch.object(builder, "_precompute", wraps=calculate_scores) as calculate:
         result = builder.main(args)
         channel.send(("done", calculate.call_count))
     raise SystemExit(result)
@@ -74,7 +89,7 @@ class PrsLockTests(unittest.TestCase):
         self.assertEqual(len(self.fresh), 4)
 
     def rows(self):
-        with closing(sqlite3.connect(self.genome)) as db:
+        with closing(sqlite3.connect(Path(self.genome).as_uri() + "?mode=ro", uri=True)) as db:
             return db.execute("SELECT * FROM prs_precomputed ORDER BY score_id").fetchall()
 
     def make_stale(self):
@@ -94,7 +109,7 @@ class PrsLockTests(unittest.TestCase):
             return opened[-1]
 
         args = self.args + (["--if-stale"] if conditional else [])
-        with patch.object(builder, "open", open_lock, create=True), \
+        with patch.object(prs_lock, "open", open_lock, create=True), \
                 patch.object(fcntl, "flock", wraps=fcntl.flock,
                              side_effect=OSError if failure == "flock" else None) as lock, \
                 patch.object(builder, "_precompute", wraps=builder._precompute) as calculate, \
@@ -171,7 +186,23 @@ class PrsLockTests(unittest.TestCase):
         self.assertTrue(channel.poll(WAIT), f"timed out waiting for {event!r}")
         self.assertEqual(channel.recv(), event)
 
+    def expand_cache(self):
+        with closing(sqlite3.connect(self.prs)) as db, db:
+            db.executemany("INSERT INTO prs_scores VALUES (?, 'Synthetic', 'EFO_8', "
+                           "'beta', 1, 'GRCh37', NULL)", ((f"PGS_{i}",) for i in range(500)))
+            db.executemany("INSERT INTO prs_models VALUES (?, '1', 100, 'G','A',1.0,0.2,'A')",
+                           ((f"PGS_{i}",) for i in range(500)))
+        self.assertEqual(builder.main(self.args), 0)
+        self.fresh = self.rows()
+
+    def assert_hot_journal(self):
+        with self.assertRaises(sqlite3.OperationalError) as error:
+            self.rows()
+        self.assertEqual(error.exception.sqlite_errorname, "SQLITE_READONLY_ROLLBACK")
+
     def contend(self, interrupt):
+        if interrupt:
+            self.expand_cache()
         self.make_stale()
         previous = self.rows()
         lock = self.sidecar.stat()
@@ -188,9 +219,15 @@ class PrsLockTests(unittest.TestCase):
         self.assertEqual(first.exitcode, -signal.SIGKILL if interrupt else 0)
 
         self.expect(waiter, "acquired")
-        self.assertEqual(self.rows(), previous if interrupt else self.fresh)
+        if interrupt:
+            self.assert_hot_journal()
+        else:
+            self.assertEqual(self.rows(), self.fresh)
         waiter.send("continue")
         if interrupt:
+            self.expect(waiter, "recovered")
+            self.assertEqual(self.rows(), previous)
+            waiter.send("continue")
             self.expect(waiter, "staged")
         self.expect(waiter, ("done", int(interrupt)))
         second.join(WAIT)
@@ -204,3 +241,115 @@ class PrsLockTests(unittest.TestCase):
 
     def test_waiter_recovers_after_interrupted_publication(self):
         self.contend(interrupt=True)
+
+    def kill_writer(self):
+        first, publisher = self.start_worker(first=True)
+        self.expect(publisher, "staged")
+        first.kill()
+        first.join(WAIT)
+        self.assertEqual(first.exitcode, -signal.SIGKILL)
+        self.assert_hot_journal()
+
+    def test_default_cli_recovers_before_automatic_selection(self):
+        root = Path(self.genome).parent
+        latest = root / "uploads" / "new" / "result.sqlite"
+        older = root / "uploads" / "old" / "result.sqlite"
+        for path, stamp in ((latest, "2"), (older, "1")):
+            path.parent.mkdir(parents=True)
+            _build_genome(path)
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("INSERT INTO meta VALUES ('published_ns', ?)", (stamp,))
+        self.genome = self.args[1] = str(latest)
+        self.expand_cache()
+        self.make_stale()
+        self.kill_writer()
+        previous = older.read_bytes()
+        args = ["--prs", self.prs, "--if-stale"]
+        with patch.object(config, "SCRIPT_DIR", root), patch.dict(os.environ):
+            os.environ["GENOME_DB"] = str(root / "absent")
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(builder.main(args), 1)
+            self.assert_hot_journal()
+            del os.environ["GENOME_DB"]
+            self.assertIsNone(config.genome_db_path())
+            self.assertEqual(builder.main(args), 0)
+            self.assertEqual(config.genome_db_path(), str(latest))
+        self.assertEqual(self.rows(), self.fresh)
+        self.assertEqual(older.read_bytes(), previous)
+        self.assertFalse(Path(str(older) + ".prs-precompute.lock").exists())
+
+    def test_recovery_requires_an_existing_genome_and_idle_writer(self):
+        missing = Path(self.genome + ".missing")
+        Path(str(missing) + "-journal").touch()
+        self.assertFalse(prs_lock.recover_prs_journal(missing))
+        self.assertFalse(missing.exists())
+        self.assertFalse(Path(str(missing) + ".prs-precompute.lock").exists())
+
+        self.expand_cache()
+        self.kill_writer()
+
+        with self.sidecar.open("a") as owner:
+            fcntl.flock(owner, fcntl.LOCK_EX)
+            flock = fcntl.flock
+
+            def nonblocking(lock, operation):
+                self.assertEqual(operation, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                flock(lock, operation)
+
+            with patch.object(fcntl, "flock", nonblocking):
+                self.assertFalse(prs_lock.recover_prs_journal(self.genome))
+            self.assert_hot_journal()
+            with patch.object(fcntl, "flock", side_effect=OSError), redirect_stderr(io.StringIO()):
+                self.assertEqual(builder.main(self.args + ["--if-stale"]), 1)
+            self.assert_hot_journal()
+
+        self.assertTrue(prs_lock.recover_prs_journal(self.genome))
+        self.assertEqual(self.rows(), self.fresh)
+        with patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect:
+            self.assertTrue(prs_lock.recover_prs_journal(self.genome))
+            connect.assert_not_called()
+
+    def test_literal_paths_select_the_locked_genome_and_requested_catalog(self):
+        original = Path(self.genome).read_bytes()
+        flock = fcntl.flock
+
+        def nonblocking(lock, operation):
+            # A regression that locks the alias must fail instead of hanging.
+            flock(lock, operation | fcntl.LOCK_NB)
+
+        self.enterContext(patch.object(fcntl, "flock", nonblocking))
+        for suffix in (".db#2", ".db?2", "%2Edb"):
+            with self.subTest(suffix=suffix), self.sidecar.open("a") as owner:
+                fcntl.flock(owner, fcntl.LOCK_EX)
+                genome = Path(self.genome).with_name("genome" + suffix)
+                prs = Path(self.prs).with_name("prs" + suffix)
+                _build_genome(genome)
+                _build_prs(prs)
+                with closing(sqlite3.connect(genome)) as db, db:
+                    db.execute("UPDATE variants SET gt='0/0'")
+                with closing(sqlite3.connect(prs)) as db, db:
+                    db.execute("DELETE FROM prs_models WHERE score_id='PGS_OR'")
+                    db.execute("DELETE FROM prs_scores WHERE score_id='PGS_OR'")
+
+                # The original is fresh for the original catalog. The requested
+                # genome is empty and a failed lock must not report a fresh hit.
+                sidecar = Path(str(genome) + ".prs-precompute.lock")
+                sidecar.mkdir()
+                args = ["--genome", str(genome), "--prs", self.prs, "--if-stale"]
+                with redirect_stderr(io.StringIO()):
+                    self.assertEqual(builder.main(args), 1)
+                sidecar.rmdir()
+
+                args = ["--genome", str(genome), "--prs", str(prs), "--if-stale"]
+                self.assertEqual(builder.main(args), 0)
+                self.assertTrue(sidecar.is_file())
+                self.assertEqual(Path(self.genome).read_bytes(), original)
+                with closing(sqlite3.connect(genome)) as db:
+                    scores = dict(db.execute("SELECT score_id, raw_score FROM prs_precomputed"))
+                self.assertEqual(set(scores), {"PGS_BETA", "PGS_PAL", "PGS_FLIP"})
+                self.assertAlmostEqual(scores["PGS_BETA"], 0.4)
+                self.assertTrue(builder.precompute_fresh(str(genome), str(prs)))
+                with closing(sqlite3.connect(genome)) as db:
+                    db.execute("ALTER TABLE variants DROP COLUMN gq")
+                with patch.object(fcntl, "flock", side_effect=OSError), redirect_stderr(io.StringIO()):
+                    self.assertEqual(builder.main(args), 1)
