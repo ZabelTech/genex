@@ -48,8 +48,9 @@ import numpy as np
 
 from mcp_server.config import catalog_sig
 from mcp_server.coverage import chrom_aliases, chrom_key as _norm_chrom
-from mcp_server.tools import (_effect_dosage, _gt_alleles, _prs_freq_expr, _split_dosage,
-                               _PRS_SCORING_VERSION)
+from mcp_server.genotypes import gt_alleles
+from mcp_server import scoring
+from mcp_server.tools import _effect_dosage, _prs_freq_expr, _split_dosage
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 PRS_DB = str(SCRIPT_DIR / "data" / "prs.db")
@@ -159,7 +160,7 @@ def _panel_calls(records, i):
         if kind == "bi":
             alleles = ((ref, ref), (ref, alt), (alt, alt), None)[int(data[i])]
         else:
-            alleles = _gt_alleles(data[i], ref, alt)
+            alleles = gt_alleles(data[i], ref, alt)
         yield ref, alt, alleles
 
 
@@ -198,7 +199,7 @@ def _cx_eff(ea, oa, ref, alt, gts, imp):
     """Effect-allele dosage vector for a multi-allelic / indel site, per sample."""
     out = np.empty(len(gts), dtype=np.float64)
     for i, gt in enumerate(gts):
-        al = _gt_alleles(gt, ref, alt)
+        al = gt_alleles(gt, ref, alt)
         d = _effect_dosage(al, ea, oa, (ref, alt))[0] if (al and len(al) == 2) else None
         out[i] = imp if d is None else d
     return out
@@ -294,7 +295,7 @@ def _prepare_fill(conn) -> None:
 def _stamp_current(conn, panel_name: str) -> None:
     """End of a successful --fill-eaf run: distributions + panel_eaf match this code."""
     conn.executemany("INSERT OR REPLACE INTO prs_meta VALUES (?,?)",
-                     [("distributions_version", str(_PRS_SCORING_VERSION)),
+                     [("distributions_version", str(scoring.SCORING_VERSION)),
                       ("distributions_panel", panel_name)])
     conn.commit()
 
@@ -752,7 +753,7 @@ def main(argv: list[str] | None = None) -> int:
           f"({c['scores']} scores x {c['samples']} panel samples)", file=sys.stderr)
     if args.fill_eaf:
         print(f"panel_eaf filled from the panel at {c['eaf_filled']} (site, allele) keys; "
-              f"prs_meta stamped v{_PRS_SCORING_VERSION}", file=sys.stderr)
+              f"prs_meta stamped v{scoring.SCORING_VERSION}", file=sys.stderr)
     return 0
 
 

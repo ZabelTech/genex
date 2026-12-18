@@ -6,7 +6,7 @@ single-trait sketch. Ships `build_prs_models.py` + `build_prs_distributions.py`,
 `polygenic_scores` tool + directional dosage helper (`tools.py`), the
 `genome://prs/topics` resource (`resources.py`), a server-instructions line (`app.py`),
 and `tests/test_prs.py`. Reuses the existing position-join + strand machinery
-(`_gt_alleles` + the `_COMP` complement and the `snpedia_loci` position-join in
+(`genotypes.gt_alleles` + the `genotypes.COMPLEMENT` complement and the `snpedia_loci` position-join in
 `_query_findings`); effect-allele *dosage* uses a new directional helper (Design step 2).
 
 ## Motivation
@@ -116,8 +116,8 @@ through and are summed as-is. Stored, not inferred. Scores whose `weight_type` i
    `_query_findings` candidate pattern, `tools.py:1107-1129`), then aggregate per score —
    not 5,000 per-score loops (the no-filter call scores every model, so this is the hot
    path). For each model variant compute the **effect-allele dosage** — the *count* of
-   `effect_allele` copies (0/1/2), strand-aware: reuse `_gt_alleles` to read the called
-   alleles and the `_COMP` complement to strand-normalise, in a **new directional dosage
+   `effect_allele` copies (0/1/2), strand-aware: reuse `genotypes.gt_alleles` to read the called
+   alleles and the `genotypes.COMPLEMENT` complement to strand-normalise, in a **new directional dosage
    helper**. `_alleles_match` is an unordered-pair *equality* test, not a per-allele
    count, so it is **not** reused here. **Palindromic SNPs (A/T, C/G) can't be
    strand-resolved by complement alone**, so they are aligned by effect-allele frequency
@@ -197,7 +197,7 @@ through and are summed as-is. Stored, not inferred. Scores whose `weight_type` i
    Rows not in the panel stay NULL (imputed 0 on both sides, a uniform shift).
 
    **Version gate.** A successful `--fill-eaf` run rebuilds every distribution and stamps
-   `prs_meta.distributions_version = _PRS_SCORING_VERSION` (the stamp is dropped at the
+   `prs_meta.distributions_version = scoring.SCORING_VERSION` (the stamp is dropped at the
    start of the run, so an interrupted run leaves prs.db unstamped). The tool serves
    percentiles only from stamped distributions; otherwise it returns `percentile=null`
    with a `reference_distribution_outdated` caveat. Measured on a real genome, new
@@ -521,7 +521,7 @@ precompute is a per-genome step (run on upload / when the catalog changes), not 
 - `build_prs_precomputed.py` (new) — per-genome raw-score precompute → `prs_precomputed`
   in the genome DB, via the shared `tools._score_models`; replaces query-time scoring.
 - `tests/` — fixture builder imports `build_prs_models.SCHEMA` (no hand-rolled DDL).
-- `mcp_server/tools.py` — `polygenic_scores`; reuse `_gt_alleles` + `_COMP` and the
+- `mcp_server/tools.py` — `polygenic_scores`; reuse `genotypes.gt_alleles` + `genotypes.COMPLEMENT` and the
   position-join pattern, plus a **new directional dosage helper** (not `_alleles_match`);
   topic-validation error like the `order_by` whitelist.
 - `mcp_server/resources.py` — `genome://prs/topics`.

@@ -17,13 +17,13 @@ BLOCKED = ("mcp", "mcp_server.app", "mcp_server.server", "mcp_server.tools", "we
 OFFLINE = ("build_prs_distributions", "build_prs_precomputed", "mcp_server.prs_refresh",
            "build_genome_summary", "mcp_server.config", "mcp_server.coverage",
            "mcp_server.call_quality", "mcp_server.loci", "mcp_server.errors",
-           "mcp_server.prs_lock", "mcp_server.sqlite_checks")
+           "mcp_server.prs_lock", "mcp_server.sqlite_checks",
+           "mcp_server.genotypes", "mcp_server.scoring")
 
 # Delete each entry with its migration (A1 PRS, A2 summary). This also enables
 # the runtime block for that consumer without changing its test ID.
 LEGACY_TOOLS = {
-    "build_prs_distributions": ("_effect_dosage", "_gt_alleles", "_prs_freq_expr",
-                                "_split_dosage", "_PRS_SCORING_VERSION"),
+    "build_prs_distributions": ("_effect_dosage", "_prs_freq_expr", "_split_dosage"),
     "build_prs_precomputed": ("_norm_chrom", "_score_models", "_build_callable_lookup",
                               "_prs_precompute_sig", "_prs_freq_expr"),
     "mcp_server.prs_refresh": ("_PRS_PRECOMPUTED_SQL", "_prs_precompute_sig"),

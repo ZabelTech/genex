@@ -22,11 +22,12 @@ from dataclasses import dataclass, field
 from decimal import ROUND_HALF_UP, Decimal
 from itertools import pairwise
 
-from . import config, frequencies, usage
+from . import config, frequencies, scoring, usage
 from .sqlite_checks import has_columns, has_table
 from .app import mcp
 from .coverage import chrom_aliases, chrom_key, coverage_source
 from .errors import GenoscopeError, NotFound
+from .genotypes import COMPLEMENT as _COMP, gt_alleles
 from .schemas import (AncestryOut, AncestrySummary, AnnotationSummary, Article, BaseRate,
                       CallQuality, CallQualityStats, Capped, CoverageSummary, DiscoverOut,
                       ErrorOut, Evidence, Finding, FindingsOut, FrequencyBands,
@@ -128,9 +129,6 @@ def _wikitext(raw_json) -> str | None:
     return r.get("*") or r.get("slots", {}).get("main", {}).get("*")
 
 
-_COMP = {"A": "T", "T": "A", "C": "G", "G": "C"}
-
-
 def _alleles_match(user, a1, a2, orientation) -> bool:
     """True iff the user's plus-strand genotype equals the SNPedia genotype {a1,a2}
     normalised to the plus strand via SNPedia's StabilizedOrientation: when the
@@ -147,25 +145,6 @@ def _alleles_match(user, a1, a2, orientation) -> bool:
     else:
         sn = sorted([a1u, a2u])
     return u == sn
-
-
-def _gt_alleles(gt, ref, alt):
-    """User's called alleles: gt '0/1' + ref C alt T -> ['C','T']. None on no-call
-    ('./.'), missing gt, or an index outside ref/alt."""
-    if not gt:
-        return None
-    pool = [ref] + (alt.split(",") if alt else [])
-    out = []
-    for i in re.split(r"[/|]", gt.strip()):
-        # VCF indices are unsigned decimal digits. Python would otherwise
-        # resolve -1 to the last ALT and accept signed or non-ASCII input.
-        if not i.isascii() or not i.isdigit():
-            return None
-        try:
-            out.append(pool[int(i)])
-        except (ValueError, IndexError):
-            return None
-    return out
 
 
 def tool_guard(fn):
@@ -1136,7 +1115,7 @@ def _genoset_findings(min_mag, max_mag, repute, keyword, genoset=None) -> list:
     alleles = {}  # rsid -> [allele, allele] (the user's plus-strand genotype)
     try:
         for rsid, v in _resolved_genotypes(rsids).items():
-            al = _gt_alleles(v["gt"], v["ref"], v["alt"])
+            al = gt_alleles(v["gt"], v["ref"], v["alt"])
             if al and len(al) == 2:
                 alleles[rsid] = al
     except GenoscopeError:
@@ -1211,7 +1190,7 @@ def _resolved_genotypes(rsids, *, ambiguous=None):
     if not rsids:
         return {}
     with closing(config.connect_ro("snpedia")) as sn, closing(config.connect_ro("genome")) as gn:
-        return resolve_rows(sn, gn, rsids, _gt_alleles, _low_confidence, ambiguous)
+        return resolve_rows(sn, gn, rsids, gt_alleles, _low_confidence, ambiguous)
 
 
 def _user_plus_genotypes(rsids):
@@ -1349,7 +1328,7 @@ def _carried_genotypes(rsid, gene, chrom, min_mag, max_mag, repute, *, ambiguous
         v = calls.get(r["rsid"])
         if v is None or (chrom and chrom_key(v["chrom"]) != chrom_key(chrom)):
             continue
-        alleles = _gt_alleles(v["gt"], v["ref"], v["alt"])
+        alleles = gt_alleles(v["gt"], v["ref"], v["alt"])
         if not _alleles_match(alleles, r["allele1"], r["allele2"], r["orientation"]):
             continue
         carried.append((Finding(
@@ -1935,14 +1914,6 @@ def _build_callable_lookup(conn):
     return callable_at
 
 
-# Version of the scoring semantics below. It is part of the prs_precomputed signature, so
-# rows written by older scoring code read as stale (config.catalog_sig alone only tracks
-# the prs.db file). Bump on any change that alters raw scores. v2: multi-allelic/missing/
-# ==effect other_allele matched; indel vs SNV record-kind check; hom-ref fallback only
-# where the genome has no record.
-# v3: split calls, panel missing genotypes and refreshed reference alleles.
-_PRS_SCORING_VERSION = 3
-
 # Genome-only coverage changes must refresh old raw scores, but do not change
 # panel scoring. v1 handles aliases and atomic coverage changes.
 _PRS_COVERAGE_VERSION = 1
@@ -1957,7 +1928,7 @@ _PRS_PRECOMPUTED_SQL = (
 
 def _prs_precompute_sig(prs_path) -> str:
     """Signature for catalog, shared scoring semantics and genome coverage logic."""
-    return (f"{config.catalog_sig(prs_path)}:v{_PRS_SCORING_VERSION}"
+    return (f"{config.catalog_sig(prs_path)}:v{scoring.SCORING_VERSION}"
             f":coverage{_PRS_COVERAGE_VERSION}")
 
 
@@ -1984,7 +1955,7 @@ def _prs_distributions_current(conn) -> bool:
             "SELECT value FROM prs_meta WHERE key='distributions_version'").fetchone()
     except sqlite3.OperationalError:   # pre-prs_meta catalog
         return False
-    return row is not None and row[0] == str(_PRS_SCORING_VERSION)
+    return row is not None and row[0] == str(scoring.SCORING_VERSION)
 
 
 def _score_models(model_rows, by_pos, wtype, callable_at=None):
@@ -2022,12 +1993,12 @@ def _score_models(model_rows, by_pos, wtype, callable_at=None):
         recs = by_pos.get((nc, pos), [])
         if len(recs) > 1:
             dosage, pal = _split_dosage(
-                ((v["ref"], v["alt"], _gt_alleles(v["gt"], v["ref"], v["alt"]))
+                ((v["ref"], v["alt"], gt_alleles(v["gt"], v["ref"], v["alt"]))
                  for v in recs), m["effect_allele"], m["other_allele"])
             palindromic |= dosage is not None and pal
         elif recs:
             v = recs[0]
-            al = _gt_alleles(v["gt"], v["ref"], v["alt"])
+            al = gt_alleles(v["gt"], v["ref"], v["alt"])
             if al and len(al) == 2:
                 dosage, pal = _effect_dosage(al, m["effect_allele"], m["other_allele"],
                                              (v["ref"], v["alt"]))
@@ -3608,7 +3579,7 @@ _FALLBACK_PANEL_NOTE = ("population could not be inferred; percentiles and rarit
 
 
 def _plus_genotype(row):
-    al = _gt_alleles(row["gt"], row["ref"], row["alt"])
+    al = gt_alleles(row["gt"], row["ref"], row["alt"])
     return ";".join(sorted(a.upper() for a in al)) if al else None
 
 
@@ -4921,7 +4892,7 @@ def _determine_genotype(gn, trait, ctx) -> _Geno:
 def _reduce_matching_rows(matching, ref, alt):
     """Matching rows of one site -> (row, sorted allele pair) | reason token."""
     allowed = {ref, alt}
-    pairs = [(r, _gt_alleles(r["gt"], r["ref"], r["alt"])) for r in matching]
+    pairs = [(r, gt_alleles(r["gt"], r["ref"], r["alt"])) for r in matching]
     if any(a is None or len(a) != 2 for _, a in pairs):
         return "no_call"
     pairs = [(r, tuple(sorted(x.upper() for x in a))) for r, a in pairs]

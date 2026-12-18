@@ -2,7 +2,7 @@
 ([[prs-scoring]]), and keep a scale-to-zero Fly machine awake while background work runs.
 
 A precompute goes stale when prs.db is replaced (catalog signature) or the scoring code
-changes (_PRS_SCORING_VERSION) — i.e. after a data rollout or a deploy. Both the webapp's
+changes (scoring.SCORING_VERSION) — i.e. after a data rollout or a deploy. Both the webapp's
 startup and a polygenic_scores query that finds no fresh precompute call
 `refresh_prs_precompute()`, which runs build_prs_precomputed.py for the served genome in
 a background thread (deduplicated in-process; serialised across processes by the

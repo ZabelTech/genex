@@ -27,6 +27,7 @@ import build_prs_distributions as panel
 import build_prs_models as catalog
 import build_prs_precomputed as precompute
 from mcp_server import tools
+from mcp_server.genotypes import gt_alleles
 from mcp_server.prs_refresh import precompute_fresh
 from mcp_server.schemas import ErrorOut
 from webapp import DDL
@@ -546,7 +547,7 @@ class PrsRegressionTests(unittest.TestCase):
 
     def test_missing_other_does_not_make_symbolic_alleles_observed(self):
         for alt, gt in ((".", "1/1"), ("*", "0/1"), ("<NON_REF>", "1/1")):
-            alleles = tools._gt_alleles(gt, "A", alt)
+            alleles = gt_alleles(gt, "A", alt)
             self.assertIsNone(tools._effect_dosage(alleles, "A", None, ("A", alt))[0])
         self.assertEqual(tools._effect_dosage(["A", "A"], "A", None, ("A", "."))[0], 2)
 

@@ -6,17 +6,18 @@ from unittest.mock import patch
 
 from mcp_server.errors import NotFound
 from mcp_server import tools
+from mcp_server.genotypes import gt_alleles
 
 
 class IndexTests(unittest.TestCase):
     def test_invalid_indices_cannot_select_an_allele(self):
         for gt in ["-1/-1", "0/-2", "+1/0", "0/ 1", "１/１", "0/.", "0|3", "0/1_0", ""]:
             with self.subTest(gt=gt):
-                self.assertIsNone(tools._gt_alleles(gt, "G", "A,T"))
+                self.assertIsNone(gt_alleles(gt, "G", "A,T"))
 
     def test_valid_indices_and_phase_keep_their_meaning(self):
         for gt, pair in [("1", ["A"]), ("2|0", ["T", "G"]), ("1/2", ["A", "T"])]:
-            self.assertEqual(tools._gt_alleles(gt, "G", "A,T"), pair)
+            self.assertEqual(gt_alleles(gt, "G", "A,T"), pair)
 
     def test_liftover_requires_a_unique_target_and_resolves_mt(self):
         with tempfile.NamedTemporaryFile() as chain, patch.object(

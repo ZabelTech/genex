@@ -33,7 +33,7 @@ import numpy as np
 import build_prs_distributions
 import build_prs_models
 import build_prs_precomputed
-from mcp_server import config, prs_refresh
+from mcp_server import config, prs_refresh, scoring
 from mcp_server.resources import prs_topics_resource
 from mcp_server.schemas import ErrorOut, PrsOut
 from mcp_server.tools import polygenic_scores
@@ -68,9 +68,8 @@ def _build_genome(path):
 def _stamp_current(c):
     """Mark a fixture prs.db's distributions as built by the current scoring code
     (what build_prs_distributions --fill-eaf writes); unstamped ones are withheld."""
-    from mcp_server.tools import _PRS_SCORING_VERSION
     c.execute("INSERT OR REPLACE INTO prs_meta VALUES ('distributions_version', ?)",
-              (str(_PRS_SCORING_VERSION),))
+              (str(scoring.SCORING_VERSION),))
 
 
 def _build_prs(path):
@@ -1168,7 +1167,7 @@ class PrsAutoRefreshTests(unittest.TestCase):
             self.assertIn("skipped (fresh)", messages.output[0])
             self.assertIn("skipped (missing input)", messages.output[1])
             # a scoring-code change makes it stale again
-            with mock.patch("mcp_server.tools._PRS_SCORING_VERSION", 999):
+            with mock.patch.object(scoring, "SCORING_VERSION", 999):
                 self.assertFalse(prs_refresh.precompute_fresh(genome, prs))
 
     def test_deduplicates_while_running_and_retries_after_failures(self):
@@ -1661,14 +1660,14 @@ class PrsPrecomputeSignatureTests(unittest.TestCase):
         """The anti-drift guarantee: one helper feeds both readers, so a scoring-version
         change invalidates them in lock step. If a reader built its own signature, this
         is where the two would disagree."""
-        from mcp_server import tools
         from mcp_server.tools import _has_precomputed_prs
-        with mock.patch.object(tools, "_PRS_SCORING_VERSION", 9999), \
+        with mock.patch.object(scoring, "SCORING_VERSION", 9999), \
                 mock.patch("mcp_server.prs_refresh.refresh_prs_precompute",
-                           return_value=False):
+                           return_value=False) as refresh:
             self.assertFalse(_has_precomputed_prs())
             self.assertIsInstance(run(polygenic_scores(score_id="PGS_BETA",
                                                        min_coverage=0.0)), ErrorOut)
+        refresh.assert_called_once()
         self.assertTrue(_has_precomputed_prs())        # restored with the version
 
 

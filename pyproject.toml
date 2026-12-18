@@ -4,8 +4,10 @@ include = [
     "upload_jobs.py",
     "mcp_server/call_quality.py",
     "mcp_server/coverage.py",
+    "mcp_server/genotypes.py",
     "mcp_server/loci.py",
     "mcp_server/prs_lock.py",
+    "mcp_server/scoring.py",
     "mcp_server/sqlite_checks.py",
 ]
 
@@ -18,8 +20,10 @@ files = [
     "upload_jobs.py",
     "mcp_server/call_quality.py",
     "mcp_server/coverage.py",
+    "mcp_server/genotypes.py",
     "mcp_server/loci.py",
     "mcp_server/prs_lock.py",
+    "mcp_server/scoring.py",
     "mcp_server/sqlite_checks.py",
 ]
 follow_imports = "silent"

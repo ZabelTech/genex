@@ -29,8 +29,9 @@ from .app import mcp
 from .call_quality import clear_winner, independent_references
 from .errors import GenoscopeError, NotFound
 from .schemas import Capped, ErrorOut
+from .genotypes import gt_alleles
 from .sqlite_checks import has_table
-from .tools import (_PLACEHOLDER_ALTS, _callable_status, _gt_alleles,
+from .tools import (_PLACEHOLDER_ALTS, _callable_status,
                     _looks_like_wgs, _low_confidence, tool_guard)
 
 _log = logging.getLogger("genoscope.pgx")
@@ -537,7 +538,7 @@ def resolve_site(ctx: _Ctx, site: dict) -> SiteCall:
         # for another split ALT says nothing about this allele's dosage.
         by_alt, missing = {}, False
         for r, R, A, _kind, alt in matching:
-            got = _gt_alleles(r["gt"], R, A)
+            got = gt_alleles(r["gt"], R, A)
             if got is None or len(got) != 2:
                 # Diagnose a selected unknown allele before reporting missing calls,
                 # independent of the order in which the VCF records were loaded.

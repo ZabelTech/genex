@@ -24,7 +24,7 @@ from unittest import mock
 import build_prs_models
 import build_prs_precomputed
 import build_pubtypes
-from mcp_server import tools, usage
+from mcp_server import scoring, tools, usage
 from mcp_server.app import mcp
 from mcp_server.schemas import (DiscoverOut, ErrorOut, Evidence, Finding, FindingsOut,
                                 Insight, LiteratureOut, PrsOut)
@@ -315,7 +315,7 @@ def _build_prs(path, specs, stamped=True):
     # prs.db after the precompute may or may not stale it.
     if stamped:
         c.execute("INSERT OR REPLACE INTO prs_meta VALUES ('distributions_version', ?)",
-                  (str(tools._PRS_SCORING_VERSION),))
+                  (str(scoring.SCORING_VERSION),))
     for s in specs:
         c.execute("INSERT INTO prs_scores VALUES (?,?,?,?,?,?,?)",
                   (s["id"], s["rep"], s["efo"], "beta", s["total"], "GRCh37", None))
