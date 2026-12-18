@@ -27,7 +27,7 @@ import build_pubtypes
 from tests.interface_contract import next_args
 from mcp_server import finding_evidence, findings, rarity
 from mcp_server import call_quality, trait_rules
-from mcp_server import discovery, scoring, usage
+from mcp_server import discovery, discovery_ranking, scoring, usage
 from mcp_server.polygenic_scores import PERF_MISSING_NOTE
 from mcp_server.app import mcp
 from mcp_server.schemas import (CallQuality, DiscoverOut, ErrorOut, Evidence, Finding,
@@ -650,18 +650,33 @@ class PureHelperTests(unittest.TestCase):
 
     def test_lens_key_low_confidence_sorts_last_then_lens_keys(self):
         ev = lambda g: Evidence(grade=g, basis="b")
-        mk = lambda id_, mag, g, low, freq=0.02: discovery._Cand(
+        mk = lambda id_, mag, g, low, freq=0.02: discovery_ranking.GenotypeCandidate(
             kind="genotype", id=id_, title="t", evidence=ev(g), magnitude=mag, repute="Good",
             rarity=Rarity(population="EUR", genotype_freq=freq, phrase="p"),
             call=CallQuality(low_confidence=low))
         a, b, c = mk("a", 2.0, "B", False), mk("b", 5.0, "A", False), mk("c", 9.0, "A", True, 0.001)
-        self.assertEqual([x.id for x in sorted([c, a, b], key=lambda x: discovery._lens_key("good_news", x))],
+        self.assertEqual([x.id for x in sorted([c, a, b], key=lambda x: discovery_ranking.genotype_key("good_news", x))],
                          ["b", "a", "c"])             # grade, then magnitude; low-conf last
-        self.assertEqual([x.id for x in sorted([c, a, b], key=lambda x: discovery._lens_key("risks", x))],
+        self.assertEqual([x.id for x in sorted([c, a, b], key=lambda x: discovery_ranking.genotype_key("risks", x))],
                          ["b", "a", "c"])             # magnitude desc, low-conf last
         d = mk("d", 1.0, "D", False, 0.01)
-        self.assertEqual([x.id for x in sorted([a, b, c, d], key=lambda x: discovery._lens_key("surprising", x))],
+        self.assertEqual([x.id for x in sorted([a, b, c, d], key=lambda x: discovery_ranking.genotype_key("surprising", x))],
                          ["d", "b", "a", "c"])        # freq asc: d(0.01) first, c last
+
+
+    def test_lens_keys_distinguish_magnitude_grade_and_id_ties(self):
+        def candidate(id_, grade, magnitude):
+            return discovery_ranking.GenotypeCandidate(
+                kind="genotype", id=id_, title=id_, evidence=Evidence(grade=grade, basis=""),
+                magnitude=magnitude, repute="Good")
+
+        candidates = [candidate("b", "B", 2), candidate("a", "B", 2),
+                      candidate("c", "C", 3), candidate("d", None, 2)]
+        for lens, ids in (("good_news", ["a", "b", "c", "d"]),
+                          ("risks", ["c", "a", "b", "d"])):
+            with self.subTest(lens=lens):
+                ordered = sorted(candidates, key=lambda c: discovery_ranking.genotype_key(lens, c))
+                self.assertEqual([c.id for c in ordered], ids)
 
 
 # ─── genotype / genoset lenses over the fixture world ────────────────────────

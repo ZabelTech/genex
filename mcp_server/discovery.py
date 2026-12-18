@@ -13,11 +13,11 @@ from decimal import Decimal
 
 from . import (ancestry_inference, call_quality, config, genome_context, genotype_calls,
                retrieval, trait_panel, trait_rules)
-from . import finding_evidence, findings
+from . import discovery_ranking, finding_evidence, findings
 from . import polygenic_scores as prs_feature
 from . import rarity as rarity_text
 from .errors import GenoscopeError, NotFound
-from .schemas import (BaseRate, CallQuality, DiscoverOut, Evidence, Finding, GwasStatement,
+from .schemas import (BaseRate, CallQuality, DiscoverOut, Evidence, GwasStatement,
                       Insight, Rarity)
 from .sqlite_checks import has_table
 
@@ -33,7 +33,6 @@ _DISCOVER_TAIL_PERCENT = 5.0
 _DISCOVER_LIMIT_MAX = 25
 _DISCOVER_LENSES = ("surprising", "good_news", "risks", "polygenic_extremes", "fun",
                     "highlights", "actionable")
-_GRADE_NULL = 4
 _MISSING_POP_FREQ_NOTE = ("population frequency table (pop_freq) is not built; "
                           "genotype rarity is unavailable")
 _ARTIFACT_SENTENCE = (" A value beyond every reference individual can also indicate a "
@@ -460,47 +459,6 @@ def _gwas_for_rsids(rsids):
     return out, None
 
 
-@dataclass
-class _Cand:
-    """One genotype/genoset candidate on its way from grading to the envelope."""
-    kind: str                       # "genotype" | "genoset"
-    id: str
-    title: str
-    evidence: Evidence
-    magnitude: float | None
-    repute: str | None
-    gene: str | None = None
-    genotype: str | None = None
-    finding: Finding | None = None
-    rarity: Rarity | None = None
-    caveats: list = field(default_factory=list)
-    call: CallQuality | None = None
-    clump_size: int = 1
-    # The SNPedia blurb (genotype) or the genoset summary: `_sensitivity` reads it, and it
-    # is not recoverable from the finished Insight (there it is folded into `title`).
-    summary: str | None = None
-    associations: list = field(default_factory=list)   # GwasStatement; genotypes only
-
-    @property
-    def low_conf(self) -> bool:
-        return bool(self.call and self.call.low_confidence)
-
-    @property
-    def grade_ord(self) -> int:
-        g = self.evidence.grade
-        return trait_rules.GRADE_ORDER[g] if g else _GRADE_NULL
-
-
-def _lens_key(lens, c):
-    """Total order per lens (low-confidence calls last, then the lens keys, ending in id)."""
-    mag = -(c.magnitude or 0.0)
-    if lens == "surprising":
-        return (c.low_conf, c.rarity.genotype_freq, c.grade_ord, mag, c.id)
-    if lens == "good_news":
-        return (c.low_conf, c.grade_ord, mag, c.id)
-    return (c.low_conf, mag, c.grade_ord, c.id)       # risks
-
-
 def _withheld_note(n, min_evidence) -> str:
     """D30: the suggested bar is the NEXT LOWER grade, not a hard-coded 'C'. At
     min_evidence='A' the old text told the caller to pass 'C', skipping 'B'; at 'C' it
@@ -554,7 +512,9 @@ class _PrsResult(_LensResult):
     base_rate: BaseRate | None = None
 
 
-def _drill_next(c, evidence_pmids, pop) -> list:
+def _drill_next(
+    c: discovery_ranking.GenotypeCandidate, evidence_pmids: list[str], pop: str | None,
+) -> list[str]:
     nxt = []
     if c.kind == "genotype":
         arg = f", population={pop!r}" if pop else ""
@@ -564,7 +524,10 @@ def _drill_next(c, evidence_pmids, pop) -> list:
     return nxt
 
 
-def _cand_insight(c, lens, pop) -> Insight:
+def _cand_insight(
+    c: discovery_ranking.GenotypeCandidate, lens: str, pop: str | None,
+) -> Insight:
+    assert c.evidence is not None  # grading precedes insight construction
     caveats = list(c.caveats)
     if c.clump_size > 1:
         caveats.append(f"correlated_with_{c.clump_size - 1}_other_findings")
@@ -602,7 +565,7 @@ def _discover_genotype_lenses(lens, min_evidence, pop, has_pf, limit, offset):
         dp, gq, filt = row["dp"], row["gq"], row["filter"]
         low = call_quality.low_confidence(dp, gq, filt)
         caveats = ([rcav] if rcav else []) + (["low_confidence_call"] if low else [])
-        cands.append(_Cand(
+        cands.append(discovery_ranking.GenotypeCandidate(
             kind="genotype", id=f.id, title=_genotype_title(f.gene, f.id, f.genotype,
                                                            f.summary),
             evidence=None, magnitude=f.magnitude, repute=f.repute, gene=f.gene,
@@ -611,37 +574,27 @@ def _discover_genotype_lenses(lens, min_evidence, pop, has_pf, limit, offset):
             call=CallQuality(dp=dp, gq=gq, filter=filt, low_confidence=low)))
     gs_by_id = {g.id: g for g in genosets}
     for g in genosets:
-        cands.append(_Cand(kind="genoset", id=g.id, title=_genoset_title(g.summary, g.id),
-                           evidence=None, magnitude=g.magnitude, repute=g.repute,
-                           summary=g.summary))
+        cands.append(discovery_ranking.GenotypeCandidate(
+            kind="genoset", id=g.id, title=_genoset_title(g.summary, g.id),
+            evidence=None, magnitude=g.magnitude, repute=g.repute, summary=g.summary))
     ev_rs, ev_gs, notes = _discover_evidence(
         sorted({c.id for c in cands if c.kind == "genotype"}),
         [gs_by_id[c.id] for c in cands if c.kind == "genoset"])
+    kept, withheld_ids = [], []
     for c in cands:
         c.evidence = (ev_rs if c.kind == "genotype" else ev_gs)[c.id]
-    # min_evidence: keep grade >= it; a null grade (degraded) is never filtered.
-    kept = [c for c in cands if c.evidence.grade is None or
-            finding_evidence.meets_minimum_grade(c.evidence.grade, min_evidence)]
-    withheld = len(cands) - len(kept)
-    kept_ids = {id(c) for c in kept}
-    withheld_ids = [c.id for c in cands if id(c) not in kept_ids]
-    # One lead per clump (the lens's best, not the highest magnitude); genosets unclumped.
-    geno = [c for c in kept if c.kind == "genotype"]
-    warning = findings.assign_clumps([c.finding for c in geno], blocks, pop)
+        grade = c.evidence.grade
+        # Missing corpus grades stay eligible when discovery degrades.
+        if grade is None or finding_evidence.meets_minimum_grade(grade, min_evidence):
+            kept.append(c)
+        else:
+            withheld_ids.append(c.id)
+    withheld = len(withheld_ids)
+    warning = findings.assign_clumps([c.finding for c in kept if c.finding is not None],
+                                     blocks, pop)
     if warning:
         notes.append(warning)
-    groups, leads = {}, []
-    for c in geno:
-        if c.finding.clump_id is None:
-            leads.append(c)
-        else:
-            groups.setdefault(c.finding.clump_id, []).append(c)
-    for members in groups.values():
-        lead = min(members, key=lambda c: _lens_key(lens, c))
-        lead.clump_size = len(members)
-        leads.append(lead)
-    ordered = sorted(leads + [c for c in kept if c.kind == "genoset"],
-                     key=lambda c: _lens_key(lens, c))
+    ordered = discovery_ranking.rank_genotypes(lens, kept)
     total = len(ordered)
     page = ordered[offset:offset + limit]
     # GWAS statements for the page's SNPedia genotypes (spec §1.3, §9). `highlights`
@@ -722,8 +675,7 @@ def _discover_prs(pop, min_evidence, limit, offset) -> _PrsResult:
                 if finding_evidence.meets_minimum_grade(grade[f.score_id], min_evidence)]
     withheld = [(f, k) for f, k in tails
                 if not finding_evidence.meets_minimum_grade(grade[f.score_id], min_evidence)]
-    eligible.sort(key=lambda fk: (-abs(fk[0].percentile - 50),
-                                  trait_rules.GRADE_ORDER[grade[fk[0].score_id]], fk[0].score_id))
+    eligible.sort(key=lambda fk: discovery_ranking.prs_key(fk[0], grade[fk[0].score_id]))
     total = len(eligible)
     insights = []
     for f, k in eligible[offset:offset + limit]:
@@ -1045,7 +997,7 @@ def _discover_pgx(min_evidence) -> _LensResult:
             "result differs from ordinary care; pharmacogenomics(gene=...) reports them")
     kept = sorted((i for i in cands
                    if finding_evidence.meets_minimum_grade(i.evidence.grade, min_evidence)),
-                  key=lambda i: (trait_rules.GRADE_ORDER[i.evidence.grade], i.id))
+                  key=discovery_ranking.pgx_key)
     below_bar = [i.id for i in cands
                  if not finding_evidence.meets_minimum_grade(i.evidence.grade, min_evidence)]
     # total_matches is the count AFTER the min_evidence filter, as every other source
@@ -1323,8 +1275,8 @@ def _model_insight(model, ev, pop, in_corpus, retracted):
                  else f"Not determined: {_FUN_MODEL_REASON_TEXT[ev.reason]}."),
         self_check=model["self_check"] if det and not indeterminate else None,
         category=model["category"])
-    key = (not det or indeterminate, low, outside, trait_rules.GRADE_ORDER[evid["grade"]],
-           model["file_index"])
+    key = discovery_ranking.fun_key(not det or indeterminate, low, outside,
+                                    evid["grade"], model["file_index"])
     return key, ins, bool(det and ev.assumed)
 
 
@@ -1467,8 +1419,9 @@ def _discover_fun(pop, gate_pop, min_evidence, limit, offset, only_ids=None,
                                      gene=t.get("gene"), rsid=snp["rsid"]),
             call=call, caveats=caveats, clump_size=1, next=nxt,
             outcome=out["sentence"], self_check=t["self_check"], category=t["category"])
-        ranked.append(((False, bool(call and call.low_confidence), outside,
-                        trait_rules.GRADE_ORDER[ev["grade"]], t["file_index"]), ins, g.assumed))
+        key = discovery_ranking.fun_key(False, bool(call and call.low_confidence),
+                                        outside, ev["grade"], t["file_index"])
+        ranked.append((key, ins, g.assumed))
     for m, e in evals:
         ranked.append(_model_insight(m, e, pop, in_corpus, retracted))
     ranked.sort(key=lambda x: x[0])
@@ -1499,7 +1452,6 @@ _DECK_SOURCE_LIMIT = 25     # each source is cut here BEFORE the deck is built (
 _HIGHLIGHTS_LIMIT = 8       # D8; every other lens keeps 5
 _LENS_LIMIT = 5
 _LOWER_GRADE = {"A": "B", "B": "C", "C": "D"}
-_ACTIONABLE_VALUES = ("prescribing", "lifestyle")
 _CLINICAL_NEXT = "clinical_variants()"
 
 
@@ -1614,29 +1566,6 @@ def _deck_notes(names, results, unavailable):
     return notes
 
 
-def _round_robin(lists):
-    """One item per source per round, in the fixed source order, each source keeping its
-    own order; no scores are compared across sources. When a source's next item has an id
-    already taken (the same rsID can be both `surprising` and `good_news`), it advances to
-    its following item WITHIN THE SAME ROUND, so a duplicate costs the deck no slot."""
-    pos = [0] * len(lists)
-    taken, out = set(), []
-    while True:
-        progressed = False
-        for k, lst in enumerate(lists):
-            while pos[k] < len(lst):
-                item = lst[pos[k]]
-                pos[k] += 1
-                if item.id in taken:
-                    continue
-                taken.add(item.id)
-                out.append(item)
-                progressed = True
-                break
-        if not progressed:
-            return out
-
-
 def _discover_highlights(min_evidence, population, limit, offset) -> _DeckResult:
     """The default lens (D13): a short, varied deck, round-robin over the five sources.
 
@@ -1650,8 +1579,8 @@ def _discover_highlights(min_evidence, population, limit, offset) -> _DeckResult
     pop, src, pop_notes, has_pf, gate_pop = _deck_prelude(population)
     results, unavailable = _deck_sources(_HIGHLIGHT_SOURCES, min_evidence, pop, has_pf,
                                          gate_pop)
-    interleaved = _round_robin([results[n].insights for n in _HIGHLIGHT_SOURCES
-                                if n in results])
+    interleaved = discovery_ranking.round_robin(
+        [results[n].insights for n in _HIGHLIGHT_SOURCES if n in results])
     total = len(interleaved)
     page = interleaved[offset:offset + limit]
     w = _deck_withheld(results)
@@ -1692,17 +1621,8 @@ def _discover_actionable(min_evidence, population, limit, offset) -> _DeckResult
     # undetermined for a lens that could never show them (spec §7).
     results, unavailable = _deck_sources(_ACTIONABLE_SOURCES, min_evidence, pop, has_pf,
                                          gate_pop, only_ids=_LIFESTYLE_PANEL_IDS)
-    items = []
-    for si, name in enumerate(_ACTIONABLE_SOURCES):
-        r = results.get(name)
-        if r is None:
-            continue
-        for j, i in enumerate(r.insights):
-            if i.actionability in _ACTIONABLE_VALUES:
-                items.append((_ACTIONABLE_VALUES.index(i.actionability),
-                              trait_rules.GRADE_ORDER[i.evidence.grade], si, j, i))
-    items.sort(key=lambda t: t[:4])
-    insights = [t[-1] for t in items]
+    insights = discovery_ranking.rank_actionable(
+        [results[n].insights for n in _ACTIONABLE_SOURCES if n in results])
     total = len(insights)
     page = insights[offset:offset + limit]
     w = _deck_withheld(results)

@@ -24,7 +24,7 @@ from unittest import mock
 
 from tests.interface_contract import next_args
 from mcp_server import trait_panel
-from mcp_server import clinical, config, discovery, pgx
+from mcp_server import clinical, config, discovery, discovery_ranking, pgx
 from mcp_server.errors import GenoscopeError, NotFound
 from mcp_server.schemas import DiscoverOut, ErrorOut, Evidence, GwasStatement, Insight
 from mcp_server.server import mcp          # registers every tool
@@ -844,7 +844,7 @@ class RoundRobinTests(unittest.TestCase):
         lists = [[stub_insight(f"f{i}") for i in range(3)],
                  [stub_insight(f"s{i}") for i in range(2)],
                  [stub_insight("p0")]]
-        self.assertEqual([i.id for i in discovery._round_robin(lists)],
+        self.assertEqual([i.id for i in discovery_ranking.round_robin(lists)],
                          ["f0", "s0", "p0", "f1", "s1", "f2"])
 
     def test_a_duplicate_id_costs_the_deck_no_slot(self):
@@ -853,11 +853,11 @@ class RoundRobinTests(unittest.TestCase):
         costs the deck no slot: source 2 contributes `c` in round 1, not in round 2."""
         lists = [[stub_insight("a"), stub_insight("b")],
                  [stub_insight("a"), stub_insight("c")]]
-        self.assertEqual([i.id for i in discovery._round_robin(lists)], ["a", "c", "b"])
+        self.assertEqual([i.id for i in discovery_ranking.round_robin(lists)], ["a", "c", "b"])
 
     def test_the_first_source_to_offer_an_id_keeps_it(self):
         lists = [[stub_insight("x", "fun")], [stub_insight("x", "snpedia")]]
-        out = discovery._round_robin(lists)
+        out = discovery_ranking.round_robin(lists)
         self.assertEqual([(i.id, i.source) for i in out], [("x", "fun")])
 
 
@@ -1304,12 +1304,10 @@ class ActionableTests(unittest.TestCase):
         self.assertFalse([n for n in out.notes if "held back" in n], out.notes)
 
     def test_only_the_two_actionability_values_reach_the_lens(self):
-        self.assertEqual(discovery._ACTIONABLE_VALUES,
-                         ("prescribing", "lifestyle"))
         out = self.act(self.world("m"), min_evidence="D", limit=25)
         self.assertTrue(out.insights)
         for i in out.insights:
-            self.assertIn(i.actionability, discovery._ACTIONABLE_VALUES, i.id)
+            self.assertIn(i.actionability, ("prescribing", "lifestyle"), i.id)
 
 
 class UndeterminedModelTests(unittest.TestCase):
