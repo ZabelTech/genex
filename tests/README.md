@@ -238,8 +238,13 @@ multiplication with addition. It checks all 68 mutation sites against the review
 sites. It records each target's totals and fails
 on invalid, unexecuted or unexplained changes. Review the four equivalent
 expressions in [check_mutations.py](check_mutations.py) when changing
-these functions. The image check builds Git HEAD and verifies the commit
-through the running service. It never uses an existing data volume.
+these functions. By default the image check builds Git HEAD, verifies the
+commit through the running service and removes its test tag on exit. For
+release verification, run `python -m tests.check_image --image-id "$image_id"`
+with the retained image's full local `sha256:` ID. The checker verifies the
+configured commit against Git HEAD and runs the same package and service
+checks, including `/health`, on fresh volumes. It leaves the image available
+for the migration rehearsal.
 
 The suite includes the [independent comparisons](data/evidence/README.md).
 For a model or panel change, also follow the full ancestry instructions
@@ -256,27 +261,73 @@ and [test_review_loci.py](test_review_loci.py).
 
 ## Scheduled and manual performance checks
 
-```sh
-GENOSCOPE_CHECK_TIMING=1 PYTHONHASHSEED=37 python -m unittest -v \
-  tests.test_finer_ancestry.SizeAndSpeedTests.test_full_size_panel_returns_a_result_or_reason
-python -m tests.check_scale
+Run SCALE from a clean checkout of the frozen candidate with both comparison
+commits available locally. Use Ubuntu 24.04, Python 3.12 and the same pinned
+Python and native tool versions throughout. Reserve a dedicated runner or
+wait for VERIFY and DRILL to finish on a shared host. Use the same two CPUs
+for both comparisons. The commands below use the first two available CPUs.
+
+```bash
+set -o pipefail
+mkdir -p test-results/scale
+scale_cpus=$(python -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0))[:2])))')
 ```
 
-The ancestry limit is five seconds for each of the cold call and the
-fastest of three warm calls. The upload benchmark uses Ubuntu 24.04,
-two CPUs, Python 3.12 and hash seed 37. It alternates five clean archives
-each of baseline `7dda8acef33527ac997a03a8239eba7dea2f1887` and HEAD
-on the same runner. Both revisions must exist locally. The generator
-creates four million synthetic A>G rows on 22 autosomes and one catalog
-rsID per chromosome. The input, references and indexes are checksummed.
-Each trial includes a fresh authenticated multipart upload, publication,
-exact row counts, expected pipeline outcomes and 66 typed variant queries
-at the first, second and final site on each chromosome.
+Run the synthetic ancestry timing check. The limit is five seconds for each
+of the cold call and the fastest of three warm calls.
 
-The report compares median upload-to-publication time, largest individual
-process peak RSS in KiB (Linux `ru_maxrss`, including completed children)
-and median per-trial query latency. Over 20% slower or larger raises a
-warning. An incorrect result, failed phase, process failure or 25-minute
-trial timeout fails the job. For a short rehearsal run
-`python -m tests.check_scale --variants 2200`. Keep that result separate
-from the four-million-row baseline.
+```sh
+taskset -c "$scale_cpus" tests/offline.sh env GENOSCOPE_CHECK_TIMING=1 PYTHONHASHSEED=37 \
+  python -m unittest -v tests.test_finer_ancestry.SizeAndSpeedTests.test_full_size_panel_returns_a_result_or_reason \
+  2>&1 | tee test-results/scale/ancestry.log
+```
+
+Run each upload comparison as a separate command. The first uses the
+scheduled job's default baseline, `7dda8acef33527ac997a03a8239eba7dea2f1887`.
+Run the second comparison outside the scheduled job's time budget.
+
+```sh
+taskset -c "$scale_cpus" tests/offline.sh python -m tests.check_scale \
+  2>&1 | tee test-results/scale/7dda8ac.log
+taskset -c "$scale_cpus" tests/offline.sh python -m tests.check_scale \
+  --baseline 12ce32d1d9d02051c576012bdd353cfd964ad151 \
+  2>&1 | tee test-results/scale/12ce32d.log
+```
+
+Each comparison alternates five baseline and candidate pairs using the
+candidate's runner, fresh Git archives, hash seed 37 and the same fixture
+files. The generator creates four million synthetic A>G rows across 22
+autosomes with one catalog rsID per chromosome. Compare the logged SHA-256
+checksums for the VCF, reference files and local catalog inputs across runs.
+Each trial submits an authenticated multipart upload through FastAPI's
+in-process test client. Both historical and current upload paths must
+publish and select the new database, write the expected row and rsID counts,
+and report the same completed and skipped pipeline phases. The trial checks
+66 typed `query_variant` results at the first, second and final site on each
+chromosome. Connected MCP sessions are covered by VERIFY.
+
+The current fixture pads chr1 to its GRCh37 reference length for preflight.
+Use fresh pairs for both baselines so every revision gets that fixture. The
+candidate's upload includes durable selection work. With an empty local PMID
+index, the historical revisions start the metadata and full-text scripts to
+record skips. The candidate records those skips within the worker.
+
+The report compares the median of five trial values for each revision.
+
+- `upload_s` measures elapsed seconds from the multipart POST to the first
+  observation of the terminal job after publication. The runner polls the
+  internal job registry every 50 ms.
+- `query_s` is the median of the 66 direct, awaited tool calls in a trial.
+  It includes genome selection, lookup and tool-level response checks, such
+  as measuring the serialized result to enforce the size limit. MCP wire
+  encoding and transport are outside the timed interval.
+- `peak_kib` is the largest individual process peak RSS in KiB through the
+  trial, using Linux `ru_maxrss` for the worker and reaped children.
+
+Keep the raw trial logs and dependency versions with the frozen SHA.
+Recompute the reported medians and investigate each warning over 20% slower
+or larger. An incorrect result, failed phase, process failure or 25-minute
+trial timeout fails the comparison. Record the failed pair and any timeout.
+For a rehearsal, append `--variants 2200` to each upload command and use
+separate logs. The row count changes while the same checks and number of pairs
+apply.
