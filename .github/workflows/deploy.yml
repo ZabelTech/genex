@@ -1,24 +1,25 @@
 name: Deploy
 
-# Autodeploy to Fly.io after the tests workflow passes on main. Gating on workflow_run
-# (rather than a bare push trigger) means a red suite blocks the deploy. The branches
-# filter keeps this to main only — tests also runs on PRs/other branches, which must never
-# ship. FLY_API_TOKEN is a deploy-scoped token (fly tokens create deploy) stored as a repo
-# secret.
+# Only successful main pushes can ship automatically. Rollback is a separate
+# operator action using the saved image and matching volume, never a tests rerun.
 on:
   workflow_run:
     workflows: ["tests"]
     types: [completed]
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   deploy:
-    # Only when the upstream tests run actually succeeded.
     if: github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     concurrency:
+      # Serialize Fly deployments. A late rerun must neither interrupt a running
+      # deployment nor replace a pending one before we can check the tip.
       group: deploy-fly
-      cancel-in-progress: true
+      queue: max
     steps:
       - uses: actions/checkout@v5
         with:
@@ -28,7 +29,20 @@ jobs:
         with:
           version: "0.5.38"
 
-      - name: Deploy
-        run: flyctl deploy --remote-only --build-arg GIT_COMMIT_SHA=${{ github.event.workflow_run.head_sha }}
+      - name: Deploy only if the tested commit is still main
+        shell: bash
         env:
+          TESTED_SHA: ${{ github.event.workflow_run.head_sha }}
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          tip=$(git ls-remote --exit-code origin refs/heads/main)
+          if [[ ! $tip =~ ^([0-9a-f]{40})$'\t'refs/heads/main$ ]]; then
+            echo "::error::Could not verify the main branch tip" >&2
+            exit 1
+          fi
+          if [[ ${BASH_REMATCH[1]} != "$TESTED_SHA" ]]; then
+            echo "Skipping superseded commit $TESTED_SHA" >&2
+            exit 0
+          fi
+          flyctl deploy --remote-only --build-arg "GIT_COMMIT_SHA=$TESTED_SHA"
