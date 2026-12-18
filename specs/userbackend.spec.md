@@ -1,14 +1,16 @@
 # Backend Specification — VCF Annotation Web App
 
-Status: as-implemented. Describes the server-side behavior in `webapp.py` that
-backs the user interface (see `userinterface.spec.md` for the front-end). The
-annotation pipeline scripts themselves (`annotate_vcf.sh`, `annotate_rsids.sh`,
-`prepare_reference.sh`) are treated as black boxes invoked by this app.
+[The upload page](userinterface.spec.md) calls the FastAPI application in
+[webapp.py](../webapp.py). This document covers the running service. See the
+[operator guide](../DEPLOY.md#deploying-the-current-upload-format) for
+upgrading old uploads, verifying backups and rolling back.
 
 ## 1. Runtime & process model
 
-- A FastAPI app served by uvicorn, intended for **local, single-user** use. No
-  authentication, no per-user separation.
+- Uvicorn serves a single operator and a shared set of jobs. Enable the
+  browser session and MCP authorization gates before exposing the service.
+  The service has no per-user genome separation. Local tests explicitly
+  disable authentication or supply isolated keys.
 - Annotation runs in the background on a **single worker thread**
   (`ThreadPoolExecutor(max_workers=1)`). At most one job runs at a time; further
   uploads queue. HTTP request handlers are served independently of that worker
@@ -40,32 +42,34 @@ annotation pipeline scripts themselves (`annotate_vcf.sh`, `annotate_rsids.sh`,
 | Method & path | Purpose | Success | Errors |
 |---|---|---|---|
 | `GET /` | Serve the single-page UI | 200 HTML | — |
-| `GET /health` | dbSNP readiness for the default build | 200 `{ok, dbsnp_ready}` | — |
-| `POST /upload` | Accept a VCF, start a job | 202 `{job_id}` | 400 empty/no file; 413 over cap |
-| `GET /status/{job_id}` | Poll job progress | 200 status JSON (§7) | 404 unknown job |
-| `GET /download/{job_id}/{artifact}` | Download an artifact (§8) | 200 file | 404 unknown key / not done / missing |
-| `GET /current` | Newest job id, for reattach-on-load (§8.1) | 200 `{job_id}` | — |
-| `POST /clean` | Delete all jobs (uploads + registry) (§8.1) | 200 `{ok, removed}` | 409 if a job is running |
-
-`/health` reports readiness for the build the prepared reference targets
-(`GRCh37` / `chr`); it does not detect readiness for other builds.
+| `GET /connect` | Show the MCP address and client steps | 200 HTML | — |
+| `GET /health` | Check the GRCh37 reference bundle | 200 `{ok, commit, dbsnp_ready}` | — |
+| `POST /upload` | Reserve a job and save the inputs | 202 `{job_id}` | 400 invalid input, 413 over cap, 422 invalid form, 503 unavailable |
+| `GET /status/{job_id}` | Poll progress | 200 job JSON (§7) | 404 unknown job, 503 busy |
+| `GET /download/{job_id}/{artifact}` | Retrieve an eligible file | 200 or 206 | 404 unavailable, 416 unsatisfiable range, 503 temporary failure, 507 insufficient space |
+| `GET /current` | Distinguish progress from active selection | 200 `{job_id, active_job_id, selection_state}` | 503 busy |
+| `POST /clean` | Clear selection and remove uploads | 200 `{ok, removed}` | 409 live job, 503 cleanup failure |
 
 ## 3. Upload handling (`POST /upload`)
 
-1. Reject if no file / empty filename → `400`.
-2. Generate a server-side `uuid4().hex` **job id**. Create `uploads/<job_id>/`
-   and reserve the job as `queued` under the registry lock. The client
-   filename is retained only as metadata (`source_filename`). Gzip magic bytes
-   determine whether the stored name is `input.vcf.gz` or `input.vcf`. An optional
-   coverage file follows the same rule with `callable.bed.gz` or `callable.bed`.
-3. Stream the body to disk in 1 MB chunks, counting bytes; abort with `413` and
-   remove the job dir if it exceeds `MAX_UPLOAD_BYTES`. The whole file is never
-   buffered in memory.
-4. Reject a zero-byte upload → `400`. A failed or cancelled upload releases
-   its reservation and removes the partial files.
-5. Submit `run_job` to the single-worker
-   executor. Return `202 {job_id}` immediately — the response does not wait for
-   annotation.
+1. Accept a single-sample VCF in `file`, optional BED in `coverage` and
+   optional `name`, `sex` and `age`. Validate demographics and keep-awake
+   settings before reserving a job. When enabled the keep-awake interval
+   must be finite and positive. Startup checks it too.
+2. Under the upload writer lock, reserve a server-generated UUID, create
+   `uploads/<job_id>/` and register a queued job. A cancelled request
+   releases its reservation even if the lock acquisition is still pending.
+3. Save the per-job choices from §4.1. Stream each file in 1 MiB chunks
+   with a 500 MiB limit. Gzip magic bytes select the suffix for
+   `input.vcf[.gz]` and `callable.bed[.gz]`. Use the client filename for
+   display and attachment names. Empty input, cancellation or failure
+   during admission removes the partial job.
+4. Submit `run_job` under the submission lock. The worker proceeds only if
+   the queued reservation still exists. Rejected submissions release it and
+   return 503. Successful admission returns 202 without waiting for annotation.
+   A failed or cancelled worker reaches a terminal state while the process
+   survives. Failure during keep-awake teardown cannot undo a publication
+   that already succeeded.
 
 ## 4. Job lifecycle (`run_job`, on the worker thread)
 
@@ -81,17 +85,14 @@ An uncaught phase error or failed publication ends the job in `error` and
 leaves the live phase at the last step reached.
 
 1. Mark `running`, phase `preparing`, record `started`.
-2. **Validate + detect:** read the VCF header via `bcftools view -h`
-   (`bcftools` failure → `error: not a readable VCF`). Detect build and chr-style
-   (§5).
-3. **Preflight dbSNP** (§5): if the required cache is not present, end in `error`
-   immediately with a clear message. This deliberately prevents a web request
-   from triggering the pipeline's multi-hour ~25 GB dbSNP auto-download.
-4. **Run the pipeline.** Reject a VCF unless its header contains exactly one
-   sample. Then launch `bash annotate_vcf.sh <input>` via `Popen`
-   (cwd = job dir; `REF` defaults to `ref/GRCh37_chr.fa.gz`). Stream its merged
-   stdout/stderr line-by-line, tee'ing every line to `run.log` while scanning for
-   markers:
+2. Verify gzip integrity when applicable. Read the header with
+   `bcftools view -h` and require exactly one sample.
+3. Validate contigs and the local reference bundle (§5). A preflight
+   failure ends the job before normalization or annotation.
+4. Run `bash annotate_vcf.sh INPUT OUTPUT FASTA DBSNP` in the job directory
+   with the exact paths validated at preflight. Tee the merged output to
+   `run.log` and watch for the following markers.
+
    - `=== Stage 1` → enter phase `normalize`
    - `=== Stage 2` → enter phase `annotate`
    - `Variants after PASS+norm: N` → record `total_variants = N`, the number
@@ -116,71 +117,62 @@ leaves the live phase at the last step reached.
    estimator may skip when there is no usable depth or filtered call. Catalog
    preparation, score precomputation, allele frequencies and stored summary
    statistics are best-effort.
-9. **Literature pipeline** (`_run_literature`, §4.1) — best-effort; runs the three
-   scripts, recording each phase's outcome.
-10. Atomically publish the database (§9), then record `done` with a summary
-    and `ended_at`. Literature errors do not prevent publication.
+9. Run the eligible literature steps (§4.1). An optional stage can fail
+   without preventing publication of a valid genome.
+10. Commit the result and advance the selection (§9), then record `done`,
+    a summary and `ended_at`.
 
-### 4.1 Literature pipeline (best-effort, always-on)
+### 4.1 Literature pipeline
 
-After coverage and optional enrichment, the worker runs the three CLI scripts in order via
-`_run_step` — `[sys.executable, SCRIPT_DIR/<script>, …]`, cwd = job dir, output
-teed to `run.log`, **inheriting the environment** (so `NCBI_EMAIL`/`NCBI_API_KEY`
-set for the server propagate). A generous `LIT_TIMEOUT` (6 h) backstops each step.
+Each upload accepts three independent multipart booleans. All default to
+false. `upload_jobs.Enrichment` records the job ID and choices in
+`enrichment.json` before submission. Each attempt reloads the record.
+Missing, malformed, incomplete or mismatched records grant no remote
+access. This includes duplicate keys and values of the wrong type.
 
-1. **pmids** — `rsid_to_pmid.py --from-sqlite result.sqlite -o pmids.tsv`. When the
-   prebuilt local indexes exist the app passes `--local-db data/litvar_rsid2pmid.sqlite`
-   (text-mined, build_litvar.py) and/or `--snpedia-db data/snpedia_rsid2pmid.sqlite`
-   (curated, build_snpedia.py); `rsid_to_pmid.py` unions and **dedupes** them,
-   tagging each PMID with the source(s) it came from (e.g. `litvar;snpedia`), so a
-   PMID in both is downloaded once. With neither index it falls back to
-   `--source dbsnp` (elink, rate-limited). In both modes pass `--loci-db`
-   when the positions catalog (`$SNPEDIA_DB`, default `data/snpedia.db`) is
-   available. This includes citations for matching alleles indexed under a
-   different rsID.
-2. **metadata** — `pmid_metadata.py pmids.tsv -o pubmed.sqlite`
-3. **fulltext** — `pmc_fulltext.py pmids.tsv --outdir fulltext` (plus
-   `--from-sqlite pubmed.sqlite` when metadata produced it); on success the
-   `fulltext/` dir is tarred to `fulltext.tgz` for download. The default backend
-   (`--source s3`) downloads open-access article XML directly from the PMC Open
-   Access bucket on AWS (`s3://pmc-oa-opendata`, public HTTPS, no auth, no rate
-   cap), up to `S3_WORKERS` (default **200**) concurrent fetches — it scales to
-   whole-genome size (an actual run fetched ~104k OA articles, 0 errors, in tens
-   of minutes). (`--source efetch` keeps the older NCBI `efetch db=pmc` path.)
-   PMID→PMCID comes
-   from `pubmed.sqlite` (authoritative — metadata already captured each article's
-   PMC id; a row with none means it isn't in PMC), so the NCBI ID Converter is
-   queried only for PMIDs metadata missed. Bucket membership is the open-access
-   gate.
+| Field | When enabled | Identifiers sent |
+|---|---|---|
+| `remote_dbsnp` | Use dbSNP links only if neither local index exists | rsIDs to NCBI |
+| `remote_metadata` | Fetch article metadata for resolved papers | PMIDs to NCBI PubMed |
+| `remote_fulltext` | Resolve missing identifiers and retrieve open-access XML | PMIDs to NCBI for conversion when needed, PMCIDs to the PMC archive on Amazon S3 |
 
-Each step's exit code maps to a phase outcome: `0` → `done`; `2` → `skipped`
-(nothing to do — no rsIDs/PMIDs); anything else (or an exception/timeout) →
-`failed`. If **pmids** isn't `done`, metadata + fulltext are marked `skipped` and
-not run (no usable PMID list); metadata and fulltext are otherwise independent
-(both read `pmids.tsv`). With zero annotated rsIDs, try position-based recovery
-when the loci catalog exists. If no IDs are available, skip all three steps. The
-whole pipeline is wrapped so nothing here can raise out and fail the job.
-There is **no cap** (per configuration): rsID→PMID resolves locally (LitVar ∪
-SNPedia, or dbSNP elink as fallback), full text is bulk from AWS S3, and
-PMID→PMCID is reused from `pubmed.sqlite` — so the only remaining NCBI traffic is
-metadata efetch in the metadata step (plus ID-Converter resolution for any PMIDs
-metadata missed).
+`rsid_to_pmid.py` combines available LitVar and SNPedia indexes and
+deduplicates matches. It can use allele-compatible IDs from the local loci
+catalog. A local miss is final. Without an index or permission for the
+fallback, the worker skips the lookup. Neither a local hit nor one remote
+permission enables another stage. `pmid_metadata.py` and `pmc_fulltext.py`
+require verified PMIDs and can run independently. Full text can reuse
+verified metadata. An explicit no-hit remains distinct from a failed lookup.
+
+The worker passes `--skip-sites` to `prepare_catalogs.py`. Operators prepare
+frequency sites separately. A configured keep-awake health request is
+independent of literature processing. Standalone operator scripts have
+their own command-line behavior.
+
+Each literature child writes a private output and a request report. The
+worker checks the exit status, counts and output contents before moving
+verified files into place. A partial batch can exit zero and still fail
+verification. A failed archive withholds the full-text manifest and archive
+together. The pending genome records stage status, counts and file signatures
+in `meta.literature_v1`. This evidence becomes visible with publication.
+Status, downloads and MCP require the same proof for job-local files.
+Relocation or changes to a file can invalidate its signature. Reprocess the
+affected outputs on the target volume. Shared external mirrors remain separate.
 
 ## 5. Build / chr-style detection & dbSNP preflight
 
-Mirrors `annotate_rsids.sh` so the app's gate matches the script's:
+Only the GRCh37 bundle with `chr` prefixes is supported for uploads.
+The VCF must declare `chr1` length 249250621. Every used contig must be
+declared, present in the FASTA index and consistent in length when supplied.
+Mixed naming, unknown builds and GRCh38 inputs fail preflight. A GRCh38
+coordinate query against a stored GRCh37 genome uses a separate liftover path.
 
-- **Build:** from the chr1 contig length in the header — `249250621` → `GRCh37`,
-  `248956422` → `GRCh38`, otherwise `UNKNOWN_*`.
-- **Chr-style:** the first standard contig id (`^(chr)?([0-9]+|X|Y|MT?)$`) →
-  `chr` if it starts with `chr`, else `nochr`.
-- **`dbsnp_ready(build, style)`:** true iff
-  `SCRIPT_DIR/ref/dbsnp_<build>_<style>.vcf.gz` exists **and** has a `.tbi` or
-  `.csi` index. An `UNKNOWN` build is never ready. This matches the condition the
-  bash script uses to decide whether it would otherwise download dbSNP.
-
-> Note: this detection logic is duplicated between Python and the bash script and
-> must be kept in sync if either changes.
+`GET /health` checks the same bundle as the worker. The FASTA needs both
+`.fai` and `.gzi`. The normalized dbSNP VCF needs `.tbi` or `.csi`.
+The FASTA index and dbSNP header must agree on the GRCh37 `chr1` length
+and declared lengths for shared contigs. Prepare missing files offline.
+Header and index checks cannot establish the provenance of the underlying
+sequences. Record the source versions and checksums during installation.
 
 ## 6. VCF → SQLite parsing (`parse_to_sqlite`)
 
@@ -225,7 +217,8 @@ CREATE INDEX idx_variants_rsid ON variants(rsid);
 
 `meta` rows: `source_filename`, `build`, `chr_style`, `created_utc`,
 `pipeline_exit_code`, `total_variants`, `variants_with_rsid`, `annotation_rate`,
-`published_ns`.
+`published_ns`, and after publication `publication_id` and `publication_job`.
+Optional fields include subject metadata, summary caches and `literature_v1`.
 
 ## 7. Status endpoint (`GET /status/{job_id}`)
 
@@ -281,7 +274,11 @@ timing rows.
 - `elapsed_total` = `ended_at`(or now) − `started`; `null` (and `phases: []`) for
   jobs with no timing (e.g. recovered from disk).
 - **`downloads`** is populated **only when `state == "done"`** — the `_ARTIFACTS`
-  keys (§8) whose file exists, in registry order.
+  keys (§8) eligible for download, in registry order.
+- When the job has a readable completion record, `literature` maps each
+  recorded stage to `status` and `counts`. The latter reports `requested`,
+  `completed`, `unavailable` and `failed` items, or null when no reliable
+  count was available. The file signatures stay private to validation.
 
 ## 8. Download endpoints
 
@@ -296,55 +293,69 @@ a small `_ARTIFACTS` registry (key → job-dir file + media type + name suffix):
 | `pubmed`   | `pubmed.sqlite`      | `<stem>.pubmed.sqlite` | `application/x-sqlite3` |
 | `fulltext` | `fulltext.tgz`       | `<stem>.fulltext.tgz`  | `application/gzip` |
 
-The endpoint **gates on the job being done**
-(`_is_done`, mirroring the `/status` rule incl. the recovered-from-disk case) and
-returns `404` for an unknown key, a not-done job, or a missing file — so a file
-that is still being written incrementally is never served. `/status` lists
-exactly the keys whose file currently exists (in `_ARTIFACTS` order).
+Only completed jobs qualify. Unknown keys, pending jobs and missing or
+unverified artifacts return 404. Recheck eligibility on each request.
+A publication can remain downloadable by ID after another job becomes active.
+
+For `sqlite` the handler captures the job identity, backs up a read transaction
+including committed WAL pages, then reopens the copy without sidecars. It
+checks publication metadata, schema, integrity and the original file identity
+before sending any bytes. A marked pre-registry result uses its verified
+path, file identity, timestamp and schema. Modern jobs also bind the job and
+publication IDs. This download never activates the job.
+
+Each request builds a fresh snapshot with a strong SHA-256 ETag. Resume using
+one byte range and the exact quoted tag in `If-Range`. A matching unsatisfiable
+range returns 416. A missing, weak or stale validator yields a complete 200
+response. Replace any partial file when receiving 200. Budget one logical
+database copy per concurrent transfer plus room for writes and journals.
+An unlinked copy occupies space until the stream closes. Startup removes
+abandoned scratch directories while leaving active builds alone.
 
 ## 8.1 Reattach (`GET /current`) and clear (`POST /clean`)
 
-- **`GET /current`** returns `{"job_id": <newest job id>}`, or
-  `{"job_id": null}` when `uploads/` has none. The front-end calls it on load to
-  reattach to the most recent job — running or finished — without having stored
-  the id client-side. Choose the most recently published result, then compare
-  its input time with those of pending jobs and jobs that have yet to
-  produce a database. This keeps a newer queued
-  upload on screen when the prior job finishes. When input timestamps are
-  unavailable, use publication time for published jobs and the run log for others.
-- **`POST /clean`** snapshots directories and registry entries under the upload
-  lock. It returns `409` while a job is queued, streaming or running. Otherwise
-  it removes the snapshot and returns `{ok, removed}`. Jobs arriving during
-  deletion keep their files and registry entries. A filesystem error returns
-  `503` so the caller can retry.
+`job_id` identifies the upload to display. The submission bookmark may point
+to pending or failed work. `active_job_id` identifies a verified active upload,
+or is null when no upload is active. `selection_state` distinguishes active,
+direct, empty, cleared, migration-required and unavailable selections.
+A transient lock can return 503. A newer submission cannot change the
+active selection until publication.
+
+The cleanup endpoint rejects queued or running work with 409. It serializes
+with admission and activation, durably clears the selection, then removes job
+directories and records. Partial removal returns 503. A retry can complete
+cleanup. The clear survives restart.
 
 ## 9. Persistence & recovery
 
-- While the worker is preparing a result, `meta.published_ns` (the `meta` row
-  with key `published_ns`) contains `pending`. At publication a single SQLite
-  transaction replaces it with the UTC Unix timestamp in nanoseconds.
-- MCP automatically selects the latest published genome. Background work can
-  update the database or directory mtime without changing this order. An
-  explicit `GENOME_DB` path continues to override automatic selection. Each
-  tool call keeps its selection from the first lookup until the call ends,
-  including reads of that upload's literature and full-text manifest. A new
-  publication becomes eligible on the next call.
-- Status and downloads recover on demand after a restart. They require a
-  positive `published_ns` timestamp and the current genome schema to treat a
-  result as complete. Pending jobs recover as `error`. A database with a
-  missing or invalid marker is unavailable and excluded from `/current`.
-  If the latest published genome has an incompatible schema, `/current`
-  retains its job id so the interface can show the error and request a
-  fresh upload. It must never switch to a different genome on a schema error.
-- During a transient lock that prevents checking publication order, automatic
-  selection is unavailable. Web requests that need the locked status receive
-  HTTP 503. Recheck on the next request.
+`meta.published_ns` begins as `pending`. Publication commits the positive
+timestamp, opaque publication ID and job binding in SQLite, validates the
+result, then atomically advances `uploads/.active.json`. An interruption
+between commit and activation leaves the prior selection in place. The
+operator can explicitly activate a verified result. Every switch and
+rollback gets a fresh generation.
+
+The registry and `.registry-created` marker distinguish a fresh or cleared
+volume from a populated volume needing migration or repair. The
+`.last-upload` bookmark is only for progress. A missing, damaged or
+inconsistent active selection leaves reads unavailable. Never rank jobs
+by time. After restart the server verifies a completed job on demand.
+Pending work recovers as an error. Reprocess the original inputs when needed.
+
+MCP pins the selection at initialization. Reconnect after a switch and
+restart any paged query. A direct `GENOME_DB` overrides the upload registry
+and requires valid GRCh37 metadata. See the
+[session contract](mcp.spec.md#session-lifetime-and-switching-genomes).
 
 ## 10. On-disk layout
 
 ```
 uploads/<job_id>/
 ├── input.vcf[.gz]            # the uploaded file (server-named)
+├── callable.bed[.gz]         # supplied coverage, when present
+├── enrichment.json           # recorded outbound permissions
+├── .literature-*/            # private request reports and staged work
+├── .sqlite-export-*/         # private backup under construction
 ├── run.log                   # combined pipeline + parse + literature log
 ├── input.rsid.vcf.gz(+.tbi)  # annotated VCF (downloadable: vcf)
 ├── result.sqlite             # parsed variants DB (downloadable: sqlite)
@@ -371,34 +382,16 @@ data/   litvar_rsid2pmid.sqlite             # text-mined rsID→PMID index (buil
 
 ## 11. Safety properties
 
-- **No partial outputs exposed:** downloads are gated on `done` at both the
-  `/status` listing and the `/download` endpoints.
-- **No path traversal:** job directories are server-generated UUIDs; the client
-  filename never touches the filesystem path.
-- **Bounded uploads:** 500 MB cap, streamed (not buffered).
-- **No dbSNP auto-download from a request:** the preflight fails fast instead.
-- **One job at a time:** the single-worker pool serializes annotation (the
-  pipeline already uses all cores) and bounds resource use.
-- **Fail loud:** every failure path sets `error` with a message and writes to
-  `run.log`; the worker never leaves a job in `running`.
+Admission limits disk writes per uploaded file. The worker serializes
+annotation. Public optional outputs require verified completion, and core
+SQLite responses are self-contained backups. Use authentication and protect
+the whole uploads tree, including temporary files, logs and permissions.
+See [usage logging and retention](../DEPLOY.md#usage-logs-and-retention).
 
-## 12. Known limitations / non-goals
+## 12. Known limitations
 
-- **No automatic retention:** jobs are never auto-evicted; they accumulate until
-  cleared with `POST /clean` (the UI's "Clear jobs & start new" button), which
-  removes *all* of them at once.
-- **Single default build for `/health`** (GRCh37/chr); other builds are detected
-  per-job but not surfaced by the banner endpoint.
-- **Detection duplicated** between Python and the bash scripts (must be kept in
-  sync).
-- No queue visibility, cancellation, or job-history API; `/current` surfaces only
-  the single newest job (which the UI reattaches to), not a list.
-- No streaming transport (progress is delivered via client polling of `/status`).
-- **Literature pipeline is always-on and uncapped** (by config). rsID→PMID is a
-  local join (LitVar ∪ SNPedia; dbSNP elink only if no index is built) and full
-  text is bulk from AWS S3, so the heavy steps no longer hit NCBI per-record — but
-  a large VCF can still make a job run long (metadata efetch + PMID→PMCID
-  resolution scale with PMID count) and tie up the single worker. For NCBI
-  etiquette/speed on those remaining calls, set `NCBI_EMAIL` and `NCBI_API_KEY` in
-  the **server's** environment — the literature subprocesses inherit them; without
-  a key they're limited to ~3 req/s. (The S3 full-text fetch needs no key.)
+There is no automatic eviction, per-job deletion, job-history API or
+interactive cancellation. The UI polls for progress. A large optional
+literature run can occupy the single worker for hours. If configured,
+literature children inherit the operator's `NCBI_EMAIL` and `NCBI_API_KEY`.
+Supplying those credentials does not grant any upload permission.

@@ -50,9 +50,9 @@ FAULTS = [
      "                    pass",
      "tests.test_review_prs.PrsRegressionTests.test_fresh_score_cannot_bypass_upload_schema_check",
      'self.assertEqual(result, 1)'),
-    ("mcp_server/publication.py", "require_genome_schema(db)\n                if self.job_id:",
+    ("mcp_server/publication.py", "require_genome_schema(db)\n                if self.state == \"direct\":",
      """if not db.execute("SELECT 1 FROM sqlite_master WHERE name='prs_precomputed'").fetchone():"""
-     "\n                    require_genome_schema(db)\n                if self.job_id:",
+     "\n                    require_genome_schema(db)\n                if self.state == \"direct\":",
      "tests.test_review_prs.PrsRegressionTests.test_polygenic_scores_rejects_incompatible_genome_with_fresh_cache",
      'self.assertIsInstance(after, ErrorOut)'),
 ]

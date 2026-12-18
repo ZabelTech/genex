@@ -1,7 +1,9 @@
 [tool.ruff]
 target-version = "py312"
 include = [
+    "sqlite_export.py",
     "upload_jobs.py",
+    "mcp_server/artifacts.py",
     "mcp_server/ancestry.py",
     "mcp_server/ancestry_inference.py",
     "mcp_server/availability.py",
@@ -40,7 +42,9 @@ select = ["F401", "F811", "F821", "F823"]
 [tool.mypy]
 python_version = "3.12"
 files = [
+    "sqlite_export.py",
     "upload_jobs.py",
+    "mcp_server/artifacts.py",
     "mcp_server/ancestry.py",
     "mcp_server/ancestry_inference.py",
     "mcp_server/availability.py",

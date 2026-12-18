@@ -6,30 +6,29 @@ Scope is the UI; the annotation pipeline itself is out of scope.
 
 ## 1. Overview
 
-A single-page, single-user local web app. The user uploads a VCF file; it is
-PASS-filtered, normalized, and annotated with dbSNP rsIDs by a background job,
-then parsed into a per-upload SQLite database. The job then continues
-automatically into a **literature pipeline** — rsIDs → PubMed IDs → PubMed
-metadata → open-access full-text papers (best-effort; see §5.1/§8). The page
-shows live progress while the job runs and offers the resulting files for
-download when it finishes.
+The single-operator page accepts one GRCh37 VCF with `chr`-prefixed
+contigs. The server filters, normalizes and annotates the calls, builds
+the genome database and runs eligible enrichment steps. The UI displays
+progress, the selection served by MCP and completed downloads.
 
-There is no authentication, no client-side routing, and no build step — the page
-is server-rendered HTML with vanilla JavaScript (no frameworks/libraries).
+The page uses server-rendered HTML and vanilla JavaScript. Public
+installations use the browser session gate. See the
+[operator guide](../DEPLOY.md) and [backend contract](userbackend.spec.md).
 
 ## 2. Page layout (`GET /`)
 
 Top to bottom:
 
 1. **Title + description** — static text.
-2. **dbSNP readiness banner** (§3).
-3. **Upload form** — a file input (`accept=".vcf,.vcf.gz"`) and an
-   "Upload & annotate" button.
+2. **Reference readiness** (§3) and a separate MCP selection status.
+3. **Upload form** with a single VCF picker, optional name, sex and age,
+   three remote lookup checkboxes and the submit button.
 4. **Result area** (hidden until a job is submitted *or* reattached on load, §4.1)
    containing, in order:
    - **Phase stepper** (§5).
    - **Total-elapsed line** ("Whole run: 0m55s").
    - **Message line** — final/terminal status text (§7, §8).
+   - A link to `/connect` only when this job is done and also active.
    - **Download links** (§6).
    - **"Pipeline log"** — the tail of the run log, always shown (a labelled
      `<pre>`).
@@ -38,8 +37,8 @@ Top to bottom:
 
 ## 3. dbSNP readiness banner
 
-On page load the UI calls `GET /health` → `{ "ok": true, "dbsnp_ready": bool }`
-and renders a banner:
+The page reads `dbsnp_ready` from `GET /health`. The server checks the
+GRCh37 FASTA and normalized dbSNP bundle with their required indexes.
 
 - `dbsnp_ready: true` → green: "dbSNP reference is ready (GRCh37/chr)."
 - `dbsnp_ready: false` → yellow warning: the dbSNP cache is not ready, uploads
@@ -50,6 +49,20 @@ The banner is informational; it does not block uploading. A `/health` fetch
 failure leaves the banner hidden (no error shown).
 
 ## 4. Upload flow and job lifecycle
+
+The browser leaves all remote permissions unchecked. The form explains
+the identifiers sent to each recipient. The server can use local indexes
+without permission for any external request.
+
+| Checkbox | Multipart field | Permitted disclosure |
+|---|---|---|
+| Look up papers if neither index exists | `remote_dbsnp` | rsIDs to NCBI dbSNP |
+| Fetch titles and abstracts | `remote_metadata` | PMIDs to NCBI PubMed |
+| Fetch open-access full text | `remote_fulltext` | PMIDs to NCBI for conversion when needed, PMCIDs to the PMC archive on Amazon S3 |
+
+Each choice applies only to this submission. After constructing the
+multipart body, the page clears all three boxes, including on an eventual
+submission failure. Recheck the intended permissions before retrying.
 
 1. User selects a file and submits. The submit button is **disabled
    immediately** and stays disabled until the job reaches a terminal state
@@ -66,19 +79,20 @@ failure leaves the banner hidden (no error shown).
 
 Upload rejections surface in the message line (no stepper):
 - `400` empty file / no file provided.
-- `413` upload exceeds the 500 MB limit.
+- `413` upload exceeds the 500 MiB limit.
+- `422` missing or invalid form field.
+- `503` server cannot reserve the job, save permissions or start the worker.
 - Network/other non-OK → "upload rejected/ failed: <detail>".
 
 ### 4.1 Reattach on load, and clearing jobs
 
-- **Reattach on load:** on page load (alongside the banner fetch) the UI calls
-  `GET /current`, which returns the most recent job's id (or `null`). If there is
-  one, the result area is shown and the UI polls `GET /status/{job_id}` once to
-  render it — a still-running/queued job resumes the 2 s polling + 1 s tick (live
-  progress); a finished job shows its terminal state + downloads. So reloading
-  the page (or reopening it later) reattaches to the in-flight or last job rather
-  than losing it. The job always continues server-side regardless of the browser
-  (see the backend spec).
+- **Reattach on load.** `GET /current` returns `job_id` for progress and
+  `active_job_id` for a verified active upload. A pending upload can be on
+  screen while the previous genome remains active. `selection_state` also
+  identifies direct selection, an empty or cleared volume, or a selection
+  requiring migration or recovery. A failed check displays a warning.
+  When `job_id` is present, fetch its status and resume polling if it is
+  queued or running. A completed job can have downloads even when inactive.
 - **Clear jobs:** the "Clear jobs & start new" button `POST`s `/clean`, which
   deletes all jobs server-side. On success the UI hides the result area, clears
   the file input, and re-enables the form for a fresh upload. If a job is still
@@ -133,8 +147,8 @@ Each phase row carries a `status` and `elapsed` (seconds) and renders:
 
 - **icon** by status: `done` → green `✓`; `active` → animated spinner;
   `pending` → grey `○`; `failed` → red `✗`; `skipped` → grey `–` (e.g. a
-  literature step not run because there were no rsIDs/PMIDs, or an upstream step
-  failed). `pending`/`skipped` rows show no elapsed time.
+  literature step without permission, a usable input or a completed upstream
+  step). `pending`/`skipped` rows show no elapsed time.
 - **label**.
 - **elapsed**, right-aligned, formatted `<m>m<ss>s` (e.g. `1m05s`) — blank for
   `pending` rows.
@@ -178,8 +192,8 @@ or the brief pre-phase moment), the stepper and total-elapsed line are omitted.
 
 ## 6. Downloads
 
-When `state == "done"`, `downloads` lists the artifacts that exist on disk and the
-UI renders a link per key via `GET /download/{job_id}/{key}`:
+After completion the UI uses the server's `downloads` list and renders
+one link per eligible key at `GET /download/{job_id}/{key}`.
 
 | key | label | file (named `<stem>.…`) |
 |-----|-------|-------------------------|
@@ -189,12 +203,10 @@ UI renders a link per key via `GET /download/{job_id}/{key}`:
 | `pubmed`   | ⬇ PubMed metadata (SQLite)     | `.pubmed.sqlite` |
 | `fulltext` | ⬇ full-text papers (.tgz)      | `.fulltext.tgz` |
 
-All are served as file attachments named after the original upload. Which links
-appear depends on which steps produced output (e.g. no `pmids`/`pubmed`/`fulltext`
-when the literature pipeline was skipped). Download links never appear before the
-job is done, and the endpoint rejects pre-completion or unknown-key requests with
-`404` — outputs are written incrementally during the run, so partial files are
-never exposed.
+Unverified literature files stay hidden after a restart. A failed archive
+also withholds its manifest from MCP. The core SQLite attachment comes
+from a verified backup. A client resuming with a stale validator receives
+a new complete file. See [download behavior](userbackend.spec.md#8-download-endpoints).
 
 ## 7. Messages
 
@@ -208,10 +220,9 @@ The message line shows:
 
 ## 8. Error handling
 
-- **Preflight failure** (dbSNP cache not ready / build undetectable): job ends in
-  `error` within ~1–2 s; the message line shows the reason in red; all stepper
-  rows remain `pending` (the failure is before any work phase); no spinner stays
-  spinning; no downloads.
+- **Preflight failure.** An unsupported build, undeclared or mixed contigs,
+  or a missing or inconsistent reference bundle ends the job before
+  normalization. Show the error without offering downloads.
 - **Pipeline / parse failure**: job ends in `error`; the phase that was active
   when it failed shows `failed` (red `✗`); message shows the error; no downloads.
 - **Network error fetching `/status`** (the `fetch` throws): the current poll is
@@ -229,12 +240,9 @@ is never interpreted as markup.
 ## 10. Non-goals (not implemented in the UI)
 
 - No multi-file / batch upload, no drag-and-drop.
-- No job list/history view; the page tracks a single job — the most recent one,
-  which it reattaches to on load (§4.1). Older jobs are not surfaced in the UI.
-- No cancel button and no per-job delete; the only reset is "Clear jobs & start
-  new", which removes *all* jobs at once (§4.1).
-- The job id is not persisted client-side, but reload reattaches via `/current`,
-  so the in-progress / last view is not lost (and the job continues server-side).
-- No authentication or per-user separation.
+- The page follows one job. There is no history view, cancel button or
+  per-job deletion. Clearing removes all uploads.
+- The browser recovers progress through `/current` without storing the job ID.
+- All authorized clients share the same selection.
 - No streaming (SSE/WebSocket); progress is delivered by polling.
 - No learned/throughput-based ETA for the bcftools phases.

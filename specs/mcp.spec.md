@@ -308,7 +308,10 @@ changes file inodes requires explicit reactivation.
 
 An explicit `GENOME_DB` selects a database independently of uploads. Replace it
 atomically when switching genomes. In-place score refreshes preserve the
-selection. Both paths require the complete `variants` and
+selection. Each direct read verifies one nonempty `meta.build` on the opened
+connection. GRCh37, `hg19`, `b37` and `37` are accepted. Missing, unknown or
+incompatible builds return a structured genome error with steps to reprocess
+the original VCF. Offline builders can still populate a staged database. Both paths require the complete `variants` and
 `meta` schema from the uploader, including nullable `dp` and `gq` columns.
 The uploader records `total_variants`. Missing or invalid counts cannot
 support a whole-genome reference assumption. A coverage track is optional.
@@ -365,13 +368,10 @@ of these at fixed paths, so the moves must land together with code edits:
 | `dbsnp_GRCh37_chr.vcf.gz(+.tbi)` (root) → `ref/` | `webapp.py` `dbsnp_ready`/`run_job` (`SCRIPT_DIR/dbsnp_…` → `ref/dbsnp_…`); `annotate_vcf.sh`; `.gitignore` |
 | (genome not moved) | `GENOME_DB` points at the run's `uploads/<job_id>/result.sqlite` in place |
 
-**Status: executed this session.** Files moved as above (renames within one
-filesystem — no extra space). The genome is **not** copied: `GENOME_DB` references
-the run's `uploads/<job_id>/result.sqlite` in place. `webapp.py`
-(`LITVAR_DB`/`SNPEDIA_DB`, dbSNP path),
-`annotate_vcf.sh`, `setup.sh`, `build_snpedia.py`, and `.gitignore` updated; server
-restarted and verified (`dbsnp_ready: true`, the recovered job's 5 downloads
-intact).
+This table records the historical filesystem layout. For current
+installations, use the [upgrade and rollback procedure](../DEPLOY.md#deploying-the-current-upload-format).
+Verify a copied volume and explicitly select its intended upload. Keep
+the previous installation with its matching image until recovery is proven.
 
 ## 8. Tools (in scope — local data only)
 
@@ -508,7 +508,12 @@ Implementation notes:
   with the same thresholds as `discover` (`dp` < 10, `gq` < 20, or a non-PASS filter);
   `dp`/`gq` are null when the VCF omits those measurements. `pmid` and `genoset` findings
   have `call` null.
-- **query_variant** — returns **`VariantsOut`** (a `total_matches` + `variants`
+- **query_variant** accepts one lookup form, either an rsID or both
+  chromosome and position. Positions and region endpoints are 1-based
+  integers from 1 through 2147483647. Check the original interval order
+  before lifting coordinates. A valid reverse-strand mapping can reverse
+  the two target endpoints. Invalid tool and resource queries produce
+  structured errors. The tool returns **`VariantsOut`** (a `total_matches` + `variants`
   list, PASS-first; usually one). `(chrom,pos)`/rsID can match several rows at
   multiallelic sites, so all are returned. On an **rsID miss**, fall back to the
   rsID's GRCh37 locus via `snpedia_loci` and retry by position, keeping only
@@ -995,6 +1000,12 @@ A query using only shared catalogs can run without an active genome and after
 a switch. A changed or removed file cannot silently redirect an existing
 session to a different source.
 
+An explicit path inside an upload still requires that upload's completion
+record. A metadata file without proof is unavailable. A failed full-text
+archive also withholds the job's manifest. In-flight literature reads
+recheck identity and eligibility before returning. Reprocess when a copy
+has invalidated an upload's proof.
+
 ## 15. Webapp mount integration
 
 `webapp.py` imports the FastMCP instance and mounts its Streamable-HTTP app:
@@ -1014,13 +1025,15 @@ validated first with a one-tool vertical slice (increment 3, §19).
 
 ## 16. Security & privacy
 
-- **External calls leak rsIDs/genes/drugs** to third parties (NCBI, Broad, EBI,
-  PharmGKB); aggregated, this is identifying. Operators wanting privacy proxy or
-  mirror offline.
-- **Cache dir holds query history** — default to a path under the user's home (or
-  encrypted FS), never world-readable `/tmp`.
-- **Path traversal** on `report/{rsid}` is closed by the `^rs\d+$` check (§9).
-- **No egress enforcement** at runtime — pin allowed hosts at deployment.
+- Tool and resource queries read local data. Upload enrichment is
+  local by default. Separate [upload permissions](userbackend.spec.md#41-literature-pipeline)
+  control remote rsID lookup, article metadata and full-text requests.
+  Operators must also consider keep-awake health checks, standalone
+  catalog downloads and any remote client used to access MCP.
+- Newly issued access tokens default to one hour. Existing signed tokens
+  retain their previous expiry unless invalidated by key rotation.
+  [Client upgrade guidance](../DEPLOY.md#upgrading-clients-and-retiring-credentials)
+  covers refresh and reauthentication.
 - The [usage log](implemented/usage-logging.spec.md) appends metadata to
   `data/usage.jsonl` by default. Set `GENOSCOPE_USAGE_LOG=off` to disable it.
   `GENOSCOPE_USAGE_LOG_ARGS=1` opts into recording sensitive argument values.
