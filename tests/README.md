@@ -41,6 +41,42 @@ a reason for any unreachable outcome. The focused command
 `python -m unittest tests.test_run_suite` exercises the gate on disposable
 fixtures, including an outcome only the Python child covers.
 
+## Focused checks
+
+Use the Python environment and command-line tools above. Run from the root of
+a clean checkout with synthetic fixtures and no local genome data or service
+credentials. The upload group includes a POSIX process-group test and the
+service tests need access to loopback. Run each group with
+`python -m unittest -v` followed by its module names. For example, to check a
+change to how contradictory observations are resolved, run
+
+```sh
+python -m unittest -v tests.test_decisions tests.test_review_clinical
+```
+
+| Change | Starting points | Modules to run | Baseline cases |
+|---|---|---|---:|
+| Resolving contradictory observations | `mcp_server/call_quality.py`, `mcp_server/clinical.py`, `mcp_server/pgx.py` | `tests.test_decisions` `tests.test_review_clinical` | 35 |
+| Loci and coverage provenance | `mcp_server/loci.py`, `mcp_server/coverage.py`, `build_callable_regions.py`, `estimate_callable_regions.py` | `tests.test_locus_decisions` `tests.test_coverage_decisions` | 13 |
+| PRS scoring or cache validity | `build_prs_precomputed.py`, `build_prs_distributions.py`, `mcp_server/prs_refresh.py`, `polygenic_scores` in `mcp_server/tools.py` | `tests.test_review_prs` `tests.test_independent_evidence` | 35 |
+| Summary reads or pagination | `build_genome_summary.py`, `genome_summary` and response caps in `mcp_server/tools.py`, `mcp_server/resources.py` | `tests.test_summary_hooks` `tests.test_api_upgrades` | 158 |
+| Upload state or startup | `webapp.py`, `upload_publication` in `mcp_server/config.py` | `tests.test_review_ingest` `tests.test_publication_decisions` `tests.test_prepare_catalogs` | 52 |
+| Public MCP surface | `mcp_server/server.py` and registrations in `mcp_server/resources.py` and `mcp_server/tools.py` | `tests.test_service_auth` `tests.test_steering_text` | 53 |
+
+The counts are from the roadmap baseline at `96b6e7e`.
+
+For changes to interpretation or availability, record the old failure,
+the input that exposed it and the expected public result in the regression.
+For a pure move, compare before and after results on the same fixtures and
+update the table's starting points in the commit that moves the rule.
+
+Run `python -m tests.run_suite` for the standalone functions in
+`tests/test_upload.py`. The runner launches them in a separate process with
+auth disabled and checks their reviewed IDs and outcomes alongside unittest
+discovery. For the container restart and recovery probes, commit the files
+under test and run `python -m tests.check_image` with Docker as described
+below. The probe scripts and build context both come from Git HEAD.
+
 ## Candidate checks
 
 Use a clean checkout with Docker and the same dependencies as the required
