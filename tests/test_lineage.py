@@ -1825,12 +1825,14 @@ class PaternalTests(_Base):
         with sqlite3.connect(path) as w:
             w.execute("INSERT INTO variants(chrom,pos,ref,alt,gt) VALUES ('1',99,'A','G','0/1')")
             w.execute("UPDATE meta SET value=? WHERE key='total_variants'", (stats["row_count"]+1,))
+        fresh = self._store_stats(path)
         with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as gn:
             gn.row_factory = sqlite3.Row
             self.assertIsNone(variant_stats.stored_stats(gn, raw))
-            # and the statistics for the new state are accepted again
-            self.assertIsNotNone(variant_stats.stored_stats(gn, json.dumps(
-                dict(stats, row_count=stats["row_count"] + 1))))
+            # Updating only the total leaves stale per-contig counts.
+            self.assertIsNone(variant_stats.stored_stats(gn, json.dumps(
+                dict(stats, row_count=fresh["row_count"]))))
+            self.assertEqual(variant_stats.stored_stats(gn, json.dumps(fresh)), fresh)
 
     def test_the_recorded_upload_count_is_the_free_witness(self):
         """Why: D30 - `meta.total_variants` is written by the uploader in the same
