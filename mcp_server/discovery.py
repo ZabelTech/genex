@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 import re
+import sqlite3
 from contextlib import closing
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -315,6 +316,9 @@ def _discover_population(population, lens):
             present = has_table(sn, "pop_freq")
     except NotFound:
         present = False
+    except (sqlite3.Error, OSError) as exc:
+        raise GenoscopeError("SNPedia catalog is unreadable", entity="snpedia",
+                             suggestion="rebuild or restore the SNPedia catalog") from exc
     if population:
         return (population, "caller", ([] if present else [_MISSING_POP_FREQ_NOTE]),
                 present, population)

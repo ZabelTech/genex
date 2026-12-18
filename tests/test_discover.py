@@ -1076,7 +1076,7 @@ class DiscoverEnvelopeTests(_WorldCase):
         usage._reset_for_tests()
         self.addCleanup(usage._reset_for_tests)
         log = os.path.join(self.tmp, "usage.jsonl")
-        with mock.patch.dict(os.environ, {"GENOSCOPE_USAGE_LOG": log}):
+        with mock.patch.dict(os.environ, GENOSCOPE_USAGE_LOG=log, GENOSCOPE_USAGE_LOG_ARGS=""):
             out = run(discover(lens="good_news", limit=3))
         with open(log) as fh:
             rows = [json.loads(line) for line in fh]
@@ -1084,7 +1084,8 @@ class DiscoverEnvelopeTests(_WorldCase):
         self.assertEqual((row["tool"], row["outcome"]), ("discover", "ok"))
         self.assertEqual(row["result"], {"total_matches": out.total_matches,
                                          "returned": 3, "truncated": False})
-        self.assertEqual(row["args"], {"lens": "good_news", "limit": 3})
+        self.assertNotIn("args", row)
+        self.assertNotIn("good_news", json.dumps(row))
 
 
 class DiscoverLimitClampTests(_WorldCase):
@@ -1119,6 +1120,28 @@ class DiscoverDegradationTests(unittest.TestCase):
 
     def world(self, name, **kw):
         return build_world(os.path.join(self.tmp, name), **kw)
+
+    def test_damaged_snpedia_returns_one_structured_error_and_usage_event_per_call(self):
+        paths = self.world("damaged", snpedia=False)
+        with open(paths["snpedia"], "wb") as fh:
+            fh.write(b"damaged SNPedia fixture\n" * 10)
+        usage._reset_for_tests()
+        self.addCleanup(usage._reset_for_tests)
+        for lens in ("surprising", "good_news", "risks", "polygenic_extremes", "fun",
+                     "highlights", "actionable"):
+            log = os.path.join(self.tmp, f"{lens}.jsonl")
+            with self.subTest(lens=lens), use(paths), mock.patch.dict(
+                    os.environ, GENOSCOPE_USAGE_LOG=log):
+                _, result = run(mcp.call_tool("discover", {"lens": lens}))
+                result = result.get("result", result)
+                self.assertEqual((result["error"], result["error_type"], result["entity"]),
+                                 (True, "error", "snpedia"))
+                self.assertIn("unreadable", result["message"])
+                self.assertIn("rebuild or restore", result["suggestion"])
+                with open(log) as fh:
+                    (row,) = [json.loads(line) for line in fh]
+                self.assertEqual((row["tool"], row["outcome"], row["error_type"], row["result"]),
+                                 ("discover", "error", result["error_type"], None))
 
     def test_pop_freq_missing_no_population_given(self):
         """No pop_freq and no caller population: rarity null everywhere, surprising returns

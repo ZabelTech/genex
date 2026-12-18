@@ -51,6 +51,20 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(error.exception.suggestion, "GRCh37 (hg19) is this genome's build")
 
 
+class PositionTests(unittest.TestCase):
+    def test_inclusive_bounds_for_tool_integers_and_uri_strings(self):
+        for value in (1, 2**31 - 1):
+            with self.subTest(value=value):
+                self.assertEqual(coordinates.public_position(value), value)
+                self.assertEqual(coordinates.public_position(str(value)), value)
+
+    def test_invalid_positions_are_structured_coordinate_errors(self):
+        for value in (0, -1, 2**31, str(10**20), "1.5", "1" * 5000, True, 1.5):
+            with self.subTest(value=value), self.assertRaises(GenoscopeError) as error:
+                coordinates.public_position(value)
+            self.assertEqual(error.exception.entity, "coordinate")
+
+
 class LiftoverTests(unittest.TestCase):
     def test_missing_chain_reports_not_found_before_loading(self):
         with tempfile.TemporaryDirectory() as tmp:

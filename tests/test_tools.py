@@ -18,8 +18,11 @@ import tempfile
 import unittest
 from unittest import mock
 from contextlib import contextmanager
+from pathlib import Path
 
 from tests.interface_contract import next_args
+from mcp_server import config, coordinates
+from mcp_server.app import mcp
 from mcp_server.resources import _cap_region, mesh_vocabulary_resource
 from mcp_server.schemas import (Article, ErrorOut, Finding, FindingsOut,
                                 LiteratureOut, VariantOut, VariantsOut)
@@ -354,6 +357,28 @@ class ToolTests(unittest.TestCase):
     def test_variant_requires_input(self):
         e = run(query_variant())
         self.assertIsInstance(e, ErrorOut)
+
+    def test_variant_rejects_mixed_and_partial_forms_before_query_or_liftover(self):
+        cases = ({"rsid": "rs53576", "chrom": "3", "pos": 8762685},
+                 {"rsid": "rs53576", "chrom": "3"},
+                 {"rsid": "rs53576", "pos": 8762685},
+                 {"rsid": "rs53576", "chrom": ""},
+                 {"chrom": "3"}, {"pos": 8762685})
+        for args in cases:
+            with self.subTest(args=args), mock.patch.object(
+                    config, "connect_ro", wraps=config.connect_ro) as connect, mock.patch.object(
+                    coordinates, "lift_to_grch37", return_value=("3", 8762685)) as lift:
+                _, result = run(mcp.call_tool("query_variant", {**args, "build": "GRCh38"}))
+                result = result.get("result", result)
+                self.assertEqual((result["error"], result["error_type"]), (True, "error"))
+                self.assertIn("provide either rsid, or both chrom and pos", result["message"])
+                connect.assert_not_called()
+                lift.assert_not_called()
+
+    def test_bad_lookup_id_has_same_tool_and_resource_error(self):
+        _, result = run(mcp.call_tool("query_variant", {"rsid": "gs12"}))
+        (resource,) = run(mcp.read_resource("genome://variants/gs12"))
+        self.assertEqual(result.get("result", result), json.loads(resource.content))
 
     # ── coverage track: disambiguate "not found" (mcp.spec.md §7.2) ──
     def test_variant_present_has_variant_status(self):
@@ -892,7 +917,6 @@ class ToolTests(unittest.TestCase):
     def test_region_grch38_lifts_both_endpoints(self):
         # A GRCh38 window is lifted (both endpoints) onto the chr6 GRCh37 block before
         # the lookup. Stub the lift so no pyliftover/chain is needed.
-        from mcp_server import coordinates
         from mcp_server.resources import region_resource_build
         with mock.patch.object(coordinates, "lift_to_grch37",
                                side_effect=[("6", 31000000), ("6", 33000000)]) as lift:
@@ -901,6 +925,54 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(out["query_build"], "GRCh38")
         self.assertEqual(out["lifted_from"], "GRCh38 6:40000000-60000000")
         self.assertEqual({v["rsid"] for v in out["variants"]}, {"rs6001", "rs6002"})
+
+    def test_coordinate_bounds_match_between_tool_and_resources(self):
+        for build in ("GRCh37", "GRCh38"):
+            for value in (0, -1, 2**31, 10**20):
+                with self.subTest(build=build, value=value), mock.patch.object(
+                        config, "connect_ro", wraps=config.connect_ro) as connect, mock.patch.object(
+                        coordinates, "lift_to_grch37", return_value=("6", 32000000)) as lift:
+                    _, result = run(mcp.call_tool(
+                        "query_variant", {"chrom": "6", "pos": value, "build": build}))
+                    result = result.get("result", result)
+                    self.assertEqual((result["error"], result["error_type"], result["entity"]),
+                                     (True, "error", "coordinate"))
+                    prefix = "genome://region" if build == "GRCh37" else "genome://region/GRCh38"
+                    for bounds in (f"{value}/32000000", f"1/{value}"):
+                        (region,) = run(mcp.read_resource(f"{prefix}/6/{bounds}"))
+                        payload = json.loads(region.content)
+                        for key in ("error", "error_type", "entity", "message"):
+                            self.assertEqual(payload[key], result[key])
+                    connect.assert_not_called()
+                    lift.assert_not_called()
+
+    def test_region_rejects_reversed_or_malformed_input_before_query_or_liftover(self):
+        for prefix in ("genome://region", "genome://region/GRCh38"):
+            for bounds, message in (("60000000/40000000", "start must be less than or equal to end"),
+                                    ("1.5/40000000", "must be integers")):
+                with self.subTest(prefix=prefix, bounds=bounds), mock.patch.object(
+                        config, "connect_ro", wraps=config.connect_ro) as connect, mock.patch.object(
+                        coordinates, "lift_to_grch37",
+                        side_effect=[("6", 33000000), ("6", 31000000)]) as lift:
+                    (region,) = run(mcp.read_resource(f"{prefix}/6/{bounds}"))
+                    payload = json.loads(region.content)
+                    self.assertEqual((payload["error"], payload["error_type"], payload["entity"]),
+                                     (True, "error", "coordinate"))
+                    self.assertIn(message, payload["message"])
+                    connect.assert_not_called()
+                    lift.assert_not_called()
+
+    def test_region_preserves_reverse_strand_liftover(self):
+        chain = Path(self.enterContext(tempfile.TemporaryDirectory())) / "reverse.chain"
+        chain.write_text("chain 1 chr6 100000000 + 39999999 42000000 "
+                         "chr6 100000000 - 67000000 69000001 1\n2000001\n\n")
+        with mock.patch.dict(os.environ, LIFTOVER_CHAIN=str(chain)), mock.patch.dict(
+                coordinates._LIFTOVER, clear=True):
+            (region,) = run(mcp.read_resource("genome://region/GRCh38/6/40000000/42000000"))
+        payload = json.loads(region.content)
+        self.assertEqual((payload["start"], payload["end"]), (31000000, 33000000))
+        self.assertEqual(payload["lifted_from"], "GRCh38 6:40000000-42000000")
+        self.assertEqual([v["rsid"] for v in payload["variants"]], ["rs6001", "rs6002"])
 
     def test_region_unknown_build_is_structured_error(self):
         from mcp_server.resources import _region
