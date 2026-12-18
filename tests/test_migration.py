@@ -1,0 +1,120 @@
+"""Small offline failure drills. Full container exercise in tests.rehearse_migration."""
+import shutil
+import sqlite3
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
+
+import webapp
+from mcp_server import artifacts, publication
+from mcp_server.errors import GenoscopeError
+from tests.rehearse_migration import RESULT, check_capacity, inventory, manifest, sources
+
+
+class MigrationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.uploads = self.root / "uploads"
+        self.uploads.mkdir()
+
+    def stage(self, name: str, marker: str | None = None) -> Path:
+        job = self.uploads / name
+        job.mkdir()
+        (job / "input.vcf.gz").write_bytes(b"fixture")
+        (job / "callable.bed").write_bytes(b"fixture")
+        with closing(sqlite3.connect(job / RESULT)) as db, db:
+            db.executescript(webapp.DDL)
+            db.execute("INSERT INTO meta VALUES ('build','hg19')")
+            if marker is not None:
+                db.execute("INSERT INTO meta VALUES ('published_ns',?)", (marker,))
+        return job
+
+    def test_inventory_and_space_requirements(self) -> None:
+        self.assertEqual(inventory(self.root)["registry"], "empty")
+        raw = self.stage("raw")
+        self.stage("interrupted", "pending")
+        self.stage("A", "3")
+        self.stage("damaged", "-1")
+        before = manifest(self.root)
+        first = inventory(self.root)
+        self.assertEqual(first, inventory(self.root))
+        self.assertEqual(first["registry"], "migration_required")
+        self.assertEqual({job: info["state"] for job, info in first["jobs"].items()}, {
+            "raw": "unmarked", "interrupted": "pending", "A": "marked", "damaged": "unmarked"})
+        required = 2 * first["bytes"] + 3 * (raw / RESULT).stat().st_size + 100
+        self.assertEqual(check_capacity(first, required, 100, 3), required)
+        with self.assertRaisesRegex(ValueError, "Insufficient space"):
+            check_capacity(first, required - 1, 100, 3)
+        self.assertEqual(manifest(self.root), before)
+
+    def test_missing_and_ambiguous_sources_block_reprocessing(self) -> None:
+        job = self.stage("A")
+        for filename in ("input.vcf", "callable.bed.gz"):
+            (job / filename).touch()
+            with self.assertRaises(ValueError):
+                sources(job, inventory(self.root)["jobs"]["A"], provided=True)
+            (job / filename).unlink()
+        for filename in ("callable.bed", "input.vcf.gz"):
+            (job / filename).unlink()
+            with self.assertRaises(ValueError):
+                sources(job, inventory(self.root)["jobs"]["A"], provided=filename == "callable.bed")
+        self.assertEqual(publication.resolve(self.uploads).state, "migration_required")
+
+    def test_direct_and_unsafe_input(self) -> None:
+        genome = self.stage("A") / RESULT
+        relative = genome.relative_to(self.root)
+        before = manifest(self.root)
+        for _ in range(2):
+            self.assertEqual(inventory(self.root, relative)["direct"]["state"], "direct")
+        self.assertEqual(before, manifest(self.root))
+        with closing(sqlite3.connect(genome)) as db, db:
+            db.execute("DELETE FROM meta WHERE key='build'")
+        self.assertEqual(inventory(self.root, relative)["direct"]["state"], "incompatible")
+        Path(str(genome) + "-wal").touch()
+        with self.assertRaisesRegex(ValueError, "Recover"):
+            inventory(self.root)
+        (self.root / "alias").symlink_to(genome)
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            inventory(self.root)
+
+    def test_explicit_recovery_after_failed_switch_loss_or_damage(self) -> None:
+        self.stage("A", "1")
+        self.stage("B", "999")
+        registry = self.uploads / publication.REGISTRY
+        active = publication.activate(self.uploads, "A", adopt_legacy=True)
+        with patch("os.replace", side_effect=OSError("switch failed")), self.assertRaises(OSError):
+            publication.activate(self.uploads, "B", adopt_legacy=True)
+        self.assertEqual(publication.resolve(self.uploads), active)
+        self.assertEqual(inventory(self.root)["jobs"]["B"]["state"], "bound")
+        for damaged in (False, True):
+            if damaged:
+                registry.write_text("{}")
+            else:
+                registry.unlink()
+            before = manifest(self.root)
+            self.assertEqual(inventory(self.root)["registry"], "unavailable")
+            self.assertEqual(publication.resolve(self.uploads).state, "unavailable")
+            self.assertEqual(manifest(self.root), before)
+            publication.activate(self.uploads, "A")
+            self.assertEqual(publication.resolve(self.uploads).job_id, "A")
+
+    def test_copy_requires_identity_check_and_loses_optional_proof(self) -> None:
+        job = self.stage("A", "pending")
+        (job / "pmids.tsv").write_text("synthetic")
+        stage = artifacts.Stage.verified(job, "pmids", artifacts.Counts(1, 1, 0, 0))
+        artifacts.save(job, {"pmids": stage})
+        publication.publish(job)
+        self.assertTrue(artifacts.read(job)["pmids"].complete())
+        copy = self.root / "copy"
+        uploads = shutil.copytree(self.uploads, copy / "uploads")
+        self.assertEqual(inventory(copy)["registry"], "unavailable")
+        self.assertEqual(publication.resolve(uploads).state, "unavailable")
+        publication.activate(uploads, "A")
+        self.assertEqual(publication.resolve(uploads).job_id, "A")
+        self.assertFalse(artifacts.available(artifacts.read(uploads / "A"), "pmids"))
+        shutil.copytree(job, uploads / "B")
+        with self.assertRaises(GenoscopeError):
+            publication.activate(uploads, "B", adopt_legacy=True)
+        self.assertEqual(publication.resolve(uploads).job_id, "A")
