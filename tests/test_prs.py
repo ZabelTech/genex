@@ -33,7 +33,8 @@ import numpy as np
 import build_prs_distributions
 import build_prs_models
 import build_prs_precomputed
-from mcp_server import config, prs_refresh, scoring
+from mcp_server import config, prs_refresh, prs_store, scoring
+from mcp_server.coverage import build_callable_lookup
 from mcp_server.resources import prs_topics_resource
 from mcp_server.schemas import ErrorOut, PrsOut
 from mcp_server.tools import polygenic_scores
@@ -543,12 +544,11 @@ class PrsBuildTests(unittest.TestCase):
         CALLABLE interval keeps the hom-ref assertion; and with NO track behaviour is
         unchanged (hom-ref). Site 1:777 effect=A=ref, freq 0.05 -> hom-ref dosage 2 (raw
         2.0) vs mean-impute 2*0.05 (raw 0.1)."""
-        from mcp_server.tools import _score_models, _build_callable_lookup
         model = [{"chrom": "1", "pos": 777, "effect_allele": "A", "other_allele": "G",
                   "weight": 1.0, "effect_allele_freq": 0.05, "ref_allele": "A"}]
         by_pos = {}  # genome has no call at 1:777
 
-        raw, used, *_ = _score_models(model, by_pos, "beta",None)   # no track
+        raw, used, *_ = scoring.score_models(model, by_pos, "beta",None)   # no track
         self.assertAlmostEqual(raw, 2.0); self.assertEqual(used, 1)    # hom-ref, observed
 
         g = sqlite3.connect(":memory:"); g.row_factory = sqlite3.Row
@@ -556,12 +556,12 @@ class PrsBuildTests(unittest.TestCase):
                         "INTEGER,status TEXT,mean_dp REAL,PRIMARY KEY(chrom,start));")
         g.execute("INSERT INTO callable_regions VALUES('1',700,800,'no_coverage',0.0)")
         stamp_coverage(g)
-        raw, used, *_ = _score_models(model, by_pos, "beta",_build_callable_lookup(g))
+        raw, used, *_ = scoring.score_models(model, by_pos, "beta",build_callable_lookup(g))
         self.assertAlmostEqual(raw, 0.1)   # no-coverage -> mean-imputed, not hom-ref
         self.assertEqual(used, 0)          # not counted as observed
 
         g.execute("UPDATE callable_regions SET status='callable', mean_dp=40")
-        raw, used, *_ = _score_models(model, by_pos, "beta",_build_callable_lookup(g))
+        raw, used, *_ = scoring.score_models(model, by_pos, "beta",build_callable_lookup(g))
         self.assertAlmostEqual(raw, 2.0); self.assertEqual(used, 1)    # callable -> hom-ref
 
     def test_homref_sensitive_caveat_on_coverageless_genome(self):
@@ -726,7 +726,7 @@ class PrsBuildTests(unittest.TestCase):
 
 
 def _rec(ref, alt, gt):
-    """One genome call as _score_models reads it from by_pos."""
+    """One genome call as scoring.score_models reads it from by_pos."""
     return {"ref": ref, "alt": alt, "gt": gt}
 
 
@@ -781,81 +781,75 @@ def _eaf_state(db):
 
 class PrsAlleleMatchingTests(unittest.TestCase):
     """PGS Catalog rows whose other_allele is a multi-allelic set ('C/A') or missing used
-    to match nothing, and _score_models then scored the genome hom-ref at a site it HAD
+    to match nothing, and scoring.score_models then scored the genome hom-ref at a site it HAD
     called — Factor V Leiden (1:169519049, effect T / other 'C/A' / ref T, genome C/C)
     got dosage 2 instead of 0 while the panel imputed 0, pinning the score at the 100th
     percentile. These tests pin the matching rules and the genome/panel parity."""
 
     def test_multiallelic_other_same_strand(self):
-        from mcp_server.tools import _effect_dosage
         # The Factor V row: the genome's C/C must count 0 copies of T, not be unmatched.
-        self.assertEqual(_effect_dosage(["C", "C"], "T", "C/A")[0], 0)
-        self.assertEqual(_effect_dosage(["T", "C"], "T", "C/A")[0], 1)
-        self.assertEqual(_effect_dosage(["T", "T"], "T", "C,A")[0], 2)  # ',' form too
+        self.assertEqual(scoring.effect_dosage(["C", "C"], "T", "C/A")[0], 0)
+        self.assertEqual(scoring.effect_dosage(["T", "C"], "T", "C/A")[0], 1)
+        self.assertEqual(scoring.effect_dosage(["T", "T"], "T", "C,A")[0], 2)  # ',' form too
         # T vs A in the set -> strand can't be resolved by complement: flagged, and a
         # T/T call is scored on the reported strand (never flipped to A/A = dosage 0).
-        self.assertEqual(_effect_dosage(["T", "T"], "T", "C/A"), (2, True))
+        self.assertEqual(scoring.effect_dosage(["T", "T"], "T", "C/A"), (2, True))
         # An allele outside {effect} ∪ others (and not a clean flip) is unmatchable.
-        self.assertIsNone(_effect_dosage(["G", "T"], "T", "C/A")[0])
+        self.assertIsNone(scoring.effect_dosage(["G", "T"], "T", "C/A")[0])
 
     def test_multiallelic_other_opposite_strand(self):
-        from mcp_server.tools import _effect_dosage
         # effect G, others {A,T}: complement(G)=C is not in the set -> not palindromic.
         # A C/T call can only be the model's G/A on the other strand -> 1 copy of G.
-        self.assertEqual(_effect_dosage(["C", "T"], "G", "A/T"), (1, False))
-        self.assertEqual(_effect_dosage(["C", "C"], "G", "A/T"), (2, False))
+        self.assertEqual(scoring.effect_dosage(["C", "T"], "G", "A/T"), (1, False))
+        self.assertEqual(scoring.effect_dosage(["C", "C"], "G", "A/T"), (2, False))
         # Palindromic set: no opposite-strand guess (T/T vs effect A, others {T,G} is
         # same-strand 0; but G/... flipped calls are refused rather than guessed).
-        self.assertIsNone(_effect_dosage(["C", "C"], "A", "T/G")[0])
+        self.assertIsNone(scoring.effect_dosage(["C", "C"], "A", "T/G")[0])
 
     def test_missing_other_never_guesses_across_strands(self):
-        from mcp_server.tools import _effect_dosage
         for other in (None, ""):
-            self.assertEqual(_effect_dosage(["T", "C"], "T", other), (1, False))  # present
-            self.assertEqual(_effect_dosage(["T", "T"], "T", other), (2, False))
+            self.assertEqual(scoring.effect_dosage(["T", "C"], "T", other), (1, False))  # present
+            self.assertEqual(scoring.effect_dosage(["T", "T"], "T", other), (2, False))
             # neither T nor its complement A: zero copies on either strand
-            self.assertEqual(_effect_dosage(["C", "G"], "T", other), (0, False))
+            self.assertEqual(scoring.effect_dosage(["C", "G"], "T", other), (0, False))
             # A could be T on the opposite strand -> ambiguous, caller imputes
-            self.assertEqual(_effect_dosage(["A", "A"], "T", other), (None, False))
-            self.assertEqual(_effect_dosage(["A", "G"], "T", other), (None, False))
+            self.assertEqual(scoring.effect_dosage(["A", "A"], "T", other), (None, False))
+            self.assertEqual(scoring.effect_dosage(["A", "G"], "T", other), (None, False))
             # an indel record at a SNP site says nothing about the SNP
-            self.assertEqual(_effect_dosage(["TA", "T"], "T", other), (None, False))
+            self.assertEqual(scoring.effect_dosage(["TA", "T"], "T", other), (None, False))
         # other == effect ('A'/'A', PGS000348) carries no information -> the missing rule:
         # a C/C genome has no A on either strand -> 0 (it used to be unmatched -> hom-ref 2)
         for other in ("A", "A/A", "A/C"):
-            self.assertEqual(_effect_dosage(["C", "C"], "A", other)[0], 0)
-        self.assertIsNone(_effect_dosage(["T", "T"], "A", "A")[0])   # maybe A flipped
+            self.assertEqual(scoring.effect_dosage(["C", "C"], "A", other)[0], 0)
+        self.assertIsNone(scoring.effect_dosage(["T", "T"], "A", "A")[0])   # maybe A flipped
 
     def test_indel_model_never_matches_snv_record_and_vice_versa(self):
         """PGS000164 1:236104542: effect G / other GC (an insertion) counted the G of a
         genome C>G SNV call (dosage 2) while the panel imputed. The record's own REF/ALT
         decide its kind; a kind mismatch is no match (both sides then impute)."""
-        from mcp_server.tools import _effect_dosage
-        self.assertIsNone(_effect_dosage(["G", "G"], "G", "GC", ("C", "G"))[0])
-        self.assertEqual(_effect_dosage(["G", "GC"], "G", "GC", ("G", "GC"))[0], 1)
-        self.assertEqual(_effect_dosage(["GC", "GC"], "G", "GC", ("G", "GC"))[0], 0)
+        self.assertIsNone(scoring.effect_dosage(["G", "G"], "G", "GC", ("C", "G"))[0])
+        self.assertEqual(scoring.effect_dosage(["G", "GC"], "G", "GC", ("G", "GC"))[0], 1)
+        self.assertEqual(scoring.effect_dosage(["GC", "GC"], "G", "GC", ("G", "GC"))[0], 0)
         # SNV model at an indel record: the anchor base G is not the SNP's G
-        self.assertIsNone(_effect_dosage(["G", "G"], "G", "C", ("G", "GC"))[0])
-        self.assertIsNone(_effect_dosage(["G", "G"], "G", None, ("G", "GC"))[0])
+        self.assertIsNone(scoring.effect_dosage(["G", "G"], "G", "C", ("G", "GC"))[0])
+        self.assertIsNone(scoring.effect_dosage(["G", "G"], "G", None, ("G", "GC"))[0])
         # a SNV record still matches a SNV model (multi-allelic SNV record too)
-        self.assertEqual(_effect_dosage(["G", "G"], "G", "C", ("C", "G"))[0], 2)
-        self.assertEqual(_effect_dosage(["C", "T"], "T", "C", ("C", "G,T"))[0], 1)
+        self.assertEqual(scoring.effect_dosage(["G", "G"], "G", "C", ("C", "G"))[0], 2)
+        self.assertEqual(scoring.effect_dosage(["C", "T"], "T", "C", ("C", "G,T"))[0], 1)
 
     def test_single_other_unchanged(self):
         """Regression guard: the ordinary single-allele cases keep their old answers."""
-        from mcp_server.tools import _effect_dosage
-        self.assertEqual(_effect_dosage(["A", "G"], "G", "A"), (1, False))
-        self.assertEqual(_effect_dosage(["C", "A"], "G", "A"), (None, False))  # mixed
-        self.assertEqual(_effect_dosage(["C", "C"], "G", "T"), (2, False))    # flip
-        self.assertEqual(_effect_dosage(["A", "A"], "A", "T"), (2, True))     # palindrome
-        self.assertEqual(_effect_dosage(["T", "T"], "A", "T"), (0, True))
+        self.assertEqual(scoring.effect_dosage(["A", "G"], "G", "A"), (1, False))
+        self.assertEqual(scoring.effect_dosage(["C", "A"], "G", "A"), (None, False))  # mixed
+        self.assertEqual(scoring.effect_dosage(["C", "C"], "G", "T"), (2, False))    # flip
+        self.assertEqual(scoring.effect_dosage(["A", "A"], "A", "T"), (2, True))     # palindrome
+        self.assertEqual(scoring.effect_dosage(["T", "T"], "A", "T"), (0, True))
 
     def test_called_but_unmatchable_site_is_imputed_not_homref(self):
-        from mcp_server.tools import _score_models
         # Factor V: effect T == ref T; genome REF T ALT C GT 1/1 (C/C). Now matched -> 0.
         fv = [_model(169519049, "T", "C/A", "T", freq=None)]
         by_pos = {("1", 169519049): [_rec("T", "C", "1/1")]}
-        raw, used, *_ = _score_models(fv, by_pos, "beta")
+        raw, used, *_ = scoring.score_models(fv, by_pos, "beta")
         self.assertEqual((raw, used), (0.0, 1))        # was 2.0 (hom-ref T/T)
         # A call the model can't interpret (G/G at an effect-T/other-C site) must NOT
         # fall back to hom-ref (dosage 2 here): the genome called something -> impute.
@@ -863,30 +857,29 @@ class PrsAlleleMatchingTests(unittest.TestCase):
         for rec in (_rec("T", "G", "0/1"),       # T/G: neither strand of T/C
                     _rec("T", "G", "./."),       # no-call record
                     _rec("TA", "T", "0/1")):     # indel record at the SNP position
-            raw, used, *_ = _score_models(m, {("1", 500): [rec]}, "beta")
+            raw, used, *_ = scoring.score_models(m, {("1", 500): [rec]}, "beta")
             self.assertAlmostEqual(raw, 0.6, msg=rec)   # 2*0.3, not hom-ref 2.0
             self.assertEqual(used, 0, msg=rec)
         # ...while a site the genome has NO record for is still the omitted hom-ref.
-        raw, used, *_ = _score_models(m, {}, "beta")
+        raw, used, *_ = scoring.score_models(m, {}, "beta")
         self.assertEqual((raw, used), (2.0, 1))
         # PGS000348-like: other == effect == ref A, genome C/C -> 0, not hom-ref 2.
-        raw, used, *_ = _score_models([_model(128485038, "A", "A", "A")],
+        raw, used, *_ = scoring.score_models([_model(128485038, "A", "A", "A")],
                                            {("1", 128485038): [_rec("A", "C", "1/1")]},
                                            "beta")
         self.assertEqual((raw, used), (0.0, 1))
         # PGS000164-like: insertion model at a genome SNV call C>G 1/1 -> imputed, not 2.
-        raw, used, *_ = _score_models([_model(236104542, "G", "GC", "C")],
+        raw, used, *_ = scoring.score_models([_model(236104542, "G", "GC", "C")],
                                            {("1", 236104542): [_rec("C", "G", "1/1")]},
                                            "beta")
         self.assertAlmostEqual(raw, 0.6); self.assertEqual(used, 0)
 
     def test_panel_vector_path_matches_genome_scalar_path(self):
         """Every panel sample scored by the vectorised builder must get exactly the raw
-        score _score_models gives a genome with that sample's calls — including the
+        score scoring.score_models gives a genome with that sample's calls — including the
         multi-allelic / missing other_allele rows and missing genotypes (both sides
         impute). If the genome side asserted hom-ref at a called site, or the panel's
         fast path keyed on a literal {effect, other} pair, these would diverge."""
-        from mcp_server.tools import _score_models
         vcf = [  # (pos, REF, ALT, gts for 5 samples)
             (500, "T", "C", ["1|1", "0|1", "0|0", ".|.", "1|1"]),    # Factor V-like
             (600, "A", "G", ["0|1", "1|1", "0|0", "0|1", ".|."]),    # NULL other
@@ -924,7 +917,7 @@ class PrsAlleleMatchingTests(unittest.TestCase):
         for i in range(5):
             by_pos = {("1", pos): [_rec(ref, alt, gts[i].replace("|", "/"))]
                       for pos, ref, alt, gts in vcf}
-            self.assertAlmostEqual(raw[i], _score_models(models, by_pos, "beta")[0],
+            self.assertAlmostEqual(raw[i], scoring.score_models(models, by_pos, "beta")[0],
                                    places=9, msg=f"sample {i}")
         # Factor V-like site alone: sample 0 is C/C -> 0 copies of T (was imputed 0.6
         # on the panel and hom-ref 2 on the genome before the fix).
@@ -967,14 +960,13 @@ class PrsAlleleMatchingTests(unittest.TestCase):
 
             # Genome side: rows read the way build_prs_precomputed reads them (catalog
             # freq, else panel_eaf) impute a no-coverage 1:300 at the same 2*0.5.
-            from mcp_server.tools import _score_models, _prs_freq_expr
             con = sqlite3.connect(on); con.row_factory = sqlite3.Row
             rows = con.execute(f"SELECT chrom,pos,effect_allele,other_allele,weight,"
-                               f"{_prs_freq_expr(con)} AS effect_allele_freq,ref_allele "
+                               f"{prs_store.freq_expr(con)} AS effect_allele_freq,ref_allele "
                                "FROM prs_models WHERE score_id='PGS_E'").fetchall()
             con.close()
             self.assertAlmostEqual(
-                _score_models(rows, {}, "beta", lambda nc, pos: False)[0], 1.0)
+                scoring.score_models(rows, {}, "beta", lambda nc, pos: False)[0], 1.0)
 
     def test_fill_eaf_rebuild_refreshes_panel_values_only(self):
         """Why panel_eaf is its own column: a later rebuild (new/changed panel) must
@@ -1009,18 +1001,17 @@ class PrsAlleleMatchingTests(unittest.TestCase):
         scoring version: a plain build (imputing NULL frequencies at 0, unlike the genome
         side) must not stamp; a --fill-eaf build must; and an interrupted fill run must
         not leave an old stamp behind."""
-        from mcp_server.tools import _prs_distributions_current
         with tempfile.TemporaryDirectory() as tmp:
             vcf_path, samples = _eaf_panel(tmp)
             db = _eaf_db(os.path.join(tmp, "p.db"))
             build_prs_distributions.build(db, vcf_path, samples, "1000G", 1, True)
             c = sqlite3.connect(db)
-            self.assertFalse(_prs_distributions_current(c))
+            self.assertFalse(prs_store.distributions_current(c))
             c.close()
             build_prs_distributions.build(db, vcf_path, samples, "1000G", 1, True,
                                           fill_eaf=True)
             c = sqlite3.connect(db)
-            self.assertTrue(_prs_distributions_current(c))
+            self.assertTrue(prs_store.distributions_current(c))
             c.close()
             with mock.patch.object(build_prs_distributions, "_persist_eaf",
                                    side_effect=RuntimeError("disk full")):
@@ -1028,7 +1019,7 @@ class PrsAlleleMatchingTests(unittest.TestCase):
                     build_prs_distributions.build(db, vcf_path, samples, "1000G", 1,
                                                   True, fill_eaf=True)
             c = sqlite3.connect(db)
-            self.assertFalse(_prs_distributions_current(c))   # stamp dropped up front
+            self.assertFalse(prs_store.distributions_current(c))   # stamp dropped up front
             c.close()
 
     def test_a_catalog_built_before_prs_meta_existed_is_not_current(self):
@@ -1036,14 +1027,13 @@ class PrsAlleleMatchingTests(unittest.TestCase):
         the `prs_meta` table, so the gate must read a MISSING table as "not current", not
         raise. Untested until now, which left the one branch the first deploy takes to
         chance."""
-        from mcp_server.tools import _prs_distributions_current
         with tempfile.TemporaryDirectory() as tmp:
             db = os.path.join(tmp, "old.db")
             c = sqlite3.connect(db)
             build_prs_models.create_schema(c)
             c.execute("DROP TABLE prs_meta")         # the pre-prs_meta catalog shape
             c.commit()
-            self.assertFalse(_prs_distributions_current(c))
+            self.assertFalse(prs_store.distributions_current(c))
             c.close()
 
     @unittest.skipUnless(shutil.which("bcftools"), "bcftools required for region reads")
@@ -1151,7 +1141,7 @@ class PrsAutoRefreshTests(unittest.TestCase):
         self._watch_workers()
         with tempfile.TemporaryDirectory() as tmp:
             genome, prs = self._dbs(tmp)
-            self.assertFalse(prs_refresh.precompute_fresh(genome, prs))   # never computed
+            self.assertFalse(prs_store.precompute_fresh(genome, prs))   # never computed
             self.assertTrue(prs_refresh.refresh_prs_precompute(genome, prs))
             self._wait(genome)
             self.assertEqual((len(self.workers), len(self.pingers)), (1, 1))
@@ -1160,7 +1150,7 @@ class PrsAutoRefreshTests(unittest.TestCase):
             self.assertIn("PRS refresh succeeded", log)
             self.assertNotIn(tmp, log)
             self.assertNotIn("PGS_", log)
-            self.assertTrue(prs_refresh.precompute_fresh(genome, prs))
+            self.assertTrue(prs_store.precompute_fresh(genome, prs))
             with self.assertLogs(prs_refresh.__name__, "INFO") as messages:
                 self.assertFalse(prs_refresh.refresh_prs_precompute(genome, prs))
                 self.assertFalse(prs_refresh.refresh_prs_precompute(genome, prs + ".missing"))
@@ -1168,7 +1158,7 @@ class PrsAutoRefreshTests(unittest.TestCase):
             self.assertIn("skipped (missing input)", messages.output[1])
             # a scoring-code change makes it stale again
             with mock.patch.object(scoring, "SCORING_VERSION", 999):
-                self.assertFalse(prs_refresh.precompute_fresh(genome, prs))
+                self.assertFalse(prs_store.precompute_fresh(genome, prs))
 
     def test_deduplicates_while_running_and_retries_after_failures(self):
         self._watch_workers()
@@ -1472,7 +1462,7 @@ time.sleep(60)
                 with mock.patch.dict(os.environ, {"GENOME_DB": genome, "PRS_DB": prs}):
                     with closing(sqlite3.connect(genome)) as db:
                         db.execute(f"ALTER TABLE prs_precomputed DROP COLUMN {column}")
-                    self.assertFalse(prs_refresh.precompute_fresh(genome, prs))
+                    self.assertFalse(prs_store.precompute_fresh(genome, prs))
                     self.assertFalse(tools._has_precomputed_prs())
                     with mock.patch.object(prs_refresh, "refresh_prs_precompute",
                                            return_value=True) as refresh:
@@ -1481,7 +1471,7 @@ time.sleep(60)
                     refresh.assert_called_once()
                     self.assertEqual(build_prs_precomputed.main(
                         ["--genome", genome, "--prs", prs, "--if-stale"]), 0)
-                    self.assertTrue(prs_refresh.precompute_fresh(genome, prs))
+                    self.assertTrue(prs_store.precompute_fresh(genome, prs))
                     self.assertTrue(tools._has_precomputed_prs())
 
     def test_keep_awake_pings_only_while_work_runs(self):
@@ -1605,7 +1595,7 @@ class PrsCaveatRegistrationTests(unittest.TestCase):
 
 class PrsPrecomputeSignatureTests(unittest.TestCase):
     """One signature, every reader. `build_prs_precomputed` stamps
-    `_prs_precompute_sig` (catalog + scoring version) and BOTH readers — the
+    `prs_store.precompute_sig` (catalog + scoring version) and BOTH readers — the
     `polygenic_scores` query and `genome_summary`/`infer_ancestry`'s `next` hint via
     `_has_precomputed_prs` — must ask with the same string. They once did not: the hint
     compared against a bare `config.catalog_sig`, a comparison that can never be true
@@ -1637,8 +1627,7 @@ class PrsPrecomputeSignatureTests(unittest.TestCase):
                 "SELECT DISTINCT catalog_sig FROM prs_precomputed")}
 
     def test_the_writer_stamps_the_shared_signature(self):
-        from mcp_server.tools import _prs_precompute_sig
-        self.assertEqual(self.stored_sigs(), {_prs_precompute_sig(self.prs)})
+        self.assertEqual(self.stored_sigs(), {prs_store.precompute_sig(self.prs)})
 
     def test_a_bare_catalog_sig_never_matches_a_stamped_row(self):
         """Why the drift was invisible: the two formats differ only by a suffix, so a

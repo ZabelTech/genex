@@ -5,8 +5,7 @@ scan — materialising every matched score's prs_models rows plus a genome looku
 position — is what made the tool hang and take sessions down on dense/genome-wide scores.
 
 The genome is the small side (~5M variant calls): load it into memory once, then stream
-prs_models a single time and sum each score with the SAME _score_models the tool uses
-(single source of truth — the precomputed value can't drift from a live query). Output is
+prs_models a single time and sum each score with the shared score_models function. Output is
 a tiny prs_precomputed table written INTO the genome DB, so a new upload (a different
 genome) naturally has no precompute and gets recomputed; each row is stamped with the
 catalog's file signature plus the scoring-code version, so a rebuilt prs.db or a
@@ -30,12 +29,12 @@ from contextlib import closing
 from pathlib import Path
 
 from mcp_server import config
-from mcp_server.coverage import coverage_metadata
+from mcp_server.coverage import build_callable_lookup, chrom_key, coverage_metadata
 from mcp_server.errors import GenoscopeError
 from mcp_server.prs_lock import prs_writer_lock, recover_upload_journals
-from mcp_server.prs_refresh import precompute_fresh
-from mcp_server.tools import (_norm_chrom, _score_models, _build_callable_lookup,
-                               _prs_precompute_sig, _prs_freq_expr)
+from mcp_server.prs_store import freq_expr, precompute_fresh, precompute_sig
+from mcp_server.scoring import score_models
+from mcp_server.sqlite_checks import has_table
 
 SCHEMA = """
 CREATE TABLE prs_precomputed (
@@ -98,14 +97,13 @@ def main(argv=None) -> int:
 
 def _coverage_revision(conn: sqlite3.Connection) -> str | None:
     """Only genomes without a track can omit the coverage revision."""
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND "
-                        "name='callable_regions'").fetchone():
+    if not has_table(conn, "callable_regions"):
         return None
     return coverage_metadata(conn)[1]
 
 
 def _precompute(genome_path: str, prs_path: str) -> int:
-    sig = _prs_precompute_sig(prs_path)
+    sig = precompute_sig(prs_path)
     genome_file = os.stat(genome_path)
     genome_uri = Path(genome_path).as_uri()
     t0 = time.time()
@@ -113,7 +111,7 @@ def _precompute(genome_path: str, prs_path: str) -> int:
 
     # 1) load the genome's calls into memory, keyed exactly as the tool keys by_pos,
     # plus the optional callable-regions track so no-coverage sites are mean-imputed
-    # rather than asserted hom-ref (see _score_models / _build_callable_lookup).
+    # rather than asserted hom-ref (see score_models / build_callable_lookup).
     by_pos: dict = {}
     with closing(sqlite3.connect(genome_uri + "?mode=ro", uri=True)) as gn:
         gn.row_factory = sqlite3.Row
@@ -123,9 +121,9 @@ def _precompute(genome_path: str, prs_path: str) -> int:
         revision = _coverage_revision(gn)
         n = 0
         for v in gn.execute("SELECT chrom, pos, ref, alt, gt FROM variants"):
-            by_pos.setdefault((_norm_chrom(v["chrom"]), int(v["pos"])), []).append(v)
+            by_pos.setdefault((chrom_key(v["chrom"]), int(v["pos"])), []).append(v)
             n += 1
-        callable_at = _build_callable_lookup(gn)
+        callable_at = build_callable_lookup(gn)
     print(f"loaded {n:,} genome calls -> {len(by_pos):,} positions "
           f"in {time.time() - t0:.0f}s "
           f"(callable_regions track: {'present' if callable_at else 'absent -> assume hom-ref'})",
@@ -137,13 +135,13 @@ def _precompute(genome_path: str, prs_path: str) -> int:
         prs.row_factory = sqlite3.Row
         scores = prs.execute(
             "SELECT score_id, weight_type FROM prs_scores").fetchall()
-        freq = _prs_freq_expr(prs)        # catalog freq, else the panel's (same as panel)
+        freq = freq_expr(prs)        # catalog freq, else the panel's (same as panel)
         for i, s in enumerate(scores, 1):
             mv = prs.execute(
                 "SELECT chrom, pos, effect_allele, other_allele, weight, "
                 f"{freq} AS effect_allele_freq, ref_allele FROM prs_models "
                 "WHERE score_id=? ORDER BY chrom,pos", (s["score_id"],)).fetchall()
-            raw, used, mapped, pal, ref_frac, abs_sum = _score_models(
+            raw, used, mapped, pal, ref_frac, abs_sum = score_models(
                 mv, by_pos, s["weight_type"], callable_at)
             rows.append((s["score_id"], raw, used, mapped, int(pal),
                          round(ref_frac, 4), abs_sum, sig))
@@ -159,7 +157,7 @@ def _precompute(genome_path: str, prs_path: str) -> int:
         if not os.path.samestat(genome_file, os.stat(genome_path)):
             print("Genome replaced during scoring. Discarding stale scores.", file=sys.stderr)
             return 1
-        if _prs_precompute_sig(prs_path) != sig:
+        if precompute_sig(prs_path) != sig:
             print("Catalog changed during scoring. Discarding stale scores.", file=sys.stderr)
             return 1
         if _coverage_revision(out) != revision:

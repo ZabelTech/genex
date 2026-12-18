@@ -24,7 +24,8 @@ import build_prs_models
 import build_prs_precomputed
 import webapp
 from evals.semantic_retrieval_eval import frozen_eval
-from mcp_server import clinical, config, pgx, tools
+from mcp_server import clinical, config, pgx, scoring, tools
+from mcp_server.coverage import build_callable_lookup
 from mcp_server.schemas import PrsOut, VariantsOut
 from tests.test_clinical_variants import g, make_gencc, make_vcf, rec
 
@@ -173,10 +174,10 @@ class IndependentEvidence(unittest.TestCase):
                 db.row_factory = sqlite3.Row
                 by_pos = {("1", 1665613): db.execute(
                     "SELECT * FROM variants WHERE pos=1665613").fetchall()}
-                callable_at = tools._build_callable_lookup(db)
-                result = tools._score_models(models, by_pos, "beta", callable_at)
+                callable_at = build_callable_lookup(db)
+                result = scoring.score_models(models, by_pos, "beta", callable_at)
                 # Compare the three terms separately so offsetting errors cannot cancel.
-                contributions = [tools._score_models([m], by_pos, "beta", callable_at)[0]
+                contributions = [scoring.score_models([m], by_pos, "beta", callable_at)[0]
                                  for m in models]
                 self.assertEqual([round(c, 6) for c in contributions],
                                  [0.40, -0.20, 0.30 if used == 2 else 0.0])

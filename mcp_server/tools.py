@@ -6,7 +6,6 @@ success model, so FastMCP emits outputSchema + structuredContent (spec §6)."""
 from __future__ import annotations
 
 import asyncio
-import bisect
 import functools
 import inspect
 import json
@@ -20,14 +19,13 @@ import time
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from decimal import ROUND_HALF_UP, Decimal
-from itertools import pairwise
 
-from . import config, frequencies, scoring, usage
+from . import config, frequencies, prs_store, scoring, usage
 from .sqlite_checks import has_columns, has_table
 from .app import mcp
 from .coverage import chrom_aliases, chrom_key, coverage_source
 from .errors import GenoscopeError, NotFound
-from .genotypes import COMPLEMENT as _COMP, gt_alleles
+from .genotypes import COMPLEMENT, gt_alleles
 from .schemas import (AncestryOut, AncestrySummary, AnnotationSummary, Article, BaseRate,
                       CallQuality, CallQualityStats, Capped, CoverageSummary, DiscoverOut,
                       ErrorOut, Evidence, Finding, FindingsOut, FrequencyBands,
@@ -100,13 +98,6 @@ def _norm_genoset(v) -> str | None:
     return None
 
 
-def _norm_chrom(c) -> str:
-    """Canonical chromosome key — drop a leading 'chr'. The genome stores 'chr1'
-    but PGS/1000G-derived tables (prs_models) store '1'; normalize both sides so a
-    position join matches regardless of prefix style."""
-    return chrom_key(c)
-
-
 def _norm_pmid(v) -> str | None:
     """Digits of a PMID, accepting 'PMID: 123' / 'pmid123' / 123; None if none."""
     m = re.fullmatch(r"(?:pmid\s*:?\s*)?([0-9]+)", str(v).strip(), re.I | re.ASCII)
@@ -140,8 +131,8 @@ def _alleles_match(user, a1, a2, orientation) -> bool:
     alleles are compared directly (complement undefined)."""
     u = sorted(x.upper() for x in user)
     a1u, a2u = (a1 or "").upper(), (a2 or "").upper()
-    if orientation == "minus" and a1u in _COMP and a2u in _COMP:
-        sn = sorted([_COMP[a1u], _COMP[a2u]])
+    if orientation == "minus" and a1u in COMPLEMENT and a2u in COMPLEMENT:
+        sn = sorted([COMPLEMENT[a1u], COMPLEMENT[a2u]])
     else:
         sn = sorted([a1u, a2u])
     return u == sn
@@ -1010,8 +1001,8 @@ def _allele_carried(user, allele, orientation) -> bool:
     SNPedia allele to the plus strand via StabilizedOrientation (reverse-complement
     when 'minus'; single-base only) — same convention as `_alleles_match`."""
     a = allele.upper()
-    if orientation == "minus" and a in _COMP:
-        a = _COMP[a]
+    if orientation == "minus" and a in COMPLEMENT:
+        a = COMPLEMENT[a]
     return a in [x.upper() for x in user]
 
 
@@ -1663,116 +1654,6 @@ _PRS_HOMREF_FRAC = 0.3
 _PRS_PLATFORM_REF_FRAC = 0.95
 
 
-def _effect_dosage(alleles, effect, other, site=None):
-    """Copies (0/1/2) of `effect` in the user's called `alleles`, strand-aware. Returns
-    (dosage, palindromic); dosage is None when the call is incompatible with this SNP
-    (caller mean-imputes). Palindromic A/T,C/G SNPs can't be strand-resolved by
-    complement, so they're scored on the reported strand and flagged — not silently
-    mis-dosed. This is a directional per-allele COUNT, distinct from `_alleles_match`'s
-    unordered-pair equality.
-
-    `other` may be one allele, a multi-allelic set ('C/A' or 'C,A' — PGS Catalog rows do
-    this), or missing (None/''). An `other` equal to `effect` carries no information and
-    is dropped, so 'A'/'A' is the missing case.
-      - other set O (one or more alleles): same strand if every called allele is in
-        {effect} ∪ O; else opposite strand if every called allele is in the complements
-        of {effect} ∪ O and the site is not palindromic; else None. Palindromic means
-        complement(effect) ∈ O (A vs T/…, C vs G/…): scored on the reported strand only.
-      - other missing: never guess across strands. A call with an allele of a different
-        length than `effect` is None. Else if the call contains `effect` count it
-        (reported strand); else if it contains complement(effect) it could be `effect`
-        on the other strand -> None; else 0 (no `effect` on either strand). Not flagged
-        palindromic (the pair is unknown).
-    `site` = (ref, alt) of the VCF record the call came from. An indel model (its alleles
-    differ in length; with other missing: len(effect) > 1) only matches an indel record
-    (REF/ALTs differ in length), and a SNV/MNV model only a non-indel record — else None.
-    Stops e.g. effect G / other GC (an insertion) counting the G of a C>G SNV call, or a
-    SNP's effect matching an indel record's anchor base."""
-    e = (effect or "").upper()
-    others = {x for x in (other or "").upper().replace(",", "/").split("/") if x} - {e}
-    ua = [x.upper() for x in alleles]
-    palindromic = _COMP.get(e) in others
-    if any(not a or a in (".", "*") or a.startswith("<") for a in ua):
-        return None, palindromic
-    if site is not None:
-        model_indel = (len({len(x) for x in others | {e}}) > 1 if others
-                       else len(e) > 1)
-        rec = [site[0]] + (site[1].split(",") if site[1] else [])
-        if model_indel != (len({len(x) for x in rec}) > 1):
-            return None, palindromic
-    if not others:
-        if any(len(x) != len(e) for x in ua):
-            return None, False
-        if e in ua:
-            return ua.count(e), False
-        if _COMP.get(e) in ua:
-            return None, False                      # maybe `effect` on the other strand
-        return 0, False
-    if all(x == e or x in others for x in ua):
-        return ua.count(e), palindromic
-    ce, cos = _COMP.get(e), {_COMP.get(o) for o in others}
-    if ce and None not in cos and not palindromic and all(
-            x == ce or x in cos for x in ua):
-        return ua.count(ce), palindromic            # opposite strand
-    return None, palindromic
-
-
-def _split_dosage(records, effect, other):
-    """Resolve split siblings once per site for both the panel and genome.
-
-    Decomposition may emit an unused 0/0 ALT alongside the observed ALT.
-    Ignore unrelated record kinds, then require one unambiguous diploid
-    observation. A competing call or a no-call is unresolved, so impute.
-    """
-    ea = (effect or "").upper()
-    others = {a for a in (other or "").upper().replace(",", "/").split("/") if a} - {ea}
-    indel = any(len(a) != len(ea) for a in others) if others else len(ea) > 1
-    calls, unused, refs = {}, set(), set()
-    for ref, alt, alleles in records:
-        alts = (alt or "").split(",")
-        if any(len(a) != len(ref) for a in alts) != indel:
-            continue
-        if not alleles or len(alleles) != 2:
-            return None, False
-        refs.add(ref)
-        pair = tuple(sorted(alleles))
-        if pair == (ref, ref):
-            unused.update(alts)
-        else:
-            calls[pair] = (ref, alt)
-    if len(refs) != 1 or len(calls) > 1:
-        return None, False
-    ref = refs.pop()
-    if not calls:
-        return _effect_dosage((ref, ref), effect, other)
-    pair, site = calls.popitem()
-    if any(a != ref and a in unused for a in pair):
-        return None, False
-    return _effect_dosage(pair, effect, other, site)
-
-
-def _prs_percentile(raw, lattice, abs_sum) -> float | None:
-    """Midrank on the sorted reference lattice. Count half the ties as below.
-
-    Discovery reads 0 and 100 as *strictly* outside the reference range. Reserve
-    these endpoints even when rounding a rank on a large panel to one decimal.
-    """
-    if not lattice:
-        return None
-    # Region workers and the genome can add identical weights in different
-    # orders. With cancellation, the sum of absolute contributions sets the
-    # roundoff scale, not the tiny residual. Never use a fixed absolute floor.
-    tolerance = 8 * math.ulp(max(abs(raw), abs_sum))
-    lower = bisect.bisect_left(lattice, raw - tolerance)
-    upper = bisect.bisect_right(lattice, raw + tolerance)
-    if upper == 0:
-        return 0.0
-    if lower == len(lattice):
-        return 100.0
-    rank = 50.0 * (lower + upper) / len(lattice)
-    return max(0.1, min(99.9, round(rank, 1)))
-
-
 def _prs_candidates(prs, topics, score_id, trait):
     """The prs_scores rows under the filters (topic membership / score_id / trait)."""
     where, params = [], []
@@ -1881,153 +1762,6 @@ def _prs_validation(score_ids, pop_known):
         return {}, _PERF_UNREADABLE_NOTE   # file present but its values are malformed
 
 
-def _build_callable_lookup(conn):
-    """Build an in-memory `(norm_chrom, pos) -> bool` lookup from the genome's optional
-    `callable_regions` track (see `_callable_status`), for `_score_models`. Returns None
-    when the table is absent (callers then keep the assume-hom-ref default). Only
-    `status='callable'` intervals count as "sequenced"; low/no-coverage intervals and
-    gaps are treated as no-data, so the caller mean-imputes there instead of asserting
-    hom-ref. The builder validates non-overlap across contig spellings."""
-    if not has_table(conn, "callable_regions"):
-        return None
-    coverage_source(conn)
-    starts, ends = {}, {}
-    for chrom, start, end in conn.execute(
-            "SELECT chrom,start,end FROM callable_regions WHERE status='callable' "
-            "ORDER BY chrom,start"):
-        nc = chrom_key(chrom)
-        starts.setdefault(nc, []).append(int(start))
-        ends.setdefault(nc, []).append(int(end))
-    for nc, coords in starts.items():
-        # A BED can mix '1' and 'chr1', which sort separately in SQLite.
-        if any(a > b for a, b in pairwise(coords)):
-            pairs = sorted(zip(coords, ends[nc]))
-            starts[nc] = [p[0] for p in pairs]
-            ends[nc] = [p[1] for p in pairs]
-
-    def callable_at(nc, pos):
-        s = starts.get(nc)
-        if not s:
-            return False
-        i = bisect.bisect_right(s, pos) - 1   # rightmost interval with start <= pos
-        return i >= 0 and pos <= ends[nc][i]
-    return callable_at
-
-
-# Genome-only coverage changes must refresh old raw scores, but do not change
-# panel scoring. v1 handles aliases and atomic coverage changes.
-_PRS_COVERAGE_VERSION = 1
-
-# All three readers require the same projection. An incomplete table cannot
-# support reference sensitivity checks or floating-point tie comparisons.
-_PRS_PRECOMPUTED_SQL = (
-    "SELECT score_id,raw_score,variants_used,variants_mapped,palindromic,ref_frac,abs_sum "
-    "FROM prs_precomputed WHERE catalog_sig=?"
-)
-
-
-def _prs_precompute_sig(prs_path) -> str:
-    """Signature for catalog, shared scoring semantics and genome coverage logic."""
-    return (f"{config.catalog_sig(prs_path)}:v{scoring.SCORING_VERSION}"
-            f":coverage{_PRS_COVERAGE_VERSION}")
-
-
-def _prs_freq_expr(conn) -> str:
-    """SQL for a prs_models row's imputation frequency: the catalog's effect_allele_freq,
-    else the reference panel's (panel_eaf, written by build_prs_distributions
-    --fill-eaf; absent on catalogs built before it). Every reader that imputes — the
-    panel build and the genome precompute — must use this, so both sides impute with
-    the same number. Kept in a separate column so a panel rebuild can refresh it without
-    ever touching catalog-supplied values."""
-    cols = {r[1] for r in conn.execute("PRAGMA table_info(prs_models)")}
-    return ("COALESCE(effect_allele_freq, panel_eaf)" if "panel_eaf" in cols
-            else "effect_allele_freq")
-
-
-def _prs_distributions_current(conn) -> bool:
-    """True iff prs.db's reference distributions were built for the current scoring
-    version (prs_meta, written by build_prs_distributions --fill-eaf). Distributions
-    from older scoring code impute differently from the genome side, so percentiles
-    against them are miscalibrated — the tool withholds them instead (fail safe when
-    new code is deployed before the rebuilt prs.db)."""
-    try:
-        row = conn.execute(
-            "SELECT value FROM prs_meta WHERE key='distributions_version'").fetchone()
-    except sqlite3.OperationalError:   # pre-prs_meta catalog
-        return False
-    return row is not None and row[0] == str(scoring.SCORING_VERSION)
-
-
-def _score_models(model_rows, by_pos, wtype, callable_at=None):
-    """Sum the per-variant effect dosages for one score against the genome's calls in
-    `by_pos` ({(_norm_chrom(chrom), pos): [variant rows]}). Returns
-    (raw, used, mapped, palindromic, effect_eq_ref_frac, abs_sum). The precompute
-    stores the sum of absolute contributions for percentile tie detection.
-
-    `callable_at(norm_chrom, pos) -> bool` (from `_build_callable_lookup`, optional)
-    distinguishes genuine hom-ref from no-coverage at uncalled in-panel sites. Without
-    it, every uncalled in-panel site is scored hom-ref (the only option for a coverage-
-    less variant-only genome). With it, hom-ref is asserted ONLY where the genome was
-    actually sequenced; no-coverage sites fall through to mean-imputation — matching how
-    the panel mean-imputes a sample's missing genotype, so no-coverage sites don't pin
-    effect==ref scores to the distribution extremes."""
-    abs_sum = 0.0
-    raw = 0.0
-    used = 0
-    palindromic = False
-    n_panel = 0       # in-panel sites (ref_allele set) + how many have effect==ref. A high
-    n_effeqref = 0    # fraction means the (coverage-blind) hom-ref assumption drives the
-    for m in model_rows:  # score, so its percentile is fragile when there's no callable track
-        w = m["weight"]
-        if wtype in ("OR", "HR"):  # raw ratio -> log space; log(OR)/log(HR) weights
-            # are already additive and fall through to be summed directly
-            try:
-                w = math.log(w)
-            except (ValueError, TypeError):
-                continue
-        if m["ref_allele"]:
-            n_panel += 1
-            n_effeqref += (m["effect_allele"] or "").upper() == (m["ref_allele"]).upper()
-        nc, pos = _norm_chrom(m["chrom"]), int(m["pos"])
-        dosage = None
-        recs = by_pos.get((nc, pos), [])
-        if len(recs) > 1:
-            dosage, pal = _split_dosage(
-                ((v["ref"], v["alt"], gt_alleles(v["gt"], v["ref"], v["alt"]))
-                 for v in recs), m["effect_allele"], m["other_allele"])
-            palindromic |= dosage is not None and pal
-        elif recs:
-            v = recs[0]
-            al = gt_alleles(v["gt"], v["ref"], v["alt"])
-            if al and len(al) == 2:
-                dosage, pal = _effect_dosage(al, m["effect_allele"], m["other_allele"],
-                                             (v["ref"], v["alt"]))
-                palindromic |= dosage is not None and pal
-        if dosage is None and not recs and m["ref_allele"] and (
-                callable_at is None or callable_at(nc, pos)):
-            # Uncalled site that IS in the reference panel -> homozygous reference (a
-            # variant-only store omits hom-ref sites; the panel carries 0|0 rows, so this
-            # matches its observation model). Gated on `callable_at` so a no-coverage site
-            # is treated as no-data (mean-imputed below), not silently asserted hom-ref.
-            # Only when the genome has NO record here: a record we couldn't match (no-call,
-            # haploid, an indel at a SNP site, an allele outside the model's set) means
-            # the site is not an omitted hom-ref, so it is mean-imputed instead.
-            d, pal = _effect_dosage(
-                (m["ref_allele"], m["ref_allele"]),
-                m["effect_allele"], m["other_allele"])
-            if d is not None:
-                dosage, palindromic = d, palindromic or pal
-        if dosage is not None:
-            used += 1
-        else:  # mean-impute, never silently 0 (coverage still reports it)
-            dosage = 2.0 * (m["effect_allele_freq"] or 0.0)
-        contribution = w * dosage
-        raw += contribution
-        abs_sum += abs(contribution)
-    ref_frac = n_effeqref / n_panel if n_panel else 0.0
-    return raw, used, len(model_rows), palindromic, ref_frac, abs_sum
-
-
 def _polygenic_scores(topics, score_id, trait, min_coverage, population,
                       order_by, limit, offset, best_per_trait=False) -> PrsOut:
     pop_known = _pop_known(population)
@@ -2035,7 +1769,7 @@ def _polygenic_scores(topics, score_id, trait, min_coverage, population,
     # yesterday's distributions with today's precomputed genome scores.
     prs_path = config.prs_db_path()
     try:
-        sig = _prs_precompute_sig(prs_path)
+        sig = prs_store.precompute_sig(prs_path)
     except OSError:
         raise NotFound("prs data is not available on this server", entity="prs",
                        suggestion="set $PRS_DB to a valid path") from None
@@ -2070,7 +1804,7 @@ def _polygenic_scores(topics, score_id, trait, min_coverage, population,
             if not isinstance(lat, list) or not lat:
                 continue  # no rank for an empty panel, even if a row exists
             dists.setdefault(r["score_id"], {})[r["reference_population"]] = (lat, r["n"])
-        dists_current = _prs_distributions_current(prs)
+        dists_current = prs_store.distributions_current(prs)
 
     # Raw scores are precomputed per-genome by build_prs_precomputed (stamped with this
     # catalog's signature), so the query is a keyed lookup — never the multi-million-row
@@ -2079,7 +1813,7 @@ def _polygenic_scores(topics, score_id, trait, min_coverage, population,
     # precomputed, the precompute is stale/absent for this catalog — that's an operator
     # error, not "no matches", so we raise instead of silently returning empty.
     try:
-        same_catalog = sig == _prs_precompute_sig(prs_path)
+        same_catalog = sig == prs_store.precompute_sig(prs_path)
     except OSError:
         same_catalog = False
     if not same_catalog:
@@ -2097,7 +1831,7 @@ def _polygenic_scores(topics, score_id, trait, min_coverage, population,
         has_callable = has_table(gn, "callable_regions")
         estimated = has_callable and coverage_source(gn) == "estimated"
         try:
-            pre = {r["score_id"]: r for r in gn.execute(_PRS_PRECOMPUTED_SQL, (sig,))}
+            pre = {r["score_id"]: r for r in gn.execute(prs_store.PRECOMPUTED_SQL, (sig,))}
         except sqlite3.OperationalError:
             pass  # missing or incomplete table -> request a fresh precompute below
     if not any(sid in pre for sid in sids):
@@ -2142,7 +1876,7 @@ def _polygenic_scores(topics, score_id, trait, min_coverage, population,
                 ref_pop = max(sd, key=lambda q: sd[q][1] or 0)  # most-populated panel
                 if population:
                     ancestry_flag = "reference_population_mismatch"
-            pct = _prs_percentile(raw, sd[ref_pop][0], p["abs_sum"])
+            pct = scoring.prs_percentile(raw, sd[ref_pop][0], p["abs_sum"])
         else:
             caveats.append("no_reference_distribution")
         if coverage < _PRS_LOW_COVERAGE:
@@ -2284,16 +2018,16 @@ def _has_pop_freq() -> bool:
 def _has_precomputed_prs() -> bool:
     """prs.db present AND prs_precomputed rows in the genome for the served catalog.
     prs.db first: catalog_sig does a bare os.stat and would raise on an absent file.
-    The same signature `_polygenic_scores` queries with (`_prs_precompute_sig`, catalog +
+    The same signature `_polygenic_scores` queries with (`prs_store.precompute_sig`, catalog +
     scoring version) — a bare `config.catalog_sig` would never match a stamped row, so the
     hint would vanish on every genome."""
     def check():
         with closing(config.connect_ro("prs")):
             pass
         with closing(config.connect_ro("genome")) as gn:
-            sig = _prs_precompute_sig(config.prs_db_path())
+            sig = prs_store.precompute_sig(config.prs_db_path())
             try:
-                return gn.execute(_PRS_PRECOMPUTED_SQL + " LIMIT 1", (sig,)).fetchone() is not None
+                return gn.execute(prs_store.PRECOMPUTED_SQL + " LIMIT 1", (sig,)).fetchone() is not None
             except sqlite3.OperationalError:
                 return False
     return bool(_hint("prs_precomputed", check))
@@ -2707,7 +2441,7 @@ def _variant_stats(gn) -> dict:
         d = {k: (r[k] or 0) for k in r.keys() if k != "chrom"}
         d["chrom"] = r["chrom"]
         d["par"] = None
-        key = _norm_chrom(r["chrom"]).upper()
+        key = chrom_key(r["chrom"]).upper()
         if key in _PAR_GRCH37:
             par = {"n": 0, "het": 0, "homalt": 0, "hap": 0}
             for lo, hi in _PAR_GRCH37[key]:
@@ -2743,7 +2477,7 @@ def _fold_stats(stats):
     for c in stats["chroms"]:
         for k in t:
             t[k] += c.get(k, 0)
-        key = _norm_chrom(c["chrom"]).upper()
+        key = chrom_key(c["chrom"]).upper()
         par = c.get("par") or {"n": 0, "het": 0, "homalt": 0, "hap": 0}
         if key in autosomes:
             cls["A"] += c["n"]; sx["a_het"] += c["het"]; sx["a_homalt"] += c["homalt"]

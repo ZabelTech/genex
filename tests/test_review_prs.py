@@ -26,9 +26,9 @@ import build_callable_regions as coverage
 import build_prs_distributions as panel
 import build_prs_models as catalog
 import build_prs_precomputed as precompute
-from mcp_server import tools
+from mcp_server import prs_store, scoring, tools
 from mcp_server.genotypes import gt_alleles
-from mcp_server.prs_refresh import precompute_fresh
+from mcp_server.prs_store import precompute_fresh
 from mcp_server.schemas import ErrorOut
 from webapp import DDL
 
@@ -125,7 +125,7 @@ class PrsRegressionTests(unittest.TestCase):
 
     def test_r05_strict_range_and_ties(self):
         """Only scores strictly beyond either endpoint get the outside flag."""
-        rank = tools._prs_percentile
+        rank = scoring.prs_percentile
         self.assertIsNone(rank(0, [], 0))
         self.assertEqual(rank(2, [2] * 100, 2), 50)
         self.assertEqual(rank(1, [1, 1, 2, 3], 1), 25)
@@ -295,14 +295,15 @@ class PrsRegressionTests(unittest.TestCase):
         coverage.build(str(bed), self.genome)
 
         def score_then_replace(*args):
-            scores = tools._score_models(*args)
+            scores = scoring.score_models(*args)
             bed.write_text("1\t3999\t4000\tno_coverage\n")
             coverage.build(str(bed), self.genome)
             return scores
 
-        with patch.object(precompute, "_score_models", score_then_replace), \
+        with patch.object(precompute, "score_models", side_effect=score_then_replace) as score, \
                 redirect_stderr(io.StringIO()) as err:
             self.assertEqual(self.refresh(), 1)
+            score.assert_called_once()
             self.assertIn("Coverage changed", err.getvalue())
         self.assertFalse(precompute_fresh(self.genome, self.prs))
         self.assertEqual(self.refresh(), 0)
@@ -351,10 +352,10 @@ class PrsRegressionTests(unittest.TestCase):
     def test_r12_coverage_upgrade_invalidates_genome_only(self):
         self.build_catalog()
         self.score_genome()
-        with patch.object(tools, "_PRS_COVERAGE_VERSION", 999):
+        with patch.object(prs_store, "COVERAGE_VERSION", 999):
             self.assertFalse(precompute_fresh(self.genome, self.prs))
             with closing(sqlite3.connect(self.prs)) as db:
-                self.assertTrue(tools._prs_distributions_current(db))
+                self.assertTrue(prs_store.distributions_current(db))
 
     def test_r12_mixed_chromosome_aliases_stay_sorted(self):
         self.build_catalog(pos="4000", effect="A", other="G")
@@ -367,7 +368,7 @@ class PrsRegressionTests(unittest.TestCase):
 
     def test_rank_allows_different_accumulation_order(self):
         # The panel and the genome sum sites in different orders.
-        rank = tools._prs_percentile
+        rank = scoring.prs_percentile
         a, b = 0.1 + 0.2 + 0.3, 0.3 + 0.2 + 0.1
         self.assertNotEqual(a, b)
         self.assertEqual(rank(a, [b] * 100, a), 50)
@@ -448,7 +449,7 @@ class PrsRegressionTests(unittest.TestCase):
                     builder(self.prs, str(self.root / "panel.vcf"), str(samples),
                             "bad", 100, True, fill_eaf=True, **kwargs)
                 with closing(sqlite3.connect(self.prs)) as db:
-                    self.assertTrue(tools._prs_distributions_current(db))
+                    self.assertTrue(prs_store.distributions_current(db))
                     self.assertEqual(db.execute("SELECT panel FROM prs_distributions").fetchone(),
                                      ("synthetic",))
                     self.assertEqual(db.execute("SELECT ref_allele,panel_eaf FROM prs_models")
@@ -459,10 +460,10 @@ class PrsRegressionTests(unittest.TestCase):
         args = (self.prs, str(self.root / "panel.vcf"), str(self.root / "samples.panel"))
         panel.build(*args, "synthetic", 100, False)
         with closing(sqlite3.connect(self.prs)) as db:
-            self.assertTrue(tools._prs_distributions_current(db))  # nothing rewritten
+            self.assertTrue(prs_store.distributions_current(db))  # nothing rewritten
         panel.build(*args, "other", 100, True)
         with closing(sqlite3.connect(self.prs)) as db:
-            self.assertFalse(tools._prs_distributions_current(db))
+            self.assertFalse(prs_store.distributions_current(db))
 
     def test_panel_rebuild_clears_the_old_reference_allele(self):
         self.build_catalog(pos="4000", effect="A", other="G")
@@ -548,8 +549,8 @@ class PrsRegressionTests(unittest.TestCase):
     def test_missing_other_does_not_make_symbolic_alleles_observed(self):
         for alt, gt in ((".", "1/1"), ("*", "0/1"), ("<NON_REF>", "1/1")):
             alleles = gt_alleles(gt, "A", alt)
-            self.assertIsNone(tools._effect_dosage(alleles, "A", None, ("A", alt))[0])
-        self.assertEqual(tools._effect_dosage(["A", "A"], "A", None, ("A", "."))[0], 2)
+            self.assertIsNone(scoring.effect_dosage(alleles, "A", None, ("A", alt))[0])
+        self.assertEqual(scoring.effect_dosage(["A", "A"], "A", None, ("A", "."))[0], 2)
 
     def test_same_size_catalog_replacement_invalidates_scores(self):
         self.build_catalog()
@@ -581,13 +582,15 @@ class PrsRegressionTests(unittest.TestCase):
                     db.execute("DROP TABLE prs_precomputed")
 
             def replace(*args):
-                result = tools._score_models(*args)
+                result = scoring.score_models(*args)
                 os.replace(new, path)
                 return result
 
-            with self.subTest(path=path), patch.object(precompute, "_score_models", replace), \
+            with self.subTest(path=path), patch.object(precompute, "score_models", side_effect=replace) as score, \
                     redirect_stderr(io.StringIO()):
                 self.assertEqual(self.refresh(), 1)
+                score.assert_called_once()
+                self.assertFalse(Path(new).exists())
                 self.assertFalse(precompute_fresh(self.genome, self.prs))
             self.assertEqual(self.refresh(), 0)
             self.assertEqual(self.factor().raw_score, 0)
@@ -609,10 +612,12 @@ class PrsRegressionTests(unittest.TestCase):
             os.replace(new, self.prs)
             return True
 
-        with patch.object(tools, "_prs_distributions_current", swap), \
+        with patch.object(prs_store, "distributions_current", side_effect=swap) as changed, \
              patch("mcp_server.prs_refresh.refresh_prs_precompute", return_value=False):
             with self.assertRaisesRegex(tools.GenoscopeError, "catalog changed"):
                 self.factor()
+            changed.assert_called_once()
+            self.assertFalse(Path(new).exists())
 
 
 if __name__ == "__main__":

@@ -422,7 +422,7 @@ class ToolTests(unittest.TestCase):
         # (seen on a real 30x WGS), so the default must bridge it. Only a gap wider
         # than --max-gap stays untracked, as does any stretch with a low-depth end.
         import estimate_callable_regions as ecr
-        from mcp_server.tools import _build_callable_lookup
+        from mcp_server.coverage import build_callable_lookup
         vcf = os.path.join(self.tmp, "est.vcf")
         hdr = ("##fileformat=VCFv4.2\n##FORMAT=<ID=DP,Number=1,Type=Integer,"
                "Description=\"Read depth\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\t"
@@ -443,7 +443,7 @@ class ToolTests(unittest.TestCase):
         con = sqlite3.connect(db)
         rows = con.execute("SELECT chrom,start,end,status FROM callable_regions "
                            "ORDER BY start").fetchall()
-        ca = _build_callable_lookup(con)
+        ca = build_callable_lookup(con)
         con.close()
         self.assertEqual(rows, [("chr7", 100, 599, "callable"),
                                 ("chr7", 600, 1199, "low_coverage"),

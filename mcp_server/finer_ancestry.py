@@ -27,8 +27,7 @@ import time
 from pydantic import BaseModel
 
 from . import config
-from . import tools
-from .coverage import coverage_source
+from .coverage import build_callable_lookup, chrom_key, coverage_source
 
 _log = logging.getLogger("genoscope.finer_ancestry")
 _DIPLOID_GT = re.compile(r"[01][/|][01]")
@@ -586,10 +585,10 @@ def read_genome(gn, markers, has_track):
     where the genome was actually read (research 11.5). A no-call, or rows at the position
     none of which is the panel's REF/ALT pair, is missed, never a zero (research 6.6).
     """
-    callable_at = tools._build_callable_lookup(gn) if has_track else None
+    callable_at = build_callable_lookup(gn) if has_track else None
     by_site, by_chrom = {}, {}
     for i, (chrom, pos, ref, alt, _) in enumerate(markers):
-        bare = tools._norm_chrom(chrom)
+        bare = chrom_key(chrom)
         by_site.setdefault((bare, int(pos)), []).append((i, ref, alt))
         by_chrom.setdefault(bare, []).append(int(pos))
     dos = [0] * len(markers)
@@ -604,7 +603,7 @@ def read_genome(gn, markers, has_track):
             sql = (f"SELECT chrom, pos, ref, alt, gt FROM variants "
                    f"WHERE chrom IN (?,?) AND pos IN ({marks})")
             for row in gn.execute(sql, (*names, *chunk)):
-                site = (tools._norm_chrom(row[0]), int(row[1]))
+                site = (chrom_key(row[0]), int(row[1]))
                 for i, ref, alt in by_site.get(site, ()):
                     r, a, gt = row[2], row[3], row[4]
                     if (r, a) != (ref, alt):

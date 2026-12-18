@@ -9,12 +9,12 @@ the user and the panel are scored on the same variant set.
 
 Reads `data/prs.db` (built by build_prs_models.py), a panel VCF (optionally gzipped) and
 its sample->superpopulation map (the 1000G `*.panel` TSV: sample, pop, super_pop, ...).
-Reuses the query-time dosage/imputation helpers from mcp_server.tools — one definition.
+Uses the shared dosage and imputation rules from mcp_server.scoring and prs_store.
 Panel scoring is vectorised with numpy: each biallelic site is stored once as an int8
 effect-allele-dosage vector over samples, and a score's raw vector is accumulated as
 `Σ wᵢ·dosageᵢ` across the whole panel at once (the per-sample Python loop was the ~10h
 bottleneck). Results are identical to the scalar path (each biallelic site's three
-genotypes are scored with the shared `_effect_dosage`; multi-allelic/indel panel sites are
+genotypes are scored with the shared `effect_dosage`; multi-allelic/indel panel sites are
 scored per sample). Resumable (skip present (score, pop) rows unless --force).
 
 --fill-eaf (with --population EUR --force): where the catalog gives no effect-allele
@@ -22,7 +22,7 @@ frequency (effect_allele_freq NULL — most rows), impute at the panel's own eff
 frequency instead of 0, and persist it into prs_models.panel_eaf (a separate column, so
 the catalog's values are never touched and a later panel rebuild can refresh it) — the
 genome precompute reads COALESCE(effect_allele_freq, panel_eaf), the same number (see
-_accumulate / _persist_eaf / tools._prs_freq_expr). A --fill-eaf run rebuilds every
+_accumulate / _persist_eaf / prs_store.freq_expr). A --fill-eaf run rebuilds every
 distribution and, on success, stamps prs_meta.distributions_version; the tool withholds
 percentiles from distributions without the current stamp.
 """
@@ -46,11 +46,12 @@ from pathlib import Path
 
 import numpy as np
 
-from mcp_server.config import catalog_sig
-from mcp_server.coverage import chrom_aliases, chrom_key as _norm_chrom
-from mcp_server.genotypes import gt_alleles
 from mcp_server import scoring
-from mcp_server.tools import _effect_dosage, _prs_freq_expr, _split_dosage
+from mcp_server.config import catalog_sig
+from mcp_server.coverage import chrom_aliases, chrom_key
+from mcp_server.genotypes import gt_alleles
+from mcp_server.prs_store import freq_expr
+from mcp_server.scoring import effect_dosage, split_dosage
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 PRS_DB = str(SCRIPT_DIR / "data" / "prs.db")
@@ -86,7 +87,7 @@ def _freq_sql(conn, fill_eaf: bool) -> str:
     """Imputation frequency column for the panel side. A --fill-eaf run recomputes the
     panel frequency, so it reads only the catalog's value; any other build reuses the
     stored panel_eaf, exactly as the genome precompute does."""
-    return "effect_allele_freq" if fill_eaf else _prs_freq_expr(conn)
+    return "effect_allele_freq" if fill_eaf else freq_expr(conn)
 
 
 def load_models(prs_db: str, fill_eaf: bool = False) -> dict[str, dict]:
@@ -114,7 +115,7 @@ def _parse_site(f: list[str], positions: set, n_samples=None):
       - kind='bi' (biallelic SNP): data = int8 ALT-allele dosage per sample (0/1/2; -1
         missing) — built once so scoring is a vectorised accumulate.
       - kind='cx' (multi-allelic / indel): data = [gt per sample], scored per-sample."""
-    chrom, pos = _norm_chrom(f[0]), int(f[1])
+    chrom, pos = chrom_key(f[0]), int(f[1])
     if (chrom, pos) not in positions:
         return None
     ref, alt = f[3].upper(), f[4].upper()
@@ -186,10 +187,10 @@ def read_panel(vcf: str, positions: set) -> tuple[list[str], dict]:
 def _bi_eff(ea, oa, ref, alt, altcount, imp):
     """Effect-allele dosage vector for a biallelic SNP from its ALT-dosage `altcount`
     (0/1/2; -1 missing), imputing `imp` for missing samples and for genotypes the shared
-    `_effect_dosage` can't match. The site has only three genotypes, so each is scored once
-    with `_effect_dosage` and mapped over the samples: every orientation (incl. a
+    `effect_dosage` can't match. The site has only three genotypes, so each is scored once
+    with `effect_dosage` and mapped over the samples: every orientation (incl. a
     multi-allelic or missing other_allele) is vectorised and identical to the scalar path."""
-    lut = [_effect_dosage(g, ea, oa, (ref, alt))[0]
+    lut = [effect_dosage(g, ea, oa, (ref, alt))[0]
            for g in ((ref, ref), (ref, alt), (alt, alt))]
     lut = np.array([imp if d is None else d for d in lut] + [imp], dtype=np.float64)
     return lut[np.where(altcount < 0, 3, altcount)]   # index 3 = missing -> imp
@@ -200,7 +201,7 @@ def _cx_eff(ea, oa, ref, alt, gts, imp):
     out = np.empty(len(gts), dtype=np.float64)
     for i, gt in enumerate(gts):
         al = gt_alleles(gt, ref, alt)
-        d = _effect_dosage(al, ea, oa, (ref, alt))[0] if (al and len(al) == 2) else None
+        d = effect_dosage(al, ea, oa, (ref, alt))[0] if (al and len(al) == 2) else None
         out[i] = imp if d is None else d
     return out
 
@@ -213,7 +214,7 @@ def _model_ref(site, ea, oa):
     """
     records = site[3] if site[2] == "split" else (site,)
     matched = {ref for ref, alt, _, _ in records
-               if _effect_dosage((ref, ref), ea, oa, (ref, alt))[0] is not None}
+               if effect_dosage((ref, ref), ea, oa, (ref, alt))[0] is not None}
     return matched.pop() if len(matched) == 1 else None
 
 
@@ -237,7 +238,7 @@ def _accumulate(variant_iter, weight_type: str, raw: np.ndarray, sites: dict,
                 w = math.log(w)
             except (ValueError, TypeError):
                 continue
-        site = sites.get((_norm_chrom(chrom), pos))
+        site = sites.get((chrom_key(chrom), pos))
         if site is None:                  # not in panel -> impute all samples
             raw += w * 2.0 * (freq or 0.0)
             continue
@@ -248,7 +249,7 @@ def _accumulate(variant_iter, weight_type: str, raw: np.ndarray, sites: dict,
         if kind == "bi":
             eff = _bi_eff(ea, oa, sref, salt, data, np.nan)
         elif kind == "split":
-            eff = np.array([_split_dosage(_panel_calls(data, i), ea, oa)[0]
+            eff = np.array([split_dosage(_panel_calls(data, i), ea, oa)[0]
                             for i in range(len(raw))], dtype=np.float64)
         else:
             eff = _cx_eff(ea, oa, sref, salt, data, np.nan)
@@ -360,7 +361,7 @@ def build(prs_db: str, vcf: str, samples_path: str, panel_name: str,
     original = catalog_sig(prs_db)
     models = load_models(prs_db, fill_eaf)
     sample_pop = load_samples(samples_path)
-    positions = {(_norm_chrom(row[0]), row[1])
+    positions = {(chrom_key(row[0]), row[1])
                  for m in models.values() for row in m["variants"]}
     panel_samples, sites = read_panel(vcf, positions)
     n = len(panel_samples)
@@ -531,7 +532,7 @@ def _score_chunk(task):
                 f"{_freq_sql(conn, fill_eaf)} AS effect_allele_freq FROM prs_models "
                 "WHERE chrom=? AND pos BETWEEN ? AND ? ORDER BY pos", (chrom, lo, hi)):
             byscore.setdefault(r["score_id"], []).append(tuple(r)[1:])
-            positions.add((_norm_chrom(r["chrom"]), r["pos"]))
+            positions.add((chrom_key(r["chrom"]), r["pos"]))
     finally:
         conn.close()
     sites = {}

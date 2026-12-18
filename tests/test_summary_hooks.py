@@ -30,7 +30,7 @@ except ImportError:  # pragma: no cover — `python -m unittest tests.test_summa
                                      _build_prs, _spec, budget, build_world, run, use)
 
 import build_genome_summary
-from mcp_server import config, tools
+from mcp_server import config, prs_store, tools
 from mcp_server.app import mcp
 from mcp_server.schemas import (AncestrySummary, ErrorOut, Finding, GenomeSummaryOut)
 from mcp_server.tools import (_TIER_LABEL, STATS_VERSION, X_RATIO_FEMALE_MIN,
@@ -971,7 +971,7 @@ class NextHookTests(_LitCase):
                         # the signature build_prs_precomputed stamps: catalog + scoring
                         # version ([[prs-scoring]]), not config.catalog_sig alone
                         c.execute("UPDATE prs_precomputed SET catalog_sig=?",
-                                  (tools._prs_precompute_sig(self.paths["prs"]),))
+                                  (prs_store.precompute_sig(self.paths["prs"]),))
                     c.commit()
         os.environ["PRS_DB"] = os.path.join(self.tmp, "no_prs.db")      # prs.db absent
         self.assertNotIn("polygenic_scores(population='EUR')", run(infer_ancestry()).next)

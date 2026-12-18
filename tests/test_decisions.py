@@ -5,9 +5,12 @@ import sqlite3
 import unittest
 from contextlib import closing
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from mcp_server import call_quality, clinical, pgx, tools
+import numpy as np
+
+import build_prs_distributions as panel
+from mcp_server import call_quality, clinical, pgx, scoring
 from tests import stamp_coverage
 from tests.test_prs import _model, _rec
 
@@ -115,7 +118,7 @@ class SiteTests(unittest.TestCase):
 
 class DosageTests(unittest.TestCase):
     def test_strand_kind_and_palindromes(self):
-        dose = tools._effect_dosage
+        dose = scoring.effect_dosage
         self.assertEqual(dose(["G", "A"], "G", "A", ("A", "G")), (1, False))
         self.assertEqual(dose(["T", "C"], "G", "A"), (1, False))
         self.assertEqual(dose(["A", "T"], "T", "A"), (1, True))
@@ -131,7 +134,7 @@ class DosageTests(unittest.TestCase):
 class SplitTests(unittest.TestCase):
     def test_unused_alt_and_competing_calls(self):
         def dose(*rows):
-            return tools._split_dosage(rows, "G", "A")[0]
+            return scoring.split_dosage(rows, "G", "A")[0]
         used = ("A", "G", ("A", "G"))
         unused = ("A", "T", ("A", "A"))
         self.assertEqual(dose(used, unused), 1)
@@ -140,7 +143,7 @@ class SplitTests(unittest.TestCase):
         self.assertIsNone(dose(used, ("A", "G", ("A", "A"))))
         self.assertIsNone(dose(used, ("A", "T", ("A",))))
         self.assertIsNone(dose(used, ("T", "G", ("T", "T"))))
-        self.assertEqual(tools._split_dosage([used, unused], "G", None), (1, False))
+        self.assertEqual(scoring.split_dosage([used, unused], "G", None), (1, False))
 
 
 class ScoreTests(unittest.TestCase):
@@ -149,14 +152,41 @@ class ScoreTests(unittest.TestCase):
                 _model(3, "G", "A", "A", w=4, freq=0.25)]
         genotypes = {("1", 1): [_rec("A", "G", "0/1")],
                      ("1", 2): [_rec("A", "T", "0/0"), _rec("A", "G", "1/1")]}
-        self.assertEqual(tools._score_models(rows, genotypes, "beta", lambda *_: False),
+        callable_at = Mock(return_value=False)
+        self.assertEqual(scoring.score_models(rows, genotypes, "beta", callable_at),
                          (6, 2, 3, False, 1/3, 10))
-        self.assertAlmostEqual(tools._score_models([_model(2, "G", "A", "A", w=2)],
-                                                  genotypes, "OR")[0], 2 * math.log(2))
+        callable_at.assert_called_once_with("1", 3)
+        self.assertAlmostEqual(scoring.score_models([_model(2, "G", "A", "A", w=2)],
+                                                    genotypes, "OR")[0], 2 * math.log(2))
+
+    def test_scalar_and_panel_agree_on_multiallelic_split_and_reference_calls(self):
+        rows = [_model(1, "C", "A/G", "A", freq=0.25),
+                _model(2, "G", "A", "A", freq=0.25),
+                _model(3, "A", "G", "A", freq=0.25)]
+        # Sample 2 has a missing call, competing split calls and another missing
+        # call. Each contributes the imputed dosage of 0.5.
+        calls = [(1, "G,C", ["1|2", ".|.", "2|2"]),
+                 (2, "G",   ["0|1", "0|1", "0|0"]),
+                 (2, "T",   ["0|0", "0|1", "0|0"]),
+                 (3, "G",   ["0|0", "./.", "1|1"])]
+        sites = {}
+        genomes = [{}, {}, {}]
+        for pos, alt, genotypes in calls:
+            fields = ["1", str(pos), ".", "A", alt, ".", ".", ".", "GT", *genotypes]
+            panel._add_site(sites, panel._parse_site(fields, {("1", pos)}))
+            for genome, gt in zip(genomes, genotypes, strict=True):
+                genome.setdefault(("1", pos), []).append(_rec("A", alt, gt))
+
+        variants = ((m["chrom"], m["pos"], m["effect_allele"], m["other_allele"],
+                     m["weight"], m["effect_allele_freq"]) for m in rows)
+        scores = panel._accumulate(variants, "beta", np.zeros(len(genomes)), sites)
+        self.assertEqual(scores.tolist(), [4.0, 1.5, 2.0])
+        for genome, expected, used in zip(genomes, scores, [3, 0, 3], strict=True):
+            self.assertEqual(scoring.score_models(rows, genome, "beta")[:2], (expected, used))
 
 
 class PercentileTests(unittest.TestCase):
     def test_endpoints_exclude_tied_extremes(self):
-        rank = tools._prs_percentile
+        rank = scoring.prs_percentile
         self.assertEqual([rank(x, [1, 2], abs(x)) for x in (0, 1, 2, 3)], [0, 25, 75, 100])
         self.assertEqual(rank(0.1 + 0.2 - 0.3, [0.0], 0.6), 50)

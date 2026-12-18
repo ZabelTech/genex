@@ -18,16 +18,16 @@ from collections import Counter
 from pathlib import Path
 from unittest.mock import patch
 
-from mcp_server import call_quality, clinical, pgx, tools
+from mcp_server import call_quality, clinical, pgx, scoring
 from tests import test_decisions as cases
 
 
 VERSION = 1
 PRS_TARGETS = {
-    tools._effect_dosage: cases.DosageTests,
-    tools._split_dosage: cases.SplitTests,
-    tools._score_models: cases.ScoreTests,
-    tools._prs_percentile: cases.PercentileTests,
+    scoring.effect_dosage: cases.DosageTests,
+    scoring.split_dosage: cases.SplitTests,
+    scoring.score_models: cases.ScoreTests,
+    scoring.prs_percentile: cases.PercentileTests,
 }
 TARGETS = {
     call_quality._quality: cases.QualityTests,
@@ -47,9 +47,9 @@ EQUIVALENT = {
         "A single placeholder cannot supply a recognized indel to populate paired_refs.",
     ("mcp_server.pgx.resolve_site", "A in _PLACEHOLDER_ALTS -> A not in _PLACEHOLDER_ALTS"):
         "Only a mixture can populate and use paired_refs. Either condition is true for a mixture.",
-    ("mcp_server.tools._score_models", "len(recs) > 1 -> len(recs) >= 1"):
+    ("mcp_server.scoring.score_models", "len(recs) > 1 -> len(recs) >= 1"):
         "For one VCF record, both paths require diploidy and matching record kind. "
-        "Split resolution delegates the same pair to _effect_dosage, including hom-ref. "
+        "Split resolution delegates the same pair to effect_dosage, including hom-ref. "
         "Sorting cannot change a count and no second record can conflict.",
 }
 

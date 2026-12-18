@@ -11,7 +11,7 @@ import build_callable_regions as coverage
 import estimate_callable_regions as estimator
 from mcp_server import tools
 from mcp_server.sqlite_checks import has_table
-from mcp_server.coverage import coverage_source
+from mcp_server.coverage import build_callable_lookup, coverage_source
 from mcp_server.errors import GenoscopeError, NotFound
 from webapp import DDL
 
@@ -66,7 +66,7 @@ class CoverageReview(unittest.TestCase):
     def test_bed_aliases_normalize_case_for_direct_and_indexed_lookups(self):
         self.load("CHR1\t0\t5\t30\nchrm\t0\t8\t12\n")
         with closing(sqlite3.connect(self.db)) as db:
-            lookup = tools._build_callable_lookup(db)
+            lookup = build_callable_lookup(db)
             for key in ("1", "MT"):
                 self.assertTrue(lookup(key, 1))
                 self.assertEqual(tools._callable_status(db, [(key, 1)])[0], "homozygous_reference")
@@ -137,7 +137,7 @@ class CoverageReview(unittest.TestCase):
         for source in (raw, None):
             coverage.build(self.bed, self.db, vcf_path=source)
             self.assertEqual(coverage_source(db), "provided")
-            lookup = tools._build_callable_lookup(db)
+            lookup = build_callable_lookup(db)
             for p in (1, 2, 3, 8):
                 self.assertEqual(tools._callable_status(db, [("chr1", p)]), ("filtered", None))
                 self.assertFalse(lookup("1", p))
@@ -165,7 +165,7 @@ class CoverageReview(unittest.TestCase):
                 with self.subTest(change=change):
                     db.execute("BEGIN")
                     db.execute(change)
-                    for probe in (coverage_source, tools._build_callable_lookup,
+                    for probe in (coverage_source, build_callable_lookup,
                                   lambda conn: tools._callable_status(conn, [("1", 4)])):
                         with self.assertRaisesRegex(GenoscopeError, "coverage"):
                             probe(db)
@@ -191,7 +191,7 @@ class CoverageReview(unittest.TestCase):
     def test_r08_adjacent_mitochondrial_aliases(self):
         self.load("MT\t5\t10\t30\nchrM\t0\t5\t30\nM\t10\t20\t0\n")
         with closing(sqlite3.connect(self.db)) as db:
-            lookup = tools._build_callable_lookup(db)
+            lookup = build_callable_lookup(db)
             for pos in (1, 5, 6, 10, 11, 20):
                 for name in ("M", "MT", "chrM", "chrMT"):
                     status, _ = tools._callable_status(db, [(name, pos)])

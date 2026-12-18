@@ -3,7 +3,7 @@
 Status: **implemented.** Source: `improvements.spec.md` B, superseding the v2
 single-trait sketch. Ships `build_prs_models.py` + `build_prs_distributions.py`, the
 `prs` data source (`mcp_server/config.py`), `RiskFactor`/`PrsOut` (`schemas.py`), the
-`polygenic_scores` tool + directional dosage helper (`tools.py`), the
+`polygenic_scores` tool (`tools.py`) and directional dosage helper (`scoring.py`), the
 `genome://prs/topics` resource (`resources.py`), a server-instructions line (`app.py`),
 and `tests/test_prs.py`. Reuses the existing position-join + strand machinery
 (`genotypes.gt_alleles` + the `genotypes.COMPLEMENT` complement and the `snpedia_loci` position-join in
@@ -124,7 +124,7 @@ through and are summed as-is. Stored, not inferred. Scores whose `weight_type` i
    or flagged (`palindromic`), never silently mis-dosed. Apply `weight_type`
    (`OR`/`HR` → `log(weight)`) and sum `Σ wᵢ · dosageᵢ`.
 
-   **Allele-matching rules (`_effect_dosage`, shared by genome and panel).** PGS Catalog
+   **Allele-matching rules (`scoring.effect_dosage`, shared by genome and panel).** PGS Catalog
    `other_allele` is not always one allele: it can be a multi-allelic set (`C/A`, `C,A`),
    equal to `effect_allele`, or NULL. An `other` equal to `effect` is dropped (no
    information), so `A`/`A` is the missing case.
@@ -175,10 +175,10 @@ through and are summed as-is. Stored, not inferred. Scores whose `weight_type` i
    in prod: ~40/2173 at percentile 100, correlated with effect==ref fraction). When the
    genome carries the optional **`callable_regions`** track (built by
    `build_callable_regions.py` from a mosdepth/GATK/gVCF coverage track, ingested by the
-   upload pipeline's `callable` phase), `_score_models` asserts hom-ref **only on
+   upload pipeline's `callable` phase), `scoring.score_models` asserts hom-ref **only on
    `callable` intervals**; no-coverage/low-coverage/untracked sites fall through to
    mean-imputation — matching how the panel mean-imputes a sample's missing genotype, so
-   no-coverage sites no longer skew the percentile. The lookup (`_build_callable_lookup`)
+   no-coverage sites no longer skew the percentile. The lookup (`coverage.build_callable_lookup`)
    is an in-memory sorted-interval bisect, passed through `build_prs_precomputed`. With
    no track present, behaviour is unchanged (assume hom-ref) — the only option for a
    coverage-less variant-only VCF, which is what most uploads are.
@@ -190,7 +190,7 @@ through and are summed as-is. Stored, not inferred. Scores whose `weight_type` i
    (mean matched dosage / 2 over that population's samples) and persists it into a
    **separate column `prs_models.panel_eaf`** (rows without a catalog frequency; keyed on
    chrom, pos, effect and other allele). Every imputing reader — panel build and genome
-   precompute — uses `COALESCE(effect_allele_freq, panel_eaf)` (`tools._prs_freq_expr`),
+   precompute — uses `COALESCE(effect_allele_freq, panel_eaf)` (`prs_store.freq_expr`),
    so the genome is imputed with the **same number** the panel used. The separate column
    is provenance: catalog values are never touched, and a later rebuild (e.g. a new
    panel, backlog `prs-high-coverage-panel`) clears and refreshes every panel value.
@@ -415,7 +415,7 @@ Rule 6.)
   genotype panel (`--panel`, VCF/plink) and its sample→superpopulation map (`--samples`)
   — all downloaded out-of-band.
 - **Dosage:** each biallelic panel site's three genotypes are scored once with the shared
-  `_effect_dosage` (passing the panel record's REF/ALT) and mapped over the samples, so
+  `scoring.effect_dosage` (passing the panel record's REF/ALT) and mapped over the samples, so
   every orientation — incl. multi-allelic/missing `other_allele` — is vectorised and
   identical to the genome path. Only complete diploid genotypes contribute.
   Multi-allelic and indel panel records are scored per sample. For split rows,
@@ -453,12 +453,12 @@ lookup.
 - **Inputs:** the served `prs.db` (`--prs`, default `config.prs_db_path()`) and the genome
   (`--genome`, default `config.genome_db_path()`).
 - **Method:** load the genome's calls into memory once (it is the small side, ~5M), stream
-  `prs_models`, and sum each score with `mcp_server.tools._score_models` — **the same**
+  `prs_models`, and sum each score with `mcp_server.scoring.score_models` — **the same**
   function the query path was extracted to, so a precomputed value can never drift from a
   live computation (asserted by cross-check). Writes
   `prs_precomputed(score_id, raw_score, variants_used, variants_mapped, palindromic,
   ref_frac, abs_sum, catalog_sig)` **into the genome DB** so a new upload (new genome) has no precompute and
-  is recomputed; `catalog_sig` = `tools._prs_precompute_sig(prs.db)` =
+  is recomputed; `catalog_sig` = `prs_store.precompute_sig(prs.db)` =
   `"device:inode:size:mtime_ns:ctime_ns:vN:coverageK"` (catalog file identity,
   nanosecond timestamps, shared scoring version and genome coverage version).
   A changed genome file identity or catalog signature aborts publication.
@@ -519,11 +519,13 @@ precompute is a per-genome step (run on upload / when the catalog changes), not 
 - `build_prs_distributions.py` (new) — score the 1000G panel per superpopulation →
   `prs_distributions` quantile lattices (the percentile reference).
 - `build_prs_precomputed.py` (new) — per-genome raw-score precompute → `prs_precomputed`
-  in the genome DB, via the shared `tools._score_models`; replaces query-time scoring.
+  in the genome DB. It uses `scoring.score_models` to precompute scores for the reader.
 - `tests/` — fixture builder imports `build_prs_models.SCHEMA` (no hand-rolled DDL).
-- `mcp_server/tools.py` — `polygenic_scores`; reuse `genotypes.gt_alleles` + `genotypes.COMPLEMENT` and the
-  position-join pattern, plus a **new directional dosage helper** (not `_alleles_match`);
-  topic-validation error like the `order_by` whitelist.
+- `mcp_server/tools.py` handles the `polygenic_scores` query and topic validation.
+- `mcp_server/scoring.py` owns dosage, raw scores, percentile ranks and the scoring version.
+- `mcp_server/genotypes.py` decodes calls and supplies the complement map.
+- `mcp_server/coverage.py` provides chromosome keys and the callable interval lookup.
+- `mcp_server/prs_store.py` owns the cache signature, projection, frequency SQL and freshness checks.
 - `mcp_server/resources.py` — `genome://prs/topics`.
 - `mcp_server/schemas.py` — `RiskFactor`, `PrsOut`.
 - `mcp_server/config.py` — `prs` source + `prs_db_path()`.

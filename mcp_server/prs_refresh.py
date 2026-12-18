@@ -17,16 +17,16 @@ from __future__ import annotations
 
 import logging
 import os
-import sqlite3
 import subprocess
 import sys
 import threading
 import time
 import urllib.request
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from pathlib import Path
 
 from mcp_server import config, prs_lock
+from mcp_server.prs_store import precompute_fresh
 
 SCRIPT_DIR = Path(__file__).resolve().parent.parent
 PRS_TIMEOUT = 6 * 60 * 60  # seconds per precompute, including waiting for the writer lock
@@ -80,23 +80,6 @@ def keep_awake():
     finally:
         with _awake_lock:
             _awake_n -= 1
-
-
-def precompute_fresh(genome_path: str, prs_path: str) -> bool:
-    """True iff the genome holds a precompute for every score of this prs.db under the
-    current catalog + scoring-code signature."""
-    from mcp_server.tools import _PRS_PRECOMPUTED_SQL, _prs_precompute_sig
-    try:
-        sig = _prs_precompute_sig(prs_path)
-        genome_uri = Path(genome_path).resolve().as_uri() + "?mode=ro"
-        prs_uri = Path(prs_path).resolve().as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(genome_uri, uri=True)) as g, \
-                closing(sqlite3.connect(prs_uri, uri=True)) as p:
-            have = {r[0] for r in g.execute(_PRS_PRECOMPUTED_SQL, (sig,))}
-            want = {r[0] for r in p.execute("SELECT score_id FROM prs_scores")}
-        return want <= have and sig == _prs_precompute_sig(prs_path)
-    except (OSError, sqlite3.Error):       # missing precompute or a file being replaced
-        return False
 
 
 _refresh_lock = threading.Lock()

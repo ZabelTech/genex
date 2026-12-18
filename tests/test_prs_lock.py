@@ -113,7 +113,7 @@ class PrsLockTests(unittest.TestCase):
                 patch.object(fcntl, "flock", wraps=fcntl.flock,
                              side_effect=OSError if failure == "flock" else None) as lock, \
                 patch.object(builder, "_precompute", wraps=builder._precompute) as calculate, \
-                patch.object(builder, "_score_models", wraps=builder._score_models) as score, \
+                patch.object(builder, "score_models", wraps=builder.score_models) as score, \
                 redirect_stderr(io.StringIO()) as err:
             result = builder.main(args)
         self.assertEqual(calculate.call_count, writes)
@@ -159,7 +159,7 @@ class PrsLockTests(unittest.TestCase):
     def test_scoring_io_error_is_not_a_lock_failure(self):
         self.make_stale()
         old = self.rows()
-        with patch.object(builder, "_score_models", side_effect=OSError("read failure")), \
+        with patch.object(builder, "score_models", side_effect=OSError("read failure")), \
                 self.assertRaisesRegex(OSError, "read failure"):
             builder.main(self.args)
         self.assertEqual(self.rows(), old)

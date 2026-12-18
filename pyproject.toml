@@ -7,6 +7,7 @@ include = [
     "mcp_server/genotypes.py",
     "mcp_server/loci.py",
     "mcp_server/prs_lock.py",
+    "mcp_server/prs_store.py",
     "mcp_server/scoring.py",
     "mcp_server/sqlite_checks.py",
 ]
@@ -23,6 +24,7 @@ files = [
     "mcp_server/genotypes.py",
     "mcp_server/loci.py",
     "mcp_server/prs_lock.py",
+    "mcp_server/prs_store.py",
     "mcp_server/scoring.py",
     "mcp_server/sqlite_checks.py",
 ]
