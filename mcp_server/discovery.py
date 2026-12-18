@@ -7,9 +7,11 @@ import logging
 import os
 import re
 import sqlite3
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
 from decimal import Decimal
+from typing import TYPE_CHECKING, Any, Protocol
 
 from . import (ancestry_inference, call_quality, config, genome_context, genotype_calls,
                retrieval, trait_panel, trait_rules)
@@ -17,9 +19,21 @@ from . import discovery_ranking, finding_evidence, findings
 from . import polygenic_scores as prs_feature
 from . import rarity as rarity_text
 from .errors import GenoscopeError, NotFound
-from .schemas import (BaseRate, CallQuality, DiscoverOut, Evidence, GwasStatement,
-                      Insight, Rarity)
+from .schemas import (AncestryOut, BaseRate, CallQuality, DiscoverOut, Evidence,
+                      Finding, GwasStatement, Insight, PrsValidation, Rarity)
 from .sqlite_checks import has_table
+
+
+if TYPE_CHECKING:
+    from . import pgx
+
+
+type _PopulationContext = tuple[str | None, str | None, list[str], bool, str | None]
+type _Frequencies = dict[str, dict[str, float]]
+# These dictionaries are shaped by the panel loader's schema validation.
+type _PanelEntry = dict[str, Any]
+type _FunRank = tuple[bool, bool, bool, int, int]
+type _RankedFun = tuple[_FunRank, Insight, bool]
 
 
 _log = logging.getLogger("genoscope.tools")
@@ -128,10 +142,10 @@ _SERIOUS_EXCEPTION_RE = re.compile("|".join(_SERIOUS_EXCEPTIONS), re.IGNORECASE)
 _SERIOUS_ALS_RE = re.compile(r"\bALS\b")
 
 
-_ACMG_GENES_CACHE = None        # ((path, mtime), frozenset of symbols); tests reset to None
+_ACMG_GENES_CACHE: tuple[tuple[str, float | None], frozenset[str]] | None = None        # ((path, mtime), frozenset of symbols); tests reset to None
 
 
-def _acmg_genes() -> frozenset:
+def _acmg_genes() -> frozenset[str]:
     """The bundled ACMG SF gene symbols (spec §4.2). Unlike `clinical._load_acmg`, which
     degrades to None so `clinical_variants` can still report findings without ACMG status,
     a missing or unparsable list is a loud `GenoscopeError` here: `sensitivity` must never
@@ -139,6 +153,7 @@ def _acmg_genes() -> frozenset:
     global _ACMG_GENES_CACHE
     from . import clinical  # Defer registration until server.py has loaded all adapters.
     path = clinical.ACMG_PATH
+    key: tuple[str, float | None]
     try:
         key = (path, os.path.getmtime(path))
     except OSError:
@@ -155,13 +170,13 @@ def _acmg_genes() -> frozenset:
     return _ACMG_GENES_CACHE[1]
 
 
-def _gene_tokens(gene) -> list[str]:
+def _gene_tokens(gene: str | None) -> list[str]:
     """Gene symbols inside a panel-style gene string: `LCT (MCM6 enhancer)` -> LCT, MCM6,
     enhancer; `HERC2/OCA2` -> HERC2, OCA2. Compared case-sensitively against the sets."""
     return [t for t in re.split(r"[^A-Za-z0-9]+", gene or "") if t]
 
 
-def _serious_keyword(text) -> bool:
+def _serious_keyword(text: str | None) -> bool:
     """D21: substring match, with the measured false positives struck out of the text
     first. The exception pass runs before the keyword pass, so a string that is ONLY a
     false positive stays `health` while one that also names a real condition does not."""
@@ -171,7 +186,7 @@ def _serious_keyword(text) -> bool:
     return bool(_SERIOUS_RE.search(stripped) or _SERIOUS_ALS_RE.search(stripped))
 
 
-def _actionability(source, panel_id=None) -> str:
+def _actionability(source: str, panel_id: str | None = None) -> str:
     """Whether a source this server reads defines something to do (spec §4.1). `panel_id`
     is the traits_panel.json entry id, not `Insight.id`."""
     if source == "cpic":
@@ -181,8 +196,11 @@ def _actionability(source, panel_id=None) -> str:
     return "none"
 
 
-def _sensitivity(source, title=None, gene=None, rsid=None, summary=None,
-                 gwas_traits=()) -> str:
+def _sensitivity(
+    source: str, title: str | None = None, gene: str | None = None,
+    rsid: str | None = None, summary: str | None = None,
+    gwas_traits: Iterable[str] = (),
+) -> str:
     """How heavy an insight is (spec §4.2). First matching rule wins: (1) an ACMG SF or
     other high-stakes gene token, (2) rs429358, (3) a curated-panel (or lineage) item is
     `light` — its own classification beats the keyword guess, (4) a keyword in the title,
@@ -201,22 +219,27 @@ def _sensitivity(source, title=None, gene=None, rsid=None, summary=None,
     return "health"
 
 
-def _genotype_title(gene, rsid, genotype, summary) -> str:
+def _genotype_title(
+    gene: str | None, rsid: str, genotype: str | None, summary: str | None,
+) -> str:
     head = f"{gene or rsid} {genotype}"
     s = (summary or "").strip()
     return f"{head}: {s}" if s else head
 
 
-def _genoset_title(summary, gsid) -> str:
+def _genoset_title(summary: str | None, gsid: str) -> str:
     return (summary or "").strip() or gsid
 
 
-def _prs_title(trait_reported, trait_efo, score_id) -> str:
+def _prs_title(trait_reported: str | None, trait_efo: str | None, score_id: str) -> str:
     return (trait_reported or "").strip() or (trait_efo or "").strip() or score_id
 
 
-def _why(lens, kind=None, magnitude=None, pop=None, rarity_phrase=None,
-         percentile=None, reference_population=None) -> str:
+def _why(
+    lens: str, kind: str | None = None, magnitude: float | None = None,
+    pop: str | None = None, rarity_phrase: str | None = None,
+    percentile: float | None = None, reference_population: str | None = None,
+) -> str:
     """The deterministic one-liner for why an item surfaced under `lens`."""
     if lens == "surprising":
         return (f"Rare in {pop} ancestry ({rarity_phrase}); "
@@ -225,6 +248,7 @@ def _why(lens, kind=None, magnitude=None, pop=None, rarity_phrase=None,
         what = "genotype combination" if kind == "genoset" else "genotype"
         rating = "Good" if lens == "good_news" else "Bad"
         return f"SNPedia rates this {what} {rating} (magnitude {magnitude:g})."
+    assert percentile is not None  # The PRS branch is reached only for scored traits.
     p = rarity_text.decimal_value(percentile)
     outside = p <= 0 or p >= 100
     if outside:
@@ -237,7 +261,10 @@ def _why(lens, kind=None, magnitude=None, pop=None, rarity_phrase=None,
     return text + _ARTIFACT_SENTENCE if outside else text
 
 
-def _prs_basis(coverage, caveats, ancestry_flag, validation=None, population=None) -> str:
+def _prs_basis(
+    coverage: float, caveats: Sequence[str], ancestry_flag: str | None,
+    validation: PrsValidation | None = None, population: str | None = None,
+) -> str:
     """`validation` (a PrsValidation, present only when the performance file is built)
     replaces the fixed "no validation metric stored" with what was measured; metric values
     never appear here. `population` is the normalised superpopulation (see prs_feature.known_population)."""
@@ -265,7 +292,7 @@ def _prs_basis(coverage, caveats, ancestry_flag, validation=None, population=Non
     return out
 
 
-def _ancestry_decisive(anc) -> bool:
+def _ancestry_decisive(anc: AncestryOut) -> bool:
     """True when an inferred superpopulation is sure enough to open an ancestry gate
     (traits-v2 D14). The naive-Bayes posterior is overstated (LD-correlated markers), so
     the gate demands the model's own claimed error to be at most 1%: the top posterior at
@@ -275,7 +302,7 @@ def _ancestry_decisive(anc) -> bool:
                 and post.get("AFR", 0.0) <= _ANCESTRY_DECISIVE_MAX_AFR)
 
 
-def _discover_population(population, lens):
+def _discover_population(population: str | None, lens: str) -> _PopulationContext:
     """-> (population, source, notes, pop_freq_present, gate_population). Caller value
     wins; else infer the superpopulation; when neither resolves, population is None
     (rarity is never invented). `gate_population` is what an ancestry gate may rely on:
@@ -318,20 +345,22 @@ _FALLBACK_PANEL_NOTE = ("population could not be inferred; percentiles and rarit
                         "each score's most-populated reference panel")
 
 
-def _discover_rarity(pairs, pop):
+def _discover_rarity(
+    pairs: Sequence[findings.CarriedGenotype], pop: str,
+) -> list[tuple[Rarity | None, str | None]]:
     """Per pair (aligned list): (Rarity | None, caveat | None) for the user's plus-strand
     genotype in `pop`, from the SAME genome row that matched (not an rsID lookup).
     No pop_freq rows for the rsid -> (None, None); rows exist but the genotype label has
     freq <= 0 (missing or stored 0.0) -> (None, 'genotype_not_in_population_table')."""
     rsids = sorted({f.id for f, _ in pairs})
-    freq = {}  # rsid -> {genotype label -> freq}
+    freq: _Frequencies = {}  # rsid -> {genotype label -> freq}
     with closing(config.connect_ro("snpedia")) as sn:
         for i in range(0, len(rsids), 900):
             ch = rsids[i:i + 900]; ph = ",".join("?" * len(ch))
             for r in sn.execute("SELECT rsid,genotype,freq FROM pop_freq "
                                 f"WHERE population=? AND rsid IN ({ph})", [pop, *ch]):
                 freq.setdefault(r["rsid"], {})[r["genotype"]] = r["freq"]
-    out = []
+    out: list[tuple[Rarity | None, str | None]] = []
     for f, row in pairs:
         gmap = freq.get(f.id)
         g = genotype_calls.plus_genotype(row)
@@ -347,7 +376,9 @@ def _discover_rarity(pairs, pop):
     return out
 
 
-def _discover_evidence(rsids, genoset_findings):
+def _discover_evidence(
+    rsids: Collection[str], genoset_findings: Sequence[Finding],
+) -> tuple[dict[str, Evidence], dict[str, Evidence], list[str]]:
     """-> (ev_by_rsid, ev_by_genoset_id, notes). Degrades (grade None, min_evidence not
     applied, a note) when the citation tables or corpus are absent."""
     if not rsids and not genoset_findings:
@@ -390,12 +421,12 @@ def _gwas_absent_note() -> str:
             "carry no GWAS statement")
 
 
-def _gwas_unreadable_note(cls_name) -> str:
+def _gwas_unreadable_note(cls_name: str) -> str:
     return (f"GWAS Catalog mirror unreadable ({cls_name}); SNPedia insights carry no "
             "GWAS statement")
 
 
-def _gwas_basis(trait, publications, best_p, release) -> str:
+def _gwas_basis(trait: str, publications: int, best_p: str, release: str) -> str:
     """Spec §2, verbatim. "Distinct publications" is deliberate: counting PMIDs measures
     distinct reports, not independent samples (consortium re-analyses share cohorts)."""
     return (f"{_CLAIM_PREFIX}GWAS Catalog (release {release}) reports this variant "
@@ -404,9 +435,9 @@ def _gwas_basis(trait, publications, best_p, release) -> str:
             "SNPedia summary above; the reported allele and direction are not used")
 
 
-def _gwas_select(gw, rsids) -> dict:
+def _gwas_select(gw: sqlite3.Connection, rsids: Sequence[str]) -> dict[str, list[sqlite3.Row]]:
     """Indexed `rsid IN (...)` lookups on gwas_assoc, chunked. -> rsid -> [sqlite3.Row]."""
-    out: dict = {}
+    out: dict[str, list[sqlite3.Row]] = {}
     for i in range(0, len(rsids), 900):
         ch = rsids[i:i + 900]
         ph = ",".join("?" * len(ch))
@@ -416,7 +447,7 @@ def _gwas_select(gw, rsids) -> dict:
     return out
 
 
-def _gwas_for_rsids(rsids):
+def _gwas_for_rsids(rsids: Iterable[str]) -> tuple[dict[str, list[GwasStatement]], str | None]:
     """-> ({rsid -> [GwasStatement]}, note | None) for the replicated associations of
     `rsids`. NEVER raises into `discover`: an absent or broken mirror only costs the
     statements and says so in a note (spec §1.3). A direct rsID hit always wins over an
@@ -432,7 +463,7 @@ def _gwas_for_rsids(rsids):
             release = rel[0]
             rows = _gwas_select(gw, want)
             missing = [r for r in want if r not in rows]
-            alias = {}
+            alias: dict[str, str] = {}
             for i in range(0, len(missing), 900):
                 ch = missing[i:i + 900]
                 ph = ",".join("?" * len(ch))
@@ -459,7 +490,7 @@ def _gwas_for_rsids(rsids):
     return out, None
 
 
-def _withheld_note(n, min_evidence) -> str:
+def _withheld_note(n: int, min_evidence: str) -> str:
     """D30: the suggested bar is the NEXT LOWER grade, not a hard-coded 'C'. At
     min_evidence='A' the old text told the caller to pass 'C', skipping 'B'; at 'C' it
     suggested 'C', which changes nothing. 'D' admits nothing below it, so no caller ever
@@ -472,7 +503,7 @@ def _withheld_note(n, min_evidence) -> str:
             f"pass min_evidence='{_LOWER_GRADE[min_evidence]}' to include them")
 
 
-def _shortfall(notes, shortfall, text):
+def _shortfall(notes: list[str], shortfall: list[str], text: str) -> None:
     """Append a SHORTFALL note (one about this lens's own page: how many were withheld,
     or that it found nothing) to both lists. `highlights` and `actionable` drop exactly
     these, because each is computed against the source's own limit=25 list rather than
@@ -483,16 +514,16 @@ def _shortfall(notes, shortfall, text):
 
 @dataclass
 class _LensResult:
-    insights: list
+    insights: list[Insight]
     total_matches: int
     withheld_below_evidence: int
-    notes: list
+    notes: list[str]
     # The subset of `notes` appended through `_shortfall`: a lens's own "withheld ...
     # pass min_evidence=" / "no candidates for lens X" / panel-has-no-valid-entries
     # notes. `highlights` and `actionable` DROP these (they are computed against the
     # source's own limit=25 list, not the deck's page) and keep everything else, which is
     # a degradation note. Classification is structural, never a substring match on text.
-    shortfall_notes: list = field(default_factory=list)
+    shortfall_notes: list[str] = field(default_factory=list)
     # Set by `_discover_fun` when the panel itself is unusable: the deck then reports one
     # "fun source unavailable" note instead of the lens's own wording, and suppresses its
     # empty-deck note (spec §6 step 3).
@@ -504,11 +535,8 @@ class _LensResult:
     # `good_news` grade the SAME SNPedia candidates, so summing the per-source counts
     # reported one rsID twice; the deck counts distinct ids instead. `None` means the
     # source reports no ids and the deck must fall back to its count.
-    withheld_ids: list | None = None
-
-
-@dataclass
-class _PrsResult(_LensResult):
+    withheld_ids: list[str] | None = None
+    # The PRS lens also supplies the comparison against the expected tail count.
     base_rate: BaseRate | None = None
 
 
@@ -549,7 +577,9 @@ def _cand_insight(
         clump_size=c.clump_size, next=_drill_next(c, c.evidence.pmids, pop))
 
 
-def _discover_genotype_lenses(lens, min_evidence, pop, has_pf, limit, offset):
+def _discover_genotype_lenses(
+    lens: str, min_evidence: str, pop: str | None, has_pf: bool, limit: int, offset: int,
+) -> _LensResult:
     repute = {"surprising": None, "good_news": "Good", "risks": "Bad"}[lens]
     pairs, blocks, _ = findings.carried_genotypes(
         None, None, None, _DISCOVER_MIN_MAGNITUDE, None, repute, population=pop)
@@ -559,9 +589,13 @@ def _discover_genotype_lenses(lens, min_evidence, pop, has_pf, limit, offset):
            else [(None, None)] * len(pairs))
     cands = []
     for (f, row), (rarity, rcav) in zip(pairs, rar):
-        if lens == "surprising" and not (
-                rarity and 0 < rarity.genotype_freq < _DISCOVER_RARE_FREQ):
-            continue
+        if lens == "surprising":
+            if rarity is None:
+                continue
+            freq = rarity.genotype_freq
+            assert freq is not None  # The genotype rarity lookup always supplies a frequency.
+            if not 0 < freq < _DISCOVER_RARE_FREQ:
+                continue
         dp, gq, filt = row["dp"], row["gq"], row["filter"]
         low = call_quality.low_confidence(dp, gq, filt)
         caveats = ([rcav] if rcav else []) + (["low_confidence_call"] if low else [])
@@ -609,7 +643,7 @@ def _discover_genotype_lenses(lens, min_evidence, pop, has_pf, limit, offset):
             if c.kind == "genotype":
                 c.associations = stmts.get(c.id, [])
     insights = [_cand_insight(c, lens, pop) for c in page]
-    shortfall = []
+    shortfall: list[str] = []
     if withheld > 0 and len(insights) < limit:
         _shortfall(notes, shortfall, _withheld_note(withheld, min_evidence))
     if total == 0:
@@ -630,7 +664,9 @@ def _discover_genotype_lenses(lens, min_evidence, pop, has_pf, limit, offset):
                        shortfall_notes=shortfall, gwas_note=gwas_note)
 
 
-def _discover_prs(pop, min_evidence, limit, offset) -> _PrsResult:
+def _discover_prs(
+    pop: str | None, min_evidence: str, limit: int, offset: int,
+) -> _LensResult:
     """polygenic_extremes (spec §8). A GenoscopeError from `prs_feature.read_scores` (no
     prs.db / not precomputed) propagates: the user asked for this lens, so fail loud."""
     out = prs_feature.read_scores(None, None, None, 0.9, pop, "coverage_desc", 10 ** 9, 0)
@@ -661,7 +697,8 @@ def _discover_prs(pop, min_evidence, limit, offset) -> _PrsResult:
     grade = {f.score_id: trait_rules.grade_prs(f.caveats, f.ancestry_flag) for f in scored}
     traits = trait_rules.collapse_best_per_trait(scored, lambda f: grade[f.score_id])  # (kept, K)
     lo, hi = _DISCOVER_TAIL_PERCENT, 100 - _DISCOVER_TAIL_PERCENT
-    tails = [(f, k) for f, k in traits if f.percentile >= hi or f.percentile <= lo]
+    tails = [(f, k) for f, k in traits
+             if f.percentile is not None and (f.percentile >= hi or f.percentile <= lo)]
     n = len(traits)
     expected = n * 2 * _DISCOVER_TAIL_PERCENT / 100
     base = BaseRate(
@@ -680,6 +717,8 @@ def _discover_prs(pop, min_evidence, limit, offset) -> _PrsResult:
     insights = []
     for f, k in eligible[offset:offset + limit]:
         p = f.percentile
+        panel = f.reference_population
+        assert p is not None and panel is not None  # A percentile identifies its panel.
         outside = p <= 0 or p >= 100
         caveats = list(f.caveats)
         if f.ancestry_flag:
@@ -704,10 +743,10 @@ def _discover_prs(pop, min_evidence, limit, offset) -> _PrsResult:
             id=f.score_id, kind="polygenic_score", source="pgs_catalog",
             title=_prs_title(f.trait_reported, f.trait_efo, f.score_id),
             why=_why("polygenic_extremes", percentile=p,
-                     reference_population=f.reference_population),
+                     reference_population=panel),
             percentile=p, raw_score=f.raw_score,
-            rarity=Rarity(population=f.reference_population, genotype_freq=None,
-                          phrase=rarity_text.prs_rarity_phrase(p, f.reference_population)),
+            rarity=Rarity(population=panel, genotype_freq=None,
+                          phrase=rarity_text.prs_rarity_phrase(p, panel)),
             evidence=Evidence(grade=grade[f.score_id],
                               basis=_SCORE_PREFIX + _prs_basis(
                                   f.coverage, f.caveats, f.ancestry_flag,
@@ -719,7 +758,7 @@ def _discover_prs(pop, min_evidence, limit, offset) -> _PrsResult:
                                                       f.score_id),
                                      summary=f.trait_reported),
             caveats=caveats, next=nxt))
-    shortfall = []
+    shortfall: list[str] = []
     if withheld and len(insights) < limit:
         wm = sum(1 for f, _ in withheld if f.ancestry_flag)
         if wm:
@@ -742,10 +781,10 @@ def _discover_prs(pop, min_evidence, limit, offset) -> _PrsResult:
                    "no candidates for lens 'polygenic_extremes': "
                    + ("every score's percentile was withheld (reference distributions "
                       "outdated)" if outdated else "no trait in a tail"))
-    for n in (prs_feature.PERF_MISSING_NOTE, prs_feature.PERF_UNREADABLE_NOTE):
-        if n in out.notes:   # grading happened without the validation signal
-            notes.append(n)
-    return _PrsResult(insights, total, len(withheld), notes,
+    for note in (prs_feature.PERF_MISSING_NOTE, prs_feature.PERF_UNREADABLE_NOTE):
+        if note in out.notes:   # grading happened without the validation signal
+            notes.append(note)
+    return _LensResult(insights, total, len(withheld), notes,
                       withheld_ids=[f.score_id for f, _ in withheld],
                       shortfall_notes=shortfall, base_rate=base)
 
@@ -811,18 +850,18 @@ def _pgx_gap_note() -> str:
             f"all ({', '.join(names)}); pharmacogenomics() says why for each")
 
 
-def _pgx_drug_list(drugs) -> str:
+def _pgx_drug_list(drugs: Sequence[str]) -> str:
     shown = ", ".join(drugs[:_PGX_MAX_DRUGS])
     extra = len(drugs) - _PGX_MAX_DRUGS
     return f"{shown} and {extra} more" if extra > 0 else shown
 
 
-def _pgx_level_phrase(pairs) -> str:
+def _pgx_level_phrase(pairs: Iterable[pgx.PgxDrug]) -> str:
     """D24: the level PER DRUG, never the best level applied to all. "level A for
     amitriptyline, brivaracetam, citalopram ... and 10 more" was false for every level-B
     drug in that list. -> "A for x and y; B for z", capped like the old drug list, with
     the best level first."""
-    by_level: dict = {}
+    by_level: dict[str, set[str]] = {}
     for d in pairs:
         by_level.setdefault(d.level, set()).add(d.drug)
     parts = []
@@ -831,16 +870,24 @@ def _pgx_level_phrase(pairs) -> str:
     return "; ".join(parts)
 
 
-def _pgx_level_counts(pairs) -> str:
+def _pgx_level_counts(pairs: Iterable[pgx.PgxDrug]) -> str:
     """D24 for `basis`: the pair count AT EACH LEVEL, best level first."""
-    by_level: dict = {}
+    by_level: dict[str, set[str]] = {}
     for d in pairs:
         by_level.setdefault(d.level, set()).add(d.drug)
     return ", ".join(f"{len(by_level[lv])} at level {lv}"
                      for lv in sorted(by_level, key=lambda v: _PGX_LEVEL_RANK[v]))
 
 
-def _pgx_modal_allele_phenotype(gd, pgx):
+class _PhenotypeLookup(Protocol):
+    def _phenotype_of(
+        self, gd: pgx.GeneData, a: str, b: str,
+    ) -> tuple[str, str | None, str | None, str | None]: ...
+
+
+def _pgx_modal_allele_phenotype(
+    gd: pgx.GeneData, pgx: _PhenotypeLookup,
+) -> tuple[str | None, str | None]:
     """D35. The phenotype of the gene's MODAL ALLELE PAIRED WITH ITSELF, from the bundle's
     own CPIC allele frequencies: the allele that is the most frequent one in the largest
     number of CPIC population groups, homozygous.
@@ -878,9 +925,10 @@ def _pgx_modal_allele_phenotype(gd, pgx):
     A tie between two alleles is NOT resolved: with no single modal allele the deck cannot
     say which result differs from standard care, so no insight is emitted and the gene is
     named in a response note (D23(a), second clause)."""
-    votes: dict = {}
+    votes: dict[str, int] = {}
     for pop in sorted({p for f in gd.freq.values() for p in f}):
-        best, best_f = None, -1.0
+        best: str | None = None
+        best_f = -1.0
         for allele in gd.alleles:
             f = gd.freq.get(allele, {}).get(pop)
             if f is not None and f > best_f:
@@ -901,7 +949,7 @@ def _pgx_modal_allele_phenotype(gd, pgx):
     return phenotype, None
 
 
-def _pgx_insight(g, bundle, pgx) -> Insight | None:
+def _pgx_insight(g: pgx.PgxGene, bundle: pgx.Bundle, pgx: _PhenotypeLookup) -> Insight | None:
     """One `PgxGene` -> at most one insight (spec §5 inclusion rules), or None."""
     # 1. the phenotype is determined. `g.ambiguity` is NOT tested: it is also set when
     #    several diplotypes fit but all give the same phenotype, which is determined.
@@ -958,7 +1006,7 @@ def _pgx_insight(g, bundle, pgx) -> Insight | None:
         caveats=caveats, next=[f'pharmacogenomics(gene="{g.gene}")'])
 
 
-def _discover_pgx(min_evidence) -> _LensResult:
+def _discover_pgx(min_evidence: str) -> _LensResult:
     """At most one insight per gene, from ONE `pharmacogenomics()` evaluation (no new
     genome work). A `GenoscopeError` (bundle unavailable, genome error) propagates: the
     deck turns it into one "source unavailable" note, never a partial insight."""
@@ -983,7 +1031,7 @@ def _discover_pgx(min_evidence) -> _LensResult:
         if not g.phenotype or (gd is not None
                                and _pgx_modal_allele_phenotype(gd, pgx)[0] is None):
             no_comparison.append(g.gene)
-    notes: list = []
+    notes: list[str] = []
     if undetermined:
         notes.append(
             f"{len(undetermined)} pharmacogene(s) could not be determined from this "
@@ -995,11 +1043,15 @@ def _discover_pgx(min_evidence) -> _LensResult:
             "standard-care phenotype in the reference bundle to compare against "
             f"({', '.join(sorted(no_comparison))}), so discover cannot say whether the "
             "result differs from ordinary care; pharmacogenomics(gene=...) reports them")
-    kept = sorted((i for i in cands
-                   if finding_evidence.meets_minimum_grade(i.evidence.grade, min_evidence)),
-                  key=discovery_ranking.pgx_key)
-    below_bar = [i.id for i in cands
-                 if not finding_evidence.meets_minimum_grade(i.evidence.grade, min_evidence)]
+    kept, below_bar = [], []
+    for insight in cands:
+        grade = insight.evidence.grade
+        assert grade is not None  # CPIC insight construction always assigns a grade.
+        if finding_evidence.meets_minimum_grade(grade, min_evidence):
+            kept.append(insight)
+        else:
+            below_bar.append(insight.id)
+    kept.sort(key=discovery_ranking.pgx_key)
     # total_matches is the count AFTER the min_evidence filter, as every other source
     # reports it (`total = len(ordered)` / `len(eligible)` / `len(ranked)`).
     return _LensResult(kept, len(kept), len(below_bar), notes,
@@ -1046,7 +1098,7 @@ class _SiteRes:
     kind: str                     # called | confirmed | assumed | unread | ref_mismatch
     copies: int = 0               # alt copies (0 for confirmed / assumed)
     reason: str | None = None     # unread reason token
-    call_row: object = None
+    call_row: sqlite3.Row | None = None
     stored_chrom: str | None = None
 
 
@@ -1054,14 +1106,14 @@ class _SiteRes:
 class _ModelEval:
     outcome_key: str | None = None    # set for a determinate or an indeterminate outcome
     reason: str | None = None         # set for a non-determination
-    sites: list = field(default_factory=list)         # _SiteRes per model site, in order
-    forced_unread: list = field(default_factory=list)  # unread rsids the outcome ignores
-    call_rows: list = field(default_factory=list)
-    assumed: list = field(default_factory=list)
-    confirmed: list = field(default_factory=list)
+    sites: list[_SiteRes] = field(default_factory=list)         # _SiteRes per model site, in order
+    forced_unread: list[str] = field(default_factory=list)  # unread rsids the outcome ignores
+    call_rows: list[sqlite3.Row] = field(default_factory=list)
+    assumed: list[str] = field(default_factory=list)
+    confirmed: list[str] = field(default_factory=list)
 
 
-def _classify_model_row(row, site) -> str:
+def _classify_model_row(row: sqlite3.Row, site: _PanelEntry) -> str:
     """-> 'match' | 'ref_mismatch' | 'unexpected_allele' for a row overlapping `site`
     (spec "Site determination"): only the exact expected REF/ALT is a match."""
     R = (row["ref"] or "").upper()
@@ -1076,7 +1128,7 @@ def _classify_model_row(row, site) -> str:
     return "unexpected_allele"
 
 
-def _model_site_rows(gn, site):
+def _model_site_rows(gn: sqlite3.Connection, site: _PanelEntry) -> list[sqlite3.Row]:
     """Rows whose span overlaps the site's span, weakest evidence first."""
     start = site["pos"] - _MODEL_OVERLAP_WINDOW
     end = site["pos"] + len(site["ref"]) - 1
@@ -1084,7 +1136,9 @@ def _model_site_rows(gn, site):
     return [r for r in rows if r["pos"] + max(len(r["ref"] or ""), 1) - 1 >= site["pos"]]
 
 
-def _determine_model_site(gn, site, ctx) -> _SiteRes:
+def _determine_model_site(
+    gn: sqlite3.Connection, site: _PanelEntry, ctx: genome_context.GenotypeContext,
+) -> _SiteRes:
     rows = _model_site_rows(gn, site)
     if not rows:
         g = genome_context.missing_row_geno(gn, site, ctx)
@@ -1112,14 +1166,14 @@ def _determine_model_site(gn, site, ctx) -> _SiteRes:
                     stored_chrom=row["chrom"])
 
 
-def _counter_values(model, copies) -> dict:
+def _counter_values(model: _PanelEntry, copies: Mapping[str, int]) -> dict[str, int]:
     """name -> summed allele count; `copies` maps rsid -> alt copies (0..2)."""
     return {c["name"]: sum(copies[t["site"]] if t["allele"] == "alt"
                            else 2 - copies[t["site"]] for t in c["terms"])
             for c in model["counters"]}
 
 
-def _apply_rule(model, counters, pop) -> str:
+def _apply_rule(model: _PanelEntry, counters: Mapping[str, int], pop: str | None) -> str:
     """Counter values -> outcome key (rule, then the ancestry gate for lookup rows)."""
     rule = model["rule"]
     if rule["type"] == "lookup":
@@ -1134,9 +1188,11 @@ def _apply_rule(model, counters, pop) -> str:
     return rule["present"] if v >= 1 else rule["absent"]
 
 
-def _resolve_unread(model, copies, unread, pop) -> str | None:
+def _resolve_unread(
+    model: _PanelEntry, copies: Mapping[str, int], unread: Sequence[str], pop: str | None,
+) -> str | None:
     """Outcome key if every 0/1/2 completion of the unread sites gives the same one."""
-    combos = [()]
+    combos: list[tuple[int, ...]] = [()]
     for _ in unread:
         combos = [c + (v,) for c in combos for v in range(3)]
     outs = {_apply_rule(model, _counter_values(model, {**copies, **dict(zip(unread, c))}),
@@ -1144,7 +1200,10 @@ def _resolve_unread(model, copies, unread, pop) -> str | None:
     return next(iter(outs)) if len(outs) == 1 else None
 
 
-def _determine_model(gn, model, ctx, pop) -> _ModelEval:
+def _determine_model(
+    gn: sqlite3.Connection, model: _PanelEntry,
+    ctx: genome_context.GenotypeContext, pop: str | None,
+) -> _ModelEval:
     """`pop` is the gate population (see `_discover_population`), not the display one."""
     sites = model["sites"]
     if any(len(s["ref"]) > 1 or len(s["alt"]) > 1 for s in sites):       # 1: indel evidence
@@ -1163,7 +1222,7 @@ def _determine_model(gn, model, ctx, pop) -> _ModelEval:
         return ev
     ev.assumed = [s["rsid"] for s, r in zip(sites, res) if r.kind == "assumed"]
     ev.confirmed = [s["rsid"] for s, r in zip(sites, res) if r.kind == "confirmed"]
-    ev.call_rows = [r.call_row for r in res if r.kind == "called"]
+    ev.call_rows = [r.call_row for r in res if r.call_row is not None]
     if (any(p["type"] == "not_all_assumed" for p in model.get("pre_checks", []))
             and ev.assumed and not ev.call_rows and not ev.confirmed):   # 4: pre-check
         ev.reason = "all_sites_assumed"
@@ -1179,7 +1238,7 @@ def _determine_model(gn, model, ctx, pop) -> _ModelEval:
     return ev
 
 
-def _fun_pop_freq(pop, rsids):
+def _fun_pop_freq(pop: str | None, rsids: Sequence[str]) -> _Frequencies:
     """rsid -> {genotype label -> freq} in `pop`; {} without a population or table."""
     if not pop:
         return {}
@@ -1188,7 +1247,7 @@ def _fun_pop_freq(pop, rsids):
             if not has_table(sn, "pop_freq"):
                 return {}
             ph = ",".join("?" * len(rsids))
-            out = {}
+            out: _Frequencies = {}
             for r in sn.execute("SELECT rsid,genotype,freq FROM pop_freq "
                                 f"WHERE population=? AND rsid IN ({ph})", [pop, *rsids]):
                 out.setdefault(r["rsid"], {})[r["genotype"]] = r["freq"]
@@ -1197,7 +1256,7 @@ def _fun_pop_freq(pop, rsids):
         return {}
 
 
-def _fun_corpus(pmids):
+def _fun_corpus(pmids: Collection[str]) -> tuple[set[str], set[str], bool]:
     """-> (in_corpus set, retracted set, available). Plain `articles` lookup by pmid."""
     try:
         with retrieval.pubmed() as pm:
@@ -1210,11 +1269,14 @@ def _fun_corpus(pmids):
     return found, {str(r["pmid"]) for r in rows if r["retracted"]}, True
 
 
-def _model_insight(model, ev, pop, in_corpus, retracted):
+def _model_insight(
+    model: _PanelEntry, ev: _ModelEval, pop: str | None,
+    in_corpus: Collection[str], retracted: Collection[str],
+) -> _RankedFun:
     """-> (sort key, Insight, assumed flag) for one evaluated model (spec "Insight fields")."""
     evid = model["evidence"]
-    det = ev.outcome_key is not None
-    outcome = model["outcomes"][ev.outcome_key] if det else None
+    outcome = model["outcomes"][ev.outcome_key] if ev.outcome_key is not None else None
+    det = outcome is not None
     indeterminate = bool(outcome and outcome.get("indeterminate"))
     caveats = list(model["caveats"])
     call, outside = None, False
@@ -1246,7 +1308,8 @@ def _model_insight(model, ev, pop, in_corpus, retracted):
     if len(pmids) < len(evid["pmids"]):
         caveats.append("curated_citation_retracted")
     nxt = []
-    if det:
+    if outcome is not None:
+        sentence = outcome["sentence"]
         called = [(s, r) for s, r in zip(model["sites"], ev.sites) if r.kind == "called"]
         nxt = [f"query_variant(chrom={r.stored_chrom!r}, pos={s['pos']})"
                for s, r in called[:3]]
@@ -1256,11 +1319,13 @@ def _model_insight(model, ev, pop, in_corpus, retracted):
         if indeterminate:
             caveats.append("indeterminate_result")
     else:
+        assert ev.reason is not None  # An unresolved model always records the reason.
+        sentence = f"Not determined: {_FUN_MODEL_REASON_TEXT[ev.reason]}."
         caveats.append(f"not_determined_{ev.reason}")
     low = bool(call and call.low_confidence)
     ins = Insight(
         id=model["id"], kind="trait", source="curated_panel",
-        title=f"{model['title']}: " + (outcome["label"] if det else "not determined"),
+        title=f"{model['title']}: " + (outcome["label"] if outcome is not None else "not determined"),
         why=(f"A curated {_FUN_CATEGORY_PHRASE[model['category']]} prediction from "
              f"{len(model['sites'])} DNA sites that you can check against your own "
              f"experience (curated evidence grade {evid['grade']})."),
@@ -1271,8 +1336,7 @@ def _model_insight(model, ev, pop, in_corpus, retracted):
         sensitivity=_sensitivity("curated_panel", title=model["title"],
                                  gene=model.get("gene"), rsid=model["id"]),
         call=call, caveats=caveats, clump_size=1, next=nxt,
-        outcome=(outcome["sentence"] if det
-                 else f"Not determined: {_FUN_MODEL_REASON_TEXT[ev.reason]}."),
+        outcome=sentence,
         self_check=model["self_check"] if det and not indeterminate else None,
         category=model["category"])
     key = discovery_ranking.fun_key(not det or indeterminate, low, outside,
@@ -1280,14 +1344,16 @@ def _model_insight(model, ev, pop, in_corpus, retracted):
     return key, ins, bool(det and ev.assumed)
 
 
-def _is_undetermined(ins) -> bool:
+def _is_undetermined(ins: Insight) -> bool:
     """A panel insight the genome could not resolve, by its structured caveat token (not
     by note text). `highlights` and `actionable` leave these out (spec §4.1)."""
     return any(c.startswith("not_determined_") for c in ins.caveats)
 
 
-def _discover_fun(pop, gate_pop, min_evidence, limit, offset, only_ids=None,
-                  held_back_wording=False) -> _LensResult:
+def _discover_fun(
+    pop: str | None, gate_pop: str | None, min_evidence: str, limit: int, offset: int,
+    only_ids: Collection[str] | None = None, held_back_wording: bool = False,
+) -> _LensResult:
     """`only_ids` restricts the panel to those entry ids BEFORE grading and genotype
     determination, so `actionable`'s counts and undetermined notes are scoped to the
     entries that lens can ever show (spec §7). `held_back_wording` swaps the
@@ -1320,7 +1386,9 @@ def _discover_fun(pop, gate_pop, min_evidence, limit, offset, only_ids=None,
         f = freqs.get(sn["rsid"], {}).get(f"{sn['ref']};{sn['ref']}")
         if f is not None:
             ctx.ref_freq[sn["rsid"]] = f
-    eligible, undetermined, evals = [], {}, []
+    eligible: list[tuple[_PanelEntry, genome_context.Genotype]] = []
+    undetermined: dict[str | None, int] = {}
+    evals: list[tuple[_PanelEntry, _ModelEval]] = []
     if kept or kept_models:
         with closing(config.connect_ro("genome")) as gn:
             for t in kept:
@@ -1330,7 +1398,7 @@ def _discover_fun(pop, gate_pop, min_evidence, limit, offset, only_ids=None,
                 else:
                     eligible.append((t, g))
             evals = [(m, _determine_model(gn, m, ctx, gate_pop)) for m in kept_models]
-    model_und = {}
+    model_und: dict[str | None, int] = {}
     for _, e in evals:
         if e.outcome_key is None:
             model_und[e.reason] = model_und.get(e.reason, 0) + 1
@@ -1364,7 +1432,7 @@ def _discover_fun(pop, gate_pop, min_evidence, limit, offset, only_ids=None,
                  | {p for m, _ in evals for p in m["evidence"]["pmids"]})
     in_corpus, retracted, _avail = (_fun_corpus(all_pmids) if all_pmids
                                     else (set(), set(), False))
-    ranked = []
+    ranked: list[_RankedFun] = []
     for t, g in eligible:
         snp, ev = t["snp"], t["evidence"]
         out = t["outcomes"][g.cls]
@@ -1389,6 +1457,7 @@ def _discover_fun(pop, gate_pop, min_evidence, limit, offset, only_ids=None,
         rarity = None
         gmap = freqs.get(snp["rsid"])
         if gmap:
+            assert pop is not None and g.genotype is not None
             label = g.genotype.strip("()")
             af = gmap.get(label, 0.0) or 0.0
             if af <= 0:
@@ -1432,7 +1501,7 @@ def _discover_fun(pop, gate_pop, min_evidence, limit, offset, only_ids=None,
         notes.append(f"{n_assumed} result(s) assume a homozygous-reference genotype "
                      "because the genome has no variant at the site and no coverage track "
                      "to confirm it (caveat assumed_reference_no_coverage_track)")
-    shortfall = []
+    shortfall: list[str] = []
     if withheld and len(insights) < limit:
         _shortfall(notes, shortfall,
                    f"{withheld} more candidates graded below {min_evidence} were "
@@ -1459,23 +1528,23 @@ _CLINICAL_NEXT = "clinical_variants()"
 class _DeckResult:
     """What `highlights`/`actionable` hand back: they resolve the population themselves
     (once, before the sources run), so they return it with the rest."""
-    insights: list
+    insights: list[Insight]
     total_matches: int
     withheld_below_evidence: int
-    notes: list
-    next: list
+    notes: list[str]
+    next: list[str]
     population: str | None
     population_source: str | None
     base_rate: BaseRate | None = None
 
 
-def _deck_withheld(results) -> int:
+def _deck_withheld(results: Mapping[str, _LensResult]) -> int:
     """D30. DISTINCT ids withheld below the bar across the deck's sources. `surprising`
     and `good_news` grade the same SNPedia candidate set, so the plain sum reported the
     same rsID twice and the deck said more was held back than existed. A source that
     reports no ids (none do today, but the field is optional) still contributes its
     count."""
-    ids: set = set()
+    ids: set[str] = set()
     extra = 0
     for r in results.values():
         if r.withheld_ids is None:
@@ -1485,7 +1554,7 @@ def _deck_withheld(results) -> int:
     return len(ids) + extra
 
 
-def _deck_withheld_note(w, min_evidence) -> str:
+def _deck_withheld_note(w: int, min_evidence: str) -> str:
     """At 'D' the count stands alone -- see `_withheld_note`."""
     if min_evidence == "D":
         return f"{w} more candidate(s) were withheld"
@@ -1493,7 +1562,7 @@ def _deck_withheld_note(w, min_evidence) -> str:
             f"min_evidence='{_LOWER_GRADE[min_evidence]}' to include them")
 
 
-def _deck_prelude(population):
+def _deck_prelude(population: str | None) -> _PopulationContext:
     """Spec §6 step 0 and the ACMG load. Both must fail the WHOLE call: each source opens
     the genome itself and `_discover_population` swallows genome errors, so without the
     up-front check a missing genome would return five "source unavailable" notes and an
@@ -1505,7 +1574,10 @@ def _deck_prelude(population):
     return _discover_population(population, "surprising")
 
 
-def _deck_run(name, min_evidence, pop, has_pf, gate_pop, only_ids):
+def _deck_run(
+    name: str, min_evidence: str, pop: str | None, has_pf: bool,
+    gate_pop: str | None, only_ids: Collection[str] | None,
+) -> _LensResult:
     if name == "fun":
         return _discover_fun(pop, gate_pop, min_evidence,
                              10 ** 9 if only_ids else _DECK_SOURCE_LIMIT, 0,
@@ -1518,7 +1590,10 @@ def _deck_run(name, min_evidence, pop, has_pf, gate_pop, only_ids):
                                      _DECK_SOURCE_LIMIT, 0)
 
 
-def _deck_sources(names, min_evidence, pop, has_pf, gate_pop, only_ids=None):
+def _deck_sources(
+    names: Iterable[str], min_evidence: str, pop: str | None, has_pf: bool,
+    gate_pop: str | None, only_ids: Collection[str] | None = None,
+) -> tuple[dict[str, _LensResult], list[tuple[str, str]]]:
     """Run each source in the fixed order. -> (results by name, [(name, message)]).
     A `GenoscopeError` — or the fun panel's own unusable result, which does not raise —
     makes that source unavailable and the deck carries on (spec §6 step 3). Undetermined
@@ -1547,7 +1622,10 @@ def _deck_sources(names, min_evidence, pop, has_pf, gate_pop, only_ids=None):
     return results, unavailable
 
 
-def _deck_notes(names, results, unavailable):
+def _deck_notes(
+    names: Iterable[str], results: Mapping[str, _LensResult],
+    unavailable: Iterable[tuple[str, str]],
+) -> list[str]:
     """The shared head of both decks' note list: one note per unavailable source, then
     the KEPT degrade notes. A source's own shortfall notes are dropped — each is computed
     against that source's 25-item list, not the deck's page, so the deck replaces them
@@ -1566,7 +1644,9 @@ def _deck_notes(names, results, unavailable):
     return notes
 
 
-def _discover_highlights(min_evidence, population, limit, offset) -> _DeckResult:
+def _discover_highlights(
+    min_evidence: str, population: str | None, limit: int, offset: int,
+) -> _DeckResult:
     """The default lens (D13): a short, varied deck, round-robin over the five sources.
 
     D49 (owner) REMOVES the `serious` hold-back that D9 added.
@@ -1610,7 +1690,9 @@ def _discover_highlights(min_evidence, population, limit, offset) -> _DeckResult
     return _DeckResult(page, total, w, notes, [], pop, src, base_rate=base)
 
 
-def _discover_actionable(min_evidence, population, limit, offset) -> _DeckResult:
+def _discover_actionable(
+    min_evidence: str, population: str | None, limit: int, offset: int,
+) -> _DeckResult:
     """Only insights a source this server reads defines an action for. `serious` items are
     NOT held back (D16): a caller that asks for actionable items by name has asked for
     exactly these, and hiding an item meant for a conversation with a clinician defeats
@@ -1637,7 +1719,9 @@ def _discover_actionable(min_evidence, population, limit, offset) -> _DeckResult
     return _DeckResult(page, total, w, notes, [_CLINICAL_NEXT], pop, src)
 
 
-def _discover(lens, min_evidence, population, limit, offset) -> DiscoverOut:
+def _discover(
+    lens: str, min_evidence: str, population: str | None, limit: int, offset: int,
+) -> DiscoverOut:
     """Blocking worker for `discover`; arguments are already validated/normalised."""
     if lens in ("highlights", "actionable"):
         try:
