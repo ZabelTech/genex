@@ -16,7 +16,8 @@ ROOT = Path(__file__).resolve().parents[1]
 BLOCKED = ("mcp", "mcp_server.app", "mcp_server.server", "mcp_server.tools", "webapp")
 OFFLINE = ("build_prs_distributions", "build_prs_precomputed", "mcp_server.prs_refresh",
            "build_genome_summary", "mcp_server.config", "mcp_server.coverage",
-           "mcp_server.call_quality", "mcp_server.loci", "mcp_server.errors")
+           "mcp_server.call_quality", "mcp_server.loci", "mcp_server.errors",
+           "mcp_server.prs_lock")
 
 # Delete each entry with its migration (A1 PRS, A2 summary). This also enables
 # the runtime block for that consumer without changing its test ID.

@@ -5,6 +5,7 @@ include = [
     "mcp_server/call_quality.py",
     "mcp_server/coverage.py",
     "mcp_server/loci.py",
+    "mcp_server/prs_lock.py",
 ]
 
 [tool.ruff.lint]
@@ -17,6 +18,7 @@ files = [
     "mcp_server/call_quality.py",
     "mcp_server/coverage.py",
     "mcp_server/loci.py",
+    "mcp_server/prs_lock.py",
 ]
 follow_imports = "silent"
 disallow_untyped_defs = true

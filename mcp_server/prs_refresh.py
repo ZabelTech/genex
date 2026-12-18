@@ -88,8 +88,10 @@ def precompute_fresh(genome_path: str, prs_path: str) -> bool:
     from mcp_server.tools import _PRS_PRECOMPUTED_SQL, _prs_precompute_sig
     try:
         sig = _prs_precompute_sig(prs_path)
-        with closing(sqlite3.connect(f"file:{genome_path}?mode=ro", uri=True)) as g, \
-                closing(sqlite3.connect(f"file:{prs_path}?mode=ro", uri=True)) as p:
+        genome_uri = Path(genome_path).resolve().as_uri() + "?mode=ro"
+        prs_uri = Path(prs_path).resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(genome_uri, uri=True)) as g, \
+                closing(sqlite3.connect(prs_uri, uri=True)) as p:
             have = {r[0] for r in g.execute(_PRS_PRECOMPUTED_SQL, (sig,))}
             want = {r[0] for r in p.execute("SELECT score_id FROM prs_scores")}
         return want <= have and sig == _prs_precompute_sig(prs_path)
