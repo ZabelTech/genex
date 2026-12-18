@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import ast
 import copy
+import csv
 import inspect
 import json
 import os
 import sys
 import unittest
 from collections import Counter
+from pathlib import Path
 from unittest.mock import patch
 
 from mcp_server import call_quality, clinical, pgx, tools
@@ -21,16 +23,19 @@ from tests import test_decisions as cases
 
 
 VERSION = 1
+PRS_TARGETS = {
+    tools._effect_dosage: cases.DosageTests,
+    tools._split_dosage: cases.SplitTests,
+    tools._score_models: cases.ScoreTests,
+    tools._prs_percentile: cases.PercentileTests,
+}
 TARGETS = {
     call_quality._quality: cases.QualityTests,
     call_quality.independent_references: cases.QualityTests,
     call_quality.clear_winner: cases.QualityTests,
     clinical._resolve_genotype: cases.ClinicalTests,
     pgx.resolve_site: cases.SiteTests,
-    tools._effect_dosage: cases.DosageTests,
-    tools._split_dosage: cases.SplitTests,
-    tools._score_models: cases.ScoreTests,
-    tools._prs_percentile: cases.PercentileTests,
+    **PRS_TARGETS,
 }
 REPLACE = {ast.Eq: ast.NotEq, ast.NotEq: ast.Eq, ast.In: ast.NotIn, ast.NotIn: ast.In,
            ast.Lt: ast.LtE, ast.LtE: ast.Lt, ast.Gt: ast.GtE, ast.GtE: ast.Gt}
@@ -55,12 +60,34 @@ def mutations(fn):
     for node in ast.walk(tree):
         if isinstance(node, ast.Compare) and len(node.ops) == 1 and type(node.ops[0]) in REPLACE:
             replacement = ast.Compare(node.left, [REPLACE[type(node.ops[0])]()], node.comparators)
-        elif (fn.__module__ == tools.__name__ and isinstance(node, ast.BinOp)
+        elif (fn in PRS_TARGETS and isinstance(node, ast.BinOp)
               and isinstance(node.op, ast.Mult)):
             replacement = ast.BinOp(node.left, ast.Add(), node.right)
         else:
             continue
         yield tree, node, replacement
+
+
+def inventory():
+    """Track logical targets across module moves and promotion to public names."""
+    for fn in TARGETS:
+        for _, old, new in mutations(fn):
+            op = old.ops[0] if isinstance(old, ast.Compare) else old.op
+            replacement = new.ops[0] if isinstance(new, ast.Compare) else new.op
+            yield (fn.__name__.lstrip("_"), type(op).__name__, type(replacement).__name__,
+                   ast.unparse(old), ast.unparse(new))
+
+
+def check_inventory():
+    # From 96b6e7e. Repeated expressions at separate sites count separately.
+    with Path(__file__).with_name("data").joinpath("interface/mutations.tsv").open() as f:
+        rows = csv.reader(f, delimiter="\t")
+        next(rows)
+        expected = Counter(map(tuple, rows))
+    actual = Counter(inventory())
+    if expected != actual:
+        raise SystemExit(f"Mutation inventory changed: missing={expected - actual}, "
+                         f"added={actual - expected}")
 
 
 def run_cases(cls):
@@ -113,6 +140,7 @@ def main():
     if sys.implementation.name != 'cpython' or sys.version_info[:2] != (3, 12):
         raise SystemExit("The mutation tool is pinned to CPython 3.12")
     print(f"Genoscope mutation check v{VERSION}, Python {sys.version.split()[0]}")
+    check_inventory()
     failed = False
     justified = set()
     for fn, cls in TARGETS.items():

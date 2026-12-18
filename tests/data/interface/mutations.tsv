@@ -1,0 +1,66 @@
+target	operator	replacement	expression	mutated
+quality	In	NotIn	filt.strip() in ('', '.', '0')	filt.strip() not in ('', '.', '0')
+quality	Lt	LtE	row[k] < 0	row[k] <= 0
+independent_references	NotIn	In	_quality(row) not in qualities	_quality(row) in qualities
+clear_winner	Eq	NotEq	len(winners) == 1	len(winners) != 1
+clear_winner	Eq	NotEq	row['filter'] == 'PASS'	row['filter'] != 'PASS'
+clear_winner	Eq	NotEq	row['dp'] == max_dp	row['dp'] != max_dp
+clear_winner	Eq	NotEq	row['gq'] == max_gq	row['gq'] != max_gq
+resolve_genotype	Eq	NotEq	len(genotypes) == 1	len(genotypes) != 1
+resolve_genotype	In	NotIn	gt in ('0', '0/0')	gt not in ('0', '0/0')
+resolve_genotype	In	NotIn	'1' in gt	'1' not in gt
+resolve_genotype	Gt	GtE	len(calls) > 1	len(calls) >= 1
+resolve_site	Gt	GtE	len(rows) > 1	len(rows) >= 1
+resolve_site	Eq	NotEq	site['type'] == 'indel'	site['type'] != 'indel'
+resolve_site	NotIn	In	site['id'] not in _REF_MISMATCH_LOGGED	site['id'] in _REF_MISMATCH_LOGGED
+resolve_site	Gt	GtE	n > 2	n >= 2
+resolve_site	NotEq	Eq	o['id'] != site['id']	o['id'] == site['id']
+resolve_site	Eq	NotEq	k[3] == 'ref_mismatch'	k[3] != 'ref_mismatch'
+resolve_site	Eq	NotEq	k[3] == 'unexpected_allele'	k[3] != 'unexpected_allele'
+resolve_site	Eq	NotEq	k[3] == 'match'	k[3] != 'match'
+resolve_site	Gt	GtE	len(observations) > 1	len(observations) >= 1
+resolve_site	Eq	NotEq	st[0] == 'filtered'	st[0] != 'filtered'
+resolve_site	Eq	NotEq	st[0] == 'homozygous_reference'	st[0] != 'homozygous_reference'
+resolve_site	NotEq	Eq	st[0] != 'estimated_coverage'	st[0] == 'estimated_coverage'
+resolve_site	In	NotIn	A in _PLACEHOLDER_ALTS	A not in _PLACEHOLDER_ALTS
+resolve_site	NotEq	Eq	len(got) != 2	len(got) == 2
+resolve_site	In	NotIn	x in _PLACEHOLDER_ALTS	x not in _PLACEHOLDER_ALTS
+resolve_site	NotEq	Eq	mapped != ref37	mapped == ref37
+resolve_site	Gt	GtE	len(observations) > 1	len(observations) >= 1
+resolve_site	Eq	NotEq	len({n for _, n in observations}) == 1	len({n for _, n in observations}) != 1
+resolve_site	Eq	NotEq	x == R	x != R
+resolve_site	Eq	NotEq	x == A	x != A
+effect_dosage	In	NotIn	_COMP.get(e) in others	_COMP.get(e) not in others
+effect_dosage	NotEq	Eq	model_indel != (len({len(x) for x in rec}) > 1)	model_indel == (len({len(x) for x in rec}) > 1)
+effect_dosage	In	NotIn	e in ua	e not in ua
+effect_dosage	In	NotIn	_COMP.get(e) in ua	_COMP.get(e) not in ua
+effect_dosage	NotIn	In	None not in cos	None in cos
+effect_dosage	Gt	GtE	len({len(x) for x in others | {e}}) > 1	len({len(x) for x in others | {e}}) >= 1
+effect_dosage	Gt	GtE	len(e) > 1	len(e) >= 1
+effect_dosage	Gt	GtE	len({len(x) for x in rec}) > 1	len({len(x) for x in rec}) >= 1
+effect_dosage	In	NotIn	a in ('.', '*')	a not in ('.', '*')
+effect_dosage	NotEq	Eq	len(x) != len(e)	len(x) == len(e)
+effect_dosage	Eq	NotEq	x == e	x != e
+effect_dosage	In	NotIn	x in others	x not in others
+effect_dosage	Eq	NotEq	x == ce	x != ce
+effect_dosage	In	NotIn	x in cos	x not in cos
+split_dosage	Gt	GtE	len(ea) > 1	len(ea) >= 1
+split_dosage	NotEq	Eq	any((len(a) != len(ref) for a in alts)) != indel	any((len(a) != len(ref) for a in alts)) == indel
+split_dosage	Eq	NotEq	pair == (ref, ref)	pair != (ref, ref)
+split_dosage	NotEq	Eq	len(refs) != 1	len(refs) == 1
+split_dosage	Gt	GtE	len(calls) > 1	len(calls) >= 1
+split_dosage	NotEq	Eq	len(alleles) != 2	len(alleles) == 2
+split_dosage	NotEq	Eq	len(a) != len(ea)	len(a) == len(ea)
+split_dosage	NotEq	Eq	a != ref	a == ref
+split_dosage	In	NotIn	a in unused	a not in unused
+split_dosage	NotEq	Eq	len(a) != len(ref)	len(a) == len(ref)
+score_models	In	NotIn	wtype in ('OR', 'HR')	wtype not in ('OR', 'HR')
+score_models	Gt	GtE	len(recs) > 1	len(recs) >= 1
+score_models	Mult	Add	w * dosage	w + dosage
+score_models	Eq	NotEq	(m['effect_allele'] or '').upper() == m['ref_allele'].upper()	(m['effect_allele'] or '').upper() != m['ref_allele'].upper()
+score_models	Mult	Add	2.0 * (m['effect_allele_freq'] or 0.0)	2.0 + (m['effect_allele_freq'] or 0.0)
+score_models	Eq	NotEq	len(al) == 2	len(al) != 2
+prs_percentile	Mult	Add	8 * math.ulp(max(abs(raw), abs_sum))	8 + math.ulp(max(abs(raw), abs_sum))
+prs_percentile	Eq	NotEq	upper == 0	upper != 0
+prs_percentile	Eq	NotEq	lower == len(lattice)	lower != len(lattice)
+prs_percentile	Mult	Add	50.0 * (lower + upper)	50.0 + (lower + upper)

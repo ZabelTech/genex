@@ -1,0 +1,41 @@
+{
+  "tools": [
+    ["query_variant", [], {"rsid": null, "chrom": null, "pos": null, "build": "GRCh37"}],
+    ["query_findings", [], {"rsid": null, "gene": null, "chrom": null, "min_magnitude": null, "max_magnitude": null, "repute": null, "keyword": null, "limit": 25, "offset": 0, "order_by": "magnitude_desc", "clump": false, "include_retracted": true, "population": null, "genoset": null}],
+    ["infer_ancestry", [], {}],
+    ["search_literature", [], {"query": null, "max_results": 10, "include_abstract": true, "pmid": null, "offset": 0, "include_retracted": true, "order_by": "relevance"}],
+    ["polygenic_scores", [], {"topics": null, "score_id": null, "trait": null, "min_coverage": 0.0, "population": null, "order_by": "percentile_then_coverage", "limit": 25, "offset": 0, "best_per_trait": false}],
+    ["genome_summary", [], {}],
+    ["discover", [], {"lens": "highlights", "min_evidence": "D", "population": null, "limit": null, "offset": 0}],
+    ["clinical_variants", [], {"min_stars": 1, "gene": null, "acmg_only": false, "include_sensitive": true, "show_withheld_condition_names": false, "limit": 10, "offset": 0}],
+    ["list_vocabulary", ["kind"], {"contains": null, "limit": 50, "offset": 0}],
+    ["pharmacogenomics", [], {"gene": null}],
+    ["lineage", [], {"population": null}]
+  ],
+  "resources": [
+    ["mesh_vocabulary_resource", "genome://mesh"],
+    ["prs_topics_resource", "genome://prs/topics"]
+  ],
+  "resourceTemplates": [
+    ["variant_resource", "genome://variants/{rsid}"],
+    ["findings_resource", "genome://findings/{rsid}"],
+    ["article_resource", "genome://literature/{pmid}"],
+    ["region_resource", "genome://region/{chrom}/{start}/{end}"],
+    ["region_resource_build", "genome://region/{build}/{chrom}/{start}/{end}"]
+  ],
+  "prompts": [
+    ["genome_overview", []],
+    ["surprise_me", []],
+    ["fun_traits", []],
+    ["good_news", []],
+    ["where_i_stand", []],
+    ["ancestry_story", []],
+    ["deep_ancestry", []],
+    ["clinical_check", []],
+    ["pharmacy_prep", []],
+    ["trait_to_evidence", []],
+    ["deep_dive", [{"name": "topic", "required": true}]],
+    ["variant_briefing", [{"name": "rsid", "required": true}]],
+    ["GoodBasePrompt", []]
+  ]
+}
