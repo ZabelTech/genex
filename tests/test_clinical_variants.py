@@ -40,7 +40,7 @@ from mcp_server.errors import GenoscopeError
 from mcp_server.schemas import ErrorOut
 from mcp_server.server import mcp   # registers every tool
 from mcp_server.summary_checks import LIVE_NOTE
-from mcp_server.variant_stats import STATS_VERSION
+from mcp_server.variant_stats import variant_stats
 
 PINNED = "2026-01-01T00:00:00Z"
 RELEASE = "2026-12-08"
@@ -129,20 +129,15 @@ def make_genome(path, rows, meta=None):
     c.close()
 
 
-def sex_stats(kind, row_count):
-    """A stored genome_summary_stats value whose sex check infers `kind`
-    (male | female | undetermined). row_count must equal the genome's count(*)."""
-    x = {"male": (0, 100), "female": (100, 100), "undetermined": (50, 100)}[kind]
-    y = 2000 if kind == "male" else 0
-    zero = {"snv": 0, "ti": 0, "homref": 0, "hap": 0, "norsid": 0, "dp_sum": 0, "dp_n": 0,
-            "gq_sum": 0, "gq_n": 0}
-    chroms = [dict(zero, chrom="chr1", n=200, het=100, homalt=100, par=None),
-              dict(zero, chrom="chrX", n=sum(x), het=x[0], homalt=x[1],
-                   par={"n": 0, "het": 0, "homalt": 0, "hap": 0}),
-              dict(zero, chrom="chrY", n=y, het=0, homalt=y,
-                   par={"n": 0, "het": 0, "homalt": 0, "hap": 0})]
-    return json.dumps({"stats_version": STATS_VERSION, "row_count": row_count,
-                       "chroms": chroms})
+def sex_signal_rows(kind):
+    """Supply autosomal and non-PAR calls away from the loci under test."""
+    x_hets = {"male": 0, "female": 100, "undetermined": 50}[kind]
+    y_calls = 2000 if kind == "male" else 0
+    calls = (("chr1", ["0/1"] * 100 + ["1/1"] * 100),
+             ("chrX", ["0/1"] * x_hets + ["1/1"] * 100),
+             ("chrY", ["1/1"] * y_calls))
+    return [(chrom, pos, None, "A", "G", gt) for chrom, genotypes in calls
+            for pos, gt in enumerate(genotypes, start=10_000_000)]
 
 
 def build_world(tmp, genome_rows, records, gencc_rows, meta=None,
@@ -154,10 +149,15 @@ def build_world(tmp, genome_rows, records, gencc_rows, meta=None,
     make_vcf(vcf, records)
     make_gencc(tsv, gencc_rows)
     meta = dict(meta or {})
-    meta.setdefault("total_variants", str(len(genome_rows)))
     if sex:
-        meta["genome_summary_stats"] = sex_stats(sex, len(genome_rows))
+        genome_rows = [*genome_rows, *sex_signal_rows(sex)]
+    meta.setdefault("total_variants", str(len(genome_rows)))
     make_genome(genome, genome_rows, meta=meta)
+    if sex:
+        with closing(sqlite3.connect(genome)) as c, c:
+            c.row_factory = sqlite3.Row
+            c.execute("INSERT INTO meta VALUES ('genome_summary_stats', ?)",
+                      (json.dumps(variant_stats(c)),))
     build_clinvar.build_catalog(vcf, tsv, cat, log=lambda *a: None, built_at=PINNED)
     return {"genome": genome, "clinvar": cat, "vcf": vcf, "gencc": tsv}
 
