@@ -995,16 +995,19 @@ class CorruptCatalogTests(unittest.TestCase):
             self.assertTrue(res["insights"], "the other sources still work")
 
     def test_a_corrupt_snpedia_db_is_a_structured_error_not_a_toolerror(self):
-        """snpedia.db is what the deck's PRELUDE reads to infer ancestry, so there is no
-        source to degrade away and the deck genuinely cannot be built. D27 is about the
-        shape of the failure: a message naming the problem, not a ToolError."""
+        """A missing catalog lets the deck use other sources. An unreadable prelude fails."""
+        with use(dict(self.paths, snpedia=os.path.join(self.tmp, "absent.db"))):
+            absent = tool_result("discover", {})
+        self.assertFalse(absent.get("error"), absent)
+        self.assertTrue(absent["insights"])
+
         self.corrupt("snpedia", b"not a database")
         with use(self.paths):
             res = tool_result("discover", {})
         self.assertTrue(res.get("error"), res)
+        self.assertEqual((res["error_type"], res["entity"]), ("error", "snpedia"))
         self.assertIn("unreadable", res["message"])
-        self.assertIn("DatabaseError", res["message"])
-        self.assertIn("discover(lens='fun')", res["suggestion"])
+        self.assertIn("rebuild or restore the SNPedia catalog", res["suggestion"])
 
     def test_a_single_lens_gives_a_structured_error_not_a_toolerror(self):
         """A single lens has nothing else to show, so it still fails — but with a message
