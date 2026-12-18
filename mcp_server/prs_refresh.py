@@ -26,7 +26,7 @@ import urllib.request
 from contextlib import closing, contextmanager
 from pathlib import Path
 
-from mcp_server import config
+from mcp_server import config, prs_lock
 
 SCRIPT_DIR = Path(__file__).resolve().parent.parent
 PRS_TIMEOUT = 6 * 60 * 60  # seconds per precompute, including waiting for the writer lock
@@ -140,6 +140,13 @@ def _record(log: Path, event: str) -> None:
         _logger.error("PRS refresh log unavailable. PRS refresh %s", event)
 
 
+def _recover_after_failure(genome: str, log: Path) -> None:
+    # A reaped writer may have spilled pages. Only SQLite can decide whether
+    # rollback is needed. A completed commit will stay fresh on the next trigger.
+    if not prs_lock.recover_prs_journal(genome):
+        _record(log, "journal recovery deferred")
+
+
 def _run_precompute(genome: str, prs: str) -> None:
     log = Path(genome).parent / "prs_refresh.log"
     try:
@@ -157,9 +164,10 @@ def _run_precompute(genome: str, prs: str) -> None:
         elif rc == 2:
             _record(log, "skipped (no catalog)")
         else:
+            _recover_after_failure(genome, log)
             _record(log, f"failed (exit {rc})")
     except subprocess.TimeoutExpired:
-        # A commit may have just won the race. Let the next trigger check.
+        _recover_after_failure(genome, log)
         _record(log, "timed out")
     except (OSError, RuntimeError, ValueError):
         _record(log, "failed (worker setup or execution)")

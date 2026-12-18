@@ -9,6 +9,7 @@ scripts end to end. Stdlib only (unittest).
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import gzip
 import json
 import math
@@ -23,7 +24,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
 from unittest import mock
 
@@ -32,7 +33,7 @@ import numpy as np
 import build_prs_distributions
 import build_prs_models
 import build_prs_precomputed
-from mcp_server import prs_refresh
+from mcp_server import config, prs_refresh
 from mcp_server.resources import prs_topics_resource
 from mcp_server.schemas import ErrorOut, PrsOut
 from mcp_server.tools import polygenic_scores
@@ -1268,59 +1269,177 @@ class PrsAutoRefreshTests(unittest.TestCase):
                 self.assertIs(prs_refresh._refreshing.pop(genome), replacement)
                 self._wait(genome)
 
-    def test_timeout_reaps_child_and_respects_commit_boundary(self):
-        # Substitute a real child that pauses on either side of COMMIT. Wait for
-        # its signal before run() begins its short timeout, even on a slow host.
-        self._watch_workers()
+    def _stale_cache(self, *, pending=False):
+        import webapp
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        uploads = root / "uploads"
+        self.enterContext(mock.patch.object(config, "SCRIPT_DIR", root))
+        self.enterContext(mock.patch.object(webapp, "UPLOADS", uploads))
+        self.enterContext(mock.patch.dict(os.environ, {"PRS_DB": str(root / "prs.db")}))
+        os.environ.pop("GENOME_DB", None)
+        latest = uploads / "latest" / "result.sqlite"
+        older = uploads / "older" / "result.sqlite"
+        for path, stamp in ((older, "1"), (latest, "pending" if pending else "2")):
+            path.parent.mkdir(parents=True)
+            _build_genome(path)
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("INSERT INTO meta VALUES ('published_ns', ?)", (stamp,))
+        genome, prs = str(latest), config.prs_db_path()
+        _build_prs(prs)
+        _precompute(genome, prs)
+        with closing(sqlite3.connect(genome)) as db, db:
+            sig = db.execute("SELECT catalog_sig FROM prs_precomputed").fetchone()[0]
+            db.execute("UPDATE prs_precomputed SET catalog_sig='old'")
+        return genome, sig
+
+    @staticmethod
+    def _signatures(genome):
+        # Even a SELECT on a default connection could repair the journal for us.
+        with closing(sqlite3.connect(Path(genome).as_uri() + "?mode=ro", uri=True)) as db:
+            return db.execute("SELECT catalog_sig FROM prs_precomputed").fetchall()
+
+    @staticmethod
+    def _writer(genome, sig, mode, children=None):
+        # Wait for the child to spill dirty pages before run() starts its timer.
+        # The same barrier lets us simulate a crash with no surviving supervisor.
         popen = subprocess.Popen
         script = """
-import sqlite3, sys, time
+import fcntl, os, signal, sqlite3, sys, time
+lock = open(sys.argv[1] + '.prs-precompute.lock', 'a')
+fcntl.flock(lock, fcntl.LOCK_EX)
 db = sqlite3.connect(sys.argv[1])
+db.execute('PRAGMA cache_size=2')
+db.execute('PRAGMA cache_spill=ON')
 db.execute('UPDATE prs_precomputed SET catalog_sig=?', (sys.argv[2],))
+db.execute("INSERT INTO meta VALUES('spill', zeroblob(262144))")
 if sys.argv[3] == 'commit':
     db.commit()
 print('ready', flush=True)
+if sys.argv[3] == 'crash':
+    os.kill(os.getpid(), signal.SIGKILL)
 time.sleep(60)
 """
-        for mode in ("pending", "commit"):
-            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
-                genome, prs = self._dbs(tmp)
-                _precompute(genome, prs)
-                with closing(sqlite3.connect(genome)) as db, db:
-                    sig = db.execute("SELECT catalog_sig FROM prs_precomputed").fetchone()[0]
-                    db.execute("UPDATE prs_precomputed SET catalog_sig='old'")
-                children = []
-
-                def ready(*args, **kwargs):
-                    proc = popen([sys.executable, "-c", script, genome, sig, mode],
-                                 stdout=subprocess.PIPE)
+        def ready(*args, **kwargs):
+            proc = popen([sys.executable, "-c", script, genome, sig, mode],
+                         stdout=subprocess.PIPE)
+            if (select.select([proc.stdout], [], [], 20)[0]
+                    and proc.stdout.readline() == b"ready\n"):
+                if children is not None:
                     children.append(proc)
-                    if (select.select([proc.stdout], [], [], 20)[0]
-                            and proc.stdout.readline() == b"ready\n"):
-                        return proc
-                    proc.kill()
-                    proc.wait()
-                    proc.stdout.close()
-                    raise AssertionError("child did not reach transaction barrier")
+                return proc
+            proc.kill()
+            proc.wait(timeout=10)
+            proc.stdout.close()
+            raise AssertionError("child did not reach transaction barrier")
 
-                with mock.patch.object(subprocess, "Popen", side_effect=ready), \
-                        mock.patch.object(prs_refresh, "PRS_TIMEOUT", 0.1):
-                    self.assertTrue(prs_refresh.refresh_prs_precompute(genome, prs))
+        return ready
+
+    def test_timeout_reaps_child_and_respects_commit_boundary(self):
+        import webapp
+        self._watch_workers()
+        for mode in ("pending", "commit", "crash", "busy"):
+            with self.subTest(mode=mode):
+                genome, sig = self._stale_cache()
+                children = []
+                start = self._writer(genome, sig, mode, children)
+                timeout = 10 if mode == "crash" else 0.1
+                with mock.patch.object(subprocess, "Popen", side_effect=start), \
+                        mock.patch.object(prs_refresh, "PRS_TIMEOUT", timeout), \
+                        mock.patch.object(fcntl, "flock", wraps=fcntl.flock) as lock:
+                    if mode == "busy":
+                        lock.side_effect = BlockingIOError("/private/subject?secret")
+                    self.assertTrue(prs_refresh.refresh_prs_precompute())
                     self._wait(genome)
                 self.assertEqual(len(children), 1)
                 self.assertEqual(children[0].returncode, -signal.SIGKILL)
                 with self.assertRaises(ChildProcessError):
                     os.waitpid(children[0].pid, os.WNOHANG)
-                self.assertIn("timed out", Path(tmp, "prs_refresh.log").read_text())
-                with closing(sqlite3.connect(genome)) as db:
-                    rows = db.execute("SELECT catalog_sig FROM prs_precomputed").fetchall()
-                self.assertEqual(rows, [(sig if mode == "commit" else "old",)] * 4)
+                log = Path(genome).with_name("prs_refresh.log").read_text()
+                self.assertIn("failed (exit -9)" if mode == "crash" else "timed out", log)
+                if mode == "busy":
+                    lock.assert_called_once_with(mock.ANY, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self.assertIn("journal recovery deferred", log)
+                    self.assertNotIn("secret", log)
+                    self.assertNotIn(genome, log)
+                    self.assertIsNone(config.genome_db_path())
+                    with self.assertRaises(webapp.HTTPException) as unavailable:
+                        webapp.current()
+                    self.assertEqual(unavailable.exception.status_code, 503)
+                    continue
+                self.assertEqual(config.genome_db_path(), genome)
+                self.assertEqual(webapp.current(), {"job_id": "latest"})
+                self.assertEqual(self._signatures(genome), [(sig if mode == "commit" else "old",)] * 4)
                 with mock.patch.object(subprocess, "run") as retry:
                     retry.return_value.returncode = 0
-                    self.assertEqual(prs_refresh.refresh_prs_precompute(genome, prs),
-                                     mode == "pending")
+                    self.assertEqual(prs_refresh.refresh_prs_precompute(), mode != "commit")
                     self._wait(genome)
-                    self.assertEqual(retry.call_count, int(mode == "pending"))
+                    self.assertEqual(retry.call_count, int(mode != "commit"))
+
+    def test_startup_recovers_before_selection_without_catalog(self):
+        import webapp
+
+        async def restart():
+            async with webapp.lifespan(webapp.app):
+                pass
+
+        genome, sig = self._stale_cache()
+        Path(config.prs_db_path()).unlink()
+        crash = self._writer(genome, sig, "crash")
+        with crash() as child:
+            self.assertEqual(child.wait(timeout=10), -signal.SIGKILL)
+        with self.assertRaises(sqlite3.OperationalError) as error:
+            self._signatures(genome)
+        self.assertEqual(error.exception.sqlite_errorname, "SQLITE_READONLY_ROLLBACK")
+        self.assertIsNone(config.genome_db_path())
+        with self.assertRaises(webapp.HTTPException) as unavailable:
+            webapp.current()
+        self.assertEqual(unavailable.exception.status_code, 503)
+
+        with mock.patch.object(webapp.genoscope_mcp.session_manager, "run", return_value=nullcontext()), \
+                mock.patch.object(subprocess, "run") as build:
+            # An explicit genome restricts recovery to that file.
+            with mock.patch.dict(os.environ, {"GENOME_DB": genome + ".absent"}):
+                run(restart())
+            self.assertIsNone(config.genome_db_path())
+            run(restart())
+            self.assertEqual(config.genome_db_path(), genome)
+            self.assertEqual(webapp.current(), {"job_id": "latest"})
+            self.assertEqual(self._signatures(genome), [("old",)] * 4)
+            with crash() as child:
+                self.assertEqual(child.wait(timeout=10), -signal.SIGKILL)
+            with mock.patch.dict(os.environ, {"GENOME_DB": genome}):
+                run(restart())
+                self.assertEqual(self._signatures(genome), [("old",)] * 4)
+            build.assert_not_called()
+
+    def test_upload_timeout_recovers_before_next_step(self):
+        import webapp
+        for busy in (False, True):
+            with self.subTest(busy=busy):
+                genome, sig = self._stale_cache(pending=True)
+                directory = Path(genome).parent
+                worker = webapp._Upload("latest", directory / "input.vcf", directory)
+                start = self._writer(genome, sig, "pending")
+                phase = webapp.Phase.PRS_PRECOMPUTE
+                with mock.patch.object(webapp, "_enter_phase"), \
+                        mock.patch.object(webapp, "_finish_phase") as finish, \
+                        mock.patch.object(subprocess, "Popen", side_effect=start), \
+                        mock.patch.object(prs_refresh, "PRS_TIMEOUT", 0.1), \
+                        mock.patch.object(fcntl, "flock", wraps=fcntl.flock) as lock:
+                    if busy:
+                        lock.side_effect = BlockingIOError("/private/subject?secret")
+                    self.assertEqual(worker.step(phase, "build_prs_precomputed.py",
+                                                 "--genome", "result.sqlite"), "failed")
+                finish.assert_called_once_with("latest", phase, "failed")
+                lock.assert_called_once_with(mock.ANY, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                log = worker.log_path.read_text()
+                self.assertIn("timed out", log)
+                self.assertNotIn("secret", log)
+                self.assertNotIn(str(webapp.SCRIPT_DIR), log)
+                self.assertEqual("journal recovery deferred" in log, busy)
+                if not busy:
+                    self.assertEqual(self._signatures(genome), [("old",)] * 4)
+                    self.assertEqual(webapp._publication(directory), "pending")
 
     def test_upload_and_refresh_share_prs_timeout(self):
         import webapp
