@@ -27,17 +27,21 @@ from pydantic import BaseModel, Field
 
 from . import config
 from . import finer_ancestry
+from .ancestry_inference import infer_population
 from .app import mcp
+from .availability import has_pop_freq, hint
+from .call_quality import low_confidence
 from .coverage import coverage_source
 from .errors import GenoscopeError
 from .finer_ancestry import FinerAccuracy, FinerProvenance
-from .schemas import Capped, ErrorOut
+from .genome_context import GenotypeContext, determine_genotype
+from .genotype_calls import PLACEHOLDER_ALTS
 from .genotypes import gt_alleles
+from .schemas import Capped, ErrorOut
 from .sqlite_checks import has_table
+from .summary_checks import NO_RSID_NOTE, Y_CALLS_MALE_MIN, sex_check
 from .tool_guard import tool_guard
-from .tools import (Y_CALLS_MALE_MIN, _determine_genotype, _FunCtx, _has_pop_freq, _hint,
-                    _infer_ancestry, _load_panel, _looks_like_wgs, _low_confidence,
-                    _NO_RSID_NOTE, _PLACEHOLDER_ALTS, _sex_check)
+from .trait_panel import load_panel
 from .variant_stats import HAP, HET, PAR_GRCH37, fold_stats, meta_values, stored_stats
 
 _log = logging.getLogger("genoscope.lineage")
@@ -586,7 +590,7 @@ def _lineage_alleles(row):
     if not al or len(al) > 2:
         return None
     al = [(a or "").upper() for a in al]
-    if any(not a or a == "*" or a in _PLACEHOLDER_ALTS for a in al):
+    if any(not a or a == "*" or a in PLACEHOLDER_ALTS for a in al):
         return None
     return al
 
@@ -648,7 +652,7 @@ def _mt_profile(rows, tree):
             if toks is None:
                 st.unconvertible += 1
                 continue
-            if _low_confidence(r["dp"], r["gq"], None):  # FILTER already judged above
+            if low_confidence(r["dp"], r["gq"], None):  # FILTER already judged above
                 st.low_confidence_rows_used += 1
             tokens.extend(toks)
         else:
@@ -984,11 +988,11 @@ def _y_check(gn) -> YCheck:
     meta = meta_values(gn)
     stats = stored_stats(gn, meta.get("genome_summary_stats"))
     if stats is not None:                      # precomputed: exact, and already paid for
-        _, sx, _ = fold_stats(stats, no_rsid_note=_NO_RSID_NOTE)
+        _, sx, _ = fold_stats(stats, no_rsid_note=NO_RSID_NOTE)
         sampled = False
     else:                                      # D28: never the full-table aggregate
         sx, sampled = _sex_inputs_bounded(gn)
-    chk = _sex_check(sx, None)
+    chk = sex_check(sx, None)
     return YCheck(y_detected=chk.y_calls >= Y_CALLS_MALE_MIN, y_calls=chk.y_calls,
                   y_calls_min=Y_CALLS_MALE_MIN, x_het_ratio=chk.x_het_ratio,
                   x_het_ratio_basis=None if chk.x_het_ratio is None       # D29
@@ -1020,10 +1024,10 @@ def _y_track(gn, mask):
     """D17: read the chrY coverage-track intervals overlapping the callable mask **once**,
     instead of one indexed probe per marker (23 s per call with a 20,000-interval track).
     -> {contig spelling: {"callable": merged, "any": merged}} in the spelling order
-    `_callable_status` tries, so `_y_track_status` answers exactly what it would."""
+    `coverage.callable_status` tries, so `_y_track_status` answers exactly what it would."""
     lo, hi = mask[0][0], max(e for _, e in mask)
     track = {}
-    for ch in _Y_CHROMS[::-1]:                     # ("Y", "chrY"), as _callable_status asks
+    for ch in _Y_CHROMS[::-1]:                     # ("Y", "chrY"), as callable_status asks
         rows = gn.execute("SELECT start, end, status FROM callable_regions WHERE chrom=? "
                           "AND end >= ? AND start <= ?", (ch, lo, hi)).fetchall()
         if rows:
@@ -1104,7 +1108,7 @@ def _marker_state(m, rows, gn, ctx, st, track=None, deleted=()):
     alts = {(r["alt"] or "").upper() for r in usable}       # 6
     if len(alts) != 1:
         return "no_call", False, None
-    st.low_confidence_rows += sum(1 for r in usable if _low_confidence(r["dp"], r["gq"], None))
+    st.low_confidence_rows += sum(1 for r in usable if low_confidence(r["dp"], r["gq"], None))
     a = alts.pop()
     return ("derived" if a == m["der"] else "ancestral"), False, None
 
@@ -1508,7 +1512,7 @@ def _section_archaic(gn, ctx) -> ArchaicSection:
         tags, decided, first_reason = [], [], None
         for s in e["snps"]:
             snp = {k: s[k] for k in ("rsid", "chrom", "pos", "ref", "alt", "strand")}
-            g = _determine_genotype(gn, {"id": f"{e['id']}:{s['rsid']}", "snp": snp}, fctx)
+            g = determine_genotype(gn, {"id": f"{e['id']}:{s['rsid']}", "snp": snp}, fctx)
             copies = None
             if g.cls is not None:
                 arch_alt = s["archaic_allele"] == "alt"
@@ -1575,7 +1579,7 @@ def _section_finer_ancestry(gn, ctx) -> FinerAncestrySection:
 @dataclass
 class _Ctx:
     population: str | None
-    fun_ctx: _FunCtx
+    fun_ctx: GenotypeContext
     has_track: bool = False
 
     def looks_wgs(self, gn) -> bool:
@@ -1629,12 +1633,12 @@ def _panel_notes(panel):
 
 def _next_calls(out):
     nxt = []
-    if out.population_source != "caller" and _has_pop_freq():
+    if out.population_source != "caller" and has_pop_freq():
         nxt.append("infer_ancestry()")
     yc = out.paternal.y_check
     if yc is not None and not yc.y_detected:
         nxt.append("genome_summary()")
-    if _hint("fun panel", lambda: bool(_load_panel().traits)):
+    if hint("fun panel", lambda: bool(load_panel().traits)):
         nxt.append("discover(lens='fun')")
     return nxt[:NEXT_MAX]
 
@@ -1684,7 +1688,7 @@ def _lineage(population):
         else:
             pop = source = None
             try:
-                inferred = _infer_ancestry().superpopulation
+                inferred = infer_population().superpopulation
                 if inferred:
                     pop, source = inferred, "inferred"
             except Exception as e:   # noqa: BLE001 - inference is optional here
@@ -1692,7 +1696,7 @@ def _lineage(population):
             if pop is None:
                 notes.append("population could not be inferred; archaic allele frequencies "
                              "and the informative-population check are not shown")
-        ctx = _Ctx(population=pop, fun_ctx=_FunCtx(),
+        ctx = _Ctx(population=pop, fun_ctx=GenotypeContext(),
                    has_track=has_table(gn, "callable_regions"))
         sections = {name: _isolated(name, fn, model, gn, ctx, notes)
                     for name, fn, model in _SECTIONS}

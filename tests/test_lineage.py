@@ -61,7 +61,7 @@ def _read(path, mode="r"):
 # ── fixtures ──────────────────────────────────────────────────────────────────────────
 def _write_genome(path, rows, *, total_variants=None, autosomes=False, callable=None):
     """rows: (chrom, pos, ref, alt, gt[, filter[, dp, gq]]). `total_variants` writes the meta
-    value `_looks_like_wgs` reads; `autosomes` adds one row on every autosome."""
+    value `looks_like_wgs` reads; `autosomes` adds one row on every autosome."""
     c = sqlite3.connect(path)
     c.executescript("""
         CREATE TABLE variants (id INTEGER PRIMARY KEY, chrom TEXT, pos INTEGER, rsid TEXT,
@@ -679,7 +679,8 @@ class MaternalTests(_Base):
         self.assertEqual((t.names[top], score), ("H2a2a1", 0.5))
         self.genome([("1", 100, "A", "G", "0/1")])
         with closing(config.connect_ro("genome")) as gn:
-            sec = L._section_maternal(gn, L._Ctx(population=None, fun_ctx=L._FunCtx()))
+            sec = L._section_maternal(
+                gn, L._Ctx(population=None, fun_ctx=genome_context.GenotypeContext()))
         self.assertFalse(sec.available)
         self.assertIsNone(sec.haplogroup)
         self.assertIn("no mitochondrial", sec.reason)
@@ -1292,8 +1293,9 @@ class PaternalTests(_Base):
         with closing(config.connect_ro("genome")) as gn:
             seen = []
             gn.set_trace_callback(seen.append)
-            sec = L._section_paternal(gn, L._Ctx(population=None, fun_ctx=L._FunCtx(),
-                                                 has_track=True))
+            sec = L._section_paternal(
+                gn, L._Ctx(population=None, fun_ctx=genome_context.GenotypeContext(),
+                           has_track=True))
             gn.set_trace_callback(None)
         hits = [s for s in seen if "callable_regions" in s and "sqlite_master" not in s
                 and "callable_regions_meta" not in s]
@@ -1672,7 +1674,8 @@ class PaternalTests(_Base):
             self.assertFalse(sampled)          # this fixture fits in the sample: exact
             for k, v in sx_full.items():          # every input the sex check reads
                 self.assertEqual(sx_cheap[k], v, k)
-            self.assertEqual(L._sex_check(sx_cheap, None), L._sex_check(sx_full, None))
+            self.assertEqual(summary_checks.sex_check(sx_cheap, None),
+                             summary_checks.sex_check(sx_full, None))
         # and the aggregate is not reachable from this module at all
         self.assertFalse(hasattr(L, "variant_stats"),
                          "lineage must not hold a reference to the full-table aggregate")
@@ -2081,7 +2084,7 @@ class ArchaicTests(_Base):
         """Why: D16 names observed *and* coverage-confirmed tags as deciding. Here the first
         tag is outside the track (undetermined) and the second is inside it, so the decision
         must come from the second with basis `coverage_confirmed` - never from an assumption
-        (with a track present, `_determine_genotype` never assumes at all)."""
+        (with a track present, `determine_genotype` never assumes at all)."""
         out = self.arch([_two_tag()], [], total_variants=2_000_000, autosomes=True,
                         callable=[("5", 3400, 3600, "callable")])
         it = self.item(out, "synthetic_twotag")
@@ -2159,11 +2162,13 @@ class ArchaicTests(_Base):
         """Why: the inference can be wrong, so the caller's value wins; a bad code fails loud."""
         L._ARCHAIC_PATH = self.write("panel.json", _panel([_item()]))
         self.genome([("3", 1000, "T", "C", "0/1")])
-        with mock.patch.object(L, "_infer_ancestry",
-                               return_value=mock.Mock(superpopulation="AFR")):
-            self.assertEqual(self.tool().population, "AFR")
-            self.assertEqual(self.tool().population_source, "inferred")
+        with mock.patch.object(L, "infer_population",
+                               return_value=mock.Mock(superpopulation="AFR")) as infer:
+            inferred = self.tool()
+            self.assertEqual(inferred.population, "AFR")
+            self.assertEqual(inferred.population_source, "inferred")
             self.assertEqual(self.tool("EAS").population, "EAS")
+        infer.assert_called_once_with()
         err = run(L.lineage(population="EURO"))
         self.assertIsInstance(err, ErrorOut)
         self.assertIn("AFR, AMR, EAS, EUR, SAS", err.message)
@@ -2290,8 +2295,8 @@ class ArchaicTests(_Base):
         self.assertIn("%", _read(SHIPPED_ARCHAIC))
         self.assertNotIn("curator_note", text)
         # every refusal text the module can produce, scanned directly
-        chk0 = L.YCheck(y_detected=False, y_calls=0, y_calls_min=L.Y_CALLS_MALE_MIN)
-        chk1 = L.YCheck(y_detected=False, y_calls=500, y_calls_min=L.Y_CALLS_MALE_MIN)
+        chk0 = L.YCheck(y_detected=False, y_calls=0, y_calls_min=summary_checks.Y_CALLS_MALE_MIN)
+        chk1 = L.YCheck(y_detected=False, y_calls=500, y_calls_min=summary_checks.Y_CALLS_MALE_MIN)
         st = L.YStats(markers_in_bundle=24_625, derived=160, ancestral=4, no_call=24_461)
         walk = {"walked_path": [0], "counts": [(160, 4, 0)]}
         refusals = [L._paternal_reason_no_y(chk0, True), L._paternal_reason_no_y(chk0, False),
@@ -2383,8 +2388,9 @@ class ToolTests(_Base):
     def test_population_inference_failure_is_noted(self):
         """Why: missing frequencies must be explained, never silent."""
         self.genome([("chrM", 73, "A", "G", "1/1")])
-        with mock.patch.object(L, "_infer_ancestry", side_effect=RuntimeError("x")):
+        with mock.patch.object(L, "infer_population", side_effect=RuntimeError("x")) as infer:
             out = self.tool()
+        infer.assert_called_once_with()
         self.assertIsNone(out.population)
         self.assertTrue(any("population could not be inferred" in n for n in out.notes))
 
@@ -2435,15 +2441,17 @@ class ToolTests(_Base):
             for s in out.next:
                 self.assertNotIsInstance(exec_hook(s), ErrorOut, s)
             self.assertNotIn("infer_ancestry()", self.tool("EUR").next)
-            with mock.patch.object(L, "_has_pop_freq", return_value=False):
+            with mock.patch.object(L, "has_pop_freq", return_value=False) as has_freq:
                 self.assertNotIn("infer_ancestry()", self.tool().next)
-            with mock.patch.object(L, "_load_panel", return_value=mock.Mock(traits=[])):
+            has_freq.assert_called_once_with()
+            with mock.patch.object(L, "load_panel", return_value=mock.Mock(traits=[])) as load:
                 self.assertNotIn("discover(lens='fun')", self.tool().next)
+            load.assert_called_once_with()
             # D23: every genome in this test had no Y, so the `genome_summary()` condition
             # (offered only to show the numbers behind a missing Y signal) was always true
             # and could not fail. A genome whose Y is detected must not get the entry.
             with mock.patch.object(L, "_y_check", return_value=L.YCheck(
-                    y_detected=True, y_calls=5000, y_calls_min=L.Y_CALLS_MALE_MIN)):
+                    y_detected=True, y_calls=5000, y_calls_min=summary_checks.Y_CALLS_MALE_MIN)):
                 withy = self.tool()
             self.assertTrue(withy.paternal.y_check.y_detected)
             self.assertNotIn("genome_summary()", withy.next)
@@ -2738,9 +2746,10 @@ class ToolTests(_Base):
         must be decided once per call and shared, not re-derived per section, however cheap
         each derivation has become."""
         self.genome(PaternalTests.MALE + _filler() + PaternalTests.SEX_ROWS)
-        with mock.patch.object(L, "_looks_like_wgs", wraps=L._looks_like_wgs) as probe:
+        with mock.patch.object(genome_context, "looks_like_wgs",
+                               wraps=genome_context.looks_like_wgs) as probe:
             out = self.tool()
-        self.assertLessEqual(probe.call_count, 1, "the WGS flag was derived more than once")
+        probe.assert_called_once()
         self.assertTrue(out.maternal.available or out.maternal.reason)
 
     def test_registered_with_a_short_honest_description(self):
