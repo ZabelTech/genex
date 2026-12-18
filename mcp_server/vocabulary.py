@@ -15,10 +15,10 @@ from pydantic import BaseModel, PrivateAttr
 from . import config
 from .app import mcp
 from .errors import GenoscopeError
+from .retrieval import pubmed
 from .schemas import Capped, ErrorOut
 from .sqlite_checks import has_table
 from .tool_guard import tool_guard
-from .tools import _pubmed
 
 KINDS = ("prs_topics", "mesh")
 _DEFAULT_LIMIT = 50
@@ -107,7 +107,7 @@ def _prs_topics(contains) -> tuple[list[VocabularyEntry], list[str]]:
 
 
 def _mesh(contains) -> tuple[list[VocabularyEntry], list[str]]:
-    with _pubmed() as pm:
+    with pubmed() as pm:
         if not has_table(pm, "mesh"):
             return [], [NOTE_NO_MESH]
         rows = pm.execute(

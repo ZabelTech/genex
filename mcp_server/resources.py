@@ -8,12 +8,13 @@ import json
 import time
 from contextlib import closing
 
-from . import config, tools, usage
-from .sqlite_checks import has_table
+from . import config, coordinates, usage
 from .app import mcp
 from .coverage import chrom_aliases
 from .errors import GenoscopeError, error_payload
-from .tools import _row, query_findings, query_variant, search_literature
+from .retrieval import pubmed
+from .sqlite_checks import has_table, row_dict
+from .tools import query_findings, query_variant, search_literature
 
 _REGION_LIMIT = 1000
 
@@ -88,10 +89,10 @@ def _region(chrom, start, end, build="GRCh37") -> dict:
         return error_payload(GenoscopeError("start and end must be integers"))
     lifted_from = None
     try:
-        b = tools._normalize_build(build)
+        b = coordinates.normalize_build(build)
         if b == "GRCh38":  # lift BOTH endpoints to GRCh37 before querying
-            c1, s = tools._lift_to_grch37(chrom, s)
-            c2, e = tools._lift_to_grch37(chrom, e)
+            c1, s = coordinates.lift_to_grch37(chrom, s)
+            c2, e = coordinates.lift_to_grch37(chrom, e)
             if str(c1) != str(c2):
                 raise GenoscopeError(
                     f"region endpoints lift to different chromosomes ({c1}, {c2})",
@@ -115,7 +116,7 @@ def _region(chrom, start, end, build="GRCh37") -> dict:
     return _cap_region(
         {"chrom": chrom, "start": s, "end": e, "query_build": b,
          "lifted_from": lifted_from, "count": len(rows),
-         "variants": [_row(r) for r in rows]},
+         "variants": [row_dict(r) for r in rows]},
         config.max_response_chars())
 
 
@@ -164,7 +165,7 @@ def _mesh_vocabulary() -> dict:
     frequent first. Capped to the response budget (most-frequent kept) — never a
     silent cut. {total_descriptors:0, descriptors:[]} when the corpus has no MeSH."""
     try:
-        with tools._pubmed() as pm:
+        with pubmed() as pm:
             if not has_table(pm, "mesh"):
                 return {"total_descriptors": 0, "descriptors": [],
                         "note": "this corpus carries no MeSH data"}

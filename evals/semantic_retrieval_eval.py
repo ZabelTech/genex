@@ -20,7 +20,7 @@ Method (MeSH descriptor = relevance oracle, no human labels):
 
 By default retrieval is measured at the candidate level over the whole `articles` corpus
 (the full-text-cache restriction + top-k paging of the tool are bypassed, so this is
-pure recall, not ranking or cache coverage). Reuses mcp_server.tools._fts_query so the
+pure recall, not ranking or cache coverage). Reuses mcp_server.retrieval.fts_query so the
 MeSH/text legs behave exactly as shipped.
 
     .venv/bin/python evals/semantic_retrieval_eval.py [data/pubmed.sqlite]
@@ -43,7 +43,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from mcp_server.tools import _fts_query  # noqa: E402
+from mcp_server.retrieval import fts_query  # noqa: E402
 
 # (lay/synonym query a user might type, formal MeSH descriptor for the same concept).
 # Chosen so the query vocabulary differs from the MeSH descriptor text — the exact
@@ -68,8 +68,8 @@ PAIRS = [
 
 
 def _match_pmids(c, fts_table, query):
-    """PMIDs whose `fts_table` matches `query` via _fts_query (None-safe)."""
-    m = _fts_query(query)
+    """PMIDs whose `fts_table` matches `query` via fts_query (None-safe)."""
+    m = fts_query(query)
     if not m:
         return set()
     try:
