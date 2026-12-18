@@ -13,6 +13,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
+from mcp_server import genotype_calls
 from tests import stamp_coverage
 
 
@@ -119,7 +120,7 @@ class LocusTests(unittest.TestCase):
                     out = asyncio.run(self.tools.query_findings(rsid="rs53576"))
                     self.assertEqual(out.findings, [])
                     self.assertIn("unambiguous", out.suggestion)
-                    self.assertEqual(self.tools._user_plus_genotypes({"rs53576"}), {})
+                    self.assertEqual(genotype_calls.user_plus_genotypes({"rs53576"}), {})
 
     def test_r04_split_identical_calls_and_unrelated_indel(self):
         """Do not throw out a reproducible SNP because a different indel shares its anchor."""

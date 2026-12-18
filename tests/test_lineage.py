@@ -31,7 +31,8 @@ except ImportError:
     from tests import test_discover as td
 
 import build_lineage_data as B
-from mcp_server import config, finer_ancestry, lineage as L, tools, variant_stats
+from mcp_server import genome_context, summary_checks, trait_panel
+from mcp_server import config, finer_ancestry, lineage as L, variant_stats
 from mcp_server.schemas import ErrorOut
 from mcp_server.server import mcp
 from mcp_server.tools import discover, genome_summary, infer_ancestry
@@ -103,14 +104,14 @@ class _Base(unittest.TestCase):
         self._paths = (L._MT_PATH, L._Y_PATH, L._ARCHAIC_PATH)
         L._reset_caches()
         finer_ancestry.clear_panel_cache()
-        tools._REF_MISMATCH_LOGGED.clear()
-        tools._PANEL_CACHE = None
+        genome_context.REF_MISMATCH_LOGGED.clear()
+        trait_panel._PANEL_CACHE = None
 
     def tearDown(self):
         L._MT_PATH, L._Y_PATH, L._ARCHAIC_PATH = self._paths
         L._reset_caches()
         finer_ancestry.clear_panel_cache()
-        tools._PANEL_CACHE = None
+        trait_panel._PANEL_CACHE = None
         for k, v in self._prev_env.items():
             if v is None:
                 os.environ.pop(k, None)
@@ -1303,9 +1304,9 @@ class PaternalTests(_Base):
 
     def test_bulk_track_lookup_answers_what_the_per_site_probe_would(self):
         """Why: D17 is a speed fix, not a behaviour change: the bulk read must give exactly
-        `_callable_status`'s answer on validated non-overlapping intervals, including
+        `callable_status`'s answer on validated non-overlapping intervals, including
         at boundaries and across chromosome spellings."""
-        from mcp_server.tools import _callable_status
+        from mcp_server.coverage import callable_status
         cov = [("chrY", 3_000_100, 3_000_200, "callable"),
                ("chrY", 3_000_300, 3_000_400, "no_coverage"),
                ("chrY", 3_000_201, 3_000_250, "no_coverage"),
@@ -1315,7 +1316,7 @@ class PaternalTests(_Base):
             track = L._y_track(gn, MASK)
             for pos in (3_000_099, 3_000_100, 3_000_200, 3_000_250, 3_000_350, 3_000_450,
                         3_000_550, 3_000_700):
-                probe = _callable_status(gn, [("Y", pos), ("chrY", pos)])
+                probe = callable_status(gn, [("Y", pos), ("chrY", pos)])
                 self.assertEqual(L._y_track_status(track, pos),
                                  probe[0] if probe else None, pos)
 
@@ -1666,7 +1667,7 @@ class PaternalTests(_Base):
         with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as gn:
             gn.row_factory = sqlite3.Row
             _, sx_full, _ = variant_stats.fold_stats(
-                variant_stats.variant_stats(gn), no_rsid_note=tools._NO_RSID_NOTE)
+                variant_stats.variant_stats(gn), no_rsid_note=summary_checks.NO_RSID_NOTE)
             sx_cheap, sampled = L._sex_inputs_bounded(gn)
             self.assertFalse(sampled)          # this fixture fits in the sample: exact
             for k, v in sx_full.items():          # every input the sex check reads

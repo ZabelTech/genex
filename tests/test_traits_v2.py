@@ -23,6 +23,7 @@ try:
 except ImportError:
     from tests import test_fun_traits as tf
 
+from mcp_server import genome_context, trait_panel
 from mcp_server import tools
 from mcp_server.schemas import DiscoverOut
 from mcp_server.tools import discover
@@ -109,7 +110,7 @@ class ModelCase(tf.FunCase):
                     pop_freq=None, prefix=False):
         self.world(SHIP if panel is None else panel, rows=rows, wgs=wgs, freq=freq,
                    pop_freq=bool(freq) if pop_freq is None else pop_freq)
-        p = mock.patch.object(tools, "_INDEL_EVIDENCE_MIN", 1)
+        p = mock.patch.object(genome_context, "INDEL_EVIDENCE_MIN", 1)
         p.start()
         self.addCleanup(p.stop)
         if indel:
@@ -320,7 +321,7 @@ class AboConditionTests(ModelCase):
     def test_2_indel_evidence_gate(self):
         """Why (J1.2): an SNV-only or non-WGS upload cannot show an insertion, so its
         missing ABO row says nothing; the default threshold is pinned."""
-        self.assertEqual(tools._INDEL_EVIDENCE_MIN, 10_000)
+        self.assertEqual(genome_context.INDEL_EVIDENCE_MIN, 10_000)
         self.setup_world(indel=False)
         for rows in ([], [row(ABO_B, "0/1")]):
             i = self.one("abo_blood_group", rows)
@@ -777,14 +778,14 @@ class ModelLoaderTests(unittest.TestCase):
         self.assertEqual((p.fatal, p.models, len(p.traits)), (None, [], 3))
         p = tf.load(mpanel([model_entry()]))                   # traits may be empty
         self.assertEqual((p.fatal, len(p.models)), (None, 1))
-        self.assertEqual(tools._Panel([1], [], None).models, [])    # positional construction
+        self.assertEqual(trait_panel.Panel([1], [], None).models, [])    # positional construction
 
     def test_error_logged_once_per_load(self):
         """Why: a malformed model must be visible in the server log, once per load."""
         with self.assertLogs("genoscope.panel", level="ERROR") as cm:
             with tf.with_panel(mpanel([model_entry(), model_entry(1, category="x")])):
-                tools._load_panel()
-                tools._load_panel()
+                trait_panel.load_panel()
+                trait_panel.load_panel()
         self.assertEqual(len(cm.records), 1)
         self.assertIn("synthetic_model_1: bad_category", cm.output[0])
 
@@ -969,9 +970,9 @@ class ModelLensTests(ModelCase):
 class ShippedPanelV2Tests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        tools._PANEL_CACHE = None
-        cls.panel = tools._load_panel()
-        tools._PANEL_CACHE = None
+        trait_panel._PANEL_CACHE = None
+        cls.panel = trait_panel.load_panel()
+        trait_panel._PANEL_CACHE = None
 
     def test_loads_clean_with_expected_content(self):
         """Why: a bad commit to the panel must fail CI, not degrade production."""
@@ -1111,10 +1112,10 @@ class IndelEvidenceTests(ModelCase):
         small indels. Placeholders, spanning deletions, symbolic or unsplit multi-allelic
         ALTs, MNVs and empty ALTs are not evidence; 9,999 clean rows are not enough and
         10,000 are."""
-        self.assertEqual(tools._INDEL_EVIDENCE_MIN, 10_000)
-        self.assertFalse(tools._FunCtx().indel_evidence(self.conn(9_999)))
-        self.assertTrue(tools._FunCtx().indel_evidence(self.conn(10_000)))
-        self.assertFalse(tools._FunCtx().indel_evidence(self.conn(9_999, junk=True)))
+        self.assertEqual(genome_context.INDEL_EVIDENCE_MIN, 10_000)
+        self.assertFalse(genome_context.GenotypeContext().indel_evidence(self.conn(9_999)))
+        self.assertTrue(genome_context.GenotypeContext().indel_evidence(self.conn(10_000)))
+        self.assertFalse(genome_context.GenotypeContext().indel_evidence(self.conn(9_999, junk=True)))
 
     def test_deletion_starting_900bp_upstream_overlaps_the_site(self):
         """Why (J1.4): a long deletion that starts far upstream still removes the base;
@@ -1130,20 +1131,20 @@ class RobustnessTests(unittest.TestCase):
         breaking the lens for everyone; both validators bound it."""
         for pos in (10 ** 30, 2 ** 31):
             m = model_entry(); m["sites"][0]["pos"] = pos
-            self.assertEqual(tools._validate_model(m, 0), (None, "bad_site.pos"))
+            self.assertEqual(trait_panel._validate_model(m, 0), (None, "bad_site.pos"))
             t = tf._entry(); t["snp"]["pos"] = pos
-            self.assertEqual(tools._validate_trait(t, 0), (None, "bad_snp.pos"))
+            self.assertEqual(trait_panel._validate_trait(t, 0), (None, "bad_snp.pos"))
         m = model_entry(); m["sites"][0]["pos"] = 2 ** 31 - 1
-        self.assertIsNone(tools._validate_model(m, 0)[1])
+        self.assertIsNone(trait_panel._validate_model(m, 0)[1])
 
     def test_unreadable_reason_never_raises(self):
         """Why (D15): a bare next() raised StopIteration inside the worker thread, which
         never resolves the awaiting Future: the tool call hung forever. It must give a
         fixed token instead."""
-        model = tools._validate_model(model_entry(), 0)[0]
+        model = trait_panel._validate_model(model_entry(), 0)[0]
         conn = tf._genome([("11", 50000, "G", "A", "0/0"), ("11", 50050, "T", "C", "0/0")])
         with mock.patch.object(tools, "_resolve_unread", return_value=None):
-            ev = tools._determine_model(conn, model, tools._FunCtx(), None)
+            ev = tools._determine_model(conn, model, genome_context.GenotypeContext(), None)
         self.assertEqual((ev.outcome_key, ev.reason), (None, "no_call"))
 
 

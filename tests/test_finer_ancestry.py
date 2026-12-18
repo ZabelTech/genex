@@ -24,6 +24,7 @@ import unittest
 from contextlib import closing
 from unittest.mock import patch
 
+from mcp_server import genome_context
 from mcp_server import finer_ancestry as FA
 from tests import stamp_coverage
 
@@ -1243,7 +1244,7 @@ class DocGeneratorTests(_TmpBase):
 
 
 # ── the reader and the outcome layer (spec 6.2, 6.3, 7) ───────────────────────────────
-WGS_VARIANTS = 2_500_000          # above tools._WGS_MIN_VARIANTS
+WGS_VARIANTS = 2_500_000          # above genome_context.WGS_MIN_VARIANTS
 
 
 def write_genome(path, *, dosages=None, markers=None, callable_rows=None,
@@ -1316,14 +1317,13 @@ class _SectionBase(_TmpBase):
 
     def section(self, dosages=None, *, name="g.db", has_track=None, looks_wgs=None,
                 **kw):
-        from mcp_server import tools
         from mcp_server.sqlite_checks import has_table
         path = write_genome(os.path.join(self.tmp, name), dosages=dosages, **kw)
         con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
         try:
             track = (has_table(con, "callable_regions") if has_track is None
                      else has_track)
-            wgs = (tools._looks_like_wgs(con) if looks_wgs is None else looks_wgs)
+            wgs = (genome_context.looks_like_wgs(con) if looks_wgs is None else looks_wgs)
             return FA.compute(con, looks_wgs=wgs, has_track=track)
         finally:
             con.close()

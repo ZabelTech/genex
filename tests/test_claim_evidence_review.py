@@ -20,6 +20,7 @@ import unittest
 from unittest import mock
 
 import build_gwas
+from mcp_server import ancestry_inference, coordinates, genome_context, trait_panel
 from mcp_server import pgx, tools
 from mcp_server.errors import GenoscopeError
 from mcp_server.schemas import DiscoverOut
@@ -29,12 +30,14 @@ from mcp_server.tools import discover, genome_summary, query_findings
 try:
     from test_claim_evidence import (adh1b_fixture, pdrug, pgene, pgx_genes,
                                      tool_result)
+    import test_discover as td
     from test_discover import _PRS_FULL, _PRS_MINI, build_world, use
     from test_gwas_build import OBO, _Case as _GwasCase, row as grow
     from test_pharmacogenomics import PgxCase, bsite, row
 except ImportError:  # pragma: no cover: `python -m unittest tests.<module>`
     from tests.test_claim_evidence import (adh1b_fixture, pdrug, pgene, pgx_genes,
                                            tool_result)
+    from tests import test_discover as td
     from tests.test_discover import _PRS_FULL, _PRS_MINI, build_world, use
     from tests.test_gwas_build import OBO, _Case as _GwasCase, row as grow
     from tests.test_pharmacogenomics import PgxCase, bsite, row
@@ -62,7 +65,7 @@ def wgs_world(path, *, pgx_rows=(("CYP2C19", "rs4244285", "1/1"),
         c.executescript("CREATE TABLE IF NOT EXISTS meta (key TEXT, value TEXT);")
         c.execute("DELETE FROM meta WHERE key='total_variants'")
         c.execute("INSERT INTO meta VALUES ('total_variants', ?)",
-                  (str(tools._WGS_MIN_VARIANTS),))
+                  (str(genome_context.WGS_MIN_VARIANTS),))
         for i in range(1, 23):           # `_looks_like_wgs` wants a row per autosome
             c.execute("INSERT INTO variants(chrom,pos,ref,alt,qual,filter,gt,dp,gq) "
                       "VALUES (?,5,'A','G',60,'PASS','0/1',40,99)", (f"chr{i}",))
@@ -437,7 +440,6 @@ class GenosetParameterTests(unittest.TestCase):
         cls.tmp = tempfile.mkdtemp()
         # gs9 is in the catalog and cannot fire (no genome row carries rs999); gs8 is in
         # the catalog with no criteria at all.
-        import test_discover as td
         gsets = list(td._GENOSETS) + [
             ("gs9", 1.0, "Good", "gs nine never fires", "rs999(A;A)", []),
             ("gs8", 1.0, "Good", "gs eight has no rule", "", [])]
@@ -459,7 +461,7 @@ class GenosetParameterTests(unittest.TestCase):
         """The trap D47 points at, asserted on both normalisers side by side. Bare digits
         are refused too: a pasted rsID's digits would otherwise resolve to a real but
         unrelated genoset, which is the same silent wrongness pointing the other way."""
-        self.assertEqual(tools._norm_rsid("gs1"), "rs1")           # permissive: a SEARCH
+        self.assertEqual(coordinates.norm_rsid("gs1"), "rs1")           # permissive: a SEARCH
         for good, want in (("gs1", "gs1"), ("GS1", "gs1"), ("Gs123", "gs123"),
                            ("  gs7 ", "gs7"), ("gs007", "gs7")):
             self.assertEqual(tools._norm_genoset(good), want, good)
@@ -568,7 +570,6 @@ class GenosetParameterTests(unittest.TestCase):
         cannot be honoured because its table was never built is a loud error, not an
         empty page that reads as "this genome does not have it"."""
         d = os.path.join(self.tmp, "nogs")
-        import test_discover as td
         with mock.patch.object(td, "_GENOSETS", []):
             paths = build_world(d)
         c = sqlite3.connect(paths["snpedia"])
@@ -648,7 +649,7 @@ class SeriousExceptionTests(unittest.TestCase):
         `curator_note` DO contain keywords -- "oesophageal cancer", "melanoma" -- and are
         deliberately not scanned: `_sensitivity` reads title and summary only, and panel
         items are `light` by rule 3 regardless.)"""
-        panel = tools._load_panel()
+        panel = trait_panel.load_panel()
         for entry in [*panel.traits, *panel.models]:
             texts = [entry["title"], entry.get("self_check") or ""]
             for out in (entry.get("outcomes") or {}).values():
@@ -1428,7 +1429,7 @@ class RealSourceDeckTests(unittest.TestCase):
         # therefore exercised; which one applies is asserted against the gate rule itself
         # rather than assumed.
         with use(self.paths):
-            anc = tools._infer_ancestry()
+            anc = ancestry_inference.infer_population()
         self.assertTrue(tools._ancestry_decisive(anc))
         self.assertEqual(gate, "EUR")
         self.assertEqual(gate, display)
@@ -1444,9 +1445,9 @@ class RealSourceDeckTests(unittest.TestCase):
             seen.append((pop, gate_pop))
             return real(pop, gate_pop, *a, **kw)
         with use(self.paths):
-            anc = tools._infer_ancestry()
+            anc = ancestry_inference.infer_population()
         weak = anc.model_copy(update={"confidence": 0.5})
-        with mock.patch.object(tools, "_infer_ancestry", return_value=weak), \
+        with mock.patch.object(ancestry_inference, "infer_population", return_value=weak), \
                 mock.patch.object(tools, "_discover_fun", spy):
             out = self.deck(limit=25)
         self.assertEqual(out.population, "EUR")
@@ -1528,17 +1529,17 @@ class RealSourceDeckTests(unittest.TestCase):
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         paths = build_world(os.path.join(d, "x"), snpedia=False)
-        panel, cache = tools._PANEL_PATH, tools._PANEL_CACHE
-        self.addCleanup(lambda: setattr(tools, "_PANEL_CACHE", cache))
-        tools._PANEL_PATH = os.path.join(d, "no-panel.json")
-        tools._PANEL_CACHE = None
+        panel, cache = trait_panel.PANEL_PATH, trait_panel._PANEL_CACHE
+        self.addCleanup(lambda: setattr(trait_panel, "_PANEL_CACHE", cache))
+        trait_panel.PANEL_PATH = os.path.join(d, "no-panel.json")
+        trait_panel._PANEL_CACHE = None
         try:
             with use(paths), mock.patch.object(tools, "_pgx_bundle_loads",
                                                return_value=False):
                 self.assertNotIn("discover()", run(genome_summary()).next)
         finally:
-            tools._PANEL_PATH = panel
-            tools._PANEL_CACHE = None
+            trait_panel.PANEL_PATH = panel
+            trait_panel._PANEL_CACHE = None
 
     def test_the_hook_is_offered_per_SOURCE_not_only_all_or_nothing(self):
         """D40. The two hook tests were all-sources-present and all-sources-absent, so
@@ -1549,15 +1550,15 @@ class RealSourceDeckTests(unittest.TestCase):
         test is what let these clauses go unchecked in the first place."""
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
-        panel_path, cache = tools._PANEL_PATH, tools._PANEL_CACHE
-        self.addCleanup(lambda: (setattr(tools, "_PANEL_PATH", panel_path),
-                                 setattr(tools, "_PANEL_CACHE", None)))
+        panel_path, cache = trait_panel.PANEL_PATH, trait_panel._PANEL_CACHE
+        self.addCleanup(lambda: (setattr(trait_panel, "PANEL_PATH", panel_path),
+                                 setattr(trait_panel, "_PANEL_CACHE", None)))
 
         def hook(name, *, panel=True, pgx_ok=True, **kw):
             paths = build_world(os.path.join(d, name), **kw)
-            tools._PANEL_PATH = (panel_path if panel
+            trait_panel.PANEL_PATH = (panel_path if panel
                                  else os.path.join(d, "no-panel.json"))
-            tools._PANEL_CACHE = None
+            trait_panel._PANEL_CACHE = None
             with use(paths), mock.patch.object(tools, "_pgx_bundle_loads",
                                                return_value=pgx_ok):
                 return run(genome_summary()).next
@@ -1589,7 +1590,7 @@ class RealSourceDeckTests(unittest.TestCase):
         # all four clauses fire in this world — asserted, so the cap is not vacuous
         self.assertIsNotNone(summary.annotation.snpedia)
         self.assertGreater(summary.annotation.polygenic_scores_evaluated, 0)
-        self.assertTrue(tools._load_panel().traits)
+        self.assertTrue(trait_panel.load_panel().traits)
         self.assertEqual(got, ["discover()", "discover(lens='fun')",
                                "discover(lens='good_news')"])
         self.assertEqual(len(got), 3)

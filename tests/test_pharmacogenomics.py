@@ -27,7 +27,8 @@ from decimal import Decimal
 from unittest import mock
 
 import build_pgx_data as bpd
-from mcp_server import pgx, tools
+from mcp_server import genome_context
+from mcp_server import pgx
 from mcp_server.pgx import pharmacogenomics
 from mcp_server.schemas import Capped
 from mcp_server.server import mcp
@@ -100,7 +101,7 @@ class PgxCase(unittest.TestCase):
                       "VALUES (?,?,?,?,?,?,?,?)", (ch, pos, ref, alt, filt, gt, dp, gq))
         if wgs:
             c.execute("INSERT INTO meta VALUES ('total_variants', ?)",
-                      (str(tools._WGS_MIN_VARIANTS),))
+                      (str(genome_context.WGS_MIN_VARIANTS),))
             for i in range(1, 23):
                 ins(f"chr{i}", 5, "A", "G", "0/1")
         else:

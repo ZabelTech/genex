@@ -35,6 +35,7 @@ except ImportError:  # pragma: no cover
 
 import build_allele_freq
 import build_genome_summary
+from mcp_server import ancestry_inference, summary_checks
 from mcp_server import config, frequencies, tools, variant_stats
 from mcp_server.errors import GenoscopeError
 from mcp_server.schemas import GenomeSummaryOut, VariantsOut
@@ -786,7 +787,7 @@ class ToolBase(Base):
         self.addCleanup(p.stop)
 
     def anc(self, sp="EUR", conf=0.9):
-        return mock.patch.object(tools, "_infer_ancestry", return_value=SimpleNamespace(
+        return mock.patch.object(ancestry_inference, "infer_population", return_value=SimpleNamespace(
             superpopulation=sp, confidence=conf, markers_used=20))
 
     def summary(self, sp="EUR"):
@@ -908,7 +909,7 @@ class GenomeSummaryTests(ToolBase):
         out, _ = self.summary(None)
         self.assertIsNone(out.frequency.population)
         self.assertIn("population view unavailable: ancestry could not be inferred", out.notes)
-        with mock.patch.object(tools, "_infer_ancestry", side_effect=GenoscopeError("x")):
+        with mock.patch.object(ancestry_inference, "infer_population", side_effect=GenoscopeError("x")):
             out = run(tools.genome_summary())
         self.assertIsNone(out.frequency.population)
         self.assertIn("population view unavailable: ancestry inference is not available "
@@ -968,7 +969,7 @@ class GenomeSummaryTests(ToolBase):
         with redirect_stdout(io.StringIO()):
             self.assertEqual(build_genome_summary.main(["--genome", self.genome]), 0)
         out, _ = self.summary("EUR")
-        self.assertNotIn(tools._LIVE_NOTE, out.notes)
+        self.assertNotIn(summary_checks.LIVE_NOTE, out.notes)
         overall = out.frequency.overall.snv
         eur = out.frequency.population.bands.snv
         self.assertEqual((overall.common, eur.common, eur.very_rare), (1, 0, 0))
@@ -984,7 +985,7 @@ class GenomeSummaryTests(ToolBase):
         with closing(sqlite3.connect(self.genome)) as c, c:
             c.execute("UPDATE meta SET value=? WHERE key='genome_summary_stats'", (json.dumps(old),))
         recomputed, _ = self.summary("EUR")
-        self.assertIn(tools._LIVE_NOTE, recomputed.notes)
+        self.assertIn(summary_checks.LIVE_NOTE, recomputed.notes)
         self.assertEqual(recomputed.frequency.population.bands.snv, eur)
 
     def test_staleness_and_stored_path(self):
@@ -992,7 +993,7 @@ class GenomeSummaryTests(ToolBase):
         be recomputed live, and a rebuild of the frequencies alone invalidates them
         until build_genome_summary runs again."""
         self.assertEqual(variant_stats.STATS_VERSION, 3)
-        live = tools._LIVE_NOTE
+        live = summary_checks.LIVE_NOTE
         with redirect_stdout(io.StringIO()):
             build_genome_summary.main(["--genome", self.genome])   # stored, no frequencies
         out, _ = self.summary()

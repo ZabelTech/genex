@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from mcp_server import coordinates
 from mcp_server.errors import NotFound
 from mcp_server import tools
 from mcp_server.genotypes import gt_alleles
@@ -21,15 +22,16 @@ class IndexTests(unittest.TestCase):
 
     def test_liftover_requires_a_unique_target_and_resolves_mt(self):
         with tempfile.NamedTemporaryFile() as chain, patch.object(
-                tools.config, "liftover_chain_path", return_value=chain.name), patch(
-                "pyliftover.LiftOver") as load, patch.dict(tools._LIFTOVER, {}):
+                coordinates.config, "liftover_chain_path", return_value=chain.name), patch(
+                "pyliftover.LiftOver") as load, patch.dict(coordinates._LIFTOVER, {}):
             lift = load.return_value.convert_coordinate
             lift.return_value = [("chr1", 11, "+", 8), ("chr1", 90, "+", 7)]
             with self.assertRaises(NotFound):
-                tools._lift_to_grch37("1", 6)
+                coordinates.lift_to_grch37("1", 6)
             lift.return_value = [("chrM", 11, "+", 9)]
-            self.assertEqual(tools._lift_to_grch37("MT", 6), ("M", 12))
+            self.assertEqual(coordinates.lift_to_grch37("MT", 6), ("M", 12))
             lift.assert_called_with("chrM", 5)
+            load.assert_called_once_with(chain.name)
 
     def test_genoset_id_rejects_nonascii_and_oversized_input(self):
         for value in ("gs１２", "gs" + "1" * 5000):

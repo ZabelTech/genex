@@ -16,6 +16,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from unittest import mock
 from contextlib import contextmanager
 
 from mcp_server.resources import _cap_region, mesh_vocabulary_resource
@@ -510,13 +511,10 @@ class ToolTests(unittest.TestCase):
         # A GRCh38 coordinate is lifted to GRCh37 before the lookup. Stub the lift
         # (no pyliftover/chain needed) to map a GRCh38 position to rs1801133's GRCh37
         # site; the variant is then found, with provenance recorded.
-        from mcp_server import tools
-        orig = tools._lift_to_grch37
-        tools._lift_to_grch37 = lambda chrom, pos: ("1", 11796321)
-        try:
+        from mcp_server import coordinates
+        with mock.patch.object(coordinates, "lift_to_grch37", return_value=("1", 11796321)) as lift:
             v = run(query_variant(chrom="1", pos=99999999, build="GRCh38"))
-        finally:
-            tools._lift_to_grch37 = orig
+        lift.assert_called_once_with("1", 99999999)
         self.assertIsInstance(v, VariantsOut)
         self.assertEqual(v.variants[0].rsid, "rs1801133")          # GRCh37 site
         self.assertEqual((v.query_build, v.lifted_from),
@@ -895,13 +893,10 @@ class ToolTests(unittest.TestCase):
         # the lookup. Stub the lift so no pyliftover/chain is needed.
         from mcp_server import tools
         from mcp_server.resources import _region
-        orig = tools._lift_to_grch37
-        tools._lift_to_grch37 = lambda chrom, pos: (
-            "6", 31000000 if pos < 50_000_000 else 33000000)
-        try:
+        with mock.patch.object(tools, "_lift_to_grch37",
+                               side_effect=[("6", 31000000), ("6", 33000000)]) as lift:
             out = _region("6", 40000000, 60000000, build="GRCh38")
-        finally:
-            tools._lift_to_grch37 = orig
+        self.assertEqual(lift.call_args_list, [mock.call("6", 40000000), mock.call("6", 60000000)])
         self.assertEqual(out["query_build"], "GRCh38")
         self.assertEqual(out["lifted_from"], "GRCh38 6:40000000-60000000")
         self.assertEqual({v["rsid"] for v in out["variants"]}, {"rs6001", "rs6002"})
@@ -1364,30 +1359,30 @@ class AncestryTests(unittest.TestCase):
         self.assertNotIn("YRI", pops)            # all-zero -> no data -> dropped
 
     def test_score_ancestry_picks_top(self):
-        from mcp_server.tools import _score_ancestry
+        from mcp_server.ancestry_inference import score_ancestry
         freq, user = {}, {}
         for i in range(25):                       # >= the marker floor, EUR-favouring
             rs = f"rs{1000 + i}"
             freq[rs] = {"A;G": {"EUR": 0.6, "AFR": 0.02, "AMR": 0.05,
                                 "EAS": 0.03, "SAS": 0.04}}
             user[rs] = "A;G"
-        a = _score_ancestry(user, freq)
+        a = score_ancestry(user, freq)
         self.assertEqual(a.superpopulation, "EUR")
         self.assertGreater(a.confidence, 0.9)
         self.assertEqual(a.markers_used, 25)
 
     def test_score_ancestry_uncertain_below_floor(self):
-        from mcp_server.tools import _score_ancestry
+        from mcp_server.ancestry_inference import score_ancestry
         freq = {"rs1": {"A;G": {p: 0.2 for p in
                                 ("AFR", "AMR", "EAS", "EUR", "SAS")}}}
-        a = _score_ancestry({"rs1": "A;G"}, freq)
+        a = score_ancestry({"rs1": "A;G"}, freq)
         self.assertIsNone(a.superpopulation)      # 1 marker < floor
         self.assertEqual(a.markers_used, 1)
 
     def test_score_ancestry_skips_partial_coverage(self):
-        from mcp_server.tools import _score_ancestry
+        from mcp_server.ancestry_inference import score_ancestry
         # a marker without data for all five superpops can't be compared -> skipped
-        a = _score_ancestry({"rs1": "A;G"}, {"rs1": {"A;G": {"EUR": 0.5}}})
+        a = score_ancestry({"rs1": "A;G"}, {"rs1": {"A;G": {"EUR": 0.5}}})
         self.assertEqual(a.markers_used, 0)
 
 

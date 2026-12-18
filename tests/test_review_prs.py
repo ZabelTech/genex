@@ -26,6 +26,7 @@ import build_callable_regions as coverage
 import build_prs_distributions as panel
 import build_prs_models as catalog
 import build_prs_precomputed as precompute
+from mcp_server import trait_rules
 from mcp_server import prs_store, scoring, tools
 from mcp_server.genotypes import gt_alleles
 from mcp_server.prs_store import precompute_fresh
@@ -259,7 +260,7 @@ class PrsRegressionTests(unittest.TestCase):
         self.assertEqual(self.refresh(), 0)
         f = self.factor()
         self.assertIn("estimated_coverage", f.caveats)
-        self.assertEqual(tools._grade_prs(["estimated_coverage"], None), "C")
+        self.assertEqual(trait_rules.grade_prs(["estimated_coverage"], None), "C")
         self.assertIn("estimated", tools._prs_basis(f.coverage, f.caveats, None))
 
     def assert_stale_score_withheld(self):

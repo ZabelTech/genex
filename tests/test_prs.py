@@ -1544,24 +1544,24 @@ class PrsCaveatRegistrationTests(unittest.TestCase):
     test failure instead of a silent D."""
 
     def test_every_emitted_caveat_is_registered(self):
-        from mcp_server.tools import _PRS_CAVEAT_CAP
+        from mcp_server.trait_rules import PRS_CAVEAT_CAP
         tokens, appends, literal_appends = _emitted_prs_caveats()
         self.assertTrue(tokens, "the scan found no caveats.append() at all — it has "
                                 "stopped reading the function it is meant to audit")
         self.assertEqual(literal_appends, appends,
                          "a caveat is appended as a computed value, so this scan cannot "
                          "see its token; register it by hand and relax this check")
-        self.assertEqual(tokens, set(_PRS_CAVEAT_CAP),
-                         "_PRS_CAVEAT_CAP must hold exactly the tokens "
+        self.assertEqual(tokens, set(PRS_CAVEAT_CAP),
+                         "PRS_CAVEAT_CAP must hold exactly the tokens "
                          "_polygenic_scores emits: decide a grade cap for a new one, or "
                          "drop the stale entry")
 
     def test_caps_are_from_the_grade_vocabulary(self):
         """A cap is "C", "D" or None (no cap, B reachable). "A" is unreachable for a PGS
         score and "B" would be written as None, so either would be a typo."""
-        from mcp_server.tools import _PRS_CAVEAT_CAP
-        self.assertTrue(set(_PRS_CAVEAT_CAP.values()) <= {"C", "D", None},
-                        _PRS_CAVEAT_CAP)
+        from mcp_server.trait_rules import PRS_CAVEAT_CAP
+        self.assertTrue(set(PRS_CAVEAT_CAP.values()) <= {"C", "D", None},
+                        PRS_CAVEAT_CAP)
 
     def test_grade_table_for_the_registered_tokens(self):
         """Why each cap: the two artifact flags say this genome's READING of the score is
@@ -1569,7 +1569,7 @@ class PrsCaveatRegistrationTests(unittest.TestCase):
         it (and so they are reachable at min_evidence='C' instead of only 'D'). The two
         percentile-absent tokens stay D: the grade is also the collapse key, and at B a
         score with no percentile would outrank an interpretable one."""
-        from mcp_server.tools import _grade_prs as g
+        from mcp_server.trait_rules import grade_prs as g
         self.assertEqual(g(["homref_sensitive"], None), "C")
         self.assertEqual(g(["platform_sensitive"], None), "C")
         self.assertEqual(g(["platform_sensitive", "palindromic"], None), "C")

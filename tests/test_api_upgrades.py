@@ -580,9 +580,9 @@ def discover_set(factors):
 
 class CollapseHelperTests(unittest.TestCase):
     def collapse(self, factors):
-        from mcp_server.tools import _collapse_best_per_trait, _prs_grade
+        from mcp_server.trait_rules import collapse_best_per_trait, prs_grade
         return {(f.trait_efo or f.trait_reported): (f.score_id, k)
-                for f, k in _collapse_best_per_trait(factors, _prs_grade)}
+                for f, k in collapse_best_per_trait(factors, prs_grade)}
 
     def test_tie_on_grade_and_coverage_resolved_by_lowest_score_id(self):
         """The tie-break must be deterministic and identical for both tools, or the same
@@ -633,9 +633,9 @@ class CollapseHelperTests(unittest.TestCase):
 
     def test_first_seen_trait_order_preserved(self):
         """Stable trait order keeps offset paging over collapsed results consistent."""
-        from mcp_server.tools import _collapse_best_per_trait, _prs_grade
+        from mcp_server.trait_rules import collapse_best_per_trait, prs_grade
         fs = [rf("PGS1", efo="EFO_B"), rf("PGS2", efo="EFO_A"), rf("PGS3", efo="EFO_B")]
-        kept = _collapse_best_per_trait(fs, _prs_grade)
+        kept = collapse_best_per_trait(fs, prs_grade)
         self.assertEqual([f.score_id for f, _ in kept], ["PGS1", "PGS2"])
 
 
@@ -729,13 +729,14 @@ class ValidationTests(_PerfWorld):
     def test_zero_evaluations(self):
         """No published evaluation is a fact about the score: C at most, whatever the
         person's population (D10), with the reason named."""
-        from mcp_server.tools import _grade_prs, _prs_basis
+        from mcp_server.tools import _prs_basis
+        from mcp_server.trait_rules import grade_prs
         for pop in ("EUR", None):
             f = self.by_id(self.scores(population=pop))["PGS003"]
             self.assertEqual(f.validation.evaluations, 0)
             self.assertIsNone(f.validation.headline)
             self.assertIn("no_published_evaluation", f.caveats)
-            self.assertEqual(_grade_prs(f.caveats, f.ancestry_flag), "C")
+            self.assertEqual(grade_prs(f.caveats, f.ancestry_flag), "C")
             self.assertEqual(f.validation.note, "no published evaluation in the PGS Catalog")
             self.assertEqual(_prs_basis(f.coverage, f.caveats, f.ancestry_flag,
                                         f.validation, pop),
@@ -745,8 +746,8 @@ class ValidationTests(_PerfWorld):
     def test_ancestry_mismatch_downgrades_to_c(self):
         """B needs an evaluation in the person's superpopulation: a score evaluated only in
         AFR must not be B for an EUR person. Unknown population: no downgrade."""
-        from mcp_server.tools import _grade_prs
-        g = lambda f: _grade_prs(f.caveats, f.ancestry_flag)
+        from mcp_server.trait_rules import grade_prs
+        g = lambda f: grade_prs(f.caveats, f.ancestry_flag)
         eur = self.by_id(self.scores(population="EUR"))
         self.assertEqual(g(eur["PGS001"]), "B")
         self.assertEqual(g(eur["PGS002"]), "C")
@@ -793,7 +794,7 @@ class ValidationTests(_PerfWorld):
     def test_metric_values_never_change_the_grade(self):
         """A tiny AUROC and a big one grade identically: metric values are not comparable
         across scores (covariate-adjusted, unit-less OR/HR/Beta), so they never set a grade."""
-        from mcp_server.tools import _grade_prs
+        from mcp_server.trait_rules import grade_prs
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         weak = build_perf(d, [_m("PPM1", "PGS001", "PSSE", "PGPA", auroc="0.501")], _PSS, _DEV,
@@ -803,7 +804,7 @@ class ValidationTests(_PerfWorld):
         grades = []
         for p in (weak, strong):
             f = self.by_id(self.scores(perf=p, population="EUR"))["PGS001"]
-            grades.append(_grade_prs(f.caveats, f.ancestry_flag))
+            grades.append(grade_prs(f.caveats, f.ancestry_flag))
         self.assertEqual(grades, ["B", "B"])
 
     def test_headline_order_size_then_id_null_size_last_and_not_reported(self):
@@ -881,12 +882,13 @@ class PerfMissingTests(_PerfWorld):
         """With the performance file absent, validation is null, grades are exactly the
         pre-feature ones, and a single note says so on every path including empty ones
         (an empty result must not look like a clean bill)."""
-        from mcp_server.tools import _PERF_MISSING_NOTE, _grade_prs
+        from mcp_server.tools import _PERF_MISSING_NOTE
+        from mcp_server.trait_rules import grade_prs
         out = self.scores(perf=False, population="EUR")
         self.assertEqual(out.notes, [_PERF_MISSING_NOTE])
         for f in out.factors:
             self.assertIsNone(f.validation)
-            self.assertEqual(_grade_prs(f.caveats, f.ancestry_flag), "B")
+            self.assertEqual(grade_prs(f.caveats, f.ancestry_flag), "B")
             self.assertEqual(f.caveats, [])
         for kw in ({"trait": "nomatchtrait"}, {"offset": 99}, {"min_coverage": 1.5},
                    {"best_per_trait": True}):
@@ -966,7 +968,7 @@ class GradeRuleTests(unittest.TestCase):
     def test_grade_table(self):
         """The grade is a pure function of caveats and the mismatch flag: each new token
         gives C alone, an unknown token still fails closed to D, nothing gives A."""
-        from mcp_server.tools import _grade_prs
+        from mcp_server.trait_rules import grade_prs
         for caveats, flag, want in [
                 ([], None, "B"), (["palindromic"], None, "B"),
                 (["no_published_evaluation"], None, "C"),
@@ -975,7 +977,7 @@ class GradeRuleTests(unittest.TestCase):
                 (["no_published_evaluation", "palindromic"], None, "C"),
                 (["something_new"], None, "D"),
                 (["no_published_evaluation", "something_new"], None, "D")]:
-            self.assertEqual(_grade_prs(caveats, flag), want, (caveats, flag))
+            self.assertEqual(grade_prs(caveats, flag), want, (caveats, flag))
 
     def test_basis_pins(self):
         """`_prs_basis` keeps the old string without validation; with validation it never
@@ -1031,12 +1033,13 @@ class BestPerTraitTests(unittest.TestCase):
         """The brief's requirement: best_per_trait keeps the score discover keeps for each
         trait (one shared helper), compared end to end on a fixture where discover drops
         nothing."""
-        from mcp_server.tools import _trait_key, discover
+        from mcp_server.tools import discover
+        from mcp_server.trait_rules import trait_key
         with use(self.paths):
             d = run(discover(lens="polygenic_extremes", min_evidence="D", limit=100))
         self.assertEqual(d.total_matches, 5)
         ps = self.ps(best_per_trait=True)
-        key = lambda f: _trait_key(f.trait_efo, f.trait_reported, f.score_id)
+        key = lambda f: trait_key(f.trait_efo, f.trait_reported, f.score_id)
         by_id = {f.score_id: key(f) for f in self.ps().factors}
         self.assertEqual({(by_id[i.id], i.id) for i in d.insights},
                          {(key(f), f.score_id) for f in ps.factors})

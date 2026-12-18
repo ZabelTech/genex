@@ -13,3 +13,7 @@ def has_columns(conn: sqlite3.Connection, table: str, *cols: str) -> bool:
     """Check a known schema table for all requested columns using named rows."""
     have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
     return bool(have) and all(c in have for c in cols)
+
+
+def row_dict(row: sqlite3.Row) -> dict[str, object]:
+    return {k: row[k] for k in row.keys()}

@@ -24,6 +24,7 @@ from unittest import mock
 import build_prs_models
 import build_prs_precomputed
 import build_pubtypes
+from mcp_server import call_quality, trait_rules
 from mcp_server import scoring, tools, usage
 from mcp_server.app import mcp
 from mcp_server.schemas import (DiscoverOut, ErrorOut, Evidence, Finding, FindingsOut,
@@ -555,14 +556,14 @@ class PureHelperTests(unittest.TestCase):
                                   "score (percentile 97).")
 
     def test_direction_mapping(self):
-        d = tools._direction
+        d = trait_rules.direction
         self.assertEqual((d("Good"), d("good "), d("Bad"), d(" BAD")),
                          ("good", "good", "bad", "bad"))
         # surprising has no repute filter, so arbitrary stored values reach the mapping
         self.assertEqual((d("Neutral"), d(None), d(""), d("mixed")), ("unknown",) * 4)
 
     def test_low_confidence(self):
-        lc = tools._low_confidence
+        lc = call_quality.low_confidence
         self.assertTrue(lc(4, 99, "PASS"))           # depth below 10
         self.assertTrue(lc(40, 5, "PASS"))           # quality below 20
         self.assertTrue(lc(40, 99, "LowQual"))       # filter not PASS
@@ -607,7 +608,7 @@ class PureHelperTests(unittest.TestCase):
         self.assertEqual(only_null.grade, "C")
 
     def test_grade_prs_table(self):
-        g = tools._grade_prs
+        g = trait_rules.grade_prs
         self.assertEqual(g([], None), "B")
         self.assertEqual(g(["palindromic"], None), "B")        # decision: stays visible, B
         self.assertEqual(g(["low_coverage"], None), "C")
@@ -637,7 +638,7 @@ class PureHelperTests(unittest.TestCase):
                          "stored; unrecognised caveat 'foo' (graded D, fail closed)")
 
     def test_trait_key(self):
-        k = tools._trait_key
+        k = trait_rules.trait_key
         self.assertEqual(k("B,A", None, "S1"), k("A, B", None, "S2"))
         self.assertNotEqual(k("A,B", None, "S1"), k("A,C", None, "S2"))
         self.assertEqual(k(None, "  Height ", "S1"), k("", "height", "S2"))

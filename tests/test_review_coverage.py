@@ -9,9 +9,10 @@ from unittest.mock import patch
 
 import build_callable_regions as coverage
 import estimate_callable_regions as estimator
+
 from mcp_server import tools
 from mcp_server.sqlite_checks import has_table
-from mcp_server.coverage import build_callable_lookup, coverage_source
+from mcp_server.coverage import build_callable_lookup, callable_status, coverage_source
 from mcp_server.errors import GenoscopeError, NotFound
 from webapp import DDL
 
@@ -46,7 +47,7 @@ class CoverageReview(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "changed"):
                 estimator.main([str(raw), "--genome", str(self.db)])
         with closing(sqlite3.connect(self.db)) as db:
-            self.assertEqual(tools._callable_status(db, [("1", 4)]), ("no_coverage", 0))
+            self.assertEqual(callable_status(db, [("1", 4)]), ("no_coverage", 0))
             self.assertEqual(coverage_source(db), "provided")
         self.assertFalse(self.db.with_name("callable.estimated.bed").exists())
 
@@ -60,8 +61,8 @@ class CoverageReview(unittest.TestCase):
             coverage.build(self.bed, self.db)
         coverage.build(self.bed, self.db, vcf_path=raw)
         with closing(sqlite3.connect(self.db)) as db:
-            self.assertEqual(tools._callable_status(db, [("1", 4)]), ("estimated_coverage", 20))
-            self.assertEqual(tools._callable_status(db, [("1", 3)]), ("filtered", None))
+            self.assertEqual(callable_status(db, [("1", 4)]), ("estimated_coverage", 20))
+            self.assertEqual(callable_status(db, [("1", 3)]), ("filtered", None))
 
     def test_bed_aliases_normalize_case_for_direct_and_indexed_lookups(self):
         self.load("CHR1\t0\t5\t30\nchrm\t0\t8\t12\n")
@@ -69,7 +70,7 @@ class CoverageReview(unittest.TestCase):
             lookup = build_callable_lookup(db)
             for key in ("1", "MT"):
                 self.assertTrue(lookup(key, 1))
-                self.assertEqual(tools._callable_status(db, [(key, 1)])[0], "homozygous_reference")
+                self.assertEqual(callable_status(db, [(key, 1)])[0], "homozygous_reference")
 
     def test_r19_invalid_replacement_preserves_old_track(self):
         self.load("1\t0\t50\tcallable\n")
@@ -98,7 +99,7 @@ class CoverageReview(unittest.TestCase):
                 self.load(bad)
             self.assertEqual(db.execute(revision).fetchone(), old)
             self.assertEqual(db.execute("SELECT score FROM prs_precomputed").fetchone(), (42,))
-            self.assertEqual(tools._callable_status(db, [("chr1", 1)])[1], 40)
+            self.assertEqual(callable_status(db, [("chr1", 1)])[1], 40)
         self.load("chr1\t0\t3\t0\n")
         self.assertNotEqual(db.execute(revision).fetchone(), old)
         self.assertFalse(has_table(db, "prs_precomputed"))
@@ -124,7 +125,7 @@ class CoverageReview(unittest.TestCase):
             with self.subTest(data=text), self.assertRaises(ValueError):
                 coverage.build(self.bed, self.db, vcf_path=raw)
             with closing(sqlite3.connect(self.db)) as db:
-                self.assertEqual(tools._callable_status(db, [("1", 1)]), ("filtered", None))
+                self.assertEqual(callable_status(db, [("1", 1)]), ("filtered", None))
 
     def test_r01_masks_survive_depthless_input_gaps_and_bed_refresh(self):
         raw = self.raw_without_depth()
@@ -132,18 +133,18 @@ class CoverageReview(unittest.TestCase):
         self.assertEqual(estimator.main([str(raw), "--genome", str(self.db)]), 0)
         db = self.enterContext(closing(sqlite3.connect(self.db)))
         self.assertEqual(coverage_source(db), "estimated")
-        self.assertIsNone(tools._callable_status(db, [("1", 4)]))
+        self.assertIsNone(callable_status(db, [("1", 4)]))
         self.bed.write_text("1\t0\t6\t30\n")
         for source in (raw, None):
             coverage.build(self.bed, self.db, vcf_path=source)
             self.assertEqual(coverage_source(db), "provided")
             lookup = build_callable_lookup(db)
             for p in (1, 2, 3, 8):
-                self.assertEqual(tools._callable_status(db, [("chr1", p)]), ("filtered", None))
+                self.assertEqual(callable_status(db, [("chr1", p)]), ("filtered", None))
                 self.assertFalse(lookup("1", p))
-            self.assertEqual(tools._callable_status(db, [("1", 4)]), ("homozygous_reference", 30))
+            self.assertEqual(callable_status(db, [("1", 4)]), ("homozygous_reference", 30))
             self.assertTrue(lookup("1", 4))
-            self.assertIsNone(tools._callable_status(db, [("1", 7)]))
+            self.assertIsNone(callable_status(db, [("1", 7)]))
 
     def test_unstamped_track_cannot_be_recovered_from_a_sidecar(self):
         """A nearby file cannot confirm the source of a track with missing metadata."""
@@ -166,7 +167,7 @@ class CoverageReview(unittest.TestCase):
                     db.execute("BEGIN")
                     db.execute(change)
                     for probe in (coverage_source, build_callable_lookup,
-                                  lambda conn: tools._callable_status(conn, [("1", 4)])):
+                                  lambda conn: callable_status(conn, [("1", 4)])):
                         with self.assertRaisesRegex(GenoscopeError, "coverage"):
                             probe(db)
                     db.rollback()
@@ -194,7 +195,7 @@ class CoverageReview(unittest.TestCase):
             lookup = build_callable_lookup(db)
             for pos in (1, 5, 6, 10, 11, 20):
                 for name in ("M", "MT", "chrM", "chrMT"):
-                    status, _ = tools._callable_status(db, [(name, pos)])
+                    status, _ = callable_status(db, [(name, pos)])
                     self.assertEqual(status == "homozygous_reference", pos <= 10)
                     self.assertEqual(lookup("MT", pos), pos <= 10)
 

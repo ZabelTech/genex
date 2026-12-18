@@ -4,7 +4,8 @@ import sqlite3
 import unittest
 from contextlib import closing
 
-from mcp_server import loci, tools
+from mcp_server import loci
+from mcp_server.call_quality import low_confidence
 from mcp_server.genotypes import gt_alleles
 
 
@@ -25,7 +26,7 @@ class LocusDecisions(unittest.TestCase):
             "INSERT INTO variants VALUES ('chr1',100,?,?,?,?,?,60,'PASS')", rows)
         ambiguous = set()
         found = loci.resolve_rows(self.catalog, self.genome, {"rs1"},
-                                  gt_alleles, tools._low_confidence, ambiguous)
+                                  gt_alleles, low_confidence, ambiguous)
         return {key: (r["rsid"], r["gt"], r["dp"]) for key, r in found.items()}, ambiguous
 
     def test_missing_locus_table_uses_the_stored_identifier(self):

@@ -22,6 +22,7 @@ import unittest
 from contextlib import contextmanager
 from unittest import mock
 
+from mcp_server import trait_panel
 from mcp_server import clinical, config, pgx, tools
 from mcp_server.errors import GenoscopeError, NotFound
 from mcp_server.schemas import DiscoverOut, ErrorOut, Evidence, GwasStatement, Insight
@@ -29,9 +30,11 @@ from mcp_server.server import mcp          # registers every tool
 from mcp_server.tools import discover
 
 try:
+    import test_discover as td
     from test_discover import (_PRS_FULL, _PRS_MINI, _spec, build_gwas_mirror,
                                build_world, budget, use)
 except ImportError:  # pragma: no cover: `python -m unittest tests.test_claim_evidence`
+    from tests import test_discover as td
     from tests.test_discover import (_PRS_FULL, _PRS_MINI, _spec, build_gwas_mirror,
                                      build_world, budget, use)
 
@@ -243,7 +246,7 @@ class ActionabilityTests(unittest.TestCase):
 
     def test_lifestyle_ids_exist_in_the_shipped_panel(self):
         """A typo in the code-side list would silently make the lens empty."""
-        panel = tools._load_panel()
+        panel = trait_panel.load_panel()
         ids = {t["id"] for t in panel.traits} | {m["id"] for m in panel.models}
         self.assertTrue(tools._LIFESTYLE_PANEL_IDS <= ids,
                         tools._LIFESTYLE_PANEL_IDS - ids)
@@ -1087,7 +1090,6 @@ _RS671_CARCINOMA = ("rs671", "EFO_0004193", "basal cell carcinoma", 5, 30.0, "1E
 def twin_fixture():
     """Extend the fixture genome and SNPedia with rs671, which the SHIPPED panel also
     covers (`alcohol_flush_aldh2`), so one rsID reaches the deck from two sources."""
-    import test_discover as td
     rows = td._GENOME_ROWS + [("rs671", *_RS671[:4], _RS671[4], 40, 99)]
     attrs = td._ATTRS + [("rs671", "G", "A", 2.0, "Good", "a flush variant", "ALDH2")]
     cites = dict(td._CITES, rs671=["999"])
@@ -1181,7 +1183,6 @@ def adh1b_fixture():
     """A genome that determines `alcohol_flush_adh1b` (grade B) and nothing else on the
     lifestyle list: `alcohol_flush_aldh2` (grade A) and `lactase_persistence` (grade A)
     have no row and the fixture is not whole-genome, so they stay undetermined."""
-    import test_discover as td
     with mock.patch.object(td, "_GENOME_ROWS",
                            td._GENOME_ROWS + [("rs1229984", *_ADH1B[:4], _ADH1B[4],
                                                40, 99)]):
@@ -1481,7 +1482,6 @@ class SizeBudgetTests(unittest.TestCase):
     statements with long trait names."""
 
     def test_a_full_page_with_three_statements_each_fits_the_budget(self):
-        import test_discover as td
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
         trait = "a" * 120          # EFO labels run long ("chronic obstructive ...")

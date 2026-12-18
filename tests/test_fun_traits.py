@@ -1,6 +1,6 @@
 """Hermetic tests for the `fun` lens of `discover` and its curated panel (fun-traits spec).
 
-Synthetic panels are written to a temp file and injected through `tools._PANEL_PATH`;
+Synthetic panels are written to a temp file and injected through `trait_panel.PANEL_PATH`;
 the shipped `mcp_server/traits_panel.json` is only touched by the "shipped panel" guards.
 Fixture worlds come from tests/test_discover.py (imported as a module, never edited).
 """
@@ -24,6 +24,7 @@ try:                      # one module object under both run modes (see plan ste
 except ImportError:
     from tests import test_discover as td
 
+from mcp_server import genome_context, trait_panel
 from mcp_server import tools
 from mcp_server.app import mcp
 from mcp_server.schemas import DiscoverOut, ErrorOut
@@ -105,22 +106,22 @@ def with_panel(obj_or_text):
     path = os.path.join(d, "traits_panel.json")
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(obj_or_text if isinstance(obj_or_text, str) else json.dumps(obj_or_text))
-    prev = tools._PANEL_PATH
-    tools._PANEL_PATH = path
-    tools._PANEL_CACHE = None
-    tools._REF_MISMATCH_LOGGED.clear()
+    prev = trait_panel.PANEL_PATH
+    trait_panel.PANEL_PATH = path
+    trait_panel._PANEL_CACHE = None
+    genome_context.REF_MISMATCH_LOGGED.clear()
     try:
         yield path
     finally:
-        tools._PANEL_PATH = prev
-        tools._PANEL_CACHE = None
-        tools._REF_MISMATCH_LOGGED.clear()
+        trait_panel.PANEL_PATH = prev
+        trait_panel._PANEL_CACHE = None
+        genome_context.REF_MISMATCH_LOGGED.clear()
         shutil.rmtree(d, ignore_errors=True)
 
 
 def load(obj_or_text):
     with with_panel(obj_or_text):
-        return tools._load_panel()
+        return trait_panel.load_panel()
 
 
 # ─── loader ──────────────────────────────────────────────────────────────────
@@ -235,14 +236,14 @@ class LoaderTests(unittest.TestCase):
     def test_missing_and_unreadable_file(self):
         with with_panel("{}") as path:
             os.remove(path)
-            self.assertEqual(tools._load_panel().fatal, "traits_panel.json not found")
+            self.assertEqual(trait_panel.load_panel().fatal, "traits_panel.json not found")
         with with_panel("{}") as path:
             with open(path, "wb") as fh:
                 fh.write(b"\xff\xfe\x00bad")
-            self.assertEqual(tools._load_panel().fatal, "traits_panel.json could not be read")
+            self.assertEqual(trait_panel.load_panel().fatal, "traits_panel.json could not be read")
         with with_panel("{}") as path:
             os.remove(path); os.mkdir(path)      # a directory: OSError on open
-            self.assertEqual(tools._load_panel().fatal, "traits_panel.json could not be read")
+            self.assertEqual(trait_panel.load_panel().fatal, "traits_panel.json could not be read")
 
     def test_unknown_top_level_key_ignored(self):
         p = load(_panel_obj(future_field=1))
@@ -255,19 +256,19 @@ class LoaderTests(unittest.TestCase):
         obj = _panel_obj([_entry(), bad])
         with with_panel(obj):
             with self.assertLogs("genoscope.panel", "ERROR") as cm:
-                a = tools._load_panel(); b = tools._load_panel()
+                a = trait_panel.load_panel(); b = trait_panel.load_panel()
             self.assertIs(a, b)
             self.assertEqual(len(cm.records), 1)
         self.assertEqual(load(obj).skipped, load(obj).skipped)
 
     def test_default_path_independent_of_cwd(self):
         """Why: the path is resolved relative to the package, never the working dir."""
-        prev = os.getcwd(); tools._PANEL_CACHE = None
+        prev = os.getcwd(); trait_panel._PANEL_CACHE = None
         try:
             os.chdir(tempfile.gettempdir())
-            p = tools._load_panel()
+            p = trait_panel.load_panel()
         finally:
-            os.chdir(prev); tools._PANEL_CACHE = None
+            os.chdir(prev); trait_panel._PANEL_CACHE = None
         self.assertIsNone(p.fatal)
         self.assertGreaterEqual(len(p.traits), 1)
 
@@ -276,9 +277,9 @@ class LoaderTests(unittest.TestCase):
 class ShippedPanelTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        tools._PANEL_CACHE = None
-        cls.panel = tools._load_panel()
-        tools._PANEL_CACHE = None
+        trait_panel._PANEL_CACHE = None
+        cls.panel = trait_panel.load_panel()
+        trait_panel._PANEL_CACHE = None
 
     def test_loads_clean(self):
         """Why: a bad commit to the panel must fail CI instead of degrading production."""
@@ -290,7 +291,7 @@ class ShippedPanelTests(unittest.TestCase):
         for t in self.panel.traits:
             self.assertEqual(set(t["outcomes"]), {"hom_ref", "het", "hom_alt"}, t["id"])
             self.assertLessEqual(set(t["populations"]), {"AFR", "AMR", "EAS", "EUR", "SAS"})
-            self.assertIn(t["category"], tools._FUN_CATEGORIES)
+            self.assertIn(t["category"], trait_panel.FUN_CATEGORIES)
 
     def test_no_placeholder_text(self):
         with open(SHIPPED, encoding="utf-8") as fh:
@@ -367,21 +368,21 @@ def _genome(rows, *, meta=None, callable=None, prefix=False, dpgq=True, autosome
 
 
 def _trait(**kw):
-    t = tools._validate_trait(_entry(**kw), 0)[0]
+    t = trait_panel._validate_trait(_entry(**kw), 0)[0]
     assert t is not None
     return t
 
 
 def det(conn, trait=None, ref_freq=None):
-    return tools._determine_genotype(conn, trait or _trait(),
-                                     tools._FunCtx(ref_freq=ref_freq or {}))
+    return genome_context.determine_genotype(conn, trait or _trait(),
+                                     genome_context.GenotypeContext(ref_freq=ref_freq or {}))
 
 
 class DeterminationTests(unittest.TestCase):
     """Site: chr7:5000 G>A (panel rs9000001)."""
 
     def setUp(self):
-        tools._REF_MISMATCH_LOGGED.clear()
+        genome_context.REF_MISMATCH_LOGGED.clear()
 
     def r(self, *rows, **kw):
         return det(_genome([("7", 5000, *x) for x in rows], **kw))
@@ -501,7 +502,7 @@ class DeterminationTests(unittest.TestCase):
         t = _trait()
         self.assertEqual(det(c, t, {"rs9000001": 0.01}).reason, "implausible_reference")
         self.assertEqual(det(c, t, {"rs9000001": 0.0}).reason, "implausible_reference")
-        for f in (tools._ASSUMED_REF_MIN_FREQ, 0.5):
+        for f in (genome_context.ASSUMED_REF_MIN_FREQ, 0.5):
             self.assertTrue(det(c, t, {"rs9000001": f}).assumed)
         self.assertTrue(det(c, t, {}).assumed)
         self.assertTrue(det(c, t, {"rs_other": 0.001}).assumed)
@@ -511,7 +512,7 @@ class DeterminationTests(unittest.TestCase):
         self.assertEqual((g.cls, g.assumed), ("hom_ref", False))
         g = det(_genome([], callable=[("7", 1, 9999, "callable")], **kw), t, low)
         self.assertEqual((g.cls, g.confirmed), ("hom_ref", True))
-        self.assertEqual(tools._ASSUMED_REF_MIN_FREQ, 0.02)
+        self.assertEqual(genome_context.ASSUMED_REF_MIN_FREQ, 0.02)
 
     def test_chrom_prefix_and_differing_rsid_and_palindromic(self):
         """Why: production stores `chr7`; position is the key, never the rsID; palindromic
@@ -520,7 +521,7 @@ class DeterminationTests(unittest.TestCase):
             g = det(_genome([("7", 5000, "G", "A", "0/1", 40, 99, "rs1857733425")],
                             prefix=prefix))
             self.assertEqual((g.cls, g.stored_chrom), ("het", ("chr7" if prefix else "7")))
-        t = tools._validate_trait(_entry3(), 2)[0]
+        t = trait_panel._validate_trait(_entry3(), 2)[0]
         for gt, cls, geno in [("0/1", "het", "(A;T)"), ("1/1", "hom_alt", "(T;T)")]:
             g = det(_genome([("9", 7000, "A", "T", gt)]), t)
             self.assertEqual((g.cls, g.genotype), (cls, geno))
@@ -528,7 +529,7 @@ class DeterminationTests(unittest.TestCase):
     def test_ref_is_trait_allele_site(self):
         """Why: at ADH1B/ACTN3-like sites most people are hom-alt rows, and an absent row
         means the (rare) ref/ref class; classification must follow the genotype class."""
-        t = tools._validate_trait(_entry2(), 1)[0]
+        t = trait_panel._validate_trait(_entry2(), 1)[0]
         self.assertEqual(det(_genome([("8", 6000, "T", "C", "1/1")]), t).cls, "hom_alt")
         g = det(_genome([], meta=3_000_000, autosomes=True), t)
         self.assertEqual((g.cls, g.assumed), ("hom_ref", True))
@@ -538,31 +539,31 @@ class LooksLikeWgsTests(unittest.TestCase):
     def test_cases(self):
         """Why: the heuristic gates every assumed reference; each clause must matter."""
         rows = [("1", 5, "A", "G", "0/1")]
-        self.assertFalse(tools._looks_like_wgs(_genome(rows, autosomes=True)))   # no meta, small
-        self.assertFalse(tools._looks_like_wgs(_genome(rows, meta=100, autosomes=True)))
+        self.assertFalse(genome_context.looks_like_wgs(_genome(rows, autosomes=True)))   # no meta, small
+        self.assertFalse(genome_context.looks_like_wgs(_genome(rows, meta=100, autosomes=True)))
         for pre in (False, True):
-            full = _genome(rows, meta=tools._WGS_MIN_VARIANTS, autosomes=True, prefix=pre)
-            self.assertTrue(tools._looks_like_wgs(full))
+            full = _genome(rows, meta=genome_context.WGS_MIN_VARIANTS, autosomes=True, prefix=pre)
+            self.assertTrue(genome_context.looks_like_wgs(full))
         part = _genome(rows, meta=5_000_000)
         part.execute("INSERT INTO variants(chrom,pos,rsid,ref,alt,gt) VALUES "
                      "('2',1,'x','A','G','0/1')")
-        self.assertFalse(tools._looks_like_wgs(part))     # >= threshold, autosomes missing
-        c = _genome(rows, meta=tools._WGS_MIN_VARIANTS - 1, autosomes=True)
-        self.assertFalse(tools._looks_like_wgs(c))
+        self.assertFalse(genome_context.looks_like_wgs(part))     # >= threshold, autosomes missing
+        c = _genome(rows, meta=genome_context.WGS_MIN_VARIANTS - 1, autosomes=True)
+        self.assertFalse(genome_context.looks_like_wgs(c))
         # Even with many rows, corrupt or missing counts cannot support assumed reference.
-        orig = tools._WGS_MIN_VARIANTS
+        orig = genome_context.WGS_MIN_VARIANTS
         try:
-            tools._WGS_MIN_VARIANTS = 22
+            genome_context.WGS_MIN_VARIANTS = 22
             for bad in ("abc", "-5", "1.5", "", "2_000_000", "+4000000", "３００００００"):
                 c = _genome(rows, meta=bad, autosomes=True)
-                self.assertFalse(tools._looks_like_wgs(c), bad)
+                self.assertFalse(genome_context.looks_like_wgs(c), bad)
             c = _genome(rows, meta=0, autosomes=True)
             c.execute("DELETE FROM meta")
-            self.assertFalse(tools._looks_like_wgs(c))           # key absent
-            tools._WGS_MIN_VARIANTS = 10 ** 6
-            self.assertFalse(tools._looks_like_wgs(_genome(rows, meta="abc", autosomes=True)))
+            self.assertFalse(genome_context.looks_like_wgs(c))           # key absent
+            genome_context.WGS_MIN_VARIANTS = 10 ** 6
+            self.assertFalse(genome_context.looks_like_wgs(_genome(rows, meta="abc", autosomes=True)))
         finally:
-            tools._WGS_MIN_VARIANTS = orig
+            genome_context.WGS_MIN_VARIANTS = orig
 
 
 # ─── lens through discover() ─────────────────────────────────────────────────
@@ -729,11 +730,11 @@ class LensFieldTests(FunCase):
             for i in getattr(o, "insights", []):
                 self.assertNotEqual((i.kind, i.source), ("trait", "curated_panel"))
                 self.assertEqual((i.outcome, i.self_check, i.category), (None, None, None))
-        tools._PANEL_PATH = os.path.join(tempfile.gettempdir(), "does-not-exist.json")
-        tools._PANEL_CACHE = None
+        trait_panel.PANEL_PATH = os.path.join(tempfile.gettempdir(), "does-not-exist.json")
+        trait_panel._PANEL_CACHE = None
         for lens, js in with_panel_out.items():
             self.assertEqual(run(discover(lens=lens, limit=25)).model_dump_json(), js)
-        self.assertIsNone(tools._PANEL_CACHE, "other lenses must not load the panel")
+        self.assertIsNone(trait_panel._PANEL_CACHE, "other lenses must not load the panel")
 
     def test_highlights_and_actionable_do_load_the_panel(self):
         """The other side of the rule above (claim-evidence §7, D13): the two new lenses
@@ -741,22 +742,22 @@ class LensFieldTests(FunCase):
         not, they would be silently dropping the `fun` source."""
         self.world(rows=[G1])
         for lens in ("highlights", "actionable"):
-            tools._PANEL_CACHE = None
+            trait_panel._PANEL_CACHE = None
             o = run(discover(lens=lens, limit=25))
-            self.assertIsNotNone(tools._PANEL_CACHE, lens)
+            self.assertIsNotNone(trait_panel._PANEL_CACHE, lens)
             with_panel = o.model_dump_json()
             if lens == "highlights":    # `actionable` keeps only the three lifestyle
                 self.assertTrue(      # ids, which this synthetic panel does not have
                     any(i.source == "curated_panel" for i in o.insights), lens)
-            tools._PANEL_PATH = os.path.join(tempfile.gettempdir(), "no-panel.json")
-            tools._PANEL_CACHE = None
+            trait_panel.PANEL_PATH = os.path.join(tempfile.gettempdir(), "no-panel.json")
+            trait_panel._PANEL_CACHE = None
             without = run(discover(lens=lens, limit=25))
             self.assertNotEqual(without.model_dump_json(), with_panel, lens)
-            self.assertIn(f"fun source unavailable: {tools._load_panel().fatal}",
+            self.assertIn(f"fun source unavailable: {trait_panel.load_panel().fatal}",
                           without.notes)
-            tools._PANEL_PATH = tools.os.path.join(
+            trait_panel.PANEL_PATH = tools.os.path.join(
                 tools.os.path.dirname(tools.__file__), "traits_panel.json")
-            tools._PANEL_CACHE = None
+            trait_panel._PANEL_CACHE = None
 
 
 class LensRarityTests(FunCase):
@@ -1091,10 +1092,10 @@ class ShippedLensTests(FunCase):
         """Why: the shipped lactase entry uses plus-strand G>A while the literature names
         the opposite strand; an inverted entry would tell lactase-persistent users the
         opposite. Expectations are hard-coded, not read from the panel file."""
-        tools._PANEL_CACHE = None
-        real = next((m for m in tools._load_panel().models
+        trait_panel._PANEL_CACHE = None
+        real = next((m for m in trait_panel.load_panel().models
                      if m["id"] == "lactase_persistence"), None)
-        tools._PANEL_CACHE = None
+        trait_panel._PANEL_CACHE = None
         self.assertIsNotNone(real, "lactase_persistence must be a shipped model")
         site = next(s for s in real["sites"] if s["rsid"] == "rs4988235")
         self.assertEqual((site["chrom"], site["pos"], site["ref"], site["alt"]),
@@ -1112,9 +1113,9 @@ class ShippedLensTests(FunCase):
 
     def test_shipped_panel_limit_25_is_not_error_out(self):
         """Why: 21 long insights must fit the response cap at the maximum page size."""
-        tools._PANEL_CACHE = None
-        shipped = tools._load_panel()
-        tools._PANEL_CACHE = None
+        trait_panel._PANEL_CACHE = None
+        shipped = trait_panel.load_panel()
+        trait_panel._PANEL_CACHE = None
         self.world(_panel_obj(
             copy.deepcopy([{k: v for k, v in t.items() if k != "file_index"}
                            for t in shipped.traits]),
