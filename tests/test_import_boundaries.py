@@ -26,7 +26,7 @@ OFFLINE = ("build_prs_distributions", "build_prs_precomputed", "mcp_server.prs_r
            "mcp_server.summary_checks", "mcp_server.trait_panel", "mcp_server.trait_rules",
            "mcp_server.rarity", "mcp_server.variant_lookup", "mcp_server.findings",
            "mcp_server.literature", "mcp_server.ancestry", "mcp_server.polygenic_scores",
-           "mcp_server.genome_summary")
+           "mcp_server.genome_summary", "mcp_server.discovery")
 
 
 def blocked(name):
@@ -108,6 +108,34 @@ def deferred():
                 path = ROOT.joinpath(*name.split(".")).with_suffix(".py")
                 source_imports = imports(path.read_text(), name.rpartition(".")[0])
                 self.assertEqual(list(filter(blocked, source_imports)), [])
+
+    def test_tools_only_register_and_delegate(self):
+        tree = ast.parse((ROOT / "mcp_server" / "tools.py").read_text())
+        self.assertIsNotNone(ast.get_docstring(tree))
+        adapters = []
+        for node in tree.body[1:]:
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                continue
+            self.assertIsInstance(node, ast.AsyncFunctionDef)
+            adapters.append(node.name)
+            with self.subTest(tool=node.name):
+                self.assertEqual([ast.unparse(d) for d in node.decorator_list],
+                                 ["mcp.tool()", "tool_guard"])
+                self.assertIsNotNone(ast.get_docstring(node))
+                self.assertEqual(len(node.body), 2)
+                result = node.body[1]
+                self.assertIsInstance(result, ast.Return)
+                self.assertIsInstance(result.value, ast.Await)
+                call = result.value.value
+                self.assertIsInstance(call, ast.Call)
+                self.assertIsInstance(call.func, ast.Attribute)
+                self.assertEqual(call.func.attr, node.name)
+                self.assertEqual([ast.unparse(arg) for arg in call.args],
+                                 [arg.arg for arg in node.args.args])
+                self.assertEqual(call.keywords, [])
+        self.assertEqual(adapters, ["query_variant", "query_findings", "infer_ancestry",
+                                    "search_literature", "polygenic_scores", "genome_summary",
+                                    "discover"])
 
     def test_feature_imports_avoid_adapter_helpers(self):
         # Only the server registers tools. Resources invoke the public handlers to

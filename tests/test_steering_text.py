@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from mcp_server import app, clinical, config, finer_ancestry, pgx, prompts, tools
+from mcp_server import app, clinical, config, discovery, finer_ancestry, pgx, prompts, trait_panel
 from mcp_server.server import mcp   # registers tools, resources and prompts
 
 _PROMPT_ARGS = {"deep_dive": {"topic": "caffeine"}, "variant_briefing": {"rsid": "rs762551"}}
@@ -112,7 +112,7 @@ def _has(word: str, text: str) -> bool:
 def _blood_group_sentences():
     """The outcome sentences of the `abo_blood_group` panel model that predict a group
     (the two `indeterminate` outcomes word it differently and are not the source)."""
-    path = Path(tools.__file__).with_name("traits_panel.json")
+    path = Path(trait_panel.__file__).with_name("traits_panel.json")
     panel = json.loads(path.read_text(encoding="utf-8"))
     entry = next(m for m in panel["models"] if m["id"] == "abo_blood_group")
     return [o["sentence"] for o in entry["outcomes"].values()
@@ -257,14 +257,14 @@ class ToolAndLensReferenceTests(unittest.TestCase):
         seen = set()
         for where, text in _all_texts().items():
             for lens in _LENS.findall(text):
-                self.assertIn(lens, tools._DISCOVER_LENSES, where)
+                self.assertIn(lens, discovery._DISCOVER_LENSES, where)
                 seen.add(lens)
         self.assertTrue({"fun", "good_news", "polygenic_extremes"} <= seen)
 
     def test_instructions_list_every_lens(self):
         """Why: a lens the instructions do not name is a capability no client finds.
         `highlights` is the default and `actionable` was added with it."""
-        for lens in tools._DISCOVER_LENSES:
+        for lens in discovery._DISCOVER_LENSES:
             self.assertTrue(_has(lens, _norm(app.INSTRUCTIONS)), lens)
 
 
@@ -773,7 +773,7 @@ class NoDisclaimerTests(unittest.TestCase):
         texts the tools return must describe the data and nothing else."""
         fixed = {"pgx.PANEL_SCOPE_NOTE": pgx.PANEL_SCOPE_NOTE,
                  "pgx.CLASSIFICATION_NOTE": pgx.CLASSIFICATION_NOTE,
-                 "tools._PGX_WHY": tools._PGX_WHY,
+                 "discovery._PGX_WHY": discovery._PGX_WHY,
                  "clinical.STATEMENT": clinical.STATEMENT,
                  "finer_ancestry.A_PREFIX": finer_ancestry.A_PREFIX}
         fixed.update({f"blood group {i}": s_ for i, s_ in enumerate(_blood_group_sentences())})
@@ -782,7 +782,7 @@ class NoDisclaimerTests(unittest.TestCase):
                 self.assertNotIn(gone, text.lower(), f"{where} still says {gone!r}")
         self.assertFalse(hasattr(pgx, "DISCLAIMER"))
         self.assertNotIn("disclaimer", pgx.PgxOut.model_fields)
-        self.assertNotIn("discuss_with_clinician", tools._ACTIONABILITIES)
+        self.assertNotIn("discuss_with_clinician", discovery._ACTIONABILITIES)
 
 
 class SubjectLineTests(unittest.TestCase):

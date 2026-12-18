@@ -1582,7 +1582,7 @@ class PrsCaveatRegistrationTests(unittest.TestCase):
         that can reach an insight (percentile present, not dropped like
         `homref_sensitive`), and its basis claimed the server did not recognise a string
         the server itself had written."""
-        from mcp_server.tools import _prs_basis
+        from mcp_server.discovery import _prs_basis
         s = _prs_basis(0.97, ["platform_sensitive"], None)
         self.assertNotIn("unrecognised", s)
         self.assertEqual(s, "published PGS Catalog score; coverage 0.97; "

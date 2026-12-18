@@ -23,7 +23,7 @@ from contextlib import contextmanager
 from unittest import mock
 
 from mcp_server import trait_panel
-from mcp_server import clinical, config, pgx, tools
+from mcp_server import clinical, config, discovery, pgx
 from mcp_server.errors import GenoscopeError, NotFound
 from mcp_server.schemas import DiscoverOut, ErrorOut, Evidence, GwasStatement, Insight
 from mcp_server.server import mcp          # registers every tool
@@ -66,35 +66,35 @@ class SensitivityTests(unittest.TestCase):
     rule and the ORDER of the rules is pinned separately."""
 
     def test_acmg_gene_is_serious(self):
-        self.assertIn("BRCA1", tools._acmg_genes())
-        self.assertEqual(tools._sensitivity("snpedia", title="a thing", gene="BRCA1"),
+        self.assertIn("BRCA1", discovery._acmg_genes())
+        self.assertEqual(discovery._sensitivity("snpedia", title="a thing", gene="BRCA1"),
                          "serious")
 
     def test_fixed_list_gene_not_on_the_acmg_list_is_serious(self):
         """D12 adds genes ACMG SF does not report but whose mention is still heavy."""
-        self.assertNotIn("LRRK2", tools._acmg_genes())
-        self.assertEqual(tools._sensitivity("snpedia", title="x", gene="LRRK2"), "serious")
+        self.assertNotIn("LRRK2", discovery._acmg_genes())
+        self.assertEqual(discovery._sensitivity("snpedia", title="x", gene="LRRK2"), "serious")
 
     def test_composite_gene_strings_are_tokenised(self):
         """Panel gene fields are prose-ish (`LCT (MCM6 enhancer)`, `HERC2/OCA2`); a plain
         set membership test on the whole string would miss every one of them."""
-        self.assertEqual(tools._gene_tokens("LCT (MCM6 enhancer)"),
+        self.assertEqual(discovery._gene_tokens("LCT (MCM6 enhancer)"),
                          ["LCT", "MCM6", "enhancer"])
-        self.assertEqual(tools._gene_tokens("HERC2/OCA2"), ["HERC2", "OCA2"])
-        self.assertEqual(tools._sensitivity("snpedia", title="x", gene="TTN/OCA2"),
+        self.assertEqual(discovery._gene_tokens("HERC2/OCA2"), ["HERC2", "OCA2"])
+        self.assertEqual(discovery._sensitivity("snpedia", title="x", gene="TTN/OCA2"),
                          "serious")           # TTN is on the fixed list
-        self.assertEqual(tools._sensitivity("snpedia", title="x", gene="HERC2/OCA2"),
+        self.assertEqual(discovery._sensitivity("snpedia", title="x", gene="HERC2/OCA2"),
                          "health")
 
     def test_gene_tokens_are_matched_case_sensitively(self):
         """`app` in a prose gene field must not match the APP gene."""
-        self.assertEqual(tools._sensitivity("snpedia", title="x", gene="the app locus"),
+        self.assertEqual(discovery._sensitivity("snpedia", title="x", gene="the app locus"),
                          "health")
-        self.assertEqual(tools._sensitivity("snpedia", title="x", gene="APP"), "serious")
+        self.assertEqual(discovery._sensitivity("snpedia", title="x", gene="APP"), "serious")
 
     def test_rs429358_is_serious_whatever_the_wording(self):
         """The APOE e4 marker: its SNPedia summary need not say "Alzheimer" at all."""
-        self.assertEqual(tools._sensitivity("snpedia", title="APOE (C;T): a variant",
+        self.assertEqual(discovery._sensitivity("snpedia", title="APOE (C;T): a variant",
                                             rsid="rs429358"), "serious")
 
     def test_curated_panel_item_with_a_keyword_in_its_own_title_stays_light(self):
@@ -102,33 +102,33 @@ class SensitivityTests(unittest.TestCase):
         classification is trusted over a keyword guess. The identical title on a SNPedia
         insight is `serious`, so this test fails if rule 3 is moved after rule 4."""
         title = "Skin pigmentation and basal cell carcinoma risk"
-        self.assertEqual(tools._sensitivity("curated_panel", title=title), "light")
-        self.assertEqual(tools._sensitivity("snpedia", title=title), "serious")
+        self.assertEqual(discovery._sensitivity("curated_panel", title=title), "light")
+        self.assertEqual(discovery._sensitivity("snpedia", title=title), "serious")
 
     def test_a_panel_item_in_a_serious_gene_is_still_serious(self):
         """Rules 1 and 2 are checked BEFORE the panel rule, so the panel cannot make a
         BRCA1 or APOE item light."""
-        self.assertEqual(tools._sensitivity("curated_panel", title="x", gene="BRCA1"),
+        self.assertEqual(discovery._sensitivity("curated_panel", title="x", gene="BRCA1"),
                          "serious")
-        self.assertEqual(tools._sensitivity("curated_panel", title="x", rsid="rs429358"),
+        self.assertEqual(discovery._sensitivity("curated_panel", title="x", rsid="rs429358"),
                          "serious")
 
     def test_lineage_items_are_light(self):
         """D7 lists lineage beside the curated panel. No `discover` source emits it yet,
         so the rule is only reachable here; it is pinned so a lineage source lands light."""
-        self.assertEqual(tools._sensitivity("lineage", title="x"), "light")
+        self.assertEqual(discovery._sensitivity("lineage", title="x"), "light")
 
     def test_keyword_in_title_summary_or_gwas_trait(self):
         for kwargs in ({"title": "something about leukaemia"},
                        {"title": "neutral", "summary": "raises dementia risk"},
                        {"title": "neutral", "gwas_traits": ["basal cell carcinoma"]}):
-            self.assertEqual(tools._sensitivity("snpedia", **kwargs), "serious", kwargs)
+            self.assertEqual(discovery._sensitivity("snpedia", **kwargs), "serious", kwargs)
 
     def test_plural_and_possessive_keywords_match(self):
         for text in ("two cancers", "several tumors", "many carcinomas", "lymphomas",
                      "Parkinsonism", "Alzheimer's disease", "sudden cardiac deaths",
                      "long QT syndrome", "an aortic aneurysm"):
-            self.assertEqual(tools._sensitivity("snpedia", title=text), "serious", text)
+            self.assertEqual(discovery._sensitivity("snpedia", title=text), "serious", text)
 
     def test_compound_condition_names_are_serious(self):
         """D21. The whole-word match this replaces let every compound through as `light`:
@@ -141,7 +141,7 @@ class SensitivityTests(unittest.TestCase):
                      "Lewy body disease", "sudden infant death syndrome",
                      "suicidal ideation", "heart failure", "stroke",
                      "cystic fibrosis", "cancerous tissue study"):
-            self.assertEqual(tools._sensitivity("snpedia", title=text), "serious", text)
+            self.assertEqual(discovery._sensitivity("snpedia", title=text), "serious", text)
 
     def test_the_measured_false_positives_stay_health(self):
         """The other half of D21: substring matching needs an exception list, or the
@@ -151,9 +151,9 @@ class SensitivityTests(unittest.TestCase):
         for text in ("tumour necrosis factor levels", "tumor necrosis factor levels",
                      "anti-tumour necrosis factor response",
                      "anti-tumor necrosis factor response"):
-            self.assertEqual(tools._sensitivity("snpedia", title=text), "health", text)
+            self.assertEqual(discovery._sensitivity("snpedia", title=text), "health", text)
         self.assertEqual(
-            tools._sensitivity("snpedia",
+            discovery._sensitivity("snpedia",
                                title="tumour necrosis factor levels and glioma"),
             "serious")
 
@@ -162,9 +162,9 @@ class SensitivityTests(unittest.TestCase):
         keyword makes more findings read `serious`, and removing an exception makes a
         light trait read `serious` wrongly. Both numbers and both contents are
         asserted."""
-        self.assertEqual(len(set(tools._SERIOUS_KEYWORDS)),
-                         len(tools._SERIOUS_KEYWORDS) - 1)   # "Huntington" twice
-        self.assertEqual(sorted(set(tools._SERIOUS_KEYWORDS)), sorted({
+        self.assertEqual(len(set(discovery._SERIOUS_KEYWORDS)),
+                         len(discovery._SERIOUS_KEYWORDS) - 1)   # "Huntington" twice
+        self.assertEqual(sorted(set(discovery._SERIOUS_KEYWORDS)), sorted({
             "cancer", "carcinoma", "sarcoma", "tumor", "tumour", "lymphoma", "leukemia",
             "leukaemia", "melanoma", "myeloma", "blastoma", "glioma", "mesotheli",
             "meningioma", "neoplasm", "malignan", "metasta",
@@ -187,8 +187,8 @@ class SensitivityTests(unittest.TestCase):
                                "tumour necrosis factor levels"),
                               (r"stroke (?:volume|index|work|rate|count)",
                                "stroke volume")):
-            self.assertIn(pattern, tools._SERIOUS_EXCEPTIONS)
-            self.assertFalse(tools._serious_keyword(text), text)
+            self.assertIn(pattern, discovery._SERIOUS_EXCEPTIONS)
+            self.assertFalse(discovery._serious_keyword(text), text)
 
     def test_a_carrier_finding_for_a_severe_recessive_condition_is_serious(self):
         """D22, with the two titles the reviewer found in the default deck at slots 5
@@ -200,56 +200,56 @@ class SensitivityTests(unittest.TestCase):
                       "HBB: Beta thalassaemia carrier",
                       "SMN1: Spinal muscular atrophy carrier",
                       "HEXA: Tay-Sachs disease carrier"):
-            self.assertEqual(tools._sensitivity("snpedia", title=title), "serious",
+            self.assertEqual(discovery._sensitivity("snpedia", title=title), "serious",
                              title)
 
     def test_als_matches_only_as_the_uppercase_word(self):
         """Case-insensitively `ALS` collides with ordinary text; `als` in another language
         or an abbreviation must not make a finding serious."""
-        self.assertEqual(tools._sensitivity("snpedia", title="risk of ALS"), "serious")
-        self.assertEqual(tools._sensitivity("snpedia", title="the als gene region"),
+        self.assertEqual(discovery._sensitivity("snpedia", title="risk of ALS"), "serious")
+        self.assertEqual(discovery._sensitivity("snpedia", title="the als gene region"),
                          "health")
 
     def test_a_polygenic_score_for_a_keyword_condition_is_serious(self):
         """A PRS title is the catalog's reported trait, so the keyword rule is the only
         thing standing between "your breast cancer percentile is 99" and the default
         deck. `pgs_catalog` is NOT a light source, so the rule reaches it."""
-        self.assertNotIn("pgs_catalog", tools._LIGHT_SOURCES)
-        self.assertEqual(tools._sensitivity("pgs_catalog", title="breast cancer"),
+        self.assertNotIn("pgs_catalog", discovery._LIGHT_SOURCES)
+        self.assertEqual(discovery._sensitivity("pgs_catalog", title="breast cancer"),
                          "serious")
-        self.assertEqual(tools._sensitivity("pgs_catalog", title="body height"), "health")
+        self.assertEqual(discovery._sensitivity("pgs_catalog", title="body height"), "health")
 
     def test_default_is_health(self):
-        self.assertEqual(tools._sensitivity("snpedia", title="earwax type",
+        self.assertEqual(discovery._sensitivity("snpedia", title="earwax type",
                                             gene="ABCC11"), "health")
 
     def test_closed_value_set(self):
-        self.assertEqual(set(tools._SENSITIVITIES), {"light", "health", "serious"})
+        self.assertEqual(set(discovery._SENSITIVITIES), {"light", "health", "serious"})
 
 
 class ActionabilityTests(unittest.TestCase):
     def test_pharmacogene_insight_is_prescribing(self):
-        self.assertEqual(tools._actionability("cpic"), "prescribing")
+        self.assertEqual(discovery._actionability("cpic"), "prescribing")
 
     def test_the_three_lifestyle_panel_ids(self):
         for pid in ("lactase_persistence", "alcohol_flush_aldh2", "alcohol_flush_adh1b"):
-            self.assertEqual(tools._actionability("curated_panel", pid), "lifestyle")
+            self.assertEqual(discovery._actionability("curated_panel", pid), "lifestyle")
 
     def test_another_panel_entry_is_none(self):
-        self.assertEqual(tools._actionability("curated_panel", "earwax_type"), "none")
+        self.assertEqual(discovery._actionability("curated_panel", "earwax_type"), "none")
 
     def test_snpedia_and_prs_are_none(self):
         """SNPedia, the PGS Catalog and the GWAS Catalog carry no action data at all, so
         `none` here means "no source-backed action", not "nothing can be done"."""
-        self.assertEqual(tools._actionability("snpedia"), "none")
-        self.assertEqual(tools._actionability("pgs_catalog"), "none")
+        self.assertEqual(discovery._actionability("snpedia"), "none")
+        self.assertEqual(discovery._actionability("pgs_catalog"), "none")
 
     def test_lifestyle_ids_exist_in_the_shipped_panel(self):
         """A typo in the code-side list would silently make the lens empty."""
         panel = trait_panel.load_panel()
         ids = {t["id"] for t in panel.traits} | {m["id"] for m in panel.models}
-        self.assertTrue(tools._LIFESTYLE_PANEL_IDS <= ids,
-                        tools._LIFESTYLE_PANEL_IDS - ids)
+        self.assertTrue(discovery._LIFESTYLE_PANEL_IDS <= ids,
+                        discovery._LIFESTYLE_PANEL_IDS - ids)
 
 
 class AcmgLoadFailureTests(unittest.TestCase):
@@ -261,12 +261,12 @@ class AcmgLoadFailureTests(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.paths = build_world(os.path.join(self.tmp, "w"), prs=_PRS_MINI)
-        self._path, self._cache = clinical.ACMG_PATH, tools._ACMG_GENES_CACHE
+        self._path, self._cache = clinical.ACMG_PATH, discovery._ACMG_GENES_CACHE
         self.addCleanup(self._restore)
 
     def _restore(self):
         clinical.ACMG_PATH = self._path
-        tools._ACMG_GENES_CACHE = self._cache
+        discovery._ACMG_GENES_CACHE = self._cache
 
     def _break(self, kind):
         p = os.path.join(self.tmp, "acmg.json")
@@ -274,7 +274,7 @@ class AcmgLoadFailureTests(unittest.TestCase):
             with open(p, "w", encoding="utf-8") as fh:
                 fh.write("{not json")
         clinical.ACMG_PATH = p
-        tools._ACMG_GENES_CACHE = None
+        discovery._ACMG_GENES_CACHE = None
 
     def test_every_lens_errors_rather_than_guessing_not_serious(self):
         for kind in ("missing", "garbage"):
@@ -286,9 +286,9 @@ class AcmgLoadFailureTests(unittest.TestCase):
                 self.assertIn("ACMG", res["message"])
 
     def test_a_working_list_is_cached_by_path_and_mtime(self):
-        tools._ACMG_GENES_CACHE = None
-        first = tools._acmg_genes()
-        self.assertIs(tools._acmg_genes(), first)
+        discovery._ACMG_GENES_CACHE = None
+        first = discovery._acmg_genes()
+        self.assertIs(discovery._acmg_genes(), first)
 
 
 # ─── 2. evidence.basis prefixes (spec §3) ────────────────────────────────────
@@ -306,7 +306,7 @@ class BasisPrefixTests(unittest.TestCase):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
     def test_exactly_three_prefixes_exist(self):
-        self.assertEqual(tools._BASIS_PREFIXES,
+        self.assertEqual(discovery._BASIS_PREFIXES,
                          ("claim-level: ", "paper-type proxy: ", "score-level: "))
 
     def test_every_insight_of_every_lens_carries_one_prefix(self):
@@ -318,7 +318,7 @@ class BasisPrefixTests(unittest.TestCase):
                 out = run(discover(lens=lens, min_evidence="D", limit=25))
                 self.assertIsInstance(out, DiscoverOut, lens)
                 for i in out.insights:
-                    hits = [p for p in tools._BASIS_PREFIXES
+                    hits = [p for p in discovery._BASIS_PREFIXES
                             if i.evidence.basis.startswith(p)]
                     self.assertEqual(len(hits), 1, (lens, i.id, i.evidence.basis))
                     seen.add((i.source, hits[0]))
@@ -339,7 +339,7 @@ class BasisPrefixTests(unittest.TestCase):
                 self.assertTrue(i.evidence.basis.startswith("paper-type proxy: "), i.id)
 
     def test_gwas_statement_basis_is_claim_level(self):
-        s = tools._gwas_basis("type 2 diabetes mellitus", 7, "7E-45", "2026-12-08")
+        s = discovery._gwas_basis("type 2 diabetes mellitus", 7, "7E-45", "2026-12-08")
         self.assertTrue(s.startswith("claim-level: GWAS Catalog (release 2026-12-08)"))
         self.assertIn("in 7 distinct publications (best p 7E-45)", s)
         # the two disclaimers that keep the statement from being read as the SNPedia
@@ -440,7 +440,7 @@ class GwasStatementTests(unittest.TestCase):
         paths = self.world("h")
         with use(paths):
             out = run(discover(lens="good_news", min_evidence="D", limit=25))
-            note = tools._gwas_absent_note()
+            note = discovery._gwas_absent_note()
         self.assertIsInstance(out, DiscoverOut)
         self.assertIn(note, out.notes)
         self.assertIn(paths["gwas"], note)
@@ -472,7 +472,7 @@ class GwasStatementTests(unittest.TestCase):
         with use(self.world("k", prs=_PRS_MINI)):
             for lens in ("fun", "polygenic_extremes"):
                 out = run(discover(lens=lens, min_evidence="D", limit=25))
-                self.assertNotIn(tools._gwas_absent_note(), out.notes, lens)
+                self.assertNotIn(discovery._gwas_absent_note(), out.notes, lens)
 
     def test_a_keyword_gwas_trait_makes_a_snpedia_insight_serious(self):
         """D15, and the reason `sensitivity` is documented as mirror-dependent: rs107's
@@ -485,8 +485,8 @@ class GwasStatementTests(unittest.TestCase):
         self.assertEqual(self.insight(with_mirror, "rs107").sensitivity, "serious")
 
     def test_lookup_of_an_empty_rsid_set_touches_nothing(self):
-        self.assertEqual(tools._gwas_for_rsids([]), ({}, None))
-        self.assertEqual(tools._gwas_for_rsids([None, ""]), ({}, None))
+        self.assertEqual(discovery._gwas_for_rsids([]), ({}, None))
+        self.assertEqual(discovery._gwas_for_rsids([None, ""]), ({}, None))
 
 
 # ─── 4. pharmacogenomics as a source (spec §5; D14, D17) ─────────────────────
@@ -529,7 +529,7 @@ class PgxSourceTests(unittest.TestCase):
 
     def one(self, *genes, min_evidence="B"):
         with pgx_genes(*genes):
-            return tools._discover_pgx(min_evidence)
+            return discovery._discover_pgx(min_evidence)
 
     def only(self, *genes, **kw):
         r = self.one(*genes, **kw)
@@ -675,7 +675,7 @@ class PgxSourceTests(unittest.TestCase):
         with mock.patch.object(pgx, "_pharmacogenomics",
                                side_effect=pgx.PgxBundleUnavailable("bundle broken")):
             with self.assertRaises(GenoscopeError):
-                tools._discover_pgx("B")
+                discovery._discover_pgx("B")
 
     # --- D14 wording (spec §5 tests (a)-(e)) ---
     @staticmethod
@@ -685,9 +685,9 @@ class PgxSourceTests(unittest.TestCase):
         return text
 
     def test_a_the_template_text_names_no_medicine_change(self):
-        for s in (tools._PGX_TITLE, tools._PGX_WHY):
-            bare = self._strip(s, *tools._PGX_PLACEHOLDERS)
-            self.assertEqual(tools._PGX_FORBIDDEN_RE.findall(bare), [], s)
+        for s in (discovery._PGX_TITLE, discovery._PGX_WHY):
+            bare = self._strip(s, *discovery._PGX_PLACEHOLDERS)
+            self.assertEqual(discovery._PGX_FORBIDDEN_RE.findall(bare), [], s)
 
     def test_b_a_decreased_function_phenotype_passes_once_its_value_is_removed(self):
         """Phenotype names are DATA: the bundle ships `Decreased Function`. A whole-text
@@ -697,15 +697,15 @@ class PgxSourceTests(unittest.TestCase):
         i = self.only(pgene("ABCG2", "Decreased Function", [pdrug("rosuvastatin", "A")],
                             kind="single_variant"))
         self.assertIn("Decreased Function", i.title)
-        self.assertTrue(tools._PGX_FORBIDDEN_RE.search(i.title))   # before stripping
+        self.assertTrue(discovery._PGX_FORBIDDEN_RE.search(i.title))   # before stripping
         for text in (i.title, i.why):
             bare = self._strip(text, "Decreased Function", "ABCG2", "rosuvastatin", "A")
-            self.assertEqual(tools._PGX_FORBIDDEN_RE.findall(bare), [], text)
+            self.assertEqual(discovery._PGX_FORBIDDEN_RE.findall(bare), [], text)
 
     def test_c_negative_control_the_check_can_fail(self):
-        bad = tools._PGX_WHY + " and increase the dose"
-        bare = self._strip(bad, *tools._PGX_PLACEHOLDERS)
-        self.assertEqual(tools._PGX_FORBIDDEN_RE.findall(bare), ["increase", "dose"])
+        bad = discovery._PGX_WHY + " and increase the dose"
+        bare = self._strip(bad, *discovery._PGX_PLACEHOLDERS)
+        self.assertEqual(discovery._PGX_FORBIDDEN_RE.findall(bare), ["increase", "dose"])
 
     def test_d_why_says_what_cpic_has_and_refers_nobody_anywhere(self):
         """Why: original-feel O10 (owner). `why` states the fact (the phenotype, and that
@@ -734,7 +734,7 @@ class PgxSourceTests(unittest.TestCase):
         self.assertEqual(i.evidence.associations, [])
 
     def test_an_acmg_gene_makes_a_pharmacogene_insight_serious(self):
-        with mock.patch.object(tools, "_SERIOUS_GENES", frozenset({"CYP2C19"})):
+        with mock.patch.object(discovery, "_SERIOUS_GENES", frozenset({"CYP2C19"})):
             i = self.only(pgene("CYP2C19", "Poor Metabolizer", [pdrug("x", "A")]))
         self.assertEqual(i.sensitivity, "serious")
 
@@ -760,7 +760,7 @@ def stub_insight(id_, source="snpedia", *, grade="B", sensitivity="health",
 
 def stub_result(insights, *, total=None, withheld=0, notes=(), shortfall=(),
                 unavailable=None, gwas_note=None):
-    return tools._LensResult(list(insights), total if total is not None else
+    return discovery._LensResult(list(insights), total if total is not None else
                              len(insights), withheld, list(notes) + list(shortfall),
                              shortfall_notes=list(shortfall), unavailable=unavailable,
                              gwas_note=gwas_note)
@@ -775,7 +775,7 @@ def stub_sources(**by_name):
         if isinstance(r, Exception):
             raise r
         return r if r is not None else stub_result([])
-    with mock.patch.object(tools, "_deck_run", fake_run):
+    with mock.patch.object(discovery, "_deck_run", fake_run):
         yield
 
 
@@ -843,7 +843,7 @@ class RoundRobinTests(unittest.TestCase):
         lists = [[stub_insight(f"f{i}") for i in range(3)],
                  [stub_insight(f"s{i}") for i in range(2)],
                  [stub_insight("p0")]]
-        self.assertEqual([i.id for i in tools._round_robin(lists)],
+        self.assertEqual([i.id for i in discovery._round_robin(lists)],
                          ["f0", "s0", "p0", "f1", "s1", "f2"])
 
     def test_a_duplicate_id_costs_the_deck_no_slot(self):
@@ -852,11 +852,11 @@ class RoundRobinTests(unittest.TestCase):
         costs the deck no slot: source 2 contributes `c` in round 1, not in round 2."""
         lists = [[stub_insight("a"), stub_insight("b")],
                  [stub_insight("a"), stub_insight("c")]]
-        self.assertEqual([i.id for i in tools._round_robin(lists)], ["a", "c", "b"])
+        self.assertEqual([i.id for i in discovery._round_robin(lists)], ["a", "c", "b"])
 
     def test_the_first_source_to_offer_an_id_keeps_it(self):
         lists = [[stub_insight("x", "fun")], [stub_insight("x", "snpedia")]]
-        out = tools._round_robin(lists)
+        out = discovery._round_robin(lists)
         self.assertEqual([(i.id, i.source) for i in out], [("x", "fun")])
 
 
@@ -930,7 +930,7 @@ class DeckNoteTests(unittest.TestCase):
         out = self.deck(min_evidence="D", limit=25)
         self.assertEqual(out.withheld_below_evidence, 0)
         self.assertEqual([n for n in out.notes if "were withheld" in n], [])
-        self.assertNotIn("D", tools._LOWER_GRADE)
+        self.assertNotIn("D", discovery._LOWER_GRADE)
 
     def test_a_raising_source_becomes_one_note_and_the_others_are_still_shown(self):
         with stub_sources(surprising=NotFound("snpedia gone", entity="snpedia"),
@@ -988,12 +988,12 @@ class DeckNoteTests(unittest.TestCase):
         why the source below is `serious` and the hold-back note is asserted ABSENT."""
         src = stub_result([stub_insight(f"a{i}", sensitivity="serious")
                            for i in range(26)], total=99, withheld=2,
-                          notes=["a degrade note"], gwas_note=tools._gwas_absent_note())
+                          notes=["a degrade note"], gwas_note=discovery._gwas_absent_note())
         with stub_sources(surprising=src,
                           fun=NotFound("panel gone", entity="panel")):
             out = self.deck(limit=25)
         order = ["fun source unavailable: panel gone", "a degrade note",
-                 tools._gwas_absent_note(), tools._pgx_gap_note()]
+                 discovery._gwas_absent_note(), discovery._pgx_gap_note()]
         idx = [out.notes.index(n) for n in order]
         self.assertEqual(idx, sorted(idx), out.notes)
         rest = out.notes[idx[-1] + 1:]
@@ -1003,7 +1003,7 @@ class DeckNoteTests(unittest.TestCase):
         self.assertFalse([n for n in out.notes if "held back" in n], out.notes)
 
     def test_the_gwas_note_appears_once_though_two_sources_look_it_up(self):
-        note = tools._gwas_absent_note()
+        note = discovery._gwas_absent_note()
         with stub_sources(surprising=stub_result([stub_insight("a")], gwas_note=note),
                           good_news=stub_result([stub_insight("b")], gwas_note=note)):
             out = self.deck()
@@ -1015,13 +1015,13 @@ class DeckNoteTests(unittest.TestCase):
         for lens in ("highlights", "actionable"):
             with stub_sources(pharmacogenomics=NotFound("bundle gone", entity="pgx")):
                 out = self.deck(lens)
-            self.assertEqual([n for n in out.notes if n == tools._pgx_gap_note()],
-                             [tools._pgx_gap_note()], lens)
+            self.assertEqual([n for n in out.notes if n == discovery._pgx_gap_note()],
+                             [discovery._pgx_gap_note()], lens)
             with stub_sources(pharmacogenomics=stub_result([])):
-                self.assertIn(tools._pgx_gap_note(), self.deck(lens).notes, lens)
+                self.assertIn(discovery._pgx_gap_note(), self.deck(lens).notes, lens)
         for lens in ("surprising", "good_news", "risks", "fun", "polygenic_extremes"):
-            self.assertNotIn(tools._pgx_gap_note(), self.deck(lens).notes, lens)
-        self.assertNotRegex(tools._pgx_gap_note(),
+            self.assertNotIn(discovery._pgx_gap_note(), self.deck(lens).notes, lens)
+        self.assertNotRegex(discovery._pgx_gap_note(),
                             r"Metabolizer|Function|dose|your|you")
 
 
@@ -1131,8 +1131,8 @@ class TwinIdTests(unittest.TestCase):
         trait -- is on the page, labelled, with no note and no pointer. Before D49 this
         returned no rs671 at all and a held-back note."""
         with use(self.world("b", gwas=[_RS671_CARCINOMA])):
-            with mock.patch.object(tools, "_ACTIONABLE_SOURCES", ("pharmacogenomics",)), \
-                    mock.patch.object(tools, "_HIGHLIGHT_SOURCES",
+            with mock.patch.object(discovery, "_ACTIONABLE_SOURCES", ("pharmacogenomics",)), \
+                    mock.patch.object(discovery, "_HIGHLIGHT_SOURCES",
                                       ("surprising", "good_news")):
                 out = run(discover(limit=25))
         shown = [i for i in out.insights if i.id == "rs671"]
@@ -1163,13 +1163,13 @@ class DeckPagingTests(unittest.TestCase):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
         calls = []
-        real = tools._discover_prs
+        real = discovery._discover_prs
 
         def counted(*a, **kw):
             calls.append(a)
             return real(*a, **kw)
         with use(build_world(os.path.join(tmp, "w"), prs=_PRS_FULL)):
-            with mock.patch.object(tools, "_discover_prs", counted):
+            with mock.patch.object(discovery, "_discover_prs", counted):
                 run(discover(limit=25))
         self.assertEqual(len(calls), 1, calls)
 
@@ -1292,7 +1292,7 @@ class ActionableTests(unittest.TestCase):
         these. Hiding an item meant for a conversation with a clinician defeats the lens,
         so `sensitivity` is reported instead of used as a filter."""
         paths = self.world("l")
-        with mock.patch.object(tools, "_SERIOUS_GENES", frozenset({"CYP2C19"})), \
+        with mock.patch.object(discovery, "_SERIOUS_GENES", frozenset({"CYP2C19"})), \
                 pgx_genes(pgene("CYP2C19", "Poor Metabolizer", [pdrug("x", "A")])):
             out = self.act(paths, min_evidence="D", limit=25)
         self.assertEqual([(i.id, i.sensitivity) for i in out.insights][:1],
@@ -1300,12 +1300,12 @@ class ActionableTests(unittest.TestCase):
         self.assertFalse([n for n in out.notes if "held back" in n], out.notes)
 
     def test_only_the_two_actionability_values_reach_the_lens(self):
-        self.assertEqual(tools._ACTIONABLE_VALUES,
+        self.assertEqual(discovery._ACTIONABLE_VALUES,
                          ("prescribing", "lifestyle"))
         out = self.act(self.world("m"), min_evidence="D", limit=25)
         self.assertTrue(out.insights)
         for i in out.insights:
-            self.assertIn(i.actionability, tools._ACTIONABLE_VALUES, i.id)
+            self.assertIn(i.actionability, discovery._ACTIONABLE_VALUES, i.id)
 
 
 class UndeterminedModelTests(unittest.TestCase):

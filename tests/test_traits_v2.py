@@ -24,7 +24,7 @@ except ImportError:
     from tests import test_fun_traits as tf
 
 from mcp_server import genome_context, trait_panel
-from mcp_server import tools
+from mcp_server import config, discovery
 from mcp_server.schemas import DiscoverOut
 from mcp_server.tools import discover
 from tests import stamp_coverage
@@ -408,7 +408,7 @@ class AboConditionTests(ModelCase):
         model = SHIP_MODELS["abo_blood_group"]
         for pop in (None, "EUR", "AFR", "EAS"):
             for t in itertools.product(range(3), repeat=4):
-                got = tools._apply_rule(model, dict(zip("f b b2 o2".split(), t)), pop)
+                got = discovery._apply_rule(model, dict(zip("f b b2 o2".split(), t)), pop)
                 r = table.get(t)
                 want = (r.get("outcome_if_ancestry", {}).get(pop or "unknown", r["outcome"])
                         if r else "indeterminate")
@@ -430,7 +430,7 @@ class AboConditionTests(ModelCase):
                  ("TT", "GG", 100, "unexpected_allele")]
         for ref, alt, pos, want in cases:
             with self.subTest(ref=ref, alt=alt):
-                self.assertEqual(tools._classify_model_row(
+                self.assertEqual(discovery._classify_model_row(
                     {"pos": pos, "ref": ref, "alt": alt}, site), want)
 
 
@@ -498,7 +498,7 @@ class PolicyTests(ModelCase):
                     for unread in itertools.combinations(rsids, n):
                         known = [r for r in rsids if r not in unread]
                         for vals in itertools.product(range(3), repeat=len(known)):
-                            key = tools._resolve_unread(model, dict(zip(known, vals)),
+                            key = discovery._resolve_unread(model, dict(zip(known, vals)),
                                                         list(unread), pop)
                             with self.subTest(mid=mid, pop=pop, unread=unread, vals=vals):
                                 if key is not None:
@@ -809,7 +809,7 @@ class ModelLensTests(ModelCase):
                                   "can check against your own experience (curated evidence "
                                   "grade A).")
         self.assertEqual(abo.self_check, SHIP_MODELS["abo_blood_group"]["self_check"])
-        self.assertTrue(abo.evidence.basis.startswith(tools._FUN_BASIS_PREFIX))
+        self.assertTrue(abo.evidence.basis.startswith(discovery._FUN_BASIS_PREFIX))
 
     def test_ordering_counts_and_invariant(self):
         """Why: results with a determinate outcome come first, then indeterminate ones and
@@ -845,8 +845,8 @@ class ModelLensTests(ModelCase):
         bad = model_entry(9, category="x")
         self.setup_world(mpanel(models + [bad], [tf._entry()]), wgs=False)
         evals = iter(reasons[::-1])
-        with mock.patch.object(tools, "_determine_model",
-                               side_effect=lambda *a: tools._ModelEval(reason=next(evals))):
+        with mock.patch.object(discovery, "_determine_model",
+                               side_effect=lambda *a: discovery._ModelEval(reason=next(evals))):
             out = self.fun(population="EUR")
         want = ("9 model(s) were not determined from this genome and are listed after every "
                 "result with a determinate outcome (" + ", ".join(f"{r}: 1" for r in reasons) + ")")
@@ -945,7 +945,7 @@ class ModelLensTests(ModelCase):
         out = self.fun(population="EUR", limit=25)
         self.assertEqual(len(out.insights), 21)
         self.assertFalse(out.truncated)
-        self.assertLessEqual(len(out.model_dump_json()), tools.config.max_response_chars())
+        self.assertLessEqual(len(out.model_dump_json()), config.max_response_chars())
 
     def test_ref_mismatch_hard_stop_logs_once(self):
         """Why: a wrong panel reference base must stop the model and be logged once per
@@ -1073,10 +1073,10 @@ class AncestryInferenceTests(ModelCase):
         def anc(conf, afr, pop="EUR"):
             return AncestryOut(superpopulation=pop, confidence=conf, markers_used=30,
                                posteriors={"AFR": afr, "EUR": conf})
-        self.assertTrue(tools._ancestry_decisive(anc(0.99, 0.01)))
-        self.assertFalse(tools._ancestry_decisive(anc(0.989, 0.01)))
-        self.assertFalse(tools._ancestry_decisive(anc(0.99, 0.011)))
-        self.assertFalse(tools._ancestry_decisive(anc(0.999, 0.0, pop=None)))
+        self.assertTrue(discovery._ancestry_decisive(anc(0.99, 0.01)))
+        self.assertFalse(discovery._ancestry_decisive(anc(0.989, 0.01)))
+        self.assertFalse(discovery._ancestry_decisive(anc(0.99, 0.011)))
+        self.assertFalse(discovery._ancestry_decisive(anc(0.999, 0.0, pop=None)))
 
 
 class ChrPrefixedGenomeTests(ModelCase):
@@ -1143,8 +1143,8 @@ class RobustnessTests(unittest.TestCase):
         fixed token instead."""
         model = trait_panel._validate_model(model_entry(), 0)[0]
         conn = tf._genome([("11", 50000, "G", "A", "0/0"), ("11", 50050, "T", "C", "0/0")])
-        with mock.patch.object(tools, "_resolve_unread", return_value=None):
-            ev = tools._determine_model(conn, model, genome_context.GenotypeContext(), None)
+        with mock.patch.object(discovery, "_resolve_unread", return_value=None):
+            ev = discovery._determine_model(conn, model, genome_context.GenotypeContext(), None)
         self.assertEqual((ev.outcome_key, ev.reason), (None, "no_call"))
 
 

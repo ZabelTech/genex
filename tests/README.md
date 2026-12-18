@@ -60,6 +60,10 @@ The checked paths and lint rules live in `pyproject.toml`. Add each new shared
 module to both path lists as it lands. On the M1 baseline, Ruff reported no
 pilot diagnostics and mypy reported 16. To review legacy lint diagnostics
 separately, run `python -m ruff check --config 'include = ["*.py"]' .`.
+Ruff covers all seven feature modules. The existing findings and discovery
+implementations still have untyped functions. Review those diagnostics with
+`python -m mypy mcp_server/findings.py mcp_server/discovery.py` separately
+from the required typed paths.
 
 ## Focused checks
 
@@ -81,7 +85,7 @@ python -m unittest -v tests.test_decisions tests.test_review_clinical
 | PRS scoring or cache validity | `mcp_server/trait_rules.py`, `mcp_server/scoring.py`, `mcp_server/prs_store.py`, `build_prs_precomputed.py`, `mcp_server/prs_lock.py`, `build_prs_distributions.py`, `mcp_server/prs_refresh.py`, `mcp_server/polygenic_scores.py` | `tests.test_decisions.ScoreTests` `tests.test_prs_store` `tests.test_review_prs` `tests.test_independent_evidence` `tests.test_prs_lock` `tests.test_prs.PrsAutoRefreshTests` | 65 |
 | Summary reads or pagination | `mcp_server/findings.py`, `mcp_server/rarity.py`, `mcp_server/summary_checks.py`, `mcp_server/availability.py`, `mcp_server/variant_stats.py`, `mcp_server/sqlite_checks.py`, `build_genome_summary.py`, `mcp_server/genome_summary.py`, `mcp_server/tool_guard.py`, `mcp_server/resources.py` | `tests.test_review_ingest.IngestReview.test_summary_cannot_mix_genomes_during_publication` `tests.test_review_evidence` `tests.test_tool_guard` `tests.test_variant_stats` `tests.test_summary_hooks` `tests.test_api_upgrades` `tests.test_sqlite_checks` | 194 |
 | Upload state or startup | `webapp.py`, `upload_jobs.py`, `upload_publication` in `mcp_server/config.py` | `tests.test_review_ingest` `tests.test_publication_decisions` `tests.test_prepare_catalogs` `tests.test_allele_frequencies.WiringTests` | 59 |
-| Public MCP surface | `mcp_server/literature.py`, `mcp_server/retrieval.py`, `mcp_server/server.py` and registrations in `mcp_server/resources.py` and `mcp_server/tools.py` | `tests.test_retrieval` `tests.test_service_auth` `tests.test_steering_text` `tests.test_import_boundaries` `tests.test_interface_contract` | 73 |
+| Public MCP surface | `mcp_server/discovery.py`, `mcp_server/literature.py`, `mcp_server/retrieval.py`, `mcp_server/server.py` and registrations in `mcp_server/resources.py` and `mcp_server/tools.py` | `tests.test_discover` `tests.test_retrieval` `tests.test_service_auth` `tests.test_steering_text` `tests.test_import_boundaries` `tests.test_interface_contract` | 164 |
 
 Counts refer to the reviewed IDs in [inventory.txt](inventory.txt).
 

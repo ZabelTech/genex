@@ -50,7 +50,7 @@ def gene_symbol(geneinfo_value: str) -> str | None:
     gene listed second: dbSNP writes `LOC100996442:100996442|BRCA1:672` for variants in an
     overlapping locus, so `discover`'s `sensitivity` gene rule — which is what holds a
     BRCA1 finding out of the default deck — never saw the symbol that matters. Downstream
-    readers split this on non-alphanumerics (`tools._gene_tokens`), so a composite value
+    readers split this on non-alphanumerics (`discovery._gene_tokens`), so a composite value
     is matched symbol by symbol and the same convention as the curated panel's
     `HERC2/OCA2` is used for display."""
     if not geneinfo_value or geneinfo_value == ".":

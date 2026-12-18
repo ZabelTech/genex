@@ -29,7 +29,7 @@ import build_prs_precomputed as precompute
 from mcp_server import polygenic_scores as prs_feature
 from mcp_server import trait_rules
 from mcp_server.errors import GenoscopeError
-from mcp_server import prs_store, scoring, tools
+from mcp_server import discovery, prs_store, scoring, tools
 from mcp_server.genotypes import gt_alleles
 from mcp_server.prs_store import precompute_fresh
 from mcp_server.schemas import ErrorOut
@@ -119,7 +119,7 @@ class PrsRegressionTests(unittest.TestCase):
         self.build_catalog(genotypes=["1|1"] * 500 + ["1|0"] * 3)
         self.score_genome()
         self.assertEqual(self.factor().percentile, 50.3)
-        result = tools._discover_prs("EUR", "B", 10, 0)
+        result = discovery._discover_prs("EUR", "B", 10, 0)
         self.assertEqual(
             result.base_rate.traits_in_tails, 0,
             "Only 3/503 scores are lower. The other 500 tie the sample.",
@@ -263,7 +263,7 @@ class PrsRegressionTests(unittest.TestCase):
         f = self.factor()
         self.assertIn("estimated_coverage", f.caveats)
         self.assertEqual(trait_rules.grade_prs(["estimated_coverage"], None), "C")
-        self.assertIn("estimated", tools._prs_basis(f.coverage, f.caveats, None))
+        self.assertIn("estimated", discovery._prs_basis(f.coverage, f.caveats, None))
 
     def assert_stale_score_withheld(self):
         # Observe the public response while a rebuild cannot race the read.

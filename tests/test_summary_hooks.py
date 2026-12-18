@@ -32,7 +32,7 @@ except ImportError:  # pragma: no cover — `python -m unittest tests.test_summa
 import build_genome_summary
 from mcp_server import findings
 from mcp_server import ancestry_inference, availability, retrieval, summary_checks, trait_panel
-from mcp_server import config, prs_store, tools
+from mcp_server import config, prs_store
 from mcp_server.app import mcp
 from mcp_server.errors import NotFound
 from mcp_server.schemas import AncestryOut, AncestrySummary, ErrorOut, Finding, GenomeSummaryOut, VariantCounts
@@ -1098,7 +1098,7 @@ class MoreResultsTests(_LitCase):
         a "comprehensive" answer is owed every result, not the first page and a count, so
         the flag itself, both briefings and the skill say to fetch every page then."""
         out = run(query_findings(limit=2))
-        skill = (pathlib.Path(tools.__file__).parent.parent / "skills" / "genoscope"
+        skill = (pathlib.Path(__file__).resolve().parents[1] / "skills" / "genoscope"
                  / "SKILL.md").read_text(encoding="utf-8")
         from mcp_server import app, prompts
         for where, text in (("more_results", out.more_results),

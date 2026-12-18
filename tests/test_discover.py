@@ -26,11 +26,11 @@ import build_prs_precomputed
 import build_pubtypes
 from mcp_server import findings, rarity
 from mcp_server import call_quality, trait_rules
-from mcp_server import scoring, tools, usage
+from mcp_server import discovery, scoring, usage
 from mcp_server.polygenic_scores import PERF_MISSING_NOTE
 from mcp_server.app import mcp
-from mcp_server.schemas import (DiscoverOut, ErrorOut, Evidence, Finding, FindingsOut,
-                                Insight, LiteratureOut, PrsOut)
+from mcp_server.schemas import (CallQuality, DiscoverOut, ErrorOut, Evidence, Finding,
+                                FindingsOut, Insight, LiteratureOut, PrsOut, Rarity)
 from mcp_server.tools import (discover, polygenic_scores, query_findings,
                               search_literature)
 
@@ -509,21 +509,21 @@ class PureHelperTests(unittest.TestCase):
         self.assertEqual(f(97.5, "AFR"), "higher than about 98% of AFR reference individuals")
 
     def test_titles(self):
-        t = tools._genotype_title
+        t = discovery._genotype_title
         self.assertEqual(t("ACTN3", "rs1815739", "(C;T)", "sprint"), "ACTN3 (C;T): sprint")
         self.assertEqual(t(None, "rs1815739", "(C;T)", "sprint"), "rs1815739 (C;T): sprint")
         self.assertEqual(t("ACTN3", "rs1815739", "(C;T)", None), "ACTN3 (C;T)")
         self.assertEqual(t("ACTN3", "rs1815739", "(C;T)", ""), "ACTN3 (C;T)")
         self.assertEqual(t(None, "rs1815739", "(C;T)", None), "rs1815739 (C;T)")
-        self.assertEqual(tools._genoset_title("a summary", "gs123"), "a summary")
-        self.assertEqual(tools._genoset_title(None, "gs123"), "gs123")
-        self.assertEqual(tools._genoset_title("", "gs123"), "gs123")
-        self.assertEqual(tools._prs_title("Height", "EFO_1", "PGS1"), "Height")
-        self.assertEqual(tools._prs_title(None, "EFO_1", "PGS1"), "EFO_1")
-        self.assertEqual(tools._prs_title(None, None, "PGS1"), "PGS1")
+        self.assertEqual(discovery._genoset_title("a summary", "gs123"), "a summary")
+        self.assertEqual(discovery._genoset_title(None, "gs123"), "gs123")
+        self.assertEqual(discovery._genoset_title("", "gs123"), "gs123")
+        self.assertEqual(discovery._prs_title("Height", "EFO_1", "PGS1"), "Height")
+        self.assertEqual(discovery._prs_title(None, "EFO_1", "PGS1"), "EFO_1")
+        self.assertEqual(discovery._prs_title(None, None, "PGS1"), "PGS1")
 
     def test_why_per_lens(self):
-        w = tools._why
+        w = discovery._why
         self.assertEqual(
             w("surprising", kind="genotype", magnitude=2.0, pop="EUR",
               rarity_phrase="about 1 in 50 people of EUR ancestry"),
@@ -539,7 +539,7 @@ class PureHelperTests(unittest.TestCase):
                          "SNPedia rates this genotype combination Bad (magnitude 2.5).")
 
     def test_why_prs_boundaries(self):
-        w = lambda p: tools._why("polygenic_extremes", percentile=p,
+        w = lambda p: discovery._why("polygenic_extremes", percentile=p,
                                  reference_population="EUR")
         art = " A value beyond every reference individual can also indicate a scoring artifact."
         self.assertEqual(w(100.0), "In the top <0.1% of EUR reference individuals for this "
@@ -575,7 +575,7 @@ class PureHelperTests(unittest.TestCase):
         self.assertFalse(lc(10, 20, "PASS"))         # thresholds are strict <
 
     def test_snpedia_basis_strings(self):
-        b = tools._snpedia_basis
+        b = discovery._snpedia_basis
         self.assertEqual(b(6, 5, 0, 4), "cites 6 papers; 5 in local corpus, best is a "
                                         "meta-analysis, systematic review or guideline (tier 4)")
         self.assertEqual(b(3, 0, 0, None), "cites 3 papers; none in local corpus")
@@ -591,7 +591,7 @@ class PureHelperTests(unittest.TestCase):
                                         "controlled or comparative study (tier 3)")
 
     def test_grade_from_tiers(self):
-        g = tools._grade_from_tiers
+        g = discovery._grade_from_tiers
         self.assertEqual([g([4, 1]), g([3]), g([2, 1]), g([1]), g([])],
                          ["A", "B", "C", "C", "D"])
 
@@ -600,13 +600,13 @@ class PureHelperTests(unittest.TestCase):
         coerces); pmids list excludes retracted + absent, tier desc then NUMERIC pmid."""
         tiers = {"999": (4, False), "1001": (4, False), "1002": (3, False),
                  "1010": (1, False), "1007": (4, True)}
-        ev = tools._evidence_for(["1010", "1002", "1001", "999", "1007", "1099"], tiers)
+        ev = discovery._evidence_for(["1010", "1002", "1001", "999", "1007", "1099"], tiers)
         self.assertEqual(ev.pmids, ["999", "1001", "1002", "1010"])  # 999 < 1001 numerically
         self.assertEqual(ev.grade, "A")
         self.assertEqual(ev.basis, "cites 6 papers; 5 in local corpus (1 retracted, "
                                    "excluded), best is a meta-analysis, systematic review "
                                    "or guideline (tier 4)")
-        only_null = tools._evidence_for(["1010"], tiers)
+        only_null = discovery._evidence_for(["1010"], tiers)
         self.assertEqual(only_null.grade, "C")
 
     def test_grade_prs_table(self):
@@ -622,7 +622,7 @@ class PureHelperTests(unittest.TestCase):
         self.assertEqual(g(["palindromic", "foo"], "reference_population_mismatch"), "D")
 
     def test_prs_basis_strings(self):
-        b = tools._prs_basis
+        b = discovery._prs_basis
         self.assertEqual(b(0.97, [], None), "published PGS Catalog score; coverage 0.97; "
                                             "no validation metric stored")
         self.assertEqual(b(0.97, ["palindromic"], None),
@@ -648,17 +648,17 @@ class PureHelperTests(unittest.TestCase):
 
     def test_lens_key_low_confidence_sorts_last_then_lens_keys(self):
         ev = lambda g: Evidence(grade=g, basis="b")
-        mk = lambda id_, mag, g, low, freq=0.02: tools._Cand(
+        mk = lambda id_, mag, g, low, freq=0.02: discovery._Cand(
             kind="genotype", id=id_, title="t", evidence=ev(g), magnitude=mag, repute="Good",
-            rarity=tools.Rarity(population="EUR", genotype_freq=freq, phrase="p"),
-            call=tools.CallQuality(low_confidence=low))
+            rarity=Rarity(population="EUR", genotype_freq=freq, phrase="p"),
+            call=CallQuality(low_confidence=low))
         a, b, c = mk("a", 2.0, "B", False), mk("b", 5.0, "A", False), mk("c", 9.0, "A", True, 0.001)
-        self.assertEqual([x.id for x in sorted([c, a, b], key=lambda x: tools._lens_key("good_news", x))],
+        self.assertEqual([x.id for x in sorted([c, a, b], key=lambda x: discovery._lens_key("good_news", x))],
                          ["b", "a", "c"])             # grade, then magnitude; low-conf last
-        self.assertEqual([x.id for x in sorted([c, a, b], key=lambda x: tools._lens_key("risks", x))],
+        self.assertEqual([x.id for x in sorted([c, a, b], key=lambda x: discovery._lens_key("risks", x))],
                          ["b", "a", "c"])             # magnitude desc, low-conf last
         d = mk("d", 1.0, "D", False, 0.01)
-        self.assertEqual([x.id for x in sorted([a, b, c, d], key=lambda x: tools._lens_key("surprising", x))],
+        self.assertEqual([x.id for x in sorted([a, b, c, d], key=lambda x: discovery._lens_key("surprising", x))],
                          ["d", "b", "a", "c"])        # freq asc: d(0.01) first, c last
 
 
@@ -818,7 +818,7 @@ class DiscoverGenotypeTests(_WorldCase):
                                "or comparative study (tier 3)"))
         # rs203 (C) is absorbed into rs201's clump in the output; grade it directly.
         # _discover_evidence is below the prefix, which is added at insight construction.
-        ev_rs, _ev_gs, _notes = tools._discover_evidence(["rs203"], [])
+        ev_rs, _ev_gs, _notes = discovery._discover_evidence(["rs203"], [])
         self.assertEqual(ev_rs["rs203"].grade, "C")
         self.assertEqual((e("rs108").grade, e("rs108").basis),
                          ("C", px + "cites 1 paper; 1 in local corpus, best is an untyped "
@@ -1528,7 +1528,7 @@ class DiscoverPrsAllMismatchTests(_WorldCase):
 
     def test_notes_exist_once_on_both_layers(self):
         """`_discover_prs` owns the notes; `_discover` must not duplicate them."""
-        inner = tools._discover_prs("AFR", "B", 5, 0)
+        inner = discovery._discover_prs("AFR", "B", 5, 0)
         outer = run(discover(lens="polygenic_extremes", population="AFR", min_evidence="B"))
         self.assertEqual(inner.notes, outer.notes)
         self.assertEqual(len(outer.notes), len(set(outer.notes)))

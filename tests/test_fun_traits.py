@@ -25,7 +25,6 @@ except ImportError:
     from tests import test_discover as td
 
 from mcp_server import genome_context, trait_panel
-from mcp_server import tools
 from mcp_server.app import mcp
 from mcp_server.schemas import DiscoverOut, ErrorOut
 from mcp_server.tools import (discover, polygenic_scores, query_findings, query_variant,
@@ -755,8 +754,8 @@ class LensFieldTests(FunCase):
             self.assertNotEqual(without.model_dump_json(), with_panel, lens)
             self.assertIn(f"fun source unavailable: {trait_panel.load_panel().fatal}",
                           without.notes)
-            trait_panel.PANEL_PATH = tools.os.path.join(
-                tools.os.path.dirname(tools.__file__), "traits_panel.json")
+            trait_panel.PANEL_PATH = os.path.join(
+                os.path.dirname(trait_panel.__file__), "traits_panel.json")
             trait_panel._PANEL_CACHE = None
 
 

@@ -729,7 +729,7 @@ class ValidationTests(_PerfWorld):
     def test_zero_evaluations(self):
         """No published evaluation is a fact about the score: C at most, whatever the
         person's population (D10), with the reason named."""
-        from mcp_server.tools import _prs_basis
+        from mcp_server.discovery import _prs_basis
         from mcp_server.trait_rules import grade_prs
         for pop in ("EUR", None):
             f = self.by_id(self.scores(population=pop))["PGS003"]
@@ -984,7 +984,7 @@ class GradeRuleTests(unittest.TestCase):
         """`_prs_basis` keeps the old string without validation; with validation it never
         also says 'no validation metric stored'."""
         from mcp_server.schemas import PrsValidation
-        from mcp_server.tools import _prs_basis
+        from mcp_server.discovery import _prs_basis
         self.assertEqual(_prs_basis(0.99, [], None),
                          "published PGS Catalog score; coverage 0.99; no validation metric stored")
         v = PrsValidation(evaluations=1, external_evaluations=0, ancestries=["EUR"],
