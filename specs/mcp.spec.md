@@ -378,11 +378,11 @@ caching/throttle/`httpx` scaffolding is still built so they drop in later.
 |---|---|---|---|---|---|
 | `genome_summary` | `tools.py` | `result.sqlite` × `snpedia.db` × `pubmed.sqlite` × `prs.db`; stored stats in `meta` | ms from stored stats, **20.7 s** on a live scan | the opening overview, and `next` calls to make | no |
 | `discover` | `tools.py` | `result.sqlite` × `snpedia.db` × `pubmed.sqlite` × `prs.db` × `gwas.db` × `pgx_panel.json` (**never** `clinvar.db`) | **1.2–3.7 s**, by lens | "what is interesting about my genome", through seven lenses | no |
-| `query_variant` | `tools.py` | `result.sqlite` (+ `variant_freq`, `callable_regions`) | **0.00 s** | the raw call at one rsID or position | no |
-| `query_findings` | `tools.py` | `result.sqlite` × `snpedia.db` × `pubmed.sqlite` | **6.17 s** | annotated genotypes by rsID, gene, chrom or keyword; one genoset by id; the by-id SNPedia page | no |
-| `infer_ancestry` | `tools.py` | `result.sqlite` × `snpedia.db` (HapMap frequencies) | **1.13 s** | the superpopulation hint other tools take as `population=` | no |
-| `search_literature` | `tools.py` | `data/pubmed.sqlite` (+ full-text manifest) | **0.74 s** | one paper by PMID, or the local full-text search | no |
-| `polygenic_scores` | `tools.py` | `result.sqlite` × `data/prs.db` (+ `prs_performance.db`) | **0.80 s** | published PGS Catalog scores for a trait, score or topic | no |
+| `query_variant` | `variant_lookup.py` | `result.sqlite` (+ `variant_freq`, `callable_regions`) | **0.00 s** | the raw call at one rsID or position | no |
+| `query_findings` | `findings.py` | `result.sqlite` × `snpedia.db` × `pubmed.sqlite` | **6.17 s** | annotated genotypes by rsID, gene, chrom or keyword; one genoset by id; the by-id SNPedia page | no |
+| `infer_ancestry` | `ancestry.py` | `result.sqlite` × `snpedia.db` (HapMap frequencies) | **1.13 s** | the superpopulation hint other tools take as `population=` | no |
+| `search_literature` | `literature.py` | `data/pubmed.sqlite` (+ full-text manifest) | **0.74 s** | one paper by PMID, or the local full-text search | no |
+| `polygenic_scores` | `polygenic_scores.py` | `result.sqlite` × `data/prs.db` (+ `prs_performance.db`) | **0.80 s** | published PGS Catalog scores for a trait, score or topic | no |
 | `pharmacogenomics` | `pgx.py` | `result.sqlite` × `mcp_server/pgx_panel.json` | **0.02 s** | CPIC diplotypes, phenotypes and drug pairs for 11 genes | no |
 | `lineage` | `lineage.py` | `result.sqlite` × `lineage_mt.json` / `lineage_y.json` / `archaic_panel.json` / `finer_ancestry.db` | **1.77 s** | deep ancestry: haplogroups, archaic alleles, closest reference groups (see "Lineage (deep ancestry)" below) | no |
 | `clinical_variants` | `clinical.py` | `result.sqlite` × `data/clinvar.db` × `acmg_sf.json` | not measured | ClinVar pathogenic / likely pathogenic findings, ACMG SF v3.3 status | **yes (both gates)** |

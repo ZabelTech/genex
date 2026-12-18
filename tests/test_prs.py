@@ -1503,7 +1503,7 @@ time.sleep(60)
 
 
 def _emitted_prs_caveats():
-    """The caveat tokens `_polygenic_scores` can attach to a RiskFactor, read out of the
+    """The caveat tokens `read_scores` can attach to a RiskFactor, read out of the
     SOURCE rather than typed here: every string literal appended to a `caveats` list in
     that function. Returns (tokens, appends, literal_appends): the two counts let the
     caller check the scan actually read every append, so an append of a COMPUTED token
@@ -1512,10 +1512,10 @@ def _emitted_prs_caveats():
     import ast
     import inspect
 
-    from mcp_server import tools
-    src = inspect.getsource(tools)
+    from mcp_server.polygenic_scores import read_scores
+    src = inspect.getsource(read_scores)
     fn = next(n for n in ast.walk(ast.parse(src))
-              if isinstance(n, ast.FunctionDef) and n.name == "_polygenic_scores")
+              if isinstance(n, ast.FunctionDef) and n.name == read_scores.__name__)
     tokens, appends, literal_appends = set(), 0, 0
     for node in ast.walk(fn):
         if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
@@ -1551,7 +1551,7 @@ class PrsCaveatRegistrationTests(unittest.TestCase):
                          "see its token; register it by hand and relax this check")
         self.assertEqual(tokens, set(PRS_CAVEAT_CAP),
                          "PRS_CAVEAT_CAP must hold exactly the tokens "
-                         "_polygenic_scores emits: decide a grade cap for a new one, or "
+                         "read_scores emits: decide a grade cap for a new one, or "
                          "drop the stale entry")
 
     def test_caps_are_from_the_grade_vocabulary(self):

@@ -5,7 +5,7 @@ from collections.abc import Callable, Iterable
 from .schemas import RiskFactor
 
 GRADE_ORDER = {"A": 0, "B": 1, "C": 2, "D": 3}   # ascending = best first; null -> 4
-# Every caveat token `_polygenic_scores` can put on a `RiskFactor`, mapped to the grade
+# Every caveat token `polygenic_scores.read_scores` can put on a `RiskFactor`, mapped to the grade
 # cap its meaning justifies ("C" = at most C; None = no cap, B still reachable). A token
 # our own code emits is known BY DEFINITION, so it belongs here with a decision; the
 # fail-closed D in `grade_prs` is the net for a token that is NOT ours — from data, or
@@ -13,7 +13,7 @@ GRADE_ORDER = {"A": 0, "B": 1, "C": 2, "D": 3}   # ascending = best first; null 
 # was a registration bug: `_prs_basis` then printed "unrecognised caveat 'x'", which is
 # false about a string this file writes.
 # `tests/test_prs.py::PrsCaveatRegistrationTests` derives the emitted set from the AST of
-# `_polygenic_scores`, so adding a token without a decision here fails the suite.
+# `polygenic_scores.read_scores`, so adding a token without a decision here fails the suite.
 PRS_CAVEAT_CAP = {
     # (1) The published EVIDENCE is weak (api-upgrades D4): B additionally requires an
     # evaluation in the person's superpopulation, so the absence of one caps at C.
@@ -53,7 +53,7 @@ def grade_prs(caveats: Iterable[str], ancestry_flag: str | None) -> str:
     """B..D (never A) for a PGS Catalog score: the worst cap over the caveats present in
     `PRS_CAVEAT_CAP`, with `ancestry_flag` capping at C (api-upgrades D4). A caveat that
     table does not classify is D, fail closed — that net is for a token from data or from
-    unclassified future code, never for one `_polygenic_scores` emits (pinned by
+    unclassified future code, never for one `polygenic_scores.read_scores` emits (pinned by
     test_prs.PrsCaveatRegistrationTests)."""
     caps = [PRS_CAVEAT_CAP.get(c, "D") for c in caveats]
     if "D" in caps:

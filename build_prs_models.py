@@ -79,7 +79,7 @@ CREATE INDEX IF NOT EXISTS idx_prs_score_topics_topic ON prs_score_topics(topic)
 #   - additive (summed directly): `beta` and the already-log-transformed ratios
 #     `log(OR)`/`ln(OR)`/`log(HR)` — their effect_weight column is already log-space.
 #   - raw ratios (log-transformed at scoring time): bare `OR`/`HR`.
-# The scoring code (tools._polygenic_scores, build_prs_distributions._accumulate)
+# The scoring code (polygenic_scores.read_scores, build_prs_distributions._accumulate)
 # log()s ONLY the bare `OR`/`HR` tokens, so the additive scales fall through and are
 # summed as-is. `NR` (scale not reported) and custom scales (metaGRS, Dosage, …) stay
 # skipped — their weights can't be safely summed. Accepting log(OR)/log(HR) is what

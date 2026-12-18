@@ -853,8 +853,8 @@ class ValidationTests(_PerfWorld):
     def test_malformed_performance_values_degrade_with_unreadable_note(self):
         """A file whose values have the wrong type must not crash polygenic_scores,
         discover or genome_summary; the note says unreadable (not 'not built')."""
-        from mcp_server.tools import (_PERF_UNREADABLE_NOTE, discover, genome_summary,
-                                      polygenic_scores)
+        from mcp_server.polygenic_scores import PERF_UNREADABLE_NOTE
+        from mcp_server.tools import discover, genome_summary, polygenic_scores
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         bad = build_perf(d, _PPM, _PSS, _DEV)
@@ -865,9 +865,9 @@ class ValidationTests(_PerfWorld):
             out = run(polygenic_scores(limit=100, population="EUR"))
             di = run(discover(lens="polygenic_extremes", population="EUR"))
             gs = run(genome_summary())
-        self.assertEqual(out.notes, [_PERF_UNREADABLE_NOTE])
+        self.assertEqual(out.notes, [PERF_UNREADABLE_NOTE])
         self.assertTrue(all(f.validation is None for f in out.factors))
-        self.assertIn(_PERF_UNREADABLE_NOTE, di.notes)
+        self.assertIn(PERF_UNREADABLE_NOTE, di.notes)
         self.assertFalse(any("polygenic scores are not precomputed" in n for n in gs.notes))
 
     def test_no_note_when_file_present_even_for_empty_page(self):
@@ -882,10 +882,10 @@ class PerfMissingTests(_PerfWorld):
         """With the performance file absent, validation is null, grades are exactly the
         pre-feature ones, and a single note says so on every path including empty ones
         (an empty result must not look like a clean bill)."""
-        from mcp_server.tools import _PERF_MISSING_NOTE
+        from mcp_server.polygenic_scores import PERF_MISSING_NOTE
         from mcp_server.trait_rules import grade_prs
         out = self.scores(perf=False, population="EUR")
-        self.assertEqual(out.notes, [_PERF_MISSING_NOTE])
+        self.assertEqual(out.notes, [PERF_MISSING_NOTE])
         for f in out.factors:
             self.assertIsNone(f.validation)
             self.assertEqual(grade_prs(f.caveats, f.ancestry_flag), "B")
@@ -893,33 +893,34 @@ class PerfMissingTests(_PerfWorld):
         for kw in ({"trait": "nomatchtrait"}, {"offset": 99}, {"min_coverage": 1.5},
                    {"best_per_trait": True}):
             o = self.scores(perf=False, **kw)
-            self.assertEqual(o.notes[0], _PERF_MISSING_NOTE, kw)
-            self.assertEqual(o.notes.count(_PERF_MISSING_NOTE), 1, kw)
+            self.assertEqual(o.notes[0], PERF_MISSING_NOTE, kw)
+            self.assertEqual(o.notes.count(PERF_MISSING_NOTE), 1, kw)
 
     def test_missing_table_is_treated_as_missing_file(self):
         """A file without the table (corrupt or wrong file) degrades the same way."""
-        from mcp_server.tools import _PERF_MISSING_NOTE
+        from mcp_server.polygenic_scores import PERF_MISSING_NOTE
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         bad = os.path.join(d, "bad.db")
         c = sqlite3.connect(bad); c.execute("CREATE TABLE other(x)"); c.commit(); c.close()
         out = self.scores(perf=bad)
-        self.assertEqual(out.notes, [_PERF_MISSING_NOTE])
+        self.assertEqual(out.notes, [PERF_MISSING_NOTE])
         self.assertTrue(all(f.validation is None for f in out.factors))
         junk = os.path.join(d, "junk.db")
         with open(junk, "wb") as fh:
             fh.write(b"not a sqlite file" * 100)
-        self.assertEqual(self.scores(perf=junk).notes, [_PERF_MISSING_NOTE])
+        self.assertEqual(self.scores(perf=junk).notes, [PERF_MISSING_NOTE])
 
     def test_discover_carries_the_note_once_on_every_path(self):
         """discover grades without the validation signal in this state, so it must say so
         once, even when there is nothing in a tail (fail loud)."""
-        from mcp_server.tools import _PERF_MISSING_NOTE, discover
+        from mcp_server.polygenic_scores import PERF_MISSING_NOTE
+        from mcp_server.tools import discover
         with use(self.paths), perf_db(_NO_PERF):
             out = run(discover(lens="polygenic_extremes", population="EUR"))
-        self.assertEqual(out.notes.count(_PERF_MISSING_NOTE), 1)
+        self.assertEqual(out.notes.count(PERF_MISSING_NOTE), 1)
         self.assertIn("no trait in a tail", " ".join(out.notes))
-        self.assertEqual(out.notes[-1], _PERF_MISSING_NOTE)
+        self.assertEqual(out.notes[-1], PERF_MISSING_NOTE)
         for i in out.insights:
             self.assertIn("no validation metric stored", i.evidence.basis)
 

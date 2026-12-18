@@ -27,6 +27,7 @@ import build_pubtypes
 from mcp_server import findings, rarity
 from mcp_server import call_quality, trait_rules
 from mcp_server import scoring, tools, usage
+from mcp_server.polygenic_scores import PERF_MISSING_NOTE
 from mcp_server.app import mcp
 from mcp_server.schemas import (DiscoverOut, ErrorOut, Evidence, Finding, FindingsOut,
                                 Insight, LiteratureOut, PrsOut)
@@ -1523,7 +1524,7 @@ class DiscoverPrsAllMismatchTests(_WorldCase):
             "scores); pass min_evidence='C' to include them",
             # api-upgrades 1.4: no performance file in this fixture, so grading ran
             # without the validation signal and discover says so, once.
-            tools._PERF_MISSING_NOTE])
+            PERF_MISSING_NOTE])
 
     def test_notes_exist_once_on_both_layers(self):
         """`_discover_prs` owns the notes; `_discover` must not duplicate them."""

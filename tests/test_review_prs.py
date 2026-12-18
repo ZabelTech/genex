@@ -26,7 +26,9 @@ import build_callable_regions as coverage
 import build_prs_distributions as panel
 import build_prs_models as catalog
 import build_prs_precomputed as precompute
+from mcp_server import polygenic_scores as prs_feature
 from mcp_server import trait_rules
+from mcp_server.errors import GenoscopeError
 from mcp_server import prs_store, scoring, tools
 from mcp_server.genotypes import gt_alleles
 from mcp_server.prs_store import precompute_fresh
@@ -97,7 +99,7 @@ class PrsRegressionTests(unittest.TestCase):
             return precompute.main(["--genome", self.genome, "--prs", self.prs])
 
     def factor(self):
-        return tools._polygenic_scores(
+        return prs_feature.read_scores(
             None, "PGS1", None, 0, "EUR", "coverage_desc", 1, 0
         ).factors[0]
 
@@ -537,7 +539,7 @@ class PrsRegressionTests(unittest.TestCase):
         for builder, kwargs in ((panel.build, {}), (panel.build_parallel, {"jobs": 2})):
             builder(self.prs, vcf, str(samples), "test", 1, True, fill_eaf=True, **kwargs)
             self.assertEqual(self.refresh(), 0)
-            out = tools._polygenic_scores(None, None, None, 0, "EUR", "coverage_desc", 10, 0)
+            out = prs_feature.read_scores(None, None, None, 0, "EUR", "coverage_desc", 10, 0)
             actual = {f.score_id: (f.raw_score, f.coverage, f.percentile) for f in out.factors}
             for sid, expected in {
                 "SNV": (0, 0, 50), "INS": (0, 0, 50),
@@ -615,7 +617,7 @@ class PrsRegressionTests(unittest.TestCase):
 
         with patch.object(prs_store, "distributions_current", side_effect=swap) as changed, \
              patch("mcp_server.prs_refresh.refresh_prs_precompute", return_value=False):
-            with self.assertRaisesRegex(tools.GenoscopeError, "catalog changed"):
+            with self.assertRaisesRegex(GenoscopeError, "catalog changed"):
                 self.factor()
             changed.assert_called_once()
             self.assertFalse(Path(new).exists())

@@ -3,7 +3,7 @@
 Status: **implemented.** Source: `improvements.spec.md` B, superseding the v2
 single-trait sketch. Ships `build_prs_models.py` + `build_prs_distributions.py`, the
 `prs` data source (`mcp_server/config.py`), `RiskFactor`/`PrsOut` (`schemas.py`), the
-`polygenic_scores` tool (`tools.py`) and directional dosage helper (`scoring.py`), the
+`polygenic_scores` tool (`polygenic_scores.py`, registered in `tools.py`) and directional dosage helper (`scoring.py`), the
 `genome://prs/topics` resource (`resources.py`), a server-instructions line (`app.py`),
 and `tests/test_prs.py`. Scoring reuses `genotypes.gt_alleles`, `genotypes.COMPLEMENT`
 and the position-join pattern that `findings.carried_genotypes` uses through
@@ -522,7 +522,9 @@ precompute is a per-genome step (run on upload / when the catalog changes), not 
 - `build_prs_precomputed.py` (new) — per-genome raw-score precompute → `prs_precomputed`
   in the genome DB. It uses `scoring.score_models` to precompute scores for the reader.
 - `tests/` — fixture builder imports `build_prs_models.SCHEMA` (no hand-rolled DDL).
-- `mcp_server/tools.py` handles the `polygenic_scores` query and topic validation.
+- `mcp_server/tools.py` registers the guarded `polygenic_scores` adapter.
+  `mcp_server/polygenic_scores.py` validates topics and reads scores. Summary and
+  discovery call its `read_scores` operation without adding navigation hints.
 - `mcp_server/scoring.py` owns dosage, raw scores, percentile ranks and the scoring version.
 - `mcp_server/genotypes.py` decodes calls and supplies the complement map.
 - `mcp_server/coverage.py` provides chromosome keys and the callable interval lookup.
