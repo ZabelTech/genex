@@ -8,6 +8,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -137,6 +138,23 @@ def meta(job):
         return dict(db.execute("SELECT key,value FROM meta"))
 
 
+def check_download(http, job, values):
+    url = f"/download/{job}/sqlite"
+    full = expect(http.get(url), 200)
+    tag = full.headers["etag"]
+    assert re.fullmatch(r'"[0-9a-f]{64}"', tag)
+    with tempfile.TemporaryDirectory() as root:
+        path = Path(root) / "download.sqlite"
+        path.write_bytes(full.content)
+        with closing(sqlite3.connect(path.as_uri() + "?immutable=1", uri=True)) as db:
+            assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+            assert dict(db.execute("SELECT key,value FROM meta")) == values
+            assert db.execute("SELECT count(*) FROM variants").fetchone() == (2,)
+    tail = expect(http.get(url, headers={"Range": "bytes=17-", "If-Range": tag}), 206)
+    assert tail.headers["etag"] == tag and full.content[17:] == tail.content
+    assert expect(http.get(url, headers={"Range": "bytes=17-"}), 200).content == full.content
+
+
 def published(http, job, name):
     def finished():
         status = get(http, "/status/" + job)
@@ -157,6 +175,7 @@ def published(http, job, name):
     assert values["subject_name"] == name and values["build"] == "GRCh37"
     assert json.loads(values["genome_summary_stats"])["row_count"] == 2
     assert json.loads(values["variant_freq_counts"])["seen"] == 2
+    check_download(http, job, values)
     pmids = expect(http.get(f"/download/{job}/pmids"), 200).text.splitlines()
     assert sorted(pmids) == ["rs1801133\t\t", "rs53576\t\t", "rsid\tpmid\tsource"]
     assert get(http, "/current") == {

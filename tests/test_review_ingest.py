@@ -271,7 +271,7 @@ class IngestReview(unittest.TestCase):
                 self.assertFalse(webapp._is_done("latest"))
                 with self.assertRaises(webapp.HTTPException):
                     webapp.download("latest", "sqlite")
-                self.assertEqual(webapp.download("first", "sqlite").path, str(older))
+                self.assertEqual(webapp.download("first", "sqlite").identity, publication.upload_identity(older))
             webapp._jobs.clear()
 
     def test_restart_keeps_an_interrupted_upload_visible_but_never_publishes_it(self):
@@ -629,8 +629,8 @@ class IngestReview(unittest.TestCase):
                 pool.submit(lambda: None).result(timeout=5)
         self.assertEqual(webapp._job_status(job)["state"], "done")
         self.assertEqual(config.resolve_selection().job_id, job)
-        self.assertEqual(Path(webapp.download(job, "sqlite").path),
-                         webapp._result_db(webapp._job_dir(job)))
+        self.assertEqual(webapp.download(job, "sqlite").identity,
+                         publication.upload_identity(webapp._result_db(webapp._job_dir(job))))
         self._assert_worker_idle()
         retry = self._submit_fixture()
         pool.submit(lambda: None).result(timeout=5)
@@ -782,7 +782,7 @@ class IngestReview(unittest.TestCase):
         self.assertEqual(config.genome_db_path(), str(latest))
         self.assertEqual(webapp.current()["job_id"], "latest")
         self.assertEqual(json.loads(webapp.status("latest").body)["state"], "done")
-        self.assertEqual(webapp.download("latest", "sqlite").path, str(latest))
+        self.assertEqual(webapp.download("latest", "sqlite").identity, publication.upload_identity(latest))
         self._reserve("uploading")
         uploading = webapp._job_dir("uploading")
         uploading.mkdir()

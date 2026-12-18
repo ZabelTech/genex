@@ -82,7 +82,7 @@ class ActivePublicationTests(unittest.TestCase):
             self.assertIsNone(config.genome_db_path())
         with self.subTest("UI"):
             self.assertNotEqual(webapp.current()["job_id"], "Alpha")
-        self.assertEqual(webapp.download("Alpha", "sqlite").path, str(alpha))
+        self.assertEqual(webapp.download("Alpha", "sqlite").identity, webapp.publication.upload_identity(alpha))
 
     def after_restart(self):
         return json.loads(in_child("-c", """

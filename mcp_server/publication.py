@@ -107,26 +107,57 @@ def _open(path: Path, mode: str = "ro") -> sqlite3.Connection:
                            timeout=0.25, check_same_thread=False)
 
 
-def upload_publication(path: Path, *, validate_schema: bool = False) -> int | Literal["pending"] | None:
-    """Inspect one job by explicit ID. Its timestamp is never a selection key."""
+@dataclass(frozen=True)
+class UploadIdentity:
+    """One completed upload, including a marked legacy file without a registry ID."""
+    device: int
+    inode: int
+    stamp: str
+    publication_id: str | None
+    job: str | None
+
+    def verify_copy(self, db: sqlite3.Connection) -> None:
+        _check(_identity(db) == (self.stamp, self.publication_id, self.job))
+        require_genome_schema(db)
+
+
+def _inspect_upload(path: Path, validate_schema: bool) -> UploadIdentity | Literal["pending"] | None:
     if not path.is_file() or path.is_symlink() or path.parent.is_symlink():
         return None
+    info = path.stat()
+    with closing(_open(path)) as db:
+        db.execute("BEGIN")
+        stamp, publication_id, job = _identity(db)
+        if stamp == "pending":
+            return "pending"
+        if not _complete(stamp) or stamp is None:
+            return None
+        if validate_schema:
+            require_genome_schema(db)
+            if job is not None or publication_id is not None:
+                _check(job == path.parent.name and isinstance(publication_id, str)
+                       and bool(_ID.fullmatch(publication_id)))
+            selected = _read_registry(path.parent.parent)
+            if selected.job_id == path.parent.name:
+                _check(selected.publication_id == publication_id and selected.inode == info.st_ino)
+            _check(not path.is_symlink() and not path.parent.is_symlink()
+                   and os.path.samestat(info, path.stat()))
+        return UploadIdentity(info.st_dev, info.st_ino, stamp, publication_id, job)
+
+
+def upload_identity(path: Path) -> UploadIdentity:
+    """Capture a validated identity for explicit-ID access without changing selection."""
+    identity = _inspect_upload(path, validate_schema=True)
+    if not isinstance(identity, UploadIdentity):
+        raise GenoscopeError("Incomplete publication", entity="genome")
+    return identity
+
+
+def upload_publication(path: Path, *, validate_schema: bool = False) -> int | Literal["pending"] | None:
+    """Inspect one job by explicit ID. Its timestamp is never a selection key."""
     try:
-        with closing(_open(path)) as db:
-            stamp, publication_id, job = _identity(db)
-            if stamp == "pending":
-                return "pending"
-            if not _complete(stamp) or stamp is None:
-                return None
-            if validate_schema:
-                require_genome_schema(db)
-                if job is not None or publication_id is not None:
-                    _check(job == path.parent.name and isinstance(publication_id, str)
-                           and bool(_ID.fullmatch(publication_id)))
-                selected = _read_registry(path.parent.parent)
-                if selected.job_id == path.parent.name:
-                    _check(selected.publication_id == publication_id and selected.inode == path.stat().st_ino)
-            return int(stamp)
+        identity = _inspect_upload(path, validate_schema)
+        return int(identity.stamp) if isinstance(identity, UploadIdentity) else identity
     except sqlite3.Error as exc:
         if _busy(exc):
             raise

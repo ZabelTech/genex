@@ -40,6 +40,7 @@ from fastapi.templating import Jinja2Templates
 from starlette.requests import Request
 
 import ncbi_eutils as ncbi
+import sqlite_export
 from mcp_server import artifacts, config, prs_lock, prs_refresh, publication
 from mcp_server.errors import GenoscopeError
 from upload_jobs import (
@@ -954,6 +955,7 @@ _mcp_app = genoscope_mcp.streamable_http_app()
 async def lifespan(app: FastAPI):
     prs_refresh.keep_awake_settings()
     UPLOADS.mkdir(exist_ok=True)
+    sqlite_export.recover(UPLOADS)
     # A previous process may have died during publication. Restore read-only
     # access before verifying the selected upload, even if the catalog is absent.
     if genome := os.getenv("GENOME_DB"):
@@ -1281,5 +1283,10 @@ def download(job_id: str, artifact: str):
     if path is None:
         raise HTTPException(404, f"{artifact} not available")
     _, media_type, suffix = _ARTIFACTS[artifact]
-    return FileResponse(str(path), media_type=media_type,
-                        filename=f"{_orig_stem(job_id)}{suffix}")
+    filename = f"{_orig_stem(job_id)}{suffix}"
+    if artifact == "sqlite":
+        try:
+            return sqlite_export.SQLiteDownload(path, media_type, filename)
+        except (OSError, sqlite3.Error, GenoscopeError) as exc:
+            raise HTTPException(503, "Result temporarily unavailable. Please retry.") from exc
+    return FileResponse(str(path), media_type=media_type, filename=filename)
