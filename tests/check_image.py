@@ -1,11 +1,12 @@
-"""Build and probe git HEAD. Run python -m tests.check_image with a Docker daemon.
+"""Probe git HEAD with a Docker daemon. Run python -m tests.check_image.
 
 Build from a tracked archive so local secrets and uploads cannot enter the
-context. Run every container with only loopback, including the volume seeder.
-No test code or credentials are added to the image.
+context, or pass --image-id with the full local Docker ID of a retained build.
+Run every container with only loopback, including the volume seeder.
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import io
 import json
@@ -34,7 +35,7 @@ def check_runtime(image, commit, scripts):
     # This container has no credentials, mounts or access to the network.
     command = ('tar -C /tmp -xf - && PYTHONPATH=/tmp python -c "import tests.service_client" && '
                'exec python -m pip --disable-pip-version-check list --exclude pip --format=json')
-    probe = docker("run", "--rm", "-i", "--network=none", "--user", "appuser",
+    probe = docker("run", "--rm", "-i", "--pull=never", "--network=none", "--user", "appuser",
                    "--entrypoint", "sh", image, "-ec", command, input=scripts,
                    stdout=subprocess.PIPE)
     packages = {dist["name"]: dist["version"] for dist in json.loads(probe.stdout)}
@@ -58,7 +59,8 @@ def scenario(image, commit, scripts, *, interrupted):
     with ExitStack() as cleanup:
         volume = docker("volume", "create", stdout=subprocess.PIPE).stdout.decode().strip()
         cleanup.callback(docker, "volume", "rm", volume)
-        common = ("--network=none", "--volume", volume + ":/data", "-e", "PYTHONPATH=/data")
+        common = ("--pull=never", "--network=none", "--volume", volume + ":/data",
+                  "-e", "PYTHONPATH=/data")
         docker("run", "--rm", "-i", *common, "--entrypoint", "sh", image,
                "-ec", "tar -C /data -xf - && python -m tests.image_service seed", input=scripts)
 
@@ -107,20 +109,47 @@ def build(tag, commit):
                context, timeout=1200)
 
 
-def main():
+def verify_image(image_id, commit):
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+        raise ValueError("Use a full local Docker image ID (sha256: and 64 lowercase hex digits)")
+    try:
+        result = docker("image", "inspect", "--format", "[{{json .Id}},{{json .Config.Env}}]",
+                        image_id, stdout=subprocess.PIPE)
+    except subprocess.CalledProcessError as error:
+        raise ValueError(f"Cannot inspect local image {image_id}") from error
+    reported_id, environment = json.loads(result.stdout)
+    if reported_id != image_id:
+        raise ValueError(f"Image ID mismatch: expected {image_id}, got {reported_id}")
+    versions = [value for value in (environment or []) if value.startswith("GIT_COMMIT_SHA=")]
+    if versions != ["GIT_COMMIT_SHA=" + commit]:
+        raise ValueError(f"Image {image_id} does not report Git HEAD commit {commit}")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Run the package and service probes for Git HEAD.")
+    parser.add_argument("--image-id", help="reuse an existing full local Docker image ID")
+    args = parser.parse_args(argv)
     commit = git("rev-parse", "HEAD").decode().strip()
     scripts = git("archive", commit, "tests/__init__.py", "tests/test_e2e_ingest.py",
                   "tests/service_client.py", "tests/image_service.py")
     print(f"Candidate {commit}, probe archive sha256={hashlib.sha256(scripts).hexdigest()}",
           flush=True)
-    tag = "genoscope-check-" + uuid.uuid4().hex
-    build(tag, commit)
-    try:
-        check_runtime(tag, commit, scripts)
-        scenario(tag, commit, scripts, interrupted=True)
-        scenario(tag, commit, scripts, interrupted=False)
-    finally:
-        docker("image", "rm", tag)
+    with ExitStack() as cleanup:
+        if args.image_id is None:
+            image = "genoscope-check-" + uuid.uuid4().hex
+            build(image, commit)
+            cleanup.callback(docker, "image", "rm", image)
+        else:
+            image = args.image_id
+            try:
+                verify_image(image, commit)
+            except ValueError as error:
+                parser.error(str(error))
+            print(f"Verified local image {image} for Git HEAD {commit}", flush=True)
+
+        check_runtime(image, commit, scripts)
+        scenario(image, commit, scripts, interrupted=True)
+        scenario(image, commit, scripts, interrupted=False)
 
 
 if __name__ == "__main__":
