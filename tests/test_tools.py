@@ -891,11 +891,11 @@ class ToolTests(unittest.TestCase):
     def test_region_grch38_lifts_both_endpoints(self):
         # A GRCh38 window is lifted (both endpoints) onto the chr6 GRCh37 block before
         # the lookup. Stub the lift so no pyliftover/chain is needed.
-        from mcp_server import tools
-        from mcp_server.resources import _region
-        with mock.patch.object(tools, "_lift_to_grch37",
+        from mcp_server import coordinates
+        from mcp_server.resources import region_resource_build
+        with mock.patch.object(coordinates, "lift_to_grch37",
                                side_effect=[("6", 31000000), ("6", 33000000)]) as lift:
-            out = _region("6", 40000000, 60000000, build="GRCh38")
+            out = json.loads(run(region_resource_build("GRCh38", "6", "40000000", "60000000")))
         self.assertEqual(lift.call_args_list, [mock.call("6", 40000000), mock.call("6", 60000000)])
         self.assertEqual(out["query_build"], "GRCh38")
         self.assertEqual(out["lifted_from"], "GRCh38 6:40000000-60000000")
@@ -1010,9 +1010,8 @@ class ToolTests(unittest.TestCase):
         self.assertEqual([a.pmid for a in r.articles], ["301"])
 
     def test_findings_keyword_sanitization_no_syntax_error(self):
-        # The query_findings keyword leg routes through _fts_query/_snpedia_keyword_rsids
-        # over snpedia_fts; FTS5 metacharacters must be sanitized to a safe query, never
-        # raise 'fts5: syntax error'. An empty/whole result is fine; an ErrorOut fails.
+        # The SNPedia prose search uses retrieval.fts_query to sanitize FTS5
+        # metacharacters. The tool should return FindingsOut even for these inputs.
         for q in ("-786 T/C", 'a "b', "AND OR"):
             r = run(query_findings(keyword=q))
             self.assertIsInstance(r, FindingsOut, f"keyword {q!r} raised")

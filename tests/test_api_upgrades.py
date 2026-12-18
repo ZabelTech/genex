@@ -485,7 +485,7 @@ class VocabularyTests(unittest.TestCase):
 
     def test_mesh_readers_reject_a_corpus_without_ui_column(self):
         """A missing column indicates an obsolete corpus, unlike a missing value."""
-        from mcp_server import resources
+        from mcp_server.resources import mesh_vocabulary_resource
         from mcp_server.schemas import ErrorOut
 
         d = tempfile.mkdtemp()
@@ -501,7 +501,7 @@ class VocabularyTests(unittest.TestCase):
         self.assertIsInstance(out, ErrorOut)
         self.assertEqual(out.entity, "pubmed")
         with use(paths):
-            payload = resources._mesh_vocabulary()
+            payload = json.loads(run(mesh_vocabulary_resource()))
         self.assertTrue(payload["error"])
         self.assertEqual(payload["entity"], "pubmed")
 
@@ -545,10 +545,10 @@ class VocabularyTests(unittest.TestCase):
     def test_full_lists_equal_the_resources(self):
         """The tool must not drift from the resources it stands in for: same entries, same
         order, same values (the resources are capped, so lift the cap)."""
-        from mcp_server import resources
+        from mcp_server.resources import mesh_vocabulary_resource, prs_topics_resource
         with use(self.paths), budget(10**9):
-            topics = resources._prs_topics()["topics"]
-            mesh = resources._mesh_vocabulary()["descriptors"]
+            topics = json.loads(run(prs_topics_resource()))["topics"]
+            mesh = json.loads(run(mesh_vocabulary_resource()))["descriptors"]
         t = self.lv(kind="prs_topics", limit=200).entries
         self.assertEqual([(e.name, e.score_count, e.traits) for e in t],
                          [(x["topic"], x["score_count"], x["traits"]) for x in topics])
