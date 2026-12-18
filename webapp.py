@@ -35,7 +35,7 @@ from fastapi.templating import Jinja2Templates
 from starlette.requests import Request
 
 import ncbi_eutils as ncbi
-from mcp_server import config
+from mcp_server import config, prs_refresh
 from mcp_server.errors import GenoscopeError
 
 # ─── Paths / config ───────────────────────────────────────────────────────
@@ -415,13 +415,14 @@ def _run_step(job_id: str, phase: str, log_path: Path, job_dir: Path,
     ncbi_eutils imports resolve and the venv is reused), teeing its output to the
     run log. Inherits the environment (NCBI_EMAIL/NCBI_API_KEY). Returns the rc."""
     _enter_phase(job_id, phase)
+    timeout = prs_refresh.PRS_TIMEOUT if phase == "prs_precompute" else LIT_TIMEOUT
     with open(log_path, "a") as logfh:
         logfh.write(f"\n=== {phase}: {script} {' '.join(args)} ===\n")
         logfh.flush()
         return subprocess.run(
             [sys.executable, str(SCRIPT_DIR / script), *args],
             stdout=logfh, stderr=subprocess.STDOUT, cwd=str(job_dir),
-            text=True, timeout=LIT_TIMEOUT).returncode
+            text=True, timeout=timeout).returncode
 
 
 def _safe_step(job_id: str, phase: str, log_path: Path, job_dir: Path,

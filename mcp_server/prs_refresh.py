@@ -15,6 +15,7 @@ counts as busy. Off Fly (no FLY_APP_NAME / GENOSCOPE_KEEPAWAKE_URL) it is a no-o
 """
 from __future__ import annotations
 
+import logging
 import os
 import sqlite3
 import subprocess
@@ -28,6 +29,8 @@ from pathlib import Path
 from mcp_server import config
 
 SCRIPT_DIR = Path(__file__).resolve().parent.parent
+PRS_TIMEOUT = 6 * 60 * 60  # seconds per precompute, including waiting for the writer lock
+_logger = logging.getLogger(__name__)
 
 _awake_lock = threading.Lock()
 _awake_n = 0
@@ -66,11 +69,12 @@ def keep_awake():
         return
     interval = float(os.environ.get("GENOSCOPE_KEEPAWAKE_INTERVAL", "60"))
     with _awake_lock:
-        _awake_n += 1
         if _awake_thread is None:
-            _awake_thread = threading.Thread(target=_ping_loop, args=(url, interval),
-                                             daemon=True, name="keep-awake")
-            _awake_thread.start()
+            thread = threading.Thread(target=_ping_loop, args=(url, interval),
+                                      daemon=True, name="keep-awake")
+            thread.start()
+            _awake_thread = thread
+        _awake_n += 1  # only acquire a reference once startup succeeds
     try:
         yield
     finally:
@@ -100,33 +104,64 @@ _refreshing: dict[str, threading.Thread] = {}
 def refresh_prs_precompute(genome_path: str | None = None,
                            prs_path: str | None = None) -> bool:
     """Start a background precompute for the served genome if it is stale or missing.
-    Returns True when one is running (started now or already in flight), False when
-    there is nothing to do (fresh, or no genome / no prs.db)."""
+    True means started or already in flight. False means skipped or unable to start."""
     genome = genome_path or config.genome_db_path()
     prs = prs_path or config.prs_db_path()
     if not genome or not os.path.exists(genome) or not os.path.exists(prs):
+        _logger.info("PRS refresh skipped (missing input)")
         return False
     with _refresh_lock:
-        t = _refreshing.get(genome)
-        if t is not None and t.is_alive():
+        if genome in _refreshing:
+            _logger.info("PRS refresh skipped (already running)")
             return True
         if precompute_fresh(genome, prs):
+            _logger.info("PRS refresh skipped (fresh)")
             return False
-        t = threading.Thread(target=_run_precompute, args=(genome, prs), daemon=True,
-                             name="prs-refresh")
+        try:
+            t = threading.Thread(target=_run_precompute, args=(genome, prs), daemon=True,
+                                 name="prs-refresh")
+            t.start()
+        except (RuntimeError, OSError):
+            _logger.error("PRS refresh failed (thread start)")
+            return False
+        # Even a fast worker needs this lock to unregister itself.
         _refreshing[genome] = t
-        t.start()
     return True
 
 
-def _run_precompute(genome: str, prs: str) -> None:
-    log = Path(genome).with_name("prs_refresh.log")
+def _record(log: Path, event: str) -> None:
+    """Keep local logging best effort, independent of child execution."""
     try:
-        with keep_awake(), open(log, "a") as fh:
-            fh.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')} refresh (stale precompute)\n")
-            fh.flush()
-            subprocess.run([sys.executable, str(SCRIPT_DIR / "build_prs_precomputed.py"),
-                            "--genome", genome, "--prs", prs, "--if-stale"],
-                           stdout=fh, stderr=subprocess.STDOUT, check=False)
+        with open(log, "a") as fh:
+            fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} PRS refresh {event}\n")
     except OSError:
-        pass                                  # unwritable dir etc.; next trigger retries
+        _logger.error("PRS refresh log unavailable. PRS refresh %s", event)
+
+
+def _run_precompute(genome: str, prs: str) -> None:
+    log = Path(genome).parent / "prs_refresh.log"
+    try:
+        _record(log, "started")
+        with keep_awake():
+            # run kills and reaps on timeout. Child output and exceptions can
+            # contain paths and subject data, so only record the outcome.
+            rc = subprocess.run(
+                [sys.executable, str(SCRIPT_DIR / "build_prs_precomputed.py"),
+                 "--genome", genome, "--prs", prs, "--if-stale"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=PRS_TIMEOUT, check=False).returncode
+        if rc == 0:
+            _record(log, "succeeded")
+        elif rc == 2:
+            _record(log, "skipped (no catalog)")
+        else:
+            _record(log, f"failed (exit {rc})")
+    except subprocess.TimeoutExpired:
+        # A commit may have just won the race. Let the next trigger check.
+        _record(log, "timed out")
+    except (OSError, RuntimeError, ValueError):
+        _record(log, "failed (worker setup or execution)")
+    finally:
+        with _refresh_lock:
+            if _refreshing.get(genome) is threading.current_thread():
+                del _refreshing[genome]

@@ -2140,17 +2140,18 @@ def _polygenic_scores(topics, score_id, trait, min_coverage, population,
         except sqlite3.OperationalError:
             pass  # missing or incomplete table -> request a fresh precompute below
     if not any(sid in pre for sid in sids):
-        # Stale/missing after a deploy or prs.db swap: start the background refresh
-        # (no-op if one is already running) so the next query in ~30 min succeeds.
+        # A deploy or catalog swap can invalidate scores. Trigger the refresh
+        # without promising a completion time.
         from mcp_server.prs_refresh import refresh_prs_precompute
         running = refresh_prs_precompute()
         raise GenoscopeError(
             "matched PRS scores are not precomputed for the current catalog",
             entity="prs_precomputed",
-            suggestion=("a background precompute for this genome is running — retry in "
-                        "~30 minutes" if running else
-                        "run build_prs_precomputed.py for this genome against the served "
-                        "prs.db (precompute is stale or missing)"))
+            suggestion=("a background precompute for this genome was started or is already "
+                        "running — retry later" if running else
+                        "no background precompute was started — retry the query and, if the "
+                        "error persists, run build_prs_precomputed.py for this genome "
+                        "against the served prs.db"))
 
     factors = []
     for s in scores:
