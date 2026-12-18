@@ -427,24 +427,16 @@ def as_refresh_rotation() -> bool:
 
 
 def as_access_ttl() -> int:
-    """Access-token lifetime in seconds. An explicit $GENOSCOPE_AS_ACCESS_TTL wins; else
-    one year (owner decision, 2026-12-13), whether or not refresh is on.
-
-    This departs from the package default of 3600 s, which existed so an access token
-    never inherited a long lifetime. A year-long access token is a bearer credential for
-    the whole genome that cannot be withdrawn before it expires: the AS verifies it by
-    signature alone and keeps no revocation list, so the only way to retire one early is
-    to rotate $GENOSCOPE_AS_SIGNING_KEY, which invalidates every client at once. It also
-    makes the refresh grant largely moot, since the access token now outlives the
-    30-day refresh token.
+    """Lifetime of newly issued OAuth access tokens in either refresh mode.
+    A positive GENOSCOPE_AS_ACCESS_TTL overrides one hour. Previously signed
+    tokens retain their own expiry until the signing key is retired.
     """
-    v = os.environ.get("GENOSCOPE_AS_ACCESS_TTL")
-    if v:
-        try:
-            return int(v)
-        except ValueError:
-            pass
-    return 31_536_000
+    default = 3600
+    try:
+        seconds = int(os.environ.get("GENOSCOPE_AS_ACCESS_TTL", default))
+    except ValueError:
+        return default
+    return seconds if seconds > 0 else default
 
 
 def as_refresh_ttl() -> int:
@@ -523,6 +515,11 @@ def max_response_chars() -> int:
         return int(v) if v else 100_000
     except ValueError:
         return 100_000
+
+
+def usage_log_args() -> bool:
+    """Explicit opt-in to retaining potentially sensitive query values."""
+    return os.environ.get("GENOSCOPE_USAGE_LOG_ARGS", "").strip() == "1"
 
 
 def usage_log_path() -> str | None:

@@ -9,11 +9,26 @@ config.require_auth() stays fail-closed.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import os
+import secrets
+import time
 import unittest
 from contextlib import contextmanager
+from datetime import datetime
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
+import jwt
 import mcp_oauth
+from mcp_oauth import auth_server
+from starlette.applications import Starlette
+from starlette.responses import Response
+from starlette.routing import Route
+from starlette.testclient import TestClient
+
+from tests.service_client import auth_environment, signing_key
 
 # Importing the genoscope adapters has the side effect of configuring mcp_oauth.
 from mcp_server import auth as mcp_auth          # noqa: E402
@@ -116,22 +131,17 @@ class RefreshWiringTests(unittest.TestCase):
             self.assertEqual(p.as_access_ttl(), 1800)
             self.assertEqual(p.as_refresh_ttl(), 86_400)
 
-    def test_refresh_defaults_off_and_access_ttl_is_a_year(self):
-        # The access TTL used to fall to 3600 whenever refresh was on, so a token could
-        # never inherit a long as_token_ttl. The owner reversed that (2026-12-13): the
-        # default is one year, refresh on or off, and as_token_ttl is no longer inherited.
-        # Refresh's own defaults are unchanged and still asserted here.
-        with env(GENOSCOPE_AS_REFRESH_ENABLED=None, GENOSCOPE_AS_ACCESS_TTL=None,
-                 GENOSCOPE_AS_REFRESH_TTL=None, GENOSCOPE_AS_TOKEN_TTL="604800"):
+    def test_access_default_is_one_hour_independent_of_refresh_and_cookie(self):
+        with env(GENOSCOPE_AS_REFRESH_ENABLED=None, GENOSCOPE_AS_REFRESH_TTL=None):
             self.assertFalse(config.as_refresh_enabled())
             self.assertEqual(config.as_refresh_ttl(), 2_592_000)
-            self.assertEqual(config.as_access_ttl(), 31_536_000)
-        with env(GENOSCOPE_AS_REFRESH_ENABLED="1", GENOSCOPE_AS_ACCESS_TTL=None,
-                 GENOSCOPE_AS_TOKEN_TTL="604800"):
-            self.assertEqual(config.as_access_ttl(), 31_536_000)
-        # An explicit value still wins, which is the way back to a short token.
-        with env(GENOSCOPE_AS_REFRESH_ENABLED="1", GENOSCOPE_AS_ACCESS_TTL="3600"):
-            self.assertEqual(config.as_access_ttl(), 3600)
+        for refresh in (None, "1"):
+            for ttl in (None, "", "invalid", "0", "-1"):
+                with self.subTest(refresh=refresh, ttl=ttl), env(
+                        GENOSCOPE_AS_REFRESH_ENABLED=refresh, GENOSCOPE_AS_ACCESS_TTL=ttl,
+                        GENOSCOPE_AS_TOKEN_TTL="604800"):
+                    self.assertEqual(config.as_access_ttl(), 3600)
+                    self.assertEqual(config.as_token_ttl(), 604_800)
 
     def test_advertised_grant_types_include_refresh_when_enabled(self):
         # The AS metadata must advertise refresh_token once enabled, or clients won't try to
@@ -147,6 +157,118 @@ class RefreshWiringTests(unittest.TestCase):
             resp = asyncio.run(asrv.authorization_server_metadata(_Req()))
             meta = json.loads(resp.body)
             self.assertIn("refresh_token", meta["grant_types_supported"])
+
+
+class CredentialLifecycleTests(unittest.TestCase):
+    """Run the pinned package's HTTP routes and real verifier with in-memory keys."""
+
+    base = "https://issuer.example"
+    redirect = "https://client.example/callback"
+
+    def setUp(self):
+        _reconfigure()
+        self.password = secrets.token_urlsafe()
+        self.enterContext(env(
+            **auth_environment(self.base, signing_key()),
+            GENOSCOPE_AS_USERNAME="tester",
+            GENOSCOPE_AS_PASSWORD_HASH=mcp_auth_server.hash_password(self.password, rounds=1000),
+            GENOSCOPE_AS_ACCESS_TTL=None, GENOSCOPE_AS_REFRESH_ENABLED=None,
+            GENOSCOPE_AS_REFRESH_TTL=None, GENOSCOPE_AS_REFRESH_ROTATION=None,
+            GENOSCOPE_AS_TOKEN_TTL=None))
+        # Move both issuer and verifier past expiry without sleeping or changing
+        # the process clock. The verifier allows 30 seconds of clock skew.
+        self.now = int(time.time())
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime.fromtimestamp(self.now, tz)
+
+        self.enterContext(patch("jwt.api_jwt.datetime", Clock))
+        self.enterContext(patch.object(auth_server, "time")).time.side_effect = lambda: self.now
+        routes = mcp_auth_server.auth_server_routes() + [
+            Route("/mcp", mcp_auth.RequireAuthMiddleware(Response(status_code=204)))]
+        self.http = self.enterContext(TestClient(Starlette(routes=routes), base_url=self.base,
+                                                 follow_redirects=False))
+        # Stub external I/O only. JWKS comes from the current signing key each time.
+        self.enterContext(patch.object(auth_server, "_fetch_json",
+                                       return_value={"redirect_uris": [self.redirect]}))
+
+        def fetch_jwks():
+            return self.http.get("/.well-known/jwks.json").json()
+
+        self.enterContext(patch.object(jwt.PyJWKClient, "fetch_data", side_effect=fetch_jwks))
+
+    def login(self):
+        verifier = secrets.token_urlsafe(48)
+        digest = hashlib.sha256(verifier.encode()).digest()
+        params = {"redirect_uri": self.redirect, "resource": self.base + "/mcp",
+                  "client_id": "https://client.example/metadata"}
+        reply = self.http.post("/authorize", data={
+            **params, "response_type": "code", "username": "tester", "password": self.password,
+            "code_challenge_method": "S256",
+            "code_challenge": base64.urlsafe_b64encode(digest).decode().rstrip("=")})
+        self.assertEqual(reply.status_code, 302)
+        code, = parse_qs(urlsplit(reply.headers["location"]).query)["code"]
+        reply = self.http.post("/token", data={
+            **params, "grant_type": "authorization_code", "code": code, "code_verifier": verifier})
+        self.assertEqual(reply.status_code, 200)
+        return reply.json()
+
+    def refresh(self, grant):
+        return self.http.post("/token", data={
+            "grant_type": "refresh_token", "refresh_token": grant["refresh_token"],
+            "resource": self.base + "/mcp"})
+
+    def assert_access(self, grant, expected):
+        reply = self.http.get("/mcp", headers={"Authorization": "Bearer " + grant["access_token"]})
+        self.assertEqual(reply.status_code, expected)
+
+    def test_expiry_requires_login_without_refresh(self):
+        grant = self.login()
+        self.assertFalse("refresh_token" in grant)
+        self.assertEqual(grant["expires_in"], 3600)
+        self.now += 3599
+        self.assert_access(grant, 204)
+        self.now += 32
+        self.assert_access(grant, 401)
+        self.assert_access(self.login(), 204)
+
+    def test_expiry_with_refresh_and_non_sliding_refresh_window(self):
+        with env(GENOSCOPE_AS_REFRESH_ENABLED="1"):
+            grant = self.login()
+            self.assertEqual(grant["expires_in"], 3600)
+            issued = self.now
+            self.now += 3631
+            self.assert_access(grant, 401)
+            reply = self.refresh(grant)
+            self.assertEqual(reply.status_code, 200)
+            renewed = reply.json()
+            self.assertTrue(grant["refresh_token"] == renewed["refresh_token"])
+            self.assertEqual(renewed["expires_in"], 3600)
+            self.assert_access(renewed, 204)
+            self.now += 3631
+            self.assert_access(renewed, 401)
+            self.now = issued + 2_592_031
+            self.assertEqual(self.refresh(renewed).status_code, 400)
+            self.assert_access(self.login(), 204)
+
+    def test_old_access_survives_policy_change_until_key_replacement(self):
+        with env(GENOSCOPE_AS_ACCESS_TTL="31536000", GENOSCOPE_AS_REFRESH_ENABLED="1"):
+            grant = self.login()
+            self.assertEqual(grant["expires_in"], 31_536_000)
+        cookie = mcp_auth_server.make_session("tester")
+        self.now += 3631
+        self.assert_access(grant, 204)
+        self.assertEqual(self.refresh(grant).json()["error"], "unsupported_grant_type")
+        with env(GENOSCOPE_AS_REFRESH_ENABLED="1", GENOSCOPE_AS_ACCESS_TTL="1800"):
+            self.assertEqual(self.refresh(grant).json()["expires_in"], 1800)
+        self.assertTrue(mcp_auth_server.verify_session(cookie) == "tester")
+        with env(**auth_environment(self.base, signing_key()), GENOSCOPE_AS_REFRESH_ENABLED="1"):
+            self.assert_access(grant, 401)
+            self.assertEqual(self.refresh(grant).json()["error"], "invalid_grant")
+            self.assertIsNone(mcp_auth_server.verify_session(cookie))
+            self.assert_access(self.login(), 204)
 
 
 if __name__ == "__main__":

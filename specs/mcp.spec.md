@@ -1021,10 +1021,10 @@ validated first with a one-tool vertical slice (increment 3, §19).
   encrypted FS), never world-readable `/tmp`.
 - **Path traversal** on `report/{rsid}` is closed by the `^rs\d+$` check (§9).
 - **No egress enforcement** at runtime — pin allowed hosts at deployment.
-- **Request logging:** the usage log ([[usage-logging]]) is **on by default** and
-  records every tool/resource call with its argument values (`data/usage.jsonl`) —
-  acceptable for this single-user, operator-controlled server; disabled with a falsey
-  `GENOSCOPE_USAGE_LOG`.
+- The [usage log](implemented/usage-logging.spec.md) appends metadata to
+  `data/usage.jsonl` by default. Set `GENOSCOPE_USAGE_LOG=off` to disable it.
+  `GENOSCOPE_USAGE_LOG_ARGS=1` opts into recording sensitive argument values.
+  Both modes exclude continuations and response contents.
 
 ## 17. Out of scope (v1)
 

@@ -104,17 +104,61 @@ Each lifetime override is in seconds.
 | Credential | Default | Lifetime override |
 | --- | --- | --- |
 | Browser session cookie | 8 hours (28,800 seconds) | `GENOSCOPE_AS_TOKEN_TTL` |
-| OAuth access token | 365 days (31,536,000 seconds) | `GENOSCOPE_AS_ACCESS_TTL` |
+| OAuth access token | 1 hour (3,600 seconds) | `GENOSCOPE_AS_ACCESS_TTL` |
 | OAuth refresh token, when issued | 30 days (2,592,000 seconds) | `GENOSCOPE_AS_REFRESH_TTL` |
 
-Both Fly files set `GENOSCOPE_AS_REFRESH_ENABLED = "1"`. The application default
-is off. With refresh enabled, the server advertises and accepts the refresh
-grant and issues refresh tokens alongside access tokens. With refresh disabled,
-it omits the grant and issues access tokens only. The pinned adapter uses
-Genoscope's `as_access_ttl()` in both modes. `GENOSCOPE_AS_REFRESH_ROTATION`
-defaults to off. The pinned adapter returns the same refresh token on renewal,
-even if rotation is requested. Under the defaults, the refresh token expires
-before the access token, so 30 days is the refresh window.
+### Upgrading clients and retiring credentials
+
+The one-hour default applies to **new** access tokens from the self-hosted
+issuer, including renewals. Check for an existing `GENOSCOPE_AS_ACCESS_TTL`
+override before upgrading. A positive integer in seconds wins in either
+refresh mode. Unset, empty, malformed or nonpositive values use one hour.
+Setting `31536000` restores the old year-long exposure for new tokens.
+
+- Both Fly files enable `GENOSCOPE_AS_REFRESH_ENABLED=1`. The application
+  defaults to off. Refresh-capable connectors should use `expires_in` to
+  renew at `/token` before expiry and store the refresh credential securely.
+  The pinned package returns the same static token even with
+  `GENOSCOPE_AS_REFRESH_ROTATION=1`. Renewal does not extend its 30-day
+  window. Sign in again after refresh expiry or an invalid grant.
+- With refresh off, or for clients without a usable refresh token, repeat
+  interactive authorization when access expires. Check **each** Claude,
+  ChatGPT or other connector after upgrading. Reconnect if it cached the
+  previous grant configuration. Update scripts using fixed bearers for
+  MCP or uploads to obtain fresh credentials. An expired bearer yields
+  HTTP 401. A browser cookie can authorize web uploads independently.
+  MCP session IDs and continuations cannot authenticate a request. When
+  starting a new MCP session, repeat the query from page one.
+- Browser session lifetime, external issuer policy and local stdio are
+  unchanged. Existing signed tokens retain their own expiry, including
+  previously issued year-long tokens. Changing the password or lifetime
+  does not revoke them. Disabling refresh blocks renewal while off.
+
+**Emergency retirement affects every client.** There is no per-token
+revocation list. Replace `GENOSCOPE_AS_SIGNING_KEY` with a fresh RSA private
+key through the protected secret store. Restart all issuers and verifiers,
+retire old instances, and clear any cached JWKS copies. Check that JWKS
+serves only the new key and that an old bearer gets 401, an old refresh
+grant fails, and a fresh login works. The change also invalidates pending
+codes and web sessions. Reauthorize all connectors and browser sessions.
+Keep the replacement key through software rollback so old credentials
+cannot become valid again.
+
+### Usage logs and retention
+
+The [v2 usage log](specs/implemented/usage-logging.spec.md) records tool names,
+timing, outcomes and counts on success and handled failure. Update readers
+to tolerate missing `args` and mixed v1/v2 files. Leave
+`GENOSCOPE_USAGE_LOG_ARGS` unset for metadata only. Setting it to `1`
+records sensitive query values on both outcomes, excluding the continuation
+parameter. Use a restricted path and a short diagnostic window if needed.
+Set `GENOSCOPE_USAGE_LOG` to a custom file path or to `off` to stop writes.
+
+The default `data/usage.jsonl` persists at `/data/data/usage.jsonl` on Fly.
+There is no automatic rotation, expiry or retroactive redaction. Restrict
+access, set a retention window and rotate with writers stopped or restarted
+to reopen the file. Review existing logs, snapshots and backups for v1
+query data and remove expired copies under your retention policy.
 
 ## 3. Seed the volume (one-time, ~29 GB)
 

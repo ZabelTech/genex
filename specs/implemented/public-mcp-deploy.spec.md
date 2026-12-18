@@ -107,7 +107,7 @@ unchanged. (`tests/test_webapp_auth.py`.)
   literature pipeline. **Never** set the `GENOSCOPE_REQUIRE_AUTH` bypass.
 - **Credential lifetimes.** Both Fly files enable the refresh grant. Genoscope's
   source default is off. The browser session cookie defaults to eight hours,
-  the OAuth access token to 365 days in either refresh mode, and the static
+  the OAuth access token to one hour in either refresh mode, and the static
   refresh token to 30 days when issued. See the
   [lifetime overrides](../../DEPLOY.md#credential-lifetimes).
 
@@ -125,9 +125,9 @@ unchanged. (`tests/test_webapp_auth.py`.)
   job — revises the slim plan's "no runtime external calls" (true for MCP queries, not
   for annotation). The `pmids` phase can resolve locally against the seeded
   litvar/snpedia maps (no NCBI); `metadata`/`fulltext` hit NCBI.
-- Run uvicorn **non-root**; reference/corpus mounted **read-only**, `uploads/` writable;
-  **request logging on** (audit: subject + tool + rsIDs); **rate-limit/shield** (Fly
-  limits or Cloudflare). Per-MCP-call payload is already bounded by
+- Run uvicorn **non-root** with reference and corpus mounted **read-only**
+  and `uploads/` writable. Keep [[usage-logging]] at its metadata-only default.
+  Apply rate limits through Fly or Cloudflare. Per-call payload is bounded by
   [[response-size-limit]].
 - Re-check that `query_findings` content and `genome://literature/{pmid}` expose only
   what a remote connector should see.

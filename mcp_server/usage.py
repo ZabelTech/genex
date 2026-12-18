@@ -2,8 +2,8 @@
 patterns ([[usage-logging]] spec).
 
 **On by default** (disable with a falsey GENOSCOPE_USAGE_LOG; see config.usage_log_path).
-Records the full call — tool, argument values, outcome, result size, latency — because
-this is a single-user, operator-controlled server where privacy is not a concern.
+Events contain metadata only unless the operator explicitly enables argument
+logging. Continuations and response contents stay out of both modes.
 
 **Never breaks a tool (Rule 11).** Building/writing an event is wrapped so a failure
 cannot propagate into the tool result; the first failure logs one WARNING and disables
@@ -64,16 +64,18 @@ def _now_iso() -> str:
 
 def _event(tool: str, args: dict, outcome: str, error_type: str | None,
            result: dict | None, duration_ms: float) -> dict:
-    return {
-        "v": 1,
+    row = {
+        "v": 2,
         "ts": _now_iso(),
         "tool": tool,
         "outcome": outcome,
         "error_type": error_type,
         "duration_ms": round(duration_ms, 1),
-        "args": {k: v for k, v in args.items() if v is not None},
         "result": result,
     }
+    if config.usage_log_args():
+        row["args"] = {k: v for k, v in args.items() if k != "continuation" and v is not None}
+    return row
 
 
 def _model_result(final) -> dict | None:

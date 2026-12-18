@@ -8,7 +8,7 @@ primary_region = "fra"
   dockerfile = "Dockerfile"
 
 [env]
-  # Enable the refresh grant. Default lifetimes are 365d for access tokens and
+  # Enable the refresh grant. Default lifetimes are 1h for new access tokens and
   # 30d for static refresh tokens. See DEPLOY.md for overrides and cookie lifetime.
   GENOSCOPE_AS_REFRESH_ENABLED = "1"
 
