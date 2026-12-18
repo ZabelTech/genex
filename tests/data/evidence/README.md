@@ -4,11 +4,20 @@ From the repository root, with the project dependencies and bcftools,
 samtools, bgzip and tabix installed, run
 
 ```sh
-python -m unittest -v tests.test_independent_evidence tests.test_ancestry_parity
+export PYTHONPATH="$PWD/tests/isolated:$PWD" PYTHONHASHSEED=37 GENOSCOPE_USAGE_LOG=off
+export PYTHONDONTWRITEBYTECODE=1
+sha256sum tests/data/evidence/* tests/data/finer_ancestry_parity.json
+python -m unittest -v tests.test_independent_evidence tests.test_ancestry_parity \
+    tests.test_finer_ancestry.ScorerParityTests \
+    tests.test_prs.PrsAlleleMatchingTests.test_panel_vector_path_matches_genome_scalar_path \
+    tests.test_review_prs.PrsRegressionTests.test_conflict_is_imputed_even_with_coverage_on_scalar_panel_and_cache
 python -m evals.semantic_retrieval_eval --frozen
 ```
 
-The second command runs just the ranked retrieval gate. Both are offline.
+Use a disposable temporary directory for outputs and compare the hashes
+with the freeze record. Review the source worksheets below before reading
+the candidate results. The last command repeats the ranked retrieval gate.
+Both Python commands run offline.
 A missing tool, file or comparison fails the run. Review any change to
 sources, answers, sample counts, exclusions or tolerances before updating
 [manifest.json](manifest.json) and its SHA-256 in the test. The tests never
@@ -138,16 +147,38 @@ totals.
 
 ## Ancestry model or panel changes
 
-The small test uses 24 held-out synthetic calls. One intentionally
+For every candidate, compare the scorer with the six frozen prototype cases
+in [finer_ancestry_parity.json](../finer_ancestry_parity.json). The file
+records the source hash for [prototype_panel.py](../../../specs/finer-ancestry/prototype_panel.py).
+The small study test uses 24 held-out synthetic calls. One intentionally
 mislabelled sample and one mixture give 22 correct placements, one
 incorrect placement and one abstention. FIN has 2 correct out of 3 placed.
 It must still receive its own accuracy and Wilson interval under D37.
 The test repeats all 18 dropout conditions twice with the study seed.
 
-For the full check, use a prepared 22-autosome Phase 3 extraction, the
-associated `shipped_panel.json`, the sample panel, the candidate panel
-database and a separately reviewed baseline from the builder's `measure`
-stage. Keep the baseline outside the candidate work directory. The old
+Also run the full study when the ancestry model or reference panel changes.
+At freeze compare the runtime scorer and placement rules, builder, study
+and panel inputs with the reference revision. Check the SHA-256 of any
+separately supplied panel against its reviewed copy. An unchanged Git tree
+alone cannot verify an external database. If a change requires the study
+and any inputs are unavailable, leave that comparison open and list what
+is missing. The six cases and small study cannot establish full-panel accuracy.
+
+For the full check, record SHA-256 hashes of all inputs before running.
+
+* `EXTRACT` is the [builder](../../../build_finer_ancestry.py) work directory
+  for 1000 Genomes Phase 3 (20130502, GRCh37). Include `samples.txt` in
+  extraction order, `shipped_panel.json`, and for each chromosome 1–22
+  the corresponding `done.N.json`, `h0.N.npy`, `h1.N.npy`, `pos.N.npy` and
+  `alleles.N.tsv`. The done files record the extraction settings, LD
+  exclusions and hashes of each chromosome's data.
+* `SAMPLE_PANEL` is `integrated_call_samples_v3.20130502.ALL.panel`
+  for those 2,504 samples. `PANEL_DB` is the candidate panel database.
+* `REVIEWED_RESULTS` is a separately reviewed baseline from the builder's
+  `measure` stage for the same study design, with the shipped rule and
+  dropout results. Keep it outside the candidate work directory.
+
+The old
 five-chromosome prototype in `specs/finer-ancestry/results.json` predates
 the shipped rule and dropout study and cannot supply this baseline.
 
@@ -156,7 +187,7 @@ python -m evals.ancestry_parity --work "$EXTRACT" --sample-panel "$SAMPLE_PANEL"
     --baseline "$REVIEWED_RESULTS" --db "$PANEL_DB"
 ```
 
-This remeasures the five folds and three dropout schemes over six
+This uses seed 20130502 to remeasure the five folds and three dropout schemes over six
 fractions and 20 repetitions per cell. It checks group membership,
 counts and abstentions exactly. Placement rates, accuracy and confidence
 limits must agree at the displayed precision of 0.1 percentage point.

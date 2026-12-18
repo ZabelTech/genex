@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 import unittest
 from contextlib import closing, redirect_stdout
+from itertools import permutations
 from pathlib import Path
 from unittest.mock import patch
 
@@ -26,7 +27,7 @@ import webapp
 from evals.semantic_retrieval_eval import frozen_eval
 from mcp_server import clinical, config, pgx, scoring, tools
 from mcp_server.coverage import build_callable_lookup
-from mcp_server.schemas import PrsOut, VariantsOut
+from mcp_server.schemas import ErrorOut, PrsOut, VariantsOut
 from tests.test_clinical_variants import g, make_gencc, make_vcf, rec
 from tests.test_e2e_ingest import GRCH37_CHR1_LENGTH, _write_fasta
 
@@ -148,6 +149,69 @@ class IndependentEvidence(unittest.TestCase):
             self.assertEqual((result.total_matches, result.variants), (0, []))
             actual[pos] = result.status
         self.compare("GIAB mask", actual, absent, statuses["no_coverage"])
+
+    def test_synthetic_cross_chromosome_placements_and_boundaries(self):
+        worksheet = json.loads((DATA / "placement.json").read_text())
+        self.assertEqual(worksheet["excluded_queries"], [])
+        job = self.root / "uploads" / "placement"
+        job.mkdir(parents=True)
+        raw, passed = DATA / "placement.vcf.in", job / "passed.vcf"
+        records = [line.split("\t") for line in raw.read_text().splitlines()
+                   if not line.startswith("#")]
+        self.assertEqual(len(records), worksheet["source_calls"])
+        self.assertEqual([[r[0], int(r[1]), r[6]] for r in records if r[6] != "PASS"],
+                         worksheet["excluded_from_pass"])
+        run("bcftools", "view", "-f", "PASS", "-Ov", "-o", passed, raw)
+        _, counts = self.publish(job, passed, raw, DATA / "placement.bed")
+        calls = worksheet["calls"]
+        self.assertEqual(counts, (len(calls), 0))
+
+        def decision(**query):
+            result = asyncio.run(tools.query_variant(**query))
+            if isinstance(result, ErrorOut):
+                self.assertEqual(result.entity, "variant")
+                if result.error_type == "insufficient_evidence":
+                    self.assertIn("chrom", result.suggestion)
+                    self.assertIn("pos", result.suggestion)
+                return [result.error_type, None]
+            self.assertIsInstance(result, VariantsOut)
+            self.assertEqual(result.total_matches, len(result.variants))
+            if result.variants:
+                sites = []
+                for v in result.variants:
+                    site = f"{v.chrom}:{v.pos}"
+                    self.assertEqual([v.ref, v.alt, v.gt, v.dp, v.gq], calls[site], site)
+                    sites.append(site)
+                return [result.status, sorted(sites)]
+            return [result.status, result.region_mean_dp]
+
+        expected = {site: ["variant", [site]] for site in calls} | worksheet["boundaries"]
+        actual = {}
+        for site in expected:
+            chrom, pos = site.split(":")
+            actual[site] = decision(chrom=chrom, pos=int(pos))
+        self.compare("Synthetic coordinates", actual, expected,
+                     [s for s, (status, _) in expected.items()
+                      if status not in ("variant", "homozygous_reference")])
+
+        catalog = self.root / "placements.db"
+        os.environ["SNPEDIA_DB"] = str(catalog)
+        actual, expected = {}, {}
+        with closing(sqlite3.connect(catalog)) as db:
+            db.execute("CREATE TABLE snpedia_loci(rsid, chrom, pos, ref, alt)")
+            for rsid, case in worksheet["placements"].items():
+                expected[rsid] = case["expected"]
+                for order in sorted(set(permutations(case["sites"]))):
+                    with db:
+                        db.execute("DELETE FROM snpedia_loci")
+                        for site in order:
+                            chrom, pos = site.split(":")
+                            db.execute("INSERT INTO snpedia_loci VALUES (?,?,?,'G',?)",
+                                       (rsid, chrom, int(pos), case["alt"]))
+                    actual[rsid] = decision(rsid=rsid)
+                    self.assertEqual(actual[rsid], expected[rsid], (rsid, order))
+        self.compare("Synthetic placements", actual, expected,
+                     [r for r, (status, _) in expected.items() if status == "insufficient_evidence"])
 
     def test_prs_worksheet_before_and_after_coverage_change(self):
         genome, _ = self.benchmark()
