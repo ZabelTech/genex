@@ -38,6 +38,7 @@ from mcp_server.clinical import (CANNOT_SEE, CAVEAT_TEXT, INTERPRETATION_TEXT,
 from mcp_server.errors import GenoscopeError
 from mcp_server.schemas import ErrorOut
 from mcp_server.server import mcp   # registers every tool
+from mcp_server.summary_checks import LIVE_NOTE
 from mcp_server.variant_stats import STATS_VERSION
 
 PINNED = "2026-01-01T00:00:00Z"
@@ -1923,7 +1924,7 @@ class SexChromosomeTests(_World):
             h = one(out, "XLH")
             self.assertEqual(h.interpretation, "x_linked_heterozygous", sex)
             self.assertEqual("x_het_in_male" in h.caveats, sex == "male", sex)
-            self.assertFalse(any(n == clinical._LIVE_NOTE for n in out.notes))
+            self.assertNotIn(LIVE_NOTE, out.notes)
 
     def test_live_fallback_runs_when_no_stored_stats(self):
         """Why: positive control for the tests below: with a non-PAR chrX match and no
@@ -1933,7 +1934,7 @@ class SexChromosomeTests(_World):
         with mock.patch.object(clinical, "variant_stats", side_effect=real) as m:
             out = call(w)
         m.assert_called()
-        self.assertIn(clinical._LIVE_NOTE, out.notes)
+        self.assertIn(LIVE_NOTE, out.notes)
         self.assertIsNotNone(out.sex_check)
 
     def test_sex_check_not_computed_without_non_par_x_match(self):

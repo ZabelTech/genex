@@ -26,14 +26,15 @@ from pydantic import BaseModel
 
 from . import config
 from .app import mcp
-from .call_quality import clear_winner, independent_references
+from .call_quality import clear_winner, independent_references, low_confidence
+from .coverage import callable_status
 from .errors import GenoscopeError, NotFound
-from .schemas import Capped, ErrorOut
+from .genome_context import looks_like_wgs
+from .genotype_calls import PLACEHOLDER_ALTS as _PLACEHOLDER_ALTS
 from .genotypes import gt_alleles
+from .schemas import Capped, ErrorOut
 from .sqlite_checks import has_table
 from .tool_guard import tool_guard
-from .tools import (_PLACEHOLDER_ALTS, _callable_status,
-                    _looks_like_wgs, _low_confidence)
 
 _log = logging.getLogger("genoscope.pgx")
 
@@ -456,7 +457,7 @@ class _Ctx:
     @property
     def wgs(self) -> bool:
         if self._wgs is None:
-            self._wgs = _looks_like_wgs(self.conn)
+            self._wgs = looks_like_wgs(self.conn)
         return self._wgs
 
     @property
@@ -586,13 +587,13 @@ def resolve_site(ctx: _Ctx, site: dict) -> SiteCall:
         alts = [a for a in site["alts37"] for _ in range(copies[a])]
         gt = tuple([ref37] * (2 - n) + alts)
         # A weak observation still limits confidence, even if it lost on quality.
-        low = any(_low_confidence(r["dp"], r["gq"], r["filter"]) for r, *_ in matching)
+        low = any(low_confidence(r["dp"], r["gq"], r["filter"]) for r, *_ in matching)
         q = "low_confidence" if (low or site.get("repeat")) else "ok"
         return SiteCall(site, genotype=gt, call="measured", quality=q, has_row=True,
                         quality_selected=selected)
     c, p = site["chrom"], site["pos37"]
     if ctx.track:                                     # the coverage track decides
-        st = _callable_status(ctx.conn, [(c, p), (f"chr{c}", p)])
+        st = callable_status(ctx.conn, [(c, p), (f"chr{c}", p)])
         if st and st[0] == "filtered":
             return SiteCall(site, call="no_call")
         if st and st[0] == "homozygous_reference":

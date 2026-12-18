@@ -37,13 +37,14 @@ from pydantic import BaseModel, PrivateAttr
 
 from . import config
 from .app import mcp
-from .call_quality import clear_winner, independent_references
+from .call_quality import clear_winner, independent_references, low_confidence
 from .errors import GenoscopeError, NotFound
+from .genome_context import looks_like_wgs
+from .genotype_calls import PLACEHOLDER_ALTS
 from .schemas import CallQuality, Capped, ErrorOut
 from .sqlite_checks import has_columns
+from .summary_checks import LIVE_NOTE, NO_RSID_NOTE, sex_check
 from .tool_guard import tool_guard
-from .tools import (_LIVE_NOTE, _NO_RSID_NOTE, _PLACEHOLDER_ALTS, _looks_like_wgs,
-                    _low_confidence, _sex_check)
 from .variant_stats import PAR_GRCH37, fold_stats, meta_values, stored_stats, variant_stats
 
 _log = logging.getLogger("genoscope.acmg")
@@ -719,7 +720,7 @@ _JOIN_SQL = (
     "ELSE 'chr' || upper(names.stored) END "
     "CROSS JOIN main.variants gv ON gv.chrom = names.stored AND gv.pos = cv.pos "
     "AND upper(gv.ref) = cv.ref AND (upper(gv.alt) = cv.alt OR "
-    f"(gv.gt IN ('0/0','0|0') AND upper(gv.alt) IN {tuple(sorted(_PLACEHOLDER_ALTS))})) "
+    f"(gv.gt IN ('0/0','0|0') AND upper(gv.alt) IN {tuple(sorted(PLACEHOLDER_ALTS))})) "
     "WHERE cv.stars >= 1 "          # 0-star records are never read (D1, D15)
     "ORDER BY cv.chrom, cv.pos, cv.ref, cv.alt")
 
@@ -791,20 +792,20 @@ def _open_catalog():
 
 
 def _sex_inferred(gn, notes):
-    """`_sex_check(...).inferred` from stored stats, else the live scan (noted)."""
+    """`sex_check(...).inferred` from stored stats, else the live scan (noted)."""
     meta = meta_values(gn)
     stats = stored_stats(gn, meta.get("genome_summary_stats"))
     if stats is None:
         stats = variant_stats(gn)
-        notes.append(_LIVE_NOTE)
-    _, sx, _ = fold_stats(stats, no_rsid_note=_NO_RSID_NOTE)
-    return _sex_check(sx, meta.get("subject_sex")).inferred
+        notes.append(LIVE_NOTE)
+    _, sx, _ = fold_stats(stats, no_rsid_note=NO_RSID_NOTE)
+    return sex_check(sx, meta.get("subject_sex")).inferred
 
 
 def _concordant_key(row):
     """Keep the weakest support for equivalent genotypes, regardless of row order."""
     dp, gq = _as_count(row["dp"]), _as_count(row["gq"])
-    return (not _low_confidence(dp, gq, row["filter"]), gq is not None, gq,
+    return (not low_confidence(dp, gq, row["filter"]), gq is not None, gq,
             dp is not None, dp, str(row["filter"]), row["gt"], str(row["g_rsid"]))
 
 
@@ -882,7 +883,7 @@ def _fill_call(f: _F) -> None:
     """D27: CallQuality is built only for findings that survive the sensitive gate, so no
     row behind the gate can decide whether the tool answers or errors."""
     f.call = CallQuality(dp=f.dp, gq=f.gq, filter=f.filter,
-                         low_confidence=_low_confidence(f.dp, f.gq, f.filter))
+                         low_confidence=low_confidence(f.dp, f.gq, f.filter))
 
 
 def _gene_rows(gn, cids):
@@ -1160,7 +1161,7 @@ def _clinical_variants(min_stars=1, gene=None, acmg_only=False, include_sensitiv
                 notes.append("the sex check could not be computed; chrX calls are "
                              "reported as called")
             sex = SexCheckOut(inferred=inferred)
-        wgs = _looks_like_wgs(gn)
+        wgs = looks_like_wgs(gn)
     male = sex is not None and sex.inferred == "male"
     for f in visible:
         f.zygosity, extra = apply_sex(f.zygosity, f.cclass, male)

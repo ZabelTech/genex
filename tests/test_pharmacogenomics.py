@@ -88,8 +88,8 @@ class PgxCase(unittest.TestCase):
         return d
 
     def make_genome(self, rows=(), wgs=True, track=None, chr_prefix=True):
-        """WGS-like = meta.total_variants >= _WGS_MIN_VARIANTS plus one row per autosome
-        (the `_looks_like_wgs` rule). `track`: [(chrom, start, end, status)]."""
+        """WGS-like = meta.total_variants >= WGS_MIN_VARIANTS plus one row per autosome
+        (the `genome_context.looks_like_wgs` rule). `track`: [(chrom, start, end, status)]."""
         path = os.path.join(self.tmpdir(), "result.sqlite")
         c = sqlite3.connect(path)
         c.executescript("""CREATE TABLE variants (id INTEGER PRIMARY KEY, chrom TEXT,
