@@ -1,8 +1,14 @@
 # Running the required suites
 
-Use Python 3.12 in a virtual environment with the repository requirements,
-`coverage==7.10.7`, Git, bcftools, samtools, bgzip and tabix installed.
-From the checkout root run
+Use Python 3.12 in a virtual environment with Git, bcftools, samtools, bgzip
+and tabix installed. From the checkout root install the same application and
+development requirements as CI.
+
+```sh
+python -m pip install -r requirements.txt -r requirements-dev.txt
+```
+
+Run the required suites from the checkout root.
 
 ```sh
 python -m tests.run_suite
@@ -40,6 +46,19 @@ and the SIGKILL journal test may not flush coverage. Inspect
 a reason for any unreachable outcome. The focused command
 `python -m unittest tests.test_run_suite` exercises the gate on disposable
 fixtures, including an outcome only the Python child covers.
+
+## Lint and type checks
+
+After setup, run the same offline command as the required push and pull request job.
+
+```sh
+python -m ruff check && python -m mypy
+```
+
+The checked paths and lint rules live in `pyproject.toml`. Add each new shared
+module to both path lists as it lands. On the M1 baseline, Ruff reported no
+pilot diagnostics and mypy reported 16. To review legacy lint diagnostics
+separately, run `python -m ruff check --config 'include = ["*.py"]' .`.
 
 ## Focused checks
 

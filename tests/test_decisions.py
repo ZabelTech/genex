@@ -31,6 +31,20 @@ class QualityTests(unittest.TestCase):
         other = observation("0/0", dp=21, placeholder=True)
         self.assertEqual(call_quality.independent_references([ref, other], [observation()]), [other])
 
+    def test_sqlite_rows_keep_zero_distinct_from_missing_quality(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.row_factory = sqlite3.Row
+            zero, missing, measured = db.execute(
+                "SELECT 0 AS dp, 40 AS gq, 'PASS' AS filter "
+                "UNION ALL SELECT NULL, 40, 'PASS' "
+                "UNION ALL SELECT 20, 40, 'PASS'"
+            ).fetchall()
+        self.assertEqual(call_quality.clear_winner([zero]), 0)
+        self.assertEqual(call_quality.clear_winner([zero, measured]), 1)
+        self.assertIsNone(call_quality.clear_winner([missing, measured]))
+        independent, = call_quality.independent_references([zero, missing], iter([zero]))
+        self.assertIs(independent, missing)
+
 
 class ClinicalTests(unittest.TestCase):
     def test_reference_can_beat_a_conflicting_call(self):

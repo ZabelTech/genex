@@ -26,6 +26,9 @@ jobs:
           path: test-results/*.json
           if-no-files-found: error
 
+      - name: Check lint and types with loopback only
+        run: tests/offline.sh bash -ec 'python -m ruff check && python -m mypy'
+
   # Gate every main push, including merges and pushes that follow cancelled runs.
   # A separate successful run on another commit cannot satisfy this job.
   candidate:
