@@ -622,11 +622,10 @@ difference. In particular, check the following.
   separately from catalog matches and compare the regenerated PMID inputs.
 - Compare `polygenic_scores` at default and full coverage, `genome_summary`
   counts and `discover(lens="polygenic_extremes")` with the same population.
-  Only observed calls and references supported by supplied callable
-  intervals contribute to support. Less than 90% of the published count,
-  an invalid denominator or inconsistent evidence blocks a rank. Check
-  `rank_withheld_reason` even if a raw sum remains. Sparse uploads can
-  lose ranks and graded findings. Estimated depth alone cannot restore them.
+  Use `min_coverage=1` for the full-coverage comparison. Record raw scores,
+  observed and supplied reference counts, and `rank_withheld_reason` from
+  the default call. Expect sparse uploads to lose unsupported ranks and
+  graded findings under the [shared score rule](docs/architecture.md#decision-map).
 
 1. Before opening traffic, check `/health` commit, auth, `/current`, subject,
    variant count and known calls, filtered sites, coverage source and revision,
@@ -657,6 +656,8 @@ difference. In particular, check the following.
    continuation. On `invalid_continuation`, discard prior pages and restart.
    Use `genome_summary` for demographics. Check connector renewal and log
    retention in §2. Discard old tokens even when result counts look unchanged.
+   Reload cached connector instructions and prompts. Check their text with
+   the [host guidance regression](tests/README.md#host-guidance).
    Notify affected owners through their established private channel. Identify
    superseded results and downloads, explain which calls were observed,
    inferred or withheld and why, and describe how to reconnect, repeat the
@@ -710,6 +711,11 @@ Measure peak space on a representative isolated restore separately. This
 exercise never rebuilds a real reference panel.
 
 ## PRS catalog rollout (prs-scoring spec)
+
+Use the [score eligibility check](tests/README.md#score-eligibility) for
+formula or cache changes on a prepared checkout. The separate
+[scored-upload benchmark](tests/README.md#score-enabled-upload-benchmark)
+measures the synthetic upload, refresh and restart workload under a memory cap.
 
 ### Automatic scoring and recovery
 
