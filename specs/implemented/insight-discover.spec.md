@@ -12,8 +12,13 @@ the cited paper types or a score's validation and coverage.
 [Current lenses and evidence contract](../mcp.spec.md#8-tools-in-scope--local-data-only)
 
 Follow the exact call in `more_results` when paging. Genome-dependent queries
-require the issued continuation for positive offsets. Reinitialize if the
-selection changes. [Continuation and session rules](../mcp.spec.md#continuing-a-list)
+require the issued continuation for positive offsets. The continuation
+covers the complete order before slicing or response truncation. For
+`highlights` and `polygenic_extremes` it also covers score availability
+and the completed refresh revision. On `invalid_continuation`, discard
+earlier pages and repeat the original request from offset 0. Reinitialize
+on `reconnect_required` if the selection changes.
+[Continuation and session rules](../mcp.spec.md#continuing-a-list)
 
 `mcp_server/discovery.py` and `mcp_server/findings.py` coordinate queries
 and assemble responses. `mcp_server/finding_evidence.py` handles SNPedia

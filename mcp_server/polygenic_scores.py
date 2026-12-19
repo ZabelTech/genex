@@ -10,6 +10,7 @@ from contextlib import closing
 
 from . import ancestry_inference, availability, config, prs_store, scoring, trait_rules
 from .errors import GenoscopeError, NotFound
+from .page_sources import ordered_digest
 from .schemas import PrsEvidence, PrsHeadline, PrsOut, PrsValidation, RankWithheldReason, RiskFactor
 from .sqlite_checks import has_table
 
@@ -322,6 +323,7 @@ def read_scores(
     factors.sort(key=_PRS_ORDER[order_by])
     out = PrsOut(total_matches=len(factors), factors=factors[offset:offset + limit], notes=notes)
     out._revision = snapshot.revision
+    out._page_order = ordered_digest(f.score_id for f in factors)
     if any(f.evidence.assumed or f.evidence.imputed or f.evidence.unusable for f in out.factors):
         out.notes.append("Raw sums can include assumed references, frequency imputation and "
                          "zero for unusable terms. Only observed calls and references inferred "

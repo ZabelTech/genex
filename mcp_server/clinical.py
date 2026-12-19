@@ -41,6 +41,7 @@ from .call_quality import clear_winner, independent_references, low_confidence
 from .errors import GenoscopeError, NotFound
 from .genome_context import looks_like_wgs
 from .genotype_calls import PLACEHOLDER_ALTS
+from .page_sources import ordered_digest
 from .schemas import CallQuality, Capped, ErrorOut
 from .sqlite_checks import has_columns
 from .summary_checks import LIVE_NOTE, NO_RSID_NOTE, sex_check
@@ -49,7 +50,7 @@ from .variant_stats import PAR_GRCH37, fold_stats, meta_values, stored_stats, va
 
 _log = logging.getLogger("genoscope.acmg")
 
-ACMG_PATH = os.path.join(os.path.dirname(__file__), "acmg_sf.json")
+ACMG_PATH = config.ACMG_PATH
 
 # ─── fixed texts ─────────────────────────────────────────────────────────────
 STATEMENT = (
@@ -1219,7 +1220,7 @@ def _clinical_variants(min_stars=1, gene=None, acmg_only=False, include_sensitiv
     if acmg is None:
         notes.append(ACMG_DEGRADED_NOTE)
 
-    return ClinicalVariantsOut(
+    out = ClinicalVariantsOut(
         clinvar_release=meta["clinvar_release"], catalog_built_at=meta.get("built_at"),
         gencc_run_date=meta.get("gencc_run_date"), total_matches=total,
         returned=len(page), offset=offset,
@@ -1233,6 +1234,8 @@ def _clinical_variants(min_stars=1, gene=None, acmg_only=False, include_sensitiv
         sex_check=sex,
         statement=STATEMENT.format(date=meta["clinvar_release"]),
         cannot_see=list(CANNOT_SEE), findings=page, notes=notes, next=nxt)
+    out._page_order = ordered_digest((item.id, item.clinvar.variation_id) for item in findings)
+    return out
 
 
 @mcp.tool()

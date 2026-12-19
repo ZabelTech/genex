@@ -16,6 +16,7 @@ from . import (ancestry_inference, availability, call_quality, config, coordinat
 from .coverage import chrom_key
 from .errors import GenoscopeError, NotFound
 from .genotypes import COMPLEMENT, gt_alleles
+from .page_sources import ordered_digest
 from .rarity import rarity_phrase
 from .schemas import CallQuality, Finding, FindingsOut
 from .sqlite_checks import has_table
@@ -661,6 +662,7 @@ def _query_findings(
                       retracted_excluded=retracted_excluded,
                       next=_findings_next(returned, rsid, gene, chrom, keyword,
                                           population, genoset))
+    out._page_order = ordered_digest((f.type, f.id, f.variant_id) for f in results)
     if rsid and ambiguous:
         out.suggestion = ("No unambiguous diploid genotype could be resolved for this "
                           "site. Inspect its raw calls with query_variant.")

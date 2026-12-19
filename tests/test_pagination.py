@@ -1,12 +1,15 @@
 """Replay the server's own calls, including the final size cap and activation checks."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import json
 import os
 from pathlib import Path
 import sqlite3
 import tempfile
+import time
+from typing import Any
 import unittest
 from unittest.mock import patch
 
@@ -58,6 +61,37 @@ class PageBindingTests(unittest.IsolatedAsyncioTestCase):
             error = await vocabulary.list_vocabulary("mesh", None, 1)
         self.assertEqual(error.error_type, "response_too_large")
 
+    async def test_empty_wal_is_stable_but_uncheckpointed_mesh_write_invalidates(self) -> None:
+        from mcp_server import vocabulary
+
+        # A direct genome can have a mutable sibling corpus, unlike a sealed upload.
+        direct = self.root / "direct.db"
+        direct.write_bytes((self.job / "result.sqlite").read_bytes())
+        os.environ["GENOME_DB"] = str(direct)
+        path = self.root / "pubmed.sqlite"
+        corpus(path, "Direct")
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+        wal = Path(f"{path}-wal")
+        self.assertFalse(wal.exists())
+        session = self.enterContext(config.session_scope())
+        session.initialize()
+        first = await vocabulary.list_vocabulary(kind="mesh", limit=1)
+        replay = next_args(first)
+        self.assertEqual(wal.stat().st_size, 0)
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("SELECT COUNT(*) FROM mesh").fetchone()
+        self.assertFalse(wal.exists())
+        self.assertIn("entries", (await vocabulary.list_vocabulary(**replay)).model_dump())
+        initial = config.catalog_sig(str(path))
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("PRAGMA wal_autocheckpoint=0")
+            with db:
+                db.execute("UPDATE mesh SET descriptor='A ' || descriptor")
+            self.assertGreater(wal.stat().st_size, 0)
+            self.assertEqual(config.catalog_sig(str(path)), initial)
+            _restart((await vocabulary.list_vocabulary(**replay)).model_dump())
+
     async def test_switch_between_local_and_global_sources(self):
         from mcp_server import tools, vocabulary
         from tests.test_tools import _build_manifest
@@ -75,6 +109,81 @@ class PageBindingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("continuation", global_call)
                 self.assertIsNone((await tool(**global_call)).truncation)
             self.assertEqual((await tool(**global_call)).error_type, "invalid_continuation")
+
+
+class PageRefreshTests(unittest.IsolatedAsyncioTestCase):
+    async def test_highlights_reject_replay_after_first_refresh(self) -> None:
+        from mcp_server import prs_refresh, tools
+        from mcp_server.schemas import DiscoverOut
+        from tests.test_discover import _PRS_MINI, build_world, use
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        paths = build_world(root, prs=_PRS_MINI, precompute=False)
+        self.enterContext(use(paths))
+        self.enterContext(patch.dict(os.environ, PRS_PERF_DB=str(root / "absent"),
+                                     GENOSCOPE_KEEPAWAKE_URL="", FLY_APP_NAME=""))
+        with patch.object(prs_refresh, "refresh_prs_precompute", return_value=False):
+            first = await tools.discover(lens="highlights", population="EUR", limit=4)
+        assert isinstance(first, DiscoverOut)
+        self.assertEqual(first.total_matches, 14)
+        prs_refresh._run_precompute(paths["genome"], paths["prs"])
+        fresh = await tools.discover(lens="highlights", population="EUR", limit=25)
+        assert isinstance(fresh, DiscoverOut)
+        self.assertEqual(fresh.total_matches, 16)
+        replay = await tools.discover(**next_args(first))
+        self.assertEqual(getattr(replay, "error_type", None), "invalid_continuation")
+
+    async def test_new_revision_invalidates_identical_scores(self) -> None:
+        import build_prs_precomputed
+        from mcp_server import prs_store, tools
+        from tests.test_discover import _PRS_MINI, build_world, use
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        paths = build_world(root, prs=_PRS_MINI)
+        self.enterContext(use(paths))
+        self.enterContext(patch.dict(os.environ, PRS_PERF_DB=str(root / "absent")))
+        first = await tools.polygenic_scores(limit=1)
+        request = next_args(first)
+        self.assertIn("factors", (await tools.polygenic_scores(**request)).model_dump())
+        previous = prs_store.current_revision()
+        self.assertTrue(previous)
+        self.assertEqual(build_prs_precomputed.main(
+            ["--genome", paths["genome"], "--prs", paths["prs"]]), 0)
+        self.assertNotEqual(prs_store.current_revision(), previous)
+        replay = await tools.polygenic_scores(**request)
+        self.assertEqual(getattr(replay, "error_type", None), "invalid_continuation")
+
+    async def test_snapshot_actually_read_must_match_both_revision_probes(self) -> None:
+        from mcp_server import prs_store, tools
+        from tests.test_discover import _PRS_MINI, build_world, use
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(use(build_world(root, prs=_PRS_MINI)))
+        self.enterContext(patch.dict(os.environ, PRS_PERF_DB=str(root / "absent")))
+        with patch.object(prs_store, "current_revision", return_value="other"):
+            _restart((await tools.polygenic_scores(limit=1)).model_dump())
+            for lens in ("highlights", "polygenic_extremes"):
+                _restart((await tools.discover(lens=lens, limit=1)).model_dump())
+
+    async def test_unrelated_pages_ignore_score_only_commits(self) -> None:
+        from mcp_server import prs_store, tools
+        from tests.test_discover import _PRS_MINI, build_world, use
+        import build_prs_precomputed
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        paths = build_world(root, prs=_PRS_MINI, precompute=False)
+        self.enterContext(use(paths))
+        with patch.object(prs_store, "current_revision", side_effect=AssertionError("PRS probe")):
+            good = next_args(await tools.discover(lens="good_news", limit=1))
+            findings = next_args(await tools.query_findings(limit=1))
+            self.assertEqual(build_prs_precomputed.main(
+                ["--genome", paths["genome"], "--prs", paths["prs"]]), 0)
+            self.assertTrue((await tools.discover(**good)).model_dump()["insights"])
+            self.assertTrue((await tools.query_findings(**findings)).model_dump()["findings"])
+            with closing(sqlite3.connect(paths["snpedia"])) as db, db:
+                db.execute("UPDATE genotype_attrs SET magnitude=10 WHERE rsid='rs107'")
+            _restart((await tools.discover(**good)).model_dump())
+            _restart((await tools.query_findings(**findings)).model_dump())
 
 
 def prepare_pages(root):
@@ -175,6 +284,7 @@ def exercise_pages(mode, root):
                 fresh_session.initialize()
                 for name, field, _ in cases:
                     check.assertIn(field, fresh_session.tool(name, **saved[name]))
+            _changed_inputs(session, root, saved)
             publication.publish(beta)
             for name, request in saved.items():
                 verify_reconnect(session.tool(name, **request))
@@ -189,3 +299,196 @@ def exercise_pages(mode, root):
                     check.assertEqual(invalid["error_type"], "invalid_continuation", name)
                 fresh = current.tool("list_vocabulary", kind="mesh", limit=1)
                 check.assertTrue(fresh["entries"][0]["name"].startswith(job))
+
+
+def _changed_inputs(session: Connection, root: Path, saved: dict[str, dict[str, Any]]) -> None:
+    """Coverage of ordered findings, clinical ties and upload-local proof checks."""
+    check = unittest.TestCase()
+    genome = root / "uploads/Alpha/result.sqlite"
+    clinical = session.tool("clinical_variants", limit=25, include_sensitive=False)
+    initial = [f["id"] for f in clinical["findings"]]
+    with closing(sqlite3.connect(genome)) as db, db:
+        db.execute("UPDATE variants SET dp=1 WHERE chrom='7' AND pos=1000")
+        db.execute("UPDATE variants SET gt='0/0' WHERE rsid='rs102'")
+    current = session.tool("clinical_variants", limit=25, include_sensitive=False)
+    changed = [f["id"] for f in current["findings"]]
+    check.assertCountEqual(changed, initial)
+    check.assertNotEqual(changed, initial)
+    for name in ("clinical_variants", "query_findings"):
+        _restart(session.tool(name, **saved[name]))
+    # Removing the proof changes access without replacing either literature file.
+    with closing(sqlite3.connect(genome)) as db:
+        proof = db.execute("SELECT value FROM meta WHERE key='literature_v1'").fetchone()[0]
+        with db:
+            db.execute("DELETE FROM meta WHERE key='literature_v1'")
+        for name in ("search_literature", "list_vocabulary"):
+            _restart(session.tool(name, **saved[name]))
+        with db:
+            db.execute("INSERT INTO meta VALUES ('literature_v1',?)", (proof,))
+    for name, field in (("search_literature", "articles"), ("list_vocabulary", "entries")):
+        check.assertIn(field, session.tool(name, **saved[name]))
+
+
+def _restart(page: dict[str, Any]) -> None:
+    check = unittest.TestCase()
+    check.assertEqual(page.get("error_type"), "invalid_continuation", page)
+    check.assertEqual(page["entity"], "continuation")
+    check.assertIn("first page", page["suggestion"])
+
+
+def _walk(session: Connection, name: str, args: dict[str, Any], cap: Path,
+          *, truncate: bool = False) -> dict[str, Any]:
+    """Start over, then compare every row in wire order against one complete response."""
+    check = unittest.TestCase()
+    field = "insights" if name == "discover" else "factors"
+    full = session.tool(name, **(args | {"limit": 25}))
+    check.assertIsNone(full["more_results"])
+    if truncate:
+        cap.write_text(str(size(full) - size(full[field]) // 2))
+    page = session.tool(name, **args)
+    if truncate:
+        check.assertTrue(page["truncated"])
+    resume = next_args(page)
+    seen = []
+    while True:
+        check.assertEqual(page["total_matches"], len(full[field]))
+        check.assertTrue(page[field])
+        seen.extend(page[field])
+        check.assertLessEqual(len(seen), len(full[field]))
+        if not page["more_results"]:
+            break
+        request = next_args(page)
+        check.assertEqual(request["offset"], len(seen))
+        page = session.tool(name, **request)
+    cap.write_text("100000")
+    check.assertEqual(seen, full[field])
+    return resume
+
+
+def _during_read(session: Connection, name: str, args: dict[str, Any],
+                 root: Path, paths: dict[str, str], *, replacement: Path | None = None) -> None:
+    """Replace the cache or genome after reading it, before the page can escape."""
+    import build_prs_precomputed
+    from mcp_server import prs_store
+
+    check = unittest.TestCase()
+    previous = prs_store.current_revision()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        (root / "ready").unlink(missing_ok=True)
+        (root / "pause").touch()
+        future = pool.submit(session.tool, name, **args)
+        try:
+            deadline = time.monotonic() + 30
+            while not (root / "ready").exists():
+                if future.done():
+                    raise AssertionError(future.result())
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("no PRS snapshot read")
+                time.sleep(0.01)
+            check.assertEqual((root / "ready").read_text(), "scores")
+            if replacement:
+                replacement.replace(paths["genome"])
+            else:
+                check.assertEqual(build_prs_precomputed.main(
+                    ["--genome", paths["genome"], "--prs", paths["prs"]]), 0)
+                revision = prs_store.current_revision()
+                check.assertTrue(revision)
+                check.assertNotEqual(revision, previous)
+        finally:
+            (root / "pause").unlink()
+        result = future.result(timeout=30)
+        if replacement:
+            verify_reconnect(result)
+        else:
+            _restart(result)
+
+
+def _equal_totals(session: Connection, paths: dict[str, str], cap: Path) -> None:
+    """Same catalog, same revision, same IDs and total. Only the order changes."""
+    from mcp_server import prs_store
+
+    check = unittest.TestCase()
+    cases = [
+        ("polygenic_scores", "factors", "score_id", {"population": "EUR"}),
+        ("discover", "insights", "id", {"lens": "polygenic_extremes", "population": "EUR"}),
+        ("discover", "insights", "id", {"lens": "highlights", "population": "EUR"}),
+    ]
+    previous = prs_store.current_revision()
+    saved = []
+    for name, field, key, query in cases:
+        full = session.tool(name, **query, limit=25)
+        first = session.tool(name, **query, limit=1)
+        saved.append(([item[key] for item in full[field]], next_args(first)))
+    with closing(sqlite3.connect(paths["genome"])) as db, db:
+        db.execute("UPDATE prs_precomputed SET raw_score=970 WHERE score_id='PGS030'")
+        db.execute("UPDATE prs_precomputed SET raw_score=2000,abs_sum=2000 WHERE score_id='PGS031'")
+    check.assertEqual(prs_store.current_revision(), previous)
+    for (name, field, key, query), (before, replay) in zip(cases, saved, strict=True):
+        fresh = session.tool(name, **query, limit=25)
+        after = [item[key] for item in fresh[field]]
+        check.assertCountEqual(before, after)
+        check.assertNotEqual(before, after)
+        _restart(session.tool(name, **replay))
+        _walk(session, name, query | {"limit": 1}, cap)
+
+
+def exercise_refresh(mode: str, root: Path) -> None:
+    """Hold only automatic scheduling so each real refresh has a deterministic boundary."""
+    import webapp
+    from mcp_server import prs_refresh, prs_store
+    from tests.test_discover import _PRS_MINI, build_world, use
+
+    check = unittest.TestCase()
+    paths = build_world(root, prs=_PRS_MINI, precompute=False)
+    (root / "score-pages").touch()
+    cap = root / "page-budget"
+    cap.write_text("100000")
+    query: dict[str, Any] = dict(lens="highlights", population="EUR", limit=4)
+    with (use(paths), patch.object(webapp, "refresh_prs_precompute", return_value=False),
+          patch.object(prs_refresh, "refresh_prs_precompute", return_value=False),
+          transport(mode, root) as connect, connect() as send):
+        session = Connection(send)
+        session.initialize()
+        first = session.tool("discover", **query)
+        check.assertEqual(first["total_matches"], 14)
+        stale = next_args(first)
+        # A failed attempt does not publish a revision. The original deck still works.
+        lock = Path(paths["genome"] + ".prs-precompute.lock")
+        lock.mkdir()  # the real worker cannot open its lock for writing
+        prs_refresh._run_precompute(paths["genome"], paths["prs"])
+        lock.rmdir()
+        check.assertIn("failed (exit 1)", (root / "prs_refresh.log").read_text())
+        check.assertIsNone(prs_store.current_revision())
+        check.assertEqual(session.tool("discover", **stale)["total_matches"], 14)
+        _walk(session, "discover", query, cap)
+        prs_refresh._run_precompute(paths["genome"], paths["prs"])
+        check.assertTrue(prs_store.current_revision())
+        _restart(session.tool("discover", **stale))
+        full = session.tool("discover", population="EUR", limit=25)
+        check.assertEqual(full["total_matches"], 16)
+        ids = [row["id"] for row in full["insights"]]
+        check.assertEqual((ids.count("rs107"), ids.count("PGS030")), (1, 1))
+        _walk(session, "discover", query, cap)
+        _equal_totals(session, paths, cap)
+        # Even a rebuild of identical scores under the same catalog has a new revision.
+        for name, args in [
+            ("polygenic_scores", {"limit": 1, "population": "EUR"}),
+            ("discover", {"limit": 1, "lens": "polygenic_extremes", "population": "EUR"}),
+            ("discover", query),
+        ]:
+            resume = _walk(session, name, args, cap)
+            _during_read(session, name, resume, root, paths)
+            _restart(session.tool(name, **resume))
+            _walk(session, name, args, cap)
+        capped = _walk(session, "discover", query | {"limit": 25}, cap, truncate=True)
+        with closing(sqlite3.connect(paths["genome"])) as db, db:
+            db.execute("DELETE FROM prs_precomputed WHERE score_id='PGS030'")
+        check.assertIsNone(prs_store.current_revision())
+        _restart(session.tool("discover", **capped))
+        missing = session.tool("polygenic_scores", population="EUR")
+        check.assertEqual(missing["entity"], "prs_precomputed")
+        _during_read(session, "discover", query, root, paths)
+        _walk(session, "discover", query, cap)
+        swap = build_world(root / "replacement")
+        _during_read(session, "discover", query, root, paths, replacement=Path(swap["genome"]))
+        verify_reconnect(session.tool("discover", **stale))

@@ -901,12 +901,25 @@ give the same call. If the response was capped, `truncation` gives the same
 resume arguments. The offset advances by the number of items actually sent.
 
 A positive offset on a genome-dependent query requires the opaque value
-issued for that activation, tool, query (including page size) and offset.
-An absent, altered or stale value yields `invalid_continuation` with
-`entity="continuation"` before fetching results. Discard previous pages and
-restart the query from the first page. A rollback is a new activation.
-A global catalog accepts bare offsets and rejects genome continuations.
-The session checks below run first, so a stale session still needs a reconnect.
+issued for that activation, tool, query (including page size), offset and
+ordered result. The server checks the request and its relevant source
+versions before dispatch. For lists ranked in memory, it also compares the
+entire sequence of eligible identities before returning a page. For
+literature searches and local MeSH lists, the binding covers the selected
+files and the upload proofs that permit access to them.
+
+A missing, altered or stale continuation yields `invalid_continuation` with
+`entity="continuation"`. A source change while building a page can produce
+the same error even on the first request. Discard previous pages and restart
+the query from offset 0. For example, a completed score refresh invalidates
+an earlier `polygenic_scores`, `discover(lens="highlights")` or
+`discover(lens="polygenic_extremes")` continuation, even with the same
+score catalog and total. A failed refresh that leaves the same scores
+available preserves those continuations.
+
+A rollback is a new activation. The session checks below run first, so a
+stale session still needs a reconnect. A global catalog accepts bare offsets
+and rejects genome continuations.
 
 ### Session lifetime and switching genomes
 

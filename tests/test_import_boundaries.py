@@ -21,6 +21,7 @@ OFFLINE = ("build_prs_distributions", "build_prs_precomputed", "mcp_server.prs_r
            "mcp_server.genotypes", "mcp_server.scoring", "mcp_server.prs_store",
            "mcp_server.finer_ancestry", "mcp_server.frequencies", "mcp_server.schemas",
            "mcp_server.variant_identity", "mcp_server.variant_stats",
+           "mcp_server.page_sources", "mcp_server.pagination",
            "mcp_server.tool_guard", "mcp_server.usage",
            "mcp_server.coordinates", "mcp_server.genotype_calls", "mcp_server.retrieval",
            "mcp_server.ancestry_inference", "mcp_server.availability", "mcp_server.genome_context",

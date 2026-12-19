@@ -10,14 +10,21 @@ import json
 from typing import Any, TypeVar
 
 from . import config
-from .errors import GenoscopeError
-from .schemas import Capped, ErrorOut
+from .errors import GenoscopeError, ReconnectRequired
+from .page_sources import PageSources
+from .schemas import Capped, DiscoverOut, ErrorOut, PrsOut
 
 _Result = TypeVar("_Result", bound=Capped)
 
 
 class InvalidContinuation(GenoscopeError):
     error_type = "invalid_continuation"
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Missing, stale or mismatched page continuation.", entity="continuation",
+            suggestion="Discard previous pages. Restart from the first page and follow "
+                       "more_results exactly.")
 
 
 PAGE_CALL = "results {first}-{end} of {total}: {left} more not returned. Next page: {call}."
@@ -33,6 +40,9 @@ class Page:
     offset: int
     arguments: str
     binding: bytes | None
+    sources: PageSources | None
+    lens: str
+    continuation: str | None
 
     @classmethod
     def bind(cls, name: str, sig: inspect.Signature, given: dict[str, Any]) -> Page:
@@ -49,30 +59,48 @@ class Page:
         query = {k: v for k, v in given.items()
                  if k not in ("offset", "continuation") and v != sig.parameters[k].default}
         arguments = "".join(f"{k}={v!r}, " for k, v in query.items())
-        binding = None
-        if inputs.genome_bound(name, given):
-            # A local corpus or manifest can change independently of the genome.
-            sources = []
-            if name in ("search_literature", "list_vocabulary", "query_findings", "discover"):
-                sources.append(inputs.corpus.identity)
-            if name == "search_literature":
-                sources.append(inputs.manifest.identity)
-            binding = json.dumps([config.current_selection().generation, sources, name, query],
-                                 sort_keys=True, separators=(",", ":")).encode()
-        page = cls(name, offset, arguments, binding)
         token = given.get("continuation")
-        if token is not None or (binding is not None and offset):
-            if not (offset and binding is not None and isinstance(token, str)
-                    and token.isascii() and hmac.compare_digest(token, page.token(offset))):
-                raise InvalidContinuation(
-                    "Missing, stale or mismatched page continuation.", entity="continuation",
-                    suggestion="Restart from the first page and follow more_results exactly.")
+        if not inputs.genome_bound(name, given):
+            if token is not None:
+                raise InvalidContinuation()
+            return cls(name, offset, arguments, None, None, "", None)
+
+        if offset or token is not None:
+            if not (offset and isinstance(token, str) and len(token) == 64 and token.isascii()):
+                raise InvalidContinuation()
+        lens = str(given.get("lens", "highlights")).strip().lower()
+        sources = PageSources.capture(name, lens)
+        binding = json.dumps([inputs.selected.generation, sources.catalogs, sources.revision,
+                              name, query], sort_keys=True, separators=(",", ":")).encode()
+        page = cls(name, offset, arguments, binding, sources, lens, token)
+        if token is not None and not hmac.compare_digest(token, page.token(offset, token[:32])):
+            raise InvalidContinuation()
         return page
 
-    def token(self, end: int) -> str:
-        # A stateless consistency check. No path, generation or query in clear text.
+    def token(self, end: int, order: str) -> str:
+        # Bind the opaque order fingerprint to the exact query and next offset.
+        # This lets us reject malformed or mismatched calls before dispatch.
         assert self.binding is not None
-        return hashlib.blake2s(self.binding + str(end).encode(), digest_size=16).hexdigest()
+        payload = self.binding + order.encode() + str(end).encode()
+        return order + hashlib.blake2s(payload, digest_size=16).hexdigest()
+
+    def check_sources(self) -> None:
+        if self.sources != PageSources.capture(self.name, self.lens):
+            if config.current_selection().generation != config.resolve_selection().generation:
+                raise ReconnectRequired()
+            raise InvalidContinuation()
+
+    def _order(self, result: Capped) -> str:
+        if self.binding is None:
+            return ""
+        assert self.sources is not None
+        if isinstance(result, (PrsOut, DiscoverOut)) and result._revision is not None:
+            if result._revision != self.sources.revision:
+                raise InvalidContinuation()
+        order = hashlib.blake2s(self.binding + result._page_order, digest_size=16).hexdigest()
+        if self.continuation is not None and not hmac.compare_digest(self.continuation[:32], order):
+            raise InvalidContinuation()
+        return order
 
     def fit(self, result: _Result, budget: int) -> _Result | ErrorOut:
         """Measure the full page first, then prefixes with all resumption text.
@@ -80,6 +108,7 @@ class Page:
         Build each candidate from the original so hooks, counts and discovery's
         base rate never leak across trials. Even a shed last page needs a call.
         """
+        order = self._order(result)
         field = result.LIST_FIELD
         assert field is not None
         rows = getattr(result, field)
@@ -94,7 +123,7 @@ class Page:
             if k and end < total:
                 resume = f"offset={end}"
                 if self.binding is not None:
-                    resume += f", continuation={self.token(end)!r}"
+                    resume += f", continuation={self.token(end, order)!r}"
                 call = f"{self.name}({self.arguments}{resume})"
                 out.more_results = PAGE_CALL.format(
                     first=self.offset + 1, end=end, total=total, left=total - end, call=call)
