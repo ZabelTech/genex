@@ -1042,6 +1042,20 @@ class LensOrderingTests(FunCase):
         out = self.fun(min_evidence="A", limit=2)
         self.assertFalse(any("withheld" in n for n in out.notes))
 
+    def test_selection_scopes_withheld_ids_to_the_lens_in_file_order(self):
+        from mcp_server import discovery
+        from tests.test_traits_v2 import model_entry
+
+        below = _entry2()
+        first = model_entry(1, evidence=below["evidence"])
+        outside = model_entry(2, evidence=below["evidence"])
+        with with_panel(_panel_obj([_entry(), below], models=[first, outside])):
+            selected = discovery._select_panel(
+                trait_panel.load_panel(), "A", {first["id"], below["id"], _entry()["id"]})
+        self.assertEqual(selected.withheld_ids, [below["id"], first["id"]])
+        self.assertEqual([t["id"] for t in selected.traits], [_entry()["id"]])
+        self.assertEqual(selected.models, [])
+
     def test_malformed_rows_and_withheld_models_do_not_change_page_order(self):
         from tests.test_traits_v2 import model_entry
 

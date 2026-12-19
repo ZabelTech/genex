@@ -164,7 +164,7 @@ def assign_clumps(
     keys = [_clump_key(f, blocks) for f in findings]
     sizes = Counter(keys)
     ids: dict[_ClumpKey, int] = {}
-    for f, k in zip(findings, keys):
+    for f, k in zip(findings, keys, strict=True):
         if k is None:
             continue
         f.clump_id = ids.setdefault(k, len(ids))

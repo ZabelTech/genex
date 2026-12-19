@@ -180,6 +180,14 @@ class EvidenceReview(unittest.TestCase):
                 self.assertEqual([(f.type, f.id, f.variant_id) for f in out.findings],
                                  [("pmid", "1001", "rs106")])
 
+    def test_only_known_retractions_count_as_excluded(self):
+        from mcp_server import finding_evidence
+
+        unknown = finding_evidence._Article("11", None, None, None, None, None, None)
+        retracted = finding_evidence._Article("12", None, None, None, None, None, True)
+        kept, count = finding_evidence._filter_articles([unknown, retracted], False)
+        self.assertEqual((kept, count), ({"11": unknown}, 1))
+
     def test_shared_paper_uses_one_stable_anchor_after_retraction_filter(self):
         # The strongest two citing variants tie. Break the tie by ID and
         # retain the publication metadata even if other papers are excluded.

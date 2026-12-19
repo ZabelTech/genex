@@ -686,6 +686,15 @@ class PureHelperTests(unittest.TestCase):
 
 # ─── genotype / genoset lenses over the fixture world ────────────────────────
 class DiscoverGenotypeTests(_WorldCase):
+    def test_rarity_must_account_for_every_carried_pair(self):
+        # Dropping even one row shifts subsequent rarity values to different calls.
+        with (mock.patch.object(discovery, "_discover_rarity", return_value=[]),
+              self.assertLogs("genoscope.tools", level="ERROR") as logged):
+            out = run(discover(lens="surprising", population="EUR"))
+        self.assertIsInstance(out, ErrorOut)
+        self.assertIn("ValueError", out.message)
+        self.assertIn("zip", logged.output[0])
+
     def test_surprising_ranks_by_rarity_not_magnitude(self):
         """A rare, well-supported genotype beats a common high-magnitude one; the common
         one (rs102, mag 4, freq 0.40) is not 'surprising' at all.
