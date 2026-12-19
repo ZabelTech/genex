@@ -304,8 +304,10 @@ and appropriate testing.
   nearest wrong group. `lineage`'s `finer_ancestry.statements` carry this wording.
 - **A haplogroup is one line of descent**, not the person's ancestry as a whole.
   Archaic alleles are specific verified alleles, never a percentage: do not add them up.
-- **`no_coverage` means the site was not read, not "you don't carry it".** An assumed
-  reference genotype is a likely answer, not a measured one.
+- **`no_coverage` means insufficient coverage to call.** The site may be shallowly
+  covered or not read at all. The genotype is unknown. Do not exclude the variant
+  or infer exact depth from status alone. An assumed reference genotype is a
+  likely answer, not a measured one.
 - **A polygenic percentile is a rank against a reference panel, not a probability;** read
   it against `base_rate`. Do not multiply odds ratios of findings sharing a `clump_id`.
 - **A clinical finding that is missing was not detected by this method.** `cannot_see`

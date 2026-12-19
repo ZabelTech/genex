@@ -220,7 +220,9 @@ For a curious person who wants to see how a genetic claim is built.
 1. `discover(lens='fun')` and pick one trait together. Tell its `outcome` and curated
    grade; the `claim-level:` basis means somebody judged the claim itself.
 2. `query_variant(rsid=…)` for the raw call: `gt` with `ref`/`alt`, plus `dp`/`gq` if
-   the call is weak. A `no_coverage` status means the site was not read.
+   the call is weak. `no_coverage` means insufficient coverage to call. The site
+   may be shallowly covered or not read at all. The genotype is unknown. Do not
+   exclude the variant or infer exact depth from status alone.
 3. `query_findings(rsid=…)` for SNPedia's page as plain-text `content` and the `pmids`
    it cites. That page's grade is a different kind, a `paper-type proxy:` basis, so say
    "judging by the kind of studies cited". Some panel traits have no SNPedia page; say
@@ -266,7 +268,10 @@ For "what is rs…?" or "do I have the … variant?".
      (`dp`, `gq`). Leave ambiguous matches unresolved.
    - `status='homozygous_reference'`: explain the coverage evidence for a reference
      call and how it was inferred.
-   - `no_coverage`, `filtered` or `estimated_coverage`: the genotype is unknown.
+   - `no_coverage` means insufficient coverage to call. The site may be shallowly
+     covered or not read at all. The genotype is unknown. Do not exclude the variant
+     or infer exact depth from status alone.
+   - `filtered` or `estimated_coverage`: the genotype is unknown.
    - `not_found` or insufficient evidence: explain the returned reason. A missing
      row alone cannot establish reference status or exclude the variant.
 2. `query_findings(rsid='rs…', population=…)` for SNPedia's interpretation: `summary`,
