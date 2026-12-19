@@ -37,21 +37,21 @@ _lock = threading.Lock()
 stat = {"dl": 0, "dl_fail": 0, "ingested": 0, "skipped": 0, "deferred": 0, "variants": 0}
 
 
-def log(msg):
+def log(msg: str) -> None:
     # File only — the launcher redirects stderr here too, so printing would double lines.
     with open(LOG, "a") as fh:
         fh.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
 
 
-def free_gb():
+def free_gb() -> float:
     return shutil.disk_usage(ROOT).free / 1e9
 
 
-def url(pid):
+def url(pid: str) -> str:
     return f"{BASE}/{pid}/ScoringFiles/Harmonized/{pid}_hmPOS_GRCh37.txt.gz"
 
 
-def load_manifest():
+def load_manifest() -> list[tuple[str, int]]:
     """Ingestible PGS ids (weight type accepted by build_prs_models). ORDER='big' puts the
     genome-wide scores first (so a disk-limit drops the small tail); ORDER='small' puts
     them last (so a variant budget keeps the most scores and never touches the monsters)."""
@@ -72,7 +72,7 @@ def load_manifest():
     return out
 
 
-def downloader(pid):
+def downloader(pid: str) -> None:
     dst = os.path.join(SCORES, f"{pid}_hmPOS_GRCh37.txt.gz")
     # main() already excluded committed scores. A stray marker is insufficient.
     if os.path.exists(dst):
@@ -110,7 +110,7 @@ def downloader(pid):
     log(f"  download failed {pid}: {err}")
 
 
-def _completed_markers():
+def _completed_markers() -> set[str]:
     """Requeue legacy metadata-only scores even if a retry wrote a done marker."""
     done = {entry.name for entry in os.scandir(DONE)
             if re.fullmatch(r"PGS[0-9]+", entry.name) and entry.is_file(follow_symlinks=False)
@@ -128,7 +128,7 @@ def _completed_markers():
     return done & complete
 
 
-def ingester():
+def ingester() -> None:
     """Single DB-owning thread: only retire files after the score is committed."""
     try:
         with closing(sqlite3.connect(DB, timeout=60)) as conn:
@@ -138,7 +138,7 @@ def ingester():
         raise
 
 
-def _ingest_ready(conn):
+def _ingest_ready(conn: sqlite3.Connection) -> None:
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
                         "AND name='prs_scores'").fetchone():
         bm.create_schema(conn)
@@ -176,6 +176,7 @@ def _ingest_ready(conn):
             sid = meta.get("pgs_id") or fname.split("_")[0]
             try:
                 complete = _insert(conn, sid, meta, variants, cats, existing)
+                del variants  # Free this model before parsing the next file.
             except sqlite3.Error as e:  # transaction rolled back, leave the input for retry
                 log(f"SQLITE STOP at {sid}: {e}")
                 with _lock:
@@ -193,7 +194,8 @@ def _ingest_ready(conn):
                 stop.set(); break
 
 
-def _insert(conn, sid, meta, variants, cats, existing):
+def _insert(conn: sqlite3.Connection, sid: str, meta: dict[str, str],
+            variants: list[bm.Variant], cats: dict[str, list[str]], existing: set[str]) -> bool:
     if sid in existing:
         return True
     wtype = bm._WEIGHT_CANON.get((meta.get("weight_type") or "").strip().lower())
@@ -209,7 +211,7 @@ def _insert(conn, sid, meta, variants, cats, existing):
     return True
 
 
-def reporter(total):
+def reporter(total: int) -> None:
     while not stop.is_set():
         with _lock:
             s = dict(stat)
@@ -222,7 +224,7 @@ def reporter(total):
             time.sleep(1)
 
 
-def main():
+def main() -> int:
     if MAX_PENDING < 1:
         raise ValueError("PRS_MAX_PENDING must be positive")
     os.makedirs(SCORES, exist_ok=True)

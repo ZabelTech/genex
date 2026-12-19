@@ -25,6 +25,7 @@ import sqlite3
 import sys
 import zlib
 from pathlib import Path
+from typing import IO, TypedDict
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 OUT = str(SCRIPT_DIR / "data" / "prs.db")
@@ -98,11 +99,49 @@ def create_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
 
 
-def _open(path: str):
+class Variant(TypedDict):
+    chrom: str
+    pos: int
+    effect_allele: str
+    other_allele: str | None
+    weight: float
+    freq: float | None
+
+
+def _open(path: str) -> IO[str]:
     return gzip.open(path, "rt") if path.endswith(".gz") else open(path)
 
 
-def parse_scorefile(path: str, *, incremental: bool = False) -> tuple[dict, list[dict]]:
+def _variant(row: dict[str, str], coord: tuple[str, str]) -> Variant | None:
+    """Drop unusable positions or weights, retaining missing frequencies for panel fill."""
+    chrom = (row.get(coord[0]) or "").strip()
+    pos = row.get(coord[1])
+    ea = row.get("effect_allele")
+    ow = row.get("effect_weight")
+    if not (chrom and pos and ea and ow):
+        return None
+    try:
+        pos_i, weight = int(pos), float(ow)
+    except ValueError:
+        return None
+    if pos_i <= 0 or chrom.upper() in (".", "NA", "NR") or not math.isfinite(weight):
+        return None
+    freq = row.get("allelefrequency_effect") or row.get("hm_inferOtherAllele_freq")
+    try:
+        freq_f = float(freq) if freq and freq != "NR" else None
+    except ValueError:
+        freq_f = None
+    if freq_f is not None and not 0 <= freq_f <= 1:
+        freq_f = None
+    return {"chrom": chrom, "pos": pos_i, "effect_allele": ea.upper(),
+            "other_allele": (row.get("other_allele")
+                             or row.get("hm_inferOtherAllele") or "").upper() or None,
+            "weight": weight, "freq": freq_f}
+
+
+def parse_scorefile(
+    path: str, *, incremental: bool = False,
+) -> tuple[dict[str, str], list[Variant]]:
     """Parse one PGS Catalog scoring file -> (meta, variants). `meta` is the `#key=value`
     header (pgs_id, trait_reported, trait_efo, weight_type, variants_number,
     genome_build). `variants` are dicts with chrom/pos (a complete GRCh37 pair),
@@ -110,7 +149,7 @@ def parse_scorefile(path: str, *, incremental: bool = False) -> tuple[dict, list
     weight are dropped (harmonisation failures)."""
     meta: dict[str, str] = {}
     cols: list[str] | None = None
-    variants: list[dict] = []
+    variants: list[Variant] = []
     seen = 0
     check_tail = incremental and not path.endswith(".gz")
     with _open(path) as fh:
@@ -130,6 +169,7 @@ def parse_scorefile(path: str, *, incremental: bool = False) -> tuple[dict, list
                 # Choose a coordinate system once per file. A blank harmonised
                 # coordinate means mapping failed, even when the source has a
                 # position with the same chromosome name.
+                build: str | None
                 headers = {k.lower(): v.lower() for k, v in meta.items()}
                 if "hm_chr" in cols or "hm_pos" in cols or "hmpos_build" in headers:
                     coord = ("hm_chr", "hm_pos")
@@ -148,32 +188,11 @@ def parse_scorefile(path: str, *, incremental: bool = False) -> tuple[dict, list
             values = line.split("\t")
             if len(values) < len(cols):
                 raise EOFError(f"incomplete row {seen} in {path}")
-            row = dict(zip(cols, values))
-            chrom = (row.get(coord[0]) or "").strip()
-            pos = row.get(coord[1])
-            ea = row.get("effect_allele")
-            ow = row.get("effect_weight")
-            if not (chrom and pos and ea and ow):
-                continue  # unmappable / weightless harmonisation failure -> drop
-            try:
-                pos_i, weight = int(pos), float(ow)
-            except ValueError:
-                continue
-            if pos_i <= 0 or chrom.upper() in (".", "NA", "NR") or not math.isfinite(weight):
-                continue
-            freq = row.get("allelefrequency_effect") or row.get("hm_inferOtherAllele_freq")
-            try:
-                freq_f = float(freq) if freq not in (None, "", "NR") else None
-            except ValueError:
-                freq_f = None
-            if freq_f is not None and not 0 <= freq_f <= 1:
-                freq_f = None  # preserve the weight and allow panel frequency fallback
-            variants.append({
-                "chrom": str(chrom), "pos": pos_i,
-                "effect_allele": ea.upper(),
-                "other_allele": (row.get("other_allele")
-                                 or row.get("hm_inferOtherAllele") or "").upper() or None,
-                "weight": weight, "freq": freq_f})
+            # Extra trailing fields have no header. Short rows were rejected above.
+            row = dict(zip(cols, values, strict=False))
+            variant = _variant(row, coord)
+            if variant is not None:
+                variants.append(variant)
     # A growing plain-text download can end on a perfectly valid row. Count
     # source lines before dropping unmapped rows, which are normal in hmPOS.
     declared = meta.get("variants_number", "")
@@ -188,7 +207,7 @@ def parse_scorefile(path: str, *, incremental: bool = False) -> tuple[dict, list
     return meta, variants
 
 
-def _efos(meta: dict) -> list[str]:
+def _efos(meta: dict[str, str]) -> list[str]:
     raw = meta.get("trait_efo") or meta.get("trait_mapped_efo") or ""
     return [e.strip() for e in raw.replace("|", ",").split(",") if e.strip()]
 
@@ -203,7 +222,8 @@ def complete_scores(conn: sqlite3.Connection) -> set[str]:
         "(SELECT 1 FROM prs_models m WHERE m.score_id=s.score_id)")}
 
 
-def insert_score(conn, score_id, meta, variants, categories, wtype) -> int:
+def insert_score(conn: sqlite3.Connection, score_id: str, meta: dict[str, str],
+                 variants: list[Variant], categories: dict[str, list[str]], wtype: str) -> int:
     """Commit a score and all dependent rows together, including orphan repairs."""
     if not variants:
         raise ValueError(f"{score_id} has no model rows")
@@ -235,7 +255,7 @@ def insert_score(conn, score_id, meta, variants, categories, wtype) -> int:
 
 
 def ingest(scores_dir: str, categories: dict[str, list[str]], out: str,
-           incremental: bool = False) -> dict:
+           incremental: bool = False) -> dict[str, int]:
     """Ingest every scoring file under `scores_dir` into `out`. `categories` maps an
     EFO id -> category labels. Returns counters.
 
@@ -263,6 +283,8 @@ def ingest(scores_dir: str, categories: dict[str, list[str]], out: str,
             # so repeated incremental passes don't re-read files already in the DB.
             if incremental and fname.split("_")[0].split(".")[0] in existing:
                 continue
+            # A large previous model must not stay alive during the next parse.
+            variants: list[Variant] = []
             try:
                 meta, variants = parse_scorefile(os.path.join(scores_dir, fname),
                                                  incremental=incremental)

@@ -32,6 +32,7 @@ import sqlite3
 import sys
 import tempfile
 from datetime import date
+from typing import NamedTuple
 
 from mcp_server import config
 
@@ -84,7 +85,7 @@ class InputError(Exception):
     """Unreadable or malformed input (exit 1)."""
 
 
-def split_ancestry(cell: str) -> list[str]:
+def split_ancestry(cell: str | None) -> list[str]:
     """Broad Ancestry Category cell -> categories. Split on ', ' except inside the one
     Catalog category that itself contains commas."""
     cell = (cell or "").strip()
@@ -103,14 +104,16 @@ def superpop_of(categories: list[str]) -> str | None:
     return None
 
 
-def _to_float(s):
+def _to_float(s: str | None) -> float | None:
+    if s is None:
+        return None
     try:
         return float(s)
-    except (TypeError, ValueError):
+    except ValueError:
         return None
 
 
-def parse_standard(cell: str):
+def parse_standard(cell: str | None) -> tuple[float, float | None, float | None] | None:
     """'est [lo,hi]' -> (est, lo, hi); 'est (se)' -> (est, None, None); else None."""
     m = _STD_RE.match(cell or "")
     if not m:
@@ -118,7 +121,7 @@ def parse_standard(cell: str):
     return float(m.group(1)), _to_float(m.group(2)), _to_float(m.group(3))
 
 
-def parse_other(cell: str) -> list[tuple[str, float, float | None, float | None]]:
+def parse_other(cell: str | None) -> list[tuple[str, float, float | None, float | None]]:
     """'name = number[ [lo, hi]| (se)][, name = number...]' -> [(name, est, lo, hi)] in
     listed order. Names may contain commas; an unparsable pair is skipped up to the next ', '."""
     out, pos, cell = [], 0, (cell or "").strip()
@@ -136,7 +139,12 @@ def parse_other(cell: str) -> list[tuple[str, float, float | None, float | None]
     return out
 
 
-def headline_metric(row: dict):
+_CsvRow = dict[str, str | None]
+
+
+def headline_metric(
+    row: _CsvRow,
+) -> tuple[str | None, float | None, float | None, float | None]:
     """(label, estimate, lo, hi) of the row's headline metric, or (None,)*4. Order: AUROC,
     C-index, first R2-type pair in Other Metric(s), OR, HR, Beta."""
     for label, col in (("AUROC", _M["auroc"]), ("C-index", _M["cindex"])):
@@ -153,14 +161,16 @@ def headline_metric(row: dict):
     return (None, None, None, None)
 
 
-def _read_csv(path: str, required: dict):
+def _read_csv(path: str, required: dict[str, str]) -> list[_CsvRow]:
     try:
         with open(path, newline="", encoding="utf-8-sig") as fh:
             rd = csv.DictReader(fh)
             missing = [c for c in required.values() if c not in (rd.fieldnames or [])]
             if missing:
                 raise InputError(f"{os.path.basename(path)}: missing column(s) {missing}")
-            return list(rd)
+            # DictReader yields None for short rows and groups surplus cells
+            # under a None key. Only the named columns participate.
+            return [{col: row[col] for col in required.values()} for row in rd]
     except (OSError, UnicodeDecodeError, csv.Error) as e:
         raise InputError(f"{path}: {e}") from e
 
@@ -173,25 +183,46 @@ def _sha256(path: str) -> str:
     return h.hexdigest()
 
 
-def _sample_sets(rows):
+class _SampleSet(NamedTuple):
+    individuals: int | None
+    categories: list[str]
+
+
+def _sample_sets(rows: list[_CsvRow]) -> dict[str, _SampleSet]:
     """PSS -> (n_individuals | None, [categories in first-seen order]). A PSS spanning
     several rows sums Number of Individuals and unions the categories."""
-    out: dict[str, list] = {}
+    out: dict[str, tuple[float | None, list[str]]] = {}
     for r in rows:
         pss = (r[_S["pss"]] or "").strip()
         if not pss:
             continue
-        n, cats = out.setdefault(pss, [None, []])
+        n, cats = out.setdefault(pss, (None, []))
         v = _to_float(r[_S["n"]])
         if v is not None:
-            out[pss][0] = (n or 0.0) + v
+            out[pss] = (n or 0.0) + v, cats
         for c in split_ancestry(r[_S["anc"]]):
             if c not in cats:
                 cats.append(c)
-    return {k: (None if v[0] is None else int(round(v[0])), v[1]) for k, v in out.items()}
+    return {k: _SampleSet(None if n is None else int(round(n)), cats)
+            for k, (n, cats) in out.items()}
 
 
-def build(metrics_path: str, samples_path: str, scores_path: str, out_path: str) -> dict:
+class _Evaluation(NamedTuple):
+    ppm: str
+    sid: str
+    publication: str | None
+    pmid: str | None
+    external: int
+    ancestry: str | None
+    superpop: str | None
+    individuals: int | None
+    metric: str | None
+    estimate: float | None
+    lower: float | None
+    upper: float | None
+
+
+def build(metrics_path: str, samples_path: str, scores_path: str, out_path: str) -> dict[str, int]:
     """Build the catalog at out_path atomically; returns the counts. Raises InputError."""
     metrics = _read_csv(metrics_path, _M)
     samples = _sample_sets(_read_csv(samples_path, _S))
@@ -224,8 +255,9 @@ def build(metrics_path: str, samples_path: str, scores_path: str, out_path: str)
                 n_null_metric += label is None
                 n_null_sp += sp is None
                 scores.add(sid)
-                rows.append((ppm, sid, pgp, (r[_M["pmid"]] or "").strip() or None, external,
-                             "|".join(cats) or None, sp, n, label, est, lo, hi))
+                pmid = (r[_M["pmid"]] or "").strip() or None
+                rows.append(_Evaluation(ppm, sid, pgp, pmid, external, "|".join(cats) or None,
+                                        sp, n, label, est, lo, hi))
             conn.executemany("INSERT INTO prs_performance VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                              rows)
             meta = {"built": date.today().isoformat(), "citation": CITATION,
@@ -255,11 +287,11 @@ def build(metrics_path: str, samples_path: str, scores_path: str, out_path: str)
         raise
     return {"input_rows": len(metrics), "rows_written": len(rows),
             "null_metric": n_null_metric, "null_superpop": n_null_sp,
-            "distinct_scores": len(scores), "external": sum(1 for x in rows if x[4]),
+            "distinct_scores": len(scores), "external": sum(1 for x in rows if x.external),
             "bytes": os.path.getsize(out_path)}
 
 
-def main(argv=None) -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--src-dir", help="directory holding the three PGS Catalog CSVs")
