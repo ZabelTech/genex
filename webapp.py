@@ -1156,10 +1156,13 @@ def _discard_upload(job_id: str, job_dir: Path, cancelled: threading.Event) -> N
         shutil.rmtree(job_dir, ignore_errors=True)
 
 
+_COVERAGE_FILE = File(None)
+
+
 @app.post("/upload", status_code=202, response_model=None)
 async def upload(
     file: UploadFile,
-    coverage: UploadFile | None = File(None),
+    coverage: UploadFile | None = _COVERAGE_FILE,
     name: str | None = Form(None),
     sex: str | None = Form(None),
     age: str | None = Form(None),

@@ -41,15 +41,6 @@
       "no-untyped-def": 26,
       "var-annotated": 2
     },
-    "mcp_server/app.py": {
-      "no-untyped-def": 6
-    },
-    "mcp_server/auth.py": {
-      "import-untyped": 2
-    },
-    "mcp_server/auth_server.py": {
-      "import-untyped": 2
-    },
     "mcp_server/finer_ancestry.py": {
       "arg-type": 1,
       "assignment": 12,
@@ -57,9 +48,6 @@
       "dict-item": 9,
       "no-untyped-def": 28,
       "var-annotated": 3
-    },
-    "mcp_server/frequencies.py": {
-      "no-untyped-def": 13
     },
     "mcp_server/pgx.py": {
       "arg-type": 4,
@@ -72,18 +60,6 @@
     },
     "mcp_server/prs_refresh.py": {
       "no-untyped-def": 1
-    },
-    "mcp_server/resources.py": {
-      "no-untyped-def": 1
-    },
-    "mcp_server/schemas.py": {
-      "no-untyped-def": 2
-    },
-    "mcp_server/usage.py": {
-      "no-untyped-def": 6
-    },
-    "mcp_server/vocabulary.py": {
-      "no-untyped-def": 3
     },
     "prs_catalog_build.py": {
       "no-untyped-def": 11
@@ -105,33 +81,8 @@
       "B905": 6,
       "C901 main": 1
     },
-    "mcp_server/app.py": {
-      "B010": 2
-    },
-    "mcp_server/config.py": {
-      "F402": 1
-    },
-    "mcp_server/coordinates.py": {
-      "B904": 1
-    },
-    "mcp_server/discovery.py": {
-      "B905": 9,
-      "C901 _discover_fun": 1
-    },
-    "mcp_server/finding_evidence.py": {
-      "C901 pmid_findings": 1
-    },
-    "mcp_server/findings.py": {
-      "B905": 1
-    },
     "mcp_server/finer_ancestry.py": {
       "B905": 5
-    },
-    "mcp_server/genome_context.py": {
-      "B905": 1
-    },
-    "mcp_server/pagination.py": {
-      "B009": 1
     },
     "mcp_server/pgx.py": {
       "B904": 2,
@@ -139,18 +90,6 @@
       "C901 call_diplotype_gene": 1,
       "C901 call_dpyd": 1,
       "C901 resolve_site": 1
-    },
-    "mcp_server/trait_panel.py": {
-      "B905": 2,
-      "C901 _read_panel": 1,
-      "C901 _validate_model": 1,
-      "C901 _validate_model_rule": 1
-    },
-    "mcp_server/variant_stats.py": {
-      "B905": 1
-    },
-    "webapp.py": {
-      "B008": 1
     }
   }
 }

@@ -91,10 +91,10 @@ def genome_demographics() -> dict:
     except (GenoscopeError, sqlite3.Error):
         return {}
     out = {}
-    for key, field in (("subject_name", "name"), ("subject_sex", "sex"),
+    for key, label in (("subject_name", "name"), ("subject_sex", "sex"),
                        ("subject_age", "age")):
         if rows.get(key):
-            out[field] = rows[key]
+            out[label] = rows[key]
     return out
 
 

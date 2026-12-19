@@ -603,7 +603,7 @@ def _discover_genotype_lenses(
     rar = (_discover_rarity(pairs, pop) if (pop and has_pf and pairs)
            else [(None, None)] * len(pairs))
     cands = []
-    for (f, row), (rarity, rcav) in zip(pairs, rar):
+    for (f, row), (rarity, rcav) in zip(pairs, rar, strict=True):
         if lens == "surprising":
             if rarity is None:
                 continue
@@ -1174,7 +1174,7 @@ def _determine_model_site(
         return _SiteRes("ref_mismatch", reason="ref_mismatch")
     # A different unused SNP may accompany the observed SNP at this exact
     # position. It cannot supply a model call alone or excuse a spanning row.
-    unexpected = [r for r, k in zip(rows, kinds) if k == "unexpected_allele"]
+    unexpected = [r for r, k in zip(rows, kinds, strict=True) if k == "unexpected_allele"]
     if unexpected and not (len(site["ref"]) == len(site["alt"]) == 1
                            and all(r["pos"] == site["pos"] and r["gt"] in ("0/0", "0|0")
                                    and genome_context.classify_site_row(r, site) == "match"
@@ -1219,7 +1219,7 @@ def _resolve_unread(
     combos: list[tuple[int, ...]] = [()]
     for _ in unread:
         combos = [c + (v,) for c in combos for v in range(3)]
-    outs = {_apply_rule(model, _counter_values(model, {**copies, **dict(zip(unread, c))}),
+    outs = {_apply_rule(model, _counter_values(model, {**copies, **dict(zip(unread, c, strict=True))}),
                         pop) for c in combos}
     return next(iter(outs)) if len(outs) == 1 else None
 
@@ -1235,7 +1235,8 @@ def _determine_model(
             return _ModelEval(reason="no_indel_evidence")
     res = [_determine_model_site(gn, s, ctx) for s in sites]             # 2: sites
     ev = _ModelEval(sites=res)
-    bad = next((s for s, r in zip(sites, res) if r.kind == "ref_mismatch"), None)
+    resolved = list(zip(sites, res, strict=True))
+    bad = next((s for s, r in resolved if r.kind == "ref_mismatch"), None)
     if bad is not None:                                                  # 3: hard stop
         if model["id"] not in genome_context.REF_MISMATCH_LOGGED:
             genome_context.REF_MISMATCH_LOGGED.add(model["id"])
@@ -1244,15 +1245,15 @@ def _determine_model(
                              bad["chrom"], bad["pos"])
         ev.reason = "ref_mismatch"
         return ev
-    ev.assumed = [s["rsid"] for s, r in zip(sites, res) if r.kind == "assumed"]
-    ev.confirmed = [s["rsid"] for s, r in zip(sites, res) if r.kind == "confirmed"]
+    ev.assumed = [s["rsid"] for s, r in resolved if r.kind == "assumed"]
+    ev.confirmed = [s["rsid"] for s, r in resolved if r.kind == "confirmed"]
     ev.call_rows = [r.call_row for r in res if r.call_row is not None]
     if (any(p["type"] == "not_all_assumed" for p in model.get("pre_checks", []))
             and ev.assumed and not ev.call_rows and not ev.confirmed):   # 4: pre-check
         ev.reason = "all_sites_assumed"
         return ev
-    copies = {s["rsid"]: r.copies for s, r in zip(sites, res) if r.kind != "unread"}
-    unread = [s["rsid"] for s, r in zip(sites, res) if r.kind == "unread"]
+    copies = {s["rsid"]: r.copies for s, r in resolved if r.kind != "unread"}
+    unread = [s["rsid"] for s, r in resolved if r.kind == "unread"]
     key = _resolve_unread(model, copies, unread, pop)                    # 5: monotone rule
     if key is None:
         reasons = {r.reason for r in res if r.kind == "unread"}
@@ -1293,6 +1294,15 @@ def _fun_corpus(pmids: Collection[str]) -> tuple[set[str], set[str], bool]:
     return found, {str(r["pmid"]) for r in rows if r["retracted"]}, True
 
 
+def _curated_pmids(
+    cited: list[str], retracted: Collection[str], caveats: list[str],
+) -> list[str]:
+    kept = [p for p in cited if p not in retracted]
+    if len(kept) < len(cited):
+        caveats.append("curated_citation_retracted")
+    return kept
+
+
 def _model_insight(
     model: _PanelEntry, ev: _ModelEval, pop: str | None,
     in_corpus: Collection[str], retracted: Collection[str],
@@ -1328,13 +1338,11 @@ def _model_insight(
         if outside:
             caveats.append("ancestry_unknown" if unknown_anc
                            else "outside_established_ancestry")
-    pmids = [p for p in evid["pmids"] if p not in retracted]
-    if len(pmids) < len(evid["pmids"]):
-        caveats.append("curated_citation_retracted")
+    pmids = _curated_pmids(evid["pmids"], retracted, caveats)
     nxt = []
     if outcome is not None:
         sentence = outcome["sentence"]
-        called = [(s, r) for s, r in zip(model["sites"], ev.sites) if r.kind == "called"]
+        called = [(s, r) for s, r in zip(model["sites"], ev.sites, strict=True) if r.kind == "called"]
         nxt = [f"query_variant(chrom={r.stored_chrom!r}, pos={s['pos']})"
                for s, r in called[:3]]
         lit = next((p for p in pmids if p in in_corpus), None)
@@ -1374,35 +1382,46 @@ def _is_undetermined(ins: Insight) -> bool:
     return any(c.startswith("not_determined_") for c in ins.caveats)
 
 
-def _discover_fun(
-    pop: str | None, gate_pop: str | None, min_evidence: str, limit: int, offset: int,
-    only_ids: Collection[str] | None = None, held_back_wording: bool = False,
-) -> _LensResult:
-    """`only_ids` restricts the panel to those entry ids BEFORE grading and genotype
-    determination, so `actionable`'s counts and undetermined notes are scoped to the
-    entries that lens can ever show (spec §7). `held_back_wording` swaps the
-    model-undetermined note for the one the decks need, where those insights are not
-    shown at all (spec §4.1)."""
-    panel = trait_panel.load_panel()
-    if panel.fatal:
-        return _LensResult([], 0, 0, [f"fun panel unavailable: {panel.fatal}; the other "
-                                      "lenses are unaffected"], unavailable=panel.fatal)
-    notes = []
-    if panel.skipped:
-        notes.append(f"{len(panel.skipped)} panel entries were skipped as malformed ("
-                     + ", ".join(f"{i}: {r}" for i, r in panel.skipped)
-                     + "); the rest are shown")
-    traits = [t for t in panel.traits if only_ids is None or t["id"] in only_ids]
-    models = [m for m in panel.models if only_ids is None or m["id"] in only_ids]
-    kept = [t for t in traits
-            if finding_evidence.meets_minimum_grade(t["evidence"]["grade"], min_evidence)]
-    kept_models = [m for m in models
-                   if finding_evidence.meets_minimum_grade(m["evidence"]["grade"], min_evidence)]
-    withheld = len(traits) + len(models) - len(kept) - len(kept_models)
-    kept_ids = {e["id"] for e in kept} | {e["id"] for e in kept_models}
-    withheld_ids = [e["id"] for e in [*traits, *models] if e["id"] not in kept_ids]
-    sites = [t["snp"] for t in kept] + [s for m in kept_models for s in m["sites"]]
-    freqs = _fun_pop_freq(pop, [s["rsid"] for s in sites]) if sites else {}
+@dataclass
+class _PanelSelection:
+    traits: list[_PanelEntry] = field(default_factory=list)
+    models: list[_PanelEntry] = field(default_factory=list)
+    withheld_ids: list[str] = field(default_factory=list)
+
+
+def _select_panel(
+    panel: trait_panel.Panel, minimum: str, only_ids: Collection[str] | None,
+) -> _PanelSelection:
+    """Apply lens scope before the grade floor. Keep the loader's unique ID order."""
+    selected = _PanelSelection()
+    for entries, kept in ((panel.traits, selected.traits), (panel.models, selected.models)):
+        for entry in entries:
+            if only_ids is not None and entry["id"] not in only_ids:
+                continue
+            if finding_evidence.meets_minimum_grade(entry["evidence"]["grade"], minimum):
+                kept.append(entry)
+            else:
+                selected.withheld_ids.append(entry["id"])
+    return selected
+
+
+@dataclass
+class _PanelResults:
+    frequencies: _Frequencies
+    traits: list[tuple[_PanelEntry, genome_context.Genotype]] = field(default_factory=list)
+    models: list[tuple[_PanelEntry, _ModelEval]] = field(default_factory=list)
+    undetermined: dict[str | None, int] = field(default_factory=dict)
+
+
+def _evaluate_panel(
+    selection: _PanelSelection, pop: str | None, gate_pop: str | None,
+) -> _PanelResults:
+    """Read genotypes once. Only multi-site models retain undetermined results."""
+    sites = ([t["snp"] for t in selection.traits]
+             + [s for m in selection.models for s in m["sites"]])
+    if not sites:
+        return _PanelResults({})
+    freqs = _fun_pop_freq(pop, [s["rsid"] for s in sites])
     ctx = genome_context.GenotypeContext()
     for sn in sites:
         if len(sn["ref"]) > 1 or len(sn["alt"]) > 1:    # no single-base label for an indel
@@ -1410,20 +1429,25 @@ def _discover_fun(
         f = freqs.get(sn["rsid"], {}).get(f"{sn['ref']};{sn['ref']}")
         if f is not None:
             ctx.ref_freq[sn["rsid"]] = f
-    eligible: list[tuple[_PanelEntry, genome_context.Genotype]] = []
-    undetermined: dict[str | None, int] = {}
-    evals: list[tuple[_PanelEntry, _ModelEval]] = []
-    if kept or kept_models:
-        with closing(config.connect_ro("genome")) as gn:
-            for t in kept:
-                g = genome_context.determine_genotype(gn, t, ctx)
-                if g.cls is None:
-                    undetermined[g.reason] = undetermined.get(g.reason, 0) + 1
-                else:
-                    eligible.append((t, g))
-            evals = [(m, _determine_model(gn, m, ctx, gate_pop)) for m in kept_models]
+    results = _PanelResults(freqs)
+    with closing(config.connect_ro("genome")) as gn:
+        for t in selection.traits:
+            g = genome_context.determine_genotype(gn, t, ctx)
+            if g.cls is None:
+                results.undetermined[g.reason] = results.undetermined.get(g.reason, 0) + 1
+            else:
+                results.traits.append((t, g))
+        results.models = [(m, _determine_model(gn, m, ctx, gate_pop)) for m in selection.models]
+    return results
+
+
+def _undetermined_notes(
+    results: _PanelResults, pop: str | None, held_back_wording: bool,
+) -> list[str]:
+    notes = []
+    undetermined = results.undetermined
     model_und: dict[str | None, int] = {}
-    for _, e in evals:
+    for _, e in results.models:
         if e.outcome_key is None:
             model_und[e.reason] = model_und.get(e.reason, 0) + 1
     n_und = sum(undetermined.values())
@@ -1452,71 +1476,101 @@ def _discover_fun(
             f"here; discover(lens='fun') lists them ({parts})" if held_back_wording else
             f"{n_mu} model(s) were not determined from this genome and are listed after "
             f"every result with a determinate outcome ({parts})")
-    all_pmids = ({p for t, _ in eligible for p in t["evidence"]["pmids"]}
-                 | {p for m, _ in evals for p in m["evidence"]["pmids"]})
+    return notes
+
+
+def _trait_insight(
+    t: _PanelEntry, g: genome_context.Genotype, pop: str | None, freqs: _Frequencies,
+    in_corpus: Collection[str], retracted: Collection[str],
+) -> _RankedFun:
+    """Render a resolved single-site trait in the same ranking as model insights."""
+    snp, ev = t["snp"], t["evidence"]
+    out = t["outcomes"][g.cls]
+    caveats = list(t["caveats"])
+    call = None
+    if g.call_row is not None:
+        r = g.call_row
+        dp, gq = r["dp"], r["gq"]
+        call = CallQuality(dp=dp, gq=gq, filter=r["filter"],
+                           low_confidence=call_quality.low_confidence(dp, gq, r["filter"]))
+        if call.low_confidence:
+            caveats.append("low_confidence_call")
+    if g.assumed:
+        caveats.append("assumed_reference_no_coverage_track")
+    elif g.confirmed:
+        caveats.append("confirmed_reference_by_coverage")
+    unknown_anc = pop is None
+    outside = unknown_anc or pop not in t["populations"]
+    if outside:
+        caveats.append("ancestry_unknown" if unknown_anc
+                       else "outside_established_ancestry")
+    rarity = None
+    gmap = freqs.get(snp["rsid"])
+    if gmap:
+        assert pop is not None and g.genotype is not None
+        label = g.genotype.strip("()")
+        af = gmap.get(label, 0.0) or 0.0
+        if af <= 0:
+            caveats.append("genotype_not_in_population_table")
+        else:
+            rarity = Rarity(population=pop, genotype_freq=af,
+                            phrase=rarity_text.rarity_phrase(af, pop))
+    pmids = _curated_pmids(ev["pmids"], retracted, caveats)
+    nxt = []
+    if g.stored_chrom is not None:
+        nxt.append(f"query_variant(chrom={g.stored_chrom!r}, pos={snp['pos']})")
+    lit = next((p for p in pmids if p in in_corpus), None)
+    if lit:
+        nxt.append(f"search_literature(pmid={lit!r})")
+    ins = Insight(
+        id=snp["rsid"], kind="trait", source="curated_panel",
+        title=f"{t['title']}: {out['label']}",
+        why=(f"A well-replicated {_FUN_CATEGORY_PHRASE[t['category']]} trait you can "
+             "check against your own experience (curated evidence grade "
+             f"{ev['grade']})."),
+        gene=t.get("gene"), genotype=g.genotype, rarity=rarity,
+        evidence=Evidence(grade=ev["grade"], basis=_FUN_BASIS_PREFIX + ev["basis"],
+                          pmids=pmids),
+        actionability=_actionability("curated_panel", t["id"]),
+        sensitivity=_sensitivity("curated_panel", title=t["title"],
+                                 gene=t.get("gene"), rsid=snp["rsid"]),
+        call=call, caveats=caveats, clump_size=1, next=nxt,
+        outcome=out["sentence"], self_check=t["self_check"], category=t["category"])
+    key = discovery_ranking.fun_key(False, bool(call and call.low_confidence),
+                                    outside, ev["grade"], t["file_index"])
+    return key, ins, g.assumed
+
+
+def _discover_fun(
+    pop: str | None, gate_pop: str | None, min_evidence: str, limit: int, offset: int,
+    only_ids: Collection[str] | None = None, held_back_wording: bool = False,
+) -> _LensResult:
+    """`only_ids` restricts the panel to those entry ids BEFORE grading and genotype
+    determination, so `actionable`'s counts and undetermined notes are scoped to the
+    entries that lens can ever show (spec §7). `held_back_wording` swaps the
+    model-undetermined note for the one the decks need, where those insights are not
+    shown at all (spec §4.1)."""
+    panel = trait_panel.load_panel()
+    if panel.fatal:
+        return _LensResult([], 0, 0, [f"fun panel unavailable: {panel.fatal}; the other "
+                                      "lenses are unaffected"], unavailable=panel.fatal)
+    notes = []
+    if panel.skipped:
+        notes.append(f"{len(panel.skipped)} panel entries were skipped as malformed ("
+                     + ", ".join(f"{i}: {r}" for i, r in panel.skipped)
+                     + "); the rest are shown")
+    selection = _select_panel(panel, min_evidence, only_ids)
+    withheld = len(selection.withheld_ids)
+    results = _evaluate_panel(selection, pop, gate_pop)
+    notes.extend(_undetermined_notes(results, pop, held_back_wording))
+
+    all_pmids = ({p for t, _ in results.traits for p in t["evidence"]["pmids"]}
+                 | {p for m, _ in results.models for p in m["evidence"]["pmids"]})
     in_corpus, retracted, _avail = (_fun_corpus(all_pmids) if all_pmids
                                     else (set(), set(), False))
-    ranked: list[_RankedFun] = []
-    for t, g in eligible:
-        snp, ev = t["snp"], t["evidence"]
-        out = t["outcomes"][g.cls]
-        caveats = list(t["caveats"])
-        call = None
-        if g.call_row is not None:
-            r = g.call_row
-            dp, gq = r["dp"], r["gq"]
-            call = CallQuality(dp=dp, gq=gq, filter=r["filter"],
-                               low_confidence=call_quality.low_confidence(dp, gq, r["filter"]))
-            if call.low_confidence:
-                caveats.append("low_confidence_call")
-        if g.assumed:
-            caveats.append("assumed_reference_no_coverage_track")
-        elif g.confirmed:
-            caveats.append("confirmed_reference_by_coverage")
-        unknown_anc = pop is None
-        outside = unknown_anc or pop not in t["populations"]
-        if outside:
-            caveats.append("ancestry_unknown" if unknown_anc
-                           else "outside_established_ancestry")
-        rarity = None
-        gmap = freqs.get(snp["rsid"])
-        if gmap:
-            assert pop is not None and g.genotype is not None
-            label = g.genotype.strip("()")
-            af = gmap.get(label, 0.0) or 0.0
-            if af <= 0:
-                caveats.append("genotype_not_in_population_table")
-            else:
-                rarity = Rarity(population=pop, genotype_freq=af,
-                                phrase=rarity_text.rarity_phrase(af, pop))
-        pmids = [p for p in ev["pmids"] if p not in retracted]
-        if len(pmids) < len(ev["pmids"]):
-            caveats.append("curated_citation_retracted")
-        nxt = []
-        if g.stored_chrom is not None:
-            nxt.append(f"query_variant(chrom={g.stored_chrom!r}, pos={snp['pos']})")
-        lit = next((p for p in pmids if p in in_corpus), None)
-        if lit:
-            nxt.append(f"search_literature(pmid={lit!r})")
-        ins = Insight(
-            id=snp["rsid"], kind="trait", source="curated_panel",
-            title=f"{t['title']}: {out['label']}",
-            why=(f"A well-replicated {_FUN_CATEGORY_PHRASE[t['category']]} trait you can "
-                 "check against your own experience (curated evidence grade "
-                 f"{ev['grade']})."),
-            gene=t.get("gene"), genotype=g.genotype, rarity=rarity,
-            evidence=Evidence(grade=ev["grade"], basis=_FUN_BASIS_PREFIX + ev["basis"],
-                              pmids=pmids),
-            actionability=_actionability("curated_panel", t["id"]),
-            sensitivity=_sensitivity("curated_panel", title=t["title"],
-                                     gene=t.get("gene"), rsid=snp["rsid"]),
-            call=call, caveats=caveats, clump_size=1, next=nxt,
-            outcome=out["sentence"], self_check=t["self_check"], category=t["category"])
-        key = discovery_ranking.fun_key(False, bool(call and call.low_confidence),
-                                        outside, ev["grade"], t["file_index"])
-        ranked.append((key, ins, g.assumed))
-    for m, e in evals:
-        ranked.append(_model_insight(m, e, pop, in_corpus, retracted))
+    ranked = [_trait_insight(t, g, pop, results.frequencies, in_corpus, retracted)
+              for t, g in results.traits]
+    ranked.extend(_model_insight(m, e, pop, in_corpus, retracted) for m, e in results.models)
     ranked.sort(key=lambda x: x[0])
     total = len(ranked)
     insights = [i for _, i, _ in ranked[offset:offset + limit]]
@@ -1530,11 +1584,11 @@ def _discover_fun(
         _shortfall(notes, shortfall,
                    f"{withheld} more candidates graded below {min_evidence} were "
                    "withheld; pass min_evidence='B' to include them")
-    if total == 0 and not n_und and not withheld:
+    if total == 0 and not results.undetermined and not withheld:
         _shortfall(notes, shortfall,
                    "no candidates for lens 'fun': the panel has no valid entries")
     return _LensResult(insights, total, withheld, notes, shortfall_notes=shortfall,
-                       withheld_ids=withheld_ids,
+                       withheld_ids=selection.withheld_ids,
                        page_order=ordered_digest((i.kind, i.id) for _, i, _ in ranked))
 
 

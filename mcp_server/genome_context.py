@@ -115,7 +115,7 @@ def determine_genotype(gn: sqlite3.Connection, trait: dict, ctx: GenotypeContext
         return Genotype(reason="ref_mismatch")
     if "unexpected_allele" in kinds:
         return Genotype(reason="unexpected_allele")
-    matching = [r for r, k in zip(rows, kinds) if k == "match"]
+    matching = [r for r, k in zip(rows, kinds, strict=True) if k == "match"]
     if matching:                                          # case 1
         res = reduce_matching_rows(matching, snp["ref"], snp["alt"])
         if isinstance(res, str):

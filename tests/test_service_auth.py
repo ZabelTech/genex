@@ -83,6 +83,14 @@ class ServiceTests(unittest.TestCase):
         cookie = webapp.mcp_auth_server.make_session("tester")
         yield "web session", {"Cookie": "genoscope_session=" + cookie}, 202, 401
 
+    def test_upload_requires_primary_file_even_with_coverage(self):
+        with (client(self.base, bearer(self.base, self.key)) as http,
+              patch.object(webapp._executor, "submit") as submit):
+            reply = http.post("/upload", files={"coverage": ("track.bed", b"chr1\t0\t1")})
+            self.assertEqual(reply.status_code, 422)
+            self.assertEqual([d["loc"] for d in reply.json()["detail"]], [["body", "file"]])
+            submit.assert_not_called()
+
     def test_upload_gate(self):
         body = INPUT_VCF.replace("chr1,length=15>", "chr1,length=249250621>").encode()
         for case, headers, expected, _ in self.credentials():
@@ -120,6 +128,28 @@ class ServiceTests(unittest.TestCase):
                         if expected == 401:
                             self.assertRegex(reply.headers["www-authenticate"], r"^Bearer( |$)")
                         transport.assert_not_called()
+
+    def test_initialize_advertises_tool_changes_on_both_transports(self):
+        from tests.interface_contract import http_connection, stdio_connection
+
+        request = dict(jsonrpc="2.0", id=1, method="initialize",
+                       params=dict(protocolVersion="2025-06-18", capabilities={},
+                                   clientInfo=dict(name="probe", version="1")))
+        with (client(self.base, bearer(self.base, self.key)) as http,
+              http_connection(http) as send_http, stdio_connection() as send_stdio):
+            for mode, send in (("http", send_http), ("stdio", send_stdio)):
+                with self.subTest(mode=mode):
+                    capabilities = send(request)["result"]["capabilities"]
+                    self.assertIs(capabilities["tools"]["listChanged"], True)
+
+    def test_explicit_sdk_options_still_override_the_default(self):
+        from mcp.server.lowlevel.server import NotificationOptions
+
+        create = webapp.genoscope_mcp._mcp_server.create_initialization_options
+        opts = create(notification_options=NotificationOptions(tools_changed=False),
+                      experimental_capabilities={"probe": {}})
+        self.assertIs(opts.capabilities.tools.listChanged, False)
+        self.assertEqual(opts.capabilities.experimental, {"probe": {}})
 
     def test_mcp_paths_return_identical_genotypes(self):
         sessions, results = [], []

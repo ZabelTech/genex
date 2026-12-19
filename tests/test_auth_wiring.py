@@ -13,10 +13,13 @@ import base64
 import hashlib
 import os
 import secrets
+import subprocess
+import sys
 import time
 import unittest
 from contextlib import contextmanager
 from datetime import datetime
+from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
@@ -82,6 +85,19 @@ class RequireAuthFlagTests(unittest.TestCase):
 class WiringTests(unittest.TestCase):
     def setUp(self):
         _reconfigure()
+
+    def test_oauth_adapters_use_installed_package_and_checked_signatures(self):
+        # The local package contains only the contracts Genoscope consumes.
+        # Compare those signatures to the real implementation, including defaults.
+        root = Path(__file__).resolve().parents[1]
+        for module in (mcp_oauth, auth_server, mcp_oauth.resource_server):
+            source = Path(module.__file__).resolve()
+            self.assertFalse(source.is_relative_to(root / "mcp_oauth"))
+            self.assertTrue((root / "mcp_oauth" / source.with_suffix(".pyi").name).is_file())
+        result = subprocess.run(
+            [sys.executable, "-m", "mypy.stubtest", "--ignore-missing-stub", "mcp_oauth"],
+            cwd=root, capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_branding_is_genoscope(self):
         b = mcp_oauth.config.branding()

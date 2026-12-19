@@ -74,7 +74,7 @@ def variant_stats(conn: sqlite3.Connection) -> VariantStats:
                     f"SELECT COUNT(*), SUM(gt IN {HET}), SUM(gt IN ('1/1','1|1')), "
                     f"SUM({HAP}) FROM variants WHERE chrom=? AND pos BETWEEN ? AND ?",
                     (r["chrom"], lo, hi)).fetchone()
-                for k, v in zip(("n", "het", "homalt", "hap"), q):
+                for k, v in zip(("n", "het", "homalt", "hap"), q, strict=True):
                     par[k] += v or 0
             d["par"] = par
         chroms.append(cast(_ChromStats, d))

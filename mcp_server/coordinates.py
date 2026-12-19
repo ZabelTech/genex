@@ -91,7 +91,7 @@ def lift_to_grch37(
         from pyliftover import LiftOver  # type: ignore[import-untyped]
     except ImportError:
         raise NotFound("GRCh38->GRCh37 liftover unavailable: pyliftover not installed",
-                       entity="liftover", suggestion="pip install pyliftover")
+                       entity="liftover", suggestion="pip install pyliftover") from None
     chain = config.liftover_chain_path()
     if not os.path.exists(chain):
         raise NotFound(f"liftover chain not found: {chain}", entity="liftover_chain",
