@@ -376,26 +376,27 @@ Response cap: `config.max_response_chars()` = `$GENOSCOPE_MAX_RESPONSE_CHARS`, d
 | cap-exempt, returned whole | an exact by-id fetch the caller asked for | `search_literature(pmid=…)`, and `query_findings(rsid=…)` or `query_findings(genoset=…)` with no `keyword` |
 | never truncated | not a `Capped` list response | `genome_summary`, `infer_ancestry` |
 
-**Amended 2026-12-14 by owner decision (`specs/original-feel` O10): every disclaimer and
-hedge is removed from the steering and from tool output; the rows below are the
-quality descriptions that remain.** Standing limits, with the constant each quotation comes from. `tests/test_steering_text.py`
-asserts each fragment both in its source and in **both** full statements
-(`app.INSTRUCTIONS` and `prompts._GOOD_BASE_PROMPT`), per D6.
+**Client guidance, amended 19 December 2026.** [Owner decision O14](original-feel/decisions.md)
+supersedes O10's ban on recommending confirmation. Give a direct answer. Distinguish
+observed calls from assumptions and inferences. Describe ambiguity, coverage and
+call quality. Cite evidence and explain each grade. Recommend confirmation with a
+qualified clinician and appropriate testing for health or medication decisions.
+Attribute published guidance to its source and applicable phenotype. Keep personal
+treatment decisions separate. Clients may ignore the instructions. The server
+supplies them during initialization and repeats the shared guidance in each prompt.
 
 | Limit | Quoted fragment | Source |
 |---|---|---|
-| informational, not medical advice | "not medical advice" and "healthcare provider" (the original Genome Explorer's own disclaimer). **Replaced 2026-12-14 by owner decision** (`specs/original-feel` O7): the former row, "no medical advice, no dosing" quoted from `pgx.NEVER_ADVISE`, is withdrawn with that constant | written in each full statement |
 | predicted blood group | "predicted from DNA, not measured" | the four non-`indeterminate` `abo_blood_group` outcome sentences in `mcp_server/traits_panel.json` |
 | ancestry is similarity | "genetic similarity to a reference set" | `finer_ancestry.A_PREFIX` |
 | what the reference lacks | "no samples from large parts of the world" | `finer_ancestry.B_REGIONS` |
 | what a placement means | "closest to the 1000 Genomes reference samples" | `finer_ancestry.CLAUSE_PLACED` |
 | an absent call is an assumption | "an assumed reference genotype is a likely answer, not a measured one" | `prompts._GOOD_BASE_PROMPT` ("Honesty rules") |
 
-Also stated in `INSTRUCTIONS` only, because they are mechanics rather than quotations:
-`no_coverage` means the site was **not read**; a polygenic percentile is **not a
-diagnosis**, read against `base_rate`; do not multiply odds ratios sharing a `clump_id`;
-a haplogroup is one line of descent; research-grade results are not clinical tests, and
-a missing finding is never reassurance.
+Keep a gap in coverage distinct from an observed reference genotype. Treat a
+polygenic percentile as a rank relative to a reference panel. Do not multiply odds
+ratios for findings sharing a `clump_id`. An absent finding only describes what
+this method detected.
 
 Implementation notes:
 
@@ -436,10 +437,19 @@ Implementation notes:
   the two target endpoints. Invalid tool and resource queries produce
   structured errors. The tool returns **`VariantsOut`** (a `total_matches` + `variants`
   list, PASS-first; usually one). `(chrom,pos)`/rsID can match several rows at
-  multiallelic sites, so all are returned. On an **rsID miss**, fall back to the
+  multiallelic sites or across placements, so all matching rows are returned.
+  `rsid` is the primary catalog match. `submitted_id` preserves the unverified
+  input ID for inspection. `rsid_status` is `matched`, `unmatched` or
+  `unverified`. A catalog run reports `rsid_source` (dbSNP) and `rsid_bundle`
+  (local bundle version) even on a miss. Primary and additional verified
+  catalog IDs can drive lookup. Older uploads and direct databases without
+  complete provenance expose their stored identifier only as unverified
+  provenance. Such IDs cannot drive counts, joins, follow-up links or
+  literature requests. On an **rsID miss**, fall back to the
   rsID's GRCh37 locus via `snpedia_loci` and retry by position, keeping only
   **allele-compatible** rows (recovers co-located / merged rsIDs, drops co-located
-  decoys — §7.2). A **`build`** parameter (default GRCh37, the genome's build; plus
+  decoys — §7.2). Independent placement evidence can resolve the query
+  without changing the row's stored ID or match status. A **`build`** parameter (default GRCh37, the genome's build; plus
   GRCh38/hg-style aliases) lets a **GRCh38** `(chrom,pos)` be lifted to GRCh37 via
   `pyliftover` + the UCSC chain before lookup. A missing dependency, missing
   chain or coordinate without a unique target returns a structured `not_found`.
@@ -457,8 +467,8 @@ Implementation notes:
   discriminator (`schemas.py`):
   - **`type="snpedia"`** — a genotype you carry that SNPedia annotates. Built by the
     live allele-match (§7.2) joined by **GRCh37 position** (`snpedia_loci`,
-    allele-matched against **all** genome rows at the site; rsID fallback for rsIDs
-    dbSNP didn't place). `id`=rsid, `content`=the page **wikitext** (always
+    allele-matched against **all** genome rows at the site, with a verified
+    catalog-ID fallback when the optional placement is absent). `id`=rsid, `content`=the page **wikitext** (always
     populated for the returned set), `pmids`=the papers the page **cites**
     (`snpedia_references`), `magnitude`/`repute` from `genotype_attrs`. Annotated with
     an LD **`clump_id`/`clump_size`** (`ld_blocks` — §7.2); **`clump=True`** collapses
@@ -596,9 +606,9 @@ Implementation notes:
   `include_clinical` parameter. **No lens withholds a source's text for reading as advice
   about a medicine** (D48, owner): `discover` reports published source text as what it is,
   and the same sentence reads the same through `query_findings`, which never filtered it.
-  What protects the person is the standing limit on what the assistant may *say* — never
-  suggest starting, stopping or changing a medicine without a clinician or pharmacist —
-  which is steering text and is pinned by tests in two places.
+  Host guidance asks clients to attribute published recommendations, keep
+  alternatives conditional and avoid telling anyone to start, stop or change a
+  medicine. The host decides whether to follow these instructions.
   **The `serious` hold-back on `highlights` is also gone** (D49, owner): the
   default deck shows what its sources find, whatever each item's `sensitivity`, so no
   response carries a held-back count, a held-back note or a `discover(lens='risks')`
@@ -656,10 +666,10 @@ Implementation notes:
   carry CPIC level (A, A/B, B), guideline URL and CPIC's one-word classification, which a
   fixed note explains as CPIC's strength of recommendation for that phenotype (often to use
   the standard dose) rather than a direction to change anything;
-  guideline prose stays deferred (§17.A `lookup_pharmgkb`). Every response carries the
-  disclaimer: research-grade sequencing, not a clinical pharmacogenomic test; never
-  start, stop or change a medicine on this basis without a clinician or pharmacist; a
-  normal result does not rule out variants the panel does not cover.
+  the response includes CPIC's published `recommendation` and `implication` when
+  available, with the guideline link. Report alternatives conditionally and cite
+  the source. The panel scope note explains what a normal result can miss.
+  Confirmation guidance belongs in host instructions and tool descriptions.
 - **Result hooks on the other tools** — `next` (at most three follow-up call strings,
   built in the tool's blocking worker; a failing prerequisite check omits the string and
   logs a warning on `genoscope.tools`, never failing the tool), `rarity_phrase` on
@@ -811,7 +821,8 @@ panel, against `base_rate`; retry lay keywords with the clinical term; prefer
 that cannot read resources.
 `tests/test_steering_text.py` pins the budgets, the exact tool set, every parameter and
 its default, the tool and lens references, the limits in both full statements and their
-sources, the prompt-to-tool coverage, the clinical ask ordering and the no-dosing rule.
+sources, the prompt-to-tool coverage, the clinical workflow and the distinction between published dosing guidance
+and personal instructions.
 This is **advisory, not enforceable** — MCP is cooperative, the host
 decides whether to honour it. Inline `pmids` (§8) make the citation ask cheap; a hard
 "always cite" guarantee belongs in the **client/host system prompt** or a

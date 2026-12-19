@@ -24,6 +24,7 @@ from unittest import mock
 import build_prs_models
 import build_prs_precomputed
 import build_pubtypes
+from tests.test_variant_identity import CATALOG_SCHEMA
 from tests.interface_contract import next_args
 from mcp_server import finding_evidence, findings, rarity
 from mcp_server import call_quality, trait_rules
@@ -157,13 +158,14 @@ def _build_genome(path, dpgq=True):
             dp INTEGER, gq INTEGER, info TEXT);
         CREATE INDEX idx_pos ON variants(chrom,pos);
     """)
+    c.executescript(CATALOG_SCHEMA)
     records = [(chrom, pos, rsid, ref, alt, gt, dp, gq)
                for rsid, chrom, pos, ref, alt, gt, dp, gq in _GENOME_ROWS]
     # Ancestry markers and the PRS sites used in _build_snpedia and _build_prs.
-    records.extend(("15", 100+i, f"rsM{i:02d}", "A", "G", "0/1", 40, 99) for i in range(20))
-    records.extend(("19", pos, f"rsP{pos}", "A", "G", "1/1", 40, 99)
+    records.extend(("15", 100+i, f"rs880{i:02d}", "A", "G", "0/1", 40, 99) for i in range(20))
+    records.extend(("19", pos, f"rs881{pos}", "A", "G", "1/1", 40, 99)
                    for pos in [1000] + list(range(2001, 2010)))
-    records.append(("19", 3000, "rsP3000", "A", "T", "0/0", 40, 99))
+    records.append(("19", 3000, "rs8813000", "A", "T", "0/0", 40, 99))
     c.executemany("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt,dp,gq) "
                   "VALUES (?,?,?,?,?,60,'PASS',?,?,?)", records)
     if not dpgq:
@@ -229,10 +231,10 @@ def _build_snpedia(path, pop_freq=True, citation_tables=True, huge_genoset=False
         for i in range(n_markers):
             for pop in ("AFR", "AMR", "EAS", "EUR", "SAS"):
                 c.execute("INSERT INTO pop_freq VALUES (?,?,?,?)",
-                          (f"rsM{i:02d}", pop, "A;G", 0.6 if pop == "EUR" else 0.05))
+                          (f"rs880{i:02d}", pop, "A;G", 0.6 if pop == "EUR" else 0.05))
         # an unusable 20th marker: only EUR rows -> not "full" -> not counted (19 used)
         if n_markers == 19:
-            c.execute("INSERT INTO pop_freq VALUES ('rsM19','EUR','A;G',0.6)")
+            c.execute("INSERT INTO pop_freq VALUES ('rs88019','EUR','A;G',0.6)")
     c.commit(); c.close()
 
 
@@ -1113,7 +1115,7 @@ class DiscoverLimitClampTests(_WorldCase):
         c = sqlite3.connect(cls.paths["snpedia"])
         g = sqlite3.connect(cls.paths["genome"])
         for i in range(30):
-            rs = f"rsBulk{i:02d}"
+            rs = f"rs882{i:02d}"
             c.execute("INSERT INTO genotype_attrs VALUES (?,?,?,?,?,?,?)",
                       (rs, "A", "G", 1.5, "Good", f"bulk {i}", "plus"))
             c.execute("INSERT INTO gene_lookup VALUES (?,?)", (rs, f"BULK{i:02d}"))

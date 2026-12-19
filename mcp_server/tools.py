@@ -20,8 +20,10 @@ async def query_variant(rsid: str | None = None, chrom: str | None = None,
     rsID or position, to check a finding or answer "do I carry X?". Milliseconds.
     Returns every matching record (usually one), PASS rows first: ref/alt, genotype
     (`gt`), depth (`dp`), genotype quality (`gq`), `qual`, `filter`, a `frequency`
-    object and `next` calls. A position can hold several co-located records; an rsID
-    miss retries at its GRCh37 position with compatible alleles. Without a variant,
+    object and `next` calls. Only catalog matches supply `rsid`. The unverified
+    `submitted_id` is provenance only. Check `rsid_status`, `rsid_source` and
+    `rsid_bundle` for annotation evidence. A position can hold several co-located
+    records. An rsID miss retries compatible GRCh37 alleles. Without a variant,
     `status` and `region_mean_dp` distinguish `homozygous_reference` from `no_coverage`,
     `filtered` (failed call) and `estimated_coverage` (interpolated depth). The last
     three leave the genotype unknown.

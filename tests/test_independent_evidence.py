@@ -70,9 +70,10 @@ class IndependentEvidence(unittest.TestCase):
               f"abstentions={abstentions}")
         self.assertEqual(actual, expected, label)
 
-    def publish(self, job, annotated, raw, bed):
+    def publish(self, job, annotated, raw, bed, *, from_catalog=False):
         genome = job / "result.sqlite"
-        counts = webapp.parse_to_sqlite(annotated, genome, {"published_ns": "pending", "build": "GRCh37"})
+        counts = webapp.parse_to_sqlite(annotated, genome, {"published_ns": "pending", "build": "GRCh37"},
+                                        annotated=from_catalog)
         build_callable_regions.build(bed, genome, vcf_path=raw)
         self.assertIsNone(config.genome_db_path())
         webapp._publish_result(job)
@@ -120,7 +121,7 @@ class IndependentEvidence(unittest.TestCase):
         raw = DATA / "hg002.vcf.in"
         run("bash", ROOT / "annotate_vcf.sh", raw, annotated,
             job / "hg19.fa.gz", job / "sites.vcf.gz")
-        genome, counts = self.publish(job, annotated, raw, DATA / "mask.bed")
+        genome, counts = self.publish(job, annotated, raw, DATA / "mask.bed", from_catalog=True)
         self.assertEqual(counts, (25, 23))
         return genome, expected
 

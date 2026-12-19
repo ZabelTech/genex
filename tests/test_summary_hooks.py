@@ -30,6 +30,7 @@ except ImportError:  # pragma: no cover — `python -m unittest tests.test_summa
                                      _build_prs, _spec, budget, build_world, run, use)
 
 import build_genome_summary
+from tests.test_variant_identity import CATALOG_SCHEMA
 from tests.interface_contract import next_args
 from mcp_server import findings, literature
 from mcp_server import ancestry_inference, availability, retrieval, summary_checks, trait_panel
@@ -92,6 +93,7 @@ def make_genome(path, rows, meta=None):
             dp INTEGER, gq INTEGER, info TEXT);
         CREATE INDEX idx_variants_pos ON variants(chrom,pos);
         CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);""")
+    c.executescript(CATALOG_SCHEMA)
     c.executemany("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt,dp,gq) "
                   "VALUES (?,?,?,?,?,60,'PASS',?,?,?)", rows)
     values = {"build": "GRCh37", "total_variants": str(len(rows)), **(meta or {})}
@@ -164,10 +166,10 @@ def _edge_rows():
     for chrom, key in (("chrX", "X"), ("X", "X"), ("chrx", "X"), ("chrY", "Y"), ("Y", "Y")):
         for (lo, hi) in _PARS[key]:
             for pos in (lo - 1, lo, hi, hi + 1):            # edges of each window
-                rows.append((chrom, pos, f"rsE{pos}", "A", "G", "0/1", 30, 60))
-        rows.append((chrom, 5_000_000, "rsH", "A", "G", "1", 30, 60))   # haploid, non-PAR
-        rows.append((chrom, 6_000_000, "rsN", "A", "G", "./.", 30, 60))  # no-call
-        rows.append((chrom, 7_000_000, "rsA", "C", "T", "1/1", 30, 60))
+                rows.append((chrom, pos, f"rs70{pos}", "A", "G", "0/1", 30, 60))
+        rows.append((chrom, 5_000_000, "rs701", "A", "G", "1", 30, 60))   # haploid, non-PAR
+        rows.append((chrom, 6_000_000, "rs702", "A", "G", "./.", 30, 60))  # no-call
+        rows.append((chrom, 7_000_000, "rs703", "C", "T", "1/1", 30, 60))
     return rows
 
 
@@ -220,7 +222,7 @@ class VariantStatsTests(unittest.TestCase):
         c = self.counts
         self.assertEqual(c.hom_ref_rows, 2)      # one '0/0' and one '0|0'
         # neither het nor other_gt: other_gt holds only haploid + no-call rows
-        self.assertEqual(c.other_gt, 10)         # 'rsH' and './.' on each of 5 X/Y names
+        self.assertEqual(c.other_gt, 10)         # 'rs701' and './.' on each of 5 X/Y names
         self.assertEqual(c.haploid, 5)
 
     def test_star_dot_n_alleles_are_indel_other_not_transversions(self):
@@ -877,7 +879,7 @@ class NextHookTests(_LitCase):
                          ["query_findings(rsid='rs101')"])
         # a stored variant SNPedia has no genotype row for: no string
         out = run(query_variant(chrom="19", pos=2001))
-        self.assertEqual(out.next, [])            # rsP2001 not in genotype_attrs
+        self.assertEqual(out.next, [])            # rs8812001 not in genotype_attrs
 
     def test_query_variant_position_recovery_uses_queried_rsid(self):
         out = run(query_variant(rsid="rs1815739"))     # genome stores rs1857733425

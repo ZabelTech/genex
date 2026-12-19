@@ -5,7 +5,7 @@ a union and the structured error payload (§7/§13) is preserved."""
 
 from __future__ import annotations
 
-from typing import ClassVar
+from typing import ClassVar, Literal
 
 from pydantic import BaseModel, Field, PrivateAttr
 
@@ -109,6 +109,10 @@ class VariantOut(BaseModel):
     chrom: str
     pos: int
     rsid: str | None = None
+    submitted_id: str | None = Field(default=None, description="Submitted identifier, unverified.")
+    rsid_status: Literal["matched", "unmatched", "unverified"] = "unverified"
+    rsid_source: str | None = None
+    rsid_bundle: str | None = None
     ref: str
     alt: str
     gt: str | None = None

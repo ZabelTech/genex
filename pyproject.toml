@@ -85,6 +85,7 @@ files = [
     "mcp_server/tools.py",
     "mcp_server/trait_panel.py",
     "mcp_server/trait_rules.py",
+    "mcp_server/variant_identity.py",
     "mcp_server/variant_lookup.py",
     "mcp_server/variant_stats.py",
 ]

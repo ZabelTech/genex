@@ -5,6 +5,7 @@ from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from typing import TypeVar
 
+from .variant_identity import matched_ids
 from .coverage import chrom_key, variant_chrom_aliases
 from .genotypes import PLACEHOLDER_ALTS, resolved_pair
 
@@ -25,7 +26,7 @@ def _batches(items: Iterable[_Item], size: int = 900) -> Iterator[tuple[list[_It
 
 def _placements(sn: sqlite3.Connection, gn: sqlite3.Connection, rsids: Collection[str]) -> _Sites:
     """Group catalog alleles by normalized position. Without a catalog location the
-    stored rsID identifies the site, but other rows there can still be split siblings.
+    verified catalog rsID identifies the site, but other rows there can still be split siblings.
     """
     sites: _Sites = defaultdict(lambda: defaultdict(lambda: defaultdict(set)))
     unplaced = set(rsids)
@@ -38,9 +39,11 @@ def _placements(sn: sqlite3.Connection, gn: sqlite3.Connection, rsids: Collectio
                 sites[chrom_key(chrom)][int(pos)][rs].update(
                     ((ref or "").upper(), a.upper()) for a in (alt or "").split(","))
                 unplaced.discard(rs)
+    matched = matched_ids(gn)
     for chunk, marks in _batches(unplaced):
         for rs, chrom, pos, ref, alt in gn.execute(
-                f"SELECT rsid,chrom,pos,ref,alt FROM variants WHERE rsid IN ({marks})", chunk):
+                f"SELECT m.rsid,v.chrom,v.pos,v.ref,v.alt FROM ({matched}) m "
+                f"JOIN variants v ON v.rowid=m.variant_id WHERE m.rsid IN ({marks})", chunk):
             sites[chrom_key(chrom)][int(pos)][rs].update(
                 ((ref or "").upper(), a.upper()) for a in (alt or "").split(","))
     return sites

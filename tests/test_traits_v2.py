@@ -1052,7 +1052,7 @@ class AncestryInferenceTests(ModelCase):
         """Per-marker frequency of the user's A;G genotype for EUR and AFR (20 markers)."""
         s = sqlite3.connect(self.paths["snpedia"])
         for pop, f in (("EUR", eur), ("AFR", afr)):
-            s.execute("UPDATE pop_freq SET freq=? WHERE rsid LIKE 'rsM%' AND population=?",
+            s.execute("UPDATE pop_freq SET freq=? WHERE rsid LIKE 'rs880%' AND population=?",
                       (f, pop))
         s.commit(); s.close()
 

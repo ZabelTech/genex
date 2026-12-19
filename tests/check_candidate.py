@@ -79,6 +79,10 @@ FAULTS = [
      'if status in (None, "homozygous_reference"):',
      'tests.test_decisions.ScoreTests.test_missing_site_is_never_an_observation_even_in_a_variant_only_genome',
      'self.assertEqual(score.counts.used, 0)'),
+    ('annotate_vcf.sh', '                $3 = "."',
+     '',
+     'tests.test_reference_bundle.ReferenceBundleTests.test_wrong_site_submitted_id_cannot_be_a_public_match',
+     'self.assertEqual(getattr(result, "error_type", None), "not_found")'),
 ]
 
 PUBLICATION = [

@@ -20,6 +20,7 @@ from unittest import mock
 from contextlib import contextmanager
 from pathlib import Path
 
+from tests.test_variant_identity import CATALOG_SCHEMA
 from tests.interface_contract import next_args
 from mcp_server import config, coordinates
 from mcp_server.app import mcp
@@ -61,6 +62,7 @@ def _build_genome(path):
         CREATE INDEX idx_rsid ON variants(rsid);
         CREATE INDEX idx_pos ON variants(chrom,pos);
     """)
+    c.executescript(CATALOG_SCHEMA)
     c.executemany("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt,dp,gq) "
                   "VALUES (?,?,?,?,?,?,?,?,?,?)", [
         ("3", 8762685, "rs53576", "A", "G", 60.0, "PASS", "1/1", 40, 99),   # G/G

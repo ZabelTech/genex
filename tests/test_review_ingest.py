@@ -22,6 +22,7 @@ from unittest.mock import Mock, patch
 import build_callable_regions
 import estimate_callable_regions
 import webapp
+from tests.test_variant_identity import BUNDLE
 from mcp_server import artifacts, config, genome_summary, pgx, prs_refresh, publication, resources, tools
 from mcp_server.errors import NotFound
 from mcp_server.tool_guard import tool_guard
@@ -45,6 +46,7 @@ TEST_BUNDLE = webapp._ReferenceBundle(Path("synthetic.fa.gz"), Path("synthetic.v
 def synthetic_annotation(directory):
     """Run real SQLite import and publication with synthetic bash and bcftools output."""
     header = [line for line in VCF.splitlines() if line.startswith("#")]
+    header.insert(-1, f"##GenoscopeDbSnpBundle={BUNDLE}")
     (directory / "input.rsid.vcf.gz").touch()
     commands = [
         SimpleNamespace(stdout=io.StringIO("=== Stage 1\n=== Stage 2\n"), wait=lambda: 0),
@@ -78,7 +80,7 @@ class IngestReview(unittest.TestCase):
         filtered = self.root / "pass.vcf"
         subprocess.run(["bcftools", "view", "-f", "PASS", "-o", str(filtered),
                         str(self.raw)], check=True)
-        self.assertEqual(webapp.parse_to_sqlite(filtered, self.db, {"build": "GRCh37"}), (2, 2))
+        self.assertEqual(webapp.parse_to_sqlite(filtered, self.db, {"build": "GRCh37"}), (2, 0))
         os.environ["GENOME_DB"] = str(self.db)
 
     def test_r08_mixed_contig_styles_cannot_reverse_a_call(self):

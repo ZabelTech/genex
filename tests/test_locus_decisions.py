@@ -4,6 +4,7 @@ import sqlite3
 import unittest
 from contextlib import closing
 
+from tests.test_variant_identity import CATALOG_SCHEMA
 from mcp_server import loci
 from mcp_server.call_quality import low_confidence
 from mcp_server.genotypes import gt_alleles
@@ -15,6 +16,8 @@ class LocusDecisions(unittest.TestCase):
         self.genome = self.enterContext(closing(sqlite3.connect(":memory:")))
         self.genome.row_factory = sqlite3.Row
         self.genome.execute("CREATE TABLE variants(chrom, pos, rsid, ref, alt, gt, dp, gq, filter)")
+        self.genome.execute("CREATE TABLE meta(key, value)")
+        self.genome.executescript(CATALOG_SCHEMA)
 
     def place(self, *alleles):
         self.catalog.execute("CREATE TABLE snpedia_loci(rsid, chrom, pos, ref, alt)")
@@ -23,7 +26,8 @@ class LocusDecisions(unittest.TestCase):
     def resolve(self, *rows):
         self.genome.execute("DELETE FROM variants")
         self.genome.executemany(
-            "INSERT INTO variants VALUES ('chr1',100,?,?,?,?,?,60,'PASS')", rows)
+            "INSERT INTO variants(chrom,pos,rsid,ref,alt,gt,dp,gq,filter) "
+            "VALUES ('chr1',100,?,?,?,?,?,60,'PASS')", rows)
         ambiguous = set()
         found = loci.resolve_rows(self.catalog, self.genome, {"rs1"},
                                   gt_alleles, low_confidence, ambiguous)

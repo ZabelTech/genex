@@ -31,6 +31,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 
+from . import variant_identity
 from .coverage import coverage_source
 from .errors import GenoscopeError, NotFound
 
@@ -215,6 +216,7 @@ class Selection:
                 db.row_factory = sqlite3.Row
                 require_genome_schema(db)
                 require_storage_build(db, direct=self.state == "direct")
+                variant_identity.prepare_reads(db)
                 if self.job_id:
                     stamp, publication_id, job = _identity(db)
                     _check(_complete(stamp) and publication_id == self.publication_id and job == self.job_id)

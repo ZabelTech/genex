@@ -43,7 +43,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 import ncbi_eutils as ncbi
 import sqlite_export
-from mcp_server import artifacts, config, prs_lock, prs_refresh, publication
+from mcp_server import artifacts, config, prs_lock, prs_refresh, publication, variant_identity
 from mcp_server.errors import GenoscopeError
 from upload_jobs import (
     Demographics, Enrichment, Job, JobFields, JobState, Outcome, Phase, SubmittedJob, TerminalJob,
@@ -334,6 +334,8 @@ CREATE TABLE variants (
     chrom  TEXT    NOT NULL,
     pos    INTEGER NOT NULL,
     rsid   TEXT,
+    submitted_id TEXT,
+    rsid_status TEXT NOT NULL DEFAULT 'unverified',
     ref    TEXT    NOT NULL,
     alt    TEXT    NOT NULL,
     qual   REAL,
@@ -345,7 +347,7 @@ CREATE TABLE variants (
 );
 CREATE INDEX idx_variants_pos  ON variants(chrom, pos);
 CREATE INDEX idx_variants_rsid ON variants(rsid);
-"""
+""" + variant_identity.ALIAS_DDL
 
 
 def _none_if_dot(v: str) -> str | None:
@@ -362,10 +364,12 @@ def _float_or_none(v: str) -> float | None:
 
 def parse_to_sqlite(
     vcf: Path, db_path: Path, meta: Mapping[str, str],
-    progress_cb: Callable[[int], None] | None = None,
+    progress_cb: Callable[[int], None] | None = None, *, annotated: bool = False,
 ) -> tuple[int, int]:
     """Parse the annotated VCF into db_path. Returns (total, with_rsid).
 
+    Set annotated only for a trusted run of annotate_vcf.sh. Raw inputs,
+    even those with annotation-like headers, never supply verified IDs.
     progress_cb, if given, is called with the running parsed-row count after
     each batch flush (and once at the end) so callers can publish live progress.
     """
@@ -375,7 +379,8 @@ def parse_to_sqlite(
     # insulated from a partial build, including failures at proc.wait().
     with tempfile.TemporaryDirectory(dir=db_path.parent, prefix=".parse-") as tmp:
         staged = Path(tmp) / db_path.name
-        counts = _write_variants(vcf, staged, meta, header, progress_cb)
+        bundle = variant_identity.annotation_bundle(header) if annotated else None
+        counts = _write_variants(vcf, staged, meta, header, progress_cb, bundle)
         staged.replace(db_path)
         return counts
 
@@ -414,9 +419,25 @@ def _require_declared_contigs(vcf: Path, contigs: dict[str, int | None]) -> None
                 raise ValueError(f"VCF contig {name} is not declared in the header.")
 
 
+_VariantRow = tuple[
+    int, str, int, str | None, str | None, str, str, str, float | None, str,
+    str | None, int | None, int | None, str,
+]
+
+
+def _insert_variants(conn: sqlite3.Connection, rows: list[_VariantRow],
+                     aliases: list[tuple[str, int]]) -> None:
+    conn.executemany(
+        "INSERT INTO variants(id,chrom,pos,rsid,submitted_id,rsid_status,ref,alt,qual,filter,gt,dp,gq,info)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+    conn.executemany("INSERT INTO variant_aliases(rsid,variant_id) VALUES (?,?)", aliases)
+    rows.clear()
+    aliases.clear()
+
+
 def _write_variants(
     vcf: Path, db_path: Path, meta: Mapping[str, str], header: list[str],
-    progress_cb: Callable[[int], None] | None,
+    progress_cb: Callable[[int], None] | None, bundle: str | None,
 ) -> tuple[int, int]:
     present = format_tags(header)
     have_dp = "DP" in present
@@ -435,10 +456,8 @@ def _write_variants(
 
         total = with_rsid = 0
         with _query_lines(vcf, fmt) as lines:
-            batch: list[tuple[
-                str, int, str | None, str, str, float | None, str,
-                str | None, int | None, int | None, str,
-            ]] = []
+            batch: list[_VariantRow] = []
+            aliases: list[tuple[str, int]] = []
             for line in lines:
                 line = line.rstrip("\n")
                 if not line:
@@ -451,30 +470,26 @@ def _write_variants(
                 dp = _int_or_none(cols[idx]) if have_dp else None
                 idx += 1 if have_dp else 0
                 gq = _int_or_none(cols[idx]) if have_gq else None
-                rsid = _none_if_dot(vid)
-                if rsid is not None:
-                    with_rsid += 1
+                submitted, matches, status = variant_identity.identifiers(vid, info, bundle)
+                with_rsid += bool(matches)
                 total += 1
-                batch.append((chrom, int(pos), rsid, ref, alt,
-                              _float_or_none(qual), filt, _none_if_dot(gt),
-                              dp, gq, info))
+                batch.append((total, chrom, int(pos), matches[0] if matches else None,
+                              submitted, status, ref, alt, _float_or_none(qual), filt,
+                              _none_if_dot(gt), dp, gq, info))
+                aliases.extend((alias, total) for alias in matches[1:])
                 if len(batch) >= INSERT_BATCH:
-                    conn.executemany(
-                        "INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt,dp,gq,info)"
-                        " VALUES (?,?,?,?,?,?,?,?,?,?,?)", batch)
-                    batch.clear()
+                    _insert_variants(conn, batch, aliases)
                     if progress_cb:
                         progress_cb(total)
             if batch:
-                conn.executemany(
-                    "INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt,dp,gq,info)"
-                    " VALUES (?,?,?,?,?,?,?,?,?,?,?)", batch)
+                _insert_variants(conn, batch, aliases)
             if progress_cb:
                 progress_cb(total)
 
         rate = (with_rsid / total * 100) if total else 0.0
         meta_rows = {
-            **meta,
+            **{k: v for k, v in meta.items() if k not in ("rsid_source", "rsid_bundle")},
+            **({"rsid_source": variant_identity.SOURCE, "rsid_bundle": bundle} if bundle else {}),
             "total_variants": str(total),
             "variants_with_rsid": str(with_rsid),
             "annotation_rate": f"{rate:.1f}",
@@ -886,7 +901,7 @@ class _Upload:
             if value:
                 meta[key] = value
         total, with_rsid = parse_to_sqlite(
-            final, _result_db(job_dir), meta,
+            final, _result_db(job_dir), meta, annotated=True,
             progress_cb=lambda n: _set(job_id, parsed_variants=n))
         self.log(f"Wrote {total} variants ({with_rsid} with rsID) to result.sqlite")
         for ph in (Phase.NORMALIZE, Phase.ANNOTATE, Phase.BUILD_DB):

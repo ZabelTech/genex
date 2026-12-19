@@ -17,6 +17,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from mcp_server import artifacts, config, publication
+from tests.test_variant_identity import CATALOG_META
 from tests import interface_contract
 
 
@@ -54,11 +55,11 @@ def stage(root, label, gt):
     job = uploads / label
     job.mkdir()
     with closing(sqlite3.connect(job / "result.sqlite")) as db, db:
-        db.executescript(webapp.DDL)
+        db.executescript(webapp.DDL + CATALOG_META)
         db.executemany("INSERT INTO meta VALUES (?,?)", [
             ("published_ns", "pending"), ("subject_name", label), ("build", "GRCh37")])
-        db.execute("INSERT INTO variants (chrom,pos,rsid,ref,alt,gt,filter,dp,gq) "
-                   "VALUES ('1',100,'rs2','A','T',?,'PASS',30,40)", (gt,))
+        db.execute("INSERT INTO variants (chrom,pos,rsid,ref,alt,gt,filter,dp,gq,rsid_status) "
+                   "VALUES ('1',100,'rs2','A','T',?,'PASS',30,40,'matched')", (gt,))
     corpus(job / "pubmed.sqlite", label)
     (job / "fulltext").mkdir()
     _build_manifest(job / "fulltext/manifest.sqlite")
@@ -255,8 +256,9 @@ def exercise_direct_build(mode, root):
             for value in ("GRCh37", " hg19 ", "b37", "37"):
                 set_build(value)
                 result = client.tool("query_variant", chrom="chr1", pos=100)
-                check.assertEqual(result["variants"][0]["rsid"], "rs1")
-            check.assertEqual(client.resource("region/1/100/100")["variants"][0]["rsid"], "rs1")
+                check.assertIsNone(result["variants"][0]["rsid"])
+                check.assertEqual(result["variants"][0]["submitted_id"], "rs1")
+            check.assertIsNone(client.resource("region/1/100/100")["variants"][0]["rsid"])
             check.assertEqual(client.tool("genome_summary")["variants"]["total"], 4)
             cached = client.tool("polygenic_scores", score_id="PGS_BETA")
             check.assertEqual(cached["factors"][0]["score_id"], "PGS_BETA")
@@ -274,7 +276,7 @@ def exercise_direct_build(mode, root):
                     check.assertIn("original VCF", result["suggestion"])
                     check.assertIn("GRCh37", result["suggestion"])
             set_build("GRCh37")
-            check.assertEqual(client.tool("query_variant", rsid="rs1")["total_matches"], 1)
+            check.assertEqual(client.tool("query_variant", rsid="rs1")["error_type"], "not_found")
 
 
 class SessionTransportTests(unittest.TestCase):

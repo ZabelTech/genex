@@ -86,7 +86,7 @@ class EvidenceReview(unittest.TestCase):
             self.assertTrue(page.clumped)
             self.assertEqual([f.id for f in page.findings], expected)
         self.edit("snpedia", """UPDATE pop_freq SET freq=CASE population
-                  WHEN 'AFR' THEN 0.6 ELSE 0.05 END WHERE rsid LIKE 'rsM%'""")
+                  WHEN 'AFR' THEN 0.6 ELSE 0.05 END WHERE rsid LIKE 'rs880%'""")
         for pop, expected in [(None, {"rs201": 2, "rs203": 1}),
                               ("AFR", {"rs201": 2, "rs203": 1}), ("EUR", {"rs201": 3})]:
             lens = run(tools.discover(lens="good_news", population=pop, limit=25))
