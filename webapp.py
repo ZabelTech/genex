@@ -843,20 +843,25 @@ class _Upload:
                 f"pipeline exceeded the {PIPELINE_TIMEOUT // 3600} h timeout "
                 "and was killed; see run.log")
 
-        soft_warning = None
-        if rc == 2:
-            # annotate_rsids.sh exits 2 (>100 variants, 0 new rsIDs) AFTER writing
-            # + indexing the output. Treat as soft success but surface it.
-            soft_warning = ("Pipeline reported zero new rsIDs (exit 2) — check "
-                            "normalization/positions. Result still produced.")
-            self.log("WARNING: " + soft_warning)
-        elif rc != 0:
-            raise RuntimeError(f"pipeline failed (exit {rc}); see run.log")
-
+        warning = self._check_pipeline_exit(rc)
         final = _artifact_path(job_id, "vcf")
         if final is None:
             raise RuntimeError("annotated VCF not found after pipeline")
-        return final, rc, soft_warning
+        return final, rc, warning
+
+    def _check_pipeline_exit(self, rc: int) -> str | None:
+        if rc == 0:
+            return None
+        if rc == 2:
+            # annotate_vcf.sh exits 2 only after writing and indexing the output.
+            warning = ("Pipeline reported zero new rsIDs (exit 2) — check "
+                       "normalization/positions. Result still produced.")
+            self.log("WARNING: " + warning)
+            return warning
+        if rc == 3:
+            raise _InputRejected(
+                "Reference allele mismatch during normalization. Check the VCF against the GRCh37 reference.")
+        raise RuntimeError(f"pipeline failed (exit {rc}); see run.log")
 
     def build_database(self, final: Path, build: str, style: str, rc: int) -> tuple[int, int]:
         job_id, job_dir = self.job_id, self.directory
