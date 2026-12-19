@@ -49,7 +49,7 @@ def backfill(path: str) -> tuple[int, int]:
             rows = conn.execute(
                 f"SELECT pmid, raw_xml FROM articles WHERE pmid IN ({ph})",
                 chunk).fetchall()
-            ins = []
+            ins: list[tuple[str, str, int, str | None]] = []
             for pmid, raw in rows:
                 try:
                     art = ET.fromstring(raw)

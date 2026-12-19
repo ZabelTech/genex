@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import csv
 import datetime
+import http.client
 import io
 import math
 import os
@@ -37,6 +38,8 @@ import tempfile
 import urllib.request
 import zipfile
 import zlib
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from typing import NamedTuple, TextIO
 
 RELEASES_URL = "https://ftp.ebi.ac.uk/pub/databases/gwas/releases"
 LATEST_URL = RELEASES_URL + "/latest"
@@ -87,8 +90,24 @@ class UsageError(Exception):
     """Bad arguments or a missing input file: exit 2."""
 
 
+_Path = str | os.PathLike[str]
+_Log = Callable[[str], None]
+
+
+class _Pair(NamedTuple):
+    mlog: float
+    best_p: str
+    trait: str
+    pmids: dict[str, bool]
+
+
+_Pairs = dict[tuple[str, str], _Pair]
+_Aliases = dict[str, set[str]]
+_StoredPair = tuple[str, str, str, int, float, str]
+
+
 # ─── readers ─────────────────────────────────────────────────────────────────
-def _columns(header, required, what) -> dict:
+def _columns(header: Sequence[str], required: Iterable[str], what: str) -> dict[str, int]:
     """Column name -> index, by NAME (the docs page uses different names from the file;
     research §2). A missing column aborts naming it and the file, rather than guessing."""
     idx = {name: i for i, name in enumerate(header)}
@@ -99,7 +118,8 @@ def _columns(header, required, what) -> dict:
     return idx
 
 
-def _tsv_rows(fh, required, what):
+def _tsv_rows(fh: TextIO, required: Iterable[str], what: str
+              ) -> tuple[dict[str, int], Iterator[tuple[int, list[str]]]]:
     """-> (col index map, iterator of (line_number, row)). Rows with the wrong field
     count abort with their line number; a completely blank line is counted, not guessed."""
     reader = csv.reader(fh, delimiter="\t", quoting=csv.QUOTE_NONE)
@@ -110,7 +130,7 @@ def _tsv_rows(fh, required, what):
     idx = _columns(header, required, what)
     n = len(header)
 
-    def rows():
+    def rows() -> Iterator[tuple[int, list[str]]]:
         for lineno, row in enumerate(reader, start=2):
             if not row:
                 continue
@@ -121,7 +141,7 @@ def _tsv_rows(fh, required, what):
     return idx, rows()
 
 
-def _open_assoc(path):
+def _open_assoc(path: _Path) -> tuple[TextIO, Callable[[], None], str | None]:
     """-> (text stream, closer, zip member date as YYYY-MM-DD or None). A .zip is read
     through its single member without extracting it; a plain .tsv is opened directly."""
     if zipfile.is_zipfile(path):
@@ -136,8 +156,10 @@ def _open_assoc(path):
         stream = io.TextIOWrapper(raw, encoding="utf-8", errors="replace", newline="")
         y, m, d = info.date_time[:3]
 
-        def close():
-            stream.close(); raw.close(); zf.close()
+        def close() -> None:
+            stream.close()
+            raw.close()
+            zf.close()
         return stream, close, f"{y:04d}-{m:02d}-{d:02d}"
     fh = open(path, encoding="utf-8", errors="replace", newline="")
     return fh, fh.close, None
@@ -173,12 +195,12 @@ def _is_ukb_cohort(label: str) -> bool:
     return bool(_UKB_RE.search(label))
 
 
-def read_studies(path) -> dict:
+def read_studies(path: _Path) -> dict[str, bool]:
     """STUDY ACCESSION -> True when any of its cohort labels names UK Biobank. A study
     absent from this map counts as non-UKB (and is counted in the build report). Cohort
     lists use `|` in the catalog's own column and `;` or `,` inside a label, so all three
     are treated as separators."""
-    out = {}
+    out: dict[str, bool] = {}
     with open(path, encoding="utf-8", errors="replace", newline="") as fh:
         idx, rows = _tsv_rows(fh, STUDY_COLS, os.path.basename(path))
         acc_i, coh_i = idx["STUDY ACCESSION"], idx["COHORT"]
@@ -191,9 +213,9 @@ def read_studies(path) -> dict:
     return out
 
 
-def read_efo_map(path) -> dict:
+def read_efo_map(path: _Path) -> dict[str, str]:
     """EFO URI -> EFO term. No URI in this file carries two labels (research §2)."""
-    out = {}
+    out: dict[str, str] = {}
     with open(path, encoding="utf-8", errors="replace", newline="") as fh:
         idx, rows = _tsv_rows(fh, EFO_COLS, os.path.basename(path))
         term_i, uri_i = idx["EFO term"], idx["EFO URI"]
@@ -205,22 +227,23 @@ def read_efo_map(path) -> dict:
 
 
 # ─── the scan ────────────────────────────────────────────────────────────────
-def _efo_id(uri) -> str:
+def _efo_id(uri: str) -> str:
     return uri.rstrip("/").rsplit("/", 1)[-1]
 
 
-def scan_associations(assoc_path, studies, efo_map, counts) -> tuple:
+def scan_associations(assoc_path: _Path, studies: dict[str, bool], efo_map: dict[str, str],
+                      counts: dict[str, int]) -> tuple[_Pairs, _Aliases, str | None]:
     """Stream the associations file. -> (pairs, alias candidates, zip member date).
 
-    `pairs` maps (rsid, efo_id) -> [best_mlog, best_p, trait, {pmid: non_ukb}], where
+    `pairs` maps (rsid, efo_id) -> (best_mlog, best_p, trait, {pmid: non_ukb}), where
     `non_ukb` is True while NO row of that PMID FOR THIS PAIR came from a UK Biobank
     study. That is the per-pair reading of D18: a publication supports a pair through the
     rows reported for that pair, so a UKB study it ran for some other trait does not make
     it a UKB report here.
     """
-    pairs: dict = {}
-    aliases: dict = {}
-    missing_studies: set = set()
+    pairs: _Pairs = {}
+    aliases: _Aliases = {}
+    missing_studies: set[str] = set()
     stream, close, zip_date = _open_assoc(assoc_path)
     try:
         idx, rows = _tsv_rows(stream, ASSOC_COLS, os.path.basename(assoc_path))
@@ -289,12 +312,12 @@ def scan_associations(assoc_path, studies, efo_map, counts) -> tuple:
                 key = (rsid, eid)
                 rec = pairs.get(key)
                 if rec is None:
-                    pairs[key] = [mlog, best_p, label, {pmid: not ukb}]
+                    pairs[key] = _Pair(mlog, best_p, label, {pmid: not ukb})
                     continue
-                if mlog > rec[0]:
-                    rec[0], rec[1], rec[2] = mlog, best_p, label
+                if mlog > rec.mlog:
+                    pairs[key] = _Pair(mlog, best_p, label, rec.pmids)
                 # a PMID stays non-UKB only while every one of its rows for this pair is
-                rec[3][pmid] = rec[3].get(pmid, True) and not ukb
+                rec.pmids[pmid] = rec.pmids.get(pmid, True) and not ukb
     finally:
         close()
     counts["pairs_before_r2"] = len(pairs)
@@ -302,7 +325,7 @@ def scan_associations(assoc_path, studies, efo_map, counts) -> tuple:
     return pairs, aliases, zip_date
 
 
-def apply_r2(pairs, counts) -> list:
+def apply_r2(pairs: _Pairs, counts: dict[str, int]) -> list[_StoredPair]:
     """Rule R2 (D1/D11): keep a pair with >= 2 distinct PMIDs of which at least one is
     non-UKB for that pair. -> sorted rows for gwas_assoc."""
     out = []
@@ -316,7 +339,8 @@ def apply_r2(pairs, counts) -> list:
     return out
 
 
-def resolve_aliases(aliases, kept_rsids, counts) -> list:
+def resolve_aliases(aliases: _Aliases, kept_rsids: set[str], counts: dict[str, int]
+                    ) -> list[tuple[str, str]]:
     """alias -> rsid for the stored pairs only. An alias that two stored rsIDs claim is
     dropped (a direct rsID match wins at lookup time anyway)."""
     out = []
@@ -334,7 +358,8 @@ def resolve_aliases(aliases, kept_rsids, counts) -> list:
 
 
 # ─── release date ────────────────────────────────────────────────────────────
-def pick_release(flag, release_dir_date, zip_date, log) -> tuple:
+def pick_release(flag: str | None, release_dir_date: str | None, zip_date: str | None,
+                 log: _Log) -> tuple[str, str]:
     """-> (YYYY-MM-DD, source). Order (spec §1.2 step 9): --release always wins; then the
     dated release directory `latest/` resolved to; then, only as a last resort and with a
     warning, the zip member's modification date (observed equal to the release date, but
@@ -353,17 +378,17 @@ def pick_release(flag, release_dir_date, zip_date, log) -> tuple:
                      "(a plain TSV input carries no release date)")
 
 
-def _urlopen(url):
+def _urlopen(url: str) -> http.client.HTTPResponse:
     req = urllib.request.Request(url, headers={"User-Agent": "genoscope-build/1"})
     return urllib.request.urlopen(req, timeout=120)
 
 
-def download(url, dest):
+def download(url: str, dest: _Path) -> None:
     with _urlopen(url) as resp, open(dest, "wb") as out:
         shutil.copyfileobj(resp, out, 1 << 20)
 
 
-def resolve_latest_dir(log) -> tuple:
+def resolve_latest_dir(log: _Log) -> tuple[str, str | None]:
     """Resolve `releases/latest/` to one dated directory ONCE, so all three files come
     from the same release. -> (base url, YYYY-MM-DD) or (LATEST_URL, None) when the
     mechanism does not work on this server (the caller then falls back, with a warning).
@@ -371,7 +396,7 @@ def resolve_latest_dir(log) -> tuple:
     try:
         with _urlopen(LATEST_URL + "/") as resp:
             final = resp.geturl()
-            body = resp.read(1 << 20).decode("utf-8", "replace")
+            resp.read(1 << 20)  # Drain the same bounded initial response before closing.
     except OSError as e:
         raise BuildError(f"cannot reach {LATEST_URL}/: {e}") from e
     m = _DATED_DIR.search(final)
@@ -402,14 +427,14 @@ def resolve_latest_dir(log) -> tuple:
 
 
 # ─── build ───────────────────────────────────────────────────────────────────
-def _remove(path):
+def _remove(path: _Path) -> None:
     try:
         os.remove(path)
     except FileNotFoundError:
         pass
 
 
-def _new_counts() -> dict:
+def _new_counts() -> dict[str, int]:
     return {"rows_read": 0, "rows_kept": 0, "rows_not_single_rsid": 0,
             "rows_bad_pvalue": 0, "rows_above_threshold": 0, "rows_no_uri": 0,
             "rows_no_pmid": 0,
@@ -417,8 +442,10 @@ def _new_counts() -> dict:
             "aliases_dropped": 0, "studies_missing_from_studies_file": 0}
 
 
-def build_mirror(assoc_path, studies_path, efo_map_path, out_path, *, release=None,
-                 release_dir_date=None, source_url=None, log=print, built_utc=None) -> dict:
+def build_mirror(assoc_path: _Path, studies_path: _Path, efo_map_path: _Path, out_path: str,
+                 *, release: str | None = None, release_dir_date: str | None = None,
+                 source_url: str | None = None, log: _Log = print,
+                 built_utc: str | None = None) -> dict[str, int]:
     """Build the mirror into <out>.tmp and atomically replace <out> on success. -> counts."""
     counts = _new_counts()
     studies = read_studies(studies_path)
@@ -460,7 +487,7 @@ def build_mirror(assoc_path, studies_path, efo_map_path, out_path, *, release=No
     return counts
 
 
-def _report(c, release, release_source, out_path, log):
+def _report(c: dict[str, int], release: str, release_source: str, out_path: str, log: _Log) -> None:
     log(f"rows read {c['rows_read']:,}; kept {c['rows_kept']:,} "
         f"(dropped: not a single rsID {c['rows_not_single_rsid']:,}, "
         f"p above 5e-8 {c['rows_above_threshold']:,}, "
@@ -484,7 +511,7 @@ def _report(c, release, release_source, out_path, log):
 
 
 # ─── CLI ─────────────────────────────────────────────────────────────────────
-def main(argv=None) -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="Build data/gwas.db (replicated GWAS Catalog associations).")
     ap.add_argument("--assoc", help="local associations zip (v1.0.2, ontology-annotated, "

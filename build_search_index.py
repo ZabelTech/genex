@@ -37,28 +37,15 @@ Stdlib only.
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sqlite3
 import sys
 
 
-def _wikitext(raw_json):
-    """Extract the page wikitext from a snpedia_pages.raw_json blob — the first
-    revision's main slot text. Kept in sync with mcp_server.findings._wikitext /
-    build_snpedia_db.wikitext (same shape)."""
-    try:
-        j = json.loads(raw_json)
-    except (json.JSONDecodeError, TypeError):
-        return None
-    revs = j.get("revisions") or []
-    if not revs:
-        return None
-    r = revs[0]
-    return r.get("*") or r.get("slots", {}).get("main", {}).get("*")
+from build_snpedia_db import wikitext as _wikitext
 
 
-def _norm_rsid(title):
+def _norm_rsid(title: str | None) -> str:
     """SNPedia page titles are 'Rs<digits>'; return 'rs<digits>' (lowercased) so
     the index's rsid column carries the canonical form the tools surface.
     Falls back to the raw title when it isn't an Rs-page."""
@@ -128,7 +115,7 @@ def build_snpedia_fts(conn: sqlite3.Connection) -> int:
     return n
 
 
-def _has_table(conn, name) -> bool:
+def _has_table(conn: sqlite3.Connection, name: str) -> bool:
     return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
                         "AND name=?", (name,)).fetchone() is not None
 

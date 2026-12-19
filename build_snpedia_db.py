@@ -40,13 +40,13 @@ _GENOSET_RE = re.compile(r"\{\{\s*Genoset\b(.*?)\}\}", re.S | re.I)
 _REDIRECT_RE = re.compile(r"#REDIRECT\s*\[\[\s*([^\]]+?)\s*\]\]", re.I)
 
 
-def norm_gs(value) -> str | None:
+def norm_gs(value: object) -> str | None:
     """A genoset id 'Gs100'/'gs100' -> 'gs100' (lowercase); None if not a genoset."""
     m = re.match(r"\s*gs(\d+)\s*$", str(value or ""), re.I)
     return f"gs{int(m.group(1))}" if m else None
 
 
-def norm_rsid(value) -> str | None:
+def norm_rsid(value: object) -> str | None:
     if value is None:
         return None
     m = RSID_RE.search(str(value))
@@ -63,16 +63,33 @@ def template_fields(body: str) -> dict[str, str]:
     return out
 
 
-def wikitext(raw_json: str) -> str | None:
+def _wiki_object(value: object) -> dict[object, object]:
+    if not isinstance(value, dict):
+        raise TypeError("expected an object in a SNPedia revision")
+    return value
+
+
+def wikitext(raw_json: str | bytes | bytearray | None) -> str | None:
+    """Extract the first revision's legacy or main-slot wikitext."""
+    if raw_json is None:
+        return None
     try:
-        j = json.loads(raw_json)
+        page: object = json.loads(raw_json)
     except (json.JSONDecodeError, TypeError):
         return None
-    revs = j.get("revisions") or []
-    if not revs:
+    revisions = _wiki_object(page).get("revisions")
+    if not revisions:
         return None
-    r = revs[0]
-    return r.get("*") or r.get("slots", {}).get("main", {}).get("*")
+    if not isinstance(revisions, list):
+        raise TypeError("expected a list of SNPedia revisions")
+    revision = _wiki_object(revisions[0])
+    text = revision.get("*")
+    if not text:
+        slots = _wiki_object(revision.get("slots", {}))
+        text = _wiki_object(slots.get("main", {})).get("*")
+    if text is not None and not isinstance(text, str):
+        raise TypeError("expected text in a SNPedia revision")
+    return text
 
 
 def load_dump(dump: str, out: str) -> None:

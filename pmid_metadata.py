@@ -25,6 +25,7 @@ import xml.etree.ElementTree as ET
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from itertools import islice
+from typing import TypedDict
 
 import build_pubtypes
 import ncbi_eutils as ncbi
@@ -104,7 +105,42 @@ def _year(article: ET.Element) -> int | None:
     return None
 
 
-def parse_article(article: ET.Element) -> dict | None:
+class _Author(TypedDict):
+    ord: int
+    last_name: str | None
+    fore_name: str | None
+    initials: str | None
+    collective_name: str | None
+    affiliation: str | None
+
+
+class _MeshDescriptor(TypedDict):
+    descriptor: str
+    ui: str | None
+    major: int
+
+
+class _Article(TypedDict):
+    pmid: str
+    title: str | None
+    abstract: str | None
+    journal: str | None
+    journal_iso: str | None
+    year: int | None
+    volume: str | None
+    issue: str | None
+    pages: str | None
+    doi: str | None
+    pmcid: str | None
+    language: str | None
+    raw_xml: str
+    authors: list[_Author]
+    mesh: list[_MeshDescriptor]
+    keywords: list[str]
+    pub_types: list[str]
+
+
+def parse_article(article: ET.Element) -> _Article | None:
     """Parse one <PubmedArticle>/<PubmedBookArticle> into a record dict, or None
     if it carries no PMID."""
     pmid = _text(article.find(".//MedlineCitation/PMID")) \
@@ -123,7 +159,7 @@ def parse_article(article: ET.Element) -> dict | None:
                 return v
         return None
 
-    rec: dict = {
+    rec: _Article = {
         "pmid": pmid,
         "title": _text(article.find(".//Article/ArticleTitle"))
                  or _text(article.find(".//BookDocument/ArticleTitle"))
@@ -160,8 +196,8 @@ def _abstract(article: ET.Element) -> str | None:
     return "\n".join(parts) or None
 
 
-def _authors(article: ET.Element) -> list[dict]:
-    out: list[dict] = []
+def _authors(article: ET.Element) -> list[_Author]:
+    out: list[_Author] = []
     for i, au in enumerate(article.findall(".//AuthorList/Author")):
         out.append({
             "ord": i,
@@ -174,8 +210,8 @@ def _authors(article: ET.Element) -> list[dict]:
     return out
 
 
-def _mesh(article: ET.Element) -> list[dict]:
-    out: list[dict] = []
+def _mesh(article: ET.Element) -> list[_MeshDescriptor]:
+    out: list[_MeshDescriptor] = []
     for mh in article.findall(".//MeshHeadingList/MeshHeading/DescriptorName"):
         name = _text(mh)
         if name:
@@ -185,7 +221,7 @@ def _mesh(article: ET.Element) -> list[dict]:
 
 
 def fetch_batch(pmids: list[str], params: dict[str, str],
-                min_interval: float) -> list[dict]:
+                min_interval: float) -> list[_Article]:
     """efetch one batch of PMIDs and parse them into records."""
     data = {**params, "db": "pubmed", "retmode": "xml", "id": ",".join(pmids)}
     raw = ncbi.request(f"{ncbi.EUTILS}/efetch.fcgi", data=data,
@@ -237,7 +273,7 @@ CREATE INDEX IF NOT EXISTS idx_pub_types_pmid  ON pub_types(pmid);
 _CHILD_TABLES = ("authors", "mesh", "keywords", "pub_types")
 
 
-def upsert(conn: sqlite3.Connection, rec: dict, fetched_utc: str) -> None:
+def upsert(conn: sqlite3.Connection, rec: _Article, fetched_utc: str) -> None:
     """Replace all rows for rec['pmid'] across every table (idempotent re-fetch)."""
     pmid = rec["pmid"]
     for tbl in _CHILD_TABLES:

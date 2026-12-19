@@ -95,9 +95,10 @@ def main(argv: list[str] | None = None) -> int:
                 "CREATE TABLE snpedia_loci "
                 "(rsid TEXT, chrom TEXT, pos INTEGER, ref TEXT, alt TEXT, "
                 "PRIMARY KEY(rsid,chrom,pos,ref,alt));")
-            genes: list[tuple] = []
-            loci: list[tuple] = []
+            genes: list[tuple[str, str]] = []
+            loci: list[tuple[str, str, int, str, str]] = []
             n = 0
+            assert proc.stdout is not None  # Popen was opened with stdout=PIPE.
             for line in proc.stdout:
                 parts = line.rstrip("\n").split("\t")
                 if len(parts) != 6:

@@ -20,11 +20,12 @@ Stdlib only.
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import re
 import sqlite3
 import sys
+
+from build_snpedia_db import wikitext as _wikitext
 
 # HapMap population code -> 1000G-style superpopulation.
 _SUPERPOP = {
@@ -40,24 +41,12 @@ _ORIENT_RE = re.compile(r"\b((?:Stabilized)?Orientation)\s*=\s*(\w+)", re.I)
 _RSID_RE = re.compile(r"(?:rs)?(\d+)$", re.I)
 
 
-def _wikitext(raw_json):
-    try:
-        j = json.loads(raw_json)
-    except (json.JSONDecodeError, TypeError):
-        return None
-    revs = j.get("revisions") or []
-    if not revs:
-        return None
-    r = revs[0]
-    return r.get("*") or r.get("slots", {}).get("main", {}).get("*")
-
-
-def _norm_rsid(title):
+def _norm_rsid(title: str | None) -> str | None:
     m = _RSID_RE.fullmatch((title or "").strip())
     return f"rs{int(m.group(1))}" if m else None
 
 
-def _plus_genotype(label, orientation):
+def _plus_genotype(label: str, orientation: str | None) -> str | None:
     """A genotype label like '(C;T)' -> a plus-strand, allele-sorted key 'C;T'.
     Single-base alleles are reverse-complemented when orientation is 'minus'
     (matching _alleles_match's convention); indels are left as-is. None if unparsable."""
@@ -70,7 +59,7 @@ def _plus_genotype(label, orientation):
     return ";".join(sorted((a, b)))
 
 
-def _parse_block(body):
+def _parse_block(body: str) -> tuple[list[str], dict[str, list[float]]]:
     """Parse a {{population diversity}} body into (geno_labels, {pop: [f1,f2,f3]}).
     Percentages -> fractions; a population row of all zeros means 'no data' (dropped)."""
     genos = {}
@@ -80,7 +69,7 @@ def _parse_block(body):
             genos[k] = mm.group(1).strip()
     # Labels and percentages are positional. Compacting either list on a missing
     # cell assigns the frequency to a different genotype.
-    ordered = [genos.get(f"geno{i}") for i in range(1, len(genos) + 1)]
+    ordered = [genos.get(f"geno{i}", "") for i in range(1, len(genos) + 1)]
     if not all(ordered):
         return [], {}
     pops = {}
@@ -100,7 +89,7 @@ def _parse_block(body):
 def build_pop_freq(path: str) -> int:
     conn = sqlite3.connect(path)
     try:
-        rows = []
+        rows: list[tuple[str, str, str, float]] = []
         for title, raw in conn.execute("SELECT title, raw_json FROM snpedia_pages"):
             rsid = _norm_rsid(title)
             if not rsid:
@@ -150,7 +139,7 @@ def build_pop_freq(path: str) -> int:
         conn.close()
 
 
-def main(argv=None) -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="Build pop_freq from SNPedia population-diversity blocks.")
     ap.add_argument("path", nargs="?", default="data/snpedia.db",
