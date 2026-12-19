@@ -693,10 +693,22 @@ def _read_panel(path: str) -> LoadedPanel:
                            "ORDER BY chrom, pos").fetchall()
         # One parse for the whole frequency table: 20,000 separate json.loads calls cost
         # more than the rest of the load together.
-        raw_freqs: object = json.loads("[" + ",".join(r["freqs"] for r in rows) + "]")
+        # A value must encode one complete vector. Counting the parsed vectors alone
+        # would miss a vector split across adjacent SQLite values.
+        encoded = []
+        for row in rows:
+            value: object = row["freqs"]
+            if not isinstance(value, str):
+                raise PanelUnavailable(REASON_UNREADABLE)
+            fs = value.strip()
+            if not fs.startswith("[") or not fs.endswith("]") \
+                    or fs.count("[") != 1 or fs.count("]") != 1:
+                raise PanelUnavailable(REASON_UNREADABLE)
+            encoded.append(fs)
+        raw_freqs: object = json.loads("[" + ",".join(encoded) + "]")
         freqs = _frequency_vectors(raw_freqs, len(pops))
         markers: list[Marker] = [[r["chrom"], r["pos"], r["ref"], r["alt"], f]
-                                 for r, f in zip(rows, freqs, strict=False)]
+                                 for r, f in zip(rows, freqs, strict=True)]
     finally:
         con.close()
 

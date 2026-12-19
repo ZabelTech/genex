@@ -1388,6 +1388,28 @@ class UnavailableTests(_SectionBase):
                 self.assert_unavailable(self.section(pure_dosages("FIN", 7)),
                                         FA.REASON_UNREADABLE)
 
+    def test_one_frequency_vector_per_marker_preserves_panel_order(self):
+        for defect in ("duplicate", "split"):
+            with self.subTest(defect=defect):
+                path = self.panel()
+                self.assertEqual(FA.load_panel(path)["markers"], fixture_markers())
+                with closing(sqlite3.connect(path)) as db, db:
+                    first, second = db.execute("SELECT id, freqs FROM markers "
+                                               "ORDER BY chrom, pos LIMIT 2").fetchall()
+                    if defect == "duplicate":
+                        payload = [(f"{first[1]},{first[1]}", first[0])]
+                    else:
+                        head, tail = second[1].split(",", 1)
+                        payload = [(f"{first[1]},{head}", first[0]), (tail, second[0])]
+                    db.executemany("UPDATE markers SET freqs=? WHERE id=?", payload)
+                FA.clear_panel_cache()
+                # The split is valid only after the bulk join, while a duplicate
+                # displaces subsequent rows. Neither belongs in a likelihood table.
+                with patch.object(FA, "panel_tables", wraps=FA.panel_tables) as tables:
+                    with self.assertRaisesRegex(FA.PanelUnavailable, FA.REASON_UNREADABLE):
+                        FA.load_panel(path)
+                    tables.assert_not_called()
+
     def test_a_missing_meta_key_is_named(self):
         p = self.panel()
         con = sqlite3.connect(p)
