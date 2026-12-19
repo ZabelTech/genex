@@ -113,7 +113,7 @@ def _build_prs(path):
 class PrsToolTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tmp = tempfile.mkdtemp()
+        cls.tmp = cls.enterClassContext(tempfile.TemporaryDirectory())
         cls.genome = os.path.join(cls.tmp, "genome.db")
         cls.prs = os.path.join(cls.tmp, "prs.db")
         _build_genome(cls.genome)
@@ -209,6 +209,18 @@ class PrsToolTests(unittest.TestCase):
         # Missing ranks sort by descending coverage then score ID.
         self.assertEqual([f.score_id for f in out.factors[1:]],
                          ["PGS_OR", "PGS_PAL", "PGS_BETA"])
+
+    def test_population_fallback_is_only_reported_for_a_supported_rank(self):
+        out = run(polygenic_scores(population="AFR"))
+        factors = {f.score_id: f for f in out.factors}
+        # Both have EUR distributions. The fallback must not override support.
+        eligible, partial = factors["PGS_FLIP"], factors["PGS_BETA"]
+        self.assertEqual((eligible.reference_population, eligible.percentile,
+                          eligible.ancestry_flag), ("EUR", 62.5, "reference_population_mismatch"))
+        self.assertEqual((partial.reference_population, partial.percentile,
+                          partial.ancestry_flag), (None, None, None))
+        self.assertEqual(partial.rank_withheld_reason, "insufficient_support")
+        self.assertEqual(partial.caveats, ["unsupported_rank", "low_coverage"])
 
     def test_pagination_is_stable(self):
         a = run(polygenic_scores(min_coverage=0.0, population="EUR", limit=2, offset=0))

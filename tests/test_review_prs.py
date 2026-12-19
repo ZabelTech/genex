@@ -205,6 +205,19 @@ class PrsRegressionTests(unittest.TestCase):
         self.assertLess(rank(1000, large, 1000), 100)
         self.assertEqual(rank(1001, large, 1001), 100)
 
+    def test_catalog_ignores_trailing_fields_but_defers_a_short_row(self):
+        source = self.scores / "PGS1.txt"
+        header, row = model("PGS1").rstrip("\n").rsplit("\n", 1)
+        source.write_text(f"{header}\n{row}\textra\n")
+        _, variants = catalog.parse_scorefile(str(source), incremental=True)
+        self.assertEqual(variants, [dict(chrom="1", pos=100, effect_allele="G",
+                                         other_allele="A", weight=1.0, freq=None)])
+        # A truncated mapping must be retried, even when source coordinates exist.
+        short = row.rsplit("\t", 1)[0]
+        source.write_text(f"{header}\n{short}\n")
+        with self.assertRaisesRegex(EOFError, "incomplete row 1"):
+            catalog.parse_scorefile(str(source), incremental=True)
+
     def test_r06_unmapped_coordinate(self):
         """An unmapped GRCh38 position must never enter a GRCh37 model."""
         source = self.scores / "PGS1.txt"
