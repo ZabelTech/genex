@@ -1410,6 +1410,41 @@ class UnavailableTests(_SectionBase):
                         FA.load_panel(path)
                     tables.assert_not_called()
 
+    def test_invalid_marker_fields_make_the_panel_unreadable_before_use(self):
+        for field, value in (("chrom", None), ("chrom", 1.25), ("chrom", b"1"),
+                             ("chrom", ""), ("chrom", " \t"), ("chrom", "chr"),
+                             ("pos", None), ("pos", 0), ("pos", -1),
+                             ("pos", 1000.5), ("pos", "unknown"),
+                             ("pos", "9_223_372_036_854_775_808"),
+                             ("pos", b"1000"), ("ref", None), ("ref", b"A"),
+                             ("ref", ""), ("ref", " \t"),
+                             ("alt", None), ("alt", b"G"), ("alt", ""), ("alt", " \t")):
+            with self.subTest(field=field, value=value):
+                path = self.panel()
+                with closing(sqlite3.connect(path)) as db, db:
+                    db.execute(f"UPDATE markers SET {field}=? WHERE id=1", (value,))
+                with (patch.object(FA, "panel_tables", wraps=FA.panel_tables) as tables,
+                      patch.object(FA, "read_genome", wraps=FA.read_genome) as read):
+                    with self.assertRaisesRegex(FA.PanelUnavailable, FA.REASON_UNREADABLE):
+                        FA.load_panel(path)
+                    self.assert_unavailable(self.section([0]), FA.REASON_UNREADABLE)
+                    tables.assert_not_called()
+                    read.assert_not_called()
+                self.assertEqual(FA._PANEL_CACHE, {})
+
+    def test_reader_preserves_supported_text_marker_coordinates(self):
+        path = self.panel()
+        with closing(sqlite3.connect(path)) as db, db:
+            # SQLite keeps an integer with a separator as text. The reader has
+            # always accepted int-convertible text and prefixed chromosome names.
+            db.execute("UPDATE markers SET chrom='chr1', pos='1_000' WHERE id=1")
+        marker = next(row for row in FA.load_panel(path)["markers"] if row[0] == "chr1")
+        self.assertEqual(marker, ["chr1", "1_000", *fixture_markers()[0][2:]])
+        with closing(sqlite3.connect(":memory:")) as genome:
+            genome.execute("CREATE TABLE variants (chrom TEXT, pos INTEGER, ref TEXT, alt TEXT, gt TEXT)")
+            genome.execute("INSERT INTO variants VALUES ('chr1', 1000, 'A', 'G', '0/1')")
+            self.assertEqual(FA.read_genome(genome, [marker], has_track=False), ([1], 1, 0))
+
     def test_a_missing_meta_key_is_named(self):
         p = self.panel()
         con = sqlite3.connect(p)
