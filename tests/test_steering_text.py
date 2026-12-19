@@ -11,6 +11,8 @@ import asyncio
 import json
 import os
 import re
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -293,6 +295,28 @@ class ToolContractTests(unittest.TestCase):
         factor = tool.outputSchema["$defs"]["RiskFactor"]
         self.assertIn(f"A percentile needs {support} support and a current panel",
                       _norm(factor["description"]))
+
+        # Registration builds both descriptions once. Change only the owner in a
+        # fresh interpreter so a hard-coded copy cannot pass by coincidence.
+        probe = """
+import asyncio
+import json
+from mcp_server import scoring
+scoring.MIN_SUPPORTED_PERCENT += 1
+from mcp_server.server import mcp
+tool = next(t for t in asyncio.run(mcp.list_tools()) if t.name == "polygenic_scores")
+print(json.dumps([tool.description, tool.outputSchema["$defs"]["RiskFactor"]["description"]]))
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", probe], cwd=Path(__file__).resolve().parents[1],
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        description, schema = json.loads(result.stdout)
+        alternate = f"{scoring.MIN_SUPPORTED_PERCENT + 1}%"
+        for name, actual, original in (("tool", description, tool.description),
+                                      ("RiskFactor", schema, factor["description"])):
+            with self.subTest(description=name):
+                self.assertEqual(actual, original.replace(support, alternate))
 
     def test_every_description_opens_with_when_to_use_the_tool(self):
         """Why: models pick tools from the first sentence; implementation detail there
