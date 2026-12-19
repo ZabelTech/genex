@@ -31,7 +31,7 @@ processes that clear the environment need OS isolation for the same
 guarantee. Use a loopback-only network namespace as in CI for that boundary.
 
 Review collected IDs and outcomes in `test-results/{unittest,upload}.json`.
-The reviewed inventory contains 2,103 unittest cases and 9 standalone
+The reviewed inventory contains 2,107 unittest cases and 9 standalone
 upload cases.
 A skip, a missing result, a duplicate ID or a changed inventory fails the
 run. When a change is intentional, collect both suites without running them,

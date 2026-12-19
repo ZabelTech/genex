@@ -6,6 +6,8 @@ import gzip
 import io
 import json
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
@@ -14,6 +16,7 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
 
+import build_gene_lookup
 import build_litvar
 import build_mesh
 import build_snpedia_db
@@ -33,6 +36,132 @@ class WikiRevisionTests(unittest.TestCase):
         for revisions in ({"*": "text"}, [None], [{"slots": {"main": []}}], [{"*": 42}]):
             with self.subTest(revisions=revisions), self.assertRaises(TypeError):
                 build_snpedia_db.wikitext(json.dumps({"revisions": revisions}))
+
+
+class GeneLookupBuildTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.db = self.root / "snpedia.db"
+        self.reference = self.root / "dbsnp.vcf"
+        self.reference.touch()
+        self.stderr = self.enterContext(redirect_stderr(io.StringIO()))
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.execute("CREATE TABLE genotype_attrs(rsid TEXT)")
+            conn.executemany("INSERT INTO genotype_attrs VALUES (?)",
+                             (("rs1",), ("rs2",), ("rs1",), (None,)))
+            conn.commit()
+
+    def seed_lookup(self):
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.executescript(
+                "CREATE TABLE gene_lookup(rsid TEXT PRIMARY KEY, gene TEXT);"
+                "INSERT INTO gene_lookup VALUES ('rs1','BEFORE');"
+                "CREATE TABLE snpedia_loci(rsid TEXT,chrom TEXT,pos INTEGER,ref TEXT,alt TEXT);"
+                "INSERT INTO snpedia_loci VALUES ('rs1','1',1,'C','A');")
+
+    def snapshot(self):
+        with closing(sqlite3.connect(self.db)) as conn:
+            names = {name for (name,) in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            snapshot = {}
+            if "gene_lookup" in names:
+                snapshot["gene_lookup"] = conn.execute(
+                    "SELECT * FROM gene_lookup ORDER BY rsid").fetchall()
+            if "snpedia_loci" in names:
+                snapshot["snpedia_loci"] = conn.execute(
+                    "SELECT * FROM snpedia_loci ORDER BY rsid,pos").fetchall()
+            return snapshot
+
+    def reap_test_child(self, proc):
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=5)
+        proc.stdout.close()
+
+    def run_builder(self, output, *, status=0, hold_open=False):
+        rows = self.root / "bcftools-result.tsv"
+        rows.write_text(output)
+        popen = subprocess.Popen
+        spawned = []
+
+        def start_child(command, **kwargs):
+            self.assertEqual(command[:3], ["bcftools", "query", "-i"])
+            ids = Path(command[3].removeprefix("ID=@"))
+            self.assertCountEqual(ids.read_text().splitlines(), ["rs1", "rs2"])
+            script = ("import pathlib, sys, time; "
+                      "sys.stdout.write(pathlib.Path(sys.argv[1]).read_text()); "
+                      "sys.stdout.flush(); time.sleep(int(sys.argv[3])); "
+                      "sys.exit(int(sys.argv[2]))")
+            proc = popen([sys.executable, "-c", script, str(rows), str(status),
+                          "30" if hold_open else "0"], **kwargs)
+            self.addCleanup(self.reap_test_child, proc)
+            spawned.append((proc, ids))
+            return proc
+
+        with patch.object(build_gene_lookup.subprocess, "Popen", side_effect=start_child):
+            rc = build_gene_lookup.main(["--dbsnp", str(self.reference), "--snpedia", str(self.db)])
+        [(process, ids)] = spawned
+        self.assertIsNotNone(process.poll())
+        self.assertTrue(process.stdout.closed)
+        self.assertFalse(ids.exists())
+        return rc
+
+    def test_nonzero_exit_rolls_back_streamed_batches_and_allows_retry(self):
+        self.seed_lookup()
+        before = self.snapshot()
+        partial = "".join(f"rs1\t1\t{p}\tA\tG\tNEW:1\n" for p in range(1, 5002))
+        self.assertEqual(self.run_builder(partial, status=7), 1)
+        self.assertIn("bcftools exited 7", self.stderr.getvalue())
+        self.assertEqual(self.snapshot(), before)
+
+        valid = ("rs1\t1\t12\tA\tG\tFIRST:1|SECOND:2|FIRST:1\n"
+                 "rs1\t1\t12\tA\tG\tLATER:3\n"
+                 "rs2\tX\t30\tC\tT\t.\n")
+        self.assertEqual(self.run_builder(valid), 0)
+        self.assertEqual(self.snapshot(), {
+            "gene_lookup": [("rs1", "FIRST/SECOND")],
+            "snpedia_loci": [("rs1", "1", 12, "A", "G"), ("rs2", "X", 30, "C", "T")],
+        })
+
+    def test_failed_first_build_leaves_lookup_tables_absent(self):
+        self.assertEqual(self.run_builder("rs1\t1\t1\tC\tA\tNEW:1\n", status=2), 1)
+        self.assertEqual(self.snapshot(), {})
+        self.assertEqual(self.run_builder(""), 0)
+        self.assertEqual(self.snapshot(), {"gene_lookup": [], "snpedia_loci": []})
+
+    def test_malformed_stream_rolls_back_and_reaps_running_child(self):
+        self.seed_lookup()
+        before = self.snapshot()
+        bad_width = "rs2\t1"
+        bad_positions = [f"rs2\t1\t{pos}\tA\tT\t."
+                         for pos in ("invalid", "0", "-1", str(2**63))]
+        for malformed in (bad_width, *bad_positions):
+            with self.subTest(malformed=malformed):
+                output = f"rs1\t1\t12\tA\tG\tFIRST:1\n{malformed}\n"
+                self.assertEqual(self.run_builder(output, hold_open=malformed == bad_width), 1)
+                self.assertIn("bcftools output line 2", self.stderr.getvalue())
+                self.assertEqual(self.snapshot(), before)
+
+    def test_sqlite_write_failure_preserves_both_prior_tables(self):
+        self.seed_lookup()
+        before = self.snapshot()
+        connect = sqlite3.connect
+
+        def write_denied(action, name, *_):
+            if action == sqlite3.SQLITE_INSERT and name == "snpedia_loci":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        def connect_with_write_failure(*args, **kwargs):
+            conn = connect(*args, **kwargs)
+            conn.set_authorizer(write_denied)
+            return conn
+
+        with patch.object(build_gene_lookup.sqlite3, "connect",
+                          side_effect=connect_with_write_failure):
+            self.assertEqual(self.run_builder("rs1\t1\t1\tC\tA\tNEW:1\n"), 1)
+        self.assertIn("not authorized", self.stderr.getvalue())
+        self.assertEqual(self.snapshot(), before)
 
 
 class OfflineLiteratureInputsTests(unittest.TestCase):
