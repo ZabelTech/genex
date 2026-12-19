@@ -51,6 +51,10 @@ class MigrationTests(unittest.TestCase):
 
     def test_missing_and_ambiguous_sources_block_reprocessing(self) -> None:
         job = self.stage("A")
+        # A stray file next to a result cannot turn estimated depth into supplied coverage.
+        info = inventory(self.root)["jobs"]["A"]
+        with self.assertRaises(ValueError):
+            sources(job, dict(info, coverage="estimated"), provided=True)
         for filename in ("input.vcf", "callable.bed.gz"):
             (job / filename).touch()
             with self.assertRaises(ValueError):
@@ -61,6 +65,35 @@ class MigrationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 sources(job, inventory(self.root)["jobs"]["A"], provided=filename == "callable.bed")
         self.assertEqual(publication.resolve(self.uploads).state, "migration_required")
+
+    def test_inventory_separates_selection_from_identity_and_cache_proofs(self) -> None:
+        retained = self.stage("retained", "pending")
+        publication.publish(retained)
+        active = self.stage("active", "pending")
+        with closing(sqlite3.connect(active / RESULT)) as db, db:
+            db.execute("INSERT INTO variants (chrom,pos,rsid,rsid_status,ref,alt) "
+                       "VALUES ('1', 10, 'rs9', 'matched', 'G', 'T')")
+            db.execute("INSERT INTO meta VALUES ('genome_summary_stats', ?)", ('{"stats_version":3}',))
+            db.execute("CREATE TABLE prs_precomputed(catalog_sig TEXT)")
+            db.execute("INSERT INTO prs_precomputed VALUES ('catalog:v4:coverage1')")
+        selected = publication.publish(active)
+        (self.root / "ref").mkdir()
+        (self.root / "ref" / "reference.fa").write_bytes(b"synthetic")
+        before = manifest(self.root)
+        report = inventory(self.root, (active / RESULT).relative_to(self.root))
+        self.assertEqual((report["registry"], report["registry_job"], report["generation"]),
+                         ("active", active.name, selected.generation))
+        self.assertEqual(report["reference"], {"ref/reference.fa": before["ref/reference.fa"]})
+        self.assertEqual(report["jobs"][retained.name]["state"], "bound")
+        self.assertEqual(report["target_versions"], {"summary": 4, "scoring": 4, "coverage": 2})
+        for info in (report["jobs"][active.name], report["direct"]):
+            self.assertEqual((info["variants"], info["matched_rows"]), (1, 0))
+            self.assertIsNone(info["rsid_bundle"])
+            self.assertEqual(info["summary_version"], 3)
+            self.assertFalse(info["summary_current"])
+            self.assertEqual(info["score_signatures"], ["catalog:v4:coverage1"])
+            self.assertIsNone(info["score_revision"])
+        self.assertEqual(before, manifest(self.root))
 
     def test_direct_and_unsafe_input(self) -> None:
         genome = self.stage("A") / RESULT

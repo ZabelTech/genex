@@ -62,7 +62,43 @@ def standalone(path: Path) -> sqlite3.Connection:
     return sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
 
 
-def inspect_genome(path: Path, *, direct: bool = False) -> dict[str, Any]:
+def derived(db: sqlite3.Connection, catalog: tuple[str, set[str]] | None) -> dict[str, Any]:
+    """Keep provenance, cache validity and publication state separate."""
+    from mcp_server import prs_store, variant_identity, variant_stats
+    from mcp_server.sqlite_checks import has_table
+
+    meta = dict(db.execute("SELECT key,value FROM meta"))
+    bundle = variant_identity.catalog_bundle(db)
+    stats = meta.get("genome_summary_stats")
+    try:
+        version = json.loads(stats).get("stats_version")
+    except (AttributeError, TypeError, ValueError, RecursionError):
+        version = None
+    report = {
+        "subject": meta.get("subject_name"),
+        "rsid_bundle": bundle,
+        "matched_rows": db.execute("SELECT count(*) FROM variants WHERE " +
+                                   variant_identity.MATCHED).fetchone()[0] if bundle else 0,
+        "summary_version": version,
+        "summary_current": variant_stats.stored_stats(db, stats) is not None,
+        "score_signatures": [],
+        "score_revision": None,
+    }
+    if has_table(db, "prs_precomputed"):
+        columns = {r[1] for r in db.execute("PRAGMA table_info(prs_precomputed)")}
+        report["score_rows"] = db.execute("SELECT count(*) FROM prs_precomputed").fetchone()[0]
+        if "catalog_sig" in columns:
+            report["score_signatures"] = [r[0] for r in db.execute(
+                "SELECT DISTINCT catalog_sig FROM prs_precomputed ORDER BY catalog_sig")]
+        if catalog:
+            snapshot = prs_store.read_snapshot(db, *catalog)
+            if snapshot:
+                report["score_revision"] = snapshot.revision
+    return report
+
+
+def inspect_genome(path: Path, catalog: tuple[str, set[str]] | None = None,
+                   *, direct: bool = False) -> dict[str, Any]:
     from mcp_server import publication
     from mcp_server.coverage import coverage_metadata
     from mcp_server.errors import GenoscopeError
@@ -87,7 +123,7 @@ def inspect_genome(path: Path, *, direct: bool = False) -> dict[str, Any]:
                         proof_present=bool(db.execute("SELECT 1 FROM meta WHERE key='literature_v1'").fetchone()),
                         snapshot_bytes=db.execute("PRAGMA page_size").fetchone()[0] *
                                        db.execute("PRAGMA page_count").fetchone()[0])
-            publication.require_storage_build(db)
+            publication.require_storage_build(db, direct=direct)
             if not direct and stamp == "pending":
                 info["state"] = "pending"
                 return info
@@ -95,6 +131,7 @@ def inspect_genome(path: Path, *, direct: bool = False) -> dict[str, Any]:
                 info["coverage"], info["revision"] = coverage_metadata(db)
             publication.require_genome_schema(db)
             info["variants"] = db.execute("SELECT count(*) FROM variants").fetchone()[0]
+            info.update(derived(db, catalog))
             if direct:
                 info["state"] = "direct"
             elif not publication._complete(stamp):
@@ -110,18 +147,27 @@ def inspect_genome(path: Path, *, direct: bool = False) -> dict[str, Any]:
 
 def inventory(root: Path, direct: Path | None = None) -> dict[str, Any]:
     """Read only a stopped, standalone tree. Never open a registry-selected database."""
-    from mcp_server import publication
+    from mcp_server import prs_store, publication, scoring, variant_stats
 
     if not root.is_dir():
         raise ValueError("Expected a volume root")
     files = manifest(root)
     uploads = root / "uploads"
     pointer = publication._read_registry(uploads)
+    catalog = None
+    prs = root / "data/prs.db"
+    if prs.is_file():
+        with closing(standalone(prs)) as db:
+            catalog = (prs_store.precompute_sig(str(prs)), prs_store.catalog_score_ids(db))
     report: dict[str, Any] = {
         "manifest": files, "sha256": fingerprint(files),
         "bytes": sum((root / k).stat().st_size for k, v in files.items() if v != "directory"),
         "registry": pointer.state, "registry_job": pointer.job_id,
-        "jobs": {p.name: inspect_genome(p / RESULT) for p in sorted(uploads.iterdir())
+        "generation": pointer.generation,
+        "reference": {k: v for k, v in files.items() if k.startswith("ref/")},
+        "target_versions": {"summary": variant_stats.STATS_VERSION, "scoring": scoring.SCORING_VERSION,
+                            "coverage": prs_store.COVERAGE_VERSION},
+        "jobs": {p.name: inspect_genome(p / RESULT, catalog) for p in sorted(uploads.iterdir())
                  if p.is_dir()} if uploads.exists() else {},
         "catalogs": {},
     }
@@ -134,7 +180,7 @@ def inventory(root: Path, direct: Path | None = None) -> dict[str, Any]:
     if direct is not None:
         if direct.is_absolute() or ".." in direct.parts or not (root / direct).is_file():
             raise ValueError("Supply the direct database relative to the inventory root")
-        report["direct"] = inspect_genome(root / direct, direct=True)
+        report["direct"] = inspect_genome(root / direct, catalog, direct=True)
     for name in files:
         path = root / name
         if path.parent == root / "data" and path.suffix in (".db", ".sqlite"):
@@ -161,6 +207,7 @@ def check_capacity(report: dict[str, Any], free: int, scratch: int, transfers: i
 def sources(job: Path, info: dict[str, Any], *, provided: bool) -> tuple[Path, Path | None]:
     if (len(info["vcf"]) != 1 or len(info["bed"]) != int(provided)
             or (info.get("coverage") == "provided" and not provided)
+            or (info.get("coverage") == "estimated" and provided)
             or any(not (job / name).stat().st_size for name in info["vcf"] + info["bed"])):
         raise ValueError("Missing or ambiguous source VCF or coverage")
     return job / info["vcf"][0], job / info["bed"][0] if provided else None
@@ -177,140 +224,441 @@ def twice(case: str, direct: Path | None = None) -> dict[str, Any]:
 
 
 @contextmanager
-def service() -> Iterator[Any]:
+def service(*, pause: bool = False) -> Iterator[tuple[Any, subprocess.Popen]]:
     from tests import image_service as probe
     from tests.service_client import auth_environment, client, signing_key
 
     env = auth_environment(probe.BASE, signing_key())
+    app = ["tests.image_service:paused_app", "--factory"] if pause else ["webapp:app"]
     with patch.dict(os.environ, env), subprocess.Popen(
-        ["uvicorn", "webapp:app", "--port", "8080", "--log-level", "warning"],
+        ["uvicorn", *app, "--port", "8080", "--log-level", "warning"],
     ) as server:
         try:
             with client(probe.BASE) as http:
                 probe.health(http, os.environ["GIT_COMMIT_SHA"])
-                yield http
+                yield http, server
         finally:
-            server.terminate()
-            server.wait(timeout=30)
+            if server.poll() is None:
+                server.terminate()
+                server.wait(timeout=30)
 
 
-def verify_result() -> None:
-    from mcp_server import config
-    from mcp_server.coverage import coverage_metadata
-
-    with closing(config.connect_ro("genome")) as db:
-        assert dict(db.execute("SELECT key,value FROM meta"))["subject_name"] == "A"
-        assert db.execute("SELECT count(*) FROM variants").fetchone()[0] == 2
-        assert tuple(db.execute("SELECT alt,gt FROM variants WHERE rsid='rs53576'").fetchone()) == ("G", "0/1")
-        assert coverage_metadata(db)[0] == "provided"
-        assert db.execute("SELECT raw_score FROM prs_precomputed").fetchone()[0] == 0.25
-    print("Verified", os.environ["GIT_COMMIT_SHA"], "A, 2 variants, G 0/1, provided coverage, score 0.25")
-
-
-def seed_old() -> None:
+def catalog() -> None:
+    """Independent synthetic distributions for the scoring version of this image."""
     from build_prs_models import SCHEMA
-    from tests import image_service as probe
+    from mcp_server.scoring import SCORING_VERSION
 
+    # A and B both carry the observed allele at 3:5. Only A supplies measured
+    # coverage at 3:4. With 25 panel entries the midranks are 20 and 2.
     with closing(sqlite3.connect(PRS)) as db, db:
         db.executescript(SCHEMA)
-        db.execute("INSERT INTO prs_scores(score_id,variants_number) VALUES ('test',1)")
-        db.execute("INSERT INTO prs_models VALUES ('test','3',5,'G','A',0.25,0.2,'A')")
-        db.execute("INSERT INTO prs_meta VALUES ('distributions_version','3')")
-    with service() as http:
-        job = probe.upload(http, "A")
-        probe.wait_until("legacy job", lambda: probe.get(http, "/status/" + job)["state"] == "done")
-        assert probe.get(http, "/current") == {"job_id": job}
-        probe.check_variant(http, "A")
-    verify_result()
-    print("Rollback fixture", job, fingerprint(manifest(ROOT)))
+        for sid, pos, effect, ref, weight in (("PGS1", 5, "G", "A", 0.25), ("PGS2", 4, "A", "G", 1)):
+            db.execute("INSERT INTO prs_scores VALUES (?, ?, ?, 'beta', 1, 'GRCh37', NULL)",
+                       (sid, sid, sid))
+            db.execute("INSERT INTO prs_models VALUES (?, '3', ?, ?, ?, ?, 0.8, ?)",
+                       (sid, pos, effect, ref, weight, ref))
+            panel = [0] + [weight] * 8 + [2 * weight] * 16
+            db.execute("INSERT INTO prs_distributions VALUES (?, 'EUR', ?, 'synthetic', 25)",
+                       (sid, json.dumps(panel)))
+        db.execute("INSERT INTO prs_meta VALUES ('distributions_version', ?)", (str(SCORING_VERSION),))
 
 
-def activate(job: str, *args: str) -> None:
-    subprocess.run([sys.executable, "-m", "mcp_server.publication", "activate", job, *args],
-                   check=True, timeout=30)
+def originals(name: str) -> dict[str, tuple[str, str]]:
+    from tests import image_service as probe
+
+    if name == "A":
+        return {"file": ("input.vcf", probe.A), "coverage": ("callable.bed", "chr3\t0\t12\t30\n")}
+    assert name == "B"
+    # An unlisted alternate allele carrying a misleading input identifier.
+    sparse = probe.A.replace("chr1\t10\t.\tG\tA", "chr1\t10\trs999999\tG\tT")
+    assert sparse != probe.A
+    return {"file": ("input.vcf", sparse)}
 
 
-def forward() -> None:
-    from mcp_server import artifacts, prs_store, publication
-    from mcp_server.errors import GenoscopeError
+def submit(http: Any, name: str, files: dict[str, tuple[str, str]], *, wait: bool = True) -> str:
     from tests import image_service as probe
     from tests.service_client import expect
 
-    old, = UPLOADS.iterdir()
-    legacy = twice("marked")
-    assert legacy["sha256"] == os.environ["SOURCE_SHA256"]
-    assert legacy["registry"] == "migration_required"
-    assert legacy["jobs"][old.name]["state"] == "marked"
-    assert legacy["catalogs"]["data/prs.db"]["distributions_version"] == "3"
+    response = http.post("/upload", data={"name": name}, files=files)
+    job = expect(response, 202).json()["job_id"]
+    if wait:
+        def finished() -> bool:
+            status = probe.get(http, "/status/" + job)
+            if status["state"] in ("queued", "running"):
+                return False
+            assert status["state"] == "done", status
+            return True
+
+        probe.wait_until("upload " + job, finished)
+    return job
+
+
+def compare(http: Any, job: str, name: str, *, prior: bool = False, restored: bool = False) -> None:
+    from mcp_server import prs_store
+    from mcp_server.schemas import DiscoverOut, ErrorOut, PrsOut, VariantsOut
+    from tests import image_service as probe
+    from tests.service_client import Session, expect
+
+    current = probe.get(http, "/current")
+    assert current.get("active_job_id", current["job_id"]) == job, current
+    status = probe.get(http, "/status/" + job)
+    values = probe.meta(job)
+    copied_proof = restored and "literature_v1" in values
+    expected = {"sqlite", "vcf"} if copied_proof else {"sqlite", "vcf", "pmids"}
+    assert status["state"] == "done" and set(status["downloads"]) == expected, status
+    assert prs_store.precompute_fresh(str(UPLOADS / job / RESULT), str(PRS))
+    session = Session(http)
+    summary = probe.summary(session)
+    assert (summary.subject.name, summary.variants.total, summary.variants.heterozygous) == (name, 2, 1)
+    assert summary.variants.no_rsid == int(not prior and name == "B")
+    if name == "A":
+        assert summary.coverage.callable_bases == 12
+    probe.check_variant(http, "A")  # shared observed call
+    row, = session.call("query_variant", VariantsOut, chrom="1", pos=10).variants
+    assert (row.ref, row.alt, row.gt) == ("G", "A" if name == "A" else "T", "1/1")
+    if name == "A":
+        assert row.rsid == "rs1801133"
+    elif prior:
+        assert row.rsid == "rs999999"
+    else:
+        assert (row.rsid, row.submitted_id, row.rsid_status) == (None, "rs999999", "unmatched")
+        assert session.call("query_variant", ErrorOut, rsid="rs999999").error_type == "not_found"
+    if not prior:
+        lifted = session.call("query_variant", VariantsOut, chrom="1", pos=201, build="GRCh38")
+        assert lifted.variants == [row] and lifted.query_build == "GRCh38"
+
+    scores = session.call("polygenic_scores", PrsOut, population="EUR")
+    observed, absent = sorted(scores.factors, key=lambda x: x.score_id)
+    assert (observed.score_id, observed.raw_score, observed.percentile) == ("PGS1", 0.25, 20)
+    eligible = prior or name == "A"
+    assert (absent.score_id, absent.raw_score, absent.variants_used, absent.percentile) == (
+        "PGS2", 0, int(eligible), 2 if eligible else None)
+    if not prior:
+        assert observed.evidence.observed == 1
+        assert absent.evidence.supplied_reference == int(eligible)
+        assert absent.evidence.assumed == int(not eligible)
+        assert absent.rank_withheld_reason == (None if eligible else "no_support")
+        assert summary.annotation.polygenic_scores_withheld == int(not eligible)
+    assert summary.annotation.polygenic_scores_evaluated == 1 + int(eligible)
+    deck = session.call("discover", DiscoverOut, lens="polygenic_extremes",
+                        population="EUR", min_evidence="B")
+    grades = [(x.id, x.evidence.grade) for x in deck.insights]
+    assert grades == ([("PGS2", "B")] if eligible else []), grades
+    digest = probe.check_download(http, job, values, resume="publication_id" in values)
+    pmids = expect(http.get(f"/download/{job}/pmids"), 404 if copied_proof else 200)
+    ids = {line.split("\t")[0] for line in pmids.text.splitlines()[1:]} if not copied_proof else set()
+    if not copied_proof:
+        assert ids == {"rs53576"} | ({row.rsid} if row.rsid else set()), ids
+    vcf = expect(http.get(f"/download/{job}/vcf"), 200)
+    assert vcf.content == (UPLOADS / job / "input.rsid.vcf.gz").read_bytes()
+    print("Compared", name, job, "1:10", row.rsid, "3:5 observed", observed.percentile,
+          "3:4", absent.percentile, getattr(absent, "rank_withheld_reason", None),
+          "grades", grades, "sqlite SHA256", digest, "PMID inputs", sorted(ids) or "copy proof invalid")
+
+
+def seed_old() -> None:
+    catalog()
+    with service() as (http, _):
+        for name in ("B", "A"):
+            job = submit(http, name, originals(name))
+            compare(http, job, name, prior=True)
+    print("Rollback fixture", job, fingerprint(manifest(ROOT)))
+
+
+def verify_result() -> None:
+    """Only the old image reads its original, untouched volume."""
+    from mcp_server import config, prs_store
+
+    from tests import image_service as probe
+
+    path = Path(config.genome_db_path())
+    values = probe.meta(path.parent.name)
+    if "publication_id" in values:
+        from mcp_server import artifacts
+        assert artifacts.available(artifacts.read(path.parent), "pmids")
+        print("Original PMID proof remains valid")
+    else:
+        assert "literature_v1" not in values and (path.parent / "pmids.tsv").is_file()
+        print("Pre-registry original has PMID bytes but no completion proof")
+    assert prs_store.precompute_fresh(str(path), str(PRS))
+    with closing(config.connect_ro("genome")) as db:
+        assert dict(db.execute("SELECT key,value FROM meta"))["subject_name"] == "A"
+        assert tuple(db.execute("SELECT alt,gt FROM variants WHERE rsid='rs53576'").fetchone()) == ("G", "0/1")
+        scores = db.execute("SELECT score_id,raw_score FROM prs_precomputed").fetchall()
+        assert dict(scores) == {"PGS1": 0.25, "PGS2": 0.0}, "seed a fresh two-subject rehearsal fixture"
+    print("Verified", os.environ["GIT_COMMIT_SHA"], path, "A, G 0/1, original scores")
+
+
+def activate(job: str, *, rollback: bool = False) -> None:
+    subprocess.run([sys.executable, "-m", "mcp_server.publication",
+                    "rollback" if rollback else "activate", job], check=True, timeout=30)
+
+
+def restore() -> None:
+    """Start the old image on its own clean clone, including its registry if present."""
+    from mcp_server import prs_store
+    from tests import image_service as probe
+
+    assert fingerprint(manifest(ROOT)) == os.environ["SOURCE_SHA256"]
+    active, = [j.name for j in UPLOADS.iterdir() if j.is_dir() and probe.meta(j.name)["subject_name"] == "A"]
+    if (UPLOADS / ".active.json").exists():
+        assert json.loads((UPLOADS / ".active.json").read_text())["job_id"] == active
+        activate(active)  # cp changed the result inode
+    with service() as (http, _):
+        probe.wait_until("old catalog copy refresh", lambda: prs_store.precompute_fresh(
+            str(UPLOADS / active / RESULT), str(PRS)))
+        compare(http, active, "A", prior=True, restored=True)
+    disk("restored")
+
+
+def disk(stage: str) -> None:
+    print(stage, "allocated bytes", subprocess.check_output(["du", "-sB1", ROOT], text=True).strip())
+
+
+def preflight() -> None:
+    report = twice("read-only source")
+    assert report["sha256"] == os.environ["SOURCE_SHA256"]
+    if report["registry_job"]:
+        assert report["registry"] == "active"
+        assert report["jobs"][report["registry_job"]]["subject"] == "A"
+    else:
+        assert report["registry"] == "migration_required"
+    free = shutil.disk_usage(ROOT).free
+    print("Additional bytes required", check_capacity(report, free, 64 << 20, 2), "available", free)
+    disk("source")
+
+
+def check_unverified(old: Path) -> None:
+    """No original inputs on this direct copy. Keep it private and unchanged."""
+    from mcp_server import artifacts, prs_store, publication, variant_stats
+
+    directory = ROOT / "private"
+    directory.mkdir()
+    path = directory / RESULT
+    shutil.copyfile(old / RESULT, path)
+    before = manifest(directory)
+    info = twice("missing source", path.relative_to(ROOT))["direct"]
+    assert info["state"] == "direct" and not info["rsid_bundle"]
+    try:
+        sources(directory, info, provided=True)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Reprocessing requires originals")
+    with closing(publication.direct(str(path)).connect()) as db:
+        publication.require_storage_build(db, direct=True)
+        assert not db.execute("SELECT 1 FROM variants WHERE rsid IS NOT NULL").fetchone()
+        row = db.execute("SELECT submitted_id,rsid_status,alt,gt FROM variants WHERE pos=5").fetchone()
+        assert tuple(row) == ("rs53576", "unverified", "G", "0/1")
+        assert sum(r["norsid"] for r in variant_stats.variant_stats(db)["chroms"]) == 2
+    assert not prs_store.precompute_fresh(str(path), str(PRS))
+    assert not artifacts.available(artifacts.read(old), "pmids")
+    assert manifest(directory) == before
+
+
+def isolate() -> dict[str, dict[str, tuple[str, str]]]:
+    from mcp_server import publication
+
+    report = twice("prior")
+    assert report["sha256"] == os.environ["SOURCE_SHA256"]
+    assert report["target_versions"] == {"scoring": 4, "coverage": 2, "summary": 4}
+    assert report["reference"]["ref/GRCh37_chr.fa.gz"]
+    assert report["reference"]["ref/dbsnp_GRCh37_chr.vcf.gz"]
+    version = report["catalogs"]["data/prs.db"]["distributions_version"]
+    assert version in ("3", "4")
+    jobs = {info["subject"]: job for job, info in report["jobs"].items()}
+    assert len(report["jobs"]) == 2 and jobs.keys() == {"A", "B"}
+    modern = report["registry_job"] is not None
+    if modern:
+        assert report["registry_job"] == jobs["A"]
+        assert report["registry"] == "unavailable"  # copied inode
+    else:
+        assert report["registry"] == "migration_required"
+    inputs = {}
+    for name, job in jobs.items():
+        info = report["jobs"][job]
+        assert info["state"] == ("bound" if modern else "marked")
+        assert info["build"] == "GRCh37" and info["variants"] == 2
+        assert info["rsid_bundle"] is None and info["matched_rows"] == 0
+        assert info["summary_version"] == 3 and not info["summary_current"]
+        sig, = info["score_signatures"]
+        assert sig.endswith(f":v{version}:coverage1") and not info["score_revision"]
+        vcf, bed = sources(UPLOADS / job, info, provided=name == "A")
+        files = {"file": (vcf.name, vcf.read_text())}
+        if bed:
+            files["coverage"] = (bed.name, bed.read_text())
+        assert files == originals(name)
+        inputs[name] = files
+    check_unverified(UPLOADS / jobs["A"])
+    # Old jobs can be downloaded by ID independently of MCP selection.
+    # Preserve the entire old tree outside of serving paths before startup.
+    UPLOADS.rename(ROOT / "held")
+    UPLOADS.mkdir()
+    assert publication.resolve(UPLOADS).state == "empty"
+    return inputs
+
+
+def reject_build(active: str) -> None:
+    from mcp_server import publication
+    from mcp_server.errors import GenoscopeError
+
+    wrong = UPLOADS / "wrong"
+    wrong.mkdir()
+    target = wrong / RESULT
+    shutil.copyfile(UPLOADS / active / RESULT, target)
+    with closing(sqlite3.connect(target)) as db, db:
+        publication.require_storage_build(db)
+        db.execute("DELETE FROM meta WHERE key IN ('publication_job','publication_id')")
+        db.execute("UPDATE meta SET value='GRCh38' WHERE key='build'")
+    before = manifest(UPLOADS)
+    try:
+        publication.activate(UPLOADS, wrong.name, adopt_legacy=True)
+    except GenoscopeError as exc:
+        assert "meta.build" in str(exc)
+    else:
+        raise AssertionError("Incompatible assembly adopted")
+    assert manifest(UPLOADS) == before and publication.resolve(UPLOADS).job_id == active
+    print("Wrong build rejected, generation and candidate unchanged")
+
+
+def interrupt(http: Any, server: subprocess.Popen, files: dict[str, tuple[str, str]], point: str) -> str:
+    from tests import image_service as probe
+
+    lock = probe.DATA / (point + ".pause")
+    ready = probe.DATA / (point + ".ready")
+    lock.touch()
+    job = submit(http, "B", files, wait=False)
+    probe.wait_until(point, lambda: ready.exists() and ready.read_text() == job)
+    status = probe.get(http, "/status/" + job)
+    assert status["state"] == "running" and not status["downloads"]
+    server.kill()
+    assert server.wait(timeout=10) == -9
+    lock.unlink()
+    print("SIGKILL", point, job)
+    return job
+
+
+def refresh(http: Any, job: str) -> None:
+    """Block the real refresh to observe the stale interval deterministically."""
+    from mcp_server import prs_lock, prs_store, publication
+    from mcp_server.schemas import ErrorOut, PrsOut
+    from tests import image_service as probe
+    from tests.service_client import Session
+
+    path = UPLOADS / job / RESULT
+    revision = prs_store.current_revision()
+    assert revision
+    session = Session(http)
+    page = session.call("polygenic_scores", PrsOut, limit=1)
+    token, = re.findall(r"continuation='([a-f0-9]+)'", page.more_results)
+    with prs_lock.prs_writer_lock(path) as locked:
+        assert locked
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            publication.require_storage_build(db)
+            db.execute("UPDATE prs_precomputed SET refresh_revision='interrupted' WHERE score_id='PGS2'")
+        assert not prs_store.precompute_fresh(str(path), str(PRS))
+        unavailable = Session(http).call("polygenic_scores", ErrorOut, score_id="PGS1")
+        assert unavailable.entity == "prs_precomputed"
+    probe.wait_until("refresh", lambda: prs_store.precompute_fresh(str(path), str(PRS)))
+    assert prs_store.current_revision() not in (None, revision)
+    stale = session.call("polygenic_scores", ErrorOut, continuation=token, offset=1, limit=1)
+    assert stale.error_type == "invalid_continuation" and "first page" in stale.suggestion
+    print("Stale row blocked all ranks until completed refresh", revision, "->", prs_store.current_revision())
+
+
+def check_old_panel(files: dict[str, tuple[str, str]]) -> None:
+    """A raw precompute cannot make a version 3 reference panel current."""
+    from mcp_server.schemas import PrsOut
+    from tests.service_client import Session
+
+    with service() as (http, _):
+        trial = submit(http, "A", files)
+        out = Session(http).call("polygenic_scores", PrsOut, population="EUR")
+        assert out.total_matches == 2 and all(
+            item.percentile is None and item.rank_withheld_reason == "reference_distribution_outdated"
+            for item in out.factors)
+    print("Old panel withheld both percentiles on trial", trial)
+    UPLOADS.rename(ROOT / "old-panel-trial")
+    UPLOADS.mkdir()
+
+
+def forward() -> None:
+    from mcp_server import prs_store, publication
+    from mcp_server.schemas import ErrorOut
+    from tests import image_service as probe
+    from tests.service_client import Session, expect
+
+    inputs = isolate()
+    held = manifest(ROOT / "held")
+    disk("before rebuild")
     with closing(standalone(PRS)) as db:
-        assert not prs_store.distributions_current(db)
-    direct = ROOT / "direct"
-    shutil.copytree(old, direct)
-    target = direct / RESULT
-    os.environ["GENOME_DB"] = str(target)
-    assert twice("direct", target.relative_to(ROOT))["direct"]["state"] == "direct"
-    verify_result()
-    del os.environ["GENOME_DB"]
+        current = prs_store.distributions_current(db)
+    if not current:
+        check_old_panel(inputs["A"])
+    PRS.rename(ROOT / "old-prs.db")
+    catalog()
+    chain = ROOT / "synthetic.chain"
+    chain.write_text("chain 1 chr1 1000 + 200 300 chr1 1000 + 9 109 1\n100\n")
+    os.environ["LIFTOVER_CHAIN"] = str(chain)
+    with service(pause=True) as (http, server):
+        for old in (ROOT / "held").iterdir():
+            if old.is_dir():
+                expect(http.get(f"/download/{old.name}/sqlite"), 404)
+                expect(http.get(f"/download/{old.name}/pmids"), 404)
+        active = submit(http, "A", inputs["A"])
+        compare(http, active, "A")
+        previous = publication.resolve(UPLOADS)
+        pending = interrupt(http, server, inputs["B"], "publish")
+    assert publication.resolve(UPLOADS) == previous
+    assert probe.meta(pending)["published_ns"] == "pending"
+    with service(pause=True) as (http, server):
+        status = probe.get(http, "/status/" + pending)
+        assert status["state"] == "error" and status["downloads"] == []
+        expect(http.get(f"/download/{pending}/sqlite"), 404)
+        assert probe.get(http, "/current")["job_id"] == pending
+        compare(http, active, "A")
+        retained = interrupt(http, server, inputs["B"], "committed")
+    committed = publication.resolve(UPLOADS)
+    assert committed.job_id == retained and committed.generation != previous.generation
+    with service() as (http, _):
+        assert probe.get(http, "/current")["active_job_id"] == retained
+        compare(http, retained, "B")
+        refresh(http, retained)
+        compare(http, retained, "B")
+    report = twice("rebuilt")
+    for job, count in ((active, 2), (retained, 1)):
+        info = report["jobs"][job]
+        assert info["rsid_bundle"] and info["matched_rows"] == count
+        assert info["summary_current"] and info["score_revision"]
+        assert info["proof_present"] and info["state"] == "bound"
+    with closing(publication.direct(str(UPLOADS / active / RESULT)).connect()) as db:
+        row = db.execute("SELECT rsid,rsid_status FROM variants WHERE pos=5").fetchone()
+        assert tuple(row) == ("rs53576", "matched")
+    assert report["jobs"][pending]["state"] == "pending"
+    assert report["registry_job"] == retained and report["registry"] == "active"
 
-    # Synthesize older and interrupted layouts on the disposable copy only.
-    unmarked = ROOT / "archive"
-    shutil.copytree(old, unmarked)
-    with closing(sqlite3.connect(unmarked / RESULT)) as db, db:
-        db.execute("DELETE FROM meta WHERE key='published_ns'")
-    old.rename(ROOT / "saved")
-    assert twice("empty")["registry"] == "empty"
-    raw = UPLOADS / "unmarked"
-    unmarked.rename(raw)
-    assert twice("unmarked")["jobs"][raw.name]["state"] == "unmarked"
-    (ROOT / "saved").rename(old)
-    pending = UPLOADS / "interrupted"
-    shutil.copytree(old, pending)
-    with closing(sqlite3.connect(pending / RESULT)) as db, db:
-        db.execute("UPDATE meta SET value='pending' WHERE key='published_ns'")
-    mixed = twice("mixed")
-    assert mixed["jobs"][pending.name]["state"] == "pending"
-    assert publication.resolve(UPLOADS).state == "migration_required"
-    for job, adopt in ((old, False), (raw, True), (pending, True)):
-        try:
-            publication.activate(UPLOADS, job.name, adopt_legacy=adopt)
-        except GenoscopeError:
-            assert publication.resolve(UPLOADS).state == "migration_required"
-        else:
-            raise AssertionError("Unexpected activation")
-
-    activate(old.name, "--adopt-legacy")
-    assert publication.resolve(UPLOADS).job_id == old.name
-    assert (old / "pmids.tsv").exists() and not artifacts.read(old)
-    assert not prs_store.precompute_fresh(str(old / RESULT), str(PRS))
-    subprocess.run([sys.executable, "build_prs_precomputed.py", "--genome", str(old / RESULT),
-                    "--prs", str(PRS), "--if-stale"], check=True, timeout=60)
-    assert prs_store.precompute_fresh(str(old / RESULT), str(PRS))
-    verify_result()
-    vcf, bed = sources(raw, mixed["jobs"][raw.name], provided=True)
-    assert bed and vcf.read_text() == probe.A and bed.read_text() == "chr3\t0\t12\t30\n"
-    original = manifest(raw)
-    with service() as http:
-        expect(http.get(f"/download/{old.name}/pmids"), 404)
-        expect(http.get(f"/download/{pending.name}/sqlite"), 404)
-        probe.check_download(http, old.name, probe.meta(old.name))
-        response = http.post("/upload", data={"name": "A"}, files={
-            "file": (vcf.name, vcf.read_bytes()), "coverage": (bed.name, bed.read_bytes())})
-        new = expect(response, 202).json()["job_id"]
-        probe.wait_until("reprocessing", lambda: probe.get(http, "/status/" + new)["state"] == "done")
-        assert probe.get(http, "/current")["active_job_id"] == new
-        probe.check_variant(http, "A")
-        probe.check_download(http, new, probe.meta(new))
-        expect(http.get(f"/download/{new}/pmids"), 200)
-    assert original == manifest(raw)
-    assert prs_store.precompute_fresh(str(UPLOADS / new / RESULT), str(PRS))
-    verify_result()
-    assert twice("migrated")["registry_job"] == new
+    # The worker selects each upload only within isolated staging. Switch
+    # to the intended subject explicitly once both comparisons pass.
+    with service() as (http, _):
+        session = Session(http)
+        assert probe.summary(session).subject.name == "B"
+        activate(active)
+        stale = session.call("genome_summary", ErrorOut)
+        assert stale.error_type == "reconnect_required" and "first page" in stale.suggestion
+        compare(http, active, "A")
+        activate(retained, rollback=True)
+        compare(http, retained, "B")
+        activate(active)
+        compare(http, active, "A")
+    reject_build(active)
     registry = UPLOADS / publication.REGISTRY
+    saved = registry.read_bytes()
     with patch("os.replace", side_effect=OSError("switch failed")):
         try:
-            publication.activate(UPLOADS, old.name)
+            publication.activate(UPLOADS, retained)
         except OSError:
-            assert publication.resolve(UPLOADS).job_id == new
+            assert registry.read_bytes() == saved and publication.resolve(UPLOADS).job_id == active
         else:
             raise AssertionError("Expected failed registry replacement")
     for damaged in (False, True):
@@ -318,23 +666,25 @@ def forward() -> None:
             registry.write_text("{}")
         else:
             registry.unlink()
-        assert twice("damaged" if damaged else "lost")["registry"] == "unavailable"
         assert publication.resolve(UPLOADS).state == "unavailable"
-        activate(new)
-        assert publication.resolve(UPLOADS).job_id == new
-        verify_result()
-    print("Migrated bytes on disk", subprocess.check_output(["du", "-sB1", ROOT], text=True).strip())
+        activate(active)
+        assert publication.resolve(UPLOADS).job_id == active
+    assert manifest(ROOT / "held") == held
+    assert all(prs_store.precompute_fresh(str(UPLOADS / job / RESULT), str(PRS)) for job in (active, retained))
+    print("Selected A", active, "retained B", retained, "interrupted", pending, "error")
+    disk("candidate")
 
 
 def rehearse(old: str, candidate: str, volume: str | None, expected: str | None,
              old_commit: str, candidate_commit: str) -> None:
+    from tests.check_image import verify_image
+
+    if candidate_commit != subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip():
+        raise ValueError("Check out the candidate commit before archiving the probes")
     for image, commit in ((old, old_commit), (candidate, candidate_commit)):
-        if not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
-            raise ValueError("Use full local Docker image IDs")
-        env = subprocess.check_output(["docker", "image", "inspect", "--format", "{{json .Config.Env}}", image])
-        versions = [v for v in json.loads(env) if v.startswith("GIT_COMMIT_SHA=")]
-        if not re.fullmatch(r"[a-f0-9]{40}", commit) or versions != ["GIT_COMMIT_SHA=" + commit]:
-            raise ValueError(f"Image {image} does not match expected commit {commit}")
+        if not re.fullmatch(r"[a-f0-9]{40}", commit):
+            raise ValueError("Use full commit IDs")
+        verify_image(image, commit)
         print(image, commit, flush=True)
     scripts = subprocess.check_output([
         "git", "archive", "HEAD", "tests/__init__.py", "tests/test_e2e_ingest.py", "tests/image_service.py",
@@ -345,10 +695,11 @@ def rehearse(old: str, candidate: str, volume: str | None, expected: str | None,
         return subprocess.check_output(["docker", "volume", "create"], text=True).strip()
 
     def run(image: str, mount: str, command: str, *extra: str, capture: bool = False) -> bytes:
-        result = subprocess.run(["docker", "run", "--rm", "-i", "--network=none", "-v", mount,
-                        "-e", "PYTHONPATH=/tmp", "-e", "GENOSCOPE_USAGE_LOG=off",
-                        "--entrypoint", "sh", *extra, image, "-ec", "tar -C /tmp -xf -; " + command],
-                       input=scripts, timeout=240, check=True, stdout=subprocess.PIPE if capture else None)
+        result = subprocess.run(
+            ["docker", "run", "--rm", "-i", "--pull=never", "--network=none", "-v", mount,
+             "-e", "PYTHONPATH=/tmp", "-e", "GENOSCOPE_USAGE_LOG=off",
+             "--entrypoint", "sh", *extra, image, "-ec", "tar -C /tmp -xf -; " + command],
+            input=scripts, timeout=240, check=True, stdout=subprocess.PIPE if capture else None)
         return result.stdout or b""
 
     invoke = "python -c 'from tests.rehearse_migration import "
@@ -374,13 +725,17 @@ def rehearse(old: str, candidate: str, volume: str | None, expected: str | None,
     digest = verify_source()
     if expected is not None and digest != expected:
         raise ValueError("Wrong rollback fixture")
-    for attempt in (1, 2):
+    run(candidate, source, invoke + "preflight; preflight()'", "--user", "appuser",
+        "-e", "SOURCE_SHA256=" + digest)
+    for step, image in (("forward", candidate), ("forward", candidate), ("restore", old)):
+        start = time.monotonic()
         copy = fresh()
-        print("Forward", attempt, candidate, copy, flush=True)
+        print(step, image, copy, flush=True)
         try:
-            run(candidate, copy + ":/data", "cp -a /source/. /data/; chown appuser /data; exec /app/entrypoint.sh " +
-                invoke + "forward; forward()'", "-v", volume + ":/source:ro",
+            run(image, copy + ":/data", "cp -a /source/. /data/; chown appuser /data; exec /app/entrypoint.sh " +
+                invoke + f"{step}; {step}()'", "-v", volume + ":/source:ro",
                 "-e", "SOURCE_SHA256=" + digest)
+            print(step, "seconds", time.monotonic() - start, flush=True)
         finally:
             subprocess.run(["docker", "volume", "rm", copy], check=True)
     start = time.monotonic()

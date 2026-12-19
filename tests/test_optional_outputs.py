@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import tempfile
@@ -246,6 +247,19 @@ class OptionalOutputs(unittest.TestCase):
         with closing(sqlite3.connect(job / "result.sqlite")) as db, db:
             db.execute("UPDATE meta SET value='invalid' WHERE key='literature_v1'")
         self.verify_downloads(job, ["sqlite"])
+
+    def test_reactivated_copy_cannot_reuse_literature_proof_from_original(self):
+        job = self.process()
+        original = ["sqlite", "pmids", "pubmed", "fulltext"]
+        self.verify_downloads(job, original)
+        copy = self.root / "restored"
+        uploads = shutil.copytree(webapp.UPLOADS, copy / "uploads")
+        with patch.object(config, "SCRIPT_DIR", copy), patch.object(webapp, "UPLOADS", uploads):
+            publication.activate(uploads, job.name)
+            self.verify_downloads(uploads / job.name, ["sqlite"])
+            self.assertTrue(asyncio.run(tools.search_literature(pmid="125")).error)
+            self.assertIsNone(asyncio.run(tools.genome_summary()).annotation.literature_articles)
+        self.verify_downloads(job, original)
 
     def test_worker_exit_after_a_verified_stage_does_not_activate_the_job(self):
         from concurrent.futures import Future
