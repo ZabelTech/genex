@@ -139,3 +139,22 @@ class BuilderTests(unittest.TestCase):
                 fetch.json.side_effect = values
                 with self.assertRaisesRegex(builder.BuildError, message):
                     builder.fetch_cpic(fetch)
+
+    def test_local_liftover_matches_the_coordinate_adapter(self):
+        # The dependency returns None for an unknown chromosome and an empty
+        # list for an alignment gap. The builder requires exactly one match.
+        from pyliftover import LiftOver
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "synthetic.chain"
+            path.write_text("chain 9 chr1 1000 + 100 110 chr2 1000 + 200 210 1\n10\n\n"
+                            "chain 3 chr1 1000 + 105 110 chr3 1000 + 300 305 2\n5\n")
+            convert = LiftOver(str(path)).convert_coordinate
+            self.assertIsNone(convert("unknown", 101))
+            self.assertEqual(convert("chr1", 110), [])
+            self.assertEqual(convert("chr1", 100), [("chr2", 200, "+", 9)])
+            self.assertEqual(convert("chr1", 100, "-"), [("chr2", 200, "-", 9)])
+            self.assertEqual(convert("chr1", 105), [("chr2", 205, "+", 9), ("chr3", 300, "+", 3)])
+            self.assertEqual(builder.lift_record(convert, "chr1", 101, 5), ("2", 201))
+            with self.assertRaisesRegex(builder.BuildError, "contiguously"):
+                builder.lift_record(convert, "chr1", 101, 6)
