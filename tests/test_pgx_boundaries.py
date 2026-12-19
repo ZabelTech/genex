@@ -1,6 +1,15 @@
 """Public PGx checks for synthetic genomes against the tracked panel."""
 
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock
+
+import build_pgx_data as builder
 from mcp_server import pgx
+from tests import test_pharmacogenomics as fixtures
 from tests.test_pharmacogenomics import HAPB3, INTRONIC, PgxCase, row
 
 
@@ -81,3 +90,52 @@ class MixedCallTests(PgxCase):
                 self.assertEqual([v.allele for v in g.variants_found], [allele])
                 self.assertEqual(g.activity_score, score)
                 self.assertEqual(any("extra copy" in s for s in g.caveats), excess)
+
+class BuilderTests(unittest.TestCase):
+    def test_positions_keep_flags_and_take_the_last_gene(self):
+        # A VCF flag must not be mistaken for the panel symbol, and other
+        # attributes can have values containing '='.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "positions.vcf"
+            path.write_text("##header\nchr2\t100\t.\ta\tc,t\t.\t.\tPX=X;flag;A=b=c;PX=DPYD\n")
+            header, rows = builder.read_positions(str(path))
+        self.assertEqual(header, ["##header"])
+        self.assertEqual(rows, [{"chrom": "chr2", "pos": 100, "id": None, "ref": "A",
+                                 "alts": ["C", "T"], "gene": "DPYD"}])
+
+    def test_cached_cpic_data_round_trips_into_a_readable_panel(self):
+        # Exercise the external JSON boundary without network access, including
+        # skipped definitions, null phenotypes and retained upstream fields.
+        cpic, rows = fixtures.BuildScriptTests()._mini_cpic()
+        cpic["release"] = {"tag_name": "v1", "release_info": 7}
+        cpic["gene"][0]["extra"] = "untouched"
+        values = [cpic[k] for k in ("gene", "definitions", "alleles", "gene_results",
+                                    "pairs", "recommendations", "release")]
+        opener = Mock(side_effect=[io.BytesIO(json.dumps(v).encode()) for v in values])
+        with tempfile.TemporaryDirectory() as tmp:
+            fetch = builder.Fetcher(tmp, min_interval=0, opener=opener)
+            self.assertEqual(builder.fetch_cpic(fetch), cpic)
+            cached = builder.fetch_cpic(fetch)
+            self.assertEqual(fetch.network_calls, 7)
+            gene, stats = builder.assemble_gene("CYP3A5", cached, rows,
+                                               lambda c, p, n: ("7", p + 1000),
+                                               lambda c, p, n: "C", "3.4.0", lambda s: None)
+            self.assertEqual(stats["skew"], 1)
+            path = Path(tmp) / "panel.json"
+            builder.write_bundle({"schema_version": 1, "genes": {"CYP3A5": gene},
+                                  "provenance": {}}, str(path))
+            parsed = pgx.load_bundle(str(path)).genes["CYP3A5"]
+        self.assertEqual(parsed.alleles, ["*1", "*3"])
+        self.assertIsNone(parsed.phenotypes["No function / Normal function"])
+        self.assertEqual(parsed.dense, {"*1": [frozenset("C")], "*3": [frozenset("T")]})
+
+    def test_bad_upstream_shapes_keep_the_source_name(self):
+        for index, message in [(1, "CPIC definitions response is not a list"),
+                               (6, "latest release has no tag_name")]:
+            with self.subTest(message=message):
+                values = [[] for _ in range(6)] + [{"tag_name": "v1"}]
+                values[index] = {}
+                fetch = Mock()
+                fetch.json.side_effect = values
+                with self.assertRaisesRegex(builder.BuildError, message):
+                    builder.fetch_cpic(fetch)
