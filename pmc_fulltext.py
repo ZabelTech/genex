@@ -131,6 +131,43 @@ def read_sqlite_pmids(path: str) -> list[tuple[str, str | None]]:
 
 
 # ─── PMID -> PMCID via the ID Converter ───────────────────────────────────
+def _pmcid_record(record: object, requested: set[str]) -> tuple[str, str | None] | None:
+    if not isinstance(record, dict):
+        return None
+    pmid = str(record.get("pmid") or record.get("requested-id"))
+    if pmid not in requested:
+        return None
+    identifier: object = record.get("pmcid")
+    if identifier not in (None, ""):
+        if isinstance(identifier, (int, str)) and re.fullmatch(r"(?:PMC)?[0-9]+", str(identifier)):
+            return pmid, str(identifier)
+        return None
+
+    error = record.get("errmsg")
+    status = record.get("status")
+    if error == "not found":
+        return pmid, None
+    if error in (None, "") and (status == "ok" or (status is None and "pmcid" in record)):
+        return pmid, None
+    return None
+
+
+def _decode_pmcids(data: object, batch: list[str]) -> dict[str, str | None]:
+    if not isinstance(data, dict) or data.get("status", "ok") != "ok":
+        return {}
+    records: object = data.get("records")
+    if not isinstance(records, list):
+        return {}
+    requested = set(batch)
+    found: dict[str, str | None] = {}
+    for record in records:
+        decoded = _pmcid_record(record, requested)
+        if decoded is not None:
+            pmid, pmcid = decoded
+            found[pmid] = pmcid
+    return found
+
+
 def resolve_pmcids(pmids: list[str], params: dict[str, str],
                    interval: float) -> dict[str, str | None]:
     """Return None for a confirmed miss. Omitted IDs failed resolution."""
@@ -141,22 +178,12 @@ def resolve_pmcids(pmids: list[str], params: dict[str, str],
              "versions": "no", "format": "json"}
         url = IDCONV + "?" + urllib.parse.urlencode(q)
         try:
-            data = ncbi.get_json(url, user_agent=USER_AGENT, min_interval=interval)
-        except Exception as e:  # noqa: BLE001 — degrade this batch, keep going
+            data: object = ncbi.get_json(url, user_agent=USER_AGENT, min_interval=interval)
+        except (OSError, http.client.HTTPException, ValueError) as e:
             print(f"WARNING: ID Converter batch failed ({len(batch)} PMIDs): {e}",
                   file=sys.stderr)
             continue
-        if data.get("status", "ok") != "ok":
-            continue
-        for rec in data.get("records", []):
-            pmid = str(rec.get("pmid") or rec.get("requested-id"))
-            if pmid not in batch:
-                continue
-            if rec.get("pmcid"):
-                found[pmid] = str(rec["pmcid"])
-            elif (rec.get("errmsg") == "not found"
-                  or (not rec.get("errmsg") and rec.get("status", "ok") == "ok")):
-                found[pmid] = None
+        found.update(_decode_pmcids(data, batch))
     return found
 
 

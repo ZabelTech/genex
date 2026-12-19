@@ -124,6 +124,46 @@ class OfflineLiteratureInputsTests(unittest.TestCase):
         self.assertEqual((out / "PMC111.xml").read_bytes(), exact_xml)
         self.assertEqual((out / "PMC112.xml").read_bytes(), exact_xml)
 
+    def test_fulltext_leaves_malformed_id_converter_records_retryable(self):
+        txt, report = self.root / "pmids.txt", self.root / "report.json"
+        out = self.root / "fulltext"
+        txt.write_text("11\n12\n13\n14\n15\n16\n17\n")
+        args = [str(txt), "--outdir", str(out), "--report", str(report), "--workers", "1"]
+        data = [
+            ["malformed response"],
+            {"status": "ok", "records": [
+                None, {"pmid": 14, "pmcid": "PMC114"},
+                {"pmid": "15", "errmsg": "not found"},
+                {"pmid": "16"},
+            ]},
+            {"status": "ok", "records": {"pmid": "17", "pmcid": "PMC117"}},
+        ]
+        xml = b"<article><body>sample</body></article>"
+        with patch.object(pmc_fulltext, "IDCONV_BATCH", 3), \
+                patch.object(pmc_fulltext.ncbi, "get_json", side_effect=data), \
+                patch.object(pmc_fulltext, "s3_fetch_fulltext",
+                             return_value=("downloaded", xml, None, None, None)) as fetch:
+            self.assertEqual(pmc_fulltext.main(args), 0)
+        fetch.assert_called_once_with("PMC114")
+        self.assertEqual(json.loads(report.read_text()),
+                         {"requested": 7, "completed": 1, "unavailable": 1, "failed": 5})
+        with closing(sqlite3.connect(out / "manifest.sqlite")) as conn:
+            self.assertEqual(dict(conn.execute("SELECT pmid, status FROM fulltext")), {
+                "11": "error", "12": "error", "13": "error", "14": "downloaded",
+                "15": "no_pmcid", "16": "error", "17": "error",
+            })
+
+        txt.write_text("16\n")
+        with patch.object(pmc_fulltext.ncbi, "get_json", return_value={
+            "records": [{"pmid": "16", "pmcid": "PMC116"}],
+        }), patch.object(pmc_fulltext, "s3_fetch_fulltext",
+                         return_value=("downloaded", xml, None, None, None)):
+            self.assertEqual(pmc_fulltext.main(args), 0)
+        with closing(sqlite3.connect(out / "manifest.sqlite")) as conn:
+            self.assertEqual(conn.execute(
+                "SELECT status, path FROM fulltext WHERE pmid='16'").fetchone(),
+                ("downloaded", "PMC116.xml"))
+
     def test_fulltext_empty_or_unparseable_input_returns_usage(self):
         txt = self.root / "pmids.txt"
         txt.write_text("\ninvalid\n")
