@@ -1,5 +1,6 @@
 """Upload preflight and annotation with real indexed synthetic references."""
 import asyncio
+import json
 import os
 import shutil
 import sqlite3
@@ -15,6 +16,7 @@ from fastapi.testclient import TestClient
 
 import webapp
 from mcp_server import config, tools
+from tests.test_active_publication import in_child
 from tests.test_e2e_ingest import DBSNP_VCF, GRCH37_CHR1_LENGTH, INPUT_VCF, _build_dbsnp, _build_reference
 
 
@@ -44,7 +46,7 @@ class ReferenceBundleTests(unittest.TestCase):
         self.enterContext(patch.object(webapp, "_jobs", {}))
         self.enterContext(patch.dict(os.environ, GENOME_DB="", GENOSCOPE_REQUIRE_AUTH="0",
                                      GENOSCOPE_KEEPAWAKE_URL="", FLY_APP_NAME=""))
-        self.enterContext(patch.object(webapp._Upload, "enrich", return_value=""))
+        self.enrich = self.enterContext(patch.object(webapp._Upload, "enrich", return_value=""))
         self.pool = self.enterContext(ThreadPoolExecutor(max_workers=1))
         self.enterContext(patch.object(webapp, "_executor", self.pool))
         self.client = TestClient(webapp.app)
@@ -95,6 +97,59 @@ class ReferenceBundleTests(unittest.TestCase):
         with patch.dict(os.environ, LIFTOVER_CHAIN=str(chain)):
             result = asyncio.run(tools.query_variant(chrom="1", pos=110, build="GRCh38"))
         self.assertEqual([(v.pos, v.rsid) for v in result.variants], [(10, "rs1801133")])
+
+    def test_pass_reference_mismatch_keeps_prior_publication(self):
+        active = self.upload(UPLOAD_VCF)
+        self.assertEqual(self.client.get("/current").json()["active_job_id"], active)
+        generation = config.resolve_selection().generation
+        self.enrich.reset_mock()
+
+        # An upstream PASS and a valid second row cannot rescue an incompatible REF.
+        faulty = self.upload(UPLOAD_VCF.replace("chr3\t5\t.\tA", "chr3\t5\t.\tC"))
+        status = self.client.get(f"/status/{faulty}").json()
+        self.assertEqual(status["state"], "error")
+        self.assertEqual(status["phase"], "normalize")
+        self.assertIn("reference allele mismatch", status["message"].lower())
+        self.assertEqual(status["phases"][0]["status"], "failed")
+        self.assertTrue(all(row["status"] == "pending" for row in status["phases"][1:]))
+        self.assertNotIn("chr3:5", status["log_tail"])
+        self.assertEqual(status["downloads"], [])
+        self.enrich.assert_not_called()
+        for key, (filename, _, _) in webapp._ARTIFACTS.items():
+            self.assertFalse((self.uploads / faulty / filename).exists())
+            self.assertEqual(self.client.get(f"/download/{faulty}/{key}").status_code, 404)
+        self.assertEqual(self.client.get("/current").json()["active_job_id"], active)
+        self.assertEqual(config.resolve_selection().generation, generation)
+
+        # A fresh UI and MCP process must agree without the in-memory job registry.
+        recovered = in_child("-c", """
+import asyncio, json, sys
+from pathlib import Path
+import webapp
+from mcp_server import config, tools
+config.SCRIPT_DIR = Path(sys.argv[1])
+webapp.UPLOADS = config.SCRIPT_DIR / "uploads"
+selected = config.resolve_selection()
+result = asyncio.run(tools.query_variant(chrom="3", pos=5))
+status = json.loads(webapp.status(sys.argv[2]).body)
+print(json.dumps([webapp.current()["active_job_id"], selected.job_id, selected.generation,
+                  [v.ref for v in result.variants], status["state"], status["downloads"]]))
+""", str(config.SCRIPT_DIR), faulty)
+        self.assertEqual(json.loads(recovered), [active, active, generation, ["A"], "error", []])
+
+    def test_valid_zero_new_ids_remains_a_warning(self):
+        # The synthetic FASTA pads chr1 with Ns after position 15. Use 101
+        # reference-matching sites outside the catalog to trigger the real exit 2.
+        header = UPLOAD_VCF.split("\nchr3\t")[0] + "\n"
+        rows = "".join(f"chr1\t{pos}\t.\tN\tA\t60\tPASS\t.\tGT:DP:GQ\t0/1:30:99\n"
+                       for pos in range(16, 117))
+        job = self.upload(header + rows)
+        status = self.client.get(f"/status/{job}").json()
+        self.assertEqual(status["state"], "done", status)
+        self.assertIn("zero new rsIDs (exit 2)", status["message"])
+        self.assertEqual(status["downloads"], ["sqlite", "vcf"])
+        self.assertEqual(self.client.get("/current").json()["active_job_id"], job)
+        self.enrich.assert_called_once_with(0)
 
     def test_missing_indexes_fail_health_and_upload_preflight(self):
         self.assertTrue(self.client.get("/health").json()["dbsnp_ready"])

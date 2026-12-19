@@ -67,6 +67,10 @@ FAULTS = [
      "        stamp, pid, bound_job = _identity(db)",
      "tests.test_active_publication.ActivePublicationTests.test_bad_build_rejected_before_publication_or_legacy_adoption",
      'self.assertEqual(path.read_bytes(), before)'),
+    ('annotate_vcf.sh', '-m -any -c e',
+     '-m -any -c w',
+     'tests.test_reference_bundle.ReferenceBundleTests.test_pass_reference_mismatch_keeps_prior_publication',
+     'self.assertEqual(status["state"], "error")'),
 ]
 
 PUBLICATION = [

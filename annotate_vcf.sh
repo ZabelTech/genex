@@ -137,9 +137,17 @@ check_ref_lengths dbSNP <<< "$DBSNP_CONTIGS"
 
 echo "=== Stage 1: PASS-filter + normalize ==="
 PREP="$TMPDIR/prepped.vcf.gz"
+# PASS says nothing about agreement with this FASTA. Fail the whole upload.
+# Strip the site and alleles from the diagnostic before it reaches run.log.
+# pipefail propagates other failures even if bcftools changes its wording.
 bcftools view --threads "$THREADS" -f PASS -O u "$INPUT" \
-    | bcftools norm --threads "$THREADS" -f "$REF" -m -any -c w \
-        -O z -o "$PREP"
+    | bcftools norm --threads "$THREADS" -f "$REF" -m -any -c e \
+        -O z -o "$PREP" 2>&1 \
+    | awk '/^Reference allele mismatch/ {
+               print "ERROR: reference allele mismatch during normalization"
+               exit 3
+           }
+           { print }' >&2
 bcftools index -t --threads "$THREADS" "$PREP"
 echo
 

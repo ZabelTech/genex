@@ -330,6 +330,23 @@ class E2EIngestTests(unittest.TestCase):
         # the fake dbSNP cache (proves the real annotate stage ran, not pre-seeded IDs).
         self.assertIn("+2 new", self.annotate_log)
 
+    def test_reference_mismatch_stops_before_either_annotation_path(self):
+        faulty = INPUT_VCF.replace("chr3\t5\t.\tA", "chr3\t5\t.\tC")
+        for rows, vcf in enumerate((faulty.split("chr1\t10")[0], faulty), 1):
+            with self.subTest(rows=rows):
+                source = self.tmp / "faulty.vcf"
+                output = self.tmp / f"faulty-{rows}.rsid.vcf.gz"
+                source.write_text(vcf)
+                result = subprocess.run(
+                    ["bash", str(webapp.ANNOTATE), str(source), str(output),
+                     str(self.tmp / "ref.fa.gz"), str(self.tmp / "dbsnp.vcf.gz")],
+                    capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 3)
+                self.assertIn("reference allele mismatch", result.stderr.lower())
+                self.assertNotIn("chr3:5", result.stderr)
+                self.assertNotIn("=== Stage 2", result.stdout)
+                self.assertFalse(output.exists())
+
     def test_genome_db_built_correctly(self):
         self.assertEqual((self.total, self.with_rsid), (2, 2))
         with sqlite3.connect(self.genome) as c:
