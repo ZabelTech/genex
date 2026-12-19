@@ -500,8 +500,11 @@ class PgxOut(Capped):
         longer than the base note, so re-measure and shed more while over budget."""
         full = list(self.genes)
         res = super().cap(budget, offset)
-        if res is not None or len(self.genes) == len(full):
+        if res is not None:
+            assert isinstance(res, PgxGene)  # cap returns the first item of LIST_FIELD
             return res
+        if len(self.genes) == len(full):
+            return None
         kept = len(self.genes)
         while True:
             self.genes = full[:kept]
