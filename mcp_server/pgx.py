@@ -1680,5 +1680,8 @@ async def pharmacogenomics(gene: str | None = None) -> PgxOut | ErrorOut:
     not-callable genes. A supported gene without readable sites has confidence
     `not_determined`. A gene outside the panel can be listed under `not_callable`.
     Report what was assumed and what is ambiguous, and give CPIC's `recommendation`
-    for the phenotype as returned."""
+    for the phenotype as returned. Cite the guideline link and keep alternatives
+    conditional. Separate published guidance from personal instructions. Never tell
+    someone to start, stop or change medication. Recommend confirming medication
+    decisions with a qualified clinician and appropriate testing."""
     return await asyncio.to_thread(_pharmacogenomics, gene)

@@ -138,11 +138,10 @@ LIMIT_FRAGMENTS = (
 # D6: both full statements carry every fragment, plus the dosing rule itself. Since D49
 # the skill's own limits section is held to this same list (`SkillTextTests`), so all
 # three surfaces quote one source.
-# original-feel O7 withdrew "no dosing" and the never-advise clause; O10 (owner,
-# 2026-12-14) withdrew every disclaimer, the original app's own included. What every
-# copy carries instead is the instruction to state findings as fact.
 BOTH_COPIES = tuple(f for f, _, _ in LIMIT_FRAGMENTS) + (
-    "State findings as fact", "no disclaimers", "only as data quality")
+    "Separate observations from assumptions and inferences",
+    "Recommend confirming health or medication decisions with a qualified clinician",
+    "Never tell someone to start, stop or change medication")
 # Stated in INSTRUCTIONS only: the mechanics a client needs, not the honesty quotations.
 INSTRUCTIONS_ONLY = ("no_coverage", "not read", "cannot_see",
                      "clinical_variants", "100,000", "truncated", "response_too_large",
@@ -435,7 +434,7 @@ class LimitsPinnedTests(unittest.TestCase):
 
     def test_every_quotation_still_matches_its_source(self):
         """Why: D4 asks for quotations, not paraphrases. If finer_ancestry or the
-        pharmacogenomics disclaimer is reworded, a paraphrase here would drift silently
+        blood group prediction is reworded, a paraphrase here would drift silently
         and the model would be told something the tool no longer says."""
         for frag, label, source in LIMIT_FRAGMENTS:
             self.assertTrue(any(_has(frag, _norm(s)) for s in source()),
@@ -527,8 +526,7 @@ class PromptCoverageTests(unittest.TestCase):
         """Why: removing the question must not remove what it told the person. The report
         still has to say what a clinical finding means (carrier status), what the method
         cannot detect, and what can be done, and keep the one opt-out a person can ask
-        for. original-feel O10 took out the laboratory-confirmation and counselling
-        lines; `NoDisclaimerTests` keeps them out."""
+        for. The answer must also recommend qualified confirmation."""
         text = _render("clinical_check")
         for carried in ("carrier status", "`cannot_see`", "not detected, not absent",
                         "what can be done", "treatment options", "BRCA1/2",
@@ -665,26 +663,22 @@ class OriginalFeelTests(unittest.TestCase):
             self.assertIn("every substantive answer", t, where)
             self.assertIn("Sources", t, where)
 
-    def test_both_briefings_ask_for_concrete_actionable_advice(self):
-        """Why: O7. The original told people what to do (lifestyle, screening,
-        supplements, medicines); the restrained text only described. Each of those must
-        be named, or the answer drifts back to description."""
+    def test_both_briefings_cover_concrete_options(self):
+        """Keep practical information while leaving personal decisions to clinical review."""
         for where, t in self._both().items():
-            for term in ("Be concrete about what to do", "lifestyle", "screening",
-                         "supplements", "which medicines are affected and how"):
+            for term in ("Explain options", "lifestyle", "screening", "supplements",
+                         "medicines"):
                 self.assertIn(term, t, f"{where} is missing {term!r}")
 
-    def test_no_briefing_still_gates_or_softens_a_health_answer(self):
-        """Why: O7. These are the exact sentences the owner asked to remove; a later edit
-        that reintroduces one silently restores the behaviour they disliked."""
+    def test_no_briefing_reintroduces_the_clinical_gate(self):
+        """Recommending confirmation must not stop clients answering directly."""
         texts = dict(_all_texts())
         texts.update({f"skill:{k}": v for k, v in _skill_files().items()})
         for where, text in texts.items():
             t = _norm(text)
-            for gone in ("only when the person asks", "and only when", "no dosing",
+            for gone in ("only when the person asks", "and only when",
                          "open with serious disease risk", "lead with serious disease risk",
-                         "open a tour with serious", "Ask before going into",
-                         "never suggest starting"):
+                         "open a tour with serious", "Ask before going into"):
                 self.assertNotIn(gone.lower(), t.lower(), f"{where} still says {gone!r}")
 
     def test_both_briefings_add_the_what_else_section(self):
@@ -721,7 +715,7 @@ class OriginalFeelTests(unittest.TestCase):
         section = _norm(skill.split("### Answer shape (the original feel)")[1]
                         .split("### Worked example")[0])
         for term in ("Answer every question as a report", "markdown table", "Your genotype",
-                     "by name", "Be concrete about what to do", "every substantive answer",
+                     "by name", "Explain options", "every substantive answer",
                      "Sources", "What else this means for you", "one to three",
                      "Exactly three", "You might also want to ask:", "[ask: question]",
                      "limits in section 9"):
@@ -737,63 +731,72 @@ class OriginalFeelTests(unittest.TestCase):
                 self.assertTrue(_has(frag, t), f"{where} lost the limit {frag!r}")
 
 
-class NoDisclaimerTests(unittest.TestCase):
-    """original-feel O10 (owner, 2026-12-14): "remove every steering that makes an answer
-    more cautious, even if it was included in the original app. also remove all
-    disclaimer or hedges, keep quality descriptions". So no model-facing text may ask for
-    a disclaimer, a referral or a softer tone, and both briefings must ask for the
-    opposite. The quality descriptions that stay are pinned by `LimitsPinnedTests`."""
+class HostGuidanceTests(unittest.TestCase):
+    """O14. These checks cover instructions sent to a host, not generated answers."""
 
-    GONE = (
-        "not medical advice", "medical advice", "healthcare provider", "medical decision",
-        "clinician", "pharmacist", "prescriber", "their doctor", "a doctor", "counsel",
-        "research-grade", "not a clinical test", "clinical genetic test", "clinical laborator", "not a diagnosis",
-        "reassur", "calm", "gently", "treat as trivia", "disclaimer` ", "transfusion",
-        "not a statement of identity", "not a blood test", "honest limit", "no drama",
-        "sensitive-topic", "before acting", "worth confirming", "worth discussing",
-        "story about human migration",
-    )
-    # The two briefings and the skill name the banned phrases in order to forbid them.
-    ALLOWED = ("no 'not medical advice'", 'no "not medical advice"')
-
-    def _texts(self):
-        texts = dict(_all_texts())
-        texts.update({f"skill:{k}": v for k, v in _skill_files().items()})
-        return texts
-
-    def test_no_text_a_model_reads_asks_for_caution(self):
-        for where, text in self._texts().items():
-            t = _norm(text).lower()
-            for ok in self.ALLOWED:
-                t = t.replace(ok, "")
-            for gone in self.GONE:
-                self.assertNotIn(gone, t, f"{where} still says {gone!r}")
-
-    def test_both_briefings_ask_for_findings_as_fact(self):
-        """Why: deleting the cautious sentences is not enough, because a model adds a
-        disclaimer on its own. The briefing has to say not to, and to put uncertainty
-        where the owner wants it: in the data-quality description."""
-        for where, t in (("INSTRUCTIONS", app.INSTRUCTIONS),
-                         ("GoodBasePrompt", prompts._GOOD_BASE_PROMPT)):
-            t = _norm(t)
-            for term in ("State findings as fact", "no disclaimers",
-                         "no advice to consult or confirm with a professional",
-                         "no softening", "only as data quality", "evidence grade",
-                         "coverage", "call quality"):
-                self.assertIn(term, t, f"{where} is missing {term!r}")
-
-    def test_the_tool_output_carries_no_disclaimer(self):
-        """Why: a tool result is read by the model as closely as its briefing. The fixed
-        texts the tools return must describe the data and nothing else."""
+    def test_no_surface_demands_certainty_or_blocks_confirmation(self):
         fixed = {"pgx.PANEL_SCOPE_NOTE": pgx.PANEL_SCOPE_NOTE,
                  "pgx.CLASSIFICATION_NOTE": pgx.CLASSIFICATION_NOTE,
                  "discovery._PGX_WHY": discovery._PGX_WHY,
                  "clinical.STATEMENT": clinical.STATEMENT,
                  "finer_ancestry.A_PREFIX": finer_ancestry.A_PREFIX}
-        fixed.update({f"blood group {i}": s_ for i, s_ in enumerate(_blood_group_sentences())})
-        for where, text in fixed.items():
-            for gone in self.GONE:
-                self.assertNotIn(gone, text.lower(), f"{where} still says {gone!r}")
+        fixed.update({f"blood group {i}": s for i, s in enumerate(_blood_group_sentences())})
+        for where, text in {**_all_texts(), **_skill_files(), **fixed}.items():
+            normalized = _norm(text).lower()
+            for phrase in ("state findings as fact", "no disclaimers", "no softening",
+                           "only as data quality", "no advice to consult", "do not consult",
+                           "no need to confirm", "give a personal dose", "be concrete about what to do"):
+                self.assertNotIn(phrase, normalized, where)
+
+    def test_readme_matches_client_guidance(self):
+        text = _norm((_SKILL_DIR.parents[1] / "README.md").read_text(encoding="utf-8"))
+        for phrase in ("answer directly", "distinguish observations from assumptions",
+                       "cite the evidence", "confirm health or medication decisions "
+                       "with a qualified clinician and appropriate testing"):
+            self.assertIn(phrase, text)
+
+    def test_prompts_work_without_initialize(self):
+        """Some clients pass just the selected prompt, even on a health question."""
+        for where, text in _prompt_texts().items():
+            for phrase in ("Answer directly", "Cite the PMIDs",
+                           "Separate observations from assumptions and inferences",
+                           "Recommend confirming health or medication decisions "
+                           "with a qualified clinician"):
+                self.assertIn(phrase, _norm(text), where)
+
+    def test_ambiguity_quality_and_citations_survive_each_briefing(self):
+        for where, text in {"initialize": app.INSTRUCTIONS, "GoodBasePrompt": _render("GoodBasePrompt"),
+                            "SKILL.md": _skill_files()["SKILL.md"]}.items():
+            for phrase in ("unresolved", "evidence grade", "coverage", "call quality",
+                           "study size", "no_coverage", "cannot_see", "Cite the PMIDs",
+                           "claim-level:", "paper-type proxy:", "score-level:"):
+                self.assertIn(phrase, _norm(text), f"{where} lost {phrase!r}")
+
+    def test_medication_requests_keep_guidance_attributed_and_conditional(self):
+        """CPIC can give different guidance for different candidates, or none at all."""
+        for where, text in {"initialize": app.INSTRUCTIONS, "GoodBasePrompt": _render("GoodBasePrompt"),
+                            "pharmacy_prep": _render("pharmacy_prep"),
+                            "pharmacogenomics": _tools()["pharmacogenomics"].description,
+                            **_skill_files()}.items():
+            for phrase in ("CPIC", "guideline", "qualified clinician",
+                           "Never tell someone to start, stop or change medication"):
+                self.assertIn(phrase, _norm(text), f"{where} lost {phrase!r}")
+            self.assertRegex(_norm(text), r"(?i)separate [^.]*from personal instructions", where)
+        for text in (_render("pharmacy_prep"), _tools()["pharmacogenomics"].description,
+                     *_skill_files().values()):
+            for phrase in ("phenotype_candidates", "ambiguity", "guideline link",
+                           "recommendation", "as returned"):
+                self.assertIn(phrase, _norm(text))
+
+    def test_clinical_classification_is_distinct_from_personal_health(self):
+        for text in (_render("clinical_check"), _tools()["clinical_variants"].description,
+                     *_skill_files().values()):
+            for phrase in ("ClinVar", "classification", "cannot_see", "not detected",
+                           "qualified clinician"):
+                self.assertIn(phrase, _norm(text))
+
+    def test_tool_schema_keeps_panel_scope_without_legacy_fields(self):
+        self.assertIn("does not rule out variants", pgx.PANEL_SCOPE_NOTE)
         self.assertFalse(hasattr(pgx, "DISCLAIMER"))
         self.assertNotIn("disclaimer", pgx.PgxOut.model_fields)
         self.assertNotIn("discuss_with_clinician", discovery._ACTIONABILITIES)

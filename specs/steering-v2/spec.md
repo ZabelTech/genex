@@ -1,5 +1,17 @@
 # Spec: steering v2 (text for the finished surface)
 
+**Current guidance (19 December 2026).** [Original feel, O7, O11, O12 and O14](../original-feel/decisions.md)
+supersede this historical draft’s clinical gate, dosing ban, example briefings, length
+budgets and associated tests. Answer directly. Separate
+observations, assumptions, inferences and unresolved matches. Keep citations,
+grade explanations and case-specific limitations. Quote published guidance with
+its source and applicable phenotype. Never direct medication changes. Recommend
+confirming health or medication decisions with a qualified clinician and appropriate
+testing. Each rendered prompt includes the core guidance because clients may skip
+initialization. See the [current requirements and tests](../original-feel/spec.md).
+
+## Historical design
+
 Status: **draft.** Stream S8 of `specs/plans/insight-surface-v2.plan.md`, the last one.
 Binding inputs: `brief.md` and `decisions.md` (D1-D8, reflected below). Text only: no
 logic, parameter, schema or return-field change (D1).
