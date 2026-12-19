@@ -35,8 +35,10 @@ import urllib.request
 from decimal import Decimal
 
 from mcp_server import config
-from mcp_server.pgx import (SINGLE_VARIANT_GENES, SUPPORTED_GENES, canonical_score,
-                            function_key, is_numeric, trim_min)
+from mcp_server.pgx_bundle import (
+    SCHEMA_VERSION, SINGLE_VARIANT_GENES, SUPPORTED_GENES, canonical_score, function_key,
+    is_numeric, trim_min,
+)
 
 REPO = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_OUTPUT = os.path.join(REPO, "mcp_server", "pgx_panel.json")
@@ -49,7 +51,6 @@ PHARMCAT_URL = ("https://github.com/PharmGKB/PharmCAT/releases/download/v{v}/"
 CHAIN_URL = "https://hgdownload.soe.ucsc.edu/goldenPath/hg38/liftOver/hg38ToHg19.over.chain.gz"
 ENSEMBL_URL = "https://grch37.rest.ensembl.org/sequence/region/human"
 USER_AGENT = "pgx-panel-build/1.0 (python-urllib)"
-SCHEMA_VERSION = 1
 LEVELS = ("A", "A/B", "B")
 INDEL_JOIN_WINDOW = 20      # bp between PharmCAT's left-aligned anchor and CPIC's HGVS position
 ENSEMBL_BATCH = 50
