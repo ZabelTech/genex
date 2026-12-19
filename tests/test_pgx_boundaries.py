@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import build_pgx_data as builder
 from mcp_server import pgx
@@ -91,6 +91,7 @@ class MixedCallTests(PgxCase):
                 self.assertEqual(g.activity_score, score)
                 self.assertEqual(any("extra copy" in s for s in g.caveats), excess)
 
+
 class BuilderTests(unittest.TestCase):
     def test_positions_keep_flags_and_take_the_last_gene(self):
         # A VCF flag must not be mistaken for the panel symbol, and other
@@ -164,7 +165,7 @@ class BuilderTests(unittest.TestCase):
         # fields, and a skipped allele's metadata, are outside this build.
         cpic, rows = fixtures.BuildScriptTests()._mini_cpic()
         cpic["release"] = {"tag_name": "v1"}
-        cpic["gene"].append({"symbol": "unknown", "notesondiplotype": 1})
+        cpic["gene"].extend([{"symbol": "unknown", "notesondiplotype": 1}, None])
         cpic["definitions"].append({"genesymbol": "unknown", "allele_location_value": 1})
         cpic["alleles"].append({"genesymbol": "CYP3A5", "name": "*4",
                                 "frequency": "unused", "clinicalfunctionalstatus": 3})
@@ -186,3 +187,25 @@ class BuilderTests(unittest.TestCase):
         self.assertEqual(list(entry["alleles"]), ["*1", "*3"])
         drug, = entry["drugs"]
         self.assertEqual(drug["classification"], {"Normal": {"general": "Strong"}})
+
+    def test_batch_selects_requested_regions_before_checking_completeness(self):
+        fetch = Mock()
+        fetch.get.return_value = json.dumps([
+            {"id": "unrelated", "seq": 7},
+            {"id": "chromosome:GRCh37:1:101:102:1", "seq": "ac"},
+        ]).encode()
+        key = ("1", 101, 102)
+        self.assertEqual(builder.ensembl_sequences(fetch, [key, key]), {key: "AC"})
+        self.assertEqual(json.loads(fetch.get.call_args.kwargs["data"]),
+                         {"regions": ["1:101..102:1"]})
+        with self.assertRaisesRegex(builder.BuildError, "returned no sequence"):
+            builder.ensembl_sequences(fetch, [key, ("1", 104, 104)])
+
+    def test_retry_exhaustion_cannot_publish_a_partial_download(self):
+        opener = Mock(side_effect=TimeoutError("timeout"))
+        with tempfile.TemporaryDirectory() as tmp, patch.object(builder.time, "sleep"):
+            fetch = builder.Fetcher(tmp, min_interval=0, opener=opener)
+            with self.assertRaisesRegex(builder.BuildError, "network error fetching"):
+                fetch.get("https://example.invalid", "data")
+            self.assertEqual(fetch.network_calls, 4)
+            self.assertEqual(list(Path(fetch.cache).iterdir()), [])
