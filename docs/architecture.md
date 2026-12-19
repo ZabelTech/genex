@@ -36,7 +36,6 @@ proof in `meta.literature_v1`. Copying files can invalidate that proof.
   activates results. `mcp_server/artifacts.py` checks literature completion
   and `sqlite_export.py` prepares downloadable snapshots.
 - `mcp_server/config.py` resolves sources for sessions and requests.
-  `mcp_server/pagination.py` binds continuations to a query and activation.
   [Session contract](../specs/mcp.spec.md#session-lifetime-and-switching-genomes)
 - `mcp_server/variant_lookup.py` retrieves raw rows. `mcp_server/genotypes.py`,
   `mcp_server/loci.py` and `mcp_server/coverage.py` resolve observations,
@@ -49,6 +48,20 @@ proof in `meta.literature_v1`. Copying files can invalidate that proof.
   Evidence and ranking changes can be checked with `tests.test_discover`,
   `tests.test_review_evidence`, `tests.test_import_boundaries` and
   `tests.test_claim_evidence_review`. [Contributor test guide](../tests/README.md)
+
+### Decision map
+
+The [focused checks](../tests/README.md#focused-checks) reproduce the cases
+below from synthetic inputs. Follow the [upgrade procedure](../DEPLOY.md#deploying-the-current-upload-format)
+when the deployment has existing genomes or caches.
+
+| Decision and owner | Public contract and smallest failure | Compatibility and upgrade impact |
+| --- | --- | --- |
+| Assembly · [`publication.require_storage_build`](../mcp_server/publication.py#L61) validates stored coordinates for direct reads, selection, export and migration. [Upload normalization](../annotate_vcf.sh#L177) separately checks REF against the selected FASTA. | Storage needs one nonempty GRCh37 build value (including accepted aliases). Trying to adopt a marked job with only `meta.build=GRCh38` leaves the previous selection in place. A single PASS row with a mismatched REF fails the upload before activation. [Upload build contract](../specs/userbackend.spec.md#5-build--chr-style-detection--dbsnp-preflight) | A GRCh38 coordinate query can still lift to GRCh37 with the configured chain. Reprocess compatible originals for missing or incompatible storage metadata or an unverified reference. Preserve the previous image and volume for rollback. |
+| IDs · [`variant_identity.catalog_bundle`](../mcp_server/variant_identity.py#L44) gates catalog ID use by all readers. Ingest passes trusted annotator output through [`identifiers`](../mcp_server/variant_identity.py#L33). | The annotator clears input IDs before normalized allele matching. A submitted `rs1801133` on an unmatched `chr3:6 T>G` can appear in coordinate provenance but cannot create an rsID hit, match count, catalog join or literature request. [Download provenance](../specs/userbackend.spec.md#identifier-provenance-in-annotated-downloads) | Legacy IDs without verified provenance are exposed only as submitted IDs. Reprocess from originals. Rebuild summaries and regenerate job-local literature outputs on the replacement upload. |
+| Score eligibility · [`scoring.rank_eligibility`](../mcp_server/scoring.py#L308) is the shared rule for scores, discovery, best-per-trait selection and summary counts. | Observed calls plus references supported by supplied callable intervals must cover at least 90% of the published site count before rounding. For 100 published sites and 98 mapped, 89 supported withholds the rank and 90 clears the support gate. A low `min_coverage` can show the raw sum, evidence counts and `rank_withheld_reason`. [Score contract](../specs/implemented/prs-scoring.spec.md#design) | Estimated coverage, assumed sites and imputation contribute no support. Coverage v2 requires a new genome precompute. Advance the coverage version for genome-side scoring changes. Advance the scoring version and regenerate panel distributions when shared panel arithmetic changes. |
+| Paging · [`pagination.Page`](../mcp_server/pagination.py#L38) checks the query and source state in `bind`, the result revision and order in `_order`, and the final source state in `check_sources`. | Replay the entire call from `more_results`. Rebuilding identical PRS rows can change the refresh revision while leaving the total unchanged. The old call returns `invalid_continuation`. After a subject change it returns `reconnect_required`. Global catalog pages keep bare offsets. [Continuation contract](../specs/mcp.spec.md#continuing-a-list) | Discard earlier pages and start at offset zero after invalidation. After a subject change, initialize a new session first. Never carry continuations across upgrades or rollback. |
+| Host guidance · [`app.HOST_GUIDANCE` and `MEDICATION_GUIDANCE`](../mcp_server/app.py#L23) supply shared language to initialization and prompts. | An answer to a medication question attributes published guidance to the applicable phenotype and citation, keeps observations distinct from assumptions, and recommends qualified confirmation for health or medication decisions. A prompt-only client must receive the policy too. [O14 decision](../specs/original-feel/decisions.md#L158) | Refresh cached connector instructions and prompts on upgrade. The host controls its generated answers. Review those separately from the supplied text. |
 
 ## Troubleshooting
 

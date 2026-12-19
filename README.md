@@ -96,5 +96,5 @@ default. [Usage logs and retention](DEPLOY.md#usage-logs-and-retention)
 ## Contribute or operate
 
 - [Architecture and troubleshooting](docs/architecture.md)
-- [Contributor test guide](tests/README.md)
+- [Decision owners](docs/architecture.md#decision-map) and [focused regression checks](tests/README.md#focused-checks)
 - [Deployment, upgrade and rollback](DEPLOY.md#deploying-the-current-upload-format)
