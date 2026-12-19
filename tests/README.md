@@ -70,11 +70,12 @@ The offline [import boundary tests](test_import_boundaries.py) exercise
 
 ## Focused checks
 
-Run from the root of a clean checkout using the environment and native tools
-above. Use a shell without genome, catalog or service overrides. Each
-command uses synthetic fixtures and takes under 60 seconds on a prepared
-checkout. Transport tests need loopback. Set up the Python offline guard and
-disable usage logging for the commands below.
+Run each command individually from the root of a prepared, clean checkout
+using the environment and native tools above. Keep the runner quiet and run
+other suites separately. The target is under 60 seconds per command. Use a
+shell without genome, catalog or service overrides. Transport tests need
+loopback. Set up the Python offline guard and disable usage logging for the
+synthetic fixtures below.
 
 ```sh
 export PYTHONPATH="$PWD/tests/isolated:$PWD" GENOSCOPE_USAGE_LOG=off PYTHONHASHSEED=37
@@ -111,6 +112,16 @@ python -m unittest -v tests.test_variant_identity \
 
 Start at [`test_published_denominator_applies_before_filtering_collapse_and_summary`](test_score_evidence.py#L154)
 for a mixed-support fixture and independent expected counts and ranks.
+If the approved 90% policy changes, revisit the hand-calculated expectations
+just below, at and above the cutoff in that fixture and in
+[`test_rank_gate_uses_unrounded_published_fraction_before_filtering`](test_decisions.py#L291).
+Recheck the [mixed-score control](test_decisions.py#L277), where an assumed
+site changes the raw sum but adds no support. Keep the expected boundaries
+and ranks independent of the production constant. Update the agreed
+[scoring specification](../specs/implemented/prs-scoring.spec.md#design) and
+[MCP contract](../specs/mcp.spec.md#8-tools-in-scope--local-data-only) for the
+intentional change. The [description test](test_steering_text.py#L289) tries an
+alternate constant in a fresh interpreter to check the tool and schema text.
 
 ```sh
 python -m unittest -v tests.test_score_evidence tests.test_prs_store.PrsPrecomputeFreshnessTests \
