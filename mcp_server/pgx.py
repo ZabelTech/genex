@@ -14,11 +14,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sqlite3
 from collections import Counter
+from collections.abc import Collection, Iterable, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any, ClassVar
+from typing import Any, ClassVar, NamedTuple, TypedDict
 
 from pydantic import BaseModel
 
@@ -33,7 +35,7 @@ from .genotypes import gt_alleles
 from .pgx_bundle import (
     SCHEMA_VERSION as SCHEMA_VERSION, SINGLE_VARIANT_GENES as SINGLE_VARIANT_GENES,
     SUPPORTED_DIPLOTYPE_GENES as SUPPORTED_DIPLOTYPE_GENES, SUPPORTED_GENES,
-    Bundle, GeneData, PgxBundleUnavailable, _natural_key, _read_bundle, _unavailable,
+    Bundle, GeneData, Site, PgxBundleUnavailable, _natural_key, _read_bundle, _unavailable,
     canonical_score, expand_wildcard as expand_wildcard, function_key, is_numeric, trim_min,
 )
 from .schemas import Capped, ErrorOut
@@ -135,8 +137,8 @@ def load_bundle(path: str | None = None) -> Bundle:
 # ─── site resolution ─────────────────────────────────────────────────────────
 @dataclass
 class SiteCall:
-    site: dict
-    genotype: tuple | None = None     # two site alleles, ref37 first
+    site: Site
+    genotype: tuple[str, str] | None = None     # two site alleles, ref37 first
     call: str = "not_covered"
     quality: str | None = None
     has_row: bool = False
@@ -154,7 +156,7 @@ class SiteCall:
 
 @dataclass
 class _Ctx:
-    conn: Any
+    conn: sqlite3.Connection
     bundle: Bundle
     _wgs: bool | None = None
     _track: bool | None = None
@@ -172,7 +174,7 @@ class _Ctx:
         return self._track
 
 
-def _match_alt(R: str, A: str, site: dict) -> str | None:
+def _match_alt(R: str, A: str, site: Site) -> str | None:
     """The site allele a row's ALT denotes under normalisation (rule a), else None."""
     tr = trim_min(R, A)
     for alt in site["alts37"]:
@@ -182,7 +184,8 @@ def _match_alt(R: str, A: str, site: dict) -> str | None:
     return None
 
 
-def classify_row(R: str, A: str, site: dict, others, paired_refs=()) -> tuple[str, str | None]:
+def classify_row(R: str, A: str, site: Site, others: Iterable[Site],
+                 paired_refs: Collection[str] = ()) -> tuple[str, str | None]:
     """-> (kind, alt) with kind 'match' | 'ignore' | 'ref_mismatch' | 'unexpected_allele';
     `alt` is the site allele a matching row's ALT stands for. A placeholder lets
     a reference row match here, but resolve_site rejects a selected placeholder.
@@ -207,95 +210,69 @@ def classify_row(R: str, A: str, site: dict, others, paired_refs=()) -> tuple[st
     return "unexpected_allele", None
 
 
-def _site_rows(ctx: _Ctx, site: dict):
+class _Observation(TypedDict):
+    gt: object
+    # Keep raw quality values. The shared quality checks distinguish unknown,
+    # malformed and measured values, including non-integer counts.
+    filter: object
+    dp: object
+    gq: object
+
+
+class _SiteRow(NamedTuple):
+    observation: _Observation
+    ref: str
+    alt: str
+
+
+class _Classified(NamedTuple):
+    row: _SiteRow
+    kind: str
+    allele: str | None
+
+
+def _site_rows(ctx: _Ctx, site: Site) -> list[_SiteRow]:
     c = site["chrom"]
-    return ctx.conn.execute(
+    rows = ctx.conn.execute(
         "SELECT ref, alt, gt, filter, dp, gq FROM variants "
         "WHERE chrom IN (?, ?) AND pos = ? ORDER BY rowid",
-        (c, f"chr{c}", site["pos37"])).fetchall()
+        (c, f"chr{c}", site["pos37"]))
+    out = []
+    for ref, alt, gt, filt, dp, gq in rows:
+        if not (isinstance(ref or "", str) and isinstance(alt or "", str)):
+            raise AttributeError("non-text allele")
+        observation = _Observation(gt=gt, filter=filt, dp=dp, gq=gq)
+        out.append(_SiteRow(observation, (ref or "").upper(), (alt or "").upper()))
+    return out
 
 
-def resolve_site(ctx: _Ctx, site: dict) -> SiteCall:
+def resolve_site(ctx: _Ctx, site: Site) -> SiteCall:
     others = [o for o in ctx.bundle.pos_index.get((site["chrom"], site["pos37"]), [])
               if o["id"] != site["id"]]
-    rows = [(r, (r["ref"] or "").upper(), (r["alt"] or "").upper())
-            for r in _site_rows(ctx, site)]
+    rows = _site_rows(ctx, site)
     # Splitting and trimming an insertion may shorten its REF to an anchor.
     # Accept that spelling only beside a recognized observation of this allele.
-    paired_refs = set()
+    paired_refs: set[str] = set()
     if (len(rows) > 1 and site["type"] == "indel"
             and any(A in _PLACEHOLDER_ALTS for _, _, A in rows)):
         for _, R, A in rows:
             alt = _match_alt(R, A, site)
             if alt is not None:
                 paired_refs.update((R, site["min"][alt][0]))
-    kinds = [(r, R, A) + classify_row(R, A, site, others, paired_refs) for r, R, A in rows]
-    if any(k[3] == "ref_mismatch" for k in kinds):
+    kinds = [_Classified(r, *classify_row(r.ref, r.alt, site, others, paired_refs))
+             for r in rows]
+    if any(k.kind == "ref_mismatch" for k in kinds):
         if site["id"] not in _REF_MISMATCH_LOGGED:
             _REF_MISMATCH_LOGGED.add(site["id"])
             _log.error("pgx site %s: genome REF disagrees with the bundle's GRCh37 base %s; "
                        "site not determined", site["id"], site["ref37"])
         return SiteCall(site, call="ref_mismatch", has_row=True)
-    if any(k[3] == "unexpected_allele" for k in kinds):
+    if any(k.kind == "unexpected_allele" for k in kinds):
         return SiteCall(site, call="unexpected_allele", has_row=True)
-    matching = [k for k in kinds if k[3] == "match"]
+    matching = [k for k in kinds if k.kind == "match"]
     ref37 = site["ref37"]
     if matching:
-        # Compare dosage only within the same normalized ALT. A 0/0 row
-        # for another split ALT says nothing about this allele's dosage.
-        by_alt, missing = {}, False
-        for r, R, A, _kind, alt in matching:
-            got = gt_alleles(r["gt"], R, A)
-            if got is None or len(got) != 2:
-                # Diagnose a selected unknown allele before reporting missing calls,
-                # independent of the order in which the VCF records were loaded.
-                missing = True
-                continue
-            dosage = 0
-            for x in got:
-                x = x.upper()
-                if x in _PLACEHOLDER_ALTS:
-                    return SiteCall(site, call="unexpected_allele", has_row=True)
-                mapped = ref37 if x == R else (alt if x == A else None)
-                if mapped is None:
-                    return SiteCall(site, call="unexpected_allele", has_row=True)
-                if mapped != ref37:
-                    dosage += 1
-            by_alt.setdefault(alt, []).append((r, dosage))
-        if missing:
-            return SiteCall(site, call="no_call", has_row=True)
-        # A placeholder with a selected ALT was rejected above. The remaining
-        # placeholders are reference calls that may compete with a real ALT.
-        placeholders = [r for r, _ in by_alt.pop(ref37, ())]
-        copies, selected = Counter(), False
-        for alt, observations in by_alt.items():
-            if not any(n for _, n in observations):
-                continue
-            # Duplicated copies of the same ALT call remain a conflict (D21).
-            # A placeholder cannot turn that duplicate into a resolvable call.
-            if len(observations) > 1 and len({n for _, n in observations}) == 1:
-                return SiteCall(site, call="conflicting", has_row=True)
-            if placeholders:
-                refs = independent_references(placeholders, (r for r, _ in observations))
-                observations.extend((r, 0) for r in refs)
-            if len(observations) > 1:
-                winner = clear_winner([r for r, _ in observations])
-                if winner is None:
-                    return SiteCall(site, call="conflicting", has_row=True)
-                copies[alt] = observations[winner][1]
-                selected = True
-            else:
-                copies[alt] = observations[0][1]
-        n = sum(copies.values())
-        if n > 2:
-            return SiteCall(site, call="conflicting", has_row=True)
-        alts = [a for a in site["alts37"] for _ in range(copies[a])]
-        gt = tuple([ref37] * (2 - n) + alts)
-        # A weak observation still limits confidence, even if it lost on quality.
-        low = any(low_confidence(r["dp"], r["gq"], r["filter"]) for r, *_ in matching)
-        q = "low_confidence" if (low or site.get("repeat")) else "ok"
-        return SiteCall(site, genotype=gt, call="measured", quality=q, has_row=True,
-                        quality_selected=selected)
+        return _matching_call(site, matching)
     c, p = site["chrom"], site["pos37"]
     if ctx.track:                                     # the coverage track decides
         st = callable_status(ctx.conn, [(c, p), (f"chr{c}", p)])
@@ -310,6 +287,80 @@ def resolve_site(ctx: _Ctx, site: dict) -> SiteCall:
     if not ctx.wgs:
         return SiteCall(site, call="not_covered")
     return SiteCall(site, genotype=(ref37, ref37), call="assumed_reference")
+
+
+def _matching_call(site: Site, matching: list[_Classified]) -> SiteCall:
+    """Decode diploid rows before combining observations of the same allele."""
+    ref37 = site["ref37"]
+    # Compare dosage only within the same normalized ALT. A 0/0 row
+    # for another split ALT says nothing about this allele's dosage.
+    by_alt: dict[str, list[tuple[_Observation, int]]] = {}
+    missing = False
+    for (r, R, A), _, alt in matching:
+        if alt is None:
+            return SiteCall(site, call="unexpected_allele", has_row=True)
+        gt = r["gt"] or None
+        if gt is not None and not isinstance(gt, str):
+            raise TypeError("non-text genotype")
+        got = gt_alleles(gt, R, A)
+        if got is None or len(got) != 2:
+            # Diagnose a selected unknown allele before reporting missing calls,
+            # independent of the order in which the VCF records were loaded.
+            missing = True
+            continue
+        dosage = 0
+        for x in got:
+            x = x.upper()
+            if x in _PLACEHOLDER_ALTS:
+                return SiteCall(site, call="unexpected_allele", has_row=True)
+            mapped = ref37 if x == R else (alt if x == A else None)
+            if mapped is None:
+                return SiteCall(site, call="unexpected_allele", has_row=True)
+            if mapped != ref37:
+                dosage += 1
+        by_alt.setdefault(alt, []).append((r, dosage))
+    if missing:
+        return SiteCall(site, call="no_call", has_row=True)
+    low = any(low_confidence(r["dp"], r["gq"], r["filter"]) for (r, _, _), _, _ in matching)
+    return _resolve_dosages(site, by_alt, low)
+
+
+def _resolve_dosages(site: Site, by_alt: dict[str, list[tuple[_Observation, int]]],
+                     low: bool) -> SiteCall:
+    """Resolve competing calls per ALT and reconstruct at most two copies in panel order."""
+    ref37 = site["ref37"]
+    # A placeholder with a selected ALT was rejected above. The remaining
+    # placeholders are reference calls that may compete with a real ALT.
+    placeholders = [r for r, _ in by_alt.pop(ref37, [])]
+    copies: Counter[str] = Counter()
+    selected = False
+    for alt, observations in by_alt.items():
+        if not any(n for _, n in observations):
+            continue
+        # Duplicated copies of the same ALT call remain a conflict (D21).
+        # A placeholder cannot turn that duplicate into a resolvable call.
+        if len(observations) > 1 and len({n for _, n in observations}) == 1:
+            return SiteCall(site, call="conflicting", has_row=True)
+        if placeholders:
+            refs = independent_references(placeholders, (r for r, _ in observations))
+            observations.extend((r, 0) for r in refs)
+        if len(observations) > 1:
+            winner = clear_winner([r for r, _ in observations])
+            if winner is None:
+                return SiteCall(site, call="conflicting", has_row=True)
+            copies[alt] = observations[winner][1]
+            selected = True
+        else:
+            copies[alt] = observations[0][1]
+    n = sum(copies.values())
+    if n > 2:
+        return SiteCall(site, call="conflicting", has_row=True)
+    alts = [a for a in site["alts37"] for _ in range(copies[a])]
+    first, second = [ref37] * (2 - n) + alts
+    # A weak observation still limits confidence, even if it lost on quality.
+    q = "low_confidence" if (low or site.get("repeat")) else "ok"
+    return SiteCall(site, genotype=(first, second), call="measured", quality=q, has_row=True,
+                    quality_selected=selected)
 
 
 # ─── output models ───────────────────────────────────────────────────────────
@@ -468,7 +519,7 @@ class PgxOut(Capped):
 
 
 # ─── wording helpers ─────────────────────────────────────────────────────────
-def _site_label(site: dict) -> str:
+def _site_label(site: Site) -> str:
     return site.get("rsid") or f"{site['chrom']}:{site['pos37']}"
 
 
