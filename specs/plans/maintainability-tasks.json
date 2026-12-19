@@ -1,10 +1,10 @@
 {
   "title": "Genoscope correctness and maintainability",
-  "workers": 2,
+  "workers": 16,
   "branch": "codex/genoscope-review-fixes",
   "reference": "9d60ca798baefa5eb9594aa99b7dbb53e2ee6ed5",
   "source": "specs/plans/maintainability-roadmap.plan.md",
-  "scope": "Proposed work for the single-operator service through an independent reassessment. Keep execution evidence under test-results/maintainability/. Inherit model and reasoning settings. The lead integrates shared static configuration and inventories at each handoff. Confirm proposed file reservations before implementation. No deployment.",
+  "scope": "Proposed work for the single-operator service through an independent reassessment. Keep execution evidence under test-results/maintainability/. Keep the original settings for BASE, GUARD, BUILD and the integration lead. Use classified preferences for subsequent assignments within the live worker ceiling. The lead integrates shared static configuration and inventories at each handoff. Confirm proposed file reservations before implementation. No deployment.",
   "tasks": [
     {
       "id": "BASE",
@@ -63,8 +63,8 @@
       "id": "REF",
       "title": "Stop incompatible reference rows before publication",
       "owner": "Ingest",
-      "model": "inherit",
-      "effort": "inherit",
+      "model": "Astra",
+      "effort": "high",
       "after": [
         "BASE"
       ],
@@ -75,14 +75,17 @@
         "tests/test_e2e_ingest.py"
       ],
       "brief": "#ref",
-      "accept": "Fail the mismatched upload before enrichment, publication and download. Keep the prior selection across restart. Preserve the valid zero-new-ID case."
+      "accept": "Fail the mismatched upload before enrichment, publication and download. Keep the prior selection across restart. Preserve the valid zero-new-ID case.",
+      "context": {
+        "strategy": "fresh"
+      }
     },
     {
       "id": "IDENT",
       "title": "Separate submitted identifiers from verified catalog matches",
       "owner": "Ingest",
-      "model": "inherit",
-      "effort": "inherit",
+      "model": "Astra",
+      "effort": "high",
       "after": [
         "BUILD",
         "REF"
@@ -104,14 +107,19 @@
         "specs/mcp.spec.md"
       ],
       "brief": "#ident",
-      "accept": "Verify normalized matches in both annotation paths. Unmatched IDs remain traceable but cannot drive counts, joins, public matches or outbound requests. Preserve valid multi-record lookups."
+      "accept": "Verify normalized matches in both annotation paths. Unmatched IDs remain traceable but cannot drive counts, joins, public matches or outbound requests. Preserve valid multi-record lookups.",
+      "context": {
+        "strategy": "continue",
+        "from": "REF",
+        "fallback": "handoff"
+      }
     },
     {
       "id": "SCORE",
       "title": "Count only supported contributions as coverage",
       "owner": "Scoring",
-      "model": "inherit",
-      "effort": "inherit",
+      "model": "Astra",
+      "effort": "xhigh",
       "after": [
         "BASE"
       ],
@@ -124,14 +132,17 @@
         "specs/implemented/prs-scoring.spec.md"
       ],
       "brief": "#score",
-      "accept": "Agree the rank policy, classify every contribution, test all six site cases and mixed boundaries with independent expected counts and preserve supported arithmetic."
+      "accept": "Agree the rank policy, classify every contribution, test all six site cases and mixed boundaries with independent expected counts and preserve supported arithmetic.",
+      "context": {
+        "strategy": "fresh"
+      }
     },
     {
       "id": "STORE",
       "title": "Use the same eligibility rule in every consumer",
       "owner": "Scoring",
-      "model": "inherit",
-      "effort": "inherit",
+      "model": "Astra",
+      "effort": "xhigh",
       "after": [
         "SCORE",
         "IDENT"
@@ -162,14 +173,19 @@
         "specs/mcp.spec.md"
       ],
       "brief": "#store",
-      "accept": "Persist counts and refresh identity atomically. Reject stale or incomplete data through refresh and restart. Replay SCORE from HTTP upload through score, discovery and summary on both transports."
+      "accept": "Persist counts and refresh identity atomically. Reject stale or incomplete data through refresh and restart. Replay SCORE from HTTP upload through score, discovery and summary on both transports.",
+      "context": {
+        "strategy": "continue",
+        "from": "SCORE",
+        "fallback": "handoff"
+      }
     },
     {
       "id": "POLICY",
       "title": "Resolve the conflict between published and host guidance",
       "owner": "Service",
-      "model": "inherit",
-      "effort": "inherit",
+      "model": "Astra",
+      "effort": "high",
       "after": [
         "BASE"
       ],
@@ -190,14 +206,17 @@
         "tests/test_host_guidance.py"
       ],
       "brief": "#policy",
-      "accept": "Record the product decision on O10. Make all surfaces agree. Test claimed certainty, quality, citations and medication requests. Record host limitations and rerun after integration."
+      "accept": "Record the product decision on O10. Make all surfaces agree. Test claimed certainty, quality, citations and medication requests. Record host limitations and rerun after integration.",
+      "context": {
+        "strategy": "fresh"
+      }
     },
     {
       "id": "PAGES",
       "title": "Invalidate continuations when the ordered result changes",
       "owner": "Service",
-      "model": "inherit",
-      "effort": "inherit",
+      "model": "Astra",
+      "effort": "xhigh",
       "after": [
         "STORE"
       ],
@@ -216,14 +235,18 @@
         "specs/implemented/insight-discover.spec.md"
       ],
       "brief": "#pages",
-      "accept": "Verify real refresh, reordered equal totals, failures and truncation in live HTTP and stdio sessions. Restart stale traversals explicitly and preserve exact stable results."
+      "accept": "Verify real refresh, reordered equal totals, failures and truncation in live HTTP and stdio sessions. Restart stale traversals explicitly and preserve exact stable results.",
+      "context": {
+        "strategy": "handoff",
+        "from": "STORE"
+      }
     },
     {
       "id": "UPGRADE",
       "title": "Reconcile existing data and rehearse rollback",
       "owner": "Recovery",
-      "model": "inherit",
-      "effort": "inherit",
+      "model": "Astra",
+      "effort": "xhigh",
       "after": [
         "PAGES",
         "POLICY"
@@ -236,7 +259,11 @@
         "tests/test_optional_outputs.py"
       ],
       "brief": "#upgrade",
-      "accept": "Verify reprocessing, stale caches, unknown provenance, missing inputs, interrupted activation and rollback on isolated copies. Retain the old image with matching data."
+      "accept": "Verify reprocessing, stale caches, unknown provenance, missing inputs, interrupted activation and rollback on isolated copies. Retain the old image with matching data.",
+      "context": {
+        "strategy": "handoff",
+        "from": "BUILD"
+      }
     },
     {
       "id": "SAFE",
@@ -264,8 +291,8 @@
       "id": "PROFILE",
       "title": "Measure the workload with score calculation enabled",
       "owner": "Performance",
-      "model": "inherit",
-      "effort": "inherit",
+      "model": "Sol",
+      "effort": "high",
       "after": [
         "SAFE"
       ],
@@ -274,14 +301,17 @@
         "tests/test_prs_scale.py"
       ],
       "brief": "#profile",
-      "accept": "Keep the historical benchmark intact. Verify real score calculation, workload identity, refresh, cache reuse, service peak, disk, time and result parity on the corrected baseline."
+      "accept": "Keep the historical benchmark intact. Verify real score calculation, workload identity, refresh, cache reuse, service peak, disk, time and result parity on the corrected baseline.",
+      "context": {
+        "strategy": "fresh"
+      }
     },
     {
       "id": "BOUND",
       "title": "Meet the scoring memory budget",
       "owner": "Performance",
-      "model": "inherit",
-      "effort": "inherit",
+      "model": "Astra",
+      "effort": "xhigh",
       "after": [
         "PROFILE"
       ],
@@ -295,14 +325,18 @@
         "tests/test_review_prs.py"
       ],
       "brief": "#bound",
-      "accept": "Demonstrate the peak under load. If needed, use bounded model and call reads with exact parity across chunk boundaries, interruption, stale writers and split records. Retain the measurements."
+      "accept": "Demonstrate the peak under load. If needed, use bounded model and call reads with exact parity across chunk boundaries, interruption, stale writers and split records. Retain the measurements.",
+      "context": {
+        "strategy": "handoff",
+        "from": "PROFILE"
+      }
     },
     {
       "id": "CLINICAL",
       "title": "Type clinical matching and separate rendering",
       "owner": "Clinical",
-      "model": "inherit",
-      "effort": "inherit",
+      "model": "Astra",
+      "effort": "high",
       "after": [
         "SAFE"
       ],
@@ -313,14 +347,17 @@
         "tests/test_review_clinical.py"
       ],
       "brief": "#maintenance-packages",
-      "accept": "Validate all optional fields, redaction and ambiguous observations. Match approved output and clear the package diagnostics."
+      "accept": "Validate all optional fields, redaction and ambiguous observations. Match approved output and clear the package diagnostics.",
+      "context": {
+        "strategy": "fresh"
+      }
     },
     {
       "id": "PGX",
       "title": "Separate bundle validation and site decisions",
       "owner": "Pharmacogenomics",
-      "model": "inherit",
-      "effort": "inherit",
+      "model": "Astra",
+      "effort": "xhigh",
       "after": [
         "SAFE"
       ],
@@ -331,14 +368,17 @@
         "tests/test_pgx_boundaries.py"
       ],
       "brief": "#maintenance-packages",
-      "accept": "Verify partial and unsupported calls, unchanged panel results and typed boundary definitions. Remove the remaining package diagnostics."
+      "accept": "Verify partial and unsupported calls, unchanged panel results and typed boundary definitions. Remove the remaining package diagnostics.",
+      "context": {
+        "strategy": "fresh"
+      }
     },
     {
       "id": "LINEAGE",
       "title": "Isolate lineage parsing and section assembly",
       "owner": "Lineage",
-      "model": "inherit",
-      "effort": "inherit",
+      "model": "Astra",
+      "effort": "high",
       "after": [
         "SAFE"
       ],
@@ -348,14 +388,17 @@
         "tests/test_lineage.py"
       ],
       "brief": "#maintenance-packages",
-      "accept": "Preserve section defaults, uncertain placements and abstentions. Cover parser failures and remove package diagnostics."
+      "accept": "Preserve section defaults, uncertain placements and abstentions. Cover parser failures and remove package diagnostics.",
+      "context": {
+        "strategy": "fresh"
+      }
     },
     {
       "id": "ANCESTRY",
       "title": "Type the study and separate reporting from computation",
       "owner": "Ancestry",
-      "model": "inherit",
-      "effort": "inherit",
+      "model": "Sol",
+      "effort": "high",
       "after": [
         "SAFE"
       ],
@@ -367,14 +410,17 @@
         "tests/test_ancestry_parity.py"
       ],
       "brief": "#maintenance-packages",
-      "accept": "Verify structured records, comparisons and ties. Preserve frozen results and repeat the independent study when inputs change. Remove package diagnostics."
+      "accept": "Verify structured records, comparisons and ties. Preserve frozen results and repeat the independent study when inputs change. Remove package diagnostics.",
+      "context": {
+        "strategy": "fresh"
+      }
     },
     {
       "id": "PRSTYPES",
       "title": "Finish coverage, scoring and catalog types",
       "owner": "Scoring",
-      "model": "inherit",
-      "effort": "inherit",
+      "model": "Astra",
+      "effort": "high",
       "after": [
         "BOUND"
       ],
@@ -399,14 +445,18 @@
         "tests/test_prs_lock.py"
       ],
       "brief": "#maintenance-packages",
-      "accept": "Type all score and coverage boundaries. Preserve SCORE, cache behavior, racing refresh checks and measured resource use. Remove package diagnostics."
+      "accept": "Type all score and coverage boundaries. Preserve SCORE, cache behavior, racing refresh checks and measured resource use. Remove package diagnostics.",
+      "context": {
+        "strategy": "handoff",
+        "from": "BOUND"
+      }
     },
     {
       "id": "SERVICE",
       "title": "Complete the server and upload checks",
       "owner": "Service",
-      "model": "inherit",
-      "effort": "inherit",
+      "model": "Astra",
+      "effort": "high",
       "after": [
         "SAFE"
       ],
@@ -470,14 +520,18 @@
         "tests/test_service_auth.py"
       ],
       "brief": "#maintenance-packages",
-      "accept": "Separate trait validation, evidence filtering and discovery assembly. Verify authentication, sessions, pagination, error mapping and both public transports. Clear remaining package diagnostics."
+      "accept": "Separate trait validation, evidence filtering and discovery assembly. Verify authentication, sessions, pagination, error mapping and both public transports. Clear remaining package diagnostics.",
+      "context": {
+        "strategy": "handoff",
+        "from": "PAGES"
+      }
     },
     {
       "id": "BUILDERS",
       "title": "Finish the remaining standalone builders",
       "owner": "Offline",
-      "model": "inherit",
-      "effort": "inherit",
+      "model": "Sol",
+      "effort": "high",
       "after": [
         "SAFE"
       ],
@@ -507,14 +561,17 @@
         "tests/test_offline_inputs.py"
       ],
       "brief": "#maintenance-packages",
-      "accept": "Isolate and type file parsing, aggregation and I/O. Verify malformed inputs, empty data, retries and resumable output. Clear package diagnostics."
+      "accept": "Isolate and type file parsing, aggregation and I/O. Verify malformed inputs, empty data, retries and resumable output. Clear package diagnostics.",
+      "context": {
+        "strategy": "fresh"
+      }
     },
     {
       "id": "ENFORCE",
       "title": "Remove static debt allowances and check all sources",
       "owner": "Quality",
-      "model": "inherit",
-      "effort": "inherit",
+      "model": "Sol",
+      "effort": "high",
       "after": [
         "CLINICAL",
         "PGX",
@@ -533,14 +590,18 @@
         "tests/test_import_boundaries.py"
       ],
       "brief": "#enforce",
-      "accept": "Compare all source paths with required CI targets, enforce F and B rules and complexity at most 20, and demonstrate planted scope, import and typing violations are caught."
+      "accept": "Compare all source paths with required CI targets, enforce F and B rules and complexity at most 20, and demonstrate planted scope, import and typing violations are caught.",
+      "context": {
+        "strategy": "handoff",
+        "from": "GUARD"
+      }
     },
     {
       "id": "GUIDE",
       "title": "Document decision owners and short verification commands",
       "owner": "Maintainer",
-      "model": "inherit",
-      "effort": "inherit",
+      "model": "Sol",
+      "effort": "medium",
       "after": [
         "ENFORCE"
       ],
@@ -551,7 +612,11 @@
         "README.md"
       ],
       "brief": "#guide",
-      "accept": "Exercise the documented commands within 60 seconds per area on a prepared clean checkout. Verify owner links, test IDs, cache impact and migration instructions."
+      "accept": "Exercise the documented commands within 60 seconds per area on a prepared clean checkout. Verify owner links, test IDs, cache impact and migration instructions.",
+      "context": {
+        "strategy": "handoff",
+        "from": "ENFORCE"
+      }
     },
     {
       "id": "FREEZE",
@@ -578,57 +643,73 @@
       "id": "VERIFY",
       "title": "Check behavior, contracts, host examples and CI scope",
       "owner": "Reviewer",
-      "model": "inherit",
-      "effort": "inherit",
+      "model": "Astra",
+      "effort": "xhigh",
       "after": [
         "FREEZE"
       ],
       "files": [],
       "brief": "#verify",
       "accept": "Repeat both suite orders, planted faults, mutations, independent results, interface captures and client examples against the same candidate.",
-      "batch": "candidate"
+      "batch": "candidate",
+      "context": {
+        "strategy": "fresh",
+        "independent": true
+      }
     },
     {
       "id": "DRILL",
       "title": "Rehearse upgrade, interruption and rollback",
       "owner": "Recovery reviewer",
-      "model": "inherit",
-      "effort": "inherit",
+      "model": "Astra",
+      "effort": "high",
       "after": [
         "FREEZE"
       ],
       "files": [],
       "brief": "#drill",
       "accept": "Reproduce the upgrade on disposable copies with the retained image. Confirm old and missing inputs, rejected assemblies, active selection, disk and recovery outcomes.",
-      "batch": "candidate"
+      "batch": "candidate",
+      "context": {
+        "strategy": "fresh",
+        "independent": true
+      }
     },
     {
       "id": "LOAD",
       "title": "Verify scored and historical performance",
       "owner": "Performance reviewer",
-      "model": "inherit",
-      "effort": "inherit",
+      "model": "Sol",
+      "effort": "high",
       "after": [
         "FREEZE"
       ],
       "files": [],
       "brief": "#load",
       "accept": "Run existing full comparisons and five scored pairs with workload parity. Verify successful phases, memory limits, timing and warning dispositions.",
-      "batch": "candidate"
+      "batch": "candidate",
+      "context": {
+        "strategy": "fresh",
+        "independent": true
+      }
     },
     {
       "id": "CHANGE",
       "title": "Test whether another contributor can safely change two rules",
       "owner": "Contributor",
-      "model": "inherit",
-      "effort": "inherit",
+      "model": "Sol",
+      "effort": "high",
       "after": [
         "FREEZE"
       ],
       "files": [],
       "brief": "#change",
       "accept": "In a disposable copy demonstrate the guide, two failures and localized edits and reruns within the time limits. Record assistance and discard the trial edits.",
-      "batch": "candidate"
+      "batch": "candidate",
+      "context": {
+        "strategy": "fresh",
+        "independent": true
+      }
     },
     {
       "id": "REVIEW",
