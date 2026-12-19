@@ -19,6 +19,7 @@ import os
 import re
 import shutil
 import sqlite3
+import tarfile
 import tempfile
 import unittest
 import zipfile
@@ -605,6 +606,43 @@ class BuildYTests(unittest.TestCase):
         a, _ = B.build_y(*_tiny_y_inputs(), limits=_TINY_LIMITS)
         b, _ = B.build_y(*_tiny_y_inputs(), limits=_TINY_LIMITS)
         self.assertEqual(B.dumps(a), B.dumps(b))
+
+    def test_yfull_reader_rejects_bad_shapes_but_keeps_empty_defaults(self):
+        """Why: a bad source must use the build failure path before emitting a partial tree."""
+        for data, reason in [
+            (None, "node 0 is not an object"),
+            ({"id": 2}, "node 0 has invalid id or snps"),
+            ({"snps": ["a"]}, "node 0 has invalid id or snps"),
+            ({"children": "abc"}, "node 0 has invalid children"),
+            ({"children": [{}, None]}, "node 2 is not an object"),
+        ]:
+            with self.subTest(data=data), self.assertRaisesRegex(B.BuildError, reason):
+                B.read_yfull_tree(data)
+        for root in ({}, {"id": None, "snps": None, "children": None}):
+            self.assertEqual(B.read_yfull_tree(root), _ytree([("Y-Adam", -1, [])]))
+
+    def test_poznik_expected_members_must_be_files(self):
+        """Why: a matching directory name cannot supply a branch or ancestral allele."""
+        branch = "snps.unpolarized.a.txt"
+        ancestral = "snps.global.ancestral.alleles.txt"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "input.tar.gz")
+            for directory in (None, branch, ancestral):
+                with tarfile.open(path, "w:gz") as archive:
+                    for name, body in [(branch, b"3 100 C T ."), (ancestral, b"100 C")]:
+                        member = tarfile.TarInfo(name)
+                        if name == directory:
+                            member.type = tarfile.DIRTYPE
+                            archive.addfile(member)
+                        else:
+                            member.size = len(body)
+                            archive.addfile(member, io.BytesIO(body))
+                if directory is None:
+                    self.assertEqual(B.read_poznik_tar(path), (["3 100 C T ."], "100 C"))
+                else:
+                    with self.subTest(name=directory), self.assertRaisesRegex(
+                            B.BuildError, re.escape(directory) + " is not a readable file"):
+                        B.read_poznik_tar(path)
 
     def test_yfull_version_is_measured(self):
         """Why: the YFull tree updates monthly; the recorded version must be the file's."""
@@ -2414,6 +2452,61 @@ class ArchaicTests(_Base):
 
 # ── tool level ────────────────────────────────────────────────────────────────────────
 class ToolTests(_Base):
+    def test_missing_panels_keep_section_defaults_and_y_check(self):
+        """Why: a missing panel must not look like a negative result or hide the Y check."""
+        self.genome([])
+        L._MT_PATH, L._Y_PATH, L._ARCHAIC_PATH = [
+            os.path.join(self.tmp, name) for name in ("mt", "y", "archaic")]
+        out = run(L.lineage(population=" eur "))
+        self.assertEqual((out.population, out.population_source, out.notes), ("EUR", "caller", []))
+        self.assertEqual(out.maternal, L.MaternalSection(
+            reason="the mitochondrial tree bundle (lineage_mt.json) is not available on this server"))
+        self.assertEqual(out.paternal, L.PaternalSection(
+            reason="the paternal-line marker bundle (lineage_y.json) is not available on this server",
+            y_check=L.YCheck(y_detected=False, y_calls=0, y_calls_min=1000)))
+        self.assertEqual(out.archaic, L.ArchaicSection(
+            reason="the archaic-allele panel is not available on this server"))
+        self.assertEqual(out.finer_ancestry, L.FinerAncestrySection(
+            reason=finer_ancestry.REASON_NOT_INSTALLED))
+
+    def test_first_invalid_field_wins_and_only_valid_items_reserve_sites(self):
+        """Why: operators need the same first repair to make for each broken bundle."""
+        self.genome([("3", 1000, "T", "C", "0/1")])
+        mt, _ = B.build_mt(_tiny_files(), expected=_NO_EXPECT)
+        mt.update(weights={"100G": True}, rules=[[[], []]], nodes=[None])
+        y = dict(_y_bundle(), callable_mask=[[True, 1]], nodes=[None])
+        L._MT_PATH = self.write("mt.json", mt)
+        L._Y_PATH = self.write("y.json", y)
+        L._ARCHAIC_PATH = self.write("panel.json", _panel([
+            _item(id="broken", snps=[dict(_item()["snps"][0], pos=True, strand="-")],
+                  frequency={}),
+            _item(sentence="", caveats=[]), _item(), _item(), _item(id="duplicate")]))
+        out = run(L.lineage(population="EUR"))
+        self.assertTrue(out.maternal.reason.endswith("invalid: weight '100G'"))
+        self.assertTrue(out.paternal.reason.endswith("invalid: callable_mask malformed"))
+        self.assertEqual([(i.id, i.copies) for i in out.archaic.items], [("synthetic_haplo", 1)])
+        self.assertEqual(out.notes, [
+            "4 archaic panel items skipped as malformed (broken, synthetic_haplo, "
+            "synthetic_haplo, duplicate): bad_sentence, bad_snps.pos, duplicate_id, duplicate_site"])
+        L._reset_caches()
+        self.write("mt.json", dict(mt, weights={}))
+        self.write("y.json", dict(y, callable_mask=MASK))
+        out = run(L.lineage(population="EUR"))
+        self.assertTrue(out.maternal.reason.endswith("invalid: rule 0"))
+        self.assertTrue(out.paternal.reason.endswith("invalid: node 0"))
+
+    def test_filtered_y_rows_and_split_calls_keep_their_own_classification(self):
+        """Why: a dropped row cannot take a usable sibling's place or lower its quality."""
+        self.genome(_filler() + [_der("a1", filt="FAIL", dp=1),
+                                ("chrY", M["a1"][1], "C", "G", "0/0", "PASS", 1, 1),
+                                _der("a1"), _der("a2")])
+        L._Y_PATH = self.write("y.json", _y_bundle())
+        p = run(L.lineage(population="EUR")).paternal
+        self.assertEqual(p.haplogroup, "A")
+        self.assertEqual(p.path[-1].derived_markers, ["a1", "a2"])
+        self.assertEqual(p.stats.low_confidence_rows, 0)
+        self.assertEqual(p.stats.nonhet_calls_in_mask, 1002)
+
     def test_finer_ancestry_without_a_panel_says_so_and_claims_nothing(self):
         """Why: the panel is a separate download (D7/D14), so until it is installed the
         section must say that plainly and leave every other field empty rather than offer a

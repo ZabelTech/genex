@@ -14,7 +14,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 BLOCKED = ("mcp", "fastapi", "mcp_server.app", "mcp_server.server", "mcp_server.tools", "webapp")
-OFFLINE = ("pmid_metadata", "prepare_catalogs", "rsid_to_pmid",
+OFFLINE = ("build_lineage_data", "mcp_server.lineage_placement",
+           "pmid_metadata", "prepare_catalogs", "rsid_to_pmid",
            "build_snpedia_db", "ncbi_eutils", "pmc_fulltext",
            "build_pubtypes", "build_search_index", "build_snpedia",
            "build_ld_blocks", "build_litvar", "build_mesh", "build_pop_freq",
