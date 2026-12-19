@@ -39,6 +39,22 @@ class OfflineLiteratureInputsTests(unittest.TestCase):
         self.assertEqual(set(meta), {"source", "built_utc", "rsid_variants", "pairs", "pairs_raw"})
         self.assertEqual((meta["rsid_variants"], meta["pairs"], meta["pairs_raw"]), ("3", "4", "6"))
 
+    def test_litvar_reports_malformed_records_without_losing_valid_pmids(self):
+        src, db = self.root / "source.gz", self.root / "litvar.db"
+        src.write_bytes(gzip.compress(
+            b'[]\nnull\n17\nnot-json\n{"rsid":"rs3","pmids":"84"}\n'
+            b'{"rsid":"rs4","pmids":{"84":1}}\n'
+            b'{"rsid":"rs1","pmids":[17,"23","",null,true,{"pmid":99},-14,1.2]}\n'
+            b'{"rsid":"rs2","pmids":["invalid"]}\n{"rsid":"rs1","pmids":[17]}\n'))
+        self.assertEqual(build_litvar.build(str(src), str(db)), (2, 2))
+        with closing(sqlite3.connect(db)) as conn:
+            self.assertEqual(conn.execute("SELECT rsid, pmid FROM rsid2pmid ORDER BY rowid")
+                             .fetchall(), [("rs1", "17"), ("rs1", "23")])
+            meta = dict(conn.execute("SELECT key, value FROM meta"))
+        self.assertEqual((meta["rsid_variants"], meta["pairs"], meta["pairs_raw"]), ("2", "2", "3"))
+        self.assertIn("6 malformed LitVar record(s) and 7 invalid PMID value(s)",
+                      self.stderr.getvalue())
+
     def test_empty_litvar_dump_writes_a_queryable_empty_index(self):
         src, db = self.root / "source.gz", self.root / "litvar.db"
         src.write_bytes(gzip.compress(b"\n[\n]\n"))

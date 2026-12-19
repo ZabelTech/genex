@@ -68,30 +68,53 @@ def normalize_rsid(value: object) -> str | None:
     return f"rs{int(m.group(1))}" if m else None
 
 
-def _parse_record(line: str) -> tuple[str, list[str]] | None:
+class _MalformedRecord(ValueError):
+    """The dump contains a line that cannot represent a variant record."""
+
+
+def _parse_record(line: str) -> tuple[str, list[str], int] | None:
     line = line.strip().rstrip(",")
     if not line or line in ("[", "]"):
         return None
     try:
-        record = json.loads(line)
-    except json.JSONDecodeError:
-        return None
+        record: object = json.loads(line)
+    except ValueError as exc:
+        raise _MalformedRecord("invalid JSON") from exc
+    if not isinstance(record, dict):
+        raise _MalformedRecord("variant must be an object")
     rsid = normalize_rsid(record.get("rsid"))
     if rsid is None:
         return None
-    pmids = record.get("pmids") or []
-    return (rsid, [str(pmid) for pmid in pmids]) if pmids else None
+    values: object = record.get("pmids")
+    if values is None:
+        return None
+    if not isinstance(values, list):
+        raise _MalformedRecord("pmids must be an array")
+    pmids = []
+    for value in values:
+        if isinstance(value, (str, int)):
+            pmid = str(value)
+            if pmid.isdecimal():
+                pmids.append(pmid)
+    return rsid, pmids, len(values) - len(pmids)
 
 
 def _insert_pairs(lines: Iterable[str], conn: sqlite3.Connection) -> tuple[int, int]:
-    variants = pairs = 0
+    variants = pairs = bad_records = bad_pmids = 0
     batch: list[tuple[str, str]] = []
     t0 = time.time()
     for line_number, line in enumerate(lines, start=1):
-        record = _parse_record(line)
+        try:
+            record = _parse_record(line)
+        except _MalformedRecord:
+            bad_records += 1
+            continue
         if record is None:
             continue
-        rsid, pmids = record
+        rsid, pmids, invalid = record
+        bad_pmids += invalid
+        if not pmids:
+            continue
         variants += 1
         pairs += len(pmids)
         batch.extend((rsid, pmid) for pmid in pmids)
@@ -104,6 +127,9 @@ def _insert_pairs(lines: Iterable[str], conn: sqlite3.Connection) -> tuple[int, 
     if batch:
         conn.executemany("INSERT INTO rsid2pmid(rsid,pmid) VALUES (?,?)", batch)
     print(file=sys.stderr)
+    if bad_records or bad_pmids:
+        print(f"WARNING: skipped {bad_records:,} malformed LitVar record(s) and "
+              f"{bad_pmids:,} invalid PMID value(s)", file=sys.stderr)
     return variants, pairs
 
 
