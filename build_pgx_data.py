@@ -35,9 +35,8 @@ import urllib.request
 from decimal import Decimal
 
 from mcp_server import config
-from mcp_server.pgx import (SINGLE_VARIANT_GENES, SUPPORTED_DIPLOTYPE_GENES,
-                            SUPPORTED_GENES, canonical_score, function_key, is_numeric,
-                            trim_min)
+from mcp_server.pgx import (SINGLE_VARIANT_GENES, SUPPORTED_GENES, canonical_score,
+                            function_key, is_numeric, trim_min)
 
 REPO = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_OUTPUT = os.path.join(REPO, "mcp_server", "pgx_panel.json")
