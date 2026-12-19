@@ -40,11 +40,14 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import closing
 from multiprocessing import shared_memory
 from pathlib import Path
+from typing import TYPE_CHECKING, IO, Literal, NamedTuple, TypedDict
 
 import numpy as np
+from numpy.typing import NDArray
 
 from mcp_server import scoring
 from mcp_server.config import catalog_sig
@@ -53,17 +56,54 @@ from mcp_server.genotypes import gt_alleles
 from mcp_server.prs_store import freq_expr
 from mcp_server.scoring import effect_dosage, split_dosage
 
+if TYPE_CHECKING:
+    from multiprocessing.synchronize import Lock
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 PRS_DB = str(SCRIPT_DIR / "data" / "prs.db")
 _MAX_LATTICE = 1001  # downsample big panels to this many sorted breakpoints
 
+_Position = tuple[str, int]
+_AlleleKey = tuple[str, int, str, str | None]
+_PanelRecord = (tuple[str, str, Literal["bi"], NDArray[np.int8]]
+                | tuple[str, str, Literal["cx"], list[str]])
+_Site = _PanelRecord | tuple[None, None, Literal["split"], list[_PanelRecord]]
+_Sites = dict[_Position, _Site]
+_Frequencies = dict[_AlleleKey, float]
+_References = dict[_AlleleKey, str | None]
+_FrequencyRow = tuple[float, *_AlleleKey]
+_ReferenceRow = tuple[str | None, *_AlleleKey]
+_Region = tuple[str, int, int]
+_ChunkTask = tuple[str, str, *_Region, int, bool]
+
+
+class _Term(NamedTuple):
+    chrom: str
+    pos: int
+    effect: str
+    other: str | None
+    weight: float
+    frequency: float | None
+
+
+class _Model(TypedDict):
+    weight_type: str | None
+    variants: list[_Term]
+
+
+class _Worker(TypedDict):
+    arr: NDArray[np.float64]
+    lock: Lock
+    sid_row: dict[str, int]
+
+
 # Set in the parent BEFORE the worker Pool is forked, so workers inherit it: the
 # shared-memory raw-score accumulator + its lock + the score_id->row map. See
 # build_parallel — workers add their partials in place here instead of shipping vectors.
-_W: dict = {}
+_W: _Worker | None = None
 
 
-def _open(path: str):
+def _open(path: str) -> IO[str]:
     return gzip.open(path, "rt") if path.endswith(".gz") else open(path)
 
 
@@ -83,18 +123,18 @@ def load_samples(path: str) -> dict[str, str]:
     return out
 
 
-def _freq_sql(conn, fill_eaf: bool) -> str:
+def _freq_sql(conn: sqlite3.Connection, fill_eaf: bool) -> str:
     """Imputation frequency column for the panel side. A --fill-eaf run recomputes the
     panel frequency, so it reads only the catalog's value; any other build reuses the
     stored panel_eaf, exactly as the genome precompute does."""
     return "effect_allele_freq" if fill_eaf else freq_expr(conn)
 
 
-def load_models(prs_db: str, fill_eaf: bool = False) -> dict[str, dict]:
+def load_models(prs_db: str, fill_eaf: bool = False) -> dict[str, _Model]:
     """Keep every stored weight, even where contig spellings share a lookup key."""
     conn = sqlite3.connect(prs_db)
     conn.row_factory = sqlite3.Row
-    out: dict[str, dict] = {}
+    out: dict[str, _Model] = {}
     try:
         for r in conn.execute("SELECT score_id, weight_type FROM prs_scores"):
             out[r["score_id"]] = {"weight_type": r["weight_type"], "variants": []}
@@ -103,13 +143,15 @@ def load_models(prs_db: str, fill_eaf: bool = False) -> dict[str, dict]:
                               "FROM prs_models ORDER BY score_id,chrom,pos"):
             s = out.get(r["score_id"])
             if s is not None:
-                s["variants"].append(tuple(r)[1:])
+                s["variants"].append(_Term(*r[1:]))
     finally:
         conn.close()
     return out
 
 
-def _parse_site(f: list[str], positions: set, n_samples=None):
+def _parse_site(
+    f: list[str], positions: set[_Position], n_samples: int | None = None,
+) -> tuple[_Position, _PanelRecord] | None:
     """One split VCF data row -> ((chrom,pos),(ref,alt,kind,data)) or None when off-target.
     Shared by the streaming reader and the per-region parallel workers.
       - kind='bi' (biallelic SNP): data = int8 ALT-allele dosage per sample (0/1/2; -1
@@ -144,7 +186,7 @@ def _parse_site(f: list[str], positions: set, n_samples=None):
     return (chrom, pos), (ref, alt, "cx", gts)
 
 
-def _add_site(sites, parsed):
+def _add_site(sites: _Sites, parsed: tuple[_Position, _PanelRecord]) -> None:
     """Retain co-located records for per-sample resolution instead of last row wins."""
     key, row = parsed
     prior = sites.get(key)
@@ -156,20 +198,24 @@ def _add_site(sites, parsed):
     sites[key] = (None, None, "split", records)
 
 
-def _panel_calls(records, i):
-    for ref, alt, kind, data in records:
-        if kind == "bi":
-            alleles = ((ref, ref), (ref, alt), (alt, alt), None)[int(data[i])]
+def _panel_calls(
+    records: list[_PanelRecord], i: int,
+) -> Iterator[tuple[str, str, Sequence[str] | None]]:
+    for record in records:
+        ref, alt = record[0], record[1]
+        alleles: Sequence[str] | None
+        if record[2] == "bi":
+            alleles = ((ref, ref), (ref, alt), (alt, alt), None)[int(record[3][i])]
         else:
-            alleles = gt_alleles(data[i], ref, alt)
+            alleles = gt_alleles(record[3][i], ref, alt)
         yield ref, alt, alleles
 
 
-def read_panel(vcf: str, positions: set) -> tuple[list[str], dict]:
+def read_panel(vcf: str, positions: set[_Position]) -> tuple[list[str], _Sites]:
     """Stream a VCF, keeping only rows at `positions`. Returns (samples, sites); see
     _parse_site for the per-site shape."""
     samples: list[str] = []
-    sites: dict = {}
+    sites: _Sites = {}
     with _open(vcf) as fh:
         for line in fh:
             if line.startswith("##"):
@@ -184,19 +230,21 @@ def read_panel(vcf: str, positions: set) -> tuple[list[str], dict]:
     return samples, sites
 
 
-def _bi_eff(ea, oa, ref, alt, altcount, imp):
+def _bi_eff(ea: str, oa: str | None, ref: str, alt: str,
+            altcount: NDArray[np.int8], imp: float) -> NDArray[np.float64]:
     """Effect-allele dosage vector for a biallelic SNP from its ALT-dosage `altcount`
     (0/1/2; -1 missing), imputing `imp` for missing samples and for genotypes the shared
     `effect_dosage` can't match. The site has only three genotypes, so each is scored once
     with `effect_dosage` and mapped over the samples: every orientation (incl. a
     multi-allelic or missing other_allele) is vectorised and identical to the scalar path."""
-    lut = [effect_dosage(g, ea, oa, (ref, alt))[0]
-           for g in ((ref, ref), (ref, alt), (alt, alt))]
-    lut = np.array([imp if d is None else d for d in lut] + [imp], dtype=np.float64)
+    dosages = [effect_dosage(g, ea, oa, (ref, alt))[0]
+               for g in ((ref, ref), (ref, alt), (alt, alt))]
+    lut = np.array([imp if d is None else d for d in dosages] + [imp], dtype=np.float64)
     return lut[np.where(altcount < 0, 3, altcount)]   # index 3 = missing -> imp
 
 
-def _cx_eff(ea, oa, ref, alt, gts, imp):
+def _cx_eff(ea: str, oa: str | None, ref: str, alt: str,
+            gts: list[str], imp: float) -> NDArray[np.float64]:
     """Effect-allele dosage vector for a multi-allelic / indel site, per sample."""
     out = np.empty(len(gts), dtype=np.float64)
     for i, gt in enumerate(gts):
@@ -206,7 +254,7 @@ def _cx_eff(ea, oa, ref, alt, gts, imp):
     return out
 
 
-def _model_ref(site, ea, oa):
+def _model_ref(site: _Site, ea: str, oa: str | None) -> str | None:
     """Only backfill a reference this model could score as a diploid 0/0.
 
     For instance, an anchored deletion carries no reference evidence for
@@ -218,8 +266,9 @@ def _model_ref(site, ea, oa):
     return matched.pop() if len(matched) == 1 else None
 
 
-def _accumulate(variant_iter, weight_type: str, raw: np.ndarray, sites: dict,
-                eaf: dict | None = None, refs: dict | None = None) -> np.ndarray:
+def _accumulate(variant_iter: Iterable[_Term], weight_type: str | None,
+                raw: NDArray[np.float64], sites: _Sites, eaf: _Frequencies | None = None,
+                refs: _References | None = None) -> NDArray[np.float64]:
     """Add Σ wᵢ·dosageᵢ into `raw` for `variant_iter` (yields (chrom,pos,ea,oa,w,freq)).
     A model site absent from the panel is mean-imputed for every sample (a uniform
     shift). Matches the scalar/query-time semantics exactly. Because scoring is additive
@@ -245,14 +294,15 @@ def _accumulate(variant_iter, weight_type: str, raw: np.ndarray, sites: dict,
         key = (chrom, pos, ea, oa)
         if refs is not None and key not in refs:
             refs[key] = _model_ref(site, ea, oa)
-        sref, salt, kind, data = site
-        if kind == "bi":
-            eff = _bi_eff(ea, oa, sref, salt, data, np.nan)
-        elif kind == "split":
-            eff = np.array([split_dosage(_panel_calls(data, i), ea, oa)[0]
+        if site[2] == "bi":
+            sref, salt, _, counts = site
+            eff = _bi_eff(ea, oa, sref, salt, counts, np.nan)
+        elif site[2] == "split":
+            eff = np.array([split_dosage(_panel_calls(site[3], i), ea, oa)[0]
                             for i in range(len(raw))], dtype=np.float64)
         else:
-            eff = _cx_eff(ea, oa, sref, salt, data, np.nan)
+            sref, salt, _, genotypes = site
+            eff = _cx_eff(ea, oa, sref, salt, genotypes, np.nan)
         miss = np.isnan(eff)              # missing genotype or unmatchable call
         if freq is None and eaf is not None and not miss.all():
             freq = float(eff[~miss].mean()) / 2.0
@@ -268,7 +318,7 @@ _EAF_UPDATE = ("UPDATE prs_models SET panel_eaf=? WHERE chrom=? AND pos=? AND "
                "effect_allele=? AND other_allele IS ? AND effect_allele_freq IS NULL")
 
 
-def _prepare_fill(conn) -> None:
+def _prepare_fill(conn: sqlite3.Connection) -> None:
     """Start of a --fill-eaf run: ensure prs_meta + the panel_eaf column, drop the
     version stamp (an interrupted run must not leave prs.db marked current), clear old
     panel_eaf values (a site no longer in the panel must not keep a stale frequency the
@@ -293,7 +343,7 @@ def _prepare_fill(conn) -> None:
     conn.commit()
 
 
-def _stamp_current(conn, panel_name: str) -> None:
+def _stamp_current(conn: sqlite3.Connection, panel_name: str) -> None:
     """End of a successful --fill-eaf run: distributions + panel_eaf match this code."""
     conn.executemany("INSERT OR REPLACE INTO prs_meta VALUES (?,?)",
                      [("distributions_version", str(scoring.SCORING_VERSION)),
@@ -301,7 +351,22 @@ def _stamp_current(conn, panel_name: str) -> None:
     conn.commit()
 
 
-def _persist_eaf(conn, rows) -> int:
+def _reference_row(line: str) -> _ReferenceRow:
+    """Decode one private worker result before applying the reference backfill."""
+    match json.loads(line):
+        case [(str() | None) as ref, str() as ch, int() as pos, str() as ea, (str() | None) as oa]:
+            return ref, ch, pos, ea, oa
+    raise ValueError("invalid panel reference row")
+
+
+def _frequency_row(line: str) -> _FrequencyRow:
+    match json.loads(line):
+        case [float() as freq, str() as ch, int() as pos, str() as ea, (str() | None) as oa]:
+            return freq, ch, pos, ea, oa
+    raise ValueError("invalid panel frequency row")
+
+
+def _persist_eaf(conn: sqlite3.Connection, rows: Iterable[_FrequencyRow]) -> int:
     """Write panel effect-allele frequencies (rows of (eaf, chrom, pos, ea, oa)) into
     prs_models.panel_eaf for rows without a catalog frequency (catalog values untouched).
     Keyed on (chrom,pos) (idx_prs_models_pos) + the allele pair, so every score sharing
@@ -310,7 +375,8 @@ def _persist_eaf(conn, rows) -> int:
     return _persist_panel_values(conn, _EAF_UPDATE, rows)
 
 
-def _persist_panel_values(conn, sql, rows):
+def _persist_panel_values(conn: sqlite3.Connection, sql: str,
+                          rows: Iterable[_FrequencyRow | _ReferenceRow]) -> int:
     """Bound the rollback journal during both panel-derived backfills."""
     n, batch = 0, []
     for r in rows:
@@ -327,7 +393,7 @@ def _persist_panel_values(conn, sql, rows):
     return n
 
 
-def _lattice(raws) -> list[float]:
+def _lattice(raws: NDArray[np.float64]) -> list[float]:
     raws = np.sort(np.asarray(raws, dtype=np.float64))
     n = len(raws)
     if n <= _MAX_LATTICE:
@@ -336,7 +402,9 @@ def _lattice(raws) -> list[float]:
     return [float(raws[round(i * step)]) for i in range(_MAX_LATTICE)]
 
 
-def _population_indices(samples, sample_pop, min_n, fill_eaf):
+def _population_indices(
+    samples: list[str], sample_pop: dict[str, str], min_n: int, fill_eaf: bool,
+) -> dict[str, NDArray[np.intp]]:
     """Check that the requested rebuild has a viable cohort before clearing data."""
     if not samples or len(set(samples)) != len(samples):
         raise ValueError("the panel must contain distinct sample names")
@@ -350,18 +418,44 @@ def _population_indices(samples, sample_pop, min_n, fill_eaf):
     return {p: np.array(ix) for p, ix in groups.items()}
 
 
-def _invalidate_plain_build(conn):
+def _invalidate_plain_build(conn: sqlite3.Connection) -> None:
     """A plain build cannot inherit an old --fill-eaf stamp."""
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='prs_meta'").fetchone():
         conn.execute("DELETE FROM prs_meta WHERE key='distributions_version'")
 
 
+def _write_distributions(
+    conn: sqlite3.Connection, vectors: Iterable[tuple[str, NDArray[np.float64]]],
+    pop_idx: dict[str, NDArray[np.intp]], panel_name: str, min_n: int,
+    force: bool, fill_eaf: bool,
+) -> tuple[int, int]:
+    """Apply the same resume, population size and version rules to either builder."""
+    existing: set[tuple[str, str]] = set()
+    if not force:
+        existing = set(conn.execute(
+            "SELECT score_id,reference_population FROM prs_distributions"))
+    written = skipped = 0
+    for sid, raw in vectors:
+        for pop, idx in pop_idx.items():
+            if len(idx) < min_n or (sid, pop) in existing:
+                skipped += 1
+                continue
+            conn.execute(
+                "INSERT OR REPLACE INTO prs_distributions VALUES (?,?,?,?,?)",
+                (sid, pop, json.dumps(_lattice(raw[idx])), panel_name, len(idx)))
+            written += 1
+    if written and not fill_eaf:
+        _invalidate_plain_build(conn)
+    conn.commit()
+    return written, skipped
+
+
 def build(prs_db: str, vcf: str, samples_path: str, panel_name: str,
-          min_n: int, force: bool, fill_eaf: bool = False) -> dict:
+          min_n: int, force: bool, fill_eaf: bool = False) -> dict[str, int]:
     original = catalog_sig(prs_db)
     models = load_models(prs_db, fill_eaf)
     sample_pop = load_samples(samples_path)
-    positions = {(chrom_key(row[0]), row[1])
+    positions = {(chrom_key(row.chrom), row.pos)
                  for m in models.values() for row in m["variants"]}
     panel_samples, sites = read_panel(vcf, positions)
     n = len(panel_samples)
@@ -374,38 +468,20 @@ def build(prs_db: str, vcf: str, samples_path: str, panel_name: str,
             raise ValueError("score catalog is empty")
         with closing(sqlite3.connect(prs_db)) as c:
             _prepare_fill(c)
-    conn = sqlite3.connect(prs_db)
-    conn.row_factory = sqlite3.Row
 
-    refs = {}
-    existing = set()
-    if not force:
-        existing = {(r["score_id"], r["reference_population"]) for r in
-                    conn.execute("SELECT score_id,reference_population FROM prs_distributions")}
-    written = skipped = 0
-    eaf = {} if fill_eaf else None
-    try:
-        for sid, m in models.items():
-            raw = _accumulate(m["variants"], m["weight_type"], np.zeros(n), sites, eaf, refs)
-            for pop, idx in pop_idx.items():
-                if len(idx) < min_n or (sid, pop) in existing:
-                    skipped += 1
-                    continue
-                conn.execute(
-                    "INSERT OR REPLACE INTO prs_distributions VALUES (?,?,?,?,?)",
-                    (sid, pop, json.dumps(_lattice(raw[idx])), panel_name, len(idx)))
-                written += 1
-        if written and not fill_eaf:
-            _invalidate_plain_build(conn)
-        conn.commit()
+    refs: _References = {}
+    eaf: _Frequencies | None = {} if fill_eaf else None
+    with closing(sqlite3.connect(prs_db)) as conn:
+        vectors = ((sid, _accumulate(m["variants"], m["weight_type"], np.zeros(n),
+                                     sites, eaf, refs)) for sid, m in models.items())
+        written, skipped = _write_distributions(
+            conn, vectors, pop_idx, panel_name, min_n, force, fill_eaf)
         if written:
             _persist_panel_values(conn, _REF_UPDATE, ((v, *key) for key, v in refs.items()))
         if eaf:
             _persist_eaf(conn, ((v, *key) for key, v in eaf.items()))
         if fill_eaf:
             _stamp_current(conn, panel_name)
-    finally:
-        conn.close()
     return {"written": written, "skipped": skipped,
             "samples": len(panel_samples), "scores": len(models),
             "eaf_filled": len(eaf or ())}
@@ -473,7 +549,7 @@ def _subset_panel(vcf: str, samples_path: str, population: str) -> str:
     return out
 
 
-def _chunks(prs_db: str, target: int, max_per_chunk: int | None = None) -> list[tuple]:
+def _chunks(prs_db: str, target: int, max_per_chunk: int | None = None) -> list[_Region]:
     """Partition model positions into ~`target` contiguous (chrom, lo, hi) regions,
     balanced by variant count. Regions are non-overlapping and cover every model site,
     so each site is scored by exactly one worker (no double count, no gap). `max_per_chunk`
@@ -507,7 +583,7 @@ def _chunks(prs_db: str, target: int, max_per_chunk: int | None = None) -> list[
         conn.close()
 
 
-def _score_chunk(task):
+def _score_chunk(task: _ChunkTask) -> tuple[list[_ReferenceRow], list[_FrequencyRow]]:
     """Worker: score every score's variants in one genomic region against the panel and
     ADD each score's partial raw vector in place into the shared-memory accumulator
     (_W['arr'], one row per score) under _W['lock'] — so per-score vectors are never
@@ -524,18 +600,20 @@ def _score_chunk(task):
     conn = sqlite3.connect(f"file:{prs_db}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     try:
-        wtype = {r["score_id"]: r["weight_type"]
-                 for r in conn.execute("SELECT score_id, weight_type FROM prs_scores")}
-        byscore, positions = {}, set()
+        wtype: dict[str, str | None] = {
+            r["score_id"]: r["weight_type"]
+            for r in conn.execute("SELECT score_id, weight_type FROM prs_scores")}
+        byscore: dict[str, list[_Term]] = {}
+        positions: set[_Position] = set()
         for r in conn.execute(
                 "SELECT score_id,chrom,pos,effect_allele,other_allele,weight,"
                 f"{_freq_sql(conn, fill_eaf)} AS effect_allele_freq FROM prs_models "
                 "WHERE chrom=? AND pos BETWEEN ? AND ? ORDER BY pos", (chrom, lo, hi)):
-            byscore.setdefault(r["score_id"], []).append(tuple(r)[1:])
+            byscore.setdefault(r["score_id"], []).append(_Term(*r[1:]))
             positions.add((chrom_key(r["chrom"]), r["pos"]))
     finally:
         conn.close()
-    sites = {}
+    sites: _Sites = {}
     if positions:
         # -T (targets file) makes bcftools emit only the chunk's model sites instead of
         # every panel variant in the span. -r still index-jumps to the region.
@@ -552,6 +630,7 @@ def _score_chunk(task):
             with subprocess.Popen(
                     ["bcftools", "view", "-H", "-r", regions, "-T", tf.name, vcf],
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as proc:
+                assert proc.stdout is not None  # stdout=PIPE above
                 for line in proc.stdout:
                     parsed = _parse_site(line.rstrip("\r\n").split("\t"), positions, n)
                     if parsed:
@@ -560,13 +639,15 @@ def _score_chunk(task):
                 raise subprocess.CalledProcessError(proc.returncode, "bcftools view")
         finally:
             os.unlink(tf.name)
-    refs = {}
+    refs: _References = {}
     # Sum each score's partial locally, then add into the shared matrix under the lock
     # (held only for the fast vector-adds, not the parse/score above). Concurrent regions
     # contribute to the same score row, so the add must be serialised.
-    eaf = {} if fill_eaf else None
+    eaf: _Frequencies | None = {} if fill_eaf else None
     local = {sid: _accumulate(vs, wtype.get(sid), np.zeros(n), sites, eaf, refs)
              for sid, vs in byscore.items()}
+    if _W is None:
+        raise RuntimeError("missing panel worker state")
     arr, lock, sid_row = _W["arr"], _W["lock"], _W["sid_row"]
     with lock:
         for sid, vec in local.items():
@@ -577,7 +658,7 @@ def _score_chunk(task):
 
 def build_parallel(prs_db: str, vcf: str, samples_path: str, panel_name: str,
                    min_n: int, force: bool, jobs: int, worker_mb: int = 256,
-                   fill_eaf: bool = False) -> dict:
+                   fill_eaf: bool = False) -> dict[str, int]:
     """Same result as build(), fanned out across `jobs` worker processes by genomic
     region. Each worker parses+scores its region (the parse was the bottleneck) and adds
     its partials straight into a shared-memory raw-score matrix (scoring is additive over
@@ -589,8 +670,9 @@ def build_parallel(prs_db: str, vcf: str, samples_path: str, panel_name: str,
                                worker_mb, fill_eaf, workdir)
 
 
-def _parallel_build(prs_db, vcf, samples_path, panel_name, min_n, force, jobs,
-                    worker_mb, fill_eaf, workdir):
+def _parallel_build(prs_db: str, vcf: str, samples_path: str, panel_name: str,
+                    min_n: int, force: bool, jobs: int, worker_mb: int,
+                    fill_eaf: bool, workdir: str) -> dict[str, int]:
     original = catalog_sig(prs_db)
     samples = _panel_samples(vcf)
     n = len(samples)
@@ -611,7 +693,7 @@ def _parallel_build(prs_db, vcf, samples_path, panel_name, min_n, force, jobs,
           f"(~{jobs * _RSS_FACTOR * max_per_chunk * (n + 128) >> 20} MB est. peak RSS at "
           f"{jobs} workers)", file=sys.stderr)
     conn0 = sqlite3.connect(f"file:{prs_db}?mode=ro", uri=True)
-    all_ids = [r[0] for r in conn0.execute("SELECT score_id FROM prs_scores")]
+    all_ids: list[str] = [r[0] for r in conn0.execute("SELECT score_id FROM prs_scores")]
     conn0.close()
     n_scores = len(all_ids)
     if not n_scores:
@@ -643,12 +725,12 @@ def _parallel_build(prs_db, vcf, samples_path, panel_name, min_n, force, jobs,
                     pool.imap_unordered(_score_chunk, tasks), 1):
                 for row in refmap:
                     rf.write(json.dumps(row) + "\n")
-                for row in eafmap:            # json: other_allele may be None
-                    ef.write(json.dumps(row) + "\n")
+                for frequency in eafmap:            # json: other_allele may be None
+                    ef.write(json.dumps(frequency) + "\n")
                 print(f"  scored region {i}/{len(tasks)}", file=sys.stderr, flush=True)
         raw_total = arr.copy()  # detach before the shared block is freed
     finally:
-        _W = {}
+        _W = None
         del arr  # release the buffer export so shm.close() doesn't BufferError
         shm.close()
         shm.unlink()
@@ -658,30 +740,16 @@ def _parallel_build(prs_db, vcf, samples_path, panel_name, min_n, force, jobs,
     with closing(sqlite3.connect(prs_db)) as conn:
         if fill_eaf:
             _prepare_fill(conn)
-        existing = set()
-        if not force:
-            existing = set(conn.execute(
-                "SELECT score_id,reference_population FROM prs_distributions"))
-        written = skipped = n_eaf = 0
-        for sid in all_ids:
-            raw = raw_total[sid_row[sid]]
-            for pop, idx in pop_idx.items():
-                if len(idx) < min_n or (sid, pop) in existing:
-                    skipped += 1
-                    continue
-                conn.execute(
-                    "INSERT OR REPLACE INTO prs_distributions VALUES (?,?,?,?,?)",
-                    (sid, pop, json.dumps(_lattice(raw[idx])), panel_name, len(idx)))
-                written += 1
-        if written and not fill_eaf:
-            _invalidate_plain_build(conn)
-        conn.commit()
+        vectors = ((sid, raw_total[sid_row[sid]]) for sid in all_ids)
+        written, skipped = _write_distributions(
+            conn, vectors, pop_idx, panel_name, min_n, force, fill_eaf)
+        n_eaf = 0
         if written:
             with open(refmap_path) as rf:
-                _persist_panel_values(conn, _REF_UPDATE, (json.loads(line) for line in rf))
+                _persist_panel_values(conn, _REF_UPDATE, (_reference_row(line) for line in rf))
         if fill_eaf:
             with open(eafmap_path) as ef:
-                n_eaf = _persist_eaf(conn, (tuple(json.loads(line)) for line in ef))
+                n_eaf = _persist_eaf(conn, (_frequency_row(line) for line in ef))
             _stamp_current(conn, panel_name)
     return {"written": written, "skipped": skipped, "samples": n, "scores": n_scores,
             "eaf_filled": n_eaf}

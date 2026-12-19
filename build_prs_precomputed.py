@@ -149,19 +149,21 @@ def _precompute(genome_path: str, prs_path: str) -> int:
 
     # 2) stream prs_models per score (PK-ordered index range scan) and score it.
     revision = uuid4().hex
-    rows = []
+    # Fixed SQL prefix followed by EvidenceCounts in its declared column order.
+    rows: list[tuple[str, float, int, int, int, float, float, str, str, *tuple[int, ...]]] = []
     with closing(sqlite3.connect(Path(prs_path).resolve().as_uri() + "?mode=ro", uri=True)) as prs:
         prs.row_factory = sqlite3.Row
         prs.execute("BEGIN")
-        scores = prs.execute(
+        scores: list[sqlite3.Row] = prs.execute(
             "SELECT score_id, weight_type FROM prs_scores").fetchall()
         freq = freq_expr(prs)        # catalog freq, else the panel's (same as panel)
         for i, s in enumerate(scores, 1):
-            mv = prs.execute(
+            mv: list[sqlite3.Row] = prs.execute(
                 "SELECT chrom, pos, effect_allele, other_allele, weight, "
                 f"{freq} AS effect_allele_freq, ref_allele FROM prs_models "
                 "WHERE score_id=? ORDER BY chrom,pos", (s["score_id"],)).fetchall()
             result = score_evidence(mv, by_pos, s["weight_type"], coverage_at)
+            del mv  # Release this model before fetching the next one.
             rows.append((s["score_id"], result.raw, result.counts.used, result.mapped,
                          int(result.palindromic), round(result.ref_frac, 4), result.abs_sum,
                          sig, revision, *result.counts))

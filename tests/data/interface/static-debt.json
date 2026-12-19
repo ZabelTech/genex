@@ -1,36 +1,4 @@
 {
-  "mypy": {
-    "build_callable_regions.py": {
-      "no-untyped-def": 6
-    },
-    "build_prs_distributions.py": {
-      "arg-type": 1,
-      "assignment": 2,
-      "no-untyped-def": 19,
-      "union-attr": 1,
-      "var-annotated": 6
-    },
-    "build_prs_models.py": {
-      "arg-type": 1,
-      "assignment": 1,
-      "no-untyped-def": 2
-    },
-    "build_prs_performance.py": {
-      "no-untyped-def": 6
-    },
-    "estimate_callable_regions.py": {
-      "no-untyped-def": 4
-    },
-    "mcp_server/prs_refresh.py": {
-      "no-untyped-def": 1
-    },
-    "prs_catalog_build.py": {
-      "no-untyped-def": 11
-    }
-  },
-  "ruff": {
-    "build_prs_models.py": {
-      "B905": 1
-    }
-  }
+  "mypy": {},
+  "ruff": {}
 }

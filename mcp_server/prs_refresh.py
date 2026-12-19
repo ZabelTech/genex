@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import urllib.request
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -83,7 +84,7 @@ def _ping_loop(url: str, interval: float) -> None:
 
 
 @contextmanager
-def keep_awake():
+def keep_awake() -> Iterator[None]:
     """Hold the machine awake for the duration of the block (re-entrant, thread-safe)."""
     global _awake_n, _awake_thread
     settings = keep_awake_settings()

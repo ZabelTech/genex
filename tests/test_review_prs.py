@@ -170,7 +170,8 @@ class PrsRegressionTests(unittest.TestCase):
         self.build_catalog()
         self.score_genome()
         self.assertIsNotNone(self.factor().percentile)
-        for lattice in ("[]", "{}", "bad JSON", None):
+        for lattice in ("[]", "{}", "bad JSON", None, '[0, "2"]', "[true]", "[1, 0]",
+                        "[NaN]", "[1e400]", "[-Infinity]", "[null]"):
             with self.subTest(lattice=lattice):
                 with closing(sqlite3.connect(self.prs)) as db, db:
                     db.execute("UPDATE prs_distributions SET stats_json=?", (lattice,))
@@ -179,6 +180,25 @@ class PrsRegressionTests(unittest.TestCase):
                 self.assertEqual(factor.raw_score, 2)
                 self.assertIsNone(factor.percentile)
                 self.assertEqual(factor.rank_withheld_reason, "no_reference_distribution")
+
+    def test_category_labels_are_strings_before_replacing_a_catalog(self):
+        cats = self.root / "categories.json"
+        args = ["--scores-dir", str(self.scores), "--categories", str(cats),
+                "--output", self.prs, "--force"]
+        source = self.scores / "PGS1.txt"
+        source.write_text("#trait_efo=A,B\n" + model("PGS1"))
+        cats.write_text('{"A":"First","B":["Second","First"]}')
+        self.assertEqual(catalog.main(args), 0)
+        source.unlink()
+        for bad in ([], {"A": 1}, {"A": [False]}, {"A": {"wrong": "shape"}}):
+            with self.subTest(bad=bad):
+                cats.write_text(json.dumps(bad))
+                with self.assertRaisesRegex(ValueError, "categor"):
+                    catalog.main(args)
+                with closing(sqlite3.connect(self.prs)) as db:
+                    self.assertEqual(db.execute(
+                        "SELECT topic FROM prs_score_topics ORDER BY topic").fetchall(),
+                        [("First",), ("Second",)])
 
     def test_r05_tied_maximum(self):
         """A score shared by 500 of 503 people cannot be an extreme outlier."""
@@ -204,6 +224,19 @@ class PrsRegressionTests(unittest.TestCase):
         self.assertGreater(rank(0, large, 0), 0)
         self.assertLess(rank(1000, large, 1000), 100)
         self.assertEqual(rank(1001, large, 1001), 100)
+
+    def test_catalog_ignores_trailing_fields_but_defers_a_short_row(self):
+        source = self.scores / "PGS1.txt"
+        header, row = model("PGS1").rstrip("\n").rsplit("\n", 1)
+        source.write_text(f"{header}\n{row}\textra\n")
+        _, variants = catalog.parse_scorefile(str(source), incremental=True)
+        self.assertEqual(variants, [dict(chrom="1", pos=100, effect_allele="G",
+                                         other_allele="A", weight=1.0, freq=None)])
+        # A truncated mapping must be retried, even when source coordinates exist.
+        short = row.rsplit("\t", 1)[0]
+        source.write_text(f"{header}\n{short}\n")
+        with self.assertRaisesRegex(EOFError, "incomplete row 1"):
+            catalog.parse_scorefile(str(source), incremental=True)
 
     def test_r06_unmapped_coordinate(self):
         """An unmapped GRCh38 position must never enter a GRCh37 model."""

@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing
+from dataclasses import dataclass, field
+from typing import NamedTuple
 
 from . import ancestry_inference, availability, config, prs_store, scoring, trait_rules
 from .errors import GenoscopeError, NotFound
@@ -16,7 +19,7 @@ from .sqlite_checks import has_table
 
 
 # Ordering keys end in score_id so each is total/stable -> offset pagination is safe.
-_PRS_ORDER = {
+_PRS_ORDER: dict[str, Callable[[RiskFactor], tuple[object, ...]]] = {
     # interpretable block first (has a percentile), most-elevated risk first; then the
     # percentile=null scores by coverage desc; score_id the final tiebreaker.
     "percentile_then_coverage": lambda f: (
@@ -44,9 +47,31 @@ _PRS_HOMREF_FRAC = 0.3
 _PRS_PLATFORM_REF_FRAC = 0.95
 
 
+class _Distribution(NamedTuple):
+    lattice: list[float]
+    n: int | None
+
+
+@dataclass(slots=True)
+class _Candidate:
+    score_id: str
+    trait_reported: str | None
+    trait_efo: str | None
+    weight_type: str | None
+    published: int | None
+    topics: list[str] = field(default_factory=list)
+    panels: dict[str, _Distribution] = field(default_factory=dict)
+
+
+class _ScoreInputs(NamedTuple):
+    candidates: dict[str, _Candidate]
+    distributions_current: bool
+    snapshot: prs_store.ScoreSnapshot
+
+
 def _prs_candidates(
     prs: sqlite3.Connection, topics: list[str] | None, score_id: str | None, trait: str | None,
-) -> list[sqlite3.Row]:
+) -> dict[str, _Candidate]:
     """The prs_scores rows under the filters (topic membership / score_id / trait)."""
     where, params = [], []
     if score_id:
@@ -67,7 +92,13 @@ def _prs_candidates(
         params = list(topics) + params
     if where:
         sql += " WHERE " + " AND ".join(where)
-    return prs.execute(sql, params).fetchall()
+    candidates = {}
+    for row in prs.execute(sql, params):
+        total = row["variants_number"]
+        sid = row["score_id"]
+        candidates[sid] = _Candidate(sid, row["trait_reported"], row["trait_efo"],
+                                     row["weight_type"], total if type(total) is int else None)
+    return candidates
 
 
 def _by_score(
@@ -96,21 +127,35 @@ def known_population(population: str | None) -> str | None:
     return p if p in ancestry_inference.SUPERPOPS else None
 
 
-def _headline_row(rows: list[sqlite3.Row], pop_known: str | None) -> sqlite3.Row:
+class _Evaluation(NamedTuple):
+    ppm_id: str
+    score_id: str
+    pmid: str | None
+    external: int
+    ancestry: str | None
+    superpop: str | None
+    n_individuals: int | None
+    metric: str | None
+    estimate: float | None
+    ci_lower: float | None
+    ci_upper: float | None
+
+
+def _headline_row(rows: list[_Evaluation], pop_known: str | None) -> _Evaluation:
     """D5: the evaluation matching the person's superpopulation, then one by a different
     publication, then the largest sample (NULL last), then the smallest ppm_id."""
-    def key(r: sqlite3.Row) -> tuple[int, int, int, str]:
-        n = r["n_individuals"]
-        return (0 if pop_known and r["superpop"] == pop_known else 1,
-                0 if r["external"] else 1, -(n if n is not None else -1), r["ppm_id"])
+    def key(r: _Evaluation) -> tuple[int, int, int, str]:
+        n = r.n_individuals
+        return (0 if pop_known and r.superpop == pop_known else 1,
+                0 if r.external else 1, -(n if n is not None else -1), r.ppm_id)
     return min(rows, key=key)
 
 
-def _validation_of(rows: list[sqlite3.Row], pop_known: str | None) -> PrsValidation:
-    n_ext = sum(1 for r in rows if r["external"])
-    anc = sorted({(r["superpop"] or (r["ancestry"] or "").strip() or "not reported")
+def _validation_of(rows: list[_Evaluation], pop_known: str | None) -> PrsValidation:
+    n_ext = sum(1 for r in rows if r.external)
+    anc = sorted({(r.superpop or (r.ancestry or "").strip() or "not reported")
                   for r in rows})
-    matches = None if pop_known is None else any(r["superpop"] == pop_known for r in rows)
+    matches = None if pop_known is None else any(r.superpop == pop_known for r in rows)
     a = ", ".join(anc)
     if not rows:
         note = "no published evaluation in the PGS Catalog"
@@ -121,10 +166,10 @@ def _validation_of(rows: list[sqlite3.Row], pop_known: str | None) -> PrsValidat
     head = None
     if rows:
         h = _headline_row(rows, pop_known)
-        head = PrsHeadline(metric=h["metric"], estimate=h["estimate"],
-                           ci_lower=h["ci_lower"], ci_upper=h["ci_upper"],
-                           n=h["n_individuals"], ancestry=h["ancestry"],
-                           external=bool(h["external"]), pmid=h["pmid"])
+        head = PrsHeadline(metric=h.metric, estimate=h.estimate,
+                           ci_lower=h.ci_lower, ci_upper=h.ci_upper,
+                           n=h.n_individuals, ancestry=h.ancestry,
+                           external=bool(h.external), pmid=h.pmid)
     return PrsValidation(evaluations=len(rows), external_evaluations=n_ext,
                          ancestries=anc, matches_population=matches, headline=head,
                          note=note)
@@ -141,16 +186,13 @@ def _prs_validation(
         with closing(config.connect_ro("prs_performance")) as pf:
             if not has_table(pf, "prs_performance"):
                 return {}, PERF_MISSING_NOTE
-            by: dict[str, list[sqlite3.Row]] = {sid: [] for sid in score_ids}
-            ids = list(by)
-            for i in range(0, len(ids), 900):
-                chunk = ids[i:i + 900]
-                ph = ",".join("?" * len(chunk))
-                for r in pf.execute(
-                        "SELECT ppm_id,score_id,pmid,external,ancestry,superpop,"
-                        "n_individuals,metric,estimate,ci_lower,ci_upper "
-                        f"FROM prs_performance WHERE score_id IN ({ph})", chunk):
-                    by[r["score_id"]].append(r)
+            by: dict[str, list[_Evaluation]] = {sid: [] for sid in score_ids}
+            for row in _by_score(
+                    pf, list(by), "SELECT ppm_id,score_id,pmid,external,ancestry,superpop,"
+                    "n_individuals,metric,estimate,ci_lower,ci_upper "
+                    "FROM prs_performance WHERE score_id IN ({ph})"):
+                evaluation = _Evaluation(*row)
+                by[evaluation.score_id].append(evaluation)
             return {sid: _validation_of(rows, pop_known) for sid, rows in by.items()}, None
     except (GenoscopeError, sqlite3.Error, OSError):
         return {}, PERF_MISSING_NOTE
@@ -158,38 +200,72 @@ def _prs_validation(
         return {}, PERF_UNREADABLE_NOTE   # file present but its values are malformed
 
 
-_Distributions = dict[str, tuple[list[float], int | None]]
+def _decode_lattice(encoded: object) -> list[float] | None:
+    """Binary search requires a nonempty ordered numeric panel. Keep ties intact."""
+    if not isinstance(encoded, (str, bytes)):
+        return None
+    try:
+        values: object = json.loads(encoded)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(values, list) or not values:
+        return None
+    previous = -math.inf
+    for value in values:
+        if type(value) is not int and (type(value) is not float or not math.isfinite(value)):
+            return None
+        if value < previous:
+            return None
+        previous = value
+    return values
 
 
-def _factor(
-    s: sqlite3.Row, score: scoring.GenomeScore, source: str | None, topics: list[str],
-    sd: _Distributions, dists_current: bool, population: str | None, minimum: float,
-) -> RiskFactor | None:
-    total = s["variants_number"]
-    decision = scoring.rank_eligibility(score.counts, score.mapped, total)
+class _Rank(NamedTuple):
+    coverage: float | None
+    percentile: float | None
+    reference: str | None
+    ancestry_flag: str | None
+    reason: RankWithheldReason | None
+    caveats: tuple[str, ...]
+
+
+def _rank(
+    candidate: _Candidate, score: scoring.GenomeScore, current: bool,
+    population: str | None, minimum: float,
+) -> _Rank | None:
+    """Filter on unrounded support and consider a panel only for an eligible rank."""
+    decision = scoring.rank_eligibility(score.counts, score.mapped, candidate.published)
     if not decision.passes_filter(minimum):
         return None
+    panels = candidate.panels
     caveats: list[str] = []
     pct = ref_pop = ancestry_flag = None
     reason: RankWithheldReason | None = decision.reason
     if reason:
         caveats.append("unsupported_rank")
-    if not sd:
+    if not panels:
         caveats.append("no_reference_distribution")
         reason = reason or "no_reference_distribution"
-    elif not dists_current:
+    elif not current:
         caveats.append("reference_distribution_outdated")
         reason = reason or "reference_distribution_outdated"
     elif not reason:
-        if population and population in sd:
+        if population and population in panels:
             ref_pop = population
         else:
-            ref_pop = max(sd, key=lambda q: sd[q][1] or 0)
+            ref_pop = max(panels, key=lambda q: panels[q].n or 0)
             if population:
                 ancestry_flag = "reference_population_mismatch"
-        pct = decision.percentile(score.raw, sd[ref_pop][0], score.abs_sum)
+        pct = decision.percentile(score.raw, panels[ref_pop].lattice, score.abs_sum)
+    return _Rank(decision.coverage, pct, ref_pop, ancestry_flag, reason, tuple(caveats))
 
-    coverage = decision.coverage
+
+def _factor(
+    candidate: _Candidate, score: scoring.GenomeScore, source: str | None, rank: _Rank,
+) -> RiskFactor:
+    """Render the raw evidence, rank and caveats, rounding only for display."""
+    coverage, pct = rank.coverage, rank.percentile
+    caveats = list(rank.caveats)
     if coverage is None or coverage < _PRS_LOW_COVERAGE:
         caveats.append("low_coverage")
     if score.counts.unknown_filter:
@@ -204,13 +280,15 @@ def _factor(
         if score.ref_frac >= _PRS_PLATFORM_REF_FRAC:
             caveats.append("platform_sensitive")
     return RiskFactor(
-        score_id=s["score_id"], trait_reported=s["trait_reported"], trait_efo=s["trait_efo"],
-        topics=sorted(topics), weight_type=s["weight_type"], raw_score=round(score.raw, 6),
+        score_id=candidate.score_id, trait_reported=candidate.trait_reported,
+        trait_efo=candidate.trait_efo, topics=sorted(candidate.topics),
+        weight_type=candidate.weight_type, raw_score=round(score.raw, 6),
         variants_used=score.counts.used, variants_mapped=score.mapped,
-        variants_total=total if type(total) is int else None,
+        variants_total=candidate.published,
         coverage=round(coverage, 4) if coverage is not None else None,
-        evidence=PrsEvidence(**score.counts._asdict()), rank_withheld_reason=reason,
-        percentile=pct, reference_population=ref_pop, ancestry_flag=ancestry_flag, caveats=caveats)
+        evidence=PrsEvidence(**score.counts._asdict()), rank_withheld_reason=rank.reason,
+        percentile=pct, reference_population=rank.reference, ancestry_flag=rank.ancestry_flag,
+        caveats=caveats)
 
 
 def _require_snapshot(sig: str, prs_path: str, catalog_ids: set[str]) -> prs_store.ScoreSnapshot:
@@ -239,12 +317,9 @@ def _require_snapshot(sig: str, prs_path: str, catalog_ids: set[str]) -> prs_sto
     return snapshot
 
 
-def read_scores(
-    topics: list[str] | None, score_id: str | None, trait: str | None, min_coverage: float,
-    population: str | None, order_by: str, limit: int, offset: int, best_per_trait: bool = False,
-) -> PrsOut:
-    """Read scores without navigation hints for summary and discovery consumers."""
-    pop_known = known_population(population)
+def _load_scores(
+    topics: list[str] | None, score_id: str | None, trait: str | None,
+) -> _ScoreInputs | None:
     # Pin the signature before opening the catalog. A swap must never pair
     # yesterday's distributions with today's precomputed genome scores.
     prs_path = config.prs_db_path()
@@ -264,43 +339,57 @@ def read_scores(
                     f"unknown topic(s): {bad}", entity="topics",
                     suggestion=("read the genome://prs/topics resource and pass only "
                                 f"its values; valid topics: {sorted(valid)}"))
-        scores = _prs_candidates(prs, topics, score_id, trait)
-        if not scores:
-            _, note = _prs_validation([], pop_known)
-            return PrsOut(total_matches=0, factors=[], notes=[note] if note else [])
-        sids = [r["score_id"] for r in scores]
-        topic_map: dict[str, list[str]] = {}
+        candidates = _prs_candidates(prs, topics, score_id, trait)
+        if not candidates:
+            return None
+        sids = list(candidates)
         for r in _by_score(prs, sids, "SELECT score_id,topic FROM prs_score_topics "
                                        "WHERE score_id IN ({ph})"):
-            topic_map.setdefault(r["score_id"], []).append(r["topic"])
-        dists: dict[str, _Distributions] = {}
+            candidates[r["score_id"]].topics.append(r["topic"])
         for r in _by_score(prs, sids,
                            "SELECT score_id,reference_population,stats_json,n "
                            "FROM prs_distributions WHERE score_id IN ({ph})"):
-            try:
-                lat = json.loads(r["stats_json"])
-            except (TypeError, json.JSONDecodeError):
-                continue
-            if not isinstance(lat, list) or not lat:
-                continue  # no rank for an empty panel, even if a row exists
-            dists.setdefault(r["score_id"], {})[r["reference_population"]] = (lat, r["n"])
-        dists_current = prs_store.distributions_current(prs)
-
+            lat = _decode_lattice(r["stats_json"])
+            if lat is not None:
+                panels = candidates[r["score_id"]].panels
+                panels[r["reference_population"]] = _Distribution(lat, r["n"])
+        current = prs_store.distributions_current(prs)
         catalog_ids = prs_store.catalog_score_ids(prs)
 
-    snapshot = _require_snapshot(sig, prs_path, catalog_ids)
+    return _ScoreInputs(candidates, current, _require_snapshot(sig, prs_path, catalog_ids))
+
+
+def read_scores(
+    topics: list[str] | None, score_id: str | None, trait: str | None, min_coverage: float,
+    population: str | None, order_by: str, limit: int, offset: int, best_per_trait: bool = False,
+) -> PrsOut:
+    """Read scores without navigation hints for summary and discovery consumers."""
+    pop_known = known_population(population)
+    inputs = _load_scores(topics, score_id, trait)
+    if inputs is None:
+        _, note = _prs_validation([], pop_known)
+        return PrsOut(total_matches=0, factors=[], notes=[note] if note else [])
+
+    snapshot = inputs.snapshot
     factors = []
-    for s in scores:
-        sid = s["score_id"]
-        factor = _factor(s, snapshot.scores[sid], snapshot.source, topic_map.get(sid, []),
-                         dists.get(sid, {}), dists_current, population, min_coverage)
-        if factor is not None:
-            factors.append(factor)
+    for sid, candidate in inputs.candidates.items():
+        score = snapshot.scores[sid]
+        rank = _rank(candidate, score, inputs.distributions_current, population, min_coverage)
+        if rank is not None:
+            factors.append(_factor(candidate, score, snapshot.source, rank))
 
     # PGS Catalog evaluations (separate small file; absent -> validation null, grades as
     # before, one note). Looked up for every surviving factor because the new caveats feed
     # the grade, which the per-trait collapse below ranks by.
     vals, perf_note = _prs_validation([f.score_id for f in factors], pop_known)
+    return _page(factors, vals, perf_note, snapshot.revision, order_by, limit, offset, best_per_trait)
+
+
+def _page(
+    factors: list[RiskFactor], vals: dict[str, PrsValidation], perf_note: str | None,
+    revision: str, order_by: str, limit: int, offset: int, best_per_trait: bool,
+) -> PrsOut:
+    """Apply validation before grading and bind the page to the complete sorted order."""
     for f in factors:
         v = vals.get(f.score_id)
         if v is None:
@@ -322,7 +411,7 @@ def read_scores(
                          "of a trait (see other_scores_for_trait)")
     factors.sort(key=_PRS_ORDER[order_by])
     out = PrsOut(total_matches=len(factors), factors=factors[offset:offset + limit], notes=notes)
-    out._revision = snapshot.revision
+    out._revision = revision
     out._page_order = ordered_digest(f.score_id for f in factors)
     if any(f.evidence.assumed or f.evidence.imputed or f.evidence.unusable for f in out.factors):
         out.notes.append("Raw sums can include assumed references, frequency imputation and "
