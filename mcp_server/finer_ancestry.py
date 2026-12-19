@@ -669,6 +669,26 @@ def _read_gap(row: sqlite3.Row) -> ReferenceGap:
             "median_posterior": row["median_posterior"]}
 
 
+def _read_marker(row: sqlite3.Row, frequencies: list[float]) -> Marker:
+    chrom: object = row["chrom"]
+    pos: object = row["pos"]
+    ref: object = row["ref"]
+    alt: object = row["alt"]
+    if (not isinstance(chrom, (int, str)) or not isinstance(pos, (int, str))
+            or not isinstance(ref, str) or not isinstance(alt, str)):
+        raise PanelUnavailable(REASON_UNREADABLE)
+    if (isinstance(chrom, str) and not chrom_key(chrom).strip()) or not ref.strip() or not alt.strip():
+        raise PanelUnavailable(REASON_UNREADABLE)
+    try:
+        coordinate = int(pos)
+    except ValueError as exc:
+        raise PanelUnavailable(REASON_UNREADABLE) from exc
+    # VCF positions are one-based, and SQLite lookups bind them as signed 64-bit integers.
+    if not 0 < coordinate < (1 << 63):
+        raise PanelUnavailable(REASON_UNREADABLE)
+    return [chrom, pos, ref, alt, frequencies]
+
+
 def _read_panel(path: str) -> LoadedPanel:
     """Read and validate the panel db. Raises `PanelUnavailable` with the reason text."""
     con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
@@ -707,8 +727,7 @@ def _read_panel(path: str) -> LoadedPanel:
             encoded.append(fs)
         raw_freqs: object = json.loads("[" + ",".join(encoded) + "]")
         freqs = _frequency_vectors(raw_freqs, len(pops))
-        markers: list[Marker] = [[r["chrom"], r["pos"], r["ref"], r["alt"], f]
-                                 for r, f in zip(rows, freqs, strict=True)]
+        markers = [_read_marker(row, vector) for row, vector in zip(rows, freqs, strict=True)]
     finally:
         con.close()
 
