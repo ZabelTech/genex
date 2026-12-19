@@ -29,8 +29,11 @@ jobs:
           path: test-results/*.json
           if-no-files-found: error
 
-      - name: Check lint and types with loopback only
-        run: tests/offline.sh bash -ec 'python -m ruff check && python -m mypy && python -m tests.check_static_scope'
+      - name: Check static scope, lint and types with loopback only
+        run: |
+          tests/offline.sh python -m tests.check_static_scope
+          tests/offline.sh python -m ruff check
+          tests/offline.sh python -m mypy
 
   # Gate PR merge revisions and every main push with the image probe.
   # Main also runs the full candidate verification.
