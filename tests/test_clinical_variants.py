@@ -2245,9 +2245,9 @@ class ReviewFixTests(_World):
         fixtures: every mode in M or G is listed, and row 9 never has an empty list."""
         seen, orig = [], clinical._render
 
-        def spy(f, M, G, *a):
-            out = orig(f, M, G, *a)
-            seen.append((set(M) | set(G), out))
+        def spy(result, *a):
+            out = orig(result, *a)
+            seen.append((result.modes.matched | result.modes.all_modes, out))
             return out
         d21 = self.world([("chr16", 15800000, None, "G", "A", "0/1")],
                          [rec(16, 15800000, 1252066, "G", "A", gene="MYH11:4629",
@@ -2562,6 +2562,12 @@ class SensitiveConditionNameTests(_World):
             self.assertIsNone(f.call.dp, dp)          # coerced to unknown, not an error
             self.assertEqual(f.call.gq, 50)
             self.assertFalse(f.call.low_confidence)
+        # SQLite can also retain a BLOB in a TEXT column. Decoding the filter
+        # while matching would let a hidden malformed value break a visible query.
+        blob = self.world([hfe_row, ("chr17", 41245000, None, "C", "T", "0/1",
+                                    30, 50, b"\xff")], recs, gencc, "d27_blob")
+        self.assertEqual(call(blob, gene="HFE", **shut).model_dump_json(),
+                         call(clean, gene="HFE", **shut).model_dump_json())
         # the same coercion on a visible row, and through the registered tool
         w = self.world([("chr6", 26093141, None, "G", "A", "1/1", "abc", None)], recs,
                        gencc, "d27_vis")
