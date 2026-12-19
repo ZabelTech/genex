@@ -6,8 +6,9 @@ import json
 import logging
 import os
 import re
-from typing import TypeGuard
 from dataclasses import dataclass, field
+from itertools import pairwise
+from typing import TypeGuard
 
 _Validation = tuple[dict | None, str | None]
 panel_log = logging.getLogger('genoscope.panel')
@@ -57,6 +58,18 @@ def _nonblank(s: object, maxlen: int | None = None) -> TypeGuard[str]:
             and (maxlen is None or len(s.strip()) <= maxlen))
 
 
+def _validate_common_header(entry: dict) -> str | None:
+    if not (isinstance(entry["id"], str) and _FUN_ID.fullmatch(entry["id"])):
+        return "bad_id"
+    if not _nonblank(entry["title"], 80):
+        return "bad_title"
+    if entry["category"] not in FUN_CATEGORIES or not isinstance(entry["category"], str):
+        return "bad_category"
+    if "gene" in entry and not _nonblank(entry["gene"]):
+        return "bad_gene"
+    return None
+
+
 def _validate_common_tail(entry: dict) -> str | None:
     """Checks shared by traits and models, in order -> first failing token | None."""
     sc = entry["self_check"]
@@ -97,14 +110,9 @@ def _validate_trait(entry: object, file_index: int) -> _Validation:
         return None, "unknown_key"
     if any(k not in entry for k in _FUN_REQUIRED_KEYS):
         return None, "missing_key"
-    if not (isinstance(entry["id"], str) and _FUN_ID.fullmatch(entry["id"])):
-        return None, "bad_id"
-    if not _nonblank(entry["title"], 80):
-        return None, "bad_title"
-    if entry["category"] not in FUN_CATEGORIES or not isinstance(entry["category"], str):
-        return None, "bad_category"
-    if "gene" in entry and not _nonblank(entry["gene"]):
-        return None, "bad_gene"
+    reason = _validate_common_header(entry)
+    if reason:
+        return None, reason
     snp = entry["snp"] if isinstance(entry["snp"], dict) else {}
     if not (isinstance(snp.get("rsid"), str) and _FUN_RSID.fullmatch(snp["rsid"])):
         return None, "bad_snp.rsid"
@@ -184,6 +192,59 @@ def _validate_model_counters(counters: object, rsids: set[str]) -> str | None:
     return None if covered == rsids else "bad_counters"
 
 
+def _lookup_references(rule: dict, counters: dict[str, int]) -> list[str] | str:
+    """Collect all outcomes, including ancestry overrides, or the first invalid token."""
+    refs: list[str] = []
+    names = rule.get("counters")
+    if not (isinstance(names, list) and names and len(set(map(str, names))) == len(names)
+            and all(isinstance(n, str) and n in counters for n in names)):
+        return "bad_rule.counters"
+    rows = rule.get("rows")
+    if not isinstance(rows, list):
+        return "bad_rule.rows"
+    seen = set()
+    for r in rows:
+        if not isinstance(r, dict):
+            return "bad_rule.rows"
+        when = r.get("when")
+        if not (isinstance(when, list) and len(when) == len(names)
+                and all(_is_int(v) and 0 <= v <= counters[n]
+                        for v, n in zip(when, names, strict=True))
+                and tuple(when) not in seen):
+            return "bad_rule.rows"
+        seen.add(tuple(when))
+        if not isinstance(r.get("outcome"), str):
+            return "bad_rule.rows"
+        refs.append(r["outcome"])
+        if "note" in r and not _nonblank(r["note"]):
+            return "bad_rule.rows"
+        if "outcome_if_ancestry" in r:
+            oa = r["outcome_if_ancestry"]
+            if not (isinstance(oa, dict) and oa
+                    and all(k in FUN_POPS or k == "unknown" for k in oa)
+                    and all(isinstance(v, str) for v in oa.values())):
+                return "bad_rule.rows"
+            refs += list(oa.values())
+    if not isinstance(rule.get("default"), str):
+        return "bad_rule.default"
+    refs.append(rule["default"])
+    return refs
+
+
+def _threshold_references(rule: dict, maximum: int) -> list[str] | str:
+    """Return labels for strictly increasing bands starting at zero, or an error token."""
+    bands = rule.get("bands")
+    if not (isinstance(bands, list) and bands
+            and all(isinstance(b, dict) and _is_int(b.get("min"))
+                    and isinstance(b.get("outcome"), str) for b in bands)):
+        return "bad_rule.bands"
+    mins = [b["min"] for b in bands]
+    if (mins[0] != 0 or any(a >= b for a, b in pairwise(mins))
+            or mins[-1] > maximum):
+        return "bad_rule.bands"
+    return [b["outcome"] for b in bands]
+
+
 def _validate_model_rule(rule: object, model: dict) -> str | None:
     """Rule structure and outcome references; first failing token wins."""
     counters = {c["name"]: 2 * len(c["terms"]) for c in model["counters"]}
@@ -193,60 +254,18 @@ def _validate_model_rule(rule: object, model: dict) -> str | None:
     rtype = rule.get("type")
     if not isinstance(rtype, str) or rtype not in _FUN_RULE_KEYS:
         return "bad_rule.type"
-    refs = []       # well-typed outcome references, checked against `outcomes` below
     if rtype == "lookup":
-        names = rule.get("counters")
-        if not (isinstance(names, list) and names and len(set(map(str, names))) == len(names)
-                and all(isinstance(n, str) and n in counters for n in names)):
-            return "bad_rule.counters"
-        rows = rule.get("rows")
-        if not isinstance(rows, list):
-            return "bad_rule.rows"
-        seen = set()
-        for r in rows:
-            if not isinstance(r, dict):
-                return "bad_rule.rows"
-            when = r.get("when")
-            if not (isinstance(when, list) and len(when) == len(names)
-                    and all(_is_int(v) and 0 <= v <= counters[n]
-                            for v, n in zip(when, names))
-                    and tuple(when) not in seen):
-                return "bad_rule.rows"
-            seen.add(tuple(when))
-            if not isinstance(r.get("outcome"), str):
-                return "bad_rule.rows"
-            refs.append(r["outcome"])
-            if "note" in r and not _nonblank(r["note"]):
-                return "bad_rule.rows"
-            if "outcome_if_ancestry" in r:
-                oa = r["outcome_if_ancestry"]
-                if not (isinstance(oa, dict) and oa
-                        and all(k in FUN_POPS or k == "unknown" for k in oa)
-                        and all(isinstance(v, str) for v in oa.values())):
-                    return "bad_rule.rows"
-                refs += list(oa.values())
-        if not isinstance(rule.get("default"), str):
-            return "bad_rule.default"
-        refs.append(rule["default"])
+        refs = _lookup_references(rule, counters)
+    elif not (isinstance(rule.get("counter"), str) and rule["counter"] in counters):
+        return "bad_rule.counter"
+    elif rtype == "thresholds":
+        refs = _threshold_references(rule, counters[rule["counter"]])
     else:
-        if not (isinstance(rule.get("counter"), str) and rule["counter"] in counters):
-            return "bad_rule.counter"
-        if rtype == "thresholds":
-            bands = rule.get("bands")
-            if not (isinstance(bands, list) and bands
-                    and all(isinstance(b, dict) and _is_int(b.get("min"))
-                            and isinstance(b.get("outcome"), str) for b in bands)):
-                return "bad_rule.bands"
-            mins = [b["min"] for b in bands]
-            if (mins[0] != 0 or any(a >= b for a, b in zip(mins, mins[1:]))
-                    or mins[-1] > counters[rule["counter"]]):
-                return "bad_rule.bands"
-            refs += [b["outcome"] for b in bands]
-        else:
-            for k in ("present", "absent"):
-                if not isinstance(rule.get(k), str):
-                    return "bad_rule.outcome"
-                refs.append(rule[k])
+        if not all(isinstance(rule.get(k), str) for k in ("present", "absent")):
+            return "bad_rule.outcome"
+        refs = [rule["present"], rule["absent"]]
+    if isinstance(refs, str):
+        return refs
     if any(r not in outcomes for r in refs):
         return "bad_rule.outcome"
     if set(outcomes) - set(refs):
@@ -259,10 +278,8 @@ def _items(raw: object) -> list:
     return raw if isinstance(raw, list) else []
 
 
-def _validate_model(entry: object, file_index: int) -> _Validation:
-    """-> (model dict | None, reason | None); same contract as `_validate_trait`."""
-    if not isinstance(entry, dict):
-        return None, "not_object"
+def _unknown_model_key(entry: dict) -> bool:
+    """Report unknown keys before missing or invalid values, even in nested rules."""
     nested = [(entry.get("evidence"), set(_FUN_EVIDENCE_KEYS))]
     for s in _items(entry.get("sites")):
         nested.append((s, set(_FUN_MODEL_SITE_KEYS)))
@@ -284,40 +301,50 @@ def _validate_model(entry: object, file_index: int) -> _Validation:
     outs = entry.get("outcomes")
     if isinstance(outs, dict):
         nested += [(o, _FUN_MODEL_OUTCOME_KEYS) for o in outs.values()]
-    if (set(entry) - _FUN_MODEL_KEYS
-            or any(isinstance(o, dict) and set(o) - keys for o, keys in nested)):
-        return None, "unknown_key"
-    if any(k not in entry for k in _FUN_MODEL_REQUIRED):
-        return None, "missing_key"
-    if not (isinstance(entry["id"], str) and _FUN_ID.fullmatch(entry["id"])):
-        return None, "bad_id"
-    if not _nonblank(entry["title"], 80):
-        return None, "bad_title"
-    if not isinstance(entry["category"], str) or entry["category"] not in FUN_CATEGORIES:
-        return None, "bad_category"
-    if "gene" in entry and not _nonblank(entry["gene"]):
-        return None, "bad_gene"
-    sites = entry["sites"]
+    return bool(set(entry) - _FUN_MODEL_KEYS or any(
+        isinstance(o, dict) and set(o) - keys for o, keys in nested))
+
+
+def _validate_model_sites(sites: object) -> str | None:
     if not (isinstance(sites, list) and 2 <= len(sites) <= 8
-            and all(isinstance(s, dict) for s in sites)
-            and (lambda ids: len(set(ids)) == len(ids))(
-                [s["rsid"] for s in sites if isinstance(s.get("rsid"), str)])):
-        return None, "bad_sites"
+            and all(isinstance(s, dict) for s in sites)):
+        return "bad_sites"
+    ids = [s["rsid"] for s in sites if isinstance(s.get("rsid"), str)]
+    if len(set(ids)) != len(ids):
+        return "bad_sites"
     for s in sites:
         for k in _FUN_MODEL_SITE_KEYS[:-1]:
             if k not in s:
-                return None, f"bad_site.{k}"
+                return f"bad_site.{k}"
         reason = _validate_model_site(s)
         if reason:
-            return None, reason
+            return reason
     spans = [(s["chrom"], s["pos"], s["pos"] + len(s["ref"]) - 1) for s in sites]
     if any(a[0] == b[0] and a[1] <= b[2] and b[1] <= a[2]
            for i, a in enumerate(spans) for b in spans[i + 1:]):
-        return None, "overlapping_sites"
+        return "overlapping_sites"
+    return None
+
+
+def _validate_model(entry: object, file_index: int) -> _Validation:
+    """-> (model dict | None, reason | None); same contract as `_validate_trait`."""
+    if not isinstance(entry, dict):
+        return None, "not_object"
+    if _unknown_model_key(entry):
+        return None, "unknown_key"
+    if any(k not in entry for k in _FUN_MODEL_REQUIRED):
+        return None, "missing_key"
+    reason = _validate_common_header(entry)
+    if reason:
+        return None, reason
+    sites = entry["sites"]
+    reason = _validate_model_sites(sites)
+    if reason:
+        return None, reason
     reason = _validate_model_counters(entry["counters"], {s["rsid"] for s in sites})
     if reason:
         return None, reason
-    reason = _validate_model_rule(rule, entry)
+    reason = _validate_model_rule(entry["rule"], entry)
     if reason:
         return None, reason
     if "pre_checks" in entry:
@@ -355,67 +382,81 @@ def load_panel() -> Panel:
 
 
 def _read_panel() -> Panel:
-    def fatal(msg: str) -> Panel:
-        return Panel([], [], msg)
     if not os.path.exists(PANEL_PATH):
-        return fatal("traits_panel.json not found")
+        return _fatal("traits_panel.json not found")
     try:
         with open(PANEL_PATH, encoding="utf-8") as fh:
             text = fh.read()
     except (OSError, UnicodeDecodeError):
-        return fatal("traits_panel.json could not be read")
+        return _fatal("traits_panel.json could not be read")
     try:
         data = json.loads(text)
     except (ValueError, RecursionError):
-        return fatal("traits_panel.json is not valid JSON")
+        return _fatal("traits_panel.json is not valid JSON")
+    return _validate_panel(data)
+
+
+def _fatal(msg: str) -> Panel:
+    return Panel([], [], msg)
+
+
+@dataclass
+class _PanelIndex:
+    """Reserve every site together. A skipped model must not hide a later entry."""
+
+    ids: set[str] = field(default_factory=set)
+    rsids: set[str] = field(default_factory=set)
+    positions: set[tuple[str, int]] = field(default_factory=set)
+
+    def reserve(self, entry_id: str, sites: list[dict]) -> str | None:
+        if entry_id in self.ids:
+            return "duplicate_id"
+        rsids = {s["rsid"] for s in sites}
+        if self.rsids & rsids:
+            return "duplicate_rsid"
+        positions = {(s["chrom"], s["pos"]) for s in sites}
+        if self.positions & positions:
+            return "duplicate_site"
+        self.ids.add(entry_id)
+        self.rsids.update(rsids)
+        self.positions.update(positions)
+        return None
+
+
+def _validate_panel(data: object) -> Panel:
+    """Validate the envelope before processing traits and then models in file order."""
     if not isinstance(data, dict) or not isinstance(data.get("traits"), list):
-        return fatal("traits_panel.json has the wrong shape (expected an object with a "
+        return _fatal("traits_panel.json has the wrong shape (expected an object with a "
                      "traits list)")
     if type(data.get("schema_version")) is not int or data["schema_version"] != 2:
-        return fatal("unsupported schema_version (expected 2)")
+        return _fatal("unsupported schema_version (expected 2)")
     if data.get("build") != "GRCh37":
-        return fatal("unsupported build (expected GRCh37)")
+        return _fatal("unsupported build (expected GRCh37)")
     raw_models = data.get("models", [])
     if not isinstance(raw_models, list):
-        return fatal("traits_panel.json has the wrong shape (expected an object with a "
+        return _fatal("traits_panel.json has the wrong shape (expected an object with a "
                      "traits list)")
     if not data["traits"] and not raw_models:
-        return fatal("traits_panel.json has no traits")
+        return _fatal("traits_panel.json has no traits")
     traits, models = [], []
     skipped: list[tuple[str, str | None]] = []
-    seen_id, seen_rsid, seen_site = set(), set(), set()
+    index = _PanelIndex()
     for i, entry in enumerate(data["traits"]):
-        t, reason = _validate_trait(entry, i)
-        if t is not None:       # duplicates: first valid entry in file order wins
-            site = (t["snp"]["chrom"], t["snp"]["pos"])
-            if t["id"] in seen_id:
-                t, reason = None, "duplicate_id"
-            elif t["snp"]["rsid"] in seen_rsid:
-                t, reason = None, "duplicate_rsid"
-            elif site in seen_site:
-                t, reason = None, "duplicate_site"
-        if t is None:
-            tid = entry.get("id") if isinstance(entry, dict) else None
-            skipped.append((tid if _nonblank(tid) else f"#{i}", reason))
-            continue
-        seen_id.add(t["id"]); seen_rsid.add(t["snp"]["rsid"])
-        seen_site.add((t["snp"]["chrom"], t["snp"]["pos"]))
-        traits.append(t)
+        trait, reason = _validate_trait(entry, i)
+        if trait is not None:
+            reason = index.reserve(trait["id"], [trait["snp"]])
+            if not reason:
+                traits.append(trait)
+                continue
+        tid = entry.get("id") if isinstance(entry, dict) else None
+        skipped.append((tid if _nonblank(tid) else f"#{i}", reason))
     for i, entry in enumerate(raw_models):
-        m, reason = _validate_model(entry, len(data["traits"]) + i)
-        if m is not None:       # a duplicating model is skipped whole and adds nothing
-            sites = [(s["chrom"], s["pos"]) for s in m["sites"]]
-            if m["id"] in seen_id:
-                m, reason = None, "duplicate_id"
-            elif any(s["rsid"] in seen_rsid for s in m["sites"]):
-                m, reason = None, "duplicate_rsid"
-            elif any(s in seen_site for s in sites):
-                m, reason = None, "duplicate_site"
-        if m is None:
-            mid = entry.get("id") if isinstance(entry, dict) else None
-            skipped.append((mid if _nonblank(mid) else f"#m{i}", reason))
-            continue
-        seen_id.add(m["id"]); seen_rsid.update(s["rsid"] for s in m["sites"])
-        seen_site.update(sites)
-        models.append(m)
+        model, reason = _validate_model(entry, len(data["traits"]) + i)
+        if model is not None:
+            reason = index.reserve(model["id"], model["sites"])
+            if not reason:
+                models.append(model)
+                continue
+        mid = entry.get("id") if isinstance(entry, dict) else None
+        skipped.append((mid if _nonblank(mid) else f"#m{i}", reason))
     return Panel(traits, skipped, None, models)
