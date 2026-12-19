@@ -1,0 +1,92 @@
+"""Public-boundary checks for standalone literature builders using synthetic inputs."""
+
+from __future__ import annotations
+
+import gzip
+import io
+import json
+import sqlite3
+import tempfile
+import unittest
+from contextlib import closing, redirect_stderr
+from pathlib import Path
+from unittest.mock import patch
+from urllib.error import HTTPError
+
+import build_litvar
+import ncbi_eutils
+import pmc_fulltext
+
+
+class OfflineLiteratureInputsTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.stderr = self.enterContext(redirect_stderr(io.StringIO()))
+
+    def test_litvar_preserves_distinct_pairs_order_and_raw_counts(self):
+        src, db = self.root / "source.gz", self.root / "litvar.db"
+        src.write_bytes(gzip.compress(
+            b'[\n{"rsid":"RS002","pmids":[19,"17",19]},\n'
+            b'not-json\n{"rsid":"rs1","pmids":[23]},\n'
+            b'{"rsid":"rs2","pmids":[19,29]},\n{"rsid":"rs9","pmids":[]}\n]\n'))
+        with patch.object(build_litvar, "INSERT_BATCH", 2):
+            self.assertEqual(build_litvar.build(str(src), str(db)), (3, 4))
+        with closing(sqlite3.connect(db)) as conn:
+            self.assertEqual(conn.execute("SELECT rsid, pmid FROM rsid2pmid ORDER BY rowid")
+                             .fetchall(), [("rs2", "19"), ("rs2", "17"),
+                                           ("rs1", "23"), ("rs2", "29")])
+            meta = dict(conn.execute("SELECT key, value FROM meta"))
+        self.assertEqual(set(meta), {"source", "built_utc", "rsid_variants", "pairs", "pairs_raw"})
+        self.assertEqual((meta["rsid_variants"], meta["pairs"], meta["pairs_raw"]), ("3", "4", "6"))
+
+    def test_empty_litvar_dump_writes_a_queryable_empty_index(self):
+        src, db = self.root / "source.gz", self.root / "litvar.db"
+        src.write_bytes(gzip.compress(b"\n[\n]\n"))
+        self.assertEqual(build_litvar.build(str(src), str(db)), (0, 0))
+        with closing(sqlite3.connect(db)) as conn:
+            self.assertEqual(conn.execute("SELECT * FROM rsid2pmid ORDER BY rsid").fetchall(), [])
+            self.assertEqual(dict(conn.execute("SELECT key, value FROM meta"))["pairs_raw"], "0")
+
+    def test_ncbi_http_retries_transient_status_then_returns_body(self):
+        url = "https://offline.example/test"
+        with patch.object(ncbi_eutils.urllib.request, "urlopen", side_effect=[
+            HTTPError(url, 503, "unavailable", {}, None), io.BytesIO(b"ok")
+        ]) as open_url, patch.object(ncbi_eutils.time, "sleep") as sleep:
+            self.assertEqual(ncbi_eutils.request(url, user_agent="offline", min_interval=0), b"ok")
+        self.assertEqual(open_url.call_count, 2)
+        sleep.assert_called_once_with(1)
+
+    def test_fulltext_retries_failed_items_in_a_later_run_without_losing_manifest_rows(self):
+        txt, report = self.root / "pmids.txt", self.root / "report.json"
+        out = self.root / "fulltext"
+        txt.write_text("11\n12\n11\nbad\n13\n")
+        args = [str(txt), "--outdir", str(out), "--report", str(report), "--workers", "1"]
+        exact_xml = b"<article><body>sample</body></article>"
+        with patch.object(pmc_fulltext, "resolve_pmcids",
+                          return_value={"11": "PMC111", "13": None}), \
+                patch.object(pmc_fulltext, "s3_fetch_fulltext",
+                             return_value=("downloaded", exact_xml, "cc", None, None)):
+            self.assertEqual(pmc_fulltext.main(args), 0)
+        self.assertEqual(json.loads(report.read_text()),
+                         {"requested": 3, "completed": 1, "unavailable": 1, "failed": 1})
+        txt.write_text("12\n")
+        with patch.object(pmc_fulltext, "resolve_pmcids", return_value={"12": "PMC112"}), \
+                patch.object(pmc_fulltext, "s3_fetch_fulltext",
+                             return_value=("downloaded", exact_xml, None, None, None)):
+            self.assertEqual(pmc_fulltext.main(args), 0)
+        with closing(sqlite3.connect(out / "manifest.sqlite")) as conn:
+            self.assertEqual(conn.execute("SELECT pmid, status, path FROM fulltext ORDER BY pmid")
+                             .fetchall(), [("11", "downloaded", "PMC111.xml"),
+                                           ("12", "downloaded", "PMC112.xml"),
+                                           ("13", "no_pmcid", None)])
+            self.assertEqual(dict(conn.execute("SELECT key, value FROM meta"))["requested"], "1")
+        self.assertEqual((out / "PMC111.xml").read_bytes(), exact_xml)
+        self.assertEqual((out / "PMC112.xml").read_bytes(), exact_xml)
+
+    def test_fulltext_empty_or_unparseable_input_returns_usage(self):
+        txt = self.root / "pmids.txt"
+        txt.write_text("\ninvalid\n")
+        with patch.object(pmc_fulltext, "resolve_pmcids") as resolve:
+            self.assertEqual(pmc_fulltext.main([str(txt), "--outdir", str(self.root / "out")]), 2)
+        resolve.assert_not_called()
+        self.assertFalse((self.root / "out").exists())
