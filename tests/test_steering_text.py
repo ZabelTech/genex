@@ -15,7 +15,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from mcp_server import app, clinical, config, discovery, finer_ancestry, pgx, prompts, trait_panel
+from mcp_server import (
+    app, clinical, config, discovery, finer_ancestry, pgx, prompts, scoring, trait_panel,
+)
 from mcp_server.server import mcp   # registers tools, resources and prompts
 
 _PROMPT_ARGS = {"deep_dive": {"topic": "caffeine"}, "variant_briefing": {"rsid": "rs762551"}}
@@ -281,6 +283,16 @@ class ToolContractTests(unittest.TestCase):
         text being written. Every other test in this class then runs over the new tool,
         so the docstring cannot stay silent about it."""
         self.assertEqual(set(_tools()), EXPECTED_TOOLS)
+
+    def test_percentile_descriptions_match_support_gate(self):
+        """Clients see the threshold both in the tool description and its output schema."""
+        tool = _tools()["polygenic_scores"]
+        support = f"{scoring.MIN_SUPPORTED_PERCENT}%"
+        self.assertIn(f"at least {support} of published variants observed or supported "
+                      "by supplied callable intervals", _norm(tool.description))
+        factor = tool.outputSchema["$defs"]["RiskFactor"]
+        self.assertIn(f"A percentile needs {support} support and a current panel",
+                      _norm(factor["description"]))
 
     def test_every_description_opens_with_when_to_use_the_tool(self):
         """Why: models pick tools from the first sentence; implementation detail there
