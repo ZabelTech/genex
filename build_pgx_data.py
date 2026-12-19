@@ -32,10 +32,16 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable, Iterable, Sequence
+from contextlib import AbstractContextManager
+from dataclasses import dataclass
+from typing import NotRequired, Protocol, TypedDict
+
+from pydantic import TypeAdapter, ValidationError
 
 from mcp_server import config
 from mcp_server.pgx_bundle import (
-    SCHEMA_VERSION, SINGLE_VARIANT_GENES, SUPPORTED_GENES, canonical_score, function_key,
+    SCHEMA_VERSION, SINGLE_VARIANT_GENES, SUPPORTED_GENES, Site, canonical_score, function_key,
     is_numeric, phenotype_keys, trim_min,
 )
 
@@ -90,22 +96,31 @@ class BuildError(Exception):
 
 
 # ─── fetching (throttled, cached) ────────────────────────────────────────────
+class _Response(Protocol):
+    def read(self) -> bytes: ...
+
+
+class _Opener(Protocol):
+    def __call__(self, request: urllib.request.Request, /, *,
+                 timeout: int) -> AbstractContextManager[_Response]: ...
+
+
 class Fetcher:
-    def __init__(self, ddir: str, min_interval: float = 0.5, opener=None):
+    def __init__(self, ddir: str, min_interval: float = 0.5,
+                 opener: _Opener | None = None) -> None:
         self.cache = os.path.join(ddir, "cache")
         os.makedirs(self.cache, exist_ok=True)
         self.min_interval = min_interval
-        self.opener = opener or urllib.request.urlopen
+        self.opener: _Opener = opener or urllib.request.urlopen
         self._last = 0.0
         self.network_calls = 0
 
     def get(self, url: str, name: str, data: bytes | None = None,
-            headers: dict | None = None) -> bytes:
+            headers: dict[str, str] | None = None) -> bytes:
         path = os.path.join(self.cache, name)
         if os.path.exists(path):
             with open(path, "rb") as fh:
                 return fh.read()
-        body = None
         for attempt in range(4):
             wait = self.min_interval - (time.monotonic() - self._last)
             if wait > 0:
@@ -120,10 +135,10 @@ class Fetcher:
                 break
             except urllib.error.HTTPError as e:
                 if e.code not in (429, 500, 502, 503, 504) or attempt == 3:
-                    raise BuildError(f"HTTP {e.code} fetching {url}")
+                    raise BuildError(f"HTTP {e.code} fetching {url}") from e
             except (urllib.error.URLError, TimeoutError, OSError) as e:
                 if attempt == 3:
-                    raise BuildError(f"network error fetching {url}: {e}")
+                    raise BuildError(f"network error fetching {url}: {e}") from e
             time.sleep(2 ** attempt)
         tmp = path + ".part"
         with open(tmp, "wb") as fh:
@@ -131,18 +146,74 @@ class Fetcher:
         os.replace(tmp, path)
         return body
 
-    def json(self, url: str, name: str):
+    def json(self, url: str, name: str) -> object:
         try:
             return json.loads(self.get(url, name))
         except ValueError:
-            raise BuildError(f"{url} did not return JSON")
+            raise BuildError(f"{url} did not return JSON") from None
 
 
 def cpic_url(endpoint: str, query: str) -> str:
     return CPIC_API + endpoint + "?" + query
 
 
-def fetch_cpic(f: Fetcher) -> dict:
+class _Location(TypedDict):
+    position: int
+    dbsnpid: NotRequired[str | None]
+    chromosomelocation: NotRequired[str | None]
+
+
+class _Value(TypedDict):
+    sequence_location: _Location
+    variantallele: NotRequired[object]
+
+
+class _Definition(TypedDict):
+    genesymbol: str
+    name: str
+    matchesreferencesequence: NotRequired[object]
+    structuralvariation: NotRequired[object]
+    allele_location_value: NotRequired[list[_Value] | None]
+
+
+_Record = dict[str, object]
+
+
+class _Pair(TypedDict):
+    genesymbol: str
+    drugname: str
+    cpiclevel: str | None
+    drugid: NotRequired[object]
+    guidelinename: NotRequired[object]
+    guidelineurl: NotRequired[object]
+
+
+class _Release(TypedDict):
+    tag_name: object
+    published_at: NotRequired[object]
+
+
+class _Cpic(TypedDict):
+    # Rows can belong to unrelated genes or drugs. Select them first, then
+    # decode only the fields used for that lookup.
+    gene: list[object]
+    definitions: list[object]
+    alleles: list[object]
+    gene_results: list[object]
+    pairs: list[object]
+    recommendations: list[object]
+    release: _Release
+
+
+def _records(rows: Iterable[object], source: str) -> Iterable[_Record]:
+    """Read only rows reached by the original selection, including first-match lookups."""
+    for row in rows:
+        if not isinstance(row, dict):
+            raise BuildError(f"CPIC {source} entry is not an object")
+        yield row
+
+
+def fetch_cpic(f: Fetcher) -> _Cpic:
     genes = ",".join(SUPPORTED_GENES)
     out = {
         "gene": f.json(cpic_url("gene", f"symbol=in.({genes})"), "cpic_gene.json"),
@@ -168,11 +239,12 @@ def fetch_cpic(f: Fetcher) -> dict:
             raise BuildError(f"CPIC {k} response is not a list: {str(v)[:200]}")
     if not isinstance(out["release"], dict) or not out["release"].get("tag_name"):
         raise BuildError("cpic-data latest release has no tag_name")
-    return out
+    # Keep upstream fields intact. Check only the response envelope here.
+    return TypeAdapter(_Cpic).validate_python(out, strict=True, extra="allow")
 
 
 # ─── PharmCAT positions ──────────────────────────────────────────────────────
-def pharmcat_version_of(path: str, header_lines) -> str | None:
+def pharmcat_version_of(path: str, header_lines: Iterable[str]) -> str | None:
     m = re.search(r"pharmcat_positions_(\d[\w.\-]*?)\.vcf(?:\.b?gz)?$", os.path.basename(path))
     if m:
         return m.group(1)
@@ -183,9 +255,19 @@ def pharmcat_version_of(path: str, header_lines) -> str | None:
     return None
 
 
-def read_positions(path: str) -> tuple[list[str], list[dict]]:
+class _Position(TypedDict):
+    chrom: str
+    pos: int
+    id: str | None
+    ref: str
+    alts: list[str]
+    gene: str | bool | None
+
+
+def read_positions(path: str) -> tuple[list[str], list[_Position]]:
     opener = gzip.open if path.endswith((".gz", ".bgz")) else open
-    header, rows = [], []
+    header: list[str] = []
+    rows: list[_Position] = []
     with opener(path, "rt", encoding="utf-8") as fh:
         for line in fh:
             if line.startswith("#"):
@@ -194,18 +276,21 @@ def read_positions(path: str) -> tuple[list[str], list[dict]]:
             f = line.rstrip("\n").split("\t")
             if len(f) < 8:
                 continue
-            info = dict(kv.split("=", 1) if "=" in kv else (kv, True) for kv in f[7].split(";"))
+            info: dict[str, str | bool] = {}
+            for kv in f[7].split(";"):
+                key, separator, value = kv.partition("=")
+                info[key] = value if separator else True
             rows.append({"chrom": f[0], "pos": int(f[1]), "id": f[2] if f[2] != "." else None,
                          "ref": f[3].upper(), "alts": [a.upper() for a in f[4].split(",")],
                          "gene": info.get("PX")})
     return header, rows
 
 
-def _is_indel_row(r) -> bool:
+def _is_indel_row(r: _Position) -> bool:
     return len(r["ref"]) != 1 or any(len(a) != 1 for a in r["alts"])
 
 
-def join_site(cpic_pos: int, hgvs: str, rows: list[dict]) -> dict | None:
+def join_site(cpic_pos: int, hgvs: str | None, rows: list[_Position]) -> _Position | None:
     """Positions-VCF row for a CPIC GRCh38 site. SNVs join on the exact position. CPIC
     gives an indel/repeat at its 3'-shifted HGVS position while the VCF is left-aligned
     with an anchor base, so a non-SNV joins to the unique same-gene indel row whose
@@ -257,7 +342,7 @@ def map_allele_string(s: str, ref_value: str, ref: str, alts: list[str], where: 
         parts = {map_allele_string(p, ref_value, ref, alts, where) for p in s.split(" or ")}
         return "|".join(sorted({x for p in parts for x in p.split("|")}))
 
-    def unique(cands, why):
+    def unique(cands: list[str], why: str) -> str:
         cands = list(dict.fromkeys(cands))
         if len(cands) != 1:
             raise BuildError(f"{where}: CPIC allele {s!r} maps to {len(cands)} VCF alleles "
@@ -289,7 +374,7 @@ def map_allele_string(s: str, ref_value: str, ref: str, alts: list[str], where: 
                              f"({ref_value!r})")
         target = len(ref) + (n - int(mr.group(2))) * len(unit)
 
-        def same_repeat(x):
+        def same_repeat(x: str) -> bool:
             if x == ref:
                 return True
             lo, sh = (x, ref) if len(x) > len(ref) else (ref, x)
@@ -313,7 +398,14 @@ def map_allele_string(s: str, ref_value: str, ref: str, alts: list[str], where: 
 
 
 # ─── lift and verify ─────────────────────────────────────────────────────────
-def lift_record(convert, chrom38: str, pos38: int, length: int) -> tuple[str, int]:
+_Convert = Callable[[str, int], list[tuple[str, int, str, int]] | None]
+_Lift = Callable[[str, int, int], tuple[str, int]]
+_SequenceLookup = Callable[[str, int, int], str | None]
+_Log = Callable[[str], None]
+_Region = tuple[str, int, int]
+
+
+def lift_record(convert: _Convert, chrom38: str, pos38: int, length: int) -> tuple[str, int]:
     """Lift a 1-based GRCh38 site of `length` reference bases with `convert` (pyliftover's
     convert_coordinate: 0-based in, list of (chrom, pos0, strand, score) out). Must map
     1:1 to the plus strand, and the last base must stay contiguous with the first.
@@ -332,7 +424,8 @@ def lift_record(convert, chrom38: str, pos38: int, length: int) -> tuple[str, in
     return (c[3:] if c.startswith("chr") else c), p0 + 1
 
 
-def verify_site(ref38: str, seq37: str, used: set, allow_inverted: bool = True):
+def verify_site(ref38: str, seq37: str, used: set[str],
+                allow_inverted: bool = True) -> tuple[str, bool]:
     """-> (ref37, inverted). Equal bases: verified. A differing SNV base that some allele
     definition uses, at a site on the D24 allow-list: inverted (the GRCh37 reference base is
     itself a star-allele base). Anything else fails: an indel mismatch, a differing base no
@@ -367,7 +460,7 @@ def read_fasta_ref(path: str, chrom: str, pos: int, length: int) -> str:
     return seq
 
 
-def ensembl_sequences(f: Fetcher, regions: list[tuple[str, int, int]]) -> dict:
+def ensembl_sequences(f: Fetcher, regions: list[_Region]) -> dict[_Region, str]:
     """{(chrom, start, end): seq} from the Ensembl GRCh37 REST endpoint, batched (POST,
     ENSEMBL_BATCH regions per request), each batch cached in the download dir."""
     out = {}
@@ -378,13 +471,19 @@ def ensembl_sequences(f: Fetcher, regions: list[tuple[str, int, int]]) -> dict:
         name = ("ensembl37_" + hashlib.sha1("\n".join(keys).encode()).hexdigest()[:16]
                 + ".json")
         body = json.dumps({"regions": keys}).encode()
-        data = json.loads(f.get(ENSEMBL_URL, name, data=body,
+        data: object = json.loads(f.get(ENSEMBL_URL, name, data=body,
                                 headers={"Content-Type": "application/json",
                                          "Accept": "application/json"}))
+        if not isinstance(data, list):
+            raise BuildError("Ensembl GRCh37 response is not a list")
         got = {}
         for d in data:
+            if not isinstance(d, dict) or not isinstance(d.get("id", ""), str):
+                raise BuildError("Ensembl GRCh37 returned an invalid region")
             m = re.match(r"chromosome:GRCh37:([^:]+):(\d+):(\d+):1", d.get("id", ""))
             if m:
+                if not isinstance(d.get("seq", ""), str):
+                    raise BuildError("Ensembl GRCh37 returned an invalid sequence")
                 got[(m.group(1), int(m.group(2)), int(m.group(3)))] = d.get("seq", "").upper()
         for r in batch:
             if r not in got:
@@ -394,33 +493,65 @@ def ensembl_sequences(f: Fetcher, regions: list[tuple[str, int, int]]) -> dict:
 
 
 # ─── bundle assembly ─────────────────────────────────────────────────────────
-def gene_notes(cpic_gene: dict) -> dict:
+class _Notes(TypedDict, total=False):
+    phase_note: str
+    diplotype_note: str
+
+
+def gene_notes(cpic_gene: _Record) -> _Notes:
     """Notes copied verbatim from CPIC's gene record: `notesondiplotype` becomes DPYD's
     `phase_note` and every other gene's `diplotype_note`. Written only when non-empty."""
-    note = (cpic_gene.get("notesondiplotype") or "").strip()
+    note = cpic_gene.get("notesondiplotype") or ""
+    if not isinstance(note, str):
+        raise BuildError(f"{cpic_gene.get('symbol')}: CPIC notes are not text")
+    note = note.strip()
     if not note:
         return {}
     return {"phase_note": note} if cpic_gene.get("symbol") == "DPYD" else {"diplotype_note": note}
 
 
-def filter_pairs(pairs: list[dict]) -> list[dict]:
+def filter_pairs(pairs: Sequence[object]) -> list[_Pair]:
     """D2: CPIC level A, A/B or B pairs of the v1 genes only."""
-    return [p for p in pairs if p.get("genesymbol") in SUPPORTED_GENES
-            and p.get("cpiclevel") in LEVELS]
+    selected = [p for p in _records(pairs, "pair") if p.get("genesymbol") in SUPPORTED_GENES
+                and p.get("cpiclevel") in LEVELS]
+    try:
+        return TypeAdapter(list[_Pair]).validate_python(selected, strict=True, extra="allow")
+    except ValidationError as e:
+        raise BuildError("CPIC pair has an invalid drug name") from e
 
 
-def classification_for(gene: str, drug: str, lookup: str, recs: list[dict]):
+_Classification = dict[str, dict[str, object]]
+_Text = dict[str, dict[str, str]]
+
+
+def _recommendations_for(
+    gene: str, drug: str, recs: Sequence[object],
+) -> Iterable[tuple[_Record, _Record]]:
+    for r in _records(recs, "recommendation"):
+        if r.get("drugname") != drug:
+            continue
+        key = r.get("lookupkey") or {}
+        if isinstance(key, (list, str)) and gene not in key:
+            continue
+        if not isinstance(key, dict):
+            raise BuildError(f"{gene} x {drug}: invalid CPIC recommendation lookup key")
+        if gene in key:
+            yield r, key
+
+
+def classification_for(gene: str, drug: str, lookup: str,
+                       recs: Sequence[object]) -> tuple[_Classification | None, list[str]]:
     """-> (classification map or None, other_genes). Multi-gene recommendation rows
     omit the classification for the whole pair and name the other genes."""
-    rows = [r for r in recs if r.get("drugname") == drug and gene in (r.get("lookupkey") or {})]
-    others = sorted({g for r in rows for g in (r.get("lookupkey") or {}) if g != gene})
+    rows = list(_recommendations_for(gene, drug, recs))
+    others = sorted({g for _, key in rows for g in key if g != gene})
     if others:
         return None, others
     if not rows:
         return None, []
-    cl: dict = {}
-    for r in rows:
-        k = str(r["lookupkey"][gene]).strip()
+    cl: _Classification = {}
+    for r, key in rows:
+        k = str(key[gene]).strip()
         if lookup == "activity_score" and is_numeric(k):
             k = canonical_score(k)
         pop = str(r.get("population") or "general").strip()
@@ -432,17 +563,17 @@ def classification_for(gene: str, drug: str, lookup: str, recs: list[dict]):
     return cl, []
 
 
-def recommendation_text_for(gene: str, drug: str, lookup: str, recs: list[dict]):
+def recommendation_text_for(gene: str, drug: str, lookup: str,
+                            recs: Sequence[object]) -> tuple[_Text, _Text]:
     """-> (recommendation map, implication map), keyed like the classification map
     (phenotype key -> population -> text): CPIC's own wording of what to do for that
     phenotype and of what the phenotype means for the drug. Empty where CPIC gives no
     text. Only single-gene rows, as `classification_for` (a multi-gene row's text is
     about a combination this tool does not call)."""
-    rec: dict = {}
-    imp: dict = {}
-    for r in recs:
-        key = r.get("lookupkey") or {}
-        if r.get("drugname") != drug or set(key) != {gene}:
+    rec: _Text = {}
+    imp: _Text = {}
+    for r, key in _recommendations_for(gene, drug, recs):
+        if set(key) != {gene}:
             continue
         k = str(key[gene]).strip()
         if lookup == "activity_score" and is_numeric(k):
@@ -463,7 +594,8 @@ def recommendation_text_for(gene: str, drug: str, lookup: str, recs: list[dict])
     return rec, imp
 
 
-def build_drugs(gene: str, lookup: str, pairs: list[dict], recs: list[dict]) -> list[dict]:
+def build_drugs(gene: str, lookup: str, pairs: Sequence[object],
+                recs: Sequence[object]) -> list[dict[str, object]]:
     out = []
     for p in sorted(filter_pairs(pairs), key=lambda p: p["drugname"]):
         if p["genesymbol"] != gene:
@@ -483,23 +615,46 @@ def build_drugs(gene: str, lookup: str, pairs: list[dict], recs: list[dict]) -> 
     return out
 
 
-def build_phenotypes(gene: str, lookup: str, results: list[dict], alleles: dict):
+class _PanelAllele(TypedDict):
+    function: str | None
+    defs: dict[str, str]
+    activity: NotRequired[str | None]
+    frequency: NotRequired[dict[str, float]]
+    score_dense: NotRequired[bool]
+    label: NotRequired[str]
+    cpic_allele: NotRequired[str]
+
+
+def build_phenotypes(gene: str, lookup: str, results: Sequence[object],
+                     alleles: dict[str, _PanelAllele]) -> tuple[dict[str, str | None], dict[str, str]]:
     """-> (phenotypes, phenotype_gaps). Keys: function pairs (`function_key`) or canonical
     activity scores (plus CPIC's `n/a`). Every key the gene's alleles can produce is
     present; one CPIC's lookup lacks is an explicit null with a reason, never invented."""
-    phen: dict = {}
-    for r in results:
+    phen: dict[str, str | None] = {}
+    for r in _records(results, "gene result"):
         if r.get("genesymbol") != gene:
             continue
         if lookup == "activity_score":
             keys = [canonical_score(r.get("activityscore"))]
         else:
-            keys = [function_key(l["function1"], l["function2"])
-                    for l in r.get("gene_result_lookup") or []]
+            keys = []
+            lookups = r.get("gene_result_lookup") or []
+            if not isinstance(lookups, list):
+                raise BuildError(f"{gene}: CPIC function lookups are not a list")
+            for item in lookups:
+                if not isinstance(item, dict):
+                    raise BuildError(f"{gene}: CPIC lookup lacks a function pair")
+                f1, f2 = item.get("function1"), item.get("function2")
+                if not isinstance(f1, str) or not isinstance(f2, str):
+                    raise BuildError(f"{gene}: CPIC lookup lacks a function pair")
+                keys.append(function_key(f1, f2))
         for k in keys:
-            if k in phen and phen[k] != r["result"]:
+            result = r["result"]
+            if result is not None and not isinstance(result, str):
+                raise BuildError(f"{gene}: CPIC phenotype for {k} is not text")
+            if k in phen and phen[k] != result:
                 raise BuildError(f"{gene}: CPIC lookup gives two phenotypes for {k}")
-            phen[k] = r["result"]
+            phen[k] = result
     need = required_phenotype_keys(lookup, alleles)
     gaps = {}
     for k in sorted(need - set(phen)):
@@ -509,12 +664,12 @@ def build_phenotypes(gene: str, lookup: str, results: list[dict], alleles: dict)
     return phen, gaps
 
 
-def required_phenotype_keys(lookup: str, alleles: dict) -> set[str]:
+def required_phenotype_keys(lookup: str, alleles: dict[str, _PanelAllele]) -> set[str]:
     return phenotype_keys(lookup, [(a.get("function"), a.get("activity"))
                                    for a in alleles.values()])
 
 
-def min_forms(ref37: str, alts37: list[str], where: str) -> dict:
+def min_forms(ref37: str, alts37: list[str], where: str) -> dict[str, list[str]]:
     out = {}
     for alt in alts37:
         r, a = trim_min(ref37, alt)
@@ -526,7 +681,9 @@ def min_forms(ref37: str, alts37: list[str], where: str) -> dict:
     return out
 
 
-def reduce_single_variant(gene: str, sites: list[dict], alleles: dict, ref_name: str):
+def reduce_single_variant(
+    gene: str, sites: list[Site], alleles: dict[str, _PanelAllele], ref_name: str,
+) -> tuple[list[Site], dict[str, _PanelAllele], list[str], list[str]]:
     """Keep only the SINGLE_VARIANT_SITES site, the reference allele and the one allele
     defined by that site alone. -> (sites, alleles, dropped_site_ids, dropped_allele_names)."""
     rsid = SINGLE_VARIANT_SITES[gene]
@@ -539,7 +696,7 @@ def reduce_single_variant(gene: str, sites: list[dict], alleles: dict, ref_name:
         raise BuildError(f"{gene}: expected one allele defined by {rsid} alone, found {var}")
     kept = {}
     for n in (ref_name, var[0]):
-        a = dict(alleles[n])
+        a = alleles[n].copy()
         a["defs"] = {sid: a["defs"][sid]}
         kind = "reference" if n == ref_name else "variant"
         a["label"] = f"{rsid} {kind} ({a['defs'][sid]})"
@@ -550,7 +707,7 @@ def reduce_single_variant(gene: str, sites: list[dict], alleles: dict, ref_name:
     return keep, kept, dropped_sites, dropped_alleles
 
 
-def allele_frequency(freq, where: str) -> dict:
+def allele_frequency(freq: object, where: str) -> dict[str, float]:
     """CPIC's `allele.frequency` map (population group -> fraction) with the nulls dropped
     and the values rounded, for display only (D19: frequencies never change a call)."""
     if freq is None:
@@ -567,46 +724,36 @@ def allele_frequency(freq, where: str) -> dict:
     return dict(sorted(out.items()))
 
 
-def display_notes(gene: str, ref_name: str, alleles: dict, sites: list[dict]) -> list[str]:
+def display_notes(gene: str, ref_name: str, alleles: dict[str, _PanelAllele],
+                  sites: list[Site]) -> list[str]:
     if ref_name == "*1" or "*1" not in alleles:
         return []
     by_id = {s["id"]: s for s in sites}
-    where = ", ".join((by_id[i].get("rsid") or i) for i in sorted(alleles["*1"]["defs"]))
+    where = ", ".join(str(by_id[i].get("rsid") or i) for i in sorted(alleles["*1"]["defs"]))
     return [f"CPIC's reference allele for {gene} is {ref_name} (it matches the reference "
             f"sequence); the familiar *1 is itself defined at {where}, so an ordinary genome "
             f"is usually reported as *1, and {ref_name} appears only when the genome carries "
             "the reference-sequence base there"]
 
 
-def assemble_gene(gene, cpic, positions_by_gene, lift, seq_lookup, pharmcat_version, log):
-    """Build one gene entry from the CPIC responses. `lift(chrom38, pos38, length)` and
-    `seq_lookup(chrom37, pos37, length)` are injected so this stays testable.
-    -> (entry, stats)."""
-    defs = [d for d in cpic["definitions"] if d.get("genesymbol") == gene]
-    if not defs:
-        raise BuildError(f"{gene}: CPIC returned no allele definitions")
-    refs = [d for d in defs if d.get("matchesreferencesequence")]
-    if len(refs) != 1:
-        raise BuildError(f"{gene}: expected one reference allele, found {len(refs)}")
-    ref_name = refs[0]["name"]
-    info = {a["name"]: a for a in cpic["alleles"] if a.get("genesymbol") == gene}
-    cg = next((g for g in cpic["gene"] if g.get("symbol") == gene), None)
-    if cg is None:
-        raise BuildError(f"{gene}: CPIC gene record missing")
-    lookup = "activity_score" if cg.get("lookupmethod") == "ACTIVITY_SCORE" else "function_pair"
-    rows = positions_by_gene.get(gene, [])
-    skipped, stats = [], {"structural": 0, "definitionless": 0, "skew": 0}
-    # 1. CPIC sites and their join to the positions VCF
-    cpic_sites = {}
+@dataclass
+class _JoinedSite:
+    location: _Location
+    position: _Position
+
+
+def _join_positions(gene: str, defs: list[_Definition], rows: list[_Position],
+                    pharmcat_version: str, log: _Log) -> dict[int, _JoinedSite]:
+    """Retain both sources, keyed by CPIC position even for left-aligned indels."""
+    cpic_sites: dict[int, _Location] = {}
     for d in defs:
         for v in d.get("allele_location_value") or []:
             sl = v["sequence_location"]
             cpic_sites.setdefault(sl["position"], sl)
-    joined, missing = {}, set()
+    joined = {}
     for pos, sl in cpic_sites.items():
         r = join_site(pos, sl.get("chromosomelocation"), rows)
         if r is None:
-            missing.add(pos)
             log(f"  {gene}: CPIC site {sl.get('dbsnpid') or '-'} GRCh38 {pos} "
                 f"({sl.get('chromosomelocation')}) has no row in PharmCAT positions "
                 f"{pharmcat_version}")
@@ -614,8 +761,15 @@ def assemble_gene(gene, cpic, positions_by_gene, lift, seq_lookup, pharmcat_vers
             if sl.get("dbsnpid") and r["id"] and sl["dbsnpid"] != r["id"]:
                 log(f"  {gene}: note rsID differs at GRCh38 {pos}: CPIC {sl['dbsnpid']}, "
                     f"PharmCAT {r['id']}")
-            joined[pos] = r
-    # 2. allele selection: skip structural, definition-less and skew-affected alleles
+            joined[pos] = _JoinedSite(sl, r)
+    return joined
+
+
+def _select_definitions(
+    defs: list[_Definition], ref_name: str, joined: dict[int, _JoinedSite], pharmcat_version: str,
+) -> tuple[dict[str, list[_Value]], list[dict[str, str]], dict[str, int]]:
+    """Exclude an entire non-reference allele if any of its positions are missing."""
+    skipped, stats = [], {"structural": 0, "definitionless": 0, "skew": 0}
     kept_defs = {}
     for d in sorted(defs, key=lambda d: d["name"]):
         n = d["name"]
@@ -626,113 +780,249 @@ def assemble_gene(gene, cpic, positions_by_gene, lift, seq_lookup, pharmcat_vers
         elif not locs:
             skipped.append({"allele": n, "reason": "no defining variants"})
             stats["definitionless"] += 1
-        elif n != ref_name and any(v["sequence_location"]["position"] in missing
+        elif n != ref_name and any(v["sequence_location"]["position"] not in joined
                                    for v in locs):
             skipped.append({"allele": n, "reason": _SKEW_REASON.format(v=pharmcat_version)})
             stats["skew"] += 1
         else:
-            kept_defs[n] = d
-    used_pos = {v["sequence_location"]["position"] for n, d in kept_defs.items()
-                if n != ref_name for v in d["allele_location_value"]}
+            kept_defs[n] = locs
+    return kept_defs, skipped, stats
+
+
+def _map_definitions(pos: int, r: _Position, ref_name: str, ref_vals: dict[int, object],
+                     kept_defs: dict[str, list[_Value]], where: str) -> dict[str, str]:
+    """Map all definitions of a single site and verify its reference before lift-over."""
+    reference = ref_vals.get(pos)
+    if not isinstance(reference, str):
+        raise BuildError(f"{where}: reference allele {ref_name} has no value here")
+    # SNVs use literal GRCh38 bases. Check before mapping, since indel
+    # shorthand in map_allele_string maps any reference value to the VCF REF.
+    if not _is_indel_row(r) and reference != r["ref"]:
+        raise BuildError(f"{where}: CPIC reference value {reference!r} is not the "
+                         f"GRCh38 REF {r['ref']}")
+    mapped = {}
+    for n, locs in kept_defs.items():
+        for v in locs:
+            if v["sequence_location"]["position"] == pos:
+                value = v.get("variantallele")
+                if not isinstance(value, str):
+                    raise BuildError(f"{where}: allele {n} has no value here")
+                mapped[n] = map_allele_string(value, reference, r["ref"], r["alts"], where)
+    if mapped.get(ref_name) != r["ref"]:
+        raise BuildError(f"{where}: CPIC reference value {reference!r} is not the "
+                         f"GRCh38 REF {r['ref']}")
+    return mapped
+
+
+@dataclass
+class _MappedSite:
+    site: Site
+    alleles: dict[str, str]
+
+
+def _map_sites(
+    gene: str, reference: _Definition, kept_defs: dict[str, list[_Value]],
+    joined: dict[int, _JoinedSite], lift: _Lift, seq_lookup: _SequenceLookup, log: _Log,
+) -> list[_MappedSite]:
+    """Lift retained sites, collecting the regions first or checking their GRCh37 sequence."""
+    ref_name = reference["name"]
+    used_pos = {v["sequence_location"]["position"] for n, locs in kept_defs.items()
+                if n != ref_name for v in locs}
     ref_vals = {v["sequence_location"]["position"]: v["variantallele"]
-                for v in refs[0]["allele_location_value"]}
-    # 3. map strings, lift, verify
-    sites, by_pos = [], {}
+                for v in reference.get("allele_location_value") or []}
+    sites = []
     for pos in sorted(used_pos):
-        r = joined[pos]
-        sl = cpic_sites[pos]
+        r = joined[pos].position
+        sl = joined[pos].location
         where = f"{gene} {sl.get('dbsnpid') or '-'} GRCh38 {r['chrom']}:{r['pos']}"
-        if pos not in ref_vals:
-            raise BuildError(f"{where}: reference allele {ref_name} has no value here")
-        # SNVs use literal GRCh38 bases. Check before mapping, since indel
-        # shorthand in map_allele_string maps any reference value to the VCF REF.
-        if not _is_indel_row(r) and ref_vals[pos] != r["ref"]:
-            raise BuildError(f"{where}: CPIC reference value {ref_vals[pos]!r} is not the "
-                             f"GRCh38 REF {r['ref']}")
-        mapped = {}
-        for n, d in kept_defs.items():
-            for v in d["allele_location_value"]:
-                if v["sequence_location"]["position"] == pos:
-                    mapped[n] = map_allele_string(v["variantallele"], ref_vals[pos],
-                                                  r["ref"], r["alts"], where)
-        if mapped.get(ref_name) != r["ref"]:
-            raise BuildError(f"{where}: CPIC reference value {ref_vals[pos]!r} is not the "
-                             f"GRCh38 REF {r['ref']}")
+        mapped = _map_definitions(pos, r, ref_name, ref_vals, kept_defs, where)
         used = {x for s in mapped.values() for x in s.split("|")}
         chrom37, pos37 = lift(r["chrom"], r["pos"], len(r["ref"]))
         seq = seq_lookup(chrom37, pos37, len(r["ref"]))
+        rsid = sl.get("dbsnpid") or r["id"]
         if seq is None:                      # collection pass: sequence not fetched yet
             ref37, inverted = r["ref"], False
         else:
-            rsid = sl.get("dbsnpid") or r["id"]
             try:
                 ref37, inverted = verify_site(r["ref"], seq, used,
                                               (gene, rsid) in INVERTED_ALLOWED)
             except BuildError as e:
-                raise BuildError(f"{where} -> GRCh37 {chrom37}:{pos37}: {e}")
+                raise BuildError(f"{where} -> GRCh37 {chrom37}:{pos37}: {e}") from e
         pool = [r["ref"]] + r["alts"]
         if ref37 not in pool:
             raise BuildError(f"{where}: GRCh37 base {ref37} is not a VCF allele")
         alts37 = [a for a in pool if a != ref37]
         sid = f"{chrom37}:{pos37}:{ref37}"
         typ = "snv" if len(ref37) == 1 and all(len(a) == 1 for a in alts37) else "indel"
-        site = {"id": sid, "chrom": chrom37, "pos37": pos37, "ref37": ref37,
-                "alts37": alts37, "min": min_forms(ref37, alts37, where),
-                "rsid": sl.get("dbsnpid") or r["id"],
-                "grch38": {"chrom": r["chrom"], "pos": r["pos"], "ref": r["ref"],
-                           "alt": ",".join(r["alts"])},
-                "type": typ, "repeat": (sl.get("dbsnpid") or r["id"]) in REPEAT_RSIDS,
-                "inverted": inverted, "verified": True}
+        site: Site = {
+            "id": sid, "chrom": chrom37, "pos37": pos37, "ref37": ref37,
+            "alts37": alts37, "min": min_forms(ref37, alts37, where),
+            "rsid": rsid,
+            "grch38": {"chrom": r["chrom"], "pos": r["pos"], "ref": r["ref"],
+                       "alt": ",".join(r["alts"])},
+            "type": typ, "repeat": rsid in REPEAT_RSIDS,
+            "inverted": inverted, "verified": True
+        }
         if typ != "snv":
-            strings = {v["variantallele"]: mapped[n] for n, d in sorted(kept_defs.items())
-                       for v in d["allele_location_value"]
+            strings = {str(v["variantallele"]): mapped[n] for n, locs in sorted(kept_defs.items())
+                       for v in locs
                        if v["sequence_location"]["position"] == pos}
             log(f"  {gene} {site['rsid'] or sid}: CPIC strings -> VCF alleles: "
                 + "; ".join(f"{k!r}->{v}" for k, v in sorted(strings.items()))
                 + f"; min {site['min']}")
-        sites.append(site)
-        by_pos[pos] = (sid, mapped)
-    # 4. alleles
+        sites.append(_MappedSite(site, mapped))
+    return sites
+
+
+def _panel_alleles(
+    gene: str, lookup: str, kept_defs: dict[str, list[_Value]],
+    info: dict[object, _Record], sites: list[_MappedSite],
+) -> dict[str, _PanelAllele]:
+    """Keep only definitions belonging to each allele, without filling blank cells."""
     alleles = {}
-    for n, d in kept_defs.items():
-        a = info.get(n, {})
-        entry = {"function": a.get("clinicalfunctionalstatus"), "defs": {}}
+    for n in kept_defs:
+        a = info.get(n)
+        function = a.get("clinicalfunctionalstatus") if a else None
+        if function is not None and not isinstance(function, str):
+            raise BuildError(f"{gene} {n}: CPIC function is not text")
+        entry: _PanelAllele = {"function": function, "defs": {}}
         if lookup == "activity_score":
-            v = a.get("activityvalue")
+            v = a.get("activityvalue") if a else None
             entry["activity"] = None if v is None else str(v)
-        freq = allele_frequency(a.get("frequency"), f"{gene} {n}")
+        freq = allele_frequency(a.get("frequency") if a else None, f"{gene} {n}")
         if freq:
             entry["frequency"] = freq
         if (gene, n) in PHARMCAT_DENSE_SCORE:
             entry["score_dense"] = True
-        for pos, (sid, mapped) in by_pos.items():
-            if n in mapped:
-                entry["defs"][sid] = mapped[n]
+        for row in sites:
+            if n in row.alleles:
+                entry["defs"][row.site["id"]] = row.alleles[n]
         alleles[n] = entry
     for g, n in PHARMCAT_DENSE_SCORE:
         if g == gene and n not in alleles:
             raise BuildError(f"{gene}: {n} is not in the bundle, so PharmCAT's dense-score "
                              "fix cannot be applied")
-    entry = {"kind": "single_variant" if gene in SINGLE_VARIANT_GENES else "diplotype",
-             "lookup": lookup, "reference_allele": ref_name}
+    return alleles
+
+
+class _PanelGeneHeader(TypedDict):
+    kind: str
+    lookup: str
+    reference_allele: str
+    site_rsid: NotRequired[str]
+
+
+class _PanelGene(_PanelGeneHeader, _Notes):
+    sites: list[Site]
+    alleles: dict[str, _PanelAllele]
+    phenotypes: dict[str, str | None]
+    phenotype_gaps: dict[str, str]
+    drugs: list[dict[str, object]]
+    skipped_alleles: list[dict[str, str]]
+    display_notes: list[str]
+
+
+def assemble_gene(
+    gene: str, cpic: _Cpic, positions_by_gene: dict[str, list[_Position]], lift: _Lift,
+    seq_lookup: _SequenceLookup, pharmcat_version: str, log: _Log,
+) -> tuple[_PanelGene, dict[str, int]]:
+    """Build one gene entry from the CPIC responses. `lift(chrom38, pos38, length)` and
+    `seq_lookup(chrom37, pos37, length)` are injected so this stays testable.
+    -> (entry, stats)."""
+    selected = [d for d in _records(cpic["definitions"], "definition")
+                if d.get("genesymbol") == gene]
+    try:
+        defs: list[_Definition] = TypeAdapter(list[_Definition]).validate_python(
+            selected, strict=True)
+    except ValidationError as e:
+        raise BuildError(f"{gene}: invalid CPIC allele definition at {e.errors()[0]['loc']}") from e
+    if not defs:
+        raise BuildError(f"{gene}: CPIC returned no allele definitions")
+    refs = [d for d in defs if d.get("matchesreferencesequence")]
+    if len(refs) != 1:
+        raise BuildError(f"{gene}: expected one reference allele, found {len(refs)}")
+    ref_name = refs[0]["name"]
+    info = {a["name"]: a for a in _records(cpic["alleles"], "allele")
+            if a.get("genesymbol") == gene}
+    cg = next((g for g in _records(cpic["gene"], "gene") if g.get("symbol") == gene), None)
+    if cg is None:
+        raise BuildError(f"{gene}: CPIC gene record missing")
+    lookup = "activity_score" if cg.get("lookupmethod") == "ACTIVITY_SCORE" else "function_pair"
+    rows = positions_by_gene.get(gene, [])
+    joined = _join_positions(gene, defs, rows, pharmcat_version, log)
+    kept, skipped, stats = _select_definitions(defs, ref_name, joined, pharmcat_version)
+    mapped = _map_sites(gene, refs[0], kept, joined, lift, seq_lookup, log)
+    sites = [row.site for row in mapped]
+    alleles = _panel_alleles(gene, lookup, kept, info, mapped)
+    header: _PanelGeneHeader = {
+        "kind": "single_variant" if gene in SINGLE_VARIANT_GENES else "diplotype",
+        "lookup": lookup, "reference_allele": ref_name,
+    }
     if gene in SINGLE_VARIANT_GENES:
+        header["site_rsid"] = SINGLE_VARIANT_SITES[gene]
         sites, alleles, d_sites, d_alleles = reduce_single_variant(gene, sites, alleles,
                                                                    ref_name)
-        entry["site_rsid"] = SINGLE_VARIANT_SITES[gene]
         for n in d_alleles:
             skipped.append({"allele": n, "reason": "single-variant reduction"})
         stats["sv_dropped_sites"], stats["sv_dropped_alleles"] = len(d_sites), len(d_alleles)
     phen, gaps = build_phenotypes(gene, lookup, cpic["gene_results"], alleles)
-    entry.update({"sites": sites, "alleles": alleles, "phenotypes": phen,
-                  "phenotype_gaps": gaps,
-                  "drugs": build_drugs(gene, lookup, cpic["pairs"], cpic["recommendations"]),
-                  "skipped_alleles": sorted(skipped, key=lambda s: s["allele"]),
-                  "display_notes": display_notes(gene, ref_name, alleles, sites)})
+    entry: _PanelGene = {
+        **header,
+        "sites": sites, "alleles": alleles, "phenotypes": phen, "phenotype_gaps": gaps,
+        "drugs": build_drugs(gene, lookup, cpic["pairs"], cpic["recommendations"]),
+        "skipped_alleles": sorted(skipped, key=lambda s: s["allele"]),
+        "display_notes": display_notes(gene, ref_name, alleles, sites),
+    }
     entry.update(gene_notes(cg))
     return entry, stats
 
 
-def count_body(genes: dict, provenance: dict) -> dict:
+_Genes = dict[str, _PanelGene]
+
+
+class _Provenance(TypedDict):
+    cpic_version: str
+    cpic_data_release_date: str
+    date_accessed: str
+    pharmcat_version: str
+    pharmcat_positions_file: str
+    source_urls: dict[str, str]
+    genome_build: str
+    licence_note: str
+    source_note: str
+    skipped_alleles: list[dict[str, str]]
+    inverted_sites: list[str]
+    single_variant_dropped_sites: dict[str, int]
+
+
+class _Counts(TypedDict):
+    genes: int
+    sites: int
+    snv_sites: int
+    non_snv_sites: int
+    lifted: int
+    ref_verified: int
+    inverted_sites: int
+    skipped_alleles: int
+    skipped_structural: int
+    single_variant_dropped_sites: dict[str, int]
+    single_variant_dropped_alleles: dict[str, int]
+    drug_pairs: int
+    pairs_without_guideline_url: int
+    non_numeric_activity_alleles: dict[str, int]
+    alleles_without_function: dict[str, int]
+    alleles_with_frequency: int
+
+
+class _Panel(TypedDict):
+    schema_version: int
+    panel_version: str
+    provenance: _Provenance
+    genes: _Genes
+    counts: _Counts
+
+
+def count_body(genes: _Genes, provenance: _Provenance) -> _Counts:
     """Header counts recomputed from the gene bodies (the integrity check compares)."""
     sites = [s for g in genes.values() for s in g["sites"]]
     skipped = [s for g in genes.values() for s in g["skipped_alleles"]]
@@ -767,7 +1057,7 @@ def count_body(genes: dict, provenance: dict) -> dict:
 
 
 # ─── integrity checks (each returns a list of failures) ──────────────────────
-def check_sites(genes: dict) -> list[str]:
+def check_sites(genes: _Genes) -> list[str]:
     bad = []
     for g, e in genes.items():
         for s in e["sites"]:
@@ -779,7 +1069,7 @@ def check_sites(genes: dict) -> list[str]:
     return bad
 
 
-def check_alleles(genes: dict) -> list[str]:
+def check_alleles(genes: _Genes) -> list[str]:
     bad = []
     for g, e in genes.items():
         ids = {s["id"] for s in e["sites"]}
@@ -795,7 +1085,7 @@ def check_alleles(genes: dict) -> list[str]:
     return bad
 
 
-def check_single_variant(genes: dict, counts: dict) -> list[str]:
+def check_single_variant(genes: _Genes, counts: _Counts) -> list[str]:
     bad = []
     for g in SINGLE_VARIANT_GENES:
         e = genes.get(g)
@@ -812,7 +1102,7 @@ def check_single_variant(genes: dict, counts: dict) -> list[str]:
     return bad
 
 
-def check_min_forms(genes: dict) -> list[str]:
+def check_min_forms(genes: _Genes) -> list[str]:
     bad = []
     for g, e in genes.items():
         for s in e["sites"]:
@@ -829,12 +1119,12 @@ def check_min_forms(genes: dict) -> list[str]:
     return bad
 
 
-def check_core_alleles(genes: dict) -> list[str]:
+def check_core_alleles(genes: _Genes) -> list[str]:
     return [f"core allele {g} {n} is not a matchable allele in the bundle"
-            for g, n in CORE_ALLELES if n not in (genes.get(g) or {}).get("alleles", {})]
+            for g, n in CORE_ALLELES if g not in genes or n not in genes[g].get("alleles", {})]
 
 
-def check_dpyd(genes: dict) -> list[str]:
+def check_dpyd(genes: _Genes) -> list[str]:
     e = genes.get("DPYD")
     if e is None:
         return ["DPYD missing"]
@@ -848,48 +1138,48 @@ def check_dpyd(genes: dict) -> list[str]:
     return bad
 
 
-def check_counts(bundle: dict) -> list[str]:
+def check_counts(bundle: _Panel) -> list[str]:
     want = count_body(bundle["genes"], bundle["provenance"])
     return [f"counts.{k} is {bundle['counts'].get(k)!r}, body gives {v!r}"
             for k, v in want.items() if bundle["counts"].get(k) != v]
 
 
-def integrity_failures(bundle: dict) -> list[str]:
+def integrity_failures(bundle: _Panel) -> list[str]:
     g = bundle["genes"]
     return (check_sites(g) + check_alleles(g) + check_single_variant(g, bundle["counts"])
             + check_min_forms(g) + check_core_alleles(g) + check_dpyd(g) + check_counts(bundle)
             + ([] if set(g) == set(SUPPORTED_GENES) else ["gene set differs from D9"]))
 
 
-def assemble_header(genes: dict, cpic_release: dict, date_accessed: str,
-                    pharmcat_version: str, positions_file: str, sv_sites: dict) -> dict:
+def assemble_header(genes: _Genes, cpic_release: _Release, date_accessed: str,
+                    pharmcat_version: str, positions_file: str, sv_sites: dict[str, int]) -> _Panel:
     cpic_ver = str(cpic_release.get("tag_name", "")).lstrip("v")
     skipped = [{"gene": g, **s} for g in sorted(genes) for s in genes[g]["skipped_alleles"]
                if s["reason"] != "single-variant reduction"]
-    prov = {"cpic_version": cpic_ver,
-            "cpic_data_release_date": str(cpic_release.get("published_at", ""))[:10],
-            "date_accessed": date_accessed, "pharmcat_version": pharmcat_version,
-            "pharmcat_positions_file": positions_file,
-            "source_urls": {"cpic_api": CPIC_API, "cpic_data": "https://github.com/cpicpgx/cpic-data",
-                            "pharmcat_positions": PHARMCAT_URL.format(v=pharmcat_version),
-                            "liftover_chain": CHAIN_URL, "grch37_sequence": ENSEMBL_URL},
-            "genome_build": "GRCh37", "licence_note": LICENCE_NOTE,
-            "source_note": ("allele definitions, functions, activity values, frequencies, "
-                            "phenotypes and drug pairs were read from the live CPIC API on "
-                            f"{date_accessed}; the API can be ahead of the cpic-data release "
-                            f"tag recorded here ({cpic_ver or 'unknown'})"),
-            "skipped_alleles": skipped,
-            "inverted_sites": [f"{g} {s.get('rsid') or s['id']}" for g in sorted(genes)
-                               for s in genes[g]["sites"] if s.get("inverted")],
-            "single_variant_dropped_sites": dict(sorted(sv_sites.items()))}
-    b = {"schema_version": SCHEMA_VERSION,
-         "panel_version": f"cpic-{cpic_ver}+pharmcat-{pharmcat_version}",
-         "provenance": prov, "genes": genes}
-    b["counts"] = count_body(genes, prov)
-    return b
+    prov: _Provenance = {
+        "cpic_version": cpic_ver,
+        "cpic_data_release_date": str(cpic_release.get("published_at", ""))[:10],
+        "date_accessed": date_accessed, "pharmcat_version": pharmcat_version,
+        "pharmcat_positions_file": positions_file,
+        "source_urls": {"cpic_api": CPIC_API, "cpic_data": "https://github.com/cpicpgx/cpic-data",
+                        "pharmcat_positions": PHARMCAT_URL.format(v=pharmcat_version),
+                        "liftover_chain": CHAIN_URL, "grch37_sequence": ENSEMBL_URL},
+        "genome_build": "GRCh37", "licence_note": LICENCE_NOTE,
+        "source_note": ("allele definitions, functions, activity values, frequencies, "
+                        "phenotypes and drug pairs were read from the live CPIC API on "
+                        f"{date_accessed}; the API can be ahead of the cpic-data release "
+                        f"tag recorded here ({cpic_ver or 'unknown'})"),
+        "skipped_alleles": skipped,
+        "inverted_sites": [f"{g} {s.get('rsid') or s['id']}" for g in sorted(genes)
+                           for s in genes[g]["sites"] if s.get("inverted")],
+        "single_variant_dropped_sites": dict(sorted(sv_sites.items()))
+    }
+    return {"schema_version": SCHEMA_VERSION,
+            "panel_version": f"cpic-{cpic_ver}+pharmcat-{pharmcat_version}",
+            "provenance": prov, "genes": genes, "counts": count_body(genes, prov)}
 
 
-def write_bundle(bundle: dict, path: str) -> int:
+def write_bundle(bundle: _Panel, path: str) -> int:
     text = json.dumps(bundle, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n"
     d = os.path.dirname(os.path.abspath(path))
     fd, tmp = tempfile.mkstemp(prefix=".pgx_panel.", dir=d)
@@ -905,7 +1195,7 @@ def _inside_repo(path: str) -> bool:
     return p == r or p.startswith(r + os.sep)
 
 
-def parse_args(argv):
+def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--fasta")
     ap.add_argument("--pharmcat-positions")
@@ -916,7 +1206,7 @@ def parse_args(argv):
     return ap.parse_args(argv)
 
 
-def main(argv=None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     try:
         args = parse_args(argv)
     except SystemExit as e:
@@ -942,7 +1232,7 @@ def main(argv=None) -> int:
         return 1
 
 
-def _run(args, ddir: str, date: str) -> int:
+def _run(args: argparse.Namespace, ddir: str, date: str) -> int:
     f = Fetcher(ddir)
     # positions
     if args.pharmcat_positions:
@@ -959,9 +1249,10 @@ def _run(args, ddir: str, date: str) -> int:
               + ("" if len(body) == PHARMCAT_POSITIONS_SIZE
                  else f" (expected {PHARMCAT_POSITIONS_SIZE})"))
         header, rows = read_positions(ppath)
-    by_gene: dict = {}
+    by_gene: dict[str, list[_Position]] = {}
     for r in rows:
-        by_gene.setdefault(r["gene"], []).append(r)
+        if isinstance(r["gene"], str):
+            by_gene.setdefault(r["gene"], []).append(r)
     # chain
     chain = args.chain or config.liftover_chain_path()
     if not os.path.exists(chain):
@@ -972,16 +1263,19 @@ def _run(args, ddir: str, date: str) -> int:
     from pyliftover import LiftOver
     lo = LiftOver(chain)
     cpic = fetch_cpic(f)
-    print(f"CPIC {cpic['release']['tag_name']} ({cpic['release'].get('published_at', '')[:10]}): "
+    published = cpic["release"].get("published_at", "")
+    if not isinstance(published, str):
+        raise BuildError("cpic-data release date is not text")
+    print(f"CPIC {cpic['release']['tag_name']} ({published[:10]}): "
           f"{len(cpic['definitions'])} allele definitions, {len(cpic['alleles'])} alleles, "
           f"{len(cpic['pairs'])} pairs, {len(cpic['recommendations'])} recommendation rows")
     # pass 1: gather every GRCh37 region to verify, so Ensembl is asked in batches
-    regions: dict = {}
+    regions: dict[_Region, None] = {}
 
-    def lift(c, p, n):
+    def lift(c: str, p: int, n: int) -> tuple[str, int]:
         return lift_record(lo.convert_coordinate, c, p, n)
 
-    def collect(c, p, n):
+    def collect(c: str, p: int, n: int) -> None:
         regions[(c, p, p + n - 1)] = None
         return None
 
@@ -991,12 +1285,12 @@ def _run(args, ddir: str, date: str) -> int:
         seqs = ensembl_sequences(f, list(regions))
         print(f"GRCh37 sequence: Ensembl endpoint, {len(seqs)} regions")
 
-        def seq_lookup(c, p, n):
+        def seq_lookup(c: str, p: int, n: int) -> str:
             return seqs[(c, p, p + n - 1)]
     else:
         print(f"GRCh37 sequence: local FASTA {args.fasta}")
 
-        def seq_lookup(c, p, n):
+        def seq_lookup(c: str, p: int, n: int) -> str:
             return read_fasta_ref(args.fasta, f"chr{c}", p, n)
     genes, sv_sites, stats = {}, {}, {}
     for g in SUPPORTED_GENES:

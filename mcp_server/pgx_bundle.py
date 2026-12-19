@@ -87,6 +87,9 @@ def _natural_key(s: str) -> list[int | str]:
 # ─── bundle loading and validation ───────────────────────────────────────────
 class _Reference(TypedDict):
     ref: str
+    chrom: NotRequired[object]
+    pos: NotRequired[object]
+    alt: NotRequired[object]
 
 
 class Site(TypedDict):
@@ -101,6 +104,7 @@ class Site(TypedDict):
     rsid: NotRequired[object]
     repeat: NotRequired[object]
     inverted: NotRequired[object]
+    verified: NotRequired[object]
 
 
 PopulationText = str | dict[str, str]
