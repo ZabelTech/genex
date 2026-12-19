@@ -43,6 +43,11 @@ COUNTS = ("observed", "supplied_reference", "assumed", "imputed", "unusable",
 REQUIRED = {"normalize", "annotate", "build_db", "callable", "prs_precompute",
             "allele_freq", "genome_summary", "pmids"}
 SKIPPED = {"catalogs", "metadata", "fulltext"}
+PAGE_RESTART = {
+    "error": True, "error_type": "invalid_continuation", "entity": "continuation",
+    "message": "Missing, stale or mismatched page continuation.",
+    "suggestion": "Discard previous pages. Restart from the first page and follow more_results exactly.",
+}
 
 
 def emit(event, **fields):
@@ -202,6 +207,7 @@ def lookup(session, chrom, pos, *, missing=None):
                 (True, "variant", f"variant {chrom}:{pos} not found in this genome"),
                 f"uncovered lookup chr{chrom}:{pos}")
         return elapsed
+    require(out.get("error", False), False, f"lookup chr{chrom}:{pos}, response {out}")
     require(out["query_build"], "GRCh37", "lookup build")
     if missing:
         require((out["status"], out["total_matches"], out["variants"]), (missing, 0, []),
@@ -217,12 +223,19 @@ def lookup(session, chrom, pos, *, missing=None):
     return elapsed
 
 
-def score_request(session, n, updated, allow_stale=False):
+def score_request(session, n, updated, *, refreshing=False):
+    # Every request starts from page one, including the first after
+    # InvalidContinuation and the required retry after publication.
     payload, elapsed = request(session, "polygenic_scores", trait=TRAIT, population="EUR")
-    if allow_stale and payload.get("entity") == "prs_precomputed":
-        require(payload["message"], "matched PRS scores are not precomputed for the current catalog",
-                "refresh rejection")
+    if refreshing and payload.get("entity") == "prs_precomputed":
+        require((payload.get("error"), payload.get("error_type"), payload.get("message")),
+                (True, "error", "matched PRS scores are not precomputed for the current catalog"),
+                f"refresh rejection, response {payload}")
         return "stale", elapsed
+    if refreshing and payload == PAGE_RESTART:
+        emit("refresh_page_restart", response=payload, elapsed_s=elapsed)
+        return "page_restart", elapsed
+    require(payload.get("error", False), False, f"score tool, response {payload}")
     validate_scores(payload, n, updated)
     return "scored", elapsed
 
@@ -295,11 +308,11 @@ def refresh(client, genome, n, old_revision):
     (catalog.parent.parent / "refresh.db").replace(catalog)
     require(prs_store.precompute_fresh(str(genome), str(catalog)), False, "swapped catalog is stale")
     lookup_session, score_session = Session(client), Session(client)
-    samples, score_times = [], {"stale": [], "scored": []}
+    samples, score_times = [], {"stale": [], "scored": [], "page_restart": []}
     with ThreadPoolExecutor(max_workers=2) as pool:
         def read_pair():
             probe = pool.submit(lookup, lookup_session, 1, 5)
-            state, duration = pool.submit(score_request, score_session, n, True, True).result()
+            state, duration = pool.submit(score_request, score_session, n, True, refreshing=True).result()
             score_times[state].append(duration)
             samples.append(probe.result())
 
@@ -313,7 +326,7 @@ def refresh(client, genome, n, old_revision):
                 worker = prs_refresh._refreshing[str(genome)]
             read_pair()
             require({key: len(value) for key, value in score_times.items()},
-                    {"stale": 1, "scored": 0}, "reads with publication held")
+                    {"stale": 1, "scored": 0, "page_restart": 0}, "reads with publication held")
             emit("refresh_started", held_lookup_s=samples.pop(), held_score_s=score_times["stale"].pop())
             released = time.monotonic()
         while worker.is_alive():
@@ -329,7 +342,8 @@ def refresh(client, genome, n, old_revision):
     require(revision != old_revision, True, "refresh cache changed")
     emit("refresh", refresh_s=completed - started, rebuild_s=completed - released,
          concurrent_lookup_s=distribution(samples), stale_score_s=distribution(score_times["stale"]),
-         ready_score_s=distribution(score_times["scored"]), post_refresh_lookup_s=fresh_lookup_s,
+         ready_score_s=distribution(score_times["scored"]),
+         page_restart_score_s=distribution(score_times["page_restart"]), post_refresh_lookup_s=fresh_lookup_s,
          post_refresh_score_s=fresh_s)
     return revision
 

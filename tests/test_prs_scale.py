@@ -57,13 +57,38 @@ class PrsScaleChecks(unittest.TestCase):
         scale.validate_scores(payload, 2200, updated=True)
 
     def test_generic_tool_failure_cannot_pass_as_a_stale_score(self):
-        payload = dict(error=True, entity="prs_precomputed", message="matched PRS scores are not "
+        payload = dict(error=True, error_type="error", entity="prs_precomputed",
+                       message="matched PRS scores are not "
                        "precomputed for the current catalog")
         with patch.object(scale, "request", return_value=(payload, 0.01)):
-            self.assertEqual(scale.score_request(None, 2200, True, True), ("stale", 0.01))
+            self.assertEqual(scale.score_request(None, 2200, True, refreshing=True), ("stale", 0.01))
             payload["message"] = "database is locked"
             with self.assertRaisesRegex(AssertionError, "refresh rejection"):
-                scale.score_request(None, 2200, True, True)
+                scale.score_request(None, 2200, True, refreshing=True)
+
+    def test_refresh_retries_exact_continuation_error_from_first_page(self):
+        changed = dict(
+            error=True, error_type="invalid_continuation", entity="continuation",
+            message="Missing, stale or mismatched page continuation.",
+            suggestion="Discard previous pages. Restart from the first page and follow more_results exactly.",
+        )
+        fresh = self.score_payload()
+        fresh["factors"].insert(0, fresh["factors"].pop(1))
+        fresh["factors"][0].update(raw_score=5, percentile=70)
+        with patch.object(scale, "request", side_effect=[(changed, 0.1), (fresh, 0.05)]) as call, \
+                patch.object(scale, "emit") as logged:
+            self.assertEqual(scale.score_request(None, 2200, True, refreshing=True), ("page_restart", 0.1))
+            self.assertEqual(scale.score_request(None, 2200, True), ("scored", 0.05))
+        self.assertEqual(call.call_args_list[0], call.call_args_list[1])
+        self.assertNotIn("offset", call.call_args.kwargs)
+        self.assertNotIn("continuation", call.call_args.kwargs)
+        logged.assert_called_once_with("refresh_page_restart", response=changed, elapsed_s=0.1)
+        with patch.object(scale, "request", return_value=(changed, 0.1)):
+            with self.assertRaisesRegex(AssertionError, "score tool"):
+                scale.score_request(None, 2200, True)
+            changed["suggestion"] = "unexpected"
+            with self.assertRaisesRegex(AssertionError, "score tool"):
+                scale.score_request(None, 2200, True, refreshing=True)
 
     def test_done_upload_with_skipped_or_failed_prs_is_rejected(self):
         outcomes = dict.fromkeys(("normalize", "annotate", "build_db", "callable", "prs_precompute",
