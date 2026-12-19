@@ -15,7 +15,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from mcp_server import app, clinical, config, discovery, finer_ancestry, pgx, prompts, trait_panel
+from mcp_server import (
+    app, clinical, config, discovery, finer_ancestry, pgx, prompts, scoring, trait_panel,
+)
 from mcp_server.server import mcp   # registers tools, resources and prompts
 
 _PROMPT_ARGS = {"deep_dive": {"topic": "caffeine"}, "variant_briefing": {"rsid": "rs762551"}}
@@ -281,6 +283,16 @@ class ToolContractTests(unittest.TestCase):
         text being written. Every other test in this class then runs over the new tool,
         so the docstring cannot stay silent about it."""
         self.assertEqual(set(_tools()), EXPECTED_TOOLS)
+
+    def test_percentile_descriptions_match_support_gate(self):
+        """Clients see the threshold both in the tool description and its output schema."""
+        tool = _tools()["polygenic_scores"]
+        support = f"{scoring.MIN_SUPPORTED_PERCENT}%"
+        self.assertIn(f"at least {support} of published variants observed or supported "
+                      "by supplied callable intervals", _norm(tool.description))
+        factor = tool.outputSchema["$defs"]["RiskFactor"]
+        self.assertIn(f"A percentile needs {support} support and a current panel",
+                      _norm(factor["description"]))
 
     def test_every_description_opens_with_when_to_use_the_tool(self):
         """Why: models pick tools from the first sentence; implementation detail there
@@ -771,6 +783,26 @@ class HostGuidanceTests(unittest.TestCase):
                            "study size", "no_coverage", "cannot_see", "Cite the PMIDs",
                            "claim-level:", "paper-type proxy:", "score-level:"):
                 self.assertIn(phrase, _norm(text), f"{where} lost {phrase!r}")
+
+    def test_no_coverage_leaves_genotype_and_depth_unresolved(self):
+        """Shallow and unread intervals share this status. A client may see just one recipe."""
+        skill = _skill_files()
+        recipes = skill["recipes.md"]
+        guidance = {"initialize": mcp._mcp_server.create_initialization_options().instructions,
+                    "GoodBasePrompt": _render("GoodBasePrompt"),
+                    "trait_to_evidence": _render("trait_to_evidence"),
+                    "variant_briefing": _render("variant_briefing"),
+                    "SKILL.md": skill["SKILL.md"]}
+        for heading in ("One trait from claim to evidence", "Briefing on one variant"):
+            guidance[heading] = recipes.split(f"## {heading}")[1].split("\n## ")[0]
+        for where, text in guidance.items():
+            with self.subTest(where=where):
+                text = _norm(text)
+                self.assertNotIn("means the site was not read", text)
+                self.assertIn("`no_coverage` means insufficient coverage to call", text)
+                self.assertIn("The site may be shallowly covered or not read at all", text)
+                self.assertIn("The genotype is unknown. Do not exclude the variant", text)
+                self.assertIn("or infer exact depth from status alone", text)
 
     def test_medication_requests_keep_guidance_attributed_and_conditional(self):
         """CPIC can give different guidance for different candidates, or none at all."""

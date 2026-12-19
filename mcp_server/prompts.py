@@ -6,7 +6,7 @@ search when it has one — the server itself still makes no external calls."""
 
 from __future__ import annotations
 
-from .app import HOST_GUIDANCE, MEDICATION_GUIDANCE, mcp
+from .app import COVERAGE_GUIDANCE, HOST_GUIDANCE, MEDICATION_GUIDANCE, mcp
 
 # The storytelling pattern and evidence wording shared with the server INSTRUCTIONS
 # (and the client-side skill). Repeated here because some clients drop INSTRUCTIONS.
@@ -247,9 +247,8 @@ def trait_to_evidence() -> str:
         "which means somebody judged the claim itself, not the kind of papers behind "
         "it.\n"
         "2. The genotype: call query_variant(rsid='<the trait rsid>') for the raw call. "
-        "Give `gt` with `ref`/`alt`, and `dp`/`gq` when the call is weak. A `status` of "
-        "no_coverage means the site was not read; an assumed reference genotype is a "
-        "likely answer, not a measured one.\n"
+        "Give `gt` with `ref`/`alt`, and `dp`/`gq` when the call is weak. "
+        f"{COVERAGE_GUIDANCE}\n"
         "3. The annotation: call query_findings(rsid='<the trait rsid>') for SNPedia's "
         "own page as plain-text `content` and the `pmids` it cites. This page's grade is "
         "a different kind: a \"paper-type proxy:\" basis, so say \"judging by the kind "
@@ -291,8 +290,8 @@ def variant_briefing(rsid: str) -> str:
     """Brief the user on a single variant by rsID, using only local data."""
     return (
         f"Give a briefing on {rsid} for this person. Use query_variant(rsid='{rsid}') "
-        f"for their genotype and call quality (a `no_coverage` status means the site "
-        f"was not read, not that they lack the variant), query_findings(rsid='{rsid}') "
+        f"for their genotype and call quality. {COVERAGE_GUIDANCE} "
+        f"Use query_findings(rsid='{rsid}') "
         f"for the SNPedia interpretation (plain-text `content`) and cited `pmids` (add "
         f"population= with their superpopulation for a `rarity_phrase`), and "
         f"search_literature(pmid=...) for the key papers, using each `evidence_label` "
@@ -313,10 +312,9 @@ infer_ancestry, polygenic_scores and search_literature to drill into something \
 specific, pharmacogenomics for medicines, lineage for deep ancestry, \
 clinical_variants whenever a question bears on disease risk, cancer or carrier \
 status, and \
-list_vocabulary when you cannot read this server's resources. Follow the `next` calls \
-results offer. If a result has `more_results`, it is one page of a longer list and \
-names the call for the next page. Copy it exactly, including the offset and any \
-continuation. On invalid_continuation discard earlier pages and restart at offset 0. \
+list_vocabulary when you cannot read this server's resources. Follow `next` calls. \
+Copy the next page call in `more_results` exactly, including offset and any continuation. \
+On invalid_continuation discard earlier pages and restart at offset 0. \
 When the person asks for all, every, a full, \
 complete, exhaustive or comprehensive answer, fetch every page before you answer. \
 Otherwise page until you have what the question needs, and tell the person how many \
@@ -339,8 +337,7 @@ judged; "paper-type proxy:" means say "judging by the kind of studies cited"; \
 match. Explain terms such as heterozygous once.
 
 ## Honesty rules
-- no_coverage is missing data, not "you don't carry it". An assumed reference \
-genotype is a likely answer, not a measured one.
+- {COVERAGE_GUIDANCE}
 - Do not multiply odds ratios of findings sharing a clump_id.
 - A polygenic percentile is a rank against a reference panel, not a probability; read \
 it against base_rate.

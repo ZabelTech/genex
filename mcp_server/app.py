@@ -34,6 +34,13 @@ MEDICATION_GUIDANCE = (
     "start, stop or change medication."
 )
 
+COVERAGE_GUIDANCE = (
+    "`no_coverage` means insufficient coverage to call. The site may be shallowly "
+    "covered or not read at all. The genotype is unknown. Do not exclude the variant "
+    "or infer exact depth from status alone. An assumed reference genotype is a "
+    "likely answer, not a measured one."
+)
+
 # Server `instructions` are surfaced to the host at initialize and MAY be injected
 # into the model's system prompt (advisory, not enforceable — the host decides). We
 # use them to ask for evidence-backed claims; PMIDs ship inline on findings to make
@@ -94,8 +101,7 @@ INSTRUCTIONS = (
     "closest to the 1000 Genomes reference samples, "
     "which have \"no samples from large parts of the world\", so a confident-looking "
     "score can be the nearest wrong group. A haplogroup is one line of descent.\n"
-    "- no_coverage means the site was not read, not \"you don't carry it\". An assumed "
-    "reference genotype is a likely answer, not a measured one.\n"
+    f"- {COVERAGE_GUIDANCE}\n"
     "- A polygenic percentile is a rank against a reference panel, not a probability; read "
     "it against base_rate. Do not multiply odds ratios of findings sharing a clump_id.\n"
     "- A clinical finding that is missing was not detected by this method; `cannot_see` "

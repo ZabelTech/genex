@@ -10,6 +10,12 @@ confirming health or medication decisions with a qualified clinician and appropr
 testing. Each rendered prompt includes the core guidance because clients may skip
 initialization. See the [current requirements and tests](../original-feel/spec.md).
 
+The [coverage contract](../mcp.spec.md) also supersedes the draft’s claim that
+`no_coverage` means the site was unread. Coverage was insufficient to call the
+genotype, which remains unknown. The site may be shallowly covered or unread.
+Status alone cannot establish exact depth or exclude the variant. An assumed
+reference genotype is a separate inference.
+
 ## Historical design
 
 Status: **draft.** Stream S8 of `specs/plans/insight-surface-v2.plan.md`, the last one.
