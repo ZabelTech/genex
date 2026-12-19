@@ -8,7 +8,7 @@ stick fills (the build is resumable + per-file committed, so we keep whatever fi
 EUR distributions are a separate later phase (needs a 1000G panel covering the union of
 positions); this phase only builds prs.db. Reuses build_prs_models's tested parser.
 """
-import csv, os, re, shutil, sys, threading, time, urllib.request
+import csv, os, re, shutil, threading, time, urllib.request
 import sqlite3
 from contextlib import closing
 import build_prs_models as bm

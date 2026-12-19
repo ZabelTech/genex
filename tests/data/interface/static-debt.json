@@ -1,0 +1,266 @@
+{
+  "mypy": {
+    "build_allele_freq.py": {
+      "arg-type": 1,
+      "assignment": 1,
+      "attr-defined": 1,
+      "call-overload": 3,
+      "no-untyped-def": 9,
+      "var-annotated": 3
+    },
+    "build_callable_regions.py": {
+      "no-untyped-def": 6
+    },
+    "build_clinvar.py": {
+      "arg-type": 1,
+      "call-overload": 1,
+      "no-untyped-def": 21,
+      "union-attr": 1,
+      "var-annotated": 4
+    },
+    "build_finer_ancestry.py": {
+      "assignment": 1,
+      "no-untyped-def": 64,
+      "var-annotated": 3
+    },
+    "build_gene_lookup.py": {
+      "union-attr": 1
+    },
+    "build_genome_summary.py": {
+      "no-untyped-def": 1
+    },
+    "build_gwas.py": {
+      "no-untyped-def": 19,
+      "var-annotated": 2
+    },
+    "build_ld_blocks.py": {
+      "no-untyped-def": 1
+    },
+    "build_lineage_data.py": {
+      "assignment": 1,
+      "call-overload": 2,
+      "no-untyped-def": 55,
+      "union-attr": 2,
+      "var-annotated": 12
+    },
+    "build_litvar.py": {
+      "no-untyped-def": 1
+    },
+    "build_mesh.py": {
+      "var-annotated": 1
+    },
+    "build_pgx_data.py": {
+      "arg-type": 1,
+      "import-untyped": 1,
+      "misc": 1,
+      "no-untyped-def": 21,
+      "return-value": 1,
+      "var-annotated": 1
+    },
+    "build_pop_freq.py": {
+      "no-untyped-def": 5
+    },
+    "build_prs_distributions.py": {
+      "arg-type": 1,
+      "assignment": 2,
+      "no-untyped-def": 19,
+      "union-attr": 1,
+      "var-annotated": 6
+    },
+    "build_prs_models.py": {
+      "arg-type": 1,
+      "assignment": 1,
+      "no-untyped-def": 2
+    },
+    "build_prs_performance.py": {
+      "no-untyped-def": 6
+    },
+    "build_prs_precomputed.py": {
+      "no-untyped-def": 1
+    },
+    "build_search_index.py": {
+      "no-untyped-def": 3
+    },
+    "build_snpedia.py": {
+      "no-untyped-def": 2
+    },
+    "build_snpedia_db.py": {
+      "no-untyped-def": 2
+    },
+    "estimate_callable_regions.py": {
+      "no-untyped-def": 4
+    },
+    "finer_ancestry_study.py": {
+      "assignment": 4,
+      "attr-defined": 1,
+      "index": 10,
+      "no-untyped-def": 26,
+      "var-annotated": 2
+    },
+    "mcp_server/app.py": {
+      "no-untyped-def": 6
+    },
+    "mcp_server/auth.py": {
+      "import-untyped": 2
+    },
+    "mcp_server/auth_server.py": {
+      "import-untyped": 2
+    },
+    "mcp_server/clinical.py": {
+      "arg-type": 4,
+      "assignment": 1,
+      "no-untyped-def": 28,
+      "union-attr": 3,
+      "var-annotated": 4
+    },
+    "mcp_server/finer_ancestry.py": {
+      "arg-type": 1,
+      "assignment": 12,
+      "call-overload": 1,
+      "dict-item": 9,
+      "no-untyped-def": 28,
+      "var-annotated": 3
+    },
+    "mcp_server/frequencies.py": {
+      "no-untyped-def": 13
+    },
+    "mcp_server/lineage.py": {
+      "arg-type": 3,
+      "assignment": 2,
+      "call-arg": 1,
+      "no-untyped-def": 66,
+      "var-annotated": 17
+    },
+    "mcp_server/pgx.py": {
+      "arg-type": 4,
+      "assignment": 2,
+      "call-overload": 1,
+      "list-item": 1,
+      "no-untyped-def": 45,
+      "union-attr": 3,
+      "var-annotated": 8
+    },
+    "mcp_server/prs_refresh.py": {
+      "no-untyped-def": 1
+    },
+    "mcp_server/resources.py": {
+      "no-untyped-def": 1
+    },
+    "mcp_server/schemas.py": {
+      "no-untyped-def": 2
+    },
+    "mcp_server/usage.py": {
+      "no-untyped-def": 6
+    },
+    "mcp_server/vocabulary.py": {
+      "no-untyped-def": 3
+    },
+    "pmc_fulltext.py": {
+      "union-attr": 1
+    },
+    "prepare_catalogs.py": {
+      "no-untyped-def": 4
+    },
+    "prs_catalog_build.py": {
+      "no-untyped-def": 11
+    },
+    "rsid_to_pmid.py": {
+      "no-untyped-def": 1
+    }
+  },
+  "ruff": {
+    "build_allele_freq.py": {
+      "C901 _stream_sites": 1
+    },
+    "build_finer_ancestry.py": {
+      "B905": 1
+    },
+    "build_gwas.py": {
+      "F841": 1
+    },
+    "build_lineage_data.py": {
+      "B023": 1,
+      "B904": 2,
+      "C901 build_y": 1
+    },
+    "build_pgx_data.py": {
+      "B007": 2,
+      "B904": 4,
+      "C901 assemble_gene": 1
+    },
+    "build_prs_models.py": {
+      "B905": 1
+    },
+    "finer_ancestry_study.py": {
+      "B905": 6,
+      "C901 main": 1
+    },
+    "mcp_server/app.py": {
+      "B010": 2
+    },
+    "mcp_server/clinical.py": {
+      "C901 _clinical_variants": 1
+    },
+    "mcp_server/config.py": {
+      "F402": 1
+    },
+    "mcp_server/coordinates.py": {
+      "B904": 1
+    },
+    "mcp_server/coverage.py": {
+      "B905": 1
+    },
+    "mcp_server/discovery.py": {
+      "B905": 9,
+      "C901 _discover_fun": 1
+    },
+    "mcp_server/finding_evidence.py": {
+      "C901 pmid_findings": 1
+    },
+    "mcp_server/findings.py": {
+      "B905": 1
+    },
+    "mcp_server/finer_ancestry.py": {
+      "B905": 5
+    },
+    "mcp_server/genome_context.py": {
+      "B905": 1
+    },
+    "mcp_server/lineage.py": {
+      "B905": 1,
+      "C901 _mt_profile": 1,
+      "C901 _read_mt": 1,
+      "C901 _read_y": 1,
+      "C901 _section_paternal": 1,
+      "C901 _validate_archaic": 1
+    },
+    "mcp_server/pagination.py": {
+      "B009": 1
+    },
+    "mcp_server/pgx.py": {
+      "B904": 2,
+      "C901 _validate_gene": 1,
+      "C901 call_diplotype_gene": 1,
+      "C901 call_dpyd": 1,
+      "C901 resolve_site": 1
+    },
+    "mcp_server/polygenic_scores.py": {
+      "C901 read_scores": 1
+    },
+    "mcp_server/trait_panel.py": {
+      "B905": 2,
+      "C901 _read_panel": 1,
+      "C901 _validate_model": 1,
+      "C901 _validate_model_rule": 1
+    },
+    "mcp_server/variant_stats.py": {
+      "B905": 1
+    },
+    "pmc_fulltext.py": {
+      "C901 main": 1
+    },
+    "webapp.py": {
+      "B008": 1
+    }
+  }
+}
