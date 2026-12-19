@@ -192,6 +192,7 @@ def deferred():
                 call = result.value.value
                 self.assertIsInstance(call, ast.Call)
                 self.assertIsInstance(call.func, ast.Attribute)
+                self.assertIsInstance(call.func.value, ast.Name)
                 self.assertEqual(call.func.attr, node.name)
                 self.assertEqual([ast.unparse(arg) for arg in call.args],
                                  [arg.arg for arg in node.args.args])
