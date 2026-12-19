@@ -44,6 +44,7 @@ python_version = "3.12"
 files = [
     "build_allele_freq.py",
     "build_clinvar.py",
+    "build_finer_ancestry.py",
     "build_gene_lookup.py",
     "build_genome_summary.py",
     "build_gwas.py",
@@ -57,6 +58,7 @@ files = [
     "build_search_index.py",
     "build_snpedia.py",
     "build_snpedia_db.py",
+    "finer_ancestry_study.py",
     "ncbi_eutils.py",
     "pmc_fulltext.py",
     "pmid_metadata.py",
@@ -84,6 +86,7 @@ files = [
     "mcp_server/errors.py",
     "mcp_server/finding_evidence.py",
     "mcp_server/findings.py",
+    "mcp_server/finer_ancestry.py",
     "mcp_server/frequencies.py",
     "mcp_server/genome_context.py",
     "mcp_server/genome_summary.py",

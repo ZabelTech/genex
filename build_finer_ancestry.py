@@ -29,6 +29,136 @@ import os
 import sqlite3
 import sys
 
+from collections.abc import Callable, Mapping, Sequence
+from os import PathLike
+from typing import TYPE_CHECKING, TypeGuard, TypedDict, TypeVar, Unpack
+
+if TYPE_CHECKING:
+    import subprocess
+    from finer_ancestry_study import IntArray
+
+
+type Path = str | PathLike[str]
+type Population = tuple[str, str, int]
+type LDSetting = tuple[str, str, str]
+type Site = tuple[int, str, str]
+type Region = tuple[int, int, int]
+type PanelMarker = tuple[int, int, str, str, Sequence[float]]
+T = TypeVar("T", bound=Sequence[object])
+
+
+class SourcePlacedRow(TypedDict):
+    n_placed: int
+    n_flagged: int
+    n_flagged_reported: int
+    n_not_placed: int
+    n_correct_placed: int
+    top1_placed: float | None
+    ci_placed: Sequence[float] | None
+
+
+class SourcePlacedResults(TypedDict):
+    per_group: dict[str, SourcePlacedRow]
+    overall: SourcePlacedRow
+
+
+class SourceGap(TypedDict):
+    n: int
+    nearest_calls: list[tuple[str, int]]
+    median_posterior: float
+    flagged_by_rule: float
+
+
+class OverallGroupRow(TypedDict):
+    n: int
+    top1: float
+    ci: Sequence[float]
+
+
+class GroupComparison(TypedDict):
+    groups: list[str]
+    per_group: dict[str, OverallGroupRow]
+    overall: float
+    overall_ci: Sequence[float]
+
+
+class StudyMetadata(TypedDict):
+    n_samples: int
+    chroms: Sequence[str | int]
+    main_n: int | str
+    maf_min: float
+    r2_max: float
+    nfold: int
+
+
+class TemperatureSummary(TypedDict):
+    T_mean: float
+
+
+class Results(TypedDict):
+    ship_partition: str
+    admix_sim: dict[str, object]
+    shipped_rule: SourcePlacedResults
+    clustered_dropout: dict[str, object]
+    leave_one_pop_out: dict[str, SourceGap]
+    confusion_groups_posterior: GroupComparison
+    calibration_tempered: TemperatureSummary
+    admix_threshold_per_marker: float
+    meta: StudyMetadata
+
+
+class ShippedPanel(TypedDict):
+    populations: list[str]
+    sup_of_pop: dict[str, str]
+    pop_counts: dict[str, int]
+    markers: list[PanelMarker]
+
+
+class BackcrossCell(TypedDict):
+    scope: str
+    flagged: float
+
+
+class AdmixFigures(TypedDict):
+    admix_xcont_backcross_min: float
+    admix_xcont_backcross_max: float
+    admix_within_backcross_median: float
+    admix_within_backcross_min: float
+    admix_within_backcross_max: float
+    admix_backcross_cells: dict[str, BackcrossCell]
+
+
+class PanelDbInputs(TypedDict):
+    groups: list[str]
+    group_accuracy: dict[str, dict[str, float | int | None]]
+    reference_gap_test: dict[str, str | int | float]
+    meta: dict[str, object]
+
+
+class ExtractFile(TypedDict):
+    bytes: int
+    sha256: str
+
+
+class Extraction(TypedDict, total=False):
+    params: dict[str, float | str]
+    ld_regions_sha256: str
+    files: dict[str, ExtractFile]
+    chrom: int
+    n_markers: int
+
+
+class ProcessOptions(TypedDict, total=False):
+    cwd: str
+    env: Mapping[str, str]
+
+
+class RunOptions(ProcessOptions, total=False):
+    capture_output: bool
+    text: bool
+    check: bool
+
+
 from mcp_server.finer_ancestry import (AMERICAS_GROUP, EPS, FRACTION_PLACES,
                                        GROUP_LABELS, GROUP_THRESHOLD,
                                        MIN_USABLE_FRACTION, MIX_TOPN, PERCENT,
@@ -103,7 +233,7 @@ DOC_END = "<!-- measured-figures:end -->"
 DOC_DEFAULT = os.path.join(ROOT, "mcp_server", "FINER_ANCESTRY_DATA.md")
 
 
-def log(msg):
+def log(msg: object) -> None:
     print(msg, flush=True)
 
 
@@ -134,15 +264,17 @@ _GAP_COLUMNS = ("population", "n", "nearest_called", "nearest_called_n", "flagge
                 "median_posterior")
 
 
-def meta_text(value):
+def meta_text(value: object) -> str:
     """`meta.value` is text: structures as compact JSON, numbers as their repr."""
     if isinstance(value, (dict, list)):
         return json.dumps(value, sort_keys=True, separators=(",", ":"))
     return str(value)
 
 
-def write_panel_db(path, *, populations, groups, markers, meta, group_accuracy,
-                   reference_gap_test):
+def write_panel_db(path: str, *, populations: Sequence[Population], groups: Sequence[str],
+                   markers: Sequence[PanelMarker], meta: Mapping[str, object],
+                   group_accuracy: Mapping[str, Mapping[str, float | int | None]],
+                   reference_gap_test: Mapping[str, str | int | float]) -> str:
     """Write the panel of spec section 4 atomically.
 
     `populations` is `(pop, superpop, n_samples)` in `ord` order and `groups` a list of
@@ -162,6 +294,7 @@ def write_panel_db(path, *, populations, groups, markers, meta, group_accuracy,
     if os.path.exists(tmp):
         os.remove(tmp)
     con = sqlite3.connect(tmp)
+    closed = False
     try:
         con.executescript(_SCHEMA)
         con.executemany("INSERT INTO meta VALUES (?,?)",
@@ -187,7 +320,7 @@ def write_panel_db(path, *, populations, groups, markers, meta, group_accuracy,
              for c, p, ref, alt, freqs in rows])
         con.commit()
         con.close()
-        con = None
+        closed = True
         fd = os.open(tmp, os.O_RDONLY)
         try:
             os.fsync(fd)
@@ -195,7 +328,7 @@ def write_panel_db(path, *, populations, groups, markers, meta, group_accuracy,
             os.close(fd)
         os.replace(tmp, path)
     except BaseException:
-        if con is not None:
+        if not closed:
             con.close()
         if os.path.exists(tmp):
             os.remove(tmp)
@@ -204,7 +337,7 @@ def write_panel_db(path, *, populations, groups, markers, meta, group_accuracy,
 
 
 # ── results.json -> db rows ───────────────────────────────────────────────────────────
-def _median(values):
+def _median(values: Sequence[float]) -> float:
     """Standard median; the mean of the two middle values for an even count."""
     s = sorted(values)
     mid = len(s) // 2
@@ -213,7 +346,31 @@ def _median(values):
     return (s[mid - 1] + s[mid]) / 2
 
 
-def backcross_cells(results, populations, *, cross_continental):
+def _record(value: object) -> Mapping[str, object]:
+    """Read an optional JSON object without assuming types for its values."""
+    if isinstance(value, dict) and all(isinstance(key, str) for key in value):
+        return value
+    return {}
+
+
+def _is_number(value: object) -> TypeGuard[float]:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _number(value: object) -> float:
+    if isinstance(value, (int, float, str)):
+        return float(value)
+    raise TypeError(f"expected a numeric value, got {value!r}")
+
+
+def _integer(value: object) -> int:
+    if isinstance(value, (int, float, str)):
+        return int(value)
+    raise TypeError(f"expected an integer value, got {value!r}")
+
+
+def backcross_cells(results: Mapping[str, object], populations: Sequence[Population], *,
+                    cross_continental: bool) -> dict[str, float]:
     """The simulated backcross cells of one scope, as `{key: flagged fraction}`.
 
     One rule for both scopes (D32, D36): the `admix_sim` keys ending in `:backcross` whose
@@ -223,13 +380,13 @@ def backcross_cells(results, populations, *, cross_continental):
     `flagged_by_shipped_rule` — the rule that actually ships — never the all-pairs
     `flagged_by_rule` D12's 54-97% came from.
     """
-    sim = results.get("admix_sim")
+    sim = _record(results.get("admix_sim"))
     if not sim:
         raise ValueError("results.json has no admix_sim block: the admixture-detection "
                          "figures the mandatory wording quotes cannot be computed")
     sup = {pop: s for pop, s, _ in populations}
     out = {}
-    for key, cell in sorted(sim.items()):
+    for key, raw_cell in sorted(sim.items()):
         base, _, kind = key.rpartition(":")
         if kind != "backcross":
             continue
@@ -240,12 +397,12 @@ def backcross_cells(results, populations, *, cross_continental):
                                  "which is not in the panel's populations")
         if a == b or (sup[a] != sup[b]) != cross_continental:
             continue
+        cell = _record(raw_cell)
         if FLAGGED_FIELD not in cell:
             raise ValueError(f"admix_sim cell {key!r} has no {FLAGGED_FIELD}: the study "
                              "was not re-measured with the shipped top-six rule (D32)")
         value = cell[FLAGGED_FIELD]
-        if not isinstance(value, (int, float)) or isinstance(value, bool) \
-                or value < 0 or value > 1:
+        if not _is_number(value) or value < 0 or value > 1:
             raise ValueError(f"admix_sim cell {key!r} has {FLAGGED_FIELD}={value!r}, "
                              "which is not a fraction")
         out[key] = float(value)
@@ -256,14 +413,15 @@ def backcross_cells(results, populations, *, cross_continental):
     return out
 
 
-def admix_figures(results, populations):
+def admix_figures(results: Mapping[str, object], populations: Sequence[Population]) -> AdmixFigures:
     """The five `meta` figures the D30/D32/D36 qualifier sentence is rendered from, plus
     the per-cell values the builder logs and the data doc shows."""
     across = backcross_cells(results, populations, cross_continental=True)
     within = backcross_cells(results, populations, cross_continental=False)
     across_values, within_values = list(across.values()), list(within.values())
     within_mid = _median(within_values)
-    cells = {k: {"scope": "cross_continental", "flagged": v} for k, v in across.items()}
+    cells: dict[str, BackcrossCell] = {
+        k: {"scope": "cross_continental", "flagged": v} for k, v in across.items()}
     cells.update({k: {"scope": "same_continent", "flagged": v}
                   for k, v in within.items()})
     return {"admix_xcont_backcross_min": min(across_values),
@@ -274,7 +432,7 @@ def admix_figures(results, populations):
             "admix_backcross_cells": cells}
 
 
-def admix_log_lines(results, populations):
+def admix_log_lines(results: Mapping[str, object], populations: Sequence[Population]) -> list[str]:
     """D36: the same-continent backcross flag rates are reported, never a gate. They are
     logged beside the cross-continental ones so the owner sees both scopes of the sentence
     the tool will show."""
@@ -291,19 +449,21 @@ def admix_log_lines(results, populations):
     return lines
 
 
-def rule_floor(clustered_dropout, baseline_top1_placed):
+def rule_floor(clustered_dropout: Mapping[str, object] | None, baseline_top1_placed: float | None) -> float | None:
     """D21/D26: the lowest **measured** usable fraction at which clustered dropout costs at
     most one percentage point, under the worse of the two clustered schemes. No
     interpolation, and `random` does not vote. `None` when no measured point qualifies.
     """
-    schemes = (clustered_dropout or {}).get("schemes") or {}
+    schemes = _record(clustered_dropout.get("schemes")) if clustered_dropout else {}
     floor_schemes = ("contiguous_blocks", "whole_chromosomes")
     sets = {}
+    by_scheme: dict[str, list[Mapping[str, object]]] = {}
     for name in floor_schemes:
         cells = schemes.get(name)
-        if not cells:
+        if not isinstance(cells, (list, tuple)) or not cells:
             raise ValueError(f"clustered_dropout has no {name} cells")
-        sets[name] = {float(c["fraction"]) for c in cells}
+        by_scheme[name] = [_record(cell) for cell in cells]
+        sets[name] = {_number(c["fraction"]) for c in by_scheme[name]}
     if sets[floor_schemes[0]] != sets[floor_schemes[1]]:
         raise ValueError("the clustered-dropout schemes measure different dropout "
                          f"fractions ({sorted(sets[floor_schemes[0]])} against "
@@ -318,17 +478,25 @@ def rule_floor(clustered_dropout, baseline_top1_placed):
     for f in sorted(fractions, reverse=True):
         ok = True
         for name in floor_schemes:
-            cell = next(c for c in schemes[name] if float(c["fraction"]) == f)
+            cell = next(c for c in by_scheme[name] if _number(c["fraction"]) == f)
             mean = cell.get("top1_placed")
-            if mean is None or baseline_top1_placed - mean > FLOOR_TOLERANCE + EPS:
+            if mean is None:
+                ok = False
+                continue
+            if baseline_top1_placed is None:
+                raise TypeError("placed accuracy is missing from the dropout baseline")
+            if not isinstance(mean, (int, float)):
+                raise TypeError(f"expected numeric top1_placed, got {mean!r}")
+            if baseline_top1_placed - mean > FLOOR_TOLERANCE + EPS:
                 ok = False
         if ok:
             qualifying.append(round(1 - f, FRACTION_PLACES))
     return min(qualifying) if qualifying else None
 
 
-def results_to_db_inputs(results, *, populations, chroms, n_markers, group_threshold,
-                         ld, results_sha256, build_date):
+def results_to_db_inputs(results: Results, *, populations: Sequence[Population],
+                         chroms: Sequence[str | int], n_markers: int, group_threshold: float,
+                         ld: LDSetting, results_sha256: str, build_date: str) -> PanelDbInputs:
     """`results.json` -> the `meta`, `group_accuracy` and `reference_gap_test` inputs of
     `write_panel_db`.
 
@@ -359,14 +527,16 @@ def results_to_db_inputs(results, *, populations, chroms, n_markers, group_thres
             "ci_placed_lo": ci_placed[0], "ci_placed_hi": ci_placed[1]}
     gap = results["leave_one_pop_out"][GAP_POPULATION]
     calls = sorted(gap["nearest_calls"], key=lambda kv: (-kv[1], kv[0]))
-    gap_row = {"population": GAP_POPULATION, "n": gap["n"],
+    gap_row: dict[str, str | int | float] = {"population": GAP_POPULATION, "n": gap["n"],
                "nearest_called": calls[0][0], "nearest_called_n": calls[0][1],
                "flagged_n": round(gap["flagged_by_rule"] * gap["n"]),
                "median_posterior": gap["median_posterior"]}
     sr_all = shipped["overall"]
-    dropout = results["clustered_dropout"]
-    dropout = dict(dropout)
+    dropout = results["clustered_dropout"].copy()
     dropout["rule_floor"] = rule_floor(dropout, sr_all["top1_placed"])
+    overall_ci = sr_all["ci_placed"]
+    if overall_ci is None:
+        raise TypeError("the overall placed accuracy has no confidence interval")
     meta = {
         "schema_version": SCHEMA_VERSION, "release": RELEASE, "assembly": ASSEMBLY,
         "source_urls": list(SOURCE_URLS), "build_date": build_date,
@@ -387,8 +557,8 @@ def results_to_db_inputs(results, *, populations, chroms, n_markers, group_thres
         "overall_n_not_placed": sr_all["n_not_placed"],
         "overall_n_correct_placed": sr_all["n_correct_placed"],
         "overall_top1_placed": sr_all["top1_placed"],
-        "overall_ci_placed_lo": sr_all["ci_placed"][0],
-        "overall_ci_placed_hi": sr_all["ci_placed"][1],
+        "overall_ci_placed_lo": overall_ci[0],
+        "overall_ci_placed_hi": overall_ci[1],
         "clustered_dropout": dropout, "results_sha256": results_sha256,
         "study_n_folds": results["meta"]["nfold"], "main_n": results["meta"]["main_n"]}
     meta.update(admix_figures(results, populations))
@@ -396,8 +566,9 @@ def results_to_db_inputs(results, *, populations, chroms, n_markers, group_thres
             "reference_gap_test": gap_row, "meta": meta}
 
 
-def validate_results(results, *, n_markers, chroms, group_threshold, populations,
-                     allow_partial=False):
+def validate_results(results: Mapping[str, object], *, n_markers: int, chroms: Sequence[str | int],
+                     group_threshold: float, populations: Sequence[Population],
+                     allow_partial: bool = False) -> list[str]:
     """Everything the CLI refuses a `results.json` for (spec section 5 "Rules").
 
     Returns the warnings worth printing. There is **no accuracy gate** (D24, and D37 which
@@ -416,48 +587,56 @@ def validate_results(results, *, n_markers, chroms, group_threshold, populations
         raise ValueError(f"results.json ship_partition is "
                          f"{results.get('ship_partition')!r}, not {SHIP_PARTITION!r} "
                          "(the partition is frozen, D23)")
-    cgp = results.get("confusion_groups_posterior") or {}
-    groups = set(cgp.get("groups") or ())
+    cgp = _record(results.get("confusion_groups_posterior"))
+    raw_groups = cgp.get("groups")
+    groups = set(raw_groups) if isinstance(raw_groups, (tuple, list, set)) else set()
     if groups != set(GROUP_LABELS):
         raise ValueError("results.json groups are not the configured partition: "
                          f"missing {sorted(set(GROUP_LABELS) - groups)}, "
                          f"unexpected {sorted(groups - set(GROUP_LABELS))}")
-    main_n = (results.get("meta") or {}).get("main_n")
+    metadata = _record(results.get("meta"))
+    main_n = metadata.get("main_n")
     if main_n is None:
         raise ValueError("results.json has no meta.main_n: it was not produced by this "
                          "builder's `measure` stage and the marker count cannot be "
                          "checked")
-    if int(main_n) != int(n_markers):
+    if _integer(main_n) != n_markers:
         raise ValueError(f"results.json measured {main_n} markers, but {n_markers} are "
                          "being written")
-    measured = [str(c) for c in (results.get("meta") or {}).get("chroms") or ()]
+    raw_chroms = metadata.get("chroms")
+    measured = [str(c) for c in raw_chroms] if isinstance(raw_chroms, (list, tuple)) else []
     if measured != [str(c) for c in chroms]:
         raise ValueError(f"results.json measured chromosomes {measured}, but "
                          f"{[str(c) for c in chroms]} are being written")
     for key in ("shipped_rule", "clustered_dropout"):
         if not results.get(key):
             raise ValueError(f"results.json has no {key} block")
-    if not (results["clustered_dropout"].get("schemes") or {}):
+    if not _record(results["clustered_dropout"]).get("schemes"):
         raise ValueError("results.json clustered_dropout has no measured schemes")
-    shipped = results["shipped_rule"]
+    shipped = _record(results["shipped_rule"])
+    by_group = _record(shipped.get("per_group"))
     warnings = []
     for gid in sorted(groups):
-        sr = (shipped.get("per_group") or {}).get(gid)
-        if sr is None:
+        raw_sr = by_group.get(gid)
+        if raw_sr is None:
             raise ValueError(f"results.json shipped_rule has no row for group {gid}")
-        if not sr.get("n_placed") or sr.get("top1_placed") is None:
+        sr = _record(raw_sr)
+        top1_placed = sr.get("top1_placed")
+        if not sr.get("n_placed") or top1_placed is None:
             raise ValueError(f"group {gid} was given no group answer in the study "
                              "(n_placed == 0): it has no accuracy to quote, so the db is "
                              "not written")
-        if round(PERCENT * sr["top1_placed"], UPGRADE_BAR_PLACES) < UPGRADE_BAR_PERCENT:
+        if not isinstance(top1_placed, (int, float)):
+            raise TypeError(f"expected numeric top1_placed, got {top1_placed!r}")
+        if round(PERCENT * top1_placed, UPGRADE_BAR_PLACES) < UPGRADE_BAR_PERCENT:
             warnings.append(
-                f"group {gid} measures {_pct(sr['top1_placed'])} top-1 among genomes given "
+                f"group {gid} measures {_pct(top1_placed)} top-1 among genomes given "
                 f"an answer, below the {UPGRADE_BAR_PERCENT}% per-group bar that a "
                 "partition with more groups must clear to be adopted (D22/D24). Published, "
                 "not withheld (D37): the panel is written, the section ships, and this "
                 "figure is what the people placed in that group are told. The only thing "
                 "to act on here is the choice of partition")
-    gap = (results.get("leave_one_pop_out") or {}).get(GAP_POPULATION)
+    gap = _record(_record(results.get("leave_one_pop_out")).get(GAP_POPULATION))
     if not gap:
         raise ValueError(f"results.json has no leave_one_pop_out[{GAP_POPULATION!r}]: "
                          "the mandatory reference-gap sentence cannot be built")
@@ -465,8 +644,8 @@ def validate_results(results, *, n_markers, chroms, group_threshold, populations
     if gap.get("n") != n_samples:
         raise ValueError(f"the {GAP_POPULATION} gap test covers {gap.get('n')} genomes "
                          f"but the panel has {n_samples} {GAP_POPULATION} samples")
-    if gap.get("median_posterior") is None \
-            or gap["median_posterior"] < group_threshold:
+    gap_median = gap.get("median_posterior")
+    if not isinstance(gap_median, (int, float)) or gap_median < group_threshold:
         raise ValueError(f"the {GAP_POPULATION} gap test median posterior "
                          f"{gap.get('median_posterior')} is below the group threshold "
                          f"{group_threshold}: sentence 7.1(b)'s \"with a confident-looking "
@@ -481,7 +660,7 @@ def validate_results(results, *, n_markers, chroms, group_threshold, populations
 
 
 # ── long-range LD regions ─────────────────────────────────────────────────────────────
-def read_ld_regions(path):
+def read_ld_regions(path: Path) -> list[Region]:
     """Parse the committed Price et al. 2008 region list. The header is mandatory: the
     paper predates GRCh37, so a file with no stated assembly is refused rather than
     assumed (D10)."""
@@ -513,27 +692,27 @@ def read_ld_regions(path):
     return regions
 
 
-def drop_ld_regions(markers, regions):
+def drop_ld_regions(markers: Sequence[T], regions: Sequence[Region]) -> list[T]:
     """Markers outside every long-range-LD region (boundaries inclusive)."""
-    by_chrom = {}
+    by_chrom: dict[int, list[tuple[int, int]]] = {}
     for chrom, start, end in regions:
         by_chrom.setdefault(int(chrom), []).append((int(start), int(end)))
     for spans in by_chrom.values():
         spans.sort()
     out = []
     for row in markers:
-        chrom, pos = int(row[0]), int(row[1])
-        if any(start <= pos <= end for start, end in by_chrom.get(chrom, ())):
+        chrom, pos = _integer(row[0]), _integer(row[1])
+        if any(start <= pos <= end for start, end in by_chrom.get(chrom, [])):
             continue
         out.append(row)
     return out
 
 
-def ld_setting_from_done(done_by_chrom):
+def ld_setting_from_done(done_by_chrom: Mapping[str, Extraction] | Mapping[int, Extraction]) -> LDSetting:
     """`(ld_regions_excluded, ld_effect, ld_regions_reason)` from what `extract` recorded,
     so a panel can never be labelled differently from how it was built. Chromosomes that
     disagree are an error, not a majority vote."""
-    seen = {}
+    seen: dict[str, list[str]] = {}
     for chrom, done in sorted(done_by_chrom.items(), key=lambda kv: int(kv[0])):
         sha = ((done.get("params") or {}).get("ld_regions_sha256")
                or done.get("ld_regions_sha256") or "none")
@@ -549,20 +728,20 @@ def ld_setting_from_done(done_by_chrom):
 
 
 # ── the data doc's generated region ───────────────────────────────────────────────────
-def _db_rows(con, sql):
+def _db_rows(con: sqlite3.Connection, sql: str) -> list[sqlite3.Row]:
     con.row_factory = sqlite3.Row
-    return [dict(r) for r in con.execute(sql)]
+    return con.execute(sql).fetchall()
 
 
-def _read_meta(con):
+def _read_meta(con: sqlite3.Connection) -> dict[str, str]:
     return {k: v for k, v in con.execute("SELECT key, value FROM meta")}
 
 
-def _pct(x):
+def _pct(x: str | float | None) -> str:
     return "n/a" if x is None else f"{PERCENT * float(x):.1f}%"
 
 
-def render_measured_figures(db_path):
+def render_measured_figures(db_path: Path) -> str:
     """The data doc's generated region, rendered from a built db (spec section 10).
 
     Refuses a partial panel (D20): the five-chromosome study's figures must never reach the
@@ -593,7 +772,8 @@ def render_measured_figures(db_path):
            "answered |",
            "|---|---|---|---|---|---|"]
     for row in acc:
-        label = groups.get(row["group_id"], {}).get("label", row["group_id"])
+        group = groups.get(row["group_id"])
+        label = group["label"] if group is not None else row["group_id"]
         share = None if not row["n"] else row["n_placed"] / row["n"]
         out.append(f"| {row['group_id']} ({label}) | {row['n']} | {_pct(share)} | "
                    f"{_pct(row['top1_placed'])} ({_pct(row['ci_placed_lo'])}-"
@@ -652,7 +832,7 @@ def render_measured_figures(db_path):
     return "\n".join(out)
 
 
-def write_doc_region(doc_path, text):
+def write_doc_region(doc_path: str, text: str) -> str:
     """Replace exactly the text between the two marker lines; fail if either is absent."""
     with open(doc_path) as fh:
         doc = fh.read()
@@ -669,7 +849,7 @@ def write_doc_region(doc_path, text):
 # ── downloads and external tools ──────────────────────────────────────────────────────
 # `download` and `run` are module-level on purpose: the hermetic tests replace them, so no
 # test needs the network or bcftools (test 13b). Nothing else in this file shells out.
-def download(url, dest):
+def download(url: str, dest: Path) -> int:
     """Fetch `url` to `dest`. Returns the number of bytes written."""
     import urllib.request
     with urllib.request.urlopen(url, timeout=DOWNLOAD_TIMEOUT_S) as src, \
@@ -684,20 +864,20 @@ def download(url, dest):
     return total
 
 
-def run(cmd, **kw):
+def run(cmd: Sequence[str], **kw: Unpack[RunOptions]) -> subprocess.CompletedProcess[str]:
     """Run an external tool (bcftools, tabix, bgzip)."""
     import subprocess
     return subprocess.run(cmd, **kw)
 
 
-def popen(cmd, **kw):
+def popen(cmd: Sequence[str], **kw: Unpack[ProcessOptions]) -> subprocess.Popen[str]:
     """Stream an external tool's stdout."""
     import subprocess
     return subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True,
                             bufsize=STREAM_BUFFER, **kw)
 
 
-def _digest(path, algo):
+def _digest(path: Path, algo: str) -> str:
     h = hashlib.new(algo)
     with open(path, "rb") as fh:
         for chunk in iter(lambda: fh.read(DOWNLOAD_CHUNK), b""):
@@ -705,11 +885,11 @@ def _digest(path, algo):
     return h.hexdigest()
 
 
-def sha256_file(path):
+def sha256_file(path: Path) -> str:
     return _digest(path, "sha256")
 
 
-def published_md5(url):
+def published_md5(url: str) -> str | None:
     """The md5 published beside a release file, or None when the publisher ships none.
 
     Measured on 2026-12-10: the phase 3 release directory serves no `*.md5` for the
@@ -729,7 +909,8 @@ def published_md5(url):
         return None
 
 
-def fetch_file(url, dest, *, min_bytes, check=None):
+def fetch_file(url: str, dest: str, *, min_bytes: int,
+               check: Callable[[str], bool] | None = None) -> str:
     """Download `url` to `dest` unless a local copy already passes the same checks.
 
     Writes `dest.part` and renames on success; a failure removes the `.part` and raises
@@ -766,13 +947,13 @@ def fetch_file(url, dest, *, min_bytes, check=None):
     raise RuntimeError(f"could not fetch {url}: {last}")
 
 
-def _file_ok(path, *, min_bytes, check=None):
+def _file_ok(path: str, *, min_bytes: int, check: Callable[[str], bool] | None = None) -> bool:
     if os.path.getsize(path) < min_bytes:
         return False
     return True if check is None else bool(check(path))
 
 
-def _tbi_ok(vcf):
+def _tbi_ok(vcf: str) -> bool:
     """The index is readable and names the chromosome: `tabix -l` is the cheapest check
     that a VCF plus its index can actually be queried."""
     try:
@@ -782,7 +963,7 @@ def _tbi_ok(vcf):
     return out.returncode == 0 and bool(out.stdout.strip())
 
 
-def _bed_ok(path):
+def _bed_ok(path: Path) -> bool:
     with open(path) as fh:
         for line in fh:
             if line.strip() and not line.startswith(("#", "track", "browser")):
@@ -790,30 +971,30 @@ def _bed_ok(path):
     return False
 
 
-def _panel_ok(path):
+def _panel_ok(path: Path) -> bool:
     with open(path) as fh:
         head = fh.readline().split("\t")
         row = fh.readline().split("\t")
     return len(head) >= PANEL_MIN_COLUMNS and len(row) >= PANEL_MIN_COLUMNS
 
 
-def dl_dir(work):
+def dl_dir(work: Path) -> str:
     path = os.path.join(work, "dl")
     os.makedirs(path, exist_ok=True)
     return path
 
 
-def panel_path(args):
+def panel_path(args: argparse.Namespace) -> str:
     """`--sample-panel`, else the file `fetch` downloads."""
     return args.sample_panel or os.path.join(dl_dir(args.work),
                                              os.path.basename(PANEL_URL))
 
 
-def vcf_path(work, chrom):
+def vcf_path(work: Path, chrom: str | int) -> str:
     return os.path.join(dl_dir(work), VCF_NAME.format(c=chrom))
 
 
-def fetch_vcf(work, chrom):
+def fetch_vcf(work: Path, chrom: str | int) -> str:
     """A chromosome's VCF and its index (`extract` uses this too, same code)."""
     vcf = vcf_path(work, chrom)
     fetch_file(VCF_DIR_URL + VCF_NAME.format(c=chrom), vcf, min_bytes=VCF_MIN_BYTES)
@@ -822,17 +1003,17 @@ def fetch_vcf(work, chrom):
     return vcf
 
 
-def fetch_mask(work):
+def fetch_mask(work: Path) -> str:
     return fetch_file(MASK_URL, os.path.join(dl_dir(work), os.path.basename(MASK_URL)),
                       min_bytes=MASK_MIN_BYTES, check=_bed_ok)
 
 
-def fetch_panel(work):
+def fetch_panel(work: Path) -> str:
     return fetch_file(PANEL_URL, os.path.join(dl_dir(work), os.path.basename(PANEL_URL)),
                       min_bytes=PANEL_MIN_BYTES, check=_panel_ok)
 
 
-def chrom_list(args):
+def chrom_list(args: argparse.Namespace) -> list[str]:
     chroms = [c.strip() for c in str(args.chroms).split(",") if c.strip()]
     for c in chroms:
         if not c.isdigit() or not 1 <= int(c) <= MAX_AUTOSOME:
@@ -841,7 +1022,7 @@ def chrom_list(args):
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────────────────
-def cmd_fetch(args):
+def cmd_fetch(args: argparse.Namespace) -> int:
     chroms = chrom_list(args)
     log(f"fetch: {len(chroms)} autosomes, the strict mask and the sample panel into "
         f"{dl_dir(args.work)}")
@@ -852,7 +1033,7 @@ def cmd_fetch(args):
     return 0
 
 
-def resolve_ld_regions(value):
+def resolve_ld_regions(value: str | None) -> str | None:
     """`--ld-regions`: an explicit file, the literal `none`, or the committed default.
 
     With no flag and no default file the build stops before doing any work: silently
@@ -872,7 +1053,7 @@ def resolve_ld_regions(value):
     return value
 
 
-def extract_params(ld_sha):
+def extract_params(ld_sha: str) -> dict[str, float | str]:
     """What `done.<c>.json` records, so a rerun can tell whether a chromosome was built
     with this run's parameters."""
     return {"af_prefilter": AF_PREFILTER, "spacing_bp": SPACING_BP, "maf_min": MAF_MIN,
@@ -880,27 +1061,29 @@ def extract_params(ld_sha):
             "ld_regions_sha256": ld_sha}
 
 
-def extract_files(work, chrom):
+def extract_files(work: Path, chrom: str | int) -> list[str]:
     return [os.path.join(work, name.format(c=chrom))
             for name in ("h0.{c}.npy", "h1.{c}.npy", "pos.{c}.npy", "alleles.{c}.tsv")]
 
 
-def done_path(work, chrom):
+def done_path(work: Path, chrom: str | int) -> str:
     return os.path.join(work, f"done.{chrom}.json")
 
 
-def read_done(work, chrom):
+def read_done(work: Path, chrom: str | int) -> Extraction | None:
     path = done_path(work, chrom)
     if not os.path.exists(path):
         return None
+    from pydantic import TypeAdapter
+
     try:
         with open(path) as fh:
-            return json.load(fh)
+            return TypeAdapter[Extraction](Extraction).validate_json(fh.read())
     except (ValueError, OSError):
         return None
 
 
-def done_is_reusable(work, chrom, params):
+def done_is_reusable(work: Path, chrom: str | int, params: Mapping[str, float | str]) -> bool:
     """A chromosome is skipped only if its marker file exists, every file it lists still
     matches byte for byte, and the parameters are this run's."""
     done = read_done(work, chrom)
@@ -917,13 +1100,13 @@ def done_is_reusable(work, chrom, params):
     return True
 
 
-def _clear_chrom(work, chrom):
+def _clear_chrom(work: Path, chrom: str | int) -> None:
     for path in extract_files(work, chrom) + [done_path(work, chrom)]:
         if os.path.exists(path):
             os.remove(path)
 
 
-def mask_targets(work, mask, chrom):
+def mask_targets(work: Path, mask: Path, chrom: str | int) -> str:
     """A `bcftools -T` targets file holding the strict mask's intervals for one chromosome,
     with the chromosome named as the VCFs name it.
 
@@ -960,13 +1143,14 @@ def mask_targets(work, mask, chrom):
     return path
 
 
-def extract_sites(vcf, mask, chrom, regions):
+def extract_sites(vcf: str, mask: str, chrom: str, regions: Sequence[Region]) -> list[Site]:
     """Steps (a)-(d): biallelic SNVs in the strict mask above the AF prefilter, duplicate
     positions dropped, thinned to SPACING_BP, long-range-LD regions removed."""
     expr = f'TYPE="snp" && N_ALT=1 && AF>={AF_PREFILTER} && AF<={1 - AF_PREFILTER}'
     proc = popen(["bcftools", "query", "-T", mask, "-i", expr,
                   "-f", "%POS\t%REF\t%ALT\n", vcf])
     cand = []
+    assert proc.stdout is not None  # popen opens a pipe for stdout.
     for line in proc.stdout:
         parts = line.rstrip("\n").split("\t")
         if len(parts) == SITE_COLUMNS and len(parts[1]) == 1 and len(parts[2]) == 1:
@@ -974,7 +1158,7 @@ def extract_sites(vcf, mask, chrom, regions):
     proc.wait()
     if proc.returncode:
         raise RuntimeError(f"bcftools failed reading sites on chr{chrom}")
-    counts = {}
+    counts: dict[int, int] = {}
     for pos, _, _ in cand:
         counts[pos] = counts.get(pos, 0) + 1
     dup = {pos for pos, n in counts.items() if n > 1}
@@ -993,7 +1177,8 @@ def extract_sites(vcf, mask, chrom, regions):
     return [(pos, ref, alt) for _, pos, ref, alt in kept]
 
 
-def extract_genotypes(vcf, work, chrom, sites):
+def extract_genotypes(vcf: str, work: Path, chrom: str | int,
+                      sites: Sequence[Site]) -> tuple[IntArray, IntArray, str]:
     """Step (a) again at the selected sites only, decoding genotypes into two haplotype
     matrices (markers x samples), as the prototype's `extract` does."""
     import numpy as np
@@ -1015,6 +1200,7 @@ def extract_genotypes(vcf, work, chrom, sites):
     proc = popen(["bcftools", "query", "-T", sel + ".gz", "-i", expr,
                   "-f", "%POS\t%REF\t%ALT[\t%GT]\n", vcf])
     seen = 0
+    assert proc.stdout is not None  # popen opens a pipe for stdout.
     for line in proc.stdout:
         f = line.rstrip("\n").split("\t")
         i = idx.get((int(f[0]), f[1], f[2]))
@@ -1036,7 +1222,8 @@ def extract_genotypes(vcf, work, chrom, sites):
     return h0, h1, samples
 
 
-def extract_chromosome(args, chrom, mask, regions, ld_sha, wrote_samples):
+def extract_chromosome(args: argparse.Namespace, chrom: str, mask: str,
+                       regions: Sequence[Region], ld_sha: str, wrote_samples: bool) -> bool:
     """One chromosome, steps (a)-(f), then the four files and `done.<c>.json` last."""
     import numpy as np
     import finer_ancestry_study as study
@@ -1091,7 +1278,7 @@ def extract_chromosome(args, chrom, mask, regions, ld_sha, wrote_samples):
     return wrote_samples
 
 
-def cmd_extract(args):
+def cmd_extract(args: argparse.Namespace) -> int:
     os.makedirs(args.work, exist_ok=True)
     chroms = chrom_list(args)
     ld_file = resolve_ld_regions(args.ld_regions)
@@ -1106,7 +1293,7 @@ def cmd_extract(args):
     return 0
 
 
-def extracted_chromosomes(work, chroms=None):
+def extracted_chromosomes(work: Path, chroms: Sequence[str] | None = None) -> dict[str, Extraction]:
     """`{chrom: done}` for every chromosome `extract` finished, in numeric order."""
     out = {}
     for name in sorted(os.listdir(work)):
@@ -1123,7 +1310,7 @@ def extracted_chromosomes(work, chroms=None):
     return out
 
 
-def load_pool(work, chroms):
+def load_pool(work: Path, chroms: Sequence[str | int]) -> tuple[IntArray, IntArray, IntArray, IntArray, list[str]]:
     """The pruned pool of every extracted chromosome, in the study's shapes."""
     import numpy as np
     h0 = np.concatenate([np.load(os.path.join(work, f"h0.{c}.npy")) for c in chroms])
@@ -1136,7 +1323,7 @@ def load_pool(work, chroms):
     return h0, h1, pos, chrom, samples
 
 
-def sample_populations(panel_file, samples):
+def sample_populations(panel_file: Path, samples: Sequence[str]) -> tuple[list[str], list[str]]:
     """`(pops, sups)` per sample, refusing a panel file that names a population this
     build has no reviewed description for (that code would reach a user's screen)."""
     import finer_ancestry_study as study
@@ -1154,11 +1341,11 @@ def sample_populations(panel_file, samples):
     return ([panel[s][0] for s in samples], [panel[s][1] for s in samples])
 
 
-def shipped_panel_path(work):
+def shipped_panel_path(work: Path) -> str:
     return os.path.join(work, "shipped_panel.json")
 
 
-def cmd_build(args):
+def cmd_build(args: argparse.Namespace) -> int:
     import numpy as np
     import finer_ancestry_study as study
     if AMERICAS_GROUP not in GROUP_LABELS:
@@ -1173,7 +1360,7 @@ def cmd_build(args):
     pops_arr = np.array(pops)
     pops_list = sorted(set(pops))
     pop_idx = np.array([pops_list.index(p) for p in pops])
-    sup_of_pop = dict(zip(pops, sups))
+    sup_of_pop = dict(zip(pops, sups, strict=True))
     log(f"build: {dos.shape[0]} samples x {dos.shape[1]} pooled pruned markers over "
         f"chromosomes {','.join(chroms)}")
     freqs, _n = study.allele_freqs(dos, pop_idx, len(pops_list))
@@ -1206,7 +1393,7 @@ def cmd_build(args):
     return 0
 
 
-def cmd_measure(args):
+def cmd_measure(args: argparse.Namespace) -> int:
     import finer_ancestry_study as study
     chroms = sorted(extracted_chromosomes(args.work), key=int)
     out = os.path.join(args.work, "results.json")
@@ -1221,21 +1408,23 @@ def cmd_measure(args):
     return 0
 
 
-def cmd_write(args):
+def cmd_write(args: argparse.Namespace) -> int:
     results_path = os.path.join(args.work, "results.json")
     if not os.path.exists(results_path):
         raise ValueError(f"{results_path} does not exist: run `measure` first")
     with open(results_path) as fh:
-        results = json.load(fh)
+        raw_results = _record(json.load(fh))
     results_sha = sha256_file(results_path)
     panel_file = shipped_panel_path(args.work)
     if not os.path.exists(panel_file):
         raise ValueError(f"{panel_file} does not exist: run `build` first")
+    from pydantic import TypeAdapter
+
     with open(panel_file) as fh:
-        shipped = json.load(fh)
-    if results.get("ship_partition") != SHIP_PARTITION:
+        shipped = TypeAdapter[ShippedPanel](ShippedPanel).validate_python(json.load(fh))
+    if raw_results.get("ship_partition") != SHIP_PARTITION:
         raise ValueError(f"results.json was measured for partition "
-                         f"{results.get('ship_partition')!r}, not {SHIP_PARTITION!r}")
+                         f"{raw_results.get('ship_partition')!r}, not {SHIP_PARTITION!r}")
     done = extracted_chromosomes(args.work)
     chroms = sorted(done, key=int)
     ld = ld_setting_from_done(done)
@@ -1245,13 +1434,14 @@ def cmd_write(args):
         raise ValueError(f"the shipped panel names population(s) {', '.join(missing)} "
                          "with no reviewed description")
     populations = [(p, shipped["sup_of_pop"][p], shipped["pop_counts"][p]) for p in pops]
-    warnings = validate_results(results, n_markers=len(shipped["markers"]),
+    warnings = validate_results(raw_results, n_markers=len(shipped["markers"]),
                                 chroms=[int(c) for c in chroms],
                                 group_threshold=GROUP_THRESHOLD,
                                 populations=populations,
                                 allow_partial=args.allow_partial)
     for warning in warnings:
         log(f"WARNING: {warning}")
+    results = TypeAdapter[Results](Results).validate_python(raw_results)
     inputs = results_to_db_inputs(
         results, populations=populations, chroms=[int(c) for c in chroms],
         n_markers=len(shipped["markers"]), group_threshold=GROUP_THRESHOLD, ld=ld,
@@ -1269,7 +1459,7 @@ def cmd_write(args):
     return 0
 
 
-def cmd_all(args):
+def cmd_all(args: argparse.Namespace) -> int:
     for stage in (cmd_fetch, cmd_extract, cmd_build, cmd_measure, cmd_write):
         rc = stage(args)
         if rc:
@@ -1277,38 +1467,38 @@ def cmd_all(args):
     return 0
 
 
-def cmd_table(args):
+def cmd_table(args: argparse.Namespace) -> int:
     text = render_measured_figures(args.db)
     write_doc_region(args.doc, text)
     log(f"rewrote the generated region of {args.doc} from {args.db}")
     return 0
 
 
-def _parser():
+def _parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description="Build the finer-ancestry reference panel (spec: "
                     "specs/finer-ancestry/spec.md).")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    def with_work(name, help_text):
+    def with_work(name: str, help_text: str) -> argparse.ArgumentParser:
         p = sub.add_parser(name, help=help_text)
         p.add_argument("--work", required=True, help="working directory (downloads, "
                                                      "intermediates, results.json)")
         return p
 
-    def with_chroms(p):
+    def with_chroms(p: argparse.ArgumentParser) -> argparse.ArgumentParser:
         p.add_argument("--chroms", default=",".join(str(c) for c in
                                                     range(1, MAX_AUTOSOME + 1)),
                        help="comma-separated autosomes (default 1-22)")
         return p
 
-    def with_ld(p):
+    def with_ld(p: argparse.ArgumentParser) -> argparse.ArgumentParser:
         p.add_argument("--ld-regions", default=None,
                        help=f"long-range-LD region file, or 'none' to build without the "
                             f"exclusion (default {DEFAULT_LD_REGIONS} when it exists)")
         return p
 
-    def with_markers(p):
+    def with_markers(p: argparse.ArgumentParser) -> argparse.ArgumentParser:
         p.add_argument("--markers", type=int, default=DEFAULT_MARKERS,
                        help=f"markers in the shipped panel (default {DEFAULT_MARKERS})")
         p.add_argument("--sample-panel", default=None,
@@ -1344,7 +1534,7 @@ def _parser():
     return ap
 
 
-def main(argv=None):
+def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     from mcp_server import config
     if getattr(args, "db", "sentinel") is None:

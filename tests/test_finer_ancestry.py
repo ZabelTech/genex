@@ -1388,6 +1388,28 @@ class UnavailableTests(_SectionBase):
                 self.assert_unavailable(self.section(pure_dosages("FIN", 7)),
                                         FA.REASON_UNREADABLE)
 
+    def test_one_frequency_vector_per_marker_preserves_panel_order(self):
+        for defect in ("duplicate", "split"):
+            with self.subTest(defect=defect):
+                path = self.panel()
+                self.assertEqual(FA.load_panel(path)["markers"], fixture_markers())
+                with closing(sqlite3.connect(path)) as db, db:
+                    first, second = db.execute("SELECT id, freqs FROM markers "
+                                               "ORDER BY chrom, pos LIMIT 2").fetchall()
+                    if defect == "duplicate":
+                        payload = [(f"{first[1]},{first[1]}", first[0])]
+                    else:
+                        head, tail = second[1].split(",", 1)
+                        payload = [(f"{first[1]},{head}", first[0]), (tail, second[0])]
+                    db.executemany("UPDATE markers SET freqs=? WHERE id=?", payload)
+                FA.clear_panel_cache()
+                # The split is valid only after the bulk join, while a duplicate
+                # displaces subsequent rows. Neither belongs in a likelihood table.
+                with patch.object(FA, "panel_tables", wraps=FA.panel_tables) as tables:
+                    with self.assertRaisesRegex(FA.PanelUnavailable, FA.REASON_UNREADABLE):
+                        FA.load_panel(path)
+                    tables.assert_not_called()
+
     def test_a_missing_meta_key_is_named(self):
         p = self.panel()
         con = sqlite3.connect(p)
@@ -2717,6 +2739,14 @@ class StudyTests(unittest.TestCase):
         out = self.rule([(self.post(FIN=FA.GROUP_THRESHOLD), 0.0, "FIN")])
         self.assertEqual(out["per_group"]["FIN"]["n_placed"], 1)
 
+    def test_tied_group_posteriors_use_the_runtime_group_id_tiebreak(self):
+        posts = {"IBS+TSI": 0.5, "FIN": 0.5}
+        for post in (posts, dict(reversed(list(posts.items())))):
+            out = self.rule([(post, 0.0, "FIN"), (post, 0.0, "IBS+TSI")], 0.5)
+            self.assertEqual(out["per_group"]["FIN"]["n_correct_placed"], 1)
+            self.assertEqual(out["per_group"]["IBS+TSI"]["n_correct_placed"], 0)
+            self.assertEqual(out["overall"]["n_placed"], 2)
+
     def test_the_americas_exception_is_counted_as_answered(self):
         out = self.rule([(self.post(**{FA.AMERICAS_GROUP: 0.9}), 0.5, FA.AMERICAS_GROUP)])
         row = out["per_group"][FA.AMERICAS_GROUP]
@@ -3003,18 +3033,77 @@ class StudyTests(unittest.TestCase):
         self.assertEqual(self.S.SHIP_PARTITION, "refined13")
 
     def test_the_shipped_flag_rate_is_the_top_six_search(self):
-        """D32: the qualifier the user reads must describe the rule that ships, so the
-        `admix_sim` cell's `flagged_by_shipped_rule` has to come from a second `margins`
-        call with `topn=MIX_TOPN`, not from the all-pairs margin computed beside it.
-        Asserted on the source because the hermetic fake world is too small to separate the
-        two rates numerically (see the end-to-end builder test)."""
-        src = self.study_source()
-        self.assertIn('m6 = margins(G, store[f]["f"][:, mk], topn=MIX_TOPN)[0]', src)
-        self.assertIn('"top6_margin_per_marker": float(m6[i] / len(mk))', src)
-        self.assertRegex(src, r'"flagged_by_shipped_rule":\s*\n?\s*'
-                              r'float\(np\.mean\(\[r\["top6_margin_per_marker"\] > thr')
-        self.assertIn('"flagged_by_rule": float(np.mean([r["margin_per_marker"] > thr',
-                      src)
+        # A heterozygous F1 fits the last two populations' equal mixture (f=.50).
+        # Each of those populations fits poorly alone. The six closer populations
+        # all have f=.20, so their mixtures never improve the single-population fit.
+        np, study = self.np, self.S
+        names = ["CEU", "CHB", "A", "B", "C", "D", "E", "F"]
+        pops = np.tile(names[:2], study.NFOLD)
+        fold = np.repeat(np.arange(study.NFOLD), 2)
+        pos = np.arange(4)
+        chrom = np.ones(4, dtype=int)
+        haps = np.tile(np.array([[0] * 4, [1] * 4]), (study.NFOLD, 1))
+        samples = study.StudySamples(haps + haps, haps, haps, pos, chrom, pops,
+                                    np.tile(["EUR", "EAS"], study.NFOLD), names,
+                                    np.tile([0, 1], study.NFOLD), {"CEU": "EUR", "CHB": "EAS"})
+        freqs = np.repeat(np.array([0.20] * 6 + [0.01, 0.99])[:, None], 4, axis=1)
+        trained = study.TrainedFold(np.ones(4, dtype=bool), freqs, 4, 4, {4: pos})
+        groups = study.ReferenceGroups(names, np.arange(len(names)), samples.pop_idx)
+        with patch.object(study, "RNG", np.random.default_rng(42)):
+            measured = study._simulate_admixture(samples, fold, [trained] * study.NFOLD,
+                                                 groups, 4, 1.0, 0.20)
+        f1 = measured["CEUxCHB:F1"]
+        self.assertEqual(f1["n"], study.NFOLD)
+        self.assertEqual(f1["flagged_by_rule"], 1.0)
+        self.assertEqual(f1["flagged_by_shipped_rule"], 0.0)
+
+    def test_temperature_fit_excludes_the_fold_being_tempered(self):
+        np, study = self.np, self.S
+        fold = np.arange(study.NFOLD)
+        likelihoods = np.column_stack((fold + 1.0, -fold - 1.0))
+        truth = fold % 2
+        temperatures = (0.25, 0.50, 0.75, 0.90, 1.0)
+        with patch.object(study, "_fit_temperature", side_effect=temperatures) as fit:
+            tempered, fitted, _ = study._calibrate(likelihoods, truth, fold)
+        self.assertEqual(fitted, list(temperatures))
+        for i, call in enumerate(fit.call_args_list):
+            np.testing.assert_array_equal(call.args[0], likelihoods[fold != i])
+            np.testing.assert_array_equal(call.args[1], truth[fold != i])
+            expected = study.posterior(likelihoods[i:i + 1], temperatures[i])
+            np.testing.assert_array_equal(tempered[i:i + 1], expected)
+
+    def test_training_frequencies_exclude_the_held_out_dosages(self):
+        np, study = self.np, self.S
+        names = ["YRI", "PUR", "CHB", "FIN", "GIH"]
+        fold = np.repeat(np.arange(study.NFOLD), len(names))
+        pop_idx = np.tile(np.arange(len(names)), study.NFOLD)
+        dos = np.repeat(np.array([0, 0, 1, 1, 2])[fold, None], 2, axis=1)
+        data = study.StudySamples(dos, dos, dos, np.array([10, 20]), np.array([1, 2]),
+                                 np.array(names)[pop_idx], np.array(study.SUPERPOPS)[pop_idx],
+                                 names, pop_idx, dict(zip(names, study.SUPERPOPS, strict=True)))
+        trained = study._train_folds(data, fold, [2])
+        # Laplace smoothing uses four training samples per population. Holding
+        # out a 0 leaves four ALT copies. Holding out a 2 leaves two ALT copies.
+        np.testing.assert_array_equal(trained[0].f, np.full((5, 2), 5 / 10))
+        np.testing.assert_array_equal(trained[4].f, np.full((5, 2), 3 / 10))
+        np.testing.assert_array_equal(trained[4].markers[2], [0, 1])
+
+    def test_group_comparison_sums_population_posteriors_and_preserves_group_order(self):
+        np, study = self.np, self.S
+        names = ["CEU", "GBR", "FIN", "JPT"]
+        dos = np.zeros((3, 1), dtype=int)
+        data = study.StudySamples(dos, dos, dos, np.array([1]), np.array([1]),
+                                 np.array(["CEU", "FIN", "JPT"]),
+                                 np.array(["EUR", "EUR", "EAS"]), names, np.array([0, 2, 3]), {})
+        # FIN has the highest individual posterior in both rows. The sum for
+        # CEU+GBR wins the first row and ties FIN in the second. The comparison
+        # matrix uses configured order when argmax ties, so FIN wins the tie.
+        probs = np.array([[0.25, 0.25, 0.40, 0.10], [0.20, 0.20, 0.40, 0.20],
+                          [0.10, 0.10, 0.10, 0.70]])
+        _, report = study._group_comparison(data, probs, [["FIN"], ["CEU", "GBR"], ["JPT"]])
+        confusion = report["confusion_groups_posterior"]
+        self.assertEqual(confusion["groups"], ["FIN", "CEU+GBR", "JPT"])
+        self.assertEqual(confusion["matrix"], [[1, 0, 0], [0, 1, 0], [0, 0, 1]])
 
     def test_the_study_imports_the_shipped_rule_rather_than_restating_it(self):
         src = self.study_source()
@@ -3455,6 +3544,8 @@ class BuilderCliTests(_TmpBase):
             self.assertNotIn(key, results, key)
         self.assertEqual(results["ship_partition"], "refined13")
         self.assertEqual(results["meta"]["main_n"], 150)
+        self.assertEqual(results["meta"]["n_samples"], len(world.samples))
+        self.assertEqual(results["meta"]["fold_sizes"], [52, 26, 26, 26, 26])
         self.assertIn("peak_rss_mb", results["meta"])
         self.assertIn("stage_seconds", results["meta"])
         backcross = [c for k, c in results["admix_sim"].items()
@@ -3468,9 +3559,13 @@ class BuilderCliTests(_TmpBase):
             self.assertLessEqual(cell["flagged_by_shipped_rule"],
                                  cell["flagged_by_rule"] + FA.EPS)
         # The fake world is too small for the two rules to separate numerically (every
-        # cell agrees here), so which rule produced the field is asserted on the source
-        # instead: StudyTests.test_the_shipped_flag_rate_is_the_top_six_search.
+        # cell agrees here). The independent admixture test constructs an F1 for
+        # which the two searches disagree.
         sr = results["shipped_rule"]["overall"]
+        self.assertEqual(sr["n"], len(world.samples))
+        grouped = results["shipped_rule"]["per_group"]
+        self.assertEqual({group: row["n"] for group, row in grouped.items()},
+                         {group: 6 * len(group.split("+")) for group in FA.GROUP_LABELS})
         self.assertEqual(sr["n_placed"] + sr["n_flagged"] + sr["n_not_placed"], sr["n"])
         self.assertEqual(len(results["clustered_dropout"]["schemes"]), 3)
         self.assertEqual(rc, 0, "write refused; see the log above")

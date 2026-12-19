@@ -254,7 +254,7 @@ class FinerAncestrySection(_Section):
     accuracy_note: str | None = None
     # Added by the finer-ancestry stream (specs/finer-ancestry/spec.md section 3); all
     # additive, so the field names and meanings above are unchanged.
-    status: Literal["placed", "between_or_outside_reference", "not_placed"] | None = None
+    status: finer_ancestry.PlacementStatus | None = None
     status_reason: str | None = None
     group: str | None = None
     group_label: str | None = None
@@ -1752,7 +1752,7 @@ def _section_finer_ancestry(gn: Connection, ctx: _Ctx) -> FinerAncestrySection:
     The rule, every number and every sentence live in `finer_ancestry`, which reads them
     from the panel db; this body only passes the two facts about the genome that the
     section needs and turns the returned fields into the response model."""
-    return FinerAncestrySection(**finer_ancestry.compute(
+    return FinerAncestrySection.model_validate(finer_ancestry.compute(
         gn, looks_wgs=ctx.looks_wgs(gn), has_track=ctx.has_track))
 
 
