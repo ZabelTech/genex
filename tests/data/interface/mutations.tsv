@@ -13,23 +13,23 @@ resolve_genotype	Gt	GtE	len(calls) > 1	len(calls) >= 1
 resolve_site	Gt	GtE	len(rows) > 1	len(rows) >= 1
 resolve_site	Eq	NotEq	site['type'] == 'indel'	site['type'] != 'indel'
 resolve_site	NotIn	In	site['id'] not in _REF_MISMATCH_LOGGED	site['id'] in _REF_MISMATCH_LOGGED
-resolve_site	Gt	GtE	n > 2	n >= 2
 resolve_site	NotEq	Eq	o['id'] != site['id']	o['id'] == site['id']
-resolve_site	Eq	NotEq	k[3] == 'ref_mismatch'	k[3] != 'ref_mismatch'
-resolve_site	Eq	NotEq	k[3] == 'unexpected_allele'	k[3] != 'unexpected_allele'
-resolve_site	Eq	NotEq	k[3] == 'match'	k[3] != 'match'
-resolve_site	Gt	GtE	len(observations) > 1	len(observations) >= 1
+resolve_site	Eq	NotEq	k.kind == 'ref_mismatch'	k.kind != 'ref_mismatch'
+resolve_site	Eq	NotEq	k.kind == 'unexpected_allele'	k.kind != 'unexpected_allele'
+resolve_site	Eq	NotEq	k.kind == 'match'	k.kind != 'match'
 resolve_site	Eq	NotEq	st[0] == 'filtered'	st[0] != 'filtered'
 resolve_site	Eq	NotEq	st[0] == 'homozygous_reference'	st[0] != 'homozygous_reference'
 resolve_site	NotEq	Eq	st[0] != 'estimated_coverage'	st[0] == 'estimated_coverage'
 resolve_site	In	NotIn	A in _PLACEHOLDER_ALTS	A not in _PLACEHOLDER_ALTS
-resolve_site	NotEq	Eq	len(got) != 2	len(got) == 2
-resolve_site	In	NotIn	x in _PLACEHOLDER_ALTS	x not in _PLACEHOLDER_ALTS
-resolve_site	NotEq	Eq	mapped != ref37	mapped == ref37
-resolve_site	Gt	GtE	len(observations) > 1	len(observations) >= 1
-resolve_site	Eq	NotEq	len({n for _, n in observations}) == 1	len({n for _, n in observations}) != 1
-resolve_site	Eq	NotEq	x == R	x != R
-resolve_site	Eq	NotEq	x == A	x != A
+matching_call	NotEq	Eq	len(got) != 2	len(got) == 2
+matching_call	In	NotIn	x in _PLACEHOLDER_ALTS	x not in _PLACEHOLDER_ALTS
+matching_call	NotEq	Eq	mapped != ref37	mapped == ref37
+matching_call	Eq	NotEq	x == R	x != R
+matching_call	Eq	NotEq	x == A	x != A
+resolve_dosages	Gt	GtE	n > 2	n >= 2
+resolve_dosages	Gt	GtE	len(observations) > 1	len(observations) >= 1
+resolve_dosages	Gt	GtE	len(observations) > 1	len(observations) >= 1
+resolve_dosages	Eq	NotEq	len({n for _, n in observations}) == 1	len({n for _, n in observations}) != 1
 effect_dosage	In	NotIn	_COMP.get(e) in others	_COMP.get(e) not in others
 effect_dosage	NotEq	Eq	model_indel != (len({len(x) for x in rec}) > 1)	model_indel == (len({len(x) for x in rec}) > 1)
 effect_dosage	In	NotIn	e in ua	e not in ua

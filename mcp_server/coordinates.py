@@ -88,7 +88,7 @@ def lift_to_grch37(
     dependency, chain or a unique target is unavailable.
     """
     try:
-        from pyliftover import LiftOver  # type: ignore[import-untyped]
+        from pyliftover import LiftOver
     except ImportError:
         raise NotFound("GRCh38->GRCh37 liftover unavailable: pyliftover not installed",
                        entity="liftover", suggestion="pip install pyliftover") from None

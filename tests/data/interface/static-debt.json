@@ -3,14 +3,6 @@
     "build_callable_regions.py": {
       "no-untyped-def": 6
     },
-    "build_pgx_data.py": {
-      "arg-type": 1,
-      "import-untyped": 1,
-      "misc": 1,
-      "no-untyped-def": 21,
-      "return-value": 1,
-      "var-annotated": 1
-    },
     "build_prs_distributions.py": {
       "arg-type": 1,
       "assignment": 2,
@@ -29,15 +21,6 @@
     "estimate_callable_regions.py": {
       "no-untyped-def": 4
     },
-    "mcp_server/pgx.py": {
-      "arg-type": 4,
-      "assignment": 2,
-      "call-overload": 1,
-      "list-item": 1,
-      "no-untyped-def": 45,
-      "union-attr": 3,
-      "var-annotated": 8
-    },
     "mcp_server/prs_refresh.py": {
       "no-untyped-def": 1
     },
@@ -46,20 +29,8 @@
     }
   },
   "ruff": {
-    "build_pgx_data.py": {
-      "B007": 2,
-      "B904": 4,
-      "C901 assemble_gene": 1
-    },
     "build_prs_models.py": {
       "B905": 1
-    },
-    "mcp_server/pgx.py": {
-      "B904": 2,
-      "C901 _validate_gene": 1,
-      "C901 call_diplotype_gene": 1,
-      "C901 call_dpyd": 1,
-      "C901 resolve_site": 1
     }
   }
 }

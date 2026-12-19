@@ -41,6 +41,8 @@ TARGETS = {
     call_quality.clear_winner: cases.QualityTests,
     clinical._resolve_genotype: cases.ClinicalTests,
     pgx.resolve_site: cases.SiteTests,
+    pgx._matching_call: cases.SiteTests,
+    pgx._resolve_dosages: cases.SiteTests,
     **PRS_TARGETS,
 }
 REPLACE = {ast.Eq: ast.NotEq, ast.NotEq: ast.Eq, ast.In: ast.NotIn, ast.NotIn: ast.In,
