@@ -1,0 +1,145 @@
+"""Negative controls for the score-enabled benchmark's checks."""
+
+import copy
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from build_prs_precomputed import META_SCHEMA, SCHEMA
+from tests import check_prs_scale as scale
+
+
+class PrsScaleChecks(unittest.TestCase):
+    def score_payload(self):
+        factors = []
+        for sid, raw, used, mapped, percentile, support in (
+            (scale.LARGE, 3311.0, 2222, 2244, 50.0, (2200, 22, 0, 22, 0, 0, 0, 22, 0, 0)),
+            (scale.SMALL, 3.0, 3, 3, 30.0, (2, 1, 0, 0, 0, 0, 0, 0, 0, 0)),
+            (scale.GAP, 1.5, 1, 2, None, (1, 0, 0, 1, 0, 0, 0, 1, 0, 0)),
+        ):
+            factors.append(dict(score_id=sid, raw_score=raw, variants_used=used,
+                                variants_mapped=mapped, variants_total=mapped,
+                                coverage=round(used / mapped, 4), percentile=percentile,
+                                reference_population="EUR" if percentile is not None else None,
+                                rank_withheld_reason=None if percentile is not None else "insufficient_support",
+                                evidence=dict(zip(scale.COUNTS, support, strict=True))))
+        return {"total_matches": 3, "factors": factors}
+
+    def test_exact_oracle_detects_raw_count_rank_evidence_and_order_changes(self):
+        original = self.score_payload()
+        scale.validate_scores(original, 2200, updated=False)
+        faults = {"raw_score": 3311.5, "variants_used": 2244, "variants_total": 2245,
+                  "coverage": 0.99, "percentile": None, "reference_population": "AFR"}
+        for field, value in faults.items():
+            with self.subTest(field=field):
+                payload = copy.deepcopy(original)
+                payload["factors"][0][field] = value
+                with self.assertRaisesRegex(AssertionError, "public score"):
+                    scale.validate_scores(payload, 2200, updated=False)
+        payload = copy.deepcopy(original)
+        payload["factors"][0]["evidence"]["supplied_reference"] -= 1
+        with self.assertRaisesRegex(AssertionError, "public evidence"):
+            scale.validate_scores(payload, 2200, updated=False)
+        payload = copy.deepcopy(original)
+        payload["factors"].reverse()
+        with self.assertRaisesRegex(AssertionError, "public score order"):
+            scale.validate_scores(payload, 2200, updated=False)
+
+    def test_initial_generation_is_rejected_after_invalidation(self):
+        payload = self.score_payload()
+        payload["factors"].insert(0, payload["factors"].pop(1))
+        with self.assertRaisesRegex(AssertionError, "PGS_SYNTH_SMALL public score"):
+            scale.validate_scores(payload, 2200, updated=True)
+        payload["factors"][0].update(raw_score=5, percentile=70)
+        scale.validate_scores(payload, 2200, updated=True)
+
+    def test_generic_tool_failure_cannot_pass_as_a_stale_score(self):
+        payload = dict(error=True, error_type="error", entity="prs_precomputed",
+                       message="matched PRS scores are not "
+                       "precomputed for the current catalog")
+        with patch.object(scale, "request", return_value=(payload, 0.01)):
+            self.assertEqual(scale.score_request(None, 2200, True, refreshing=True), ("stale", 0.01))
+            payload["message"] = "database is locked"
+            with self.assertRaisesRegex(AssertionError, "refresh rejection"):
+                scale.score_request(None, 2200, True, refreshing=True)
+
+    def test_refresh_retries_exact_continuation_error_from_first_page(self):
+        changed = dict(
+            error=True, error_type="invalid_continuation", entity="continuation",
+            message="Missing, stale or mismatched page continuation.",
+            suggestion="Discard previous pages. Restart from the first page and follow more_results exactly.",
+        )
+        fresh = self.score_payload()
+        fresh["factors"].insert(0, fresh["factors"].pop(1))
+        fresh["factors"][0].update(raw_score=5, percentile=70)
+        with patch.object(scale, "request", side_effect=[(changed, 0.1), (fresh, 0.05)]) as call, \
+                patch.object(scale, "emit") as logged:
+            self.assertEqual(scale.score_request(None, 2200, True, refreshing=True), ("page_restart", 0.1))
+            self.assertEqual(scale.score_request(None, 2200, True), ("scored", 0.05))
+        self.assertEqual(call.call_args_list[0], call.call_args_list[1])
+        self.assertNotIn("offset", call.call_args.kwargs)
+        self.assertNotIn("continuation", call.call_args.kwargs)
+        logged.assert_called_once_with("refresh_page_restart", response=changed, elapsed_s=0.1)
+        with patch.object(scale, "request", return_value=(changed, 0.1)):
+            with self.assertRaisesRegex(AssertionError, "score tool"):
+                scale.score_request(None, 2200, True)
+            changed["suggestion"] = "unexpected"
+            with self.assertRaisesRegex(AssertionError, "score tool"):
+                scale.score_request(None, 2200, True, refreshing=True)
+
+    def test_done_upload_with_skipped_or_failed_prs_is_rejected(self):
+        outcomes = dict.fromkeys(("normalize", "annotate", "build_db", "callable", "prs_precompute",
+                                  "allele_freq", "genome_summary", "pmids"), ("done", 4))
+        outcomes.update(dict.fromkeys(("catalogs", "metadata", "fulltext"), ("skipped", 4)))
+        phases = {key: value[0] for key, value in outcomes.items()}
+        for internal in ("allele_freq", "genome_summary"):
+            del phases[internal]
+        visible = dict(state="done", phase="done",
+                       phases=[dict(key=key, status=value) for key, value in phases.items()])
+        status = dict(phase_outcomes=outcomes, phase_log=[("prs_precompute", 2)])
+        self.assertEqual(scale.validate_phases(status, visible), 2)
+        for failure in ("skipped", "failed"):
+            with self.subTest(failure=failure):
+                outcomes["prs_precompute"] = (failure, 4)
+                with self.assertRaisesRegex(AssertionError, "upload phases"):
+                    scale.validate_phases(status, visible)
+
+    def test_complete_metadata_cannot_hide_missing_or_corrupt_scores(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        genome = root / "score.db"
+        payload = self.score_payload()
+        with closing(sqlite3.connect(genome)) as db, db:
+            db.executescript(SCHEMA + META_SCHEMA)
+            db.execute("INSERT INTO prs_precompute_meta VALUES ('r', 'sig', 'provided', 'coverage', 3)")
+            for f in payload["factors"]:
+                fields = (f["score_id"], f["raw_score"], f["variants_used"], f["variants_mapped"],
+                          0, 0.0, f["raw_score"], "sig", "r", *f["evidence"].values())
+                db.execute("INSERT INTO prs_precomputed VALUES (" + ",".join("?" * len(fields)) + ")",
+                           fields)
+        # Exercise the benchmark comparison independently of publication freshness.
+        with patch("mcp_server.prs_store.precompute_fresh", return_value=True), \
+                patch("mcp_server.prs_store.precompute_sig", return_value="sig"):
+            self.assertEqual(scale.validate_cache(genome, 2200, False), "r")
+            with closing(sqlite3.connect(genome)) as db, db:
+                db.execute("UPDATE prs_precomputed SET raw_score=10 WHERE score_id=?", (scale.SMALL,))
+            with self.assertRaisesRegex(AssertionError, "PGS_SYNTH_SMALL cache row"):
+                scale.validate_cache(genome, 2200, False)
+            with closing(sqlite3.connect(genome)) as db, db:
+                db.execute("DELETE FROM prs_precomputed WHERE score_id=?", (scale.SMALL,))
+            with self.assertRaisesRegex(AssertionError, "missing cache rows"):
+                scale.validate_cache(genome, 2200, False)
+
+    def test_fingerprints_detect_same_size_change(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "fixture").write_bytes(b"score")
+        expected = scale.fingerprints(root)
+        (root / "fixture").write_bytes(b"stale")
+        self.assertEqual(scale.fingerprints(root)["fixture"]["bytes"], expected["fixture"]["bytes"])
+        self.assertNotEqual(scale.fingerprints(root), expected)
+
+
+if __name__ == "__main__":
+    unittest.main()
