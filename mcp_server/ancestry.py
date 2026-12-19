@@ -3,10 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import sqlite3
-from contextlib import closing
-
-from . import ancestry_inference, availability, config, prs_store
+from . import ancestry_inference, availability, prs_store
 from .schemas import AncestryOut
 
 
@@ -30,18 +27,5 @@ def _infer_ancestry_hooked() -> AncestryOut:
 
 
 def _has_precomputed_prs() -> bool:
-    """prs.db present AND prs_precomputed rows in the genome for the served catalog.
-    prs.db first: catalog_sig does a bare os.stat and would raise on an absent file.
-    The same signature the score reader queries with (`prs_store.precompute_sig`, catalog +
-    scoring version) — a bare `config.catalog_sig` would never match a stamped row, so the
-    hint would vanish on every genome."""
-    def check() -> bool:
-        with closing(config.connect_ro("prs")):
-            pass
-        with closing(config.connect_ro("genome")) as gn:
-            sig = prs_store.precompute_sig(config.prs_db_path())
-            try:
-                return gn.execute(prs_store.PRECOMPUTED_SQL + " LIMIT 1", (sig,)).fetchone() is not None
-            except sqlite3.OperationalError:
-                return False
-    return bool(availability.hint("prs_precomputed", check))
+    """Offer the score tool only for a complete, current cache."""
+    return bool(availability.hint("prs_precomputed", prs_store.current_revision))

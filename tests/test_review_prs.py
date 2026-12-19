@@ -123,7 +123,7 @@ class PrsRegressionTests(unittest.TestCase):
         # and a gap adds 0.5. Half of the tie contributes to each midrank.
         for n, gaps, raw, pct in [(87, 9, 91.5, None), (88, 8, 92, 50), (89, 7, 92.5, 70)]:
             with self.subTest(observed=n):
-                calls = {("1", i): [dict(ref="A", alt="G", gt="0/1")] for i in range(1, n+1)}
+                calls = {("1", i): [scoring.GenomeCall("A", "G", "0/1")] for i in range(1, n+1)}
                 result = scoring.score_evidence(rows, calls, "beta", status)
                 self.assertEqual((result.mapped, result.raw, result.abs_sum), (98, raw, raw))
                 self.assertEqual(result.counts, scoring.EvidenceCounts(
@@ -149,7 +149,7 @@ class PrsRegressionTests(unittest.TestCase):
                 rows.append(dict(chrom=chrom, pos=pos, effect_allele=effect, other_allele=other,
                                  ref_allele="A", weight=1, effect_allele_freq=0.25))
                 gt = {1: "0/1", 2: "1/1"}.get(pos % 10, "0/0")
-                explicit[chrom, pos] = [dict(ref="A", alt="G", gt=gt)]
+                explicit[chrom, pos] = [scoring.GenomeCall("A", "G", gt)]
                 if gt != "0/0":
                     variants[chrom, pos] = explicit[chrom, pos]
         counts = scoring.EvidenceCounts
@@ -170,12 +170,15 @@ class PrsRegressionTests(unittest.TestCase):
         self.build_catalog()
         self.score_genome()
         self.assertIsNotNone(self.factor().percentile)
-        with closing(sqlite3.connect(self.prs)) as db, db:
-            db.execute("UPDATE prs_distributions SET stats_json='[]'")
-        self.assertEqual(self.refresh(), 0)
-        factor = self.factor()
-        self.assertEqual(factor.raw_score, 2)
-        self.assertIsNone(factor.percentile)
+        for lattice in ("[]", "{}", "bad JSON", None):
+            with self.subTest(lattice=lattice):
+                with closing(sqlite3.connect(self.prs)) as db, db:
+                    db.execute("UPDATE prs_distributions SET stats_json=?", (lattice,))
+                self.assertEqual(self.refresh(), 0)
+                factor = self.factor()
+                self.assertEqual(factor.raw_score, 2)
+                self.assertIsNone(factor.percentile)
+                self.assertEqual(factor.rank_withheld_reason, "no_reference_distribution")
 
     def test_r05_tied_maximum(self):
         """A score shared by 500 of 503 people cannot be an extreme outlier."""
@@ -327,6 +330,18 @@ class PrsRegressionTests(unittest.TestCase):
         self.assertIn("estimated_coverage", f.caveats)
         self.assertEqual(trait_rules.grade_prs(["estimated_coverage"], None), "C")
         self.assertIn("estimated", discovery._prs_basis(f.coverage, f.caveats, None))
+        self.assertEqual(f.rank_withheld_reason, "estimated_coverage")
+        with closing(sqlite3.connect(self.genome)) as db, db:
+            db.execute("UPDATE prs_precomputed SET estimated=0")
+        self.assert_stale_score_withheld()
+        coverage.build(bed, self.genome)
+        self.assertEqual(self.refresh(), 0)
+        f = self.factor()
+        self.assertEqual((f.evidence.supplied_reference, f.percentile), (1, 100))
+        self.assertIn("supplied coverage 1", discovery._prs_support(f.evidence))
+        with closing(sqlite3.connect(self.genome)) as db, db:
+            db.execute("UPDATE prs_precomputed SET supplied_reference=0,variants_used=0,assumed=1")
+        self.assert_stale_score_withheld()
 
     def assert_stale_score_withheld(self):
         # Observe the public response while a rebuild cannot race the read.
@@ -355,6 +370,77 @@ class PrsRegressionTests(unittest.TestCase):
         self.assertEqual(self.refresh(), 0)
         self.assertEqual(self.factor().percentile, 75)
 
+    def test_direct_unknown_and_failed_filters_with_and_without_supplied_coverage(self):
+        self.build_catalog()
+        self.score_genome()
+        public = asyncio.run(tools.polygenic_scores(population="EUR"))
+        self.assertIn("no recorded FILTER", " ".join(public.notes))
+        self.assertIn("no FILTER metadata", discovery._prs_basis(1, public.factors[0].caveats, None))
+        counts = scoring.EvidenceCounts
+        observed = counts(observed=1)
+        legacy = counts(observed=1, unknown_filter=1)
+        filtered = counts(imputed=1, filtered=1)
+        conflict = counts(imputed=1, unresolved_split=1)
+        for supplied in (False, True):
+            if supplied:
+                bed = self.root / "track.bed"
+                bed.write_text("1\t99\t100\tcallable\n")
+                coverage.build(bed, self.genome)
+            for marker in (None, ".", ""):
+                for rows, expected, raw, pct, reason in [
+                    ([("LowQual", "1/1")], filtered, 1.5, None, "filtered"),
+                    ([(marker, "0/1")], legacy, 1, 25, None),
+                    ([(marker, "./.")], counts(imputed=1), 1.5, None, "no_support"),
+                    ([(marker, "0/1"), ("PASS", "1/1")], conflict, 1.5, None, "unresolved_split"),
+                    ([(marker, "0/1"), ("LowQual", "1/1")], legacy, 1, 25, None),
+                    ([("PASS", "0/1"), ("LowQual", "1/1")], observed, 1, 25, None),
+                ]:
+                    for order in permutations(rows):
+                        with self.subTest(supplied=supplied, order=order):
+                            with closing(sqlite3.connect(self.genome)) as db, db:
+                                db.execute("DELETE FROM variants")
+                                db.executemany("INSERT INTO variants(chrom,pos,ref,alt,filter,gt) "
+                                               "VALUES ('1',100,'A','G',?,?)", order)
+                                db.execute("UPDATE meta SET value=? WHERE key='total_variants'",
+                                           (str(len(rows)),))
+                            self.assertEqual(self.refresh(), 0)
+                            f = self.factor()
+                            self.assertEqual(f.evidence.model_dump(), expected._asdict())
+                            self.assertEqual((f.raw_score, f.percentile, f.rank_withheld_reason),
+                                             (raw, pct, reason))
+                            self.assertEqual("unknown_filter" in f.caveats, expected == legacy)
+
+    def test_read_only_cache_keeps_current_rows_but_rejects_stale_until_retry(self):
+        from mcp_server import prs_refresh
+
+        self.build_catalog()
+        self.score_genome()
+        previous = prs_store.current_revision()
+        self.assertTrue(previous)
+        connect = sqlite3.connect
+
+        def read_only(url, *args, **kwargs):
+            # Force SQLite read-only mode even if the test runs as root.
+            return connect(url.replace("?mode=rw", "?mode=ro"), *args, **kwargs)
+
+        with patch.object(sqlite3, "connect", read_only), redirect_stdout(io.StringIO()):
+            self.assertEqual(precompute.main(["--if-stale"]), 0)
+            self.assertEqual(self.factor().percentile, 75)
+        with closing(sqlite3.connect(self.genome)) as db, db:
+            db.execute("UPDATE prs_precomputed SET catalog_sig='coverage1'")
+        stale = Path(self.genome).read_bytes()
+        with patch.object(sqlite3, "connect", read_only), redirect_stderr(io.StringIO()):
+            self.assertEqual(self.refresh(), 1)
+        self.assertEqual(Path(self.genome).read_bytes(), stale)
+        self.assert_stale_score_withheld()
+        self.assertIsNone(prs_store.current_revision())
+        # Exercise the actual child process after a failed write and retry.
+        with patch.dict(os.environ, GENOSCOPE_KEEPAWAKE_URL="", FLY_APP_NAME=""):
+            prs_refresh._run_precompute(self.genome, self.prs)
+        self.assertTrue(prs_store.current_revision())
+        self.assertNotEqual(prs_store.current_revision(), previous)
+        self.assertEqual(self.factor().percentile, 75)
+
     def test_r12_coverage_cache(self):
         """An added no-coverage interval changes the score and invalidates the cache."""
         self.build_catalog(pos="4000", effect="A", other="G")
@@ -370,7 +456,8 @@ class PrsRegressionTests(unittest.TestCase):
         self.assert_stale_score_withheld()
         self.assertEqual(self.refresh(), 0)
         f = asyncio.run(tools.polygenic_scores(score_id="PGS1", population="EUR")).factors[0]
-        self.assertEqual((f.raw_score, f.coverage, f.percentile), (0.5, 0, 50))
+        self.assertEqual((f.raw_score, f.coverage, f.percentile), (0.5, 0, None))
+        self.assertEqual(f.rank_withheld_reason, "no_coverage")
 
     def test_r12_coverage_changes_while_scoring(self):
         """Replace an existing track after reading it, before publishing the score."""
@@ -381,12 +468,12 @@ class PrsRegressionTests(unittest.TestCase):
         coverage.build(str(bed), self.genome)
 
         def score_then_replace(*args):
-            scores = scoring.score_models(*args)
+            scores = scoring.score_evidence(*args)
             bed.write_text("1\t3999\t4000\tno_coverage\n")
             coverage.build(str(bed), self.genome)
             return scores
 
-        with patch.object(precompute, "score_models", side_effect=score_then_replace) as score, \
+        with patch.object(precompute, "score_evidence", side_effect=score_then_replace) as score, \
                 redirect_stderr(io.StringIO()) as err:
             self.assertEqual(self.refresh(), 1)
             score.assert_called_once()
@@ -522,7 +609,7 @@ class PrsRegressionTests(unittest.TestCase):
                     factor = self.factor()
                     self.assertEqual(factor.coverage, int(expected is not None))
                     self.assertEqual(factor.raw_score, 2 if expected is None else expected)
-                    self.assertEqual(factor.percentile, 50 if expected is None else 25)
+                    self.assertEqual(factor.percentile, None if expected is None else 25)
 
     def test_conflict_is_imputed_even_with_coverage_on_scalar_panel_and_cache(self):
         # A/A is 2 copies, A/G is 1, and an unresolved site imputes 0.5.
@@ -548,11 +635,11 @@ class PrsRegressionTests(unittest.TestCase):
                               (("<*>", "1/1"), 0), ((".", "0/1"), 0)]:
             for order in permutations([("G", "0/1"), sibling]):
                 expected = 1 if used else 0.5
-                calls = [dict(ref="A", alt=alt, gt=gt) for alt, gt in order]
+                calls = [scoring.GenomeCall("A", alt, gt) for alt, gt in order]
                 with self.subTest(order=order, path="scalar"):
-                    raw = scoring.score_models([model], {("1", 100): calls}, "beta",
-                                               callable_at=lambda *_: True)
-                    self.assertEqual(raw[:3], (expected, used, 1))
+                    raw = scoring.score_evidence([model], {("1", 100): calls}, "beta",
+                                                 coverage_at=lambda *_: "homozygous_reference")
+                    self.assertEqual((raw.raw, raw.counts.used, raw.mapped), (expected, used, 1))
                 with self.subTest(order=order, path="panel"):
                     sites = {}
                     for alt, gt in order:
@@ -606,7 +693,7 @@ class PrsRegressionTests(unittest.TestCase):
                     "new-panel", 100, True, fill_eaf=True)
         self.score_genome()
         f = self.factor()
-        self.assertEqual((f.coverage, f.raw_score, f.percentile), (0, 0, 50))
+        self.assertEqual((f.coverage, f.raw_score, f.percentile), (0, 0, None))
 
     @unittest.skipUnless(shutil.which("bcftools"), "bcftools required")
     def test_panel_aliases_in_both_directions_and_builders(self):
@@ -666,13 +753,16 @@ class PrsRegressionTests(unittest.TestCase):
         vcf = str(plain) + ".gz"
         subprocess.run(["bcftools", "view", "-Oz", "-o", vcf, str(plain)], check=True)
         subprocess.run(["bcftools", "index", "-t", vcf], check=True)
+        bed = self.root / "supplied.bed"
+        bed.write_text("1\t0\t500\tcallable\n")
+        coverage.build(bed, self.genome)
         for builder, kwargs in ((panel.build, {}), (panel.build_parallel, {"jobs": 2})):
             builder(self.prs, vcf, str(samples), "test", 1, True, fill_eaf=True, **kwargs)
             self.assertEqual(self.refresh(), 0)
             out = prs_feature.read_scores(None, None, None, 0, "EUR", "coverage_desc", 10, 0)
             actual = {f.score_id: (f.raw_score, f.coverage, f.percentile) for f in out.factors}
             for sid, expected in {
-                "SNV": (0, 0, 50), "INS": (0, 0, 50),
+                "SNV": (0, 0, None), "INS": (0, 0, None),
                 "SPLIT_SNV": (2, 1, 75), "SPLIT_DEL": (2, 1, 75),
                 "ALIAS": (6, 1, 75), "TIE": (0, 1, 50),
             }.items():
@@ -714,12 +804,12 @@ class PrsRegressionTests(unittest.TestCase):
                     db.execute("UPDATE variants SET gt='0/0'")
                     db.execute("DROP TABLE prs_precomputed")
 
-            def replace(*args):
-                result = scoring.score_models(*args)
-                os.replace(new, path)
+            def replace(*args, original=path, replacement=new):
+                result = scoring.score_evidence(*args)
+                os.replace(replacement, original)
                 return result
 
-            with self.subTest(path=path), patch.object(precompute, "score_models", side_effect=replace) as score, \
+            with self.subTest(path=path), patch.object(precompute, "score_evidence", side_effect=replace) as score, \
                     redirect_stderr(io.StringIO()):
                 self.assertEqual(self.refresh(), 1)
                 score.assert_called_once()
@@ -751,6 +841,15 @@ class PrsRegressionTests(unittest.TestCase):
                 self.factor()
             changed.assert_called_once()
             self.assertFalse(Path(new).exists())
+        self.assertEqual(self.refresh(), 0)
+
+        def remove(conn):
+            os.unlink(self.prs)
+            return True
+
+        with patch.object(prs_store, "distributions_current", side_effect=remove):
+            with self.assertRaisesRegex(GenoscopeError, "catalog changed"):
+                self.factor()
 
 
 if __name__ == "__main__":

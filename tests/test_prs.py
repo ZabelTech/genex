@@ -35,7 +35,7 @@ import build_prs_models
 import build_prs_precomputed
 from tests.interface_contract import next_args
 from mcp_server import ancestry, config, prs_refresh, prs_store, scoring
-from mcp_server.coverage import build_callable_lookup
+from mcp_server.coverage import build_coverage_lookup
 from mcp_server.resources import prs_topics_resource
 from mcp_server.schemas import ErrorOut, PrsOut
 from mcp_server.tools import polygenic_scores
@@ -101,9 +101,11 @@ def _build_prs(path):
         # PGS_FLIP: effect C other T, user G/G -> opposite strand, dosage2
         ("PGS_FLIP", "1", 100, "C", "T", 1.0, 0.2, "A"),
     ])
-    # EUR reference distribution for PGS_BETA only (lattice 0..9, n=10).
+    # One supported and one unsupported score with current panels.
     c.execute("INSERT INTO prs_distributions VALUES (?,?,?,?,?)",
               ("PGS_BETA", "EUR", json.dumps([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]), "1000G", 10))
+    c.execute("INSERT INTO prs_distributions VALUES (?,?,?,?,?)",
+              ("PGS_FLIP", "EUR", json.dumps([0, 1, 2, 3]), "1000G", 4))
     _stamp_current(c)
     c.commit(); c.close()
 
@@ -139,9 +141,10 @@ class PrsToolTests(unittest.TestCase):
         self.assertAlmostEqual(f.raw_score, 2.9, places=6)
         self.assertEqual((f.variants_used, f.variants_mapped, f.variants_total), (2, 3, 3))
         self.assertAlmostEqual(f.coverage, round(2 / 3, 4), places=4)
-        # bisect_right([0..9], 2.9) = 3 -> 30.0
-        self.assertEqual(f.percentile, 30.0)
-        self.assertEqual(f.reference_population, "EUR")
+        self.assertEqual((f.evidence.observed, f.evidence.imputed), (2, 1))
+        self.assertIsNone(f.percentile)
+        self.assertIsNone(f.reference_population)
+        self.assertEqual(f.rank_withheld_reason, "insufficient_support")
         self.assertIn("low_coverage", f.caveats)          # 0.667 < 0.95
         self.assertNotIn("no_reference_distribution", f.caveats)
 
@@ -200,12 +203,12 @@ class PrsToolTests(unittest.TestCase):
     def test_default_ordering_percentile_then_coverage(self):
         out = run(polygenic_scores(min_coverage=0.0, population="EUR"))
         self.assertEqual(out.total_matches, 4)
-        self.assertEqual(out.factors[0].score_id, "PGS_BETA")     # only one with a pct
-        self.assertIsNotNone(out.factors[0].percentile)
+        self.assertEqual(out.factors[0].score_id, "PGS_FLIP")
+        self.assertEqual(out.factors[0].percentile, 62.5)
         self.assertTrue(all(f.percentile is None for f in out.factors[1:]))
-        # null block is score_id-stable (coverage all equal): FLIP, OR, PAL
+        # Missing ranks sort by descending coverage then score ID.
         self.assertEqual([f.score_id for f in out.factors[1:]],
-                         ["PGS_FLIP", "PGS_OR", "PGS_PAL"])
+                         ["PGS_OR", "PGS_PAL", "PGS_BETA"])
 
     def test_pagination_is_stable(self):
         a = run(polygenic_scores(min_coverage=0.0, population="EUR", limit=2, offset=0))
@@ -403,9 +406,18 @@ class PrsBuildTests(unittest.TestCase):
                                            population="EUR"))
                 f = out.factors[0]
                 self.assertAlmostEqual(f.raw_score, 2.9, places=6)
+                self.assertEqual(f.rank_withheld_reason, "insufficient_support")
+                self.assertIsNone(f.percentile)
+                self.assertNotIn("reference_distribution_outdated", f.caveats)
+                with sqlite3.connect(genome) as db_genome:
+                    db_genome.execute("INSERT INTO variants(chrom,pos,ref,alt,gt,filter) "
+                                      "VALUES ('1',999,'G','A','0/0','PASS')")
+                    db_genome.execute("UPDATE meta SET value='5' WHERE key='total_variants'")
+                db_genome.close()
+                _precompute(genome, db)
+                f = run(polygenic_scores(score_id="PGS_TEST", population="EUR")).factors[0]
                 self.assertEqual(f.reference_population, "EUR")
                 self.assertIsNotNone(f.percentile)
-                self.assertNotIn("reference_distribution_outdated", f.caveats)
                 self.assertEqual(f.topics, ["Cardiovascular disease"])
             finally:
                 for k, v in (("GENOME_DB", prev_g), ("PRS_DB", prev_p)):
@@ -465,8 +477,9 @@ class PrsBuildTests(unittest.TestCase):
             try:
                 f = run(polygenic_scores(score_id="PGS_HR", min_coverage=0.0)).factors[0]
                 self.assertAlmostEqual(f.raw_score, 2.0, places=6)  # hom-ref dosage 2, NOT 0.1
-                self.assertEqual(f.variants_used, 1)                # observed, not imputed
-                self.assertEqual(f.coverage, 1.0)
+                self.assertEqual(f.evidence.assumed, 1)
+                self.assertEqual((f.variants_used, f.coverage), (0, 0))
+                self.assertEqual(f.rank_withheld_reason, "no_support")
             finally:
                 for k, v in (("GENOME_DB", prev_g), ("PRS_DB", prev_p)):
                     if v is None:
@@ -549,20 +562,20 @@ class PrsBuildTests(unittest.TestCase):
                   "weight": 1.0, "effect_allele_freq": 0.05, "ref_allele": "A"}]
         by_pos = {}  # genome has no call at 1:777
 
-        raw, used, *_ = scoring.score_models(model, by_pos, "beta",None)   # no track
-        self.assertAlmostEqual(raw, 2.0); self.assertEqual(used, 1)    # hom-ref, observed
+        raw, used = _raw_and_used(model, by_pos, "beta",None)   # no track
+        self.assertAlmostEqual(raw, 2.0); self.assertEqual(used, 0)    # assumed
 
         g = sqlite3.connect(":memory:"); g.row_factory = sqlite3.Row
         g.executescript("CREATE TABLE callable_regions(chrom TEXT,start INTEGER,end "
                         "INTEGER,status TEXT,mean_dp REAL,PRIMARY KEY(chrom,start));")
         g.execute("INSERT INTO callable_regions VALUES('1',700,800,'no_coverage',0.0)")
         stamp_coverage(g)
-        raw, used, *_ = scoring.score_models(model, by_pos, "beta",build_callable_lookup(g))
+        raw, used = _raw_and_used(model, by_pos, "beta", build_coverage_lookup(g))
         self.assertAlmostEqual(raw, 0.1)   # no-coverage -> mean-imputed, not hom-ref
         self.assertEqual(used, 0)          # not counted as observed
 
         g.execute("UPDATE callable_regions SET status='callable', mean_dp=40")
-        raw, used, *_ = scoring.score_models(model, by_pos, "beta",build_callable_lookup(g))
+        raw, used = _raw_and_used(model, by_pos, "beta", build_coverage_lookup(g))
         self.assertAlmostEqual(raw, 2.0); self.assertEqual(used, 1)    # callable -> hom-ref
 
     def test_homref_sensitive_caveat_on_coverageless_genome(self):
@@ -574,17 +587,21 @@ class PrsBuildTests(unittest.TestCase):
             prs = os.path.join(tmp, "prs.db")
             c = sqlite3.connect(prs); build_prs_models.create_schema(c)
             c.execute("INSERT INTO prs_scores VALUES "
-                      "('PGS_RR','Ref-dominated','EFO_R','beta',2,'GRCh37',NULL)")
-            # sites the genome does NOT call (not in _build_genome) -> hom-ref assumed;
-            # effect==ref=A so hom-ref dosage is 2 (the max) -> raw 4.0, panel all 0 -> pct 100
+                      "('PGS_RR','Ref-dominated','EFO_R','beta',10,'GRCh37',NULL)")
+            # Nine observed G/G sites contribute zero. A single assumed A/A
+            # site drives the 100th percentile at exactly 90% support.
             c.executemany("INSERT INTO prs_models VALUES (?,?,?,?,?,?,?,?)", [
-                ("PGS_RR", "1", 500, "A", "G", 1.0, 0.5, "A"),
-                ("PGS_RR", "1", 600, "A", "G", 1.0, 0.5, "A")])
+                ("PGS_RR", "1", pos, "A", "G", 1.0, 0.5, "A") for pos in range(500, 510)])
             c.execute("INSERT INTO prs_distributions VALUES('PGS_RR','EUR',?,'1000G',10)",
                       (json.dumps([0] * 10),))
             _stamp_current(c)
             c.commit(); c.close()
             genome = os.path.join(tmp, "genome.db"); _build_genome(genome)  # no callable track
+            with sqlite3.connect(genome) as db:
+                db.executemany("INSERT INTO variants(chrom,pos,ref,alt,gt,filter) "
+                               "VALUES ('1',?,'A','G','1/1','PASS')", [(p,) for p in range(500, 509)])
+                db.execute("UPDATE meta SET value='13' WHERE key='total_variants'")
+            db.close()
             _precompute(genome, prs)
             prev_g, prev_p = os.environ.get("GENOME_DB"), os.environ.get("PRS_DB")
             os.environ["GENOME_DB"], os.environ["PRS_DB"] = genome, prs
@@ -726,9 +743,14 @@ class PrsBuildTests(unittest.TestCase):
             self.assertEqual(single_refs, par_refs)       # ref_allele populated the same
 
 
+def _raw_and_used(*args):
+    score = scoring.score_evidence(*args)
+    return score.raw, score.counts.used
+
+
 def _rec(ref, alt, gt):
-    """One genome call as scoring.score_models reads it from by_pos."""
-    return {"ref": ref, "alt": alt, "gt": gt}
+    """One genome call as scoring.score_evidence reads it from by_pos."""
+    return scoring.GenomeCall(ref, alt, gt)
 
 
 def _model(pos, ea, oa, ref, freq=0.3, w=1.0):
@@ -782,7 +804,7 @@ def _eaf_state(db):
 
 class PrsAlleleMatchingTests(unittest.TestCase):
     """PGS Catalog rows whose other_allele is a multi-allelic set ('C/A') or missing used
-    to match nothing, and scoring.score_models then scored the genome hom-ref at a site it HAD
+    to match nothing, and scoring.score_evidence then scored the genome hom-ref at a site it HAD
     called — Factor V Leiden (1:169519049, effect T / other 'C/A' / ref T, genome C/C)
     got dosage 2 instead of 0 while the panel imputed 0, pinning the score at the 100th
     percentile. These tests pin the matching rules and the genome/panel parity."""
@@ -850,7 +872,7 @@ class PrsAlleleMatchingTests(unittest.TestCase):
         # Factor V: effect T == ref T; genome REF T ALT C GT 1/1 (C/C). Now matched -> 0.
         fv = [_model(169519049, "T", "C/A", "T", freq=None)]
         by_pos = {("1", 169519049): [_rec("T", "C", "1/1")]}
-        raw, used, *_ = scoring.score_models(fv, by_pos, "beta")
+        raw, used = _raw_and_used(fv, by_pos, "beta")
         self.assertEqual((raw, used), (0.0, 1))        # was 2.0 (hom-ref T/T)
         # A call the model can't interpret (G/G at an effect-T/other-C site) must NOT
         # fall back to hom-ref (dosage 2 here): the genome called something -> impute.
@@ -858,26 +880,26 @@ class PrsAlleleMatchingTests(unittest.TestCase):
         for rec in (_rec("T", "G", "0/1"),       # T/G: neither strand of T/C
                     _rec("T", "G", "./."),       # no-call record
                     _rec("TA", "T", "0/1")):     # indel record at the SNP position
-            raw, used, *_ = scoring.score_models(m, {("1", 500): [rec]}, "beta")
+            raw, used = _raw_and_used(m, {("1", 500): [rec]}, "beta")
             self.assertAlmostEqual(raw, 0.6, msg=rec)   # 2*0.3, not hom-ref 2.0
             self.assertEqual(used, 0, msg=rec)
-        # ...while a site the genome has NO record for is still the omitted hom-ref.
-        raw, used, *_ = scoring.score_models(m, {}, "beta")
-        self.assertEqual((raw, used), (2.0, 1))
+        # With no record, keep the assumed dosage outside supported coverage.
+        raw, used = _raw_and_used(m, {}, "beta")
+        self.assertEqual((raw, used), (2.0, 0))
         # PGS000348-like: other == effect == ref A, genome C/C -> 0, not hom-ref 2.
-        raw, used, *_ = scoring.score_models([_model(128485038, "A", "A", "A")],
+        raw, used = _raw_and_used([_model(128485038, "A", "A", "A")],
                                            {("1", 128485038): [_rec("A", "C", "1/1")]},
                                            "beta")
         self.assertEqual((raw, used), (0.0, 1))
         # PGS000164-like: insertion model at a genome SNV call C>G 1/1 -> imputed, not 2.
-        raw, used, *_ = scoring.score_models([_model(236104542, "G", "GC", "C")],
+        raw, used = _raw_and_used([_model(236104542, "G", "GC", "C")],
                                            {("1", 236104542): [_rec("C", "G", "1/1")]},
                                            "beta")
         self.assertAlmostEqual(raw, 0.6); self.assertEqual(used, 0)
 
     def test_panel_vector_path_matches_genome_scalar_path(self):
         """Every panel sample scored by the vectorised builder must get exactly the raw
-        score scoring.score_models gives a genome with that sample's calls — including the
+        score scoring.score_evidence gives a genome with that sample's calls — including the
         multi-allelic / missing other_allele rows and missing genotypes (both sides
         impute). If the genome side asserted hom-ref at a called site, or the panel's
         fast path keyed on a literal {effect, other} pair, these would diverge."""
@@ -918,7 +940,7 @@ class PrsAlleleMatchingTests(unittest.TestCase):
         for i in range(5):
             by_pos = {("1", pos): [_rec(ref, alt, gts[i].replace("|", "/"))]
                       for pos, ref, alt, gts in vcf}
-            self.assertAlmostEqual(raw[i], scoring.score_models(models, by_pos, "beta")[0],
+            self.assertAlmostEqual(raw[i], scoring.score_evidence(models, by_pos, "beta").raw,
                                    places=9, msg=f"sample {i}")
         # Factor V-like site alone: sample 0 is C/C -> 0 copies of T (was imputed 0.6
         # on the panel and hom-ref 2 on the genome before the fix).
@@ -967,7 +989,7 @@ class PrsAlleleMatchingTests(unittest.TestCase):
                                "FROM prs_models WHERE score_id='PGS_E'").fetchall()
             con.close()
             self.assertAlmostEqual(
-                scoring.score_models(rows, {}, "beta", lambda nc, pos: False)[0], 1.0)
+                scoring.score_evidence(rows, {}, "beta", lambda nc, pos: "no_coverage").raw, 1.0)
 
     def test_fill_eaf_rebuild_refreshes_panel_values_only(self):
         """Why panel_eaf is its own column: a later rebuild (new/changed panel) must
@@ -1512,17 +1534,15 @@ time.sleep(60)
 def _emitted_prs_caveats():
     """The caveat tokens `read_scores` can attach to a RiskFactor, read out of the
     SOURCE rather than typed here: every string literal appended to a `caveats` list in
-    that function. Returns (tokens, appends, literal_appends): the two counts let the
+    that module. Returns (tokens, appends, literal_appends): the two counts let the
     caller check the scan actually read every append, so an append of a COMPUTED token
     cannot slip through unseen. No count and no token is written out here — a hand-typed
     list is exactly the thing that goes stale when someone adds a caveat."""
     import ast
     import inspect
 
-    from mcp_server.polygenic_scores import read_scores
-    src = inspect.getsource(read_scores)
-    fn = next(n for n in ast.walk(ast.parse(src))
-              if isinstance(n, ast.FunctionDef) and n.name == read_scores.__name__)
+    from mcp_server import polygenic_scores
+    fn = ast.parse(inspect.getsource(polygenic_scores))
     tokens, appends, literal_appends = set(), 0, 0
     for node in ast.walk(fn):
         if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
@@ -1673,7 +1693,7 @@ class PrsResponseBudgetTests(unittest.TestCase):
 
     @staticmethod
     def _widest_factor(i):
-        from mcp_server.schemas import PrsHeadline, PrsValidation, RiskFactor
+        from mcp_server.schemas import PrsEvidence, PrsHeadline, PrsValidation, RiskFactor
         anc = ["AFR", "AMR", "EAS", "EUR", "SAS", "not reported"]
         return RiskFactor(
             score_id=f"PGS{i:06d}", trait_reported="x" * 200,
@@ -1681,6 +1701,7 @@ class PrsResponseBudgetTests(unittest.TestCase):
             topics=[f"topic {j}" for j in range(12)], weight_type="OR",
             raw_score=-1.234567, variants_used=1234567, variants_mapped=1234567,
             variants_total=1234567, coverage=0.9123, percentile=99.9,
+            evidence=PrsEvidence(**dict.fromkeys(scoring.EvidenceCounts._fields, 1234567)),
             reference_population="EUR", ancestry_flag="reference_population_mismatch",
             # every token the tool can emit, longest first
             caveats=["reference_distribution_outdated", "not_evaluated_in_population",

@@ -13,7 +13,7 @@ GRADE_ORDER = {"A": 0, "B": 1, "C": 2, "D": 3}   # ascending = best first; null 
 # was a registration bug: `_prs_basis` then printed "unrecognised caveat 'x'", which is
 # false about a string this file writes.
 # `tests/test_prs.py::PrsCaveatRegistrationTests` derives the emitted set from the AST of
-# `polygenic_scores.read_scores`, so adding a token without a decision here fails the suite.
+# `polygenic_scores`, so adding a token without a decision here fails the suite.
 PRS_CAVEAT_CAP = {
     # (1) The published EVIDENCE is weak (api-upgrades D4): B additionally requires an
     # evaluation in the person's superpopulation, so the absence of one caps at C.
@@ -29,13 +29,9 @@ PRS_CAVEAT_CAP = {
     # (3) Visible but not a defect: scored on the reported strand and flagged, never
     # silently mis-dosed. Decided B when the grade table was written.
     "palindromic": None,
-    # (4) No percentile at all. The published evidence is unchanged and the inputs are
-    # fine — only a derived output is missing — so "no cap" is the reading that follows
-    # from (1)-(3). It is NOT applied here: the grade is also the collapse key, and at B
-    # these would OUTRANK an interpretable score, which api-upgrades spec 1.1's cross-tool
-    # invariant ("an X member grades D and loses on grade") and
-    # test_api_upgrades.CollapseHelperTests pin against. Registered at today's grade so
-    # the basis string stops lying; the cap itself is an open question for the owner.
+    "unknown_filter": None,  # legacy direct calls without a recorded FILTER
+    # (4) Withheld scores must lose to ranked alternatives for the same trait.
+    "unsupported_rank": "D",
     "no_reference_distribution": "D",
     "reference_distribution_outdated": "D",
 }

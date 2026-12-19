@@ -296,7 +296,7 @@ _PRS_FULL = [
     _spec("PGS030", "Trait Thirty", "EFO_30", 100), _spec("PGS031", "Trait Thirtyone", "EFO_31", 0),
     _spec("PGS032", "Trait Thirtytwo", "EFO_32", 99.9),
     _spec("PGS040", "Trait Forty", "EFO_40", 4, n_models=9, total=10),
-    _spec("PGS050", "Trait Fifty", "EFO_50", 100, kind="homref"),
+    _spec("PGS050", "Trait Fifty", "EFO_50", 100, kind="homref", total=10),
     _spec("PGS060", "Trait Sixty", "EFO_60", 50, kind="nodist"),
     *[_spec(f"PGS07{i}", f"Trait Seventy {i}", f"EFO_7{i}", 50) for i in range(4)],
     _spec("PGS080", "Trait Eighty", "EFO_80", 97, afr=True),
@@ -334,8 +334,11 @@ def _build_prs(path, specs, stamped=True):
             c.execute("INSERT INTO prs_models VALUES (?,?,?,?,?,?,?,?)",
                       (s["id"], "19", 3000, "A", "T", raw / 4, 0.1, None))
         elif s["kind"] == "homref":
-            # uncalled in-panel site, effect == ref -> hom-ref dosage 2; extreme + no
-            # callable track -> homref_sensitive
+            # Nine observed G/G calls carry zero effect A. One residual
+            # assumption drives this extreme at exactly 90% support.
+            c.executemany("INSERT INTO prs_models VALUES (?,?,?,?,?,?,?,?)",
+                          [(s["id"], "19", pos, "A", "G", 1, 0.1, "A")
+                           for pos in range(2001, 2010)])
             c.execute("INSERT INTO prs_models VALUES (?,?,?,?,?,?,?,?)",
                       (s["id"], "19", 4000, "C", "T", raw / 2, 0.1, "C"))
         elif s["n_models"] > 1:

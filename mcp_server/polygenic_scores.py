@@ -9,9 +9,8 @@ from collections.abc import Iterator
 from contextlib import closing
 
 from . import ancestry_inference, availability, config, prs_store, scoring, trait_rules
-from .coverage import coverage_source
 from .errors import GenoscopeError, NotFound
-from .schemas import PrsHeadline, PrsOut, PrsValidation, RiskFactor
+from .schemas import PrsEvidence, PrsHeadline, PrsOut, PrsValidation, RankWithheldReason, RiskFactor
 from .sqlite_checks import has_table
 
 
@@ -26,7 +25,7 @@ _PRS_ORDER = {
 }
 _PRS_LOW_COVERAGE = 0.95  # clears min_coverage but still incomplete -> low_coverage caveat
 # A score whose in-panel sites are >= this fraction effect==ref is reference-allele-
-# dominated, so on a genome WITHOUT a callable-regions track its uncalled sites are
+# dominated, so without supplied callable intervals its uncalled sites can be
 # assumed hom-ref (dosage 2 where effect==ref) and an extreme percentile may be a
 # coverage artifact, not real signal -> "homref_sensitive" caveat. (Empirically extreme
 # scores averaged ~0.33 effect==ref vs ~0.14 mid; see prs-percentile-calibration.)
@@ -158,6 +157,87 @@ def _prs_validation(
         return {}, PERF_UNREADABLE_NOTE   # file present but its values are malformed
 
 
+_Distributions = dict[str, tuple[list[float], int | None]]
+
+
+def _factor(
+    s: sqlite3.Row, score: scoring.GenomeScore, source: str | None, topics: list[str],
+    sd: _Distributions, dists_current: bool, population: str | None, minimum: float,
+) -> RiskFactor | None:
+    total = s["variants_number"]
+    decision = scoring.rank_eligibility(score.counts, score.mapped, total)
+    if not decision.passes_filter(minimum):
+        return None
+    caveats: list[str] = []
+    pct = ref_pop = ancestry_flag = None
+    reason: RankWithheldReason | None = decision.reason
+    if reason:
+        caveats.append("unsupported_rank")
+    if not sd:
+        caveats.append("no_reference_distribution")
+        reason = reason or "no_reference_distribution"
+    elif not dists_current:
+        caveats.append("reference_distribution_outdated")
+        reason = reason or "reference_distribution_outdated"
+    elif not reason:
+        if population and population in sd:
+            ref_pop = population
+        else:
+            ref_pop = max(sd, key=lambda q: sd[q][1] or 0)
+            if population:
+                ancestry_flag = "reference_population_mismatch"
+        pct = decision.percentile(score.raw, sd[ref_pop][0], score.abs_sum)
+
+    coverage = decision.coverage
+    if coverage is None or coverage < _PRS_LOW_COVERAGE:
+        caveats.append("low_coverage")
+    if score.counts.unknown_filter:
+        caveats.append("unknown_filter")
+    if score.palindromic:
+        caveats.append("palindromic")
+    if source == "estimated":
+        caveats.append("estimated_coverage")
+    if pct is not None and (pct >= 99 or pct <= 1):
+        if source != "provided" and score.ref_frac >= _PRS_HOMREF_FRAC:
+            caveats.append("homref_sensitive")
+        if score.ref_frac >= _PRS_PLATFORM_REF_FRAC:
+            caveats.append("platform_sensitive")
+    return RiskFactor(
+        score_id=s["score_id"], trait_reported=s["trait_reported"], trait_efo=s["trait_efo"],
+        topics=sorted(topics), weight_type=s["weight_type"], raw_score=round(score.raw, 6),
+        variants_used=score.counts.used, variants_mapped=score.mapped,
+        variants_total=total if type(total) is int else None,
+        coverage=round(coverage, 4) if coverage is not None else None,
+        evidence=PrsEvidence(**score.counts._asdict()), rank_withheld_reason=reason,
+        percentile=pct, reference_population=ref_pop, ancestry_flag=ancestry_flag, caveats=caveats)
+
+
+def _require_snapshot(sig: str, prs_path: str, catalog_ids: set[str]) -> prs_store.ScoreSnapshot:
+    with closing(config.connect_ro("genome")) as gn:
+        gn.execute("BEGIN")
+        snapshot = prs_store.read_snapshot(gn, sig, catalog_ids)
+    try:
+        same_catalog = sig == prs_store.precompute_sig(prs_path)
+    except OSError:
+        same_catalog = False
+    if not same_catalog:
+        raise GenoscopeError("PRS catalog changed during lookup", entity="prs",
+                             suggestion="retry the query against the new catalog")
+    if snapshot is None:
+        # Only the refresh path needs the POSIX lock. Keep stdio startup portable.
+        from . import prs_refresh
+        running = prs_refresh.refresh_prs_precompute()
+        raise GenoscopeError(
+            "matched PRS scores are not precomputed for the current catalog",
+            entity="prs_precomputed",
+            suggestion=("a background precompute for this genome was started or is already "
+                        "running — retry later" if running else
+                        "no background precompute was started — retry the query and, if the "
+                        "error persists, run build_prs_precomputed.py for this genome "
+                        "against the served prs.db"))
+    return snapshot
+
+
 def read_scores(
     topics: list[str] | None, score_id: str | None, trait: str | None, min_coverage: float,
     population: str | None, order_by: str, limit: int, offset: int, best_per_trait: bool = False,
@@ -192,7 +272,7 @@ def read_scores(
         for r in _by_score(prs, sids, "SELECT score_id,topic FROM prs_score_topics "
                                        "WHERE score_id IN ({ph})"):
             topic_map.setdefault(r["score_id"], []).append(r["topic"])
-        dists: dict[str, dict[str, tuple[list[float], int | None]]] = {}
+        dists: dict[str, _Distributions] = {}
         for r in _by_score(prs, sids,
                            "SELECT score_id,reference_population,stats_json,n "
                            "FROM prs_distributions WHERE score_id IN ({ph})"):
@@ -205,102 +285,16 @@ def read_scores(
             dists.setdefault(r["score_id"], {})[r["reference_population"]] = (lat, r["n"])
         dists_current = prs_store.distributions_current(prs)
 
-    # Raw scores are precomputed per-genome by build_prs_precomputed (stamped with this
-    # catalog's signature), so the query is a keyed lookup — never the multi-million-row
-    # prs_models scan + genome position-join that used to hang. A score with no fresh
-    # precompute is skipped (graceful degradation); but if NONE of the matched scores are
-    # precomputed, the precompute is stale/absent for this catalog — that's an operator
-    # error, not "no matches", so we raise instead of silently returning empty.
-    try:
-        same_catalog = sig == prs_store.precompute_sig(prs_path)
-    except OSError:
-        same_catalog = False
-    if not same_catalog:
-        raise GenoscopeError("PRS catalog changed during lookup", entity="prs",
-                             suggestion="retry the query against the new catalog")
-    pre: dict[str, sqlite3.Row] = {}
-    with closing(config.connect_ro("genome")) as gn:
-        # A concurrent coverage update also invalidates the precompute. Read both
-        # from a single snapshot so new coverage cannot bless stale scores.
-        gn.execute("BEGIN")
-        # A callable-regions track means no-coverage sites were mean-imputed (not assumed
-        # hom-ref) at precompute, so percentiles are calibrated. Without it, reference-
-        # allele-dominated scores (high precomputed ref_frac) can be skewed toward the
-        # extremes by the hom-ref assumption -> flag with a "homref_sensitive" caveat.
-        has_callable = has_table(gn, "callable_regions")
-        estimated = has_callable and coverage_source(gn) == "estimated"
-        try:
-            pre = {r["score_id"]: r for r in gn.execute(prs_store.PRECOMPUTED_SQL, (sig,))}
-        except sqlite3.OperationalError:
-            pass  # missing or incomplete table -> request a fresh precompute below
-    if not any(sid in pre for sid in sids):
-        # A deploy or catalog swap can invalidate scores. Trigger the refresh
-        # without promising a completion time.
-        # Only the refresh path needs the POSIX lock. Keep stdio startup portable.
-        from . import prs_refresh
-        running = prs_refresh.refresh_prs_precompute()
-        raise GenoscopeError(
-            "matched PRS scores are not precomputed for the current catalog",
-            entity="prs_precomputed",
-            suggestion=("a background precompute for this genome was started or is already "
-                        "running — retry later" if running else
-                        "no background precompute was started — retry the query and, if the "
-                        "error persists, run build_prs_precomputed.py for this genome "
-                        "against the served prs.db"))
+        catalog_ids = prs_store.catalog_score_ids(prs)
 
+    snapshot = _require_snapshot(sig, prs_path, catalog_ids)
     factors = []
     for s in scores:
         sid = s["score_id"]
-        p = pre.get(sid)
-        if p is None:
-            continue  # not precomputed for this catalog signature -> skip
-        raw = p["raw_score"]
-        used, mapped = p["variants_used"], p["variants_mapped"]
-        palindromic = bool(p["palindromic"])
-        total = s["variants_number"] or mapped or 1
-        coverage = used / total if total else 0.0
-        if coverage < min_coverage:
-            continue  # too sparse for even an imputed score to be trustworthy
-        pct = ref_pop = ancestry_flag = None
-        caveats: list[str] = []
-        sd = dists.get(sid, {})
-        if sd and not dists_current:
-            # Built by older scoring code (prs_meta): imputes differently from the genome
-            # side, so a percentile would be miscalibrated — withhold it until prs.db is
-            # rebuilt (build_prs_distributions --fill-eaf).
-            caveats.append("reference_distribution_outdated")
-        elif sd:
-            if population and population in sd:
-                ref_pop = population
-            else:
-                ref_pop = max(sd, key=lambda q: sd[q][1] or 0)  # most-populated panel
-                if population:
-                    ancestry_flag = "reference_population_mismatch"
-            pct = scoring.prs_percentile(raw, sd[ref_pop][0], p["abs_sum"])
-        else:
-            caveats.append("no_reference_distribution")
-        if coverage < _PRS_LOW_COVERAGE:
-            caveats.append("low_coverage")
-        if palindromic:
-            caveats.append("palindromic")
-        # Without measured coverage, missing sites scored as reference can
-        # generate a spurious extreme when the reference is the effect allele.
-        if estimated:
-            caveats.append("estimated_coverage")
-        if ((not has_callable or estimated) and pct is not None
-                and (pct >= 99 or pct <= 1) and p["ref_frac"] >= _PRS_HOMREF_FRAC):
-            caveats.append("homref_sensitive")
-        # Reference-allele-dominated + extreme: uncertain regardless of coverage track
-        # (platform vs low-coverage-panel calling differences), see _PRS_PLATFORM_REF_FRAC.
-        if (pct is not None and (pct >= 99 or pct <= 1)
-                and p["ref_frac"] >= _PRS_PLATFORM_REF_FRAC):
-            caveats.append("platform_sensitive")
-        factors.append(RiskFactor(
-            score_id=sid, trait_reported=s["trait_reported"], trait_efo=s["trait_efo"],
-            topics=sorted(topic_map.get(sid, [])), weight_type=s["weight_type"],
-            raw_score=round(raw, 6), variants_used=used, variants_mapped=mapped,
-            variants_total=total, coverage=round(coverage, 4), percentile=pct,
-            reference_population=ref_pop, ancestry_flag=ancestry_flag, caveats=caveats))
+        factor = _factor(s, snapshot.scores[sid], snapshot.source, topic_map.get(sid, []),
+                         dists.get(sid, {}), dists_current, population, min_coverage)
+        if factor is not None:
+            factors.append(factor)
 
     # PGS Catalog evaluations (separate small file; absent -> validation null, grades as
     # before, one note). Looked up for every surviving factor because the new caveats feed
@@ -326,8 +320,16 @@ def read_scores(
                          "highest coverage); call without best_per_trait for every score "
                          "of a trait (see other_scores_for_trait)")
     factors.sort(key=_PRS_ORDER[order_by])
-    return PrsOut(total_matches=len(factors), factors=factors[offset:offset + limit],
-                  notes=notes)
+    out = PrsOut(total_matches=len(factors), factors=factors[offset:offset + limit], notes=notes)
+    out._revision = snapshot.revision
+    if any(f.evidence.assumed or f.evidence.imputed or f.evidence.unusable for f in out.factors):
+        out.notes.append("Raw sums can include assumed references, frequency imputation and "
+                         "zero for unusable terms. Only observed calls and references inferred "
+                         "from supplied callable intervals count toward coverage.")
+    if any(f.evidence.unknown_filter for f in out.factors):
+        out.notes.append("Some explicit genotypes have no recorded FILTER in the genome database. "
+                         "Their filter status could not be verified.")
+    return out
 
 
 async def polygenic_scores(topics: list[str] | str | None = None,
@@ -352,7 +354,7 @@ def _polygenic_scores_hooked(
     population: str | None, order_by: str, limit: int, offset: int, best_per_trait: bool = False,
 ) -> PrsOut:
     out = read_scores(topics, score_id, trait, min_coverage, population,
-                            order_by, limit, offset, best_per_trait)
+                      order_by, limit, offset, best_per_trait)
     if out.factors:
         if not population and availability.has_pop_freq():
             out.next.append("infer_ancestry()")

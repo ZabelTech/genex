@@ -1,5 +1,6 @@
 """Storage contracts shared by the PRS builders and readers."""
 
+import os
 import shutil
 import sqlite3
 import tempfile
@@ -8,7 +9,10 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
+import build_prs_models as catalog
+import build_prs_precomputed as builder
 from mcp_server import config, prs_store, scoring
+from tests.test_prs import _build_genome
 
 
 class PrsCatalogStorageTests(unittest.TestCase):
@@ -41,7 +45,7 @@ class PrsCatalogStorageTests(unittest.TestCase):
             self.assertFalse(prs_store.distributions_current(db))
             db.execute("UPDATE prs_meta SET value='4'")
             self.assertTrue(prs_store.distributions_current(db))
-            with patch.object(prs_store, "COVERAGE_VERSION", 2):
+            with patch.object(prs_store, "COVERAGE_VERSION", 1):
                 self.assertTrue(prs_store.distributions_current(db))
             with patch.object(scoring, "SCORING_VERSION", 3):
                 self.assertFalse(prs_store.distributions_current(db))
@@ -53,45 +57,95 @@ class PrsPrecomputeFreshnessTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.genome = str(Path(directory.name) / "genome #?%.db")
         self.catalog = str(Path(directory.name) / "catalog #?%.db")
+        self.enterContext(patch.dict(os.environ, GENOME_DB=self.genome, PRS_DB=self.catalog))
         with closing(sqlite3.connect(self.catalog)) as db, db:
-            db.execute("CREATE TABLE prs_scores (score_id TEXT)")
-            db.execute("INSERT INTO prs_scores VALUES ('one'), ('two')")
+            catalog.create_schema(db)
+            db.executemany("INSERT INTO prs_scores VALUES (?, ?, NULL, 'beta', 1, 'GRCh37', NULL)",
+                           [("one", "First"), ("two", "Second")])
+            db.executemany("INSERT INTO prs_models VALUES (?, '1', 100, 'G','A',1,0.2,'A')",
+                           [("one",), ("two",)])
 
-    def _create_precomputed(self, *scores):
-        with closing(sqlite3.connect(self.genome)) as db, db:
-            db.execute("CREATE TABLE prs_precomputed (score_id TEXT, raw_score REAL, "
-                       "variants_used INT, variants_mapped INT, palindromic INT, "
-                       "ref_frac REAL, abs_sum REAL, catalog_sig TEXT)")
-            sig = prs_store.precompute_sig(self.catalog)
-            db.executemany("INSERT INTO prs_precomputed VALUES (?, 0.25, 1, 1, 0, 0, 0.25, ?)",
-                           [(score, sig) for score in scores])
+    def refresh(self):
+        self.assertEqual(builder.main(["--genome", self.genome, "--prs", self.catalog]), 0)
 
     def test_freshness_requires_a_complete_projection_and_all_catalog_scores(self):
         self.assertFalse(prs_store.precompute_fresh(self.genome, self.catalog))
         self.assertFalse(Path(self.genome).exists())
-        self._create_precomputed("one")
-        self.assertFalse(prs_store.precompute_fresh(self.genome, self.catalog))
-        with closing(sqlite3.connect(self.genome)) as db, db:
-            db.execute("INSERT INTO prs_precomputed SELECT 'two', raw_score, variants_used, "
-                       "variants_mapped, palindromic, ref_frac, abs_sum, catalog_sig "
-                       "FROM prs_precomputed WHERE score_id='one'")
+        _build_genome(self.genome)
+        self.refresh()
         self.assertTrue(prs_store.precompute_fresh(self.genome, self.catalog))
+        with closing(sqlite3.connect(self.genome)) as db, db:
+            db.execute("DELETE FROM prs_precomputed WHERE score_id='two'")
+        self.assertFalse(prs_store.precompute_fresh(self.genome, self.catalog))
+        self.refresh()
         with closing(sqlite3.connect(self.genome)) as db, db:
             db.execute("ALTER TABLE prs_precomputed DROP COLUMN abs_sum")
         self.assertFalse(prs_store.precompute_fresh(self.genome, self.catalog))
 
-    def test_scoring_and_coverage_versions_invalidate_precompute(self):
-        self._create_precomputed("one", "two")
-        self.assertEqual(prs_store.precompute_sig(self.catalog),
-                         f"{config.catalog_sig(self.catalog)}:v4:coverage1")
+    def test_completion_and_every_row_are_validated_even_for_a_single_score_query(self):
+        from mcp_server import polygenic_scores
+        from mcp_server.errors import GenoscopeError
+
+        _build_genome(self.genome)
+        self.refresh()
+        revision = prs_store.current_revision()
+        self.assertTrue(revision)
+        row_faults = ("refresh_revision='different'", "catalog_sig='old'", "variants_used=0",
+                      "variants_mapped=2", "observed=-1", "unknown_filter=2",
+                      "observed=0,supplied_reference=1", "variants_used=0,observed=0,"
+                      "estimated=1,assumed=1", "variants_used=0,observed=0,imputed=1,no_coverage=1",
+                      "abs_sum=1", "ref_frac=2", "palindromic=2", "raw_score=1e999")
+        mutations = ["UPDATE prs_precomputed SET " + fault + " WHERE score_id='two'"
+                     for fault in row_faults]
+        mutations += ["UPDATE prs_precompute_meta SET score_count=1",
+                      "UPDATE prs_precompute_meta SET coverage_revision='unexpected'",
+                      "INSERT INTO prs_precompute_meta SELECT 'also', catalog_sig, NULL, NULL, 2 "
+                      "FROM prs_precompute_meta",
+                      "DELETE FROM prs_precomputed WHERE score_id='two'",
+                      "DROP TABLE prs_precompute_meta"]
+        for sql in mutations:
+            with self.subTest(sql=sql):
+                with closing(sqlite3.connect(self.genome)) as db, db:
+                    db.execute(sql)
+                self.assertFalse(prs_store.precompute_fresh(self.genome, self.catalog))
+                self.assertIsNone(prs_store.current_revision())
+                with patch("mcp_server.prs_refresh.refresh_prs_precompute", return_value=True), \
+                        self.assertRaisesRegex(GenoscopeError, "not precomputed"):
+                    polygenic_scores.read_scores(None, "one", None, 0, "EUR", "coverage_desc", 1, 0)
+                self.refresh()
+                current = prs_store.current_revision()
+                self.assertTrue(current)
+                self.assertNotEqual(current, revision)
+                revision = current
+
+    def test_interrupted_reads_are_not_treated_as_missing_tables(self):
+        _build_genome(self.genome)
+        self.refresh()
+        sig = prs_store.precompute_sig(self.catalog)
+        with closing(sqlite3.connect(self.genome)) as db:
+            db.execute("BEGIN")
+            # Abort SQLite after the coverage lookup. Busy or interrupted reads
+            # must propagate instead of prompting needless cache replacement.
+            with patch.object(prs_store, "coverage_stamp", return_value=(None, None)):
+                db.set_progress_handler(lambda: 1, 1)
+                with self.assertRaisesRegex(sqlite3.OperationalError, "interrupted"):
+                    prs_store.read_snapshot(db, sig, {"one", "two"})
         self.assertTrue(prs_store.precompute_fresh(self.genome, self.catalog))
-        with patch.object(prs_store, "COVERAGE_VERSION", 2):
+
+    def test_scoring_and_coverage_versions_invalidate_precompute(self):
+        _build_genome(self.genome)
+        self.refresh()
+        self.assertEqual(prs_store.precompute_sig(self.catalog),
+                         f"{config.catalog_sig(self.catalog)}:v4:coverage2")
+        self.assertTrue(prs_store.precompute_fresh(self.genome, self.catalog))
+        with patch.object(prs_store, "COVERAGE_VERSION", 1):
             self.assertFalse(prs_store.precompute_fresh(self.genome, self.catalog))
         with patch.object(scoring, "SCORING_VERSION", 3):
             self.assertFalse(prs_store.precompute_fresh(self.genome, self.catalog))
 
     def test_freshness_rejects_catalog_replaced_after_initial_signature(self):
-        self._create_precomputed("one", "two")
+        _build_genome(self.genome)
+        self.refresh()
         catalog = Path(self.catalog)
         replacement = catalog.with_name("replacement.db")
         shutil.copy2(catalog, replacement)

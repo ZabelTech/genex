@@ -412,6 +412,19 @@ Implementation notes:
   non-default) and, for `prs_topics`, `polygenic_scores(topics=['<first topic>'])`. A
   missing database file is the usual `not_found` error; a missing table is an empty
   result with the resources' note.
+- **Polygenic coverage and ranks** ([[prs-scoring]]) — Each `RiskFactor.evidence`
+  partitions mapped sites into `observed`, `supplied_reference`, `assumed`,
+  `imputed` and `unusable`. Detail counts identify estimated depth, filtered
+  calls, gaps, unresolved split records and observed calls with unknown
+  filter metadata. `variants_used` counts only observations and references
+  inferred from supplied callable intervals. Divide by the published count
+  before rounding. A percentile requires at least 90% support and a current
+  reference panel. An invalid denominator or inconsistent catalog count
+  gives null coverage. The default `min_coverage=0` allows raw results,
+  counts and `rank_withheld_reason` to remain visible. A caller filter can
+  never enable a rank. `unsupported_rank` caps the grade at D. Discovery
+  excludes withheld ranks and distinguishes unavailable comparisons from
+  measured results with no extremes.
 - **polygenic_scores additions** ([[api-upgrades]]) — `best_per_trait` (default false)
   keeps one score per trait key (the key and tie-break `discover`'s `polygenic_extremes`
   lens uses, one shared helper): the best grade, then highest coverage, then lowest
@@ -627,7 +640,11 @@ Implementation notes:
   ([[claim-evidence]] D10: the default lens is a blend, so gating it on SNPedia alone
   would hide a working deck), `discover(lens='fun')` when the traits panel
   loads, `discover(lens='good_news')` with SNPedia data, then
-  `discover(lens='polygenic_extremes')` when scores were evaluated). The variant
+  `discover(lens='polygenic_extremes')` when scores were evaluated).
+  `annotation.polygenic_scores_evaluated` counts scores with a percentile.
+  `annotation.polygenic_scores_withheld` counts raw results with no percentile.
+  Both are null when the catalog or a complete current cache is unavailable.
+  The variant
   statistics are precomputed per genome by `build_genome_summary.py` (run by `webapp.py`
   after the PRS precompute; stored as `meta.genome_summary_stats`, stamped with
   `STATS_VERSION` and the row count) and fall back to the same live scan with a note;
@@ -832,7 +849,10 @@ deterministic post-check in the consuming app, outside this server.
 
 The upload worker's NCBI rate limits apply to permitted literature requests.
 Genome summary statistics and precomputed PRS results are stored locally
-and checked for compatibility before use. The operator guide describes
+and checked for compatibility before use. PRS coverage version 2 requires
+an atomic completion record and evidence counts for every catalog score.
+Old or partial caches withhold ranks until a successful rebuild. Shared
+panel scoring remains at version 4. The operator guide describes
 [PRS refresh and distribution versions](../DEPLOY.md#prs-catalog-rollout-prs-scoring-spec).
 
 ## 12. Concurrency & event-loop discipline

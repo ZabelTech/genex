@@ -9,6 +9,8 @@ from typing import ClassVar, Literal
 
 from pydantic import BaseModel, Field, PrivateAttr
 
+from .scoring import RankBlock
+
 
 class ErrorOut(BaseModel):
     error: bool = True
@@ -329,26 +331,47 @@ class PrsValidation(BaseModel):
     note: str
 
 
+class PrsEvidence(BaseModel):
+    """The first five counts partition mapped sites. Only observed calls and
+    references inferred from supplied callable intervals support a rank.
+    Estimated depth marks a subset of unsupported sites. Filtered, uncovered
+    and unresolved split sites are subsets of the imputed or unusable terms.
+    Unknown filter status marks observed sites where the direct database
+    lacks FILTER metadata.
+    """
+    observed: int
+    supplied_reference: int
+    assumed: int
+    imputed: int
+    unusable: int
+    estimated: int
+    filtered: int
+    no_coverage: int
+    unresolved_split: int
+    unknown_filter: int  # observed sites missing FILTER metadata in a direct database
+
+
+RankWithheldReason = RankBlock | Literal["no_reference_distribution", "reference_distribution_outdated"]
+
+
 class RiskFactor(BaseModel):
-    """One published PGS Catalog score evaluated against this genome. `raw_score` is
-    `Σ wᵢ·dosageᵢ` over the model's variants (OR/HR weights summed in log space). The
-    genome is variant-only, so an uncalled site is scored as homozygous-reference when the
-    1000G panel knows the site (counted in variants_used, same observation model as the
-    panel) and mean-imputed at `2·effect_allele_freq` otherwise — never dropped, so the
-    score spans the full mapped variant set and is comparable to the panel distribution.
-    `coverage` = variants_used / variants_total (the published variants_number) — the
-    honest reliability signal. `percentile` is the standing within `reference_population`'s 1000G
-    distribution, or null when no distribution is present (`no_reference_distribution`)."""
+    """One published score. The raw sum includes assumed and imputed terms.
+    Coverage divides observed plus supplied-reference sites by the published
+    count, before rounding. A percentile needs 90% support and a current panel.
+    A withheld rank is explained even when a caller requests all raw scores.
+    """
     score_id: str
     trait_reported: str | None = None
     trait_efo: str | None = None
     topics: list[str] = []
     weight_type: str | None = None
     raw_score: float
-    variants_used: int          # observed (genuinely called), not imputed
-    variants_mapped: int        # rows ingested into prs_models for this score
-    variants_total: int         # the published variants_number (coverage denominator)
-    coverage: float
+    variants_used: int
+    variants_mapped: int
+    variants_total: int | None
+    coverage: float | None
+    evidence: PrsEvidence
+    rank_withheld_reason: RankWithheldReason | None = None
     percentile: float | None = None
     reference_population: str | None = None
     ancestry_flag: str | None = None   # "reference_population_mismatch" when applicable
@@ -366,7 +389,7 @@ class RiskFactor(BaseModel):
     # "not_evaluated_in_population" (the person's superpopulation was never evaluated).
     # Every token here is registered in trait_rules.PRS_CAVEAT_CAP with the grade cap its
     # meaning justifies: at most C where the published evidence is weak or this genome's
-    # reading of the score is unreliable, no cap for "palindromic", and D for the two that
+    # reading of the score is unreliable, no cap for "palindromic", and D for those that
     # leave no percentile at all. A token NOT in that table is graded D, fail closed —
     # that net is for a caveat from data or from unclassified code, never for one this
     # server writes.
@@ -376,6 +399,7 @@ class RiskFactor(BaseModel):
 
 
 class PrsOut(Capped):
+    _revision: str | None = PrivateAttr(default=None)
     LIST_FIELD: ClassVar[str | None] = "factors"  # response-size-limit spec
     total_matches: int
     factors: list[RiskFactor]
@@ -455,6 +479,7 @@ class AncestrySummary(BaseModel):
 class AnnotationSummary(BaseModel):
     snpedia: SnpediaCounts | None
     polygenic_scores_evaluated: int | None
+    polygenic_scores_withheld: int | None
     literature_articles: int | None
     ancestry: AncestrySummary | None
 
