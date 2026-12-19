@@ -37,8 +37,10 @@ import math
 import os
 import sqlite3
 import sys
+from collections.abc import Iterator
 from contextlib import closing
 from pathlib import Path
+from typing import IO
 
 from mcp_server.coverage import chrom_aliases, chrom_key, coverage_metadata
 
@@ -57,7 +59,10 @@ def classify(mean_dp: float, callable_min: float, low_min: float) -> str:
 _STATUSES = {"callable", "low_coverage", "no_coverage"}
 
 
-def parse_line(line: str, callable_min: float, low_min: float):
+Region = tuple[str, int, int, str, float | None]
+
+
+def parse_line(line: str, callable_min: float, low_min: float) -> Region | None:
     """One BED-like line -> (chrom, start_1based, end, status, mean_dp), or None for
     blank/comment lines. Raises ValueError on a malformed row (fail loud)."""
     line = line.rstrip("\n")
@@ -87,13 +92,13 @@ def parse_line(line: str, callable_min: float, low_min: float):
     return (chrom, int(start) + 1, int(end), status, mean_dp)  # BED -> 1-based inclusive
 
 
-def _open(path):
+def _open(path: str) -> IO[str]:
     with open(path, "rb") as probe:
         is_gz = probe.read(2) == b"\x1f\x8b"
     return gzip.open(path, "rt") if is_gz else open(path)
 
 
-def _filtered_sites(vcf_path):
+def _filtered_sites(vcf_path: str) -> Iterator[tuple[str, int]]:
     """The PASS-only variant store drops failed calls. Depth cannot rescue them.
 
     DeepVariant RefCall 0/0 records are ordinary reference candidates. All other
@@ -130,7 +135,7 @@ def _filtered_sites(vcf_path):
         raise ValueError("raw VCF has no records for coverage verification")
 
 
-def _regions(conn):
+def _regions(conn: sqlite3.Connection) -> Iterator[Region]:
     """Merge a sorted BED and point exclusions in bounded memory, including gaps."""
     excluded = iter(conn.execute("SELECT k,pos FROM excluded ORDER BY k,pos"))
     site = next(excluded, None)
@@ -158,7 +163,7 @@ def _regions(conn):
 
 
 def build(bed_path: str, db_path: str, callable_min: float = 10.0,
-          low_min: float = 1.0, *, vcf_path=None, estimated=False,
+          low_min: float = 1.0, *, vcf_path: str | None = None, estimated: bool = False,
           expected_genome: os.stat_result | None = None) -> int:
     """Validate before replacing coverage. A failed import keeps the old scoring inputs."""
     estimated_header = False
@@ -172,7 +177,7 @@ def build(bed_path: str, db_path: str, callable_min: float = 10.0,
         conn.execute("CREATE TEMP TABLE incoming(k,chrom,start INTEGER,end INTEGER,status,dp)")
         conn.execute("CREATE TEMP TABLE excluded(k,pos INTEGER,PRIMARY KEY(k,pos)) WITHOUT ROWID")
         with _open(bed_path) as fh:
-            def rows():
+            def rows() -> Iterator[tuple[str, *Region]]:
                 nonlocal estimated_header
                 for line in fh:
                     if line.rstrip() == ESTIMATED_HEADER:

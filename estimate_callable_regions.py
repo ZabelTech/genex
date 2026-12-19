@@ -36,11 +36,26 @@ import argparse
 import os
 import sys
 import tempfile
+from collections.abc import Iterator
+from dataclasses import dataclass
 
 import build_callable_regions as bcr
 
 
-def _sites(vcf_path: str):
+_Site = tuple[str, int, int]
+_Estimate = tuple[str, int, int, str, float]
+
+
+@dataclass(slots=True)
+class _Run:
+    chrom: str
+    start: int
+    end: int
+    status: str
+    depth_sum: float
+
+
+def _sites(vcf_path: str) -> Iterator[_Site]:
     """Yield (chrom, pos, dp) for every record with a numeric FORMAT/DP (first
     sample), in file order. A VCF without FORMAT/DP yields no intervals."""
     has_dp = False
@@ -65,7 +80,7 @@ def _sites(vcf_path: str):
             yield parts[0], int(parts[1]), int(vals[i])
 
 
-def _distinct_sites(vcf_path):
+def _distinct_sites(vcf_path: str) -> Iterator[_Site]:
     """Collapse all records at a position before grading either adjacent span."""
     pending = None
     for chrom, pos, dp in _sites(vcf_path):
@@ -80,16 +95,17 @@ def _distinct_sites(vcf_path):
 
 
 def estimate(vcf_path: str, max_gap: int = 20000, callable_min: float = 10.0,
-             low_min: float = 1.0):
+             low_min: float = 1.0) -> Iterator[_Estimate]:
     """Yield merged BED rows (chrom, start0, end, status, mean_dp). Each segment
     between consecutive sites a, b (<= max_gap apart) covers 1-based a..b-1, i.e.
     BED [a-1, b-1); a run is closed through its last site. Adjacent segments of the
     same status merge; mean_dp is the length-weighted mean of endpoint depths."""
-    run = None  # [chrom, start0, end, status, dp_len_sum]
+    run: _Run | None = None
 
-    def flush():
-        if run is not None and run[2] > run[1]:
-            yield (run[0], run[1], run[2], run[3], round(run[4] / (run[2] - run[1]), 1))
+    def flush() -> Iterator[_Estimate]:
+        if run is not None and run.end > run.start:
+            mean = round(run.depth_sum / (run.end - run.start), 1)
+            yield run.chrom, run.start, run.end, run.status, mean
 
     prev = None
     for chrom, pos, dp in _distinct_sites(vcf_path):
@@ -97,23 +113,23 @@ def estimate(vcf_path: str, max_gap: int = 20000, callable_min: float = 10.0,
             st = bcr.classify(min(dp, prev[2]), callable_min, low_min)
             seg_len = pos - prev[1]
             seg_dp = (dp + prev[2]) / 2 * seg_len
-            if run is not None and run[0] == chrom and run[3] == st and run[2] == prev[1] - 1:
-                run[2] = pos - 1
-                run[4] += seg_dp
+            if run is not None and run.chrom == chrom and run.status == st and run.end == prev[1] - 1:
+                run.end = pos - 1
+                run.depth_sum += seg_dp
             else:
                 yield from flush()
-                run = [chrom, prev[1] - 1, pos - 1, st, seg_dp]
+                run = _Run(chrom, prev[1] - 1, pos - 1, st, seg_dp)
         else:
             # Gap too wide (or new chromosome): close the open run through its last site.
-            if run is not None and prev is not None and run[2] == prev[1] - 1:
-                run[2] += 1
-                run[4] += prev[2]
+            if run is not None and prev is not None and run.end == prev[1] - 1:
+                run.end += 1
+                run.depth_sum += prev[2]
             yield from flush()
             run = None
         prev = (chrom, pos, dp)
-    if run is not None and prev is not None and run[2] == prev[1] - 1:
-        run[2] += 1
-        run[4] += prev[2]
+    if run is not None and prev is not None and run.end == prev[1] - 1:
+        run.end += 1
+        run.depth_sum += prev[2]
     yield from flush()
 
 
