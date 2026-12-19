@@ -2717,6 +2717,14 @@ class StudyTests(unittest.TestCase):
         out = self.rule([(self.post(FIN=FA.GROUP_THRESHOLD), 0.0, "FIN")])
         self.assertEqual(out["per_group"]["FIN"]["n_placed"], 1)
 
+    def test_tied_group_posteriors_use_the_runtime_group_id_tiebreak(self):
+        posts = {"IBS+TSI": 0.5, "FIN": 0.5}
+        for post in (posts, dict(reversed(list(posts.items())))):
+            out = self.rule([(post, 0.0, "FIN"), (post, 0.0, "IBS+TSI")], 0.5)
+            self.assertEqual(out["per_group"]["FIN"]["n_correct_placed"], 1)
+            self.assertEqual(out["per_group"]["IBS+TSI"]["n_correct_placed"], 0)
+            self.assertEqual(out["overall"]["n_placed"], 2)
+
     def test_the_americas_exception_is_counted_as_answered(self):
         out = self.rule([(self.post(**{FA.AMERICAS_GROUP: 0.9}), 0.5, FA.AMERICAS_GROUP)])
         row = out["per_group"][FA.AMERICAS_GROUP]
@@ -3455,6 +3463,8 @@ class BuilderCliTests(_TmpBase):
             self.assertNotIn(key, results, key)
         self.assertEqual(results["ship_partition"], "refined13")
         self.assertEqual(results["meta"]["main_n"], 150)
+        self.assertEqual(results["meta"]["n_samples"], len(world.samples))
+        self.assertEqual(results["meta"]["fold_sizes"], [52, 26, 26, 26, 26])
         self.assertIn("peak_rss_mb", results["meta"])
         self.assertIn("stage_seconds", results["meta"])
         backcross = [c for k, c in results["admix_sim"].items()
@@ -3471,6 +3481,10 @@ class BuilderCliTests(_TmpBase):
         # cell agrees here), so which rule produced the field is asserted on the source
         # instead: StudyTests.test_the_shipped_flag_rate_is_the_top_six_search.
         sr = results["shipped_rule"]["overall"]
+        self.assertEqual(sr["n"], len(world.samples))
+        grouped = results["shipped_rule"]["per_group"]
+        self.assertEqual({group: row["n"] for group, row in grouped.items()},
+                         {group: 6 * len(group.split("+")) for group in FA.GROUP_LABELS})
         self.assertEqual(sr["n_placed"] + sr["n_flagged"] + sr["n_not_placed"], sr["n"])
         self.assertEqual(len(results["clustered_dropout"]["schemes"]), 3)
         self.assertEqual(rc, 0, "write refused; see the log above")
