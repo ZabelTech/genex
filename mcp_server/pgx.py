@@ -20,9 +20,9 @@ from collections.abc import Collection, Iterable, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any, ClassVar, NamedTuple, TypedDict
+from typing import Any, ClassVar, Literal, NamedTuple, TypedDict
 
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 
 from . import config
 from .app import mcp
@@ -35,7 +35,8 @@ from .genotypes import gt_alleles
 from .pgx_bundle import (
     SCHEMA_VERSION as SCHEMA_VERSION, SINGLE_VARIANT_GENES as SINGLE_VARIANT_GENES,
     SUPPORTED_DIPLOTYPE_GENES as SUPPORTED_DIPLOTYPE_GENES, SUPPORTED_GENES,
-    Bundle, GeneData, Site, PgxBundleUnavailable, _natural_key, _read_bundle, _unavailable,
+    Bundle, Drug, DrugText, GeneData, Site, PgxBundleUnavailable, PopulationText,
+    _natural_key, _read_bundle, _unavailable,
     canonical_score, expand_wildcard as expand_wildcard, function_key, is_numeric, trim_min,
 )
 from .schemas import Capped, ErrorOut
@@ -493,7 +494,7 @@ class PgxOut(Capped):
     notes: list[str] = []
     next: list[str] = []
 
-    def cap(self, budget: int, offset: int = 0):
+    def cap(self, budget: int, offset: int = 0) -> PgxGene | None:
         """Shed trailing genes like the base class, but name the omitted genes and the
         calls that fetch them (this tool has no offset). The replacement note can be
         longer than the base note, so re-measure and shed more while over budget."""
@@ -519,15 +520,24 @@ class PgxOut(Capped):
 
 
 # ─── wording helpers ─────────────────────────────────────────────────────────
+# Some optional JSON fields are only checked on use. A malformed unused value
+# must not make an otherwise readable gene disappear from the panel.
+_OPTIONAL_TEXT: TypeAdapter[str | None] = TypeAdapter(str | None)
+
+
+def _phenotype(gd: GeneData, key: str) -> str | None:
+    return _OPTIONAL_TEXT.validate_python(gd.phenotypes.get(key))
+
+
 def _site_label(site: Site) -> str:
-    return site.get("rsid") or f"{site['chrom']}:{site['pos37']}"
+    return str(site.get("rsid") or f"{site['chrom']}:{site['pos37']}")
 
 
-def _gt_str(gt) -> str | None:
+def _gt_str(gt: tuple[str, str] | None) -> str | None:
     return "/".join(gt) if gt else None
 
 
-def _undetermined_phrase(calls) -> str | None:
+def _undetermined_phrase(calls: Sequence[SiteCall]) -> str | None:
     """One naming rule for caveats, DPYD labels, drugs_note and next: identifiers for
     undetermined sites other than plain not_covered (at most 10, then "and N more"),
     plain not_covered sites only as a count."""
@@ -551,7 +561,7 @@ def _pct(v: float) -> str:
     return f"{pct:.1f}" if pct >= 0.1 else f"{pct:.2g}"
 
 
-def _group_names(names, limit=3) -> str:
+def _group_names(names: Sequence[str], limit: int = 3) -> str:
     """"A, B and C samples", naming at most `limit` of CPIC's population groups."""
     names = list(names)
     shown = names[:limit]
@@ -590,12 +600,12 @@ def frequency_note(gd: GeneData, a: str, b: str) -> str:
     return f"{n}: " + ", ".join(parts) + " (CPIC)"
 
 
-def _join_or(items) -> str:
+def _join_or(items: Sequence[str]) -> str:
     items = list(items)
     return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " or " + items[-1]
 
 
-def phenotype_range(phenotypes) -> str | None:
+def phenotype_range(phenotypes: Iterable[str | None]) -> str | None:
     ph = sorted({p for p in phenotypes if p and p != "Indeterminate"},
                 key=lambda p: ((0, PHENOTYPE_ORDER.index(p), "") if p in PHENOTYPE_ORDER
                                else (1, 0, p)))
@@ -608,7 +618,7 @@ def phenotype_range(phenotypes) -> str | None:
     return _join_or(ph)
 
 
-def _collapse(per_pop):
+def _collapse(per_pop: PopulationText) -> PopulationText:
     """Classification for one key: one string when every population agrees, else the
     per-population map."""
     if isinstance(per_pop, dict):
@@ -617,7 +627,7 @@ def _collapse(per_pop):
     return per_pop
 
 
-def relevant(pair: dict, key: str | None):
+def relevant(pair: Drug, key: str | None) -> tuple[bool, PopulationText | None]:
     """Drug relevance predicate (spec): -> (relevant, classification for key or None)."""
     cl = pair.get("classification")
     if not cl:
@@ -631,19 +641,24 @@ def relevant(pair: dict, key: str | None):
     return True, _collapse(v)
 
 
-def _text_for(pair: dict, field: str, key: str):
+def _text_for(pair: Drug, field: Literal["recommendation", "implication"],
+              key: str | None) -> PopulationText | None:
     """CPIC's `recommendation` or `implication` text for one phenotype key, or None."""
+    if key is None:
+        return None
     v = (pair.get(field) or {}).get(key)
     return _collapse(v) if v else None
 
 
-def _drug_entry(pair: dict, classification=None, **extra) -> PgxDrug:
-    return PgxDrug(drug=pair["drug"], level=pair["level"],
-                   guideline_url=pair.get("guideline_url"), classification=classification,
-                   other_genes=list(pair.get("other_genes") or []), **extra)
+def _drug_entry(pair: Drug, classification: PopulationText | DrugText | None = None,
+                **extra: object) -> PgxDrug:
+    return PgxDrug.model_validate(dict(drug=pair["drug"], level=pair["level"],
+                                      guideline_url=pair.get("guideline_url"),
+                                      classification=classification,
+                                      other_genes=list(pair.get("other_genes") or []), **extra))
 
 
-def drugs_for_keys(gd: GeneData, keys: list[str], by: str):
+def drugs_for_keys(gd: GeneData, keys: Sequence[str | None], by: str) -> list[PgxDrug]:
     """Pairs relevant to at least one key. One key: classification for it. Several:
     `applies_to_<by>` and classification per key. -> list[PgxDrug]."""
     out = []
@@ -656,9 +671,10 @@ def drugs_for_keys(gd: GeneData, keys: list[str], by: str):
                                    recommendation=_text_for(pair, "recommendation", keys[0]),
                                    implication=_text_for(pair, "implication", keys[0])))
             continue
-        cls = {k: c for k, c in hits if c is not None} or None
-        extra = {f"applies_to_{by}": [k for k, _ in hits]} if pair.get("classification") \
-            else {}
+        cls = {k: c for k, c in hits if k is not None and c is not None} or None
+        extra: dict[str, object] = {}
+        if pair.get("classification"):
+            extra[f"applies_to_{by}"] = [k for k, _ in hits]
         for field in ("recommendation", "implication"):
             texts = {k: t for k, _ in hits for t in [_text_for(pair, field, k)] if t}
             if texts:
@@ -667,7 +683,7 @@ def drugs_for_keys(gd: GeneData, keys: list[str], by: str):
     return out
 
 
-def _other_gene_caveats(drugs) -> list[str]:
+def _other_gene_caveats(drugs: Sequence[PgxDrug]) -> list[str]:
     out = []
     for genes in sorted({tuple(d.other_genes) for d in drugs if d.other_genes}):
         called = [g for g in genes if g in SUPPORTED_GENES]
@@ -686,7 +702,8 @@ def _other_gene_caveats(drugs) -> list[str]:
 def _site_out(gd: GeneData, i: int, c: SiteCall) -> PgxSite:
     s = c.site
     d = gd.defines[i]
-    return PgxSite(rsid=s.get("rsid"), chrom=s["chrom"], pos37=s["pos37"], ref37=s["ref37"],
+    rsid = _OPTIONAL_TEXT.validate_python(s.get("rsid"))
+    return PgxSite(rsid=rsid, chrom=s["chrom"], pos37=s["pos37"], ref37=s["ref37"],
                    alts37=list(s["alts37"]), genotype=_gt_str(c.genotype), call=c.call,
                    quality=c.quality, inverted=bool(s.get("inverted")),
                    defines=d[:MAX_DEFINES], defines_more=max(0, len(d) - MAX_DEFINES))
@@ -699,7 +716,7 @@ def _listed(c: SiteCall, full: bool) -> bool:
         or bool(c.site.get("inverted"))
 
 
-def _common(gd: GeneData, calls, full: bool) -> PgxGene:
+def _common(gd: GeneData, calls: Sequence[SiteCall], full: bool) -> PgxGene:
     out = PgxGene(gene=gd.name, kind=gd.kind, reference_allele=gd.ref_allele)
     out.sites = [_site_out(gd, i, c) for i, c in enumerate(calls) if _listed(c, full)]
     out.sites_total = len(calls)
@@ -710,7 +727,7 @@ def _common(gd: GeneData, calls, full: bool) -> PgxGene:
     return out
 
 
-def _standard_caveats(gd: GeneData, calls, bundle: Bundle) -> list[str]:
+def _standard_caveats(gd: GeneData, calls: Sequence[SiteCall], bundle: Bundle) -> list[str]:
     cav = []
     n_ass = sum(1 for c in calls if c.call == "assumed_reference")
     if n_ass:
@@ -771,8 +788,8 @@ def _standard_caveats(gd: GeneData, calls, bundle: Bundle) -> list[str]:
     return cav
 
 
-def _site_next(calls) -> list[str]:
-    out = []
+def _site_next(calls: Sequence[SiteCall]) -> list[str]:
+    out: list[str] = []
     for c in calls:
         if len(out) >= MAX_SITE_NEXT:
             break
@@ -783,23 +800,23 @@ def _site_next(calls) -> list[str]:
     return out
 
 
-def _normal_phenotype(gd: GeneData):
+def _normal_phenotype(gd: GeneData) -> str | None:
     ref = gd.ref_allele
     if gd.lookup == "activity_score":
         a = gd.activity.get(ref)
         if not is_numeric(a):
             return None
-        return gd.phenotypes.get(canonical_score(Decimal(str(a)) * 2))
+        return _phenotype(gd, canonical_score(Decimal(str(a)) * 2))
     f = gd.function.get(ref)
-    return gd.phenotypes.get(function_key(f, f)) if f else None
+    return _phenotype(gd, function_key(f, f)) if f else None
 
 
-def _phenotype_of(gd: GeneData, a: str, b: str):
+def _phenotype_of(gd: GeneData, a: str, b: str) -> tuple[str, str | None, str | None, str | None]:
     """-> (function_pair display, score key, phenotype, gap reason)."""
     fa, fb = gd.function[a], gd.function[b]
     fp = f"{fa or 'no CPIC function'} / {fb or 'no CPIC function'}"
-    nofunc = [n for n in (a, b) if gd.function[n] is None]
-    if nofunc:
+    if fa is None or fb is None:
+        nofunc = [n for n in (a, b) if gd.function[n] is None]
         return fp, None, None, (f"CPIC has not assigned a function to {' or '.join(sorted(set(nofunc), key=_natural_key))}")
     if gd.lookup == "activity_score":
         va, vb = gd.activity[a], gd.activity[b]
@@ -809,7 +826,7 @@ def _phenotype_of(gd: GeneData, a: str, b: str):
         key = function_key(fa, fb)
     if key not in gd.phenotypes:
         return fp, key, None, f"no CPIC phenotype is published for {key}"
-    p = gd.phenotypes[key]
+    p = _phenotype(gd, key)
     if p is None:
         return fp, key, None, (f"no CPIC phenotype is published for {key}"
                                + (f" ({gd.gaps[key]})" if gd.gaps.get(key) else ""))
@@ -839,7 +856,8 @@ def _cell_score(gd: GeneData, i: int, name: str, base: str) -> int:
     return 0 if (len(cell) > 1 and base == gd.ref38[i]) else 1
 
 
-def diplotype_score(gd: GeneData, a: str, b: str, det) -> int:
+def diplotype_score(gd: GeneData, a: str, b: str,
+                    det: Sequence[tuple[int, tuple[str, str]]]) -> int:
     """PharmCAT's diplotype score: the two alleles' scores over the determined positions,
     maximised over the arrangements of each site's two bases across the gene copies
     (`DiplotypeMatcher` keeps the best-scoring sequence pair). Missing positions are
@@ -855,10 +873,11 @@ def diplotype_score(gd: GeneData, a: str, b: str, det) -> int:
     return total
 
 
-def enumerate_diplotypes(gd: GeneData, calls) -> list[_Cand] | None:
+def enumerate_diplotypes(gd: GeneData, calls: Sequence[SiteCall]) -> list[_Cand] | None:
     """Every unordered allele pair consistent with the determined sites (D7), ordered by
     PharmCAT's match score (D17); None when no site is determined (spec step 2a)."""
-    det = [(i, c.genotype) for i, c in enumerate(calls) if not c.undetermined]
+    det = [(i, c.genotype) for i, c in enumerate(calls)
+           if not c.undetermined and c.genotype is not None]
     if not det:
         return None
     viable = [n for n in gd.alleles
@@ -880,8 +899,8 @@ def enumerate_diplotypes(gd: GeneData, calls) -> list[_Cand] | None:
     return out
 
 
-def _candidates_by_phenotype(cands) -> list[PgxPhenotypeCandidate]:
-    groups: dict = {}
+def _candidates_by_phenotype(cands: Sequence[_Cand]) -> list[PgxPhenotypeCandidate]:
+    groups: dict[str | None, list[str]] = {}
     for c in cands:
         groups.setdefault(c.phenotype, []).append(c.name)
     order = sorted(groups, key=lambda p: (p is None, (PHENOTYPE_ORDER.index(p)
@@ -890,13 +909,13 @@ def _candidates_by_phenotype(cands) -> list[PgxPhenotypeCandidate]:
                                   diplotypes_total=len(groups[p])) for p in order]
 
 
-def _list_phenotypes(cands) -> str:
+def _list_phenotypes(cands: Sequence[_Cand]) -> str:
     names = sorted({c.phenotype or "no CPIC phenotype" for c in cands},
                    key=lambda p: (PHENOTYPE_ORDER.index(p) if p in PHENOTYPE_ORDER else 99, p))
     return _join_or(names)
 
 
-def _list_names(cands, limit=4) -> str:
+def _list_names(cands: Sequence[_Cand], limit: int = 4) -> str:
     shown = [f"{c.name} ({c.phenotype or 'no CPIC phenotype'})" for c in cands[:limit]]
     more = len(cands) - limit
     if more > 0:
@@ -913,10 +932,10 @@ _WHY_TIED = ("A clinical pharmacogenomic test can resolve this. The candidates e
              "number of defining positions, so the match score does not choose between them.")
 
 
-def _why(calls, tied: bool = False) -> str:
+def _why(calls: Sequence[SiteCall], tied: bool = False) -> str:
     """Why several diplotypes remain: unphased heterozygous sites and/or unread sites."""
     parts = []
-    if sum(1 for c in calls if c.contributing and len(set(c.genotype)) == 2) >= 2:
+    if sum(1 for c in calls if c.contributing and c.genotype and len(set(c.genotype)) == 2) >= 2:
         parts.append(_WHY_UNPHASED)
     ph = _undetermined_phrase(calls)
     if ph:
@@ -927,20 +946,9 @@ def _why(calls, tied: bool = False) -> str:
     return " ".join(parts + [_WHY_TIED if tied else _WHY_CLOSE])
 
 
-def call_diplotype_gene(gd: GeneData, calls, bundle: Bundle, full: bool) -> PgxGene:
-    out = _common(gd, calls, full)
-    cav = _standard_caveats(gd, calls, bundle)
-    cands = enumerate_diplotypes(gd, calls)
-    out.next = _site_next(calls)
-    if gd.name == "SLCO1B1":
-        site_c = next((c for c in calls if c.site.get("rsid") == SLCO1B1_FALLBACK_RSID), None)
-        if site_c is not None and not site_c.undetermined:
-            out.rs4149056_genotype = _gt_str(site_c.genotype)
-    if cands is None:                                   # step 2a
-        out.drugs_note = "phenotype unresolved: no defining site could be read"
-        out.confidence = "not_determined"
-        out.caveats = cav
-        return out
+def _show_diplotypes(out: PgxGene, gd: GeneData, cands: Sequence[_Cand],
+                     cav: list[str]) -> list[str]:
+    """Limit displayed candidates only. Return all lookup gaps for the explanation."""
     out.diplotypes_total = len(cands)
     shown = cands[:MAX_DIPLOTYPES]
     alts = [c for c in shown if not c.conventional][:MAX_FREQ_NOTES] if len(cands) > 1 else []
@@ -967,19 +975,13 @@ def call_diplotype_gene(gd: GeneData, calls, bundle: Bundle, full: bool) -> PgxG
             cav.append("no numeric CPIC activity value for " + ", ".join(na[:8])
                        + ("" if len(na) <= 8 else f" and {len(na) - 8} more")
                        + "; diplotypes with them use CPIC's n/a key")
+    return gaps
+
+
+def _report_phenotype(out: PgxGene, gd: GeneData, calls: Sequence[SiteCall],
+                      cands: Sequence[_Cand], gaps: list[str]) -> None:
+    """Explain agreement, a unique top match, a tie or a withheld normal result."""
     phens = {c.phenotype for c in cands}
-    if not cands:                                       # step 7
-        cav.append("no known allele pair fits the calls; this can mean a rare allele the "
-                   "panel does not define or a calling error")
-        out.phenotype_candidates = []
-        fb = _slco1b1_fallback(gd, calls) if gd.name == "SLCO1B1" else None
-        if fb:
-            return _apply_fallback(out, gd, fb, cav)
-        out.drugs_note = "phenotype unresolved: no known allele pair fits the calls"
-        out.confidence = "not_determined"
-        out.caveats = cav
-        return out
-    out.phenotype_candidates = _candidates_by_phenotype(cands)
     any_undet = any(c.undetermined for c in calls)
     agreed = phens.pop() if len(phens) == 1 else None
     # D18: when exactly one candidate has the top match score, its phenotype is reported -
@@ -991,15 +993,6 @@ def call_diplotype_gene(gd: GeneData, calls, bundle: Bundle, full: bool) -> PgxG
     withheld = reported is not None and any_undet and reported == normal
     if reported is not None and not withheld:
         out.phenotype = reported
-    if out.phenotype is None and gd.name == "SLCO1B1" and all(c.phenotype is None
-                                                               for c in cands):
-        fb = _slco1b1_fallback(gd, calls)
-        if fb:
-            if len(cands) > 1:
-                out.ambiguity = (f"{len(cands)} diplotypes fit these calls: "
-                                 f"{_list_names(cands)}; none has a CPIC phenotype. "
-                                 + _why(calls))
-            return _apply_fallback(out, gd, fb, cav, no_call=False)
     nonnull = [c for c in cands if c.phenotype is not None]
     distinct = {c.phenotype for c in nonnull}
     if agreed is None:
@@ -1012,7 +1005,7 @@ def call_diplotype_gene(gd: GeneData, calls, bundle: Bundle, full: bool) -> PgxG
             out.ambiguity = (f"The calls that could be read fit {_list_names(cands)}, all "
                              f"{agreed}, but {ph} could not be read and could carry a "
                              "variant, so a normal result cannot be concluded.")
-        else:
+        elif conv is not None:
             out.ambiguity = (f"The calls that could be read fit {_list_names(cands)}; "
                              f"{conv.name} is the diplotype a standard pharmacogenomic tool "
                              f"would report ({reported}), but {ph} could not be read and "
@@ -1024,7 +1017,7 @@ def call_diplotype_gene(gd: GeneData, calls, bundle: Bundle, full: bool) -> PgxG
                              "phenotype is reported, but the diplotype itself is not "
                              "resolved. " + _why(calls))
         _assign_drugs(out, gd, cands)
-    elif out.phenotype is not None:                      # D18 conventional call
+    elif out.phenotype is not None and conv is not None:  # D18 conventional call
         others = [c for c in cands if c is not conv]
         out.ambiguity = (CONVENTIONAL_WORDING.format(name=conv.name, phenotype=reported,
                                                      alts=_list_names(others))
@@ -1047,12 +1040,50 @@ def call_diplotype_gene(gd: GeneData, calls, bundle: Bundle, full: bool) -> PgxG
             note = "phenotype unresolved: candidate diplotypes disagree"
             out.drugs_note = (note + "; the list spans several possible phenotypes"
                               + (f"; {out.drugs_note}" if out.drugs_note else ""))
+
+
+def call_diplotype_gene(gd: GeneData, calls: Sequence[SiteCall], bundle: Bundle, full: bool) -> PgxGene:
+    out = _common(gd, calls, full)
+    cav = _standard_caveats(gd, calls, bundle)
+    cands = enumerate_diplotypes(gd, calls)
+    out.next = _site_next(calls)
+    if gd.name == "SLCO1B1":
+        site_c = next((c for c in calls if c.site.get("rsid") == SLCO1B1_FALLBACK_RSID), None)
+        if site_c is not None and not site_c.undetermined:
+            out.rs4149056_genotype = _gt_str(site_c.genotype)
+    if cands is None:                                   # step 2a
+        out.drugs_note = "phenotype unresolved: no defining site could be read"
+        out.confidence = "not_determined"
+        out.caveats = cav
+        return out
+    gaps = _show_diplotypes(out, gd, cands, cav)
+    if not cands:                                       # step 7
+        cav.append("no known allele pair fits the calls; this can mean a rare allele the "
+                   "panel does not define or a calling error")
+        out.phenotype_candidates = []
+        fb = _slco1b1_fallback(gd, calls) if gd.name == "SLCO1B1" else None
+        if fb:
+            return _apply_fallback(out, gd, fb, cav)
+        out.drugs_note = "phenotype unresolved: no known allele pair fits the calls"
+        out.confidence = "not_determined"
+        out.caveats = cav
+        return out
+    out.phenotype_candidates = _candidates_by_phenotype(cands)
+    if gd.name == "SLCO1B1" and all(c.phenotype is None for c in cands):
+        fb = _slco1b1_fallback(gd, calls)
+        if fb:
+            if len(cands) > 1:
+                out.ambiguity = (f"{len(cands)} diplotypes fit these calls: "
+                                 f"{_list_names(cands)}; none has a CPIC phenotype. "
+                                 + _why(calls))
+            return _apply_fallback(out, gd, fb, cav, no_call=False)
+    _report_phenotype(out, gd, calls, cands, gaps)
     out.caveats = cav + _other_gene_caveats(out.drugs)
     out.confidence = _diplotype_confidence(calls, cands, out.phenotype)
     return out
 
 
-def _assign_drugs(out: PgxGene, gd: GeneData, cands) -> None:
+def _assign_drugs(out: PgxGene, gd: GeneData, cands: Sequence[_Cand]) -> None:
     nonnull = [c for c in cands if c.phenotype is not None]
     if gd.lookup == "activity_score":
         keys = sorted({c.key for c in nonnull if c.key}, key=_score_sort)
@@ -1060,17 +1091,16 @@ def _assign_drugs(out: PgxGene, gd: GeneData, cands) -> None:
         if len(keys) > 1:
             out.drugs_note = "the list spans several activity scores; see applies_to_scores"
     else:
-        keys = [p for p in sorted({c.phenotype for c in nonnull},
-                                  key=lambda p: (PHENOTYPE_ORDER.index(p)
-                                                 if p in PHENOTYPE_ORDER else 99, p))]
+        keys = sorted({c.phenotype for c in cands if c.phenotype is not None},
+                      key=lambda p: (PHENOTYPE_ORDER.index(p) if p in PHENOTYPE_ORDER else 99, p))
         out.drugs = drugs_for_keys(gd, keys, "phenotypes")
 
 
-def _score_sort(k: str):
+def _score_sort(k: str) -> tuple[int, Decimal]:
     return (0, Decimal(k)) if is_numeric(k) else (1, Decimal(0))
 
 
-def _supports_high_confidence(calls) -> bool:
+def _supports_high_confidence(calls: Sequence[SiteCall]) -> bool:
     """Require direct evidence (D20). A reference row also needs adequate quality:
     it can rule out alleles or even define one at an inverted site."""
     measured = [c for c in calls if c.has_row and c.call == "measured"]
@@ -1078,7 +1108,7 @@ def _supports_high_confidence(calls) -> bool:
             and not any(c.call == "conflicting" for c in calls))
 
 
-def _diplotype_confidence(calls, cands, phenotype) -> str:
+def _diplotype_confidence(calls: Sequence[SiteCall], cands: Sequence[_Cand], phenotype: str | None) -> str:
     if not any(not c.undetermined for c in calls) or not cands:
         return "not_determined"
     if any(c.undetermined for c in calls) or phenotype is None:
@@ -1089,7 +1119,7 @@ def _diplotype_confidence(calls, cands, phenotype) -> str:
 
 
 # ─── SLCO1B1 fallback ────────────────────────────────────────────────────────
-def _slco1b1_fallback(gd: GeneData, calls):
+def _slco1b1_fallback(gd: GeneData, calls: Sequence[SiteCall]) -> PgxFallback | None:
     idx = next((i for i, c in enumerate(calls)
                 if c.site.get("rsid") == SLCO1B1_FALLBACK_RSID), None)
     if idx is None or calls[idx].undetermined:
@@ -1105,16 +1135,18 @@ def _slco1b1_fallback(gd: GeneData, calls):
     c_base = next(iter(gd.dense[var[0]][idx]))
     fmap = {t: gd.function[ref], c_base: gd.function[var[0]]}
     gt = calls[idx].genotype
-    if any(x not in fmap or fmap[x] is None for x in gt):
+    if gt is None:
         return None
-    f1, f2 = fmap[gt[0]], fmap[gt[1]]
+    f1, f2 = fmap.get(gt[0]), fmap.get(gt[1])
+    if f1 is None or f2 is None:
+        return None
     key = function_key(f1, f2)
-    return PgxFallback(site=SLCO1B1_FALLBACK_RSID, genotype=_gt_str(gt),
+    return PgxFallback(site=SLCO1B1_FALLBACK_RSID, genotype="/".join(gt),
                        function_pair=f"{f1} / {f2}",
-                       interpretation=gd.phenotypes.get(key))
+                       interpretation=_phenotype(gd, key))
 
 
-def _apply_fallback(out: PgxGene, gd: GeneData, fb: PgxFallback, cav,
+def _apply_fallback(out: PgxGene, gd: GeneData, fb: PgxFallback, cav: list[str],
                     no_call: bool = True) -> PgxGene:
     out.fallback = fb
     why = ("no allele pair fits these calls, so (as PharmCAT does when no call can be "
@@ -1134,51 +1166,78 @@ def _apply_fallback(out: PgxGene, gd: GeneData, fb: PgxFallback, cav,
 
 
 # ─── DPYD path ───────────────────────────────────────────────────────────────
-def call_dpyd(gd: GeneData, calls, bundle: Bundle, full: bool) -> PgxGene:
-    out = _common(gd, calls, full)
-    out.phase_note = gd.phase_note
-    cav = _standard_caveats(gd, calls, bundle)
-    out.next = _site_next(calls)
-    out.variants_found, out.normal_variants_observed = [], []
-    ref = gd.ref_allele
-    ref_act = gd.activity.get(ref)
-    ref_val = Decimal(str(ref_act)) if is_numeric(ref_act) else Decimal("1.0")
+class _HapB3(NamedTuple):
+    name: str
+    shared: int
+    proxy: int
 
-    def nonnormal(name):
-        a = gd.activity.get(name)
-        return not is_numeric(a) or Decimal(str(a)) < ref_val
 
-    if all(c.undetermined for c in calls):
-        out.drugs_note = "phenotype unresolved: no defining site could be read"
-        out.confidence = "not_determined"
-        out.caveats = cav
-        return out
-    # shared site (used by several non-reference alleles) and the multi-site allele
-    multi = [n for n in gd.alleles if n != ref and sum(gd.own[n]) > 1]
-    hap = multi[0] if len(multi) == 1 else None
-    s1 = s2 = None
-    if hap:
-        hap_sites = [i for i, o in enumerate(gd.own[hap]) if o]
-        shared = [i for i in hap_sites if len(gd.defines[i]) > 1]
-        if len(shared) == 1 and len(hap_sites) == 2:
-            s1 = shared[0]
-            s2 = next(i for i in hap_sites if i != s1)
+class _DpydEntry(NamedTuple):
+    allele: str
+    site: int
+    copies: int
 
-    def var_copies(i):
-        c = calls[i]
-        if c.undetermined:
-            return None
-        rd = gd.dense[ref][i]
-        return [x for x in c.genotype if x not in rd]
 
-    entries = []          # (allele, site index, copies)
+def _hapb3_sites(gd: GeneData) -> _HapB3 | None:
+    """The build permits one multi-site allele, sharing one site with a single-site allele."""
+    multi = [n for n in gd.alleles if n != gd.ref_allele and sum(gd.own[n]) > 1]
+    if len(multi) != 1 or not multi[0]:
+        return None
+    hap = multi[0]
+    sites = [i for i, own in enumerate(gd.own[hap]) if own]
+    shared = [i for i in sites if len(gd.defines[i]) > 1]
+    if len(shared) != 1 or len(sites) != 2:
+        return None
+    return _HapB3(hap, shared[0], next(i for i in sites if i != shared[0]))
+
+
+def _dpyd_copies(gd: GeneData, calls: Sequence[SiteCall], i: int) -> list[str] | None:
+    """Copies differing from CPIC's reference definition, including inverted sites."""
+    c = calls[i]
+    if c.undetermined or c.genotype is None:
+        return None
+    rd = gd.dense[gd.ref_allele][i]
+    return [x for x in c.genotype if x not in rd]
+
+
+def _hapb3_entries(gd: GeneData, calls: Sequence[SiteCall], pair: _HapB3,
+                   cav: list[str]) -> list[_DpydEntry]:
+    """Count the shared site once. Use the exonic proxy only for an unread shared site."""
+    hap, s1, s2 = pair
+    single = next(n for n in gd.defines[s1] if n != hap)
+    v1, v2 = _dpyd_copies(gd, calls, s1), _dpyd_copies(gd, calls, s2)
+    entries = []
+    if v1 is not None:
+        n1 = len(v1)
+        n2 = len(v2) if v2 is not None else None
+        if n1:
+            name = hap if (n2 is not None and n2 >= n1) else single
+            entries.append(_DpydEntry(name, s1, n1))
+            if n2 is not None and n2 > n1:
+                cav.append(f"{_site_label(calls[s2].site)} carries more variant copies "
+                           f"than {_site_label(calls[s1].site)}; the extra copy matches no "
+                           "CPIC DPYD allele and is not scored")
+        elif n2:
+            cav.append(f"{_site_label(calls[s2].site)} carries a variant but "
+                       f"{_site_label(calls[s1].site)} is reference, which matches no "
+                       "CPIC DPYD allele; it is not scored")
+    elif v2:
+        entries.append(_DpydEntry(hap, s2, len(v2)))
+        cav.append(f"{_site_label(calls[s1].site)} could not be read, so {hap} is "
+                   f"inferred from {_site_label(calls[s2].site)} alone (as PharmCAT does)")
+    return entries
+
+
+def _dpyd_entries(gd: GeneData, calls: Sequence[SiteCall], cav: list[str]) -> list[_DpydEntry]:
+    pair = _hapb3_sites(gd)
+    entries = []
     for i, c in enumerate(calls):
-        if i in (s1, s2):
+        if pair and i in (pair.shared, pair.proxy):
             continue
-        vc = var_copies(i)
+        vc = _dpyd_copies(gd, calls, i)
         if not vc:
             continue
-        by_allele = Counter()
+        by_allele: Counter[str] = Counter()
         for x in vc:
             owners = [n for n in gd.defines[i] if x in gd.dense[n][i]]
             if len(owners) == 1:
@@ -1187,41 +1246,47 @@ def call_dpyd(gd: GeneData, calls, bundle: Bundle, full: bool) -> PgxGene:
                 cav.append(f"{_site_label(c.site)}: observed {x} matches no single CPIC DPYD "
                            "allele; not scored")
         for n, k in by_allele.items():
-            entries.append((n, i, k))
-    if s1 is not None:
-        single = next((n for n in gd.defines[s1] if n != hap), None)
-        v1, v2 = var_copies(s1), var_copies(s2)
-        if v1 is not None:
-            n1 = len(v1)
-            n2 = len(v2) if v2 is not None else None
-            if n1:
-                name = hap if (n2 is not None and n2 >= n1) else single
-                entries.append((name, s1, n1))
-                if n2 is not None and n2 > n1:
-                    cav.append(f"{_site_label(calls[s2].site)} carries more variant copies "
-                               f"than {_site_label(calls[s1].site)}; the extra copy matches no "
-                               "CPIC DPYD allele and is not scored")
-            elif n2:
-                cav.append(f"{_site_label(calls[s2].site)} carries a variant but "
-                           f"{_site_label(calls[s1].site)} is reference, which matches no "
-                           "CPIC DPYD allele; it is not scored")
-        elif v2:
-            entries.append((hap, s2, len(v2)))
-            cav.append(f"{_site_label(calls[s1].site)} could not be read, so {hap} is "
-                       f"inferred from {_site_label(calls[s2].site)} alone (as PharmCAT does)")
-    acts = []
+            entries.append(_DpydEntry(n, i, k))
+    if pair:
+        entries.extend(_hapb3_entries(gd, calls, pair, cav))
+    return entries
+
+
+@dataclass
+class _DpydActivity:
+    key: str
+    found: list[PgxVariant]
+    normal: list[PgxVariant]
+    critical_unread: list[SiteCall]
+
+
+def _dpyd_activity(gd: GeneData, calls: Sequence[SiteCall], cav: list[str]) -> _DpydActivity:
+    """Score the two lowest activities, retaining unknown and normal variants separately."""
+    ref = gd.ref_allele
+    ref_act = gd.activity.get(ref)
+    ref_val = Decimal(str(ref_act)) if is_numeric(ref_act) else Decimal("1.0")
+
+    def nonnormal(name: str) -> bool:
+        a = gd.activity.get(name)
+        return not is_numeric(a) or Decimal(str(a)) < ref_val
+
+    entries = _dpyd_entries(gd, calls, cav)
+    acts: list[str | None] = []
+    found: list[PgxVariant] = []
+    normal: list[PgxVariant] = []
     for name, i, k in entries:
         c = calls[i]
-        v = PgxVariant(allele=name, site=_site_label(c.site), genotype=_gt_str(c.genotype),
+        assert c.genotype is not None  # only measured or assumed calls supply copies
+        v = PgxVariant(allele=name, site=_site_label(c.site), genotype="/".join(c.genotype),
                        zygosity="homozygous" if k == 2 else "heterozygous",
                        activity=gd.activity.get(name))
         if nonnormal(name):
-            out.variants_found.append(v)
+            found.append(v)
             acts += [gd.activity.get(name)] * k
         else:
             v.note = "normal activity, no effect on the score"
-            out.normal_variants_observed.append(v)
-    nonnum = [n for n, i, k in entries if nonnormal(n) and not is_numeric(gd.activity.get(n))]
+            normal.append(v)
+    nonnum = [v.allele for v in found if not is_numeric(v.activity)]
     if nonnum:
         key = "n/a"
         cav.append("no numeric CPIC activity value for " + ", ".join(sorted(set(nonnum)))
@@ -1230,7 +1295,27 @@ def call_dpyd(gd: GeneData, calls, bundle: Bundle, full: bool) -> PgxGene:
         vals = sorted(Decimal(str(a)) for a in acts)[:2]
         vals += [ref_val] * (2 - len(vals))
         key = canonical_score(sum(vals))
-    phenotype = gd.phenotypes.get(key)
+    crit = [c for i, c in enumerate(calls)
+            if c.undetermined and any(nonnormal(n) for n in gd.defines[i])]
+    return _DpydActivity(key, found, normal, crit)
+
+
+def call_dpyd(gd: GeneData, calls: Sequence[SiteCall], bundle: Bundle, full: bool) -> PgxGene:
+    out = _common(gd, calls, full)
+    out.phase_note = gd.phase_note
+    cav = _standard_caveats(gd, calls, bundle)
+    out.next = _site_next(calls)
+    out.variants_found, out.normal_variants_observed = [], []
+    if all(c.undetermined for c in calls):
+        out.drugs_note = "phenotype unresolved: no defining site could be read"
+        out.confidence = "not_determined"
+        out.caveats = cav
+        return out
+    activity = _dpyd_activity(gd, calls, cav)
+    out.variants_found = activity.found
+    out.normal_variants_observed = activity.normal
+    key, crit = activity.key, activity.critical_unread
+    phenotype = _phenotype(gd, key)
     het_nonnormal = sum(1 for v in out.variants_found if v.zygosity == "heterozygous")
     if out.variants_found:
         if het_nonnormal >= 2:
@@ -1240,8 +1325,6 @@ def call_dpyd(gd: GeneData, calls, bundle: Bundle, full: bool) -> PgxGene:
         else:
             cav.append("unphased data, but the score does not depend on phase here (at most "
                        "one decreased/no-function variant is heterozygous)")
-    crit = [c for i, c in enumerate(calls)
-            if c.undetermined and any(nonnormal(n) for n in gd.defines[i])]
     normal = _normal_phenotype(gd)
     out.activity_score, out.phenotype = key, phenotype
     if crit:
@@ -1272,7 +1355,7 @@ def call_dpyd(gd: GeneData, calls, bundle: Bundle, full: bool) -> PgxGene:
 
 
 # ─── single-variant genes ────────────────────────────────────────────────────
-def call_single_variant(gd: GeneData, calls, bundle: Bundle, full: bool) -> PgxGene:
+def call_single_variant(gd: GeneData, calls: Sequence[SiteCall], bundle: Bundle, full: bool) -> PgxGene:
     out = _common(gd, calls, True)
     c = calls[0]
     out.site = _site_out(gd, 0, c)
@@ -1291,23 +1374,25 @@ def call_single_variant(gd: GeneData, calls, bundle: Bundle, full: bool) -> PgxG
         out.caveats = cav
         return out
     labels = []
-    by_base = {}
+    by_base: dict[str, str] = {}
     for n in gd.alleles:
         for x in gd.dense[n][0]:
             by_base.setdefault(x, n)
+    assert c.genotype is not None  # undetermined calls returned above
     for x in c.genotype:
-        n = by_base.get(x)
-        labels.append(lab.get(n) or (f"{n}" if n else f"{x} (no CPIC allele)"))
+        name = by_base.get(x)
+        labels.append(lab[name] if name is not None else f"{x} (no CPIC allele)")
     out.allele_labels = labels
     names = [by_base.get(x) for x in c.genotype]
     if c.call == "assumed_reference":
         cav.append(f"this result rests on the absence of a variant call at {rsid}, read as "
                    "reference because the genome looks like a whole genome; it is not "
                    "confirmed, and no population-frequency check is applied")
-    if all(n is not None and gd.function.get(n) for n in names):
-        key = function_key(gd.function[names[0]], gd.function[names[1]])
-        out.phenotype = gd.phenotypes.get(key)
-        out.cpic_wording = (f"{gd.function[names[0]]} / {gd.function[names[1]]}"
+    f1, f2 = (gd.function.get(n) if n is not None else None for n in names)
+    if f1 and f2:
+        key = function_key(f1, f2)
+        out.phenotype = _phenotype(gd, key)
+        out.cpic_wording = (f"{f1} / {f2}"
                             + (f": {out.phenotype}" if out.phenotype else ""))
     if out.phenotype is None:
         note = gd.raw.get("diplotype_note")
@@ -1347,12 +1432,12 @@ def call_gene(ctx: _Ctx, gd: GeneData, full: bool) -> PgxGene:
     return out
 
 
-def _not_callable(names=None) -> list[PgxNotCallable]:
+def _not_callable(names: Collection[str] | None = None) -> list[PgxNotCallable]:
     return [PgxNotCallable(gene=g, reason=r) for g, r in NOT_CALLABLE.items()
             if names is None or g in names]
 
 
-def _pharmacogenomics(gene) -> PgxOut:
+def _pharmacogenomics(gene: str | None) -> PgxOut:
     """The tool's blocking worker. A bundle that passes validation but is still unusable
     (a field of the wrong type deeper in, say) must degrade to the structured
     `not_available` error, never a bare ToolError; the cause is logged in full."""
@@ -1365,7 +1450,7 @@ def _pharmacogenomics(gene) -> PgxOut:
         raise _unavailable(f"the bundle could not be used ({type(e).__name__})") from e
 
 
-def _build_response(gene) -> PgxOut:
+def _build_response(gene: str | None) -> PgxOut:
     want = None
     if gene is not None and str(gene).strip():
         want = str(gene).strip().upper()
@@ -1378,11 +1463,14 @@ def _build_response(gene) -> PgxOut:
     if want in SUPPORTED_GENES and want not in bundle.genes:
         raise _unavailable(f"gene {want} failed validation: "
                            f"{bundle.dropped.get(want, 'not in the bundle')}")
-    prov = bundle.header.get("provenance") or {}
-    info = PgxBundleInfo(panel_version=bundle.header.get("panel_version"),
-                         cpic_version=prov.get("cpic_version"),
-                         date_accessed=prov.get("date_accessed"),
-                         pharmcat_version=prov.get("pharmcat_version"))
+    prov = bundle.header["provenance"]
+    assert isinstance(prov, dict)  # validate_bundle checks provenance before any genes
+    info = PgxBundleInfo.model_validate({
+        "panel_version": bundle.header.get("panel_version"),
+        "cpic_version": prov.get("cpic_version"),
+        "date_accessed": prov.get("date_accessed"),
+        "pharmcat_version": prov.get("pharmcat_version"),
+    })
     with closing(config.connect_ro("genome")) as conn:
         ctx = _Ctx(conn, bundle)
         wgs, track = ctx.wgs, ctx.track
@@ -1390,15 +1478,16 @@ def _build_response(gene) -> PgxOut:
             looks_like_wgs=wgs, coverage_track=track,
             reference_assumption=("coverage_track" if track else
                                   "assumed_on_wgs_like_genome" if wgs else "none"))
-        notes, nxt = [PANEL_SCOPE_NOTE], []
+        notes = [PANEL_SCOPE_NOTE]
+        nxt: list[str] = []
         if want in NOT_CALLABLE:
             return PgxOut(genes=[], not_callable=_not_callable({want}), bundle=info,
                           genome=genome, notes=notes)
         names = [want] if want else [g for g in SUPPORTED_GENES if g in bundle.genes]
         genes = [call_gene(ctx, bundle.genes[g], full=want is not None) for g in names]
     if want is None:
-        for g, reason in bundle.dropped.items():
-            notes.append(f"gene {g} was dropped from the bundle as malformed ({reason}); "
+        for name, reason in bundle.dropped.items():
+            notes.append(f"gene {name} was dropped from the bundle as malformed ({reason}); "
                          "the other genes are shown")
         for g in genes:
             unresolved = g.kind == "diplotype" and g.phenotype is None
