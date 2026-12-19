@@ -4,14 +4,16 @@ from __future__ import annotations
 import sqlite3
 from bisect import bisect_right
 from collections.abc import Callable, Iterable
-from itertools import pairwise, product
+from itertools import product
+from operator import itemgetter
 from typing import Literal, cast
 
 from .errors import GenoscopeError
 from .sqlite_checks import has_table
 
 _CoverageSource = Literal["estimated", "provided"]
-_CoverageStatus = Literal["filtered", "no_coverage", "estimated_coverage", "homozygous_reference"]
+CoverageStatus = Literal["filtered", "no_coverage", "estimated_coverage", "homozygous_reference"]
+CoverageLookup = Callable[[str, int], CoverageStatus]
 
 
 def chrom_key(chrom: object) -> str:
@@ -72,9 +74,17 @@ def coverage_source(conn: sqlite3.Connection) -> _CoverageSource:
     return coverage_metadata(conn)[0]
 
 
+def _interval_status(source: _CoverageSource, status: str) -> CoverageStatus:
+    if status == "filtered":
+        return "filtered"
+    if status != "callable":
+        return "no_coverage"
+    return "estimated_coverage" if source == "estimated" else "homozygous_reference"
+
+
 def callable_status(
     conn: sqlite3.Connection, sites: Iterable[tuple[str, int]],
-) -> tuple[_CoverageStatus, float | None] | None:
+) -> tuple[CoverageStatus, float | None] | None:
     """Distinguish a confirmed reference, estimated depth and an excluded site.
 
     Coverage describes a single site and cannot resolve competing placements.
@@ -91,47 +101,48 @@ def callable_status(
             "SELECT status,mean_dp,end FROM callable_regions "
             "WHERE chrom=? AND start<=? ORDER BY start DESC LIMIT 1", (name, p)).fetchone()
         if row and row[2] >= p:
-            if row[0] == "filtered":
-                return "filtered", None
-            if row[0] != "callable":
-                return "no_coverage", row[1]
-            if source == "estimated":
-                return "estimated_coverage", row[1]
-            return "homozygous_reference", row[1]
+            status = _interval_status(source, row[0])
+            return status, None if status == "filtered" else row[1]
     return None
 
 
-def build_callable_lookup(conn: sqlite3.Connection) -> Callable[[str, int], bool] | None:
-    """Index callable intervals by canonical chromosome key and 1-based position.
+def build_coverage_lookup(conn: sqlite3.Connection) -> CoverageLookup | None:
+    """Snapshot the track for scoring, preserving failed calls and inferred depth.
 
-    Return None if the track is absent. In a measured track, only `callable`
-    intervals can support a reference call at a site without a stored genotype.
-    Gaps, filtered sites and low or no coverage all return False. The coverage
-    builder validates that intervals do not overlap across chromosome aliases.
+    Only absent tracks return None. Inside a track, gaps and low depth, including
+    entirely missing chromosomes, give no coverage. Coordinates are 1-based inclusive.
     """
     if not has_table(conn, "callable_regions"):
         return None
-    coverage_source(conn)
-    starts: dict[str, list[int]] = {}
-    ends: dict[str, list[int]] = {}
-    for chrom, start, end in conn.execute(
-            "SELECT chrom,start,end FROM callable_regions WHERE status='callable' "
-            "ORDER BY chrom,start"):
-        key = chrom_key(chrom)
-        starts.setdefault(key, []).append(int(start))
-        ends.setdefault(key, []).append(int(end))
-    for key, coords in starts.items():
-        # A BED can mix '1' and 'chr1', which sort separately in SQLite.
-        if any(a > b for a, b in pairwise(coords)):
-            pairs = sorted(zip(coords, ends[key]))
-            starts[key] = [start for start, _ in pairs]
-            ends[key] = [end for _, end in pairs]
+    source = coverage_source(conn)
+    intervals: dict[str, list[tuple[int, int, CoverageStatus]]] = {}
+    for chrom, start, end, status in conn.execute(
+            "SELECT chrom,start,end,status FROM callable_regions "
+            "WHERE status IN ('callable','filtered') ORDER BY chrom,start"):
+        intervals.setdefault(chrom_key(chrom), []).append(
+            (int(start), int(end), _interval_status(source, status)))
+    # SQLite sorts '1' and 'chr1' separately. The importer rejects overlaps.
+    for rows in intervals.values():
+        rows.sort()
+
+    def status_at(key: str, pos: int) -> CoverageStatus:
+        rows = intervals.get(key)
+        if rows:
+            index = bisect_right(rows, pos, key=itemgetter(0)) - 1
+            if index >= 0 and pos <= rows[index][1]:
+                return rows[index][2]
+        return "no_coverage"
+
+    return status_at
+
+
+def build_callable_lookup(conn: sqlite3.Connection) -> Callable[[str, int], bool] | None:
+    """Depth-only lookup for callers that assess track provenance separately."""
+    status_at = build_coverage_lookup(conn)
+    if status_at is None:
+        return None
 
     def callable_at(key: str, pos: int) -> bool:
-        coords = starts.get(key)
-        if not coords:
-            return False
-        index = bisect_right(coords, pos) - 1
-        return index >= 0 and pos <= ends[key][index]
+        return status_at(key, pos) in ("homozygous_reference", "estimated_coverage")
 
     return callable_at
