@@ -327,9 +327,17 @@ def _load_categories(path: str | None) -> dict[str, list[str]]:
     if not path:
         return {}
     with open(path) as fh:
-        raw = json.load(fh)
-    # JSON: { "EFO_0000305": ["Cancer"], ... } (a bare string is allowed too)
-    return {k: ([v] if isinstance(v, str) else list(v)) for k, v in raw.items()}
+        raw: object = json.load(fh)
+    if not isinstance(raw, dict):
+        raise ValueError("expected a JSON object mapping identifiers to categories")
+    categories: dict[str, list[str]] = {}
+    for key, labels in raw.items():
+        if isinstance(labels, str):
+            labels = [labels]
+        if not isinstance(labels, list) or not all(isinstance(v, str) for v in labels):
+            raise ValueError(f"expected a category name or list of names for {key}")
+        categories[key] = labels
+    return categories
 
 
 def main(argv: list[str] | None = None) -> int:

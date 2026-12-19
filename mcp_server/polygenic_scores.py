@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing
@@ -161,6 +162,26 @@ def _prs_validation(
 _Distributions = dict[str, tuple[list[float], int | None]]
 
 
+def _decode_lattice(encoded: object) -> list[float] | None:
+    """Binary search requires a nonempty ordered numeric panel. Keep ties intact."""
+    if not isinstance(encoded, (str, bytes)):
+        return None
+    try:
+        values: object = json.loads(encoded)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(values, list) or not values:
+        return None
+    previous = -math.inf
+    for value in values:
+        if type(value) is not int and (type(value) is not float or not math.isfinite(value)):
+            return None
+        if value < previous:
+            return None
+        previous = value
+    return values
+
+
 def _factor(
     s: sqlite3.Row, score: scoring.GenomeScore, source: str | None, topics: list[str],
     sd: _Distributions, dists_current: bool, population: str | None, minimum: float,
@@ -277,12 +298,9 @@ def read_scores(
         for r in _by_score(prs, sids,
                            "SELECT score_id,reference_population,stats_json,n "
                            "FROM prs_distributions WHERE score_id IN ({ph})"):
-            try:
-                lat = json.loads(r["stats_json"])
-            except (TypeError, json.JSONDecodeError):
+            lat = _decode_lattice(r["stats_json"])
+            if lat is None:
                 continue
-            if not isinstance(lat, list) or not lat:
-                continue  # no rank for an empty panel, even if a row exists
             dists.setdefault(r["score_id"], {})[r["reference_population"]] = (lat, r["n"])
         dists_current = prs_store.distributions_current(prs)
 

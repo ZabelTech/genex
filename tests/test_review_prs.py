@@ -170,7 +170,8 @@ class PrsRegressionTests(unittest.TestCase):
         self.build_catalog()
         self.score_genome()
         self.assertIsNotNone(self.factor().percentile)
-        for lattice in ("[]", "{}", "bad JSON", None):
+        for lattice in ("[]", "{}", "bad JSON", None, '[0, "2"]', "[true]", "[1, 0]",
+                        "[NaN]", "[1e400]", "[-Infinity]", "[null]"):
             with self.subTest(lattice=lattice):
                 with closing(sqlite3.connect(self.prs)) as db, db:
                     db.execute("UPDATE prs_distributions SET stats_json=?", (lattice,))
@@ -179,6 +180,25 @@ class PrsRegressionTests(unittest.TestCase):
                 self.assertEqual(factor.raw_score, 2)
                 self.assertIsNone(factor.percentile)
                 self.assertEqual(factor.rank_withheld_reason, "no_reference_distribution")
+
+    def test_category_labels_are_strings_before_replacing_a_catalog(self):
+        cats = self.root / "categories.json"
+        args = ["--scores-dir", str(self.scores), "--categories", str(cats),
+                "--output", self.prs, "--force"]
+        source = self.scores / "PGS1.txt"
+        source.write_text("#trait_efo=A,B\n" + model("PGS1"))
+        cats.write_text('{"A":"First","B":["Second","First"]}')
+        self.assertEqual(catalog.main(args), 0)
+        source.unlink()
+        for bad in ([], {"A": 1}, {"A": [False]}, {"A": {"wrong": "shape"}}):
+            with self.subTest(bad=bad):
+                cats.write_text(json.dumps(bad))
+                with self.assertRaisesRegex(ValueError, "categor"):
+                    catalog.main(args)
+                with closing(sqlite3.connect(self.prs)) as db:
+                    self.assertEqual(db.execute(
+                        "SELECT topic FROM prs_score_topics ORDER BY topic").fetchall(),
+                        [("First",), ("Second",)])
 
     def test_r05_tied_maximum(self):
         """A score shared by 500 of 503 people cannot be an extreme outlier."""
