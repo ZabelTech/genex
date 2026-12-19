@@ -162,6 +162,14 @@ through and are summed as-is. Stored, not inferred. Scores whose `weight_type` i
    imputed or unusable rows. These details never add to the number mapped.
    A track gap, a missing chromosome or low depth counts as `no_coverage`.
 
+   Uploads retain PASS rows. For a compatible direct database, disregard
+   explicitly failed rows. A failed-only site remains filtered even inside a
+   callable interval. A retained genotype at the same position must still
+   resolve independently. Older direct databases may lack FILTER metadata
+   (`NULL`, blank or `.`). A resolved explicit call still counts as observed
+   and also increments `unknown_filter`. A caveat and note report the missing
+   metadata. Conflicting retained records cannot become reference calls.
+
    **Supplying coverage.** Include a matching coverage BED with the VCF in
    the upload. For example, `chr3<TAB>4<TAB>5<TAB>callable` covers position 5
    on chromosome 3. Use intervals derived from the same sample and assembly,
@@ -225,10 +233,16 @@ through and are summed as-is. Stored, not inferred. Scores whose `weight_type` i
    the trade-off for one constructed score. Population-wide availability
    depends on the upload and model.
 
-   **Integration status.** The evidence decisions above are staged for the
-   versioned cache upgrade. The coverage-v1 writer still uses the legacy
-   `score_models` tuple and counts assumptions. Do not serve its ranks under
-   this policy. Switch the writer, readers and cache version together.
+   **Public interpretation.** `rank_withheld_reason` reports
+   `invalid_denominator`, `inconsistent_counts`, `no_support` or
+   `insufficient_support`. With zero support, a single cause covering the
+   entire mapped model is named more specifically as `estimated_coverage`,
+   `filtered`, `no_coverage` or `unresolved_split`. An unsupported score
+   carries `unsupported_rank` and receives grade D in trait selection.
+   Coverage is null for an invalid denominator or inconsistent published
+   count. With sufficient support, a missing or outdated panel gives
+   `no_reference_distribution` or `reference_distribution_outdated`.
+   Every withheld score has null percentile and reference population.
 
 4. **Percentile from the reference distribution.** With `prs_distributions` populated
    (step 5, in scope), map the raw score to a percentile by binary search over the
@@ -309,16 +323,19 @@ topic, first read `genome://prs/topics` and pass only those values.*
 
 - **New tool** `polygenic_scores(topics: list[str] | None = None, score_id: str | None
   = None, trait: str | None = None, min_coverage: float = 0.0, population: str | None =
-  None, order_by: str = "percentile_then_coverage", limit: int = 25, offset: int = 0)`
-  → `PrsOut`. Returns an **ordered list of evaluated risk factors**, one `RiskFactor`
-  per in-scope score the genome can be evaluated against:
+  None, order_by: str = "percentile_then_coverage", limit: int = 25, offset: int = 0,
+  best_per_trait: bool = False)` → `PrsOut`. Returns ordered `RiskFactor` records,
+  including raw results for which a rank has been withheld.
 
   ```
-  PrsOut { total_matches, factors: [RiskFactor], truncated, truncation }   # Capped
+  PrsOut { total_matches, factors: [RiskFactor], notes, next, truncated, truncation }   # Capped
   RiskFactor {
     score_id, trait_reported, trait_efo, topics: [str], weight_type,
     raw_score,
-    variants_used, variants_mapped, variants_total, coverage,
+    variants_used, variants_mapped, variants_total | null, coverage | null,
+    evidence: { observed, supplied_reference, assumed, imputed, unusable,
+                estimated, filtered, no_coverage, unresolved_split, unknown_filter },
+    rank_withheld_reason | null,
     # variants_total = published variants_number
     # variants_used = observed + supplied_reference
     percentile | null, reference_population | null,
@@ -334,6 +351,13 @@ topic, first read `genome://prs/topics` and pass only those values.*
     `trait_reported` is display-only) and may select **several** scores.
   - `min_coverage` (default 0.0) filters by supported fraction. Step 3 sets
     the independent eligibility threshold and the stricter coverage caveat.
+  - With `best_per_trait=True`, keep the highest grade for each trait,
+    breaking ties by coverage then score ID. Report how many other scores
+    were folded into each result. A score without a rank loses to a ranked
+    score graded B or C. Discovery excludes unranked scores and
+    `homref_sensitive` extremes before selecting a score per trait. It
+    explains the difference between unavailable ranks and a successful
+    comparison with no extremes.
   - **Default ordering `percentile_then_coverage` (decided):** the interpretable block
     first — scores with a percentile, most-elevated risk first — then the
     `percentile=null` scores ranked by `coverage` desc. `score_id` is the final
@@ -449,37 +473,40 @@ The original design scored **at query time** by position-join against the genome
 does not survive dense/genome-wide scores: a topic/trait query materialises every matched
 score's `prs_models` rows plus a genome lookup per position, which hangs the tool (it took
 a session down in practice). Since a genome is fixed, the raw score per `score_id` is
-fixed too — so it is **precomputed once per genome**, and the query becomes a keyed
-lookup.
+fixed too. Precompute it once per genome. Queries read the small, complete
+set of per-score results without another scan of the model sites.
 
-- **Inputs:** the served `prs.db` (`--prs`, default `config.prs_db_path()`) and the genome
-  (`--genome`, default `config.genome_db_path()`).
-- **Method:** load the genome's calls into memory once (it is the small side, ~5M), stream
-  `prs_models`, and sum each score with `mcp_server.scoring.score_models` — **the same**
-  function the query path was extracted to, so a precomputed value can never drift from a
-  live computation (asserted by cross-check). Writes
-  `prs_precomputed(score_id, raw_score, variants_used, variants_mapped, palindromic,
-  ref_frac, abs_sum, catalog_sig)` **into the genome DB** so a new upload (new genome) has no precompute and
-  is recomputed; `catalog_sig` = `prs_store.precompute_sig(prs.db)` =
-  `"device:inode:size:mtime_ns:ctime_ns:vN:coverageK"` (catalog file identity,
-  nanosecond timestamps, shared scoring version and genome coverage version).
-  A changed genome file identity or catalog signature aborts publication.
-  Query-time reads also reject a catalog swap during the lookup. A change in the coverage code invalidates genome
-  scores independently of the unmodified reference panel. Replacing a coverage
-  track drops the old scores in the same transaction. The precompute captures
-  the track revision together with the intervals, then checks the revision again
-  under a write lock before publishing. A changed revision aborts publication.
-- **Query-time policy.** The tool reads only rows whose `catalog_sig` matches
-  the served `prs.db`. It returns available matches and skips individual
-  missing scores. An empty query result stays empty. When scores match but
-  *none* have a fresh precompute, the tool returns a `prs_precomputed` error.
-  Its suggestion says to retry later if a refresh started or was already
-  running. Otherwise it suggests retrying the query and running the builder
-  if the problem persists. The query, follow-up hints and automatic
-  refresh require every column listed above, even with a matching signature. Missing
-  `ref_frac` or `abs_sum` makes the table stale. Percentile, coverage caveats and
-  ancestry flags are computed at query time. A catalog rebuild changes the file
-  signature and triggers the automatic refresh below.
+- **Inputs.** Use the served `prs.db` (`--prs`, default `config.prs_db_path()`)
+  and the genome (`--genome`, default `config.genome_db_path()`).
+- **Calculation.** Read the genome's calls, coverage source, revision and
+  intervals in one snapshot. Stream `prs_models` by score through
+  `scoring.score_evidence`. Persist `score_id`, `raw_score`, `variants_used`,
+  `variants_mapped`, `palindromic`, `ref_frac`, `abs_sum`, `catalog_sig`,
+  `refresh_revision` and the ten `evidence` counts in `prs_precomputed`.
+  Percentiles, coverage, grading and ancestry caveats are computed at query time.
+- **Publication.** Recheck the genome file identity, catalog signature and
+  coverage stamps under the genome write lock. Abort on change. Publish
+  all rows and one `prs_precompute_meta` record with `revision`, `catalog_sig`,
+  `coverage_source`, `coverage_revision` and `score_count` in the same SQLite
+  transaction. Every completed refresh receives a fresh UUID even when the
+  catalog stays the same. A fresh `--if-stale` skip preserves the revision.
+  Replacing the coverage track drops both tables in the track transaction.
+- **Versions.** `prs_store.precompute_sig(prs.db)` is
+  `device:inode:size:mtime_ns:ctime_ns:vN:coverageK`. Genome evidence
+  requires `COVERAGE_VERSION=2`. Previous caches must be rebuilt. Shared
+  panel arithmetic remains at `SCORING_VERSION=4`, so current reference
+  distributions can be reused.
+- **Query-time policy.** When catalog scores match, read the completion
+  record and every cached row in a single snapshot. Validate the entire
+  catalog ID set, signature, revision, track stamps and evidence counts,
+  including scores outside the caller's filters. Recheck the catalog
+  signature after the read. A missing, old, partial or inconsistent cache
+  yields a `prs_precomputed` error and a refresh attempt. No ranks are
+  served from that cache. The suggestion reports whether to wait for an
+  active rebuild or retry and run the builder manually on repeated failure.
+  A query matching no catalog scores stays empty. The private snapshot
+  revision supports continuation checks without exposing it in the tool
+  payload.
 - **Automatic refresh.** Web startup and the stale query case above call
   `mcp_server.prs_refresh.refresh_prs_precompute()`. One background thread
   per genome path runs the builder with `--if-stale` in each process.
@@ -521,7 +548,7 @@ precompute is a per-genome step (run on upload / when the catalog changes), not 
 - `build_prs_distributions.py` (new) — score the 1000G panel per superpopulation →
   `prs_distributions` quantile lattices (the percentile reference).
 - `build_prs_precomputed.py` (new) — per-genome raw-score precompute → `prs_precomputed`
-  in the genome DB. It uses `scoring.score_models` to precompute scores for the reader.
+  in the genome DB. It uses `scoring.score_evidence` to precompute scores for the reader.
 - `tests/` — fixture builder imports `build_prs_models.SCHEMA` (no hand-rolled DDL).
 - `mcp_server/tools.py` registers the guarded `polygenic_scores` adapter.
   `mcp_server/polygenic_scores.py` validates topics and reads scores. Summary and
@@ -548,7 +575,9 @@ precompute is a per-genome step (run on upload / when the catalog changes), not 
   at an absent site yields the second percentile. An explicit `0/1` yields
   the 20th. The missing, estimated, filtered, uncovered and conflicting
   controls have no rank. Verify counts, raw sums and both coverage filters
-  in [ScoreTests](../../tests/test_decisions.py).
+  in [ScoreTests](../../tests/test_decisions.py). Repeat these controls from
+  [multipart upload through both MCP transports](../../tests/test_score_evidence.py),
+  including discovery and summary counts.
 - Verify support just below, at and above 90%, including missing catalog
   rows and fractions that round to the same displayed value. Check that a
   callable interval cannot resolve an absent or ambiguous panel reference.
@@ -566,17 +595,6 @@ precompute is a per-genome step (run on upload / when the catalog changes), not 
 - **Fixture parity:** the test fixture builds its `prs.db` from `build_prs_models.SCHEMA`
   (the same DDL prod uses), and a parity check asserts each table's `PRAGMA table_info`
   matches the build script's output — a fixture can't pass while diverging from prod shape.
-
-## Potential improvements (not in scope for the first build)
-
-- **Best-per-trait collapse.** "All scores" means a popular trait (CAD, T2D) appears as
-  many near-duplicate `RiskFactor`s. The `topics` filter + pagination tame this *across*
-  traits but not *within* one. A later opt-in `best_per_trait` flag could collapse a
-  trait's scores to one lead `RiskFactor` (proposed rule: **highest coverage** per
-  `trait_efo`, with the folded `score_id`s named in a note — modelled on the existing
-  LD-clump collapse, `findings._collapse_clumps`). **Deliberately deferred:** the first build
-  returns all scores, ordered and paginated; revisit only if the redundancy proves
-  unwieldy in practice.
 
 ## Resolved decisions
 

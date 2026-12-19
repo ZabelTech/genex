@@ -68,6 +68,7 @@ score_evidence	In	NotIn	wtype in ('OR', 'HR')	wtype not in ('OR', 'HR')
 score_evidence	Mult	Add	w * site.dosage	w + site.dosage
 score_evidence	Eq	NotEq	(m['effect_allele'] or '').upper() == m['ref_allele'].upper()	(m['effect_allele'] or '').upper() != m['ref_allele'].upper()
 consistent_counts	Eq	NotEq	counts.used + counts.assumed + fallback == mapped	counts.used + counts.assumed + fallback != mapped
+consistent_counts	LtE	Lt	counts.unknown_filter <= counts.observed	counts.unknown_filter < counts.observed
 consistent_counts	LtE	Lt	excluded <= fallback	excluded < fallback
 consistent_counts	LtE	Lt	counts.estimated + excluded <= counts.assumed + fallback	counts.estimated + excluded < counts.assumed + fallback
 consistent_counts	Lt	LtE	n < 0	n <= 0

@@ -1,18 +1,24 @@
 """Shared storage rules for PRS precomputes and reference distributions."""
 
+import math
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+from typing import NamedTuple
 
 from . import config, scoring
+from .coverage import coverage_metadata
+from .errors import GenoscopeError
+from .sqlite_checks import has_table
 
 # Genome-only coverage changes must refresh raw scores without changing panel scoring.
-COVERAGE_VERSION: int = 1
+COVERAGE_VERSION: int = 2
 
 # An incomplete table cannot support reference sensitivity checks or floating-point ties.
 PRECOMPUTED_SQL: str = (
-    "SELECT score_id,raw_score,variants_used,variants_mapped,palindromic,ref_frac,abs_sum "
-    "FROM prs_precomputed WHERE catalog_sig=?"
+    "SELECT score_id,raw_score,variants_used,variants_mapped,palindromic,ref_frac,abs_sum,"
+    "catalog_sig,refresh_revision," + ",".join(scoring.EvidenceCounts._fields)
+    + " FROM prs_precomputed"
 )
 
 
@@ -38,6 +44,103 @@ def distributions_current(conn: sqlite3.Connection) -> bool:
     return row is not None and row[0] == str(scoring.SCORING_VERSION)
 
 
+class ScoreSnapshot(NamedTuple):
+    revision: str
+    source: str | None
+    scores: dict[str, scoring.GenomeScore]
+
+
+def coverage_stamp(conn: sqlite3.Connection) -> tuple[str | None, str | None]:
+    """The absent track has neither source nor revision."""
+    if not has_table(conn, "callable_regions"):
+        return None, None
+    return coverage_metadata(conn)
+
+
+def _valid_values(raw: object, scale: object, fraction: object, pal: object) -> bool:
+    return (isinstance(raw, (int, float)) and math.isfinite(raw)
+            and isinstance(scale, (int, float)) and math.isfinite(scale) and scale >= abs(raw)
+            and isinstance(fraction, (int, float)) and 0 <= fraction <= 1
+            and type(pal) is int and pal in (0, 1))
+
+
+def _valid_counts(counts: scoring.EvidenceCounts, mapped: int, used: int,
+                  source: str | None) -> bool:
+    if (not scoring.consistent_counts(counts, mapped)
+            or type(used) is not int or used != counts.used):
+        return False
+    if counts.supplied_reference and source != "provided":
+        return False
+    if counts.estimated and source != "estimated":
+        return False
+    if counts.no_coverage and source is None:
+        return False
+    if source == "provided" and counts.assumed:
+        return False
+    return source != "estimated" or counts.estimated >= counts.assumed
+
+
+def read_snapshot(genome: sqlite3.Connection, sig: str, catalog_ids: set[str]) -> ScoreSnapshot | None:
+    """Read the entire small cache, including its completion marker, in one snapshot.
+
+    Caller owns the read transaction. A filtered query must also reject a
+    partial refresh when the missing or stale row belongs to another score.
+    """
+    source, track = coverage_stamp(genome)
+    try:
+        meta = genome.execute(
+            "SELECT revision,catalog_sig,coverage_source,coverage_revision,score_count "
+            "FROM prs_precompute_meta").fetchall()
+        if len(meta) != 1:
+            return None
+        revision, stamp, saved_source, saved_track, count = meta[0]
+        if (not isinstance(revision, str) or not revision.strip() or stamp != sig
+                or (source, track) != (saved_source, saved_track)
+                or type(count) is not int or count != len(catalog_ids)):
+            return None
+        scores: dict[str, scoring.GenomeScore] = {}
+        for row in genome.execute(PRECOMPUTED_SQL):
+            sid, raw, used, mapped, pal, fraction, scale, row_sig, tag, *values = row
+            if (sid in scores or sid not in catalog_ids or row_sig != sig or tag != revision
+                    or not _valid_values(raw, scale, fraction, pal)):
+                return None
+            counts = scoring.EvidenceCounts(*values)
+            if not _valid_counts(counts, mapped, used, source):
+                return None
+            scores[sid] = scoring.GenomeScore(raw, counts, mapped, bool(pal), fraction, scale)
+    except sqlite3.OperationalError as exc:
+        # Missing table or column in old and partially restored caches.
+        if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_ERROR:
+            raise
+        return None
+    if len(scores) != count:
+        return None
+    return ScoreSnapshot(revision, source, scores)
+
+
+def catalog_score_ids(prs: sqlite3.Connection) -> set[str]:
+    return {row[0] for row in prs.execute("SELECT score_id FROM prs_scores")}
+
+
+def _current_snapshot(genome: sqlite3.Connection, prs: sqlite3.Connection,
+                      prs_path: str, sig: str) -> ScoreSnapshot | None:
+    genome.execute("BEGIN")
+    snapshot = read_snapshot(genome, sig, catalog_score_ids(prs))
+    return snapshot if sig == precompute_sig(prs_path) else None
+
+
+def current_revision() -> str | None:
+    """Live revision for the selected genome, or None while scores are unavailable."""
+    try:
+        path = config.prs_db_path()
+        sig = precompute_sig(path)
+        with closing(config.connect_ro("prs")) as prs, closing(config.connect_ro("genome")) as gn:
+            snapshot = _current_snapshot(gn, prs, path, sig)
+            return snapshot.revision if snapshot and snapshot.scores else None
+    except (OSError, sqlite3.Error, GenoscopeError):
+        return None
+
+
 def precompute_fresh(genome_path: str, prs_path: str) -> bool:
     """Check that the genome has current precomputed rows for every catalog score."""
     try:
@@ -48,8 +151,6 @@ def precompute_fresh(genome_path: str, prs_path: str) -> bool:
             closing(sqlite3.connect(genome_uri, uri=True)) as genome,
             closing(sqlite3.connect(prs_uri, uri=True)) as prs,
         ):
-            have = {row[0] for row in genome.execute(PRECOMPUTED_SQL, (sig,))}
-            want = {row[0] for row in prs.execute("SELECT score_id FROM prs_scores")}
-        return want <= have and sig == precompute_sig(prs_path)
-    except (OSError, sqlite3.Error):  # Missing precompute or a file being replaced.
+            return _current_snapshot(genome, prs, prs_path, sig) is not None
+    except (OSError, sqlite3.Error, GenoscopeError):
         return False

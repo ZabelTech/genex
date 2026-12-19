@@ -26,7 +26,7 @@ import build_prs_precomputed
 import webapp
 from evals.semantic_retrieval_eval import frozen_eval
 from mcp_server import clinical, config, pgx, scoring, tools
-from mcp_server.coverage import build_callable_lookup
+from mcp_server.coverage import build_coverage_lookup
 from mcp_server.schemas import ErrorOut, PrsOut, VariantsOut
 from tests.test_clinical_variants import g, make_gencc, make_vcf, rec
 from tests.test_e2e_ingest import GRCH37_CHR1_LENGTH, _write_fasta
@@ -239,12 +239,12 @@ class IndependentEvidence(unittest.TestCase):
                 build_callable_regions.build(changed, genome)
             with closing(sqlite3.connect(genome)) as db:
                 db.row_factory = sqlite3.Row
-                by_pos = {("1", 1665613): db.execute(
-                    "SELECT * FROM variants WHERE pos=1665613").fetchall()}
-                callable_at = build_callable_lookup(db)
-                result = scoring.score_models(models, by_pos, "beta", callable_at)
+                by_pos = {("1", 1665613): [scoring.GenomeCall(*row) for row in db.execute(
+                    "SELECT ref, alt, gt FROM variants WHERE pos=1665613")]}
+                callable_at = build_coverage_lookup(db)
+                result = scoring.score_evidence(models, by_pos, "beta", callable_at)
                 # Compare the three terms separately so offsetting errors cannot cancel.
-                contributions = [scoring.score_models([m], by_pos, "beta", callable_at)[0]
+                contributions = [scoring.score_evidence([m], by_pos, "beta", callable_at).raw
                                  for m in models]
                 self.assertEqual([round(c, 6) for c in contributions],
                                  [0.40, -0.20, 0.30 if used == 2 else 0.0])
@@ -259,7 +259,7 @@ class IndependentEvidence(unittest.TestCase):
             factor, = public.factors
             self.assertEqual((factor.score_id, factor.variants_total, factor.coverage),
                              ("PGS1", 3, coverage))
-            actual = {"direct": result[:3], "stored": stored,
+            actual = {"direct": (result.raw, result.counts.used, result.mapped), "stored": stored,
                       "public": (factor.raw_score, factor.variants_used, factor.variants_mapped)}
             rounded = {k: (round(s, 6), u, m) for k, (s, u, m) in actual.items()}
             self.compare(f"PRS {used}/3", rounded,

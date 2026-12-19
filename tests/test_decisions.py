@@ -165,12 +165,13 @@ class ScoreTests(unittest.TestCase):
                 _model(3, "G", "A", "A", w=4, freq=0.25)]
         genotypes = {("1", 1): [_rec("A", "G", "0/1")],
                      ("1", 2): [_rec("A", "T", "0/0"), _rec("A", "G", "1/1")]}
-        callable_at = Mock(return_value=False)
-        self.assertEqual(scoring.score_models(rows, genotypes, "beta", callable_at),
-                         (6, 2, 3, False, 1/3, 10))
+        callable_at = Mock(return_value="no_coverage")
+        counts = scoring.EvidenceCounts(observed=2, imputed=1, no_coverage=1)
+        self.assertEqual(scoring.score_evidence(rows, genotypes, "beta", callable_at),
+                         scoring.GenomeScore(6, counts, 3, False, 1/3, 10))
         callable_at.assert_called_once_with("1", 3)
-        self.assertAlmostEqual(scoring.score_models([_model(2, "G", "A", "A", w=2)],
-                                                    genotypes, "OR")[0], 2 * math.log(2))
+        self.assertAlmostEqual(scoring.score_evidence([_model(2, "G", "A", "A", w=2)],
+                                                    genotypes, "OR").raw, 2 * math.log(2))
 
     def test_missing_site_is_never_an_observation_even_in_a_variant_only_genome(self):
         # The old scorer turned an absent site into the same second percentile
@@ -200,6 +201,8 @@ class ScoreTests(unittest.TestCase):
             ([], supplied, 0, counts(supplied_reference=1), None, 2),
             ([ref], None, 0, counts(observed=1), None, 2),
             ([het], None, 1, counts(observed=1), None, 20),
+            ([het._replace(unknown_filter=True)], supplied, 1,
+             counts(observed=1, unknown_filter=1), None, 20),
             ([het], "no_coverage", 1, counts(observed=1), None, 20),
             ([ref, het], supplied, 1.6, counts(imputed=1, unresolved_split=1),
              "unresolved_split", None),
@@ -261,6 +264,7 @@ class ScoreTests(unittest.TestCase):
             (counts(observed=1.0), 1),
             (counts(observed=1), True),
             (counts(observed=1, estimated=1), 1),
+            (counts(assumed=1, unknown_filter=1), 1),
             (counts(assumed=1, filtered=1), 1),
             (counts(imputed=1, filtered=1, no_coverage=1), 1),
             (counts(unusable=1, estimated=1, unresolved_split=1), 1),
@@ -325,7 +329,8 @@ class ScoreTests(unittest.TestCase):
         scores = panel._accumulate(variants, "beta", np.zeros(len(genomes)), sites)
         self.assertEqual(scores.tolist(), [4.0, 1.5, 2.0])
         for genome, expected, used in zip(genomes, scores, [3, 0, 3], strict=True):
-            self.assertEqual(scoring.score_models(rows, genome, "beta")[:2], (expected, used))
+            score = scoring.score_evidence(rows, genome, "beta")
+            self.assertEqual((score.raw, score.counts.used), (expected, used))
 
 
 class PercentileTests(unittest.TestCase):

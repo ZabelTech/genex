@@ -3,7 +3,7 @@
 import bisect
 import math
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Literal, NamedTuple, Protocol, overload
 
 from .coverage import CoverageLookup, CoverageStatus, chrom_key
@@ -30,11 +30,12 @@ class _ModelRow(Protocol):
                     /) -> str | None: ...
 
 
-class _CallRow(Protocol):
-    @overload
-    def __getitem__(self, key: Literal["ref"], /) -> str: ...
-    @overload
-    def __getitem__(self, key: Literal["alt", "gt"], /) -> str | None: ...
+class GenomeCall(NamedTuple):
+    """A retained genotype from the uploader or a compatible direct database."""
+    ref: str
+    alt: str | None
+    gt: str | None
+    unknown_filter: bool = False
 
 
 def effect_dosage(
@@ -142,7 +143,7 @@ def prs_percentile(raw: float, lattice: Sequence[float], abs_sum: float) -> floa
     return max(0.1, min(99.9, round(rank, 1)))
 
 
-_Detail = Literal["estimated", "filtered", "no_coverage", "unresolved_split"]
+_Detail = Literal["estimated", "filtered", "no_coverage", "unresolved_split", "unknown_filter"]
 
 
 class SiteEvidence(NamedTuple):
@@ -165,6 +166,7 @@ class EvidenceCounts(NamedTuple):
     filtered: int = 0
     no_coverage: int = 0
     unresolved_split: int = 0
+    unknown_filter: int = 0   # observed sites with missing FILTER metadata
 
     @property
     def used(self) -> int:
@@ -190,24 +192,26 @@ def _fallback(m: _ModelRow, detail: _Detail | None = None) -> SiteEvidence:
 
 
 def site_evidence(
-    m: _ModelRow, recs: Sequence[_CallRow], status: CoverageStatus | None,
+    m: _ModelRow, recs: Sequence[GenomeCall], status: CoverageStatus | None,
 ) -> SiteEvidence:
-    """Resolve PASS calls first. Coverage cannot rescue an unresolved observation."""
+    """Resolve retained calls first. Coverage cannot rescue an unresolved observation."""
     effect, other = m["effect_allele"], m["other_allele"]
     if len(recs) > 1:
         dosage, pal = split_dosage(
-            ((v["ref"], v["alt"], gt_alleles(v["gt"], v["ref"], v["alt"]))
+            ((v.ref, v.alt, gt_alleles(v.gt, v.ref, v.alt))
              for v in recs), effect, other)
         if dosage is None:
             return _fallback(m, "unresolved_split")
-        return SiteEvidence("observed", dosage, pal)
+        unknown = any(v.unknown_filter for v in recs)
+        return SiteEvidence("observed", dosage, pal, "unknown_filter" if unknown else None)
     if recs:
         v = recs[0]
-        al = gt_alleles(v["gt"], v["ref"], v["alt"])
+        al = gt_alleles(v.gt, v.ref, v.alt)
         if al and len(al) == 2:
-            dosage, pal = effect_dosage(al, effect, other, (v["ref"], v["alt"]))
+            dosage, pal = effect_dosage(al, effect, other, (v.ref, v.alt))
             if dosage is not None:
-                return SiteEvidence("observed", dosage, pal)
+                return SiteEvidence("observed", dosage, pal,
+                                    "unknown_filter" if v.unknown_filter else None)
         return _fallback(m)
     return _uncalled(m, status)
 
@@ -229,10 +233,14 @@ def _uncalled(m: _ModelRow, status: CoverageStatus | None) -> SiteEvidence:
 
 
 def score_evidence(
-    model_rows: Sequence[_ModelRow], by_pos: Mapping[tuple[str, int], Sequence[_CallRow]],
+    model_rows: Sequence[_ModelRow], by_pos: Mapping[tuple[str, int], Sequence[GenomeCall] | None],
     wtype: str, coverage_at: CoverageLookup | None = None,
 ) -> GenomeScore:
-    """Sum in model order and classify every row, including unusable weights."""
+    """Sum in model order. A None entry marks a site with only filtered rows.
+
+    A missing key is a genuinely absent site. Only those sites may take
+    supplied or assumed reference dosages from the panel.
+    """
     raw = abs_sum = 0.0
     tally: Counter[str] = Counter()
     palindromic = False
@@ -250,8 +258,11 @@ def score_evidence(
             n_effeqref += (m["effect_allele"] or "").upper() == m["ref_allele"].upper()
         nc, pos = chrom_key(m["chrom"]), int(m["pos"])
         recs = by_pos.get((nc, pos), ())
-        status = coverage_at(nc, pos) if not recs and coverage_at is not None else None
-        site = site_evidence(m, recs, status)
+        if recs is None:
+            site = _fallback(m, "filtered")
+        else:
+            status = coverage_at(nc, pos) if not recs and coverage_at is not None else None
+            site = site_evidence(m, recs, status)
         tally[site.source] += 1
         if site.detail:
             tally[site.detail] += 1
@@ -289,6 +300,7 @@ def consistent_counts(counts: EvidenceCounts, mapped: int) -> bool:
     fallback = counts.imputed + counts.unusable
     excluded = counts.filtered + counts.no_coverage + counts.unresolved_split
     return (counts.used + counts.assumed + fallback == mapped
+            and counts.unknown_filter <= counts.observed
             and excluded <= fallback
             and counts.estimated + excluded <= counts.assumed + fallback)
 
@@ -316,19 +328,3 @@ def rank_eligibility(
     if 100 * counts.used < MIN_SUPPORTED_PERCENT * published:
         return RankEligibility(fraction, "insufficient_support")
     return RankEligibility(fraction, None)
-
-
-def score_models(
-    model_rows: Sequence[_ModelRow], by_pos: Mapping[tuple[str, int], Sequence[_CallRow]],
-    wtype: str, callable_at: Callable[[str, int], bool] | None = None,
-) -> tuple[float, int, int, bool, float, float]:
-    """Compatibility for the coverage-v1 writer until the evidence schema lands."""
-    coverage_at: CoverageLookup | None = None
-    if callable_at is not None:
-        def lookup(key: str, pos: int) -> CoverageStatus:
-            return "homozygous_reference" if callable_at(key, pos) else "no_coverage"
-        coverage_at = lookup
-    result = score_evidence(model_rows, by_pos, wtype, coverage_at)
-    old_used = result.counts.used + result.counts.assumed
-    return (result.raw, old_used, result.mapped, result.palindromic,
-            result.ref_frac, result.abs_sum)

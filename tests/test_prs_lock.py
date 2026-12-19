@@ -91,7 +91,15 @@ class PrsLockTests(unittest.TestCase):
 
     def rows(self):
         with closing(sqlite3.connect(Path(self.genome).as_uri() + "?mode=ro", uri=True)) as db:
-            return db.execute("SELECT * FROM prs_precomputed ORDER BY score_id").fetchall()
+            db.row_factory = sqlite3.Row
+            rows = db.execute("SELECT * FROM prs_precomputed ORDER BY score_id").fetchall()
+            revision, = db.execute("SELECT revision FROM prs_precompute_meta").fetchone()
+            self.assertTrue(all(r["refresh_revision"] == revision for r in rows))
+            return [{k: row[k] for k in row.keys() if k != "refresh_revision"} for row in rows]
+
+    def revision(self):
+        with closing(sqlite3.connect(self.genome)) as db:
+            return db.execute("SELECT revision FROM prs_precompute_meta").fetchone()[0]
 
     def make_stale(self):
         with closing(sqlite3.connect(self.genome)) as db, db:
@@ -114,7 +122,7 @@ class PrsLockTests(unittest.TestCase):
                 patch.object(fcntl, "flock", wraps=fcntl.flock,
                              side_effect=OSError if failure == "flock" else None) as lock, \
                 patch.object(builder, "_precompute", wraps=builder._precompute) as calculate, \
-                patch.object(builder, "score_models", wraps=builder.score_models) as score, \
+                patch.object(builder, "score_evidence", wraps=builder.score_evidence) as score, \
                 redirect_stderr(io.StringIO()) as err:
             result = builder.main(args)
         self.assertEqual(calculate.call_count, writes)
@@ -160,7 +168,7 @@ class PrsLockTests(unittest.TestCase):
     def test_scoring_io_error_is_not_a_lock_failure(self):
         self.make_stale()
         old = self.rows()
-        with patch.object(builder, "score_models", side_effect=OSError("read failure")), \
+        with patch.object(builder, "score_evidence", side_effect=OSError("read failure")), \
                 self.assertRaisesRegex(OSError, "read failure"):
             builder.main(self.args)
         self.assertEqual(self.rows(), old)
@@ -205,7 +213,7 @@ class PrsLockTests(unittest.TestCase):
         if interrupt:
             self.expand_cache()
         self.make_stale()
-        previous = self.rows()
+        previous, revision = self.rows(), self.revision()
         lock = self.sidecar.stat()
         first, publisher = self.start_worker(first=True)
         self.expect(publisher, "staged")
@@ -228,6 +236,7 @@ class PrsLockTests(unittest.TestCase):
         if interrupt:
             self.expect(waiter, "recovered")
             self.assertEqual(self.rows(), previous)
+            self.assertEqual(self.revision(), revision)
             waiter.send("continue")
             self.expect(waiter, "staged")
         self.expect(waiter, ("done", int(interrupt)))
@@ -235,6 +244,7 @@ class PrsLockTests(unittest.TestCase):
         self.assertEqual(second.exitcode, 0)
         self.assertEqual(self.rows(), self.fresh)
         self.assertTrue(builder.precompute_fresh(self.genome, self.prs))
+        self.assertNotEqual(self.revision(), revision)
         self.assertEqual(self.sidecar.stat().st_ino, lock.st_ino)
 
     def test_waiter_rechecks_after_commit(self):

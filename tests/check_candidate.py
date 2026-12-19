@@ -83,6 +83,10 @@ FAULTS = [
      '',
      'tests.test_reference_bundle.ReferenceBundleTests.test_wrong_site_submitted_id_cannot_be_a_public_match',
      'self.assertEqual(getattr(result, "error_type", None), "not_found")'),
+    ('mcp_server/prs_store.py', ' or tag != revision',
+     '',
+     'tests.test_prs_store.PrsPrecomputeFreshnessTests.test_completion_and_every_row_are_validated_even_for_a_single_score_query',
+     'self.assertFalse(prs_store.precompute_fresh(self.genome, self.catalog))'),
 ]
 
 PUBLICATION = [

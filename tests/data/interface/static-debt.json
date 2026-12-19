@@ -75,9 +75,6 @@
     "build_prs_performance.py": {
       "no-untyped-def": 6
     },
-    "build_prs_precomputed.py": {
-      "no-untyped-def": 1
-    },
     "build_search_index.py": {
       "no-untyped-def": 3
     },
@@ -240,9 +237,6 @@
       "C901 call_diplotype_gene": 1,
       "C901 call_dpyd": 1,
       "C901 resolve_site": 1
-    },
-    "mcp_server/polygenic_scores.py": {
-      "C901 read_scores": 1
     },
     "mcp_server/trait_panel.py": {
       "B905": 2,

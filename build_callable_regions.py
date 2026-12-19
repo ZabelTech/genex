@@ -221,6 +221,7 @@ def build(bed_path: str, db_path: str, callable_min: float = 10.0,
         conn.execute("INSERT OR REPLACE INTO callable_regions_meta "
                      "VALUES ('revision', lower(hex(randomblob(16))))")
         conn.execute("DROP TABLE IF EXISTS prs_precomputed")
+        conn.execute("DROP TABLE IF EXISTS prs_precompute_meta")
         return n
 
 

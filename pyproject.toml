@@ -42,6 +42,7 @@ select = ["F401", "F811", "F821", "F823"]
 [tool.mypy]
 python_version = "3.12"
 files = [
+    "build_prs_precomputed.py",
     "build_pubtypes.py",
     "ncbi_eutils.py",
     "pmid_metadata.py",

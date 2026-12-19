@@ -60,8 +60,17 @@ def exercise_refresh(module):
             g.execute("CREATE TABLE prs_precomputed(score_id, raw_score, variants_used, "
                       "variants_mapped, palindromic, ref_frac, abs_sum, catalog_sig)")
             p.execute("CREATE TABLE prs_scores(score_id)")
+            if module.precompute_fresh(genome, catalog):
+                raise AssertionError("an unstamped precompute should be stale")
+            builder = importlib.import_module("build_prs_precomputed")
+            g.execute("DROP TABLE prs_precomputed")
+            g.execute(builder.SCHEMA)
+            g.execute(builder.META_SCHEMA)
+            g.execute("INSERT INTO prs_precompute_meta VALUES ('r',?,NULL,NULL,0)",
+                      (builder.precompute_sig(catalog),))
+            g.commit()
             if not module.precompute_fresh(genome, catalog):
-                raise AssertionError("empty catalog should be fresh")
+                raise AssertionError("completed empty catalog should be fresh")
             p.execute("INSERT INTO prs_scores VALUES ('PGS001')")
             p.commit()
             if module.precompute_fresh(genome, catalog):

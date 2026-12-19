@@ -52,7 +52,7 @@ def _coverage(gn: sqlite3.Connection) -> CoverageSummary:
 
 def _annotation(notes: list[str]) -> AnnotationSummary:
     """Live annotation counts; each part degrades on GenoscopeError only (spec 1.5)."""
-    snp = pgs = arts = anc = None
+    snp = pgs = withheld = arts = anc = None
     try:
         with closing(config.connect_ro("snpedia")) as sn:
             has_gt = has_table(sn, "genotype_attrs")
@@ -77,8 +77,13 @@ def _annotation(notes: list[str]) -> AnnotationSummary:
     else:
         notes.append("SNPedia data is not available")
     try:
-        pgs = prs_feature.read_scores(
-            None, None, None, 0.9, None, "coverage_desc", 1, 0).total_matches
+        scores = prs_feature.read_scores(
+            None, None, None, 0.0, None, "coverage_desc", 10 ** 9, 0)
+        pgs = sum(f.percentile is not None for f in scores.factors)
+        withheld = scores.total_matches - pgs
+        if withheld:
+            notes.append(f"Percentiles withheld for {withheld} polygenic score(s). "
+                         "See polygenic_scores() for evidence counts and reasons.")
     except NotFound as e:
         notes.append("no polygenic score catalog on this server" if e.entity == "prs"
                      else "polygenic scores are not precomputed for this genome")
@@ -102,6 +107,7 @@ def _annotation(notes: list[str]) -> AnnotationSummary:
         notes.append("ancestry inference is not available: no ancestry frequency "
                      "table on this server")
     return AnnotationSummary(snpedia=snp, polygenic_scores_evaluated=pgs,
+                             polygenic_scores_withheld=withheld,
                              literature_articles=arts, ancestry=anc)
 
 

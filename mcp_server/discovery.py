@@ -20,7 +20,7 @@ from . import polygenic_scores as prs_feature
 from . import rarity as rarity_text
 from .errors import GenoscopeError, NotFound
 from .schemas import (AncestryOut, BaseRate, CallQuality, DiscoverOut, Evidence,
-                      Finding, GwasStatement, Insight, PrsValidation, Rarity)
+                      Finding, GwasStatement, Insight, PrsEvidence, PrsValidation, Rarity)
 from .sqlite_checks import has_table
 
 
@@ -261,6 +261,16 @@ def _why(
     return text + _ARTIFACT_SENTENCE if outside else text
 
 
+def _prs_support(evidence: PrsEvidence) -> str:
+    """Explain inference and fallback terms in the insight itself."""
+    if not (evidence.supplied_reference or evidence.assumed or evidence.imputed
+            or evidence.unusable):
+        return ""
+    return (f". Sites observed {evidence.observed}, reference inferred from supplied "
+            f"coverage {evidence.supplied_reference}, assumed reference {evidence.assumed}, "
+            f"imputed {evidence.imputed}, unusable {evidence.unusable}")
+
+
 def _prs_basis(
     coverage: float, caveats: Sequence[str], ancestry_flag: str | None,
     validation: PrsValidation | None = None, population: str | None = None,
@@ -281,6 +291,8 @@ def _prs_basis(
         out += f"; no published evaluation in the person's ancestry ({population})"
     if "low_coverage" in caveats:
         out += "; low coverage (below 0.95)"
+    if "unknown_filter" in caveats:
+        out += ". Some observed genotypes have no FILTER metadata"
     if "estimated_coverage" in caveats:
         out += "; coverage estimated from VCF depth, missing reference genotypes assumed"
     if ancestry_flag:
@@ -669,8 +681,16 @@ def _discover_prs(
 ) -> _LensResult:
     """polygenic_extremes (spec §8). A GenoscopeError from `prs_feature.read_scores` (no
     prs.db / not precomputed) propagates: the user asked for this lens, so fail loud."""
-    out = prs_feature.read_scores(None, None, None, 0.9, pop, "coverage_desc", 10 ** 9, 0)
+    out = prs_feature.read_scores(None, None, None, 0.0, pop, "coverage_desc", 10 ** 9, 0)
     notes = []
+    unsupported = sum("unsupported_rank" in f.caveats for f in out.factors)
+    if unsupported:
+        notes.append(f"Percentiles withheld for {unsupported} score(s) with insufficient "
+                     "support or invalid coverage counts. See polygenic_scores() for "
+                     "the evidence and reason for each score.")
+    missing = sum("no_reference_distribution" in f.caveats for f in out.factors)
+    if missing:
+        notes.append(f"Percentiles withheld for {missing} score(s) without a reference panel.")
     # Percentiles withheld because prs.db's distributions predate the current scoring code
     # ([[prs-scoring]] "Version gate"). Those factors drop out of `scored` below, so
     # without this the deck would say "no trait in a tail" — true but read as "nothing
@@ -694,7 +714,7 @@ def _discover_prs(
                      "extreme (percentile >= 99 or <= 1), so traits_in_tails is "
                      "slightly biased low relative to expected_in_tails and the "
                      "base-rate comparison is slightly conservative")
-    grade = {f.score_id: trait_rules.grade_prs(f.caveats, f.ancestry_flag) for f in scored}
+    grade = {f.score_id: trait_rules.prs_grade(f) for f in scored}
     traits = trait_rules.collapse_best_per_trait(scored, lambda f: grade[f.score_id])  # (kept, K)
     lo, hi = _DISCOVER_TAIL_PERCENT, 100 - _DISCOVER_TAIL_PERCENT
     tails = [(f, k) for f, k in traits
@@ -718,7 +738,7 @@ def _discover_prs(
     for f, k in eligible[offset:offset + limit]:
         p = f.percentile
         panel = f.reference_population
-        assert p is not None and panel is not None  # A percentile identifies its panel.
+        assert p is not None and panel is not None and f.coverage is not None
         outside = p <= 0 or p >= 100
         caveats = list(f.caveats)
         if f.ancestry_flag:
@@ -750,7 +770,8 @@ def _discover_prs(
             evidence=Evidence(grade=grade[f.score_id],
                               basis=_SCORE_PREFIX + _prs_basis(
                                   f.coverage, f.caveats, f.ancestry_flag,
-                                  f.validation, prs_feature.known_population(pop)),
+                                  f.validation, prs_feature.known_population(pop))
+                              + _prs_support(f.evidence),
                               pmids=[]),
             actionability=_actionability("pgs_catalog"),
             sensitivity=_sensitivity("pgs_catalog",
@@ -773,14 +794,12 @@ def _discover_prs(
             _shortfall(notes, shortfall,
                        _withheld_note(len(withheld) - wm, min_evidence))
     if total == 0 and not withheld:
-        # Name the real cause when every score lost its percentile: "no trait in a tail"
-        # is literally true but reads as a measured negative result (Rule 11). A non-empty
-        # `outdated` is enough to mean "every score": the version stamp is a property of
-        # prs.db, not of a score, so either every percentile is served or none is.
-        _shortfall(notes, shortfall,
-                   "no candidates for lens 'polygenic_extremes': "
-                   + ("every score's percentile was withheld (reference distributions "
-                      "outdated)" if outdated else "no trait in a tail"))
+        reason = "no trait in a tail"
+        if outdated:
+            reason = "every score's percentile was withheld (reference distributions outdated)"
+        elif not scored:
+            reason = "no eligible percentile was available for comparison"
+        _shortfall(notes, shortfall, "no candidates for lens 'polygenic_extremes': " + reason)
     for note in (prs_feature.PERF_MISSING_NOTE, prs_feature.PERF_UNREADABLE_NOTE):
         if note in out.notes:   # grading happened without the validation signal
             notes.append(note)

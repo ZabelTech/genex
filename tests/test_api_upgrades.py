@@ -566,8 +566,9 @@ class VocabularyTests(unittest.TestCase):
 
 
 def rf(sid, efo="EFO_1", rep="T", pct=50.0, cov=0.99, caveats=(), flag=None):
-    from mcp_server.schemas import RiskFactor
-    return RiskFactor(score_id=sid, trait_reported=rep, trait_efo=efo, raw_score=1.0,
+    from mcp_server.schemas import PrsEvidence, RiskFactor
+    from mcp_server.scoring import EvidenceCounts
+    return RiskFactor(evidence=PrsEvidence(**EvidenceCounts(observed=1)._asdict()), score_id=sid, trait_reported=rep, trait_efo=efo, raw_score=1.0,
                       variants_used=1, variants_mapped=1, variants_total=1, coverage=cov,
                       percentile=pct, ancestry_flag=flag, caveats=list(caveats))
 

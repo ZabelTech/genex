@@ -154,9 +154,14 @@ async def polygenic_scores(topics: list[str] | str | None = None,
     condition, or a topic's scores. For "where do I stand out" across all traits use
     `discover(lens='polygenic_extremes')` (tails and `base_rate`). Under a second.
     Returns one `RiskFactor` per PGS Catalog score: `raw_score` (weight x effect-allele
-    count, OR/HR in log space), `coverage` (used / total variants), a `percentile` in a
-    1000 Genomes `reference_population` when one exists, `topics`, `caveats`
-    (low_coverage, estimated_coverage, no_reference_distribution, palindromic, homref_sensitive,
+    count, OR/HR in log space), `evidence` counts and supported `coverage`.
+    A `percentile` in a 1000 Genomes `reference_population` needs a current panel
+    and at least 90% of published variants observed or supported by supplied
+    callable intervals. Estimated depth, assumptions and imputation cannot add
+    support. Lowering `min_coverage` lets you inspect raw sums and
+    `rank_withheld_reason` without enabling a rank. Also returns `topics`, `caveats`
+    (unsupported_rank, low_coverage, estimated_coverage, no_reference_distribution,
+    unknown_filter, palindromic, homref_sensitive,
     platform_sensitive, no_published_evaluation, not_evaluated_in_population,
     reference_distribution_outdated = no percentile), `validation` (evaluations and
     ancestries) and `next`.
@@ -183,7 +188,8 @@ async def genome_summary() -> GenomeSummaryOut | ErrorOut:
     what to look up. No parameters. An overview: stored variant-row counts and kinds
     (SNV/indel, het/hom, Ti/Tv, rows not matched to dbSNP), an inferred sex check beside
     the recorded sex, call quality, coverage, how much annotated material exists
-    (SNPedia genotypes, polygenic scores, literature, ancestry), a `frequency` section
+    (SNPedia genotypes, polygenic scores with ranked and withheld counts,
+    literature, ancestry), a `frequency` section
     (how many variants are common, rare or not seen in the 1000 Genomes reference set),
     degradation `notes` and `next` calls to make.
     Cost: milliseconds when the variant statistics are precomputed and stored, about 20
@@ -215,7 +221,8 @@ async def discover(lens: str = "highlights", min_evidence: str = "D",
     copy `continuation` from `more_results`.
     Rules: `evidence.basis` starts claim-level: (grade is the claim's own),
     paper-type proxy: (a PROXY from cited paper types) or score-level:. Read extremes
-    against `base_rate`. A `low_confidence_call` or `clump_size`>1 is not an
+    against `base_rate`. Check `notes` for withheld percentiles before interpreting
+    an empty polygenic lens. A `low_confidence_call` or `clump_size`>1 is not an
     independent strong fact. `actionability` none means no
     source-backed action, not that nothing can be done. VKORC1 and CYP4F2 give no
     pharmacogene insight; use pharmacogenomics(gene=...). Limits are in the server
