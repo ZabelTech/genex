@@ -250,7 +250,7 @@ def _parse_alleles(g: dict[str, object], sites: list[Site],
     if not isinstance(raw, dict) or not raw:
         raise _InvalidGene("no alleles")
     ref = g.get("reference_allele")
-    if ref not in raw or not isinstance(ref, str):
+    if not isinstance(ref, str) or ref not in raw:
         raise _InvalidGene("reference allele missing")
     by_id = {s["id"]: s for s in sites}
     ref_defs = raw[ref].get("defs") if isinstance(raw[ref], dict) else None
