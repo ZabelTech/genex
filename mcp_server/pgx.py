@@ -105,8 +105,9 @@ CONVENTIONAL_WORDING = (
     "working from these genotypes would report, so {phenotype} is given as the phenotype. The "
     "unphased calls also fit {alts}, which cannot be ruled out without phased or clinical "
     "testing.")
-_REF_MISMATCH_LOGGED: set = set()   # site ids already logged (per process)
-_BUNDLE_CACHE = None                # (path, mtime_ns, Bundle | PgxBundleUnavailable)
+_REF_MISMATCH_LOGGED: set[str] = set()   # site ids already logged (per process)
+_BUNDLE_CACHE: tuple[str, int | None, Bundle | PgxBundleUnavailable] | None = None
+
 
 def load_bundle(path: str | None = None) -> Bundle:
     """The validated bundle, cached by (path, mtime). Raises PgxBundleUnavailable on a
@@ -699,7 +700,7 @@ def _standard_caveats(gd: GeneData, calls, bundle: Bundle) -> list[str]:
     ph = _undetermined_phrase(calls)
     if ph:
         cav.append(f"could not be read: {ph}; alleles defined there were not tested")
-    for note in gd.raw.get("display_notes") or []:
+    for note in gd.display_notes:
         cav.append(note)
     skipped = gd.skipped
     struct = [s for s in skipped if s.get("reason") in ("structural", "no defining variants")]
@@ -1084,7 +1085,7 @@ def _apply_fallback(out: PgxGene, gd: GeneData, fb: PgxFallback, cav,
 # ─── DPYD path ───────────────────────────────────────────────────────────────
 def call_dpyd(gd: GeneData, calls, bundle: Bundle, full: bool) -> PgxGene:
     out = _common(gd, calls, full)
-    out.phase_note = gd.raw.get("phase_note")
+    out.phase_note = gd.phase_note
     cav = _standard_caveats(gd, calls, bundle)
     out.next = _site_next(calls)
     out.variants_found, out.normal_variants_observed = [], []
@@ -1227,7 +1228,7 @@ def call_single_variant(gd: GeneData, calls, bundle: Bundle, full: bool) -> PgxG
     out.sites = []
     out.next = _site_next(calls)
     cav = []
-    lab = {n: (gd.raw["alleles"][n].get("label") or n) for n in gd.alleles}
+    lab = gd.labels
     rsid = gd.raw.get("site_rsid")
     cav.append(f"only {rsid} is read; the gene's star alleles are not called, and CPIC "
                "alleles defined by other sites are not assessed")

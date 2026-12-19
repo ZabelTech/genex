@@ -32,12 +32,11 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-from decimal import Decimal
 
 from mcp_server import config
 from mcp_server.pgx_bundle import (
     SCHEMA_VERSION, SINGLE_VARIANT_GENES, SUPPORTED_GENES, canonical_score, function_key,
-    is_numeric, trim_min,
+    is_numeric, phenotype_keys, trim_min,
 )
 
 REPO = os.path.dirname(os.path.abspath(__file__))
@@ -510,18 +509,9 @@ def build_phenotypes(gene: str, lookup: str, results: list[dict], alleles: dict)
     return phen, gaps
 
 
-def required_phenotype_keys(lookup: str, alleles: dict) -> set:
-    if lookup == "activity_score":
-        nums = sorted({canonical_score(a["activity"]) for a in alleles.values()
-                       if is_numeric(a.get("activity"))})
-        need = {canonical_score(Decimal(a) + Decimal(b))
-                for i, a in enumerate(nums) for b in nums[i:]}
-        if any(a.get("function") is not None and not is_numeric(a.get("activity"))
-               for a in alleles.values()):
-            need.add("n/a")
-        return need
-    funcs = sorted({a["function"] for a in alleles.values() if a.get("function") is not None})
-    return {function_key(a, b) for i, a in enumerate(funcs) for b in funcs[i:]}
+def required_phenotype_keys(lookup: str, alleles: dict) -> set[str]:
+    return phenotype_keys(lookup, [(a.get("function"), a.get("activity"))
+                                   for a in alleles.values()])
 
 
 def min_forms(ref37: str, alts37: list[str], where: str) -> dict:
