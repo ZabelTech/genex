@@ -1580,6 +1580,29 @@ class CatalogErrorTests(_World):
 
 
 class AcmgDegradedTests(_World):
+    def test_non_string_closed_set_entries_degrade_without_hiding_findings(self):
+        """Arrays and objects are valid JSON but cannot be inheritance or rule tokens."""
+        bad = os.path.join(self.tmp, "invalid_rule.json")
+        for field in ("inheritance", "rule"):
+            for value in ([], {}):
+                with self.subTest(field=field, value=value):
+                    gene = dict(gene="APC", phenotype="p", added="1.0",
+                                inheritance="AD", rule="any_plp")
+                    gene[field] = value
+                    with open(bad, "w") as fh:
+                        json.dump(dict(version="3.3", citation={"text": "x"}, genes=[gene]), fh)
+                    with mock.patch.object(clinical, "_ACMG_CACHE", None), \
+                            mock.patch.object(clinical, "ACMG_PATH", bad), \
+                            self.assertLogs("genoscope.acmg", "ERROR") as logged:
+                        out = call(self.W, gene="APC")
+                        error = call(self.W, acmg_only=True)
+                    self.assertIn(f"APC: {field}", logged.output[0])
+                    self.assertIsNone(out.acmg)
+                    self.assertIsNone(one(out, "APC").genes[0].on_acmg_list)
+                    self.assertIn(clinical.ACMG_DEGRADED_NOTE, out.notes)
+                    self.assertIsInstance(error, ErrorOut)
+                    self.assertEqual(error.entity, "acmg")
+
     def test_tool_degrades_when_the_acmg_list_cannot_load(self):
         """Why: a broken bundled file must not hide findings; ACMG fields go null, a note
         says why, and acmg_only (which needs the list) is refused."""
@@ -1609,6 +1632,60 @@ class AcmgDegradedTests(_World):
 
 
 class SmallWorldTests(_World):
+    def test_sparse_catalog_preserves_unknowns_through_registered_tool(self):
+        """Missing optional values must survive the builder and registered response."""
+        record = rec(1, 100, 11, "G", "A", gene="TTN", cond=None, disdb=None,
+                     mc=None, origin=None, af=".") + ";AF_TGP=bad;AF_ESP;RS"
+        w = self.world([("chr1", 100, None, "G", "A", "0/1", None, None, None)],
+                       [record], [], "sparse")
+        with closing(sqlite3.connect(w["clinvar"])) as db, db:
+            db.execute("UPDATE variants SET allele_id=NULL")
+            db.execute("DELETE FROM meta WHERE key='built_at'")
+        with use(w):
+            result = run(mcp.call_tool("clinical_variants", {}))[1]["result"]
+        self.assertIsNone(result["catalog_built_at"])
+        self.assertIsNone(result["gencc_run_date"])
+        f, = result["findings"]
+        self.assertIsNone(f["clinvar"]["allele_id"])
+        self.assertIsNone(f["rsid"])
+        self.assertIsNone(f["genes"][0]["gene_id"])
+        self.assertIsNone(f["genes"][0]["acmg_rule_met"])
+        self.assertEqual(f["call"], dict(dp=None, gq=None, filter=None, low_confidence=False))
+        self.assertEqual(f["conditions"], [])
+        self.assertEqual(f["other_terms"], [])
+        self.assertEqual(f["molecular_consequence"], [])
+        self.assertEqual(f["caveats"], ["condition_not_specified", "acmg_rule_note"])
+        self.assertEqual(f["next"], ["query_variant(chrom='chr1', pos=100)"])
+
+    def test_merged_evidence_is_stable_across_catalog_and_call_order(self):
+        """A withheld condition still informs inheritance. A hidden conflict cannot
+        contribute a note or partner, even when one merged record names a visible gene."""
+        records = [rec(1, 100, 12, "G", "A", gene="OTHER:2", cond="Other"),
+                   rec(1, 100, 11, "G", "A", gene="MYH11:1", cond="BRCA1-related"),
+                   rec(1, 200, 21, "G", "A", gene="MYH11:1"),
+                   rec(1, 200, 22, "G", "A", gene="BRCA1:3"),
+                   rec(1, 300, 31, "G", "A", gene="MYH11:1", stars=3)]
+        rows = [("chr1", pos, None, "G", "A", "0/1") for pos in (100, 200, 300)]
+        rows.append(("chr1", 200, None, "G", "A", "1/1", None, 50))
+        outputs = []
+        for i, (calls, catalog) in enumerate(((rows, records), (rows[::-1], records[::-1]))):
+            w = self.world(calls, catalog, [g("MYH11")], f"merged_{i}")
+            out = call(w, include_sensitive=False, gene="myh11")
+            outputs.append(out.model_dump_json())
+            self.assertEqual([f.id for f in out.findings], ["clinvar:31", "clinvar:11"])
+            f = out.findings[1]
+            self.assertEqual(f.clinvar.also_variation_ids, [12])
+            self.assertEqual([gene.symbol for gene in f.genes], ["MYH11", "OTHER"])
+            self.assertEqual(f.same_gene_partners, [31])
+            self.assertIsNone(f.genes[0].acmg_rule_met)
+            self.assertEqual(f.genes[0].acmg_rule_note, D21_NOTE)
+            self.assertIsNone(f.conditions[0].mondo)
+            self.assertIsNone(f.conditions[0].medgen)
+            self.assertNotIn("BRCA1", outputs[-1])
+            self.assertNotIn("Conflicting calls", outputs[-1])
+            self.assertIn("Conflicting calls at 1", " ".join(call(w).notes))
+        self.assertEqual(*outputs)
+
     def test_hfe_homozygotes(self):
         """Why: spec test 5. A C282Y homozygote meets the ACMG HFE rule; another HFE
         variant in two copies does not."""
@@ -2191,9 +2268,9 @@ class ReviewFixTests(_World):
         fixtures: every mode in M or G is listed, and row 9 never has an empty list."""
         seen, orig = [], clinical._render
 
-        def spy(f, M, G, *a):
-            out = orig(f, M, G, *a)
-            seen.append((set(M) | set(G), out))
+        def spy(result, *a):
+            out = orig(result, *a)
+            seen.append((result.modes.matched | result.modes.all_modes, out))
             return out
         d21 = self.world([("chr16", 15800000, None, "G", "A", "0/1")],
                          [rec(16, 15800000, 1252066, "G", "A", gene="MYH11:4629",
@@ -2508,6 +2585,12 @@ class SensitiveConditionNameTests(_World):
             self.assertIsNone(f.call.dp, dp)          # coerced to unknown, not an error
             self.assertEqual(f.call.gq, 50)
             self.assertFalse(f.call.low_confidence)
+        # SQLite can also retain a BLOB in a TEXT column. Decoding the filter
+        # while matching would let a hidden malformed value break a visible query.
+        blob = self.world([hfe_row, ("chr17", 41245000, None, "C", "T", "0/1",
+                                    30, 50, b"\xff")], recs, gencc, "d27_blob")
+        self.assertEqual(call(blob, gene="HFE", **shut).model_dump_json(),
+                         call(clean, gene="HFE", **shut).model_dump_json())
         # the same coercion on a visible row, and through the registered tool
         w = self.world([("chr6", 26093141, None, "G", "A", "1/1", "abc", None)], recs,
                        gencc, "d27_vis")

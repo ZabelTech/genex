@@ -27,11 +27,11 @@ import os
 import re
 import sqlite3
 from collections import Counter
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import closing
 from dataclasses import dataclass, field
 from itertools import groupby
-from operator import itemgetter
-from typing import ClassVar
+from typing import ClassVar, Literal, NamedTuple, NotRequired, TypeGuard, TypedDict, TypeVar
 
 from pydantic import BaseModel
 
@@ -249,7 +249,7 @@ _CONDITION_WITHHELD = ("condition name withheld: it names a gene that carries a 
 def names_sensitive_gene(text: str | None) -> bool:
     """True when `text` names a sensitive gene as a whole word (D26). Case-insensitive,
     but never inside a longer symbol: "NOTBRCA2X" is not a match, "BRCA2-related" is."""
-    return bool(text) and _SENSITIVE_WORD_RE.search(text) is not None
+    return text is not None and _SENSITIVE_WORD_RE.search(text) is not None
 
 
 def withheld(name: str | None, redact: bool) -> str | None:
@@ -287,14 +287,43 @@ _DEFAULTS = {"gene": None, "acmg_only": False, "min_stars": 1, "include_sensitiv
 
 
 # ─── ACMG list ───────────────────────────────────────────────────────────────
+class _SpecificVariant(TypedDict):
+    rsid: str
+    chrom: str
+    pos: int
+    ref: str
+    alt: str
+    hgvs: str
+
+
+class _AcmgGene(TypedDict):
+    gene: str
+    phenotype: str
+    added: str
+    rule: str
+    inheritance: str
+    variant: NotRequired[_SpecificVariant]
+
+
+class _RuleContext(TypedDict):
+    consequence: set[str]
+    zygosity: str
+    has_partner: bool
+    chrom: str
+    pos: int
+    ref: str
+    alt: str
+
+
 @dataclass(frozen=True)
 class Acmg:
     version: str
-    citation: dict
-    genes: dict          # symbol -> entry dict
+    citation: dict[str, object]
+    genes: dict[str, _AcmgGene]
 
 
-_ACMG_CACHE: tuple | None = None   # ((path, mtime), Acmg | None)
+_AcmgKey = tuple[str, float | None]
+_ACMG_CACHE: tuple[_AcmgKey, Acmg | None] | None = None
 
 
 def _load_acmg() -> Acmg | None:
@@ -302,6 +331,7 @@ def _load_acmg() -> Acmg | None:
     an error logged. Cached by (path, mtime); never raises, never runs at import."""
     global _ACMG_CACHE
     path = ACMG_PATH
+    key: _AcmgKey
     try:
         key = (path, os.path.getmtime(path))
     except OSError:
@@ -315,10 +345,17 @@ def _load_acmg() -> Acmg | None:
     return acmg
 
 
-def _read_acmg(path):
+def _complete_variant(v: object) -> TypeGuard[_SpecificVariant]:
+    return (isinstance(v, dict)
+            and all(isinstance(v.get(k), str) and v.get(k)
+                    for k in ("rsid", "chrom", "ref", "alt", "hgvs"))
+            and type(v.get("pos")) is int)
+
+
+def _read_acmg(path: str) -> tuple[Acmg | None, str | None]:
     try:
         with open(path, encoding="utf-8") as fh:
-            data = json.load(fh)
+            data: object = json.load(fh)
     except FileNotFoundError:
         return None, "file not found"
     except (OSError, UnicodeDecodeError, ValueError, RecursionError) as e:
@@ -332,7 +369,7 @@ def _read_acmg(path):
         return None, "missing citation"
     if not isinstance(genes, list) or not genes:
         return None, "missing genes list"
-    out = {}
+    out: dict[str, _AcmgGene] = {}
     for i, g in enumerate(genes):
         if not isinstance(g, dict):
             return None, f"gene #{i} is not an object"
@@ -341,24 +378,26 @@ def _read_acmg(path):
             return None, f"gene #{i} has no symbol"
         if sym in out:
             return None, f"duplicate gene {sym}"
-        if not isinstance(g.get("phenotype"), str) or not isinstance(g.get("added"), str):
+        phenotype, added = g.get("phenotype"), g.get("added")
+        if not isinstance(phenotype, str) or not isinstance(added, str):
             return None, f"{sym}: phenotype/added missing"
-        if g.get("inheritance") not in ACMG_INHERITANCE:
-            return None, f"{sym}: inheritance {g.get('inheritance')!r} not in closed set"
-        if g.get("rule") not in ACMG_RULES:
-            return None, f"{sym}: rule {g.get('rule')!r} not in closed set"
-        if g["rule"] == "specific_variant_homozygous":
+        inheritance, rule = g.get("inheritance"), g.get("rule")
+        if not isinstance(inheritance, str) or inheritance not in ACMG_INHERITANCE:
+            return None, f"{sym}: inheritance {inheritance!r} not in closed set"
+        if not isinstance(rule, str) or rule not in ACMG_RULES:
+            return None, f"{sym}: rule {rule!r} not in closed set"
+        entry = _AcmgGene(gene=sym, phenotype=phenotype, added=added,
+                          inheritance=inheritance, rule=rule)
+        if rule == "specific_variant_homozygous":
             v = g.get("variant")
-            if not (isinstance(v, dict)
-                    and all(isinstance(v.get(k), str) and v.get(k)
-                            for k in ("rsid", "chrom", "ref", "alt", "hgvs"))
-                    and type(v.get("pos")) is int):
+            if not _complete_variant(v):
                 return None, f"{sym}: specific_variant_homozygous needs a complete variant"
-        out[sym] = g
+            entry["variant"] = v
+        out[sym] = entry
     return Acmg(version, citation, out), None
 
 
-def acmg_rule_met(rule, entry, ctx) -> bool | None:
+def acmg_rule_met(rule: str, entry: _AcmgGene, ctx: _RuleContext) -> bool | None:
     """One ACMG gene's reporting rule for one finding. `ctx`: consequence (set of SO
     names), zygosity, chrom, pos, ref, alt, has_partner (a same-gene partner exists)."""
     zyg = ctx["zygosity"]
@@ -386,7 +425,7 @@ def acmg_rule_met(rule, entry, ctx) -> bool | None:
 
 
 # ─── genotype, chromosome class, sex ─────────────────────────────────────────
-def parse_gt(gt):
+def parse_gt(gt: str | None) -> tuple[str | None, list[str], bool]:
     """-> (zygosity | None, caveats, nocall). The matched catalog ALT is index 1 of the
     (split) genome row. None when index 1 is absent; `nocall` marks a `.` in such a gt."""
     s = (gt or "").strip()
@@ -408,7 +447,7 @@ def parse_gt(gt):
     return "heterozygous", ["multi_allelic_gt"], False
 
 
-def chrom_class(chrom, pos) -> str:
+def chrom_class(chrom: str, pos: int) -> str:
     """`X` = non-PAR chrX; `Mt` = chrM; `A` = everything else (autosomes, PAR, chrY)."""
     if chrom == "chrM":
         return "Mt"
@@ -419,7 +458,7 @@ def chrom_class(chrom, pos) -> str:
     return "A"
 
 
-def apply_sex(zygosity, cclass, male):
+def apply_sex(zygosity: str, cclass: str, male: bool) -> tuple[str, list[str]]:
     """-> (zygosity, caveats). On non-PAR X: a haploid call is always hemizygous; a
     male's `1/1` is hemizygous; a male's heterozygous call gets `x_het_in_male`."""
     if cclass != "X":
@@ -432,17 +471,31 @@ def apply_sex(zygosity, cclass, male):
 
 
 # ─── inheritance and interpretation ──────────────────────────────────────────
-def compute_modes(genes, conditions, gencc_by_gene, acmg):
+_Gencc = dict[str, list[tuple[str | None, str]]]
+
+
+class _Modes(NamedTuple):
+    matched: set[str]
+    all_modes: set[str]
+    inheritance: list[InheritanceEntry]
+    conflicts: set[str]
+
+
+def compute_modes(genes: Iterable[str], conditions: list[tuple[str, str | None]],
+                  gencc_by_gene: _Gencc, acmg: Acmg | None) -> _Modes:
     """Step 8. `genes`: symbols; `conditions`: [(name, mondo)]; `gencc_by_gene`: symbol ->
     [(mondo, moi)]. -> (M, G, inheritance list, D21 conflict symbols). ACMG genes
     contribute only their bundled inheritance to M, except under D21; their
     disease-level GenCC modes are listed and stay in G. The gene-level fallback applies
     only when all GenCC modes agree. Every mode in G is listed (D23)."""
-    M, G, inh, conflicts = set(), set(), [], set()
-    conds = conditions or [(None, None)]
+    M: set[str] = set()
+    G: set[str] = set()
+    inh: list[InheritanceEntry] = []
+    conflicts: set[str] = set()
+    conds: Iterable[tuple[str | None, str | None]] = conditions or [(None, None)]
     dom = {"AD", "SD"}
 
-    def add(entry):
+    def add(entry: InheritanceEntry) -> None:
         if entry not in inh:
             inh.append(entry)
     for sym in genes:
@@ -456,33 +509,34 @@ def compute_modes(genes, conditions, gencc_by_gene, acmg):
         for name, mondo in conds:
             cmodes = sorted({moi for m, moi in rows if mondo and m == mondo})
             if cmodes:
-                add({"condition": name, "gene": sym, "modes": cmodes,
-                     "source": "gencc_condition"})
+                add(InheritanceEntry(condition=name, gene=sym, modes=cmodes,
+                                     source="gencc_condition"))
                 disease_modes |= set(cmodes)
                 if not entry:
                     M |= set(cmodes)
             elif not entry and len(gene_modes) == 1:
                 M |= gene_modes
-                add({"condition": name, "gene": sym, "modes": sorted(gene_modes),
-                     "source": "gencc_gene"})
+                add(InheritanceEntry(condition=name, gene=sym, modes=sorted(gene_modes),
+                                     source="gencc_gene"))
         if entry:
             M.add(entry["inheritance"])
-            add({"condition": entry["phenotype"], "gene": sym,
-                 "modes": [entry["inheritance"]], "source": "acmg"})
+            add(InheritanceEntry(condition=entry["phenotype"], gene=sym,
+                                 modes=[entry["inheritance"]], source="acmg"))
             # D21: the variant's own conditions are recessive-only in a dominant ACMG
             # gene -> their modes join M (never "one copy is enough"), rule is null.
             if entry["inheritance"] in dom and disease_modes and not disease_modes & dom:
                 M |= disease_modes
                 conflicts.add(sym)
         # D23: every GenCC mode that can shape the wording (it is in G) is listed.
-        listed = {m for e in inh if e["gene"] == sym for m in e["modes"]}
+        listed = {m for e in inh if e.gene == sym for m in e.modes}
         if gene_modes - listed:
-            add({"condition": None, "gene": sym, "modes": sorted(gene_modes),
-                 "source": "gencc_gene_all_modes"})
-    return M, G, inh, conflicts
+            add(InheritanceEntry(gene=sym, modes=sorted(gene_modes),
+                                 source="gencc_gene_all_modes"))
+    return _Modes(M, G, inh, conflicts)
 
 
-def interpret(cclass, zygosity, M, G, has_partner, low_penetrance) -> str:
+def interpret(cclass: str, zygosity: str, M: Iterable[str], G: Iterable[str],
+              has_partner: bool, low_penetrance: bool) -> str:
     """The closed interpretation table (spec): rows 1-10, first match wins; total."""
     M, G = set(M), set(G)
     dom = {"AD", "SD"}
@@ -511,7 +565,7 @@ def interpret(cclass, zygosity, M, G, has_partner, low_penetrance) -> str:
     return "inheritance_not_determined"
 
 
-def caveats_for(tokens) -> list[str]:
+def caveats_for(tokens: Iterable[str]) -> list[str]:
     """The given caveat tokens in the fixed order, each once."""
     have = set(tokens)
     unknown = have - set(CAVEAT_ORDER)
@@ -520,13 +574,13 @@ def caveats_for(tokens) -> list[str]:
     return [t for t in CAVEAT_ORDER if t in have]
 
 
-def is_common(afs) -> bool:
+def is_common(afs: Iterable[float | None]) -> bool:
     vals = [a for a in afs if a is not None]
     return bool(vals) and max(vals) >= 0.01
 
 
 # ─── call strings ────────────────────────────────────────────────────────────
-def _call_args(args: dict) -> list[str]:
+def _call_args(args: Mapping[str, object]) -> list[str]:
     out = []
     for k in _DEFAULTS:
         v = args.get(k)
@@ -536,7 +590,7 @@ def _call_args(args: dict) -> list[str]:
     return out
 
 
-def held_back_call(args: dict, change: dict) -> str:
+def held_back_call(args: Mapping[str, object], change: Mapping[str, object]) -> str:
     """The caller's non-default arguments, in `_DEFAULTS` order, with exactly one gate
     changed; limit and offset never included. `args` must carry every `_DEFAULTS` key."""
     a = dict(args)
@@ -633,6 +687,24 @@ class Filters(BaseModel):
     include_sensitive: bool
     show_withheld_condition_names: bool = False
 
+    @property
+    def gene_key(self) -> str | None:
+        return self.gene.upper() if self.gene else None
+
+    @property
+    def narrowed(self) -> bool:
+        return bool(self.gene) or self.acmg_only
+
+    @property
+    def sensitive_query(self) -> bool:
+        return not self.include_sensitive and self.gene_key in SENSITIVE_GENES
+
+    def accepts(self, symbols: set[str], acmg: Acmg | None) -> bool:
+        """Apply the same gene and ACMG narrowing to findings and conflict notes."""
+        if self.gene_key and self.gene_key not in {s.upper() for s in symbols}:
+            return False
+        return not self.acmg_only or (acmg is not None and not symbols.isdisjoint(acmg.genes))
+
 
 class SexCheckOut(BaseModel):
     inferred: str | None = None
@@ -689,38 +761,97 @@ _JOIN_SQL = (
     "ORDER BY cv.chrom, cv.pos, cv.ref, cv.alt")
 
 
-def _chunks(seq, n=500):
-    seq = list(seq)
+_T = TypeVar("_T")
+
+
+def _chunks(seq: list[_T], n: int = 500) -> Iterator[list[_T]]:
     for i in range(0, len(seq), n):
         yield seq[i:i + n]
 
 
-@dataclass
-class _F:
-    """One finding before gates (internal)."""
-    loc: tuple
+class _Observation(TypedDict):
+    gt: str | None
+    dp: int | None
+    gq: int | None
+    filter: str | bytes | None  # decode only for a visible call (D27)
+    placeholder: bool
+    g_rsid: str | None
+
+
+class _Location(NamedTuple):
     chrom: str
     pos: int
     ref: str
     alt: str
-    rsid: str | None          # catalog rsID, else the genome row's
-    g_rsid: str | None        # the genome row's own rsID (what query_variant looks up)
-    gt: str | None
-    zygosity: str
-    gt_caveats: list
-    dp: int | None            # raw genome columns; CallQuality is built after the gate
-    gq: int | None
-    filter: str | None
-    primary: dict
-    cids: list
-    also_ids: list
+
+
+@dataclass(frozen=True)
+class _Record:
+    cid: int
+    variation_id: int
+    allele_id: int | None
+    rsid: str | None
+    sig_class: str
+    low_penetrance: bool
+    other_terms: list[str]
+    review_status: str
     stars: int
-    genes: list = field(default_factory=list)        # [(symbol, gene_id)]
-    conditions: list = field(default_factory=list)   # [(name, mondo, medgen)]
-    cclass: str = "A"
-    call: CallQuality | None = None   # D27: only for findings that survive the gate
-    sensitive: bool = False
-    partners: dict = field(default_factory=dict)     # symbol -> [partner _F]
+    consequence: list[str]
+    frequencies: tuple[float | None, ...]
+
+
+@dataclass
+class _Match:
+    """One allele with its selected observation and merged catalog annotations."""
+    loc: _Location
+    observation: _Observation
+    zygosity: str
+    gt_caveats: list[str]
+    primary: _Record
+    cids: list[int]
+    also_ids: list[int]
+    genes: list[tuple[str, int | None]] = field(default_factory=list)
+    conditions: list[tuple[str, str | None, str | None]] = field(default_factory=list)
+
+    @property
+    def genome_rsid(self) -> str | None:
+        rsid = self.observation["g_rsid"]
+        return rsid if rsid and rsid.lower().startswith("rs") else None
+
+    @property
+    def rsid(self) -> str | None:
+        return self.primary.rsid or self.genome_rsid
+
+
+_EventKind = Literal["no_call", "conflicting", "resolved"]
+
+
+@dataclass
+class _Event:
+    kind: _EventKind
+    stars: int
+    cids: list[int]
+    symbols: set[str] = field(default_factory=set)
+
+
+@dataclass
+class _Visible:
+    """Only matches past the sensitive gate acquire quality and partners (D19, D27)."""
+    match: _Match
+    cclass: str
+    zygosity: str
+    caveats: list[str]
+    call: CallQuality
+    partners: dict[str, list[_Visible]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class _Catalog:
+    path: str
+    release: str
+    built_at: str | None
+    gencc_run_date: str | None
+    gencc_empty: bool
 
 
 def _unknown_build() -> GenoscopeError:
@@ -728,8 +859,19 @@ def _unknown_build() -> GenoscopeError:
                           entity="clinvar", suggestion=_BUILD_HINT)
 
 
-def _open_catalog():
-    """Validate the catalog -> (path, meta, gencc_empty). NotFound when missing; base
+def _required(value: object, kind: type[_T]) -> _T:
+    """Check SQLite storage types at the boundary, before interpreting a record."""
+    if not isinstance(value, kind):
+        raise _unknown_build()
+    return value
+
+
+def _optional(value: object, kind: type[_T]) -> _T | None:
+    return None if value is None else _required(value, kind)
+
+
+def _open_catalog() -> _Catalog:
+    """Validate the catalog. NotFound when missing; base
     GenoscopeError when unreadable or of an unknown build (tables, columns,
     schema_version, release). Never an empty answer."""
     try:
@@ -739,23 +881,26 @@ def _open_catalog():
                        entity="clinvar", suggestion=_BUILD_HINT) from None
     try:
         with closing(cv):
-            tables = {r[0] for r in cv.execute(
+            tables = {_required(r[0], str) for r in cv.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'")}
             if not set(_REQUIRED_COLUMNS) <= tables:
                 raise _unknown_build()
             for table, cols in _REQUIRED_COLUMNS.items():
                 if not has_columns(cv, table, *cols):
                     raise _unknown_build()
-            meta = {r[0]: r[1] for r in cv.execute("SELECT key, value FROM meta")}
-            if not meta.get("clinvar_release") or meta.get("schema_version") != "1":
+            meta = {_required(r[0], str): _optional(r[1], str)
+                    for r in cv.execute("SELECT key, value FROM meta")}
+            release = meta.get("clinvar_release")
+            if not release or meta.get("schema_version") != "1":
                 raise _unknown_build()
             gencc_empty = cv.execute("SELECT 1 FROM gencc LIMIT 1").fetchone() is None
     except sqlite3.DatabaseError:
         raise _unknown_build() from None
-    return config.clinvar_db_path(), meta, gencc_empty
+    return _Catalog(config.clinvar_db_path(), release, meta.get("built_at"),
+                    meta.get("gencc_run_date"), gencc_empty)
 
 
-def _sex_inferred(gn, notes):
+def _sex_inferred(gn: sqlite3.Connection, notes: list[str]) -> str | None:
     """`sex_check(...).inferred` from stored stats, else the live scan (noted)."""
     meta = meta_values(gn)
     stats = stored_stats(gn, meta.get("genome_summary_stats"))
@@ -766,14 +911,16 @@ def _sex_inferred(gn, notes):
     return sex_check(sx, meta.get("subject_sex")).inferred
 
 
-def _concordant_key(row):
+def _concordant_key(
+    row: _Observation,
+) -> tuple[bool, bool, int | None, bool, int | None, str, str | None, str]:
     """Keep the weakest support for equivalent genotypes, regardless of row order."""
-    dp, gq = _as_count(row["dp"]), _as_count(row["gq"])
+    dp, gq = row["dp"], row["gq"]
     return (not low_confidence(dp, gq, row["filter"]), gq is not None, gq,
             dp is not None, dp, str(row["filter"]), row["gt"], str(row["g_rsid"]))
 
 
-def _resolve_genotype(rows):
+def _resolve_genotype(rows: Iterable[_Observation]) -> tuple[_Observation | None, _EventKind | None]:
     """Return one genome row and an optional reason to include in the notes."""
     calls, placeholders, genotypes, nocall = [], [], set(), False
     for row in rows:
@@ -801,76 +948,99 @@ def _resolve_genotype(rows):
     return calls[winner], "resolved"
 
 
-def _matches(gn):
-    """Resolve each allele once, then merge its ClinVar records. Keep catalog
-    IDs for quality notes even when the allele produces no finding."""
-    out, events = [], {}
-    # Stream one allele at a time. Reference placeholders can accompany many
-    # catalog sites in a gVCF even though they never produce a finding alone.
-    location = itemgetter("chrom", "pos", "ref", "alt")
-    for loc, rows in groupby(gn.execute(_JOIN_SQL), key=location):
-        by_row = {}
+def _location(row: sqlite3.Row) -> _Location:
+    return _Location(_required(row["chrom"], str), _required(row["pos"], int),
+                     _required(row["ref"], str), _required(row["alt"], str))
+
+
+def _record(row: sqlite3.Row) -> _Record:
+    consequence = _optional(row["consequence"], str) or ""
+    terms = _optional(row["other_terms"], str) or ""
+    return _Record(
+        cid=_required(row["cid"], int), variation_id=_required(row["variation_id"], int),
+        allele_id=_optional(row["allele_id"], int), rsid=_optional(row["c_rsid"], str),
+        sig_class=_required(row["sig_class"], str),
+        low_penetrance=bool(_required(row["low_penetrance"], int)),
+        other_terms=[t for t in terms.split("|") if t],
+        review_status=_required(row["review_status"], str), stars=_required(row["stars"], int),
+        consequence=[c for c in consequence.split(",") if c],
+        frequencies=tuple(_optional(row[k], float) for k in ("af_exac", "af_tgp", "af_esp")))
+
+
+def _observation(row: sqlite3.Row) -> _Observation:
+    filt: object = row["filter"]
+    if filt is not None and not isinstance(filt, (str, bytes)):
+        raise _unknown_build()
+    return _Observation(gt=_optional(row["gt"], str), dp=_as_count(row["dp"]),
+                        gq=_as_count(row["gq"]), filter=filt,
+                        placeholder=bool(_required(row["placeholder"], int)),
+                        g_rsid=_optional(row["g_rsid"], str))
+
+
+def _matches(gn: sqlite3.Connection) -> tuple[list[_Match], list[_Event]]:
+    """Stream one allele at a time. Every genome row at this allele joins to
+    the same ClinVar IDs, which cannot create extra votes or quality notes."""
+    found: list[_Match] = []
+    events: list[_Event] = []
+    for loc, rows in groupby(gn.execute(_JOIN_SQL), key=_location):
+        observations: dict[int, _Observation] = {}
+        records: dict[int, sqlite3.Row] = {}
         for r in rows:
-            by_row.setdefault(r["g_rowid"], []).append(r)
-        # A join to several ClinVar IDs is still only one genome observation.
-        selected, kind = _resolve_genotype(recs[0] for recs in by_row.values())
+            rowid = _required(r["g_rowid"], int)
+            if rowid not in observations:
+                observations[rowid] = _observation(r)
+            records[_required(r["cid"], int)] = r
+        selected, kind = _resolve_genotype(observations.values())
         if kind:
-            records = next(iter(by_row.values()))  # every row matches the same ClinVar IDs
-            events[loc] = (kind, max(r["stars"] for r in records), [r["cid"] for r in records])
+            stars = max(_required(r["stars"], int) for r in records.values())
+            events.append(_Event(kind, stars, list(records)))
         if selected is None:
             continue
         zyg, gcav, _ = parse_gt(selected["gt"])
         if zyg is None:  # reference call
             continue
-        recs = by_row[selected["g_rowid"]]
-        recs.sort(key=lambda r: (-r["stars"], r["variation_id"]))
-        row = dict(recs[0])
-        g_rsid = row["g_rsid"] if (row["g_rsid"] or "").lower().startswith("rs") else None
-        out.append(_F(
-            loc=loc, chrom=row["chrom"], pos=row["pos"], ref=row["ref"], alt=row["alt"],
-            rsid=row["c_rsid"] or g_rsid, g_rsid=g_rsid, gt=row["gt"], zygosity=zyg,
-            gt_caveats=gcav,
-            dp=_as_count(row["dp"]), gq=_as_count(row["gq"]), filter=row["filter"],
-            primary=row, cids=[r["cid"] for r in recs],
-            also_ids=sorted(r["variation_id"] for r in recs[1:]),
-            stars=row["stars"]))
-    return out, events
+        # A gVCF may have many reference placeholders. Decode full annotations
+        # only for an allele with a selected ALT observation.
+        ordered = sorted(map(_record, records.values()), key=lambda r: (-r.stars, r.variation_id))
+        found.append(_Match(loc, selected, zyg, gcav, ordered[0], [r.cid for r in ordered],
+                            sorted(r.variation_id for r in ordered[1:])))
+    return found, events
 
 
-def _as_count(v):
+def _as_count(v: object) -> int | None:
     """A dp/gq value from the genome row, or None when it is not a count (D27). A
     malformed value must not raise where a well-formed row answers."""
     return v if type(v) is int else None
 
 
-def _fill_call(f: _F) -> None:
-    """D27: CallQuality is built only for findings that survive the sensitive gate, so no
-    row behind the gate can decide whether the tool answers or errors."""
-    f.call = CallQuality(dp=f.dp, gq=f.gq, filter=f.filter,
-                         low_confidence=low_confidence(f.dp, f.gq, f.filter))
+_GeneRows = dict[int, list[tuple[int, str, int | None]]]
+_ConditionRows = dict[int, list[tuple[int, str, str | None, str | None]]]
 
 
-def _gene_rows(gn, cids):
-    genes, conds = {}, {}
+def _gene_rows(gn: sqlite3.Connection, cids: list[int]) -> tuple[_GeneRows, _ConditionRows]:
+    genes: _GeneRows = {}
+    conds: _ConditionRows = {}
     for chunk in _chunks(cids):
         ph = ",".join("?" * len(chunk))
         for r in gn.execute(f"SELECT variant_id, ord, symbol, gene_id FROM "
                             f"c.variant_genes WHERE variant_id IN ({ph})", chunk):
-            genes.setdefault(r[0], []).append((r[1], r[2], r[3]))
+            genes.setdefault(_required(r[0], int), []).append(
+                (_required(r[1], int), _required(r[2], str), _optional(r[3], int)))
         for r in gn.execute(f"SELECT variant_id, ord, name, mondo, medgen FROM "
                             f"c.variant_conditions WHERE variant_id IN ({ph})", chunk):
-            conds.setdefault(r[0], []).append((r[1], r[2], r[3], r[4]))
+            conds.setdefault(_required(r[0], int), []).append(
+                (_required(r[1], int), _required(r[2], str),
+                 _optional(r[3], str), _optional(r[4], str)))
     return genes, conds
 
 
-def _enrich(gn, found, events):
-    """Batched genes / conditions / GenCC rows (never one query per finding). -> (GenCC
-    rows by symbol, {event loc: set of symbols})."""
-    order = {cid: i for f in found for i, cid in enumerate(f.cids)}
-    event_cids = {c for _, _, cids in events.values() for c in cids}
-    genes, conds = _gene_rows(gn, list(order) + sorted(event_cids.difference(order)))
+def _enrich(gn: sqlite3.Connection, found: list[_Match], events: list[_Event]) -> _Gencc:
+    """Batch annotations, including symbols needed to filter quality events."""
+    cids = {cid for f in found for cid in f.cids}
+    cids.update(cid for event in events for cid in event.cids)
+    genes, conds = _gene_rows(gn, sorted(cids))
     for f in found:
-        for cid in sorted(f.cids, key=order.get):      # primary first, then the others
+        for cid in f.cids:  # already in primary-first order from _matches
             for _, sym, gid in sorted(genes.get(cid, [])):
                 if sym not in [s for s, _ in f.genes]:
                     f.genes.append((sym, gid))
@@ -878,43 +1048,44 @@ def _enrich(gn, found, events):
                 if (name, mondo, medgen) not in f.conditions:
                     f.conditions.append((name, mondo, medgen))
     symbols = sorted({s for f in found for s, _ in f.genes})
-    gencc: dict = {}
+    gencc: _Gencc = {}
     for chunk in _chunks(symbols):
         ph = ",".join("?" * len(chunk))
         for r in gn.execute(f"SELECT gene, mondo, moi FROM c.gencc WHERE gene IN ({ph})",
                             chunk):
-            gencc.setdefault(r[0], []).append((r[1], r[2]))
-    event_syms = {loc: {sym for c in cids for _, sym, _ in genes.get(c, [])}
-                  for loc, (_, _, cids) in events.items()}
-    return gencc, event_syms
+            gencc.setdefault(_required(r[0], str), []).append(
+                (_optional(r[1], str), _required(r[2], str)))
+    for event in events:
+        event.symbols = {sym for cid in event.cids for _, sym, _ in genes.get(cid, [])}
+    return gencc
 
 
-def _is_sensitive(symbols) -> bool:
+def _is_sensitive(symbols: Iterable[str]) -> bool:
     return any(s.upper() in SENSITIVE_GENES for s in symbols)
 
 
-def _partners(found, pairable):
+def _partners(found: list[_Visible], pairable: set[str]) -> None:
     """Same-gene partners: another finding sharing a symbol in `pairable` (a GenCC row or
     an ACMG entry, D20) with a different (chrom, pos, ref, alt). `found` must already
     exclude hidden sensitive findings (D19). min_stars and call quality play no part."""
-    by_gene: dict = {}
+    by_gene: dict[str, list[_Visible]] = {}
     for f in found:
         f.partners = {}
         # A haploid autosomal record cannot support a two-copy reading for
         # either finding. X and mitochondrial calls have their own rules.
         if f.cclass == "A" and f.zygosity == "haploid":
             continue
-        for sym, _ in f.genes:
+        for sym, _ in f.match.genes:
             if sym in pairable:
                 by_gene.setdefault(sym, []).append(f)
     for sym, group in by_gene.items():
         for f in group:
-            ps = [g for g in group if g.loc != f.loc]
+            ps = [g for g in group if g.match.loc != f.match.loc]
             if ps:
                 f.partners[sym] = ps
 
 
-def _condition(name, mondo, medgen, redact) -> ClinicalCondition:
+def _condition(name: str, mondo: str | None, medgen: str | None, redact: bool) -> ClinicalCondition:
     """D24 placeholder naming, then D26 withholding. A withheld name drops its condition
     ids with it: MONDO:0700269 / MedGen:CN377758 name the gene the gate hides."""
     if redact and names_sensitive_gene(name):
@@ -924,18 +1095,18 @@ def _condition(name, mondo, medgen, redact) -> ClinicalCondition:
         mondo=mondo, medgen=medgen)
 
 
-def _inheritance(inh, redact) -> list:
+def _inheritance(inh: list[InheritanceEntry], redact: bool) -> list[InheritanceEntry]:
     """The inheritance list with condition names withheld (D26); withholding can make two
     entries equal, so they are deduplicated again, in order."""
-    out = []
+    out: list[InheritanceEntry] = []
     for e in inh:
-        e = {**e, "condition": withheld(e["condition"], redact)}
-        if e not in out:
-            out.append(e)
-    return [InheritanceEntry(**e) for e in out]
+        shown = e.model_copy(update={"condition": withheld(e.condition, redact)})
+        if shown not in out:
+            out.append(shown)
+    return out
 
 
-def _sort_key(f: ClinicalFinding):
+def _sort_key(f: ClinicalFinding) -> tuple[bool, int, int, int, str, int, int, int]:
     return (not f.acmg_reportable, -f.stars,
             0 if f.zygosity in _SORT_FIRST else 1,
             1 if "low_confidence_call" in f.caveats else 0,
@@ -943,18 +1114,18 @@ def _sort_key(f: ClinicalFinding):
             _CHROM_ORDER.get(f.chrom, 99), f.pos, f.clinvar.variation_id)
 
 
-def _finding_next(f: _F) -> list[str]:
+def _finding_next(f: _Match) -> list[str]:
     """query_variant looks up the genome's own rsid column, so the rsID form is used only
     when the genome row carries that rsID; otherwise the position form."""
-    if f.g_rsid and f.g_rsid == f.rsid:
+    if f.genome_rsid and f.genome_rsid == f.rsid:
         return [f"query_variant(rsid='{f.rsid}')"]
-    return [f"query_variant(chrom='{f.chrom}', pos={f.pos})"]
+    return [f"query_variant(chrom='{f.loc.chrom}', pos={f.loc.pos})"]
 
 
 _STAR_GRADE = {4: "A", 3: "A", 2: "B", 1: "C"}
 
 
-def _claim_grade(stars, review_status, low_penetrance) -> tuple:
+def _claim_grade(stars: int, review_status: str, low_penetrance: bool) -> tuple[str, str]:
     """-> (grade, basis) for one finding (claim-evidence spec §10). `significance` can
     only be Pathogenic / Likely pathogenic / Pathogenic-Likely pathogenic here
     (build_clinvar.py `_KEEP_TERMS` drops risk-allele classifications), so the cap can
@@ -975,31 +1146,24 @@ def _claim_grade(stars, review_status, low_penetrance) -> tuple:
     return grade, basis
 
 
-def _render(f: _F, M, G, inh, conflicts, acmg, min_stars, redact) -> ClinicalFinding:
-    """One shown finding. `redact` is the D26 condition-name decision only (D28); the
-    sensitive gate has already removed every finding it hides before this runs."""
-    p = f.primary
-    cons = set((p["consequence"] or "").split(",")) - {""}
-    partners = list({id(g): g for ps in f.partners.values() for g in ps}.values())
-    tokens = list(f.gt_caveats)
-    if f.call.low_confidence:
-        tokens.append("low_confidence_call")
-    if p["low_penetrance"]:
-        tokens.append("low_penetrance")
-    if is_common((p["af_exac"], p["af_tgp"], p["af_esp"])):
-        tokens.append("common_variant")
-    if f.cclass == "Mt":
-        tokens.append("heteroplasmy")
-    if any(g.stars < min_stars for g in partners):
-        tokens.append("partner_below_min_stars")
-    if any(g.call.low_confidence for g in partners):
-        tokens.append("partner_call_low_confidence")
-    if f.stars == 1:
-        tokens.append("single_submitter")
-    if all(name in _UNSPECIFIED for name, _, _ in f.conditions):     # D24
-        tokens.append("condition_not_specified")
-    genes, notes = [], []
-    for sym, gid in f.genes:
+@dataclass(frozen=True)
+class _Interpretation:
+    finding: _Visible
+    modes: _Modes
+    token: str
+    genes: list[ClinicalGene]
+    rule_notes: list[str]
+
+
+def _interpret_finding(f: _Visible, gencc: _Gencc, acmg: Acmg | None) -> _Interpretation:
+    """Resolve inheritance, partner and ACMG rules using the original condition IDs."""
+    modes = compute_modes([s for s, _ in f.match.genes],
+                          [(n, m) for n, m, _ in f.match.conditions], gencc, acmg)
+    loc = f.match.loc
+    cons = set(f.match.primary.consequence)
+    genes: list[ClinicalGene] = []
+    notes: list[str] = []
+    for sym, gid in f.match.genes:
         if acmg is None:
             genes.append(ClinicalGene(symbol=sym, gene_id=gid))
             continue
@@ -1007,12 +1171,13 @@ def _render(f: _F, M, G, inh, conflicts, acmg, min_stars, redact) -> ClinicalFin
         if e is None:
             genes.append(ClinicalGene(symbol=sym, gene_id=gid, on_acmg_list=False))
             continue
-        if sym in conflicts:                                          # D21
+        note: str | None
+        if sym in modes.conflicts:                                          # D21
             met, note = None, RECESSIVE_CONDITION_NOTE
         else:
             met = acmg_rule_met(e["rule"], e, {
-                "consequence": cons, "zygosity": f.zygosity, "chrom": f.chrom,
-                "pos": f.pos, "ref": f.ref, "alt": f.alt, "has_partner": sym in f.partners})
+                "consequence": cons, "zygosity": f.zygosity, "chrom": loc.chrom,
+                "pos": loc.pos, "ref": loc.ref, "alt": loc.alt, "has_partner": sym in f.partners})
             note = None
             if met is not True:
                 note = (NO_CONSEQUENCE_NOTE if e["rule"] == "truncating_only" and not cons
@@ -1022,37 +1187,71 @@ def _render(f: _F, M, G, inh, conflicts, acmg, min_stars, redact) -> ClinicalFin
         genes.append(ClinicalGene(symbol=sym, gene_id=gid, on_acmg_list=True,
                                   acmg_inheritance=e["inheritance"], acmg_rule=e["rule"],
                                   acmg_rule_met=met, acmg_rule_note=note))
-    if notes:
+    token = interpret(f.cclass, f.zygosity, modes.matched, modes.all_modes,
+                      bool(f.partners), f.match.primary.low_penetrance)
+    return _Interpretation(f, modes, token, genes, notes)
+
+
+def _finding_caveats(result: _Interpretation, partners: list[_Visible],
+                     min_stars: int) -> list[str]:
+    f = result.finding
+    p = f.match.primary
+    tokens = list(f.caveats)
+    if f.call.low_confidence:
+        tokens.append("low_confidence_call")
+    if p.low_penetrance:
+        tokens.append("low_penetrance")
+    if is_common(p.frequencies):
+        tokens.append("common_variant")
+    if f.cclass == "Mt":
+        tokens.append("heteroplasmy")
+    if any(g.match.primary.stars < min_stars for g in partners):
+        tokens.append("partner_below_min_stars")
+    if any(g.call.low_confidence for g in partners):
+        tokens.append("partner_call_low_confidence")
+    if p.stars == 1:
+        tokens.append("single_submitter")
+    if all(name in _UNSPECIFIED for name, _, _ in f.match.conditions):     # D24
+        tokens.append("condition_not_specified")
+    if result.rule_notes:
         tokens.append("acmg_rule_note")
-    caveats = caveats_for(tokens)
-    texts = [" ".join(notes) if t == "acmg_rule_note" else CAVEAT_TEXT[t] for t in caveats]
-    token = interpret(f.cclass, f.zygosity, M, G, bool(f.partners), p["low_penetrance"])
-    grade, grade_basis = _claim_grade(f.stars, p["review_status"], p["low_penetrance"])
-    vid = p["variation_id"]
+    return caveats_for(tokens)
+
+
+def _render(result: _Interpretation, min_stars: int, redact: bool) -> ClinicalFinding:
+    """Redact condition names only after all interpretation decisions (D26, D28)."""
+    f = result.finding
+    match = f.match
+    p = match.primary
+    loc = match.loc
+    partners = list({g.match.loc: g for ps in f.partners.values() for g in ps}.values())
+    caveats = _finding_caveats(result, partners, min_stars)
+    texts = [CAVEAT_TEXT[t] or " ".join(result.rule_notes) for t in caveats]
+    grade, grade_basis = _claim_grade(p.stars, p.review_status, p.low_penetrance)
+    vid = p.variation_id
     return ClinicalFinding(
-        id=f"clinvar:{vid}", chrom=f.chrom, pos=f.pos, ref=f.ref, alt=f.alt, rsid=f.rsid,
-        genes=genes,
+        id=f"clinvar:{vid}", chrom=loc.chrom, pos=loc.pos, ref=loc.ref, alt=loc.alt,
+        rsid=match.rsid, genes=result.genes,
         conditions=[_condition(name, mondo, medgen, redact)
-                    for name, mondo, medgen in f.conditions],
-        significance=SIGNIFICANCE[p["sig_class"]], low_penetrance=bool(p["low_penetrance"]),
-        other_terms=[t for t in (p["other_terms"] or "").split("|") if t],
-        stars=f.stars, review_status=p["review_status"],
-        review_status_plain=REVIEW_STATUS_PLAIN[f.stars],
-        molecular_consequence=[c for c in (p["consequence"] or "").split(",") if c],
-        zygosity=f.zygosity, gt=f.gt, call=f.call,
-        clinvar=ClinVarRef(variation_id=vid, allele_id=p["allele_id"],
+                    for name, mondo, medgen in match.conditions],
+        significance=SIGNIFICANCE[p.sig_class], low_penetrance=p.low_penetrance,
+        other_terms=p.other_terms, stars=p.stars, review_status=p.review_status,
+        review_status_plain=REVIEW_STATUS_PLAIN[p.stars],
+        molecular_consequence=p.consequence,
+        zygosity=f.zygosity, gt=match.observation["gt"], call=f.call,
+        clinvar=ClinVarRef(variation_id=vid, allele_id=p.allele_id,
                            url=f"https://www.ncbi.nlm.nih.gov/clinvar/variation/{vid}/",
-                           also_variation_ids=f.also_ids),
-        inheritance=_inheritance(inh, redact),
-        interpretation=token, interpretation_text=INTERPRETATION_TEXT[token],
+                           also_variation_ids=match.also_ids),
+        inheritance=_inheritance(result.modes.inheritance, redact),
+        interpretation=result.token, interpretation_text=INTERPRETATION_TEXT[result.token],
         grade=grade, basis=grade_basis,
-        acmg_reportable=any(g.acmg_rule_met is True for g in genes),
-        same_gene_partners=sorted({g.primary["variation_id"] for g in partners}),
-        caveats=caveats, caveat_text=texts, next=_finding_next(f))
+        acmg_reportable=any(g.acmg_rule_met is True for g in result.genes),
+        same_gene_partners=sorted({g.match.primary.variation_id for g in partners}),
+        caveats=caveats, caveat_text=texts, next=_finding_next(match))
 
 
-def _validate(min_stars, gene, acmg_only, include_sensitive,
-              show_withheld_condition_names, limit, offset):
+def _validate(min_stars: int, gene: str | None, acmg_only: bool, include_sensitive: bool,
+              show_withheld_condition_names: bool, limit: int, offset: int) -> Filters:
     if type(min_stars) is not int or not 1 <= min_stars <= 4:
         raise GenoscopeError(f"invalid min_stars {min_stars!r}; choose an integer 1-4 "
                              "(0-star records are never reported)")
@@ -1061,47 +1260,37 @@ def _validate(min_stars, gene, acmg_only, include_sensitive,
     if type(offset) is not int or offset < 0:
         raise GenoscopeError(f"invalid offset {offset!r}; choose 0 or more")
     gene_raw = gene.strip() if isinstance(gene, str) else None
-    return gene_raw or None
+    return Filters(min_stars=min_stars, gene=gene_raw or None, acmg_only=bool(acmg_only),
+                   include_sensitive=bool(include_sensitive),
+                   show_withheld_condition_names=bool(show_withheld_condition_names))
 
 
-def _clinical_variants(min_stars=1, gene=None, acmg_only=False, include_sensitive=True,
-                       show_withheld_condition_names=False,
-                       limit=10, offset=0) -> ClinicalVariantsOut:
-    gene_raw = _validate(min_stars, gene, acmg_only, include_sensitive,
-                         show_withheld_condition_names, limit, offset)
-    gene_key = gene_raw.upper() if gene_raw else None
-    acmg_only, include_sensitive = bool(acmg_only), bool(include_sensitive)
-    show_names = bool(show_withheld_condition_names)
-    acmg = _load_acmg()
-    if acmg_only and acmg is None:
-        raise GenoscopeError("the ACMG list could not be loaded, so acmg_only cannot be "
-                             "applied", entity="acmg",
-                             suggestion="call clinical_variants() without acmg_only")
-    gate_closed = not include_sensitive
-    # D28: the narrow opt-in switches off the D26 condition-name redaction and nothing
-    # else. `gate_closed` keeps deciding which findings exist at all, so a finding whose
-    # own gene is sensitive is still removed, uncounted on a filtered query, and never
-    # rendered -- `redact` is read only for findings that survived the gate.
-    redact = gate_closed and not show_names
-    filtered = bool(gene_key) or acmg_only
-    # D18: hidden sensitive findings are counted only on the unfiltered query. D14: a
-    # direct query for a sensitive gene gets one fixed note and nothing that depends on
-    # that gene's content.
-    count_sensitive = gate_closed and not filtered
-    sensitive_gene_query = gate_closed and gene_key in SENSITIVE_GENES
-    args = {"gene": gene_raw, "acmg_only": acmg_only, "min_stars": min_stars,
-            "include_sensitive": include_sensitive,
-            "show_withheld_condition_names": show_names}
+@dataclass(frozen=True)
+class _Evidence:
+    catalog: _Catalog
+    visible: list[_Match]
+    sensitive_count: int
+    events: list[_Event]
+    gencc: _Gencc
+    gene_in_catalog: bool
+    sex: SexCheckOut | None
+    sex_notes: list[str]
+    wgs: bool
+
+
+def _load_evidence(filters: Filters) -> _Evidence:
+    """Finish the indexed join and batched reads before interpreting findings."""
+    gene_key = filters.gene_key
     notes: list[str] = []
     with closing(config.connect_ro("genome")) as gn:     # NotFound -> standard error
-        cat_path, meta, gencc_empty = _open_catalog()
+        catalog = _open_catalog()
         try:
-            gn.execute("ATTACH DATABASE ? AS c", (f"file:{cat_path}?mode=ro",))
+            gn.execute("ATTACH DATABASE ? AS c", (f"file:{catalog.path}?mode=ro",))
             try:
                 found, events = _matches(gn)
-                gencc, event_syms = _enrich(gn, found, events)
+                gencc = _enrich(gn, found, events)
                 gene_in_catalog = True
-                if gene_key and not sensitive_gene_query:
+                if gene_key and not filters.sensitive_query:
                     gene_in_catalog = gn.execute(
                         "SELECT 1 FROM c.variant_genes WHERE upper(symbol) = ? LIMIT 1",
                         (gene_key,)).fetchone() is not None
@@ -1109,15 +1298,12 @@ def _clinical_variants(min_stars=1, gene=None, acmg_only=False, include_sensitiv
                 gn.execute("DETACH DATABASE c")
         except sqlite3.DatabaseError:
             raise _unknown_build() from None
-        for f in found:
-            f.sensitive = _is_sensitive(s for s, _ in f.genes)
-            f.cclass = chrom_class(f.chrom, f.pos)
-        # D19: with the gate closed, hidden sensitive findings take no further part.
-        visible = [f for f in found if not (gate_closed and f.sensitive)]
-        for f in visible:
-            _fill_call(f)           # D27: never for a finding behind the gate
+        # D19: only visible findings may prompt a sex check or acquire call quality.
+        visible = [f for f in found if filters.include_sensitive or
+                   not _is_sensitive(s for s, _ in f.genes)]
+        sensitive_count = 0 if filters.narrowed else len(found) - len(visible)
         sex = None
-        if any(f.cclass == "X" for f in visible):
+        if any(chrom_class(f.loc.chrom, f.loc.pos) == "X" for f in visible):
             try:
                 inferred = _sex_inferred(gn, notes)
             except (sqlite3.Error, KeyError, TypeError, ValueError):
@@ -1126,82 +1312,88 @@ def _clinical_variants(min_stars=1, gene=None, acmg_only=False, include_sensitiv
                              "reported as called")
             sex = SexCheckOut(inferred=inferred)
         wgs = looks_like_wgs(gn)
-    male = sex is not None and sex.inferred == "male"
-    for f in visible:
-        f.zygosity, extra = apply_sex(f.zygosity, f.cclass, male)
-        f.gt_caveats = f.gt_caveats + extra
-    pairable = set(gencc) | (set(acmg.genes) if acmg else set())
-    _partners(visible, pairable)
+    return _Evidence(catalog, visible, sensitive_count, events, gencc, gene_in_catalog,
+                     sex, notes, wgs)
 
-    # Gates: caller narrowing (uncounted), then the sensitive gate, then stars.
-    cands = found
-    if gene_key:
-        cands = [f for f in cands if gene_key in {s.upper() for s, _ in f.genes}]
-    if acmg_only:
-        cands = [f for f in cands if any(s in acmg.genes for s, _ in f.genes)]
-    held = HeldBack()
-    shown: list[_F] = []
-    for f in cands:
-        if gate_closed and f.sensitive:
-            if count_sensitive:
-                held.sensitive_genes += 1
-        elif f.stars < min_stars:
+
+def _visible_call(match: _Match, male: bool) -> _Visible:
+    row = match.observation
+    dp, gq, filt = row["dp"], row["gq"], row["filter"]
+    call = CallQuality(dp=dp, gq=gq, filter=filt.decode() if isinstance(filt, bytes) else filt,
+                       low_confidence=low_confidence(dp, gq, filt))
+    cclass = chrom_class(match.loc.chrom, match.loc.pos)
+    zygosity, extra = apply_sex(match.zygosity, cclass, male)
+    return _Visible(match, cclass, zygosity, match.gt_caveats + extra, call)
+
+
+def _select(evidence: _Evidence, filters: Filters,
+            acmg: Acmg | None) -> tuple[list[_Interpretation], HeldBack]:
+    """Pair across all visible calls before narrowing by gene and stars (D19–20)."""
+    male = evidence.sex is not None and evidence.sex.inferred == "male"
+    visible = [_visible_call(match, male) for match in evidence.visible]
+    _partners(visible, set(evidence.gencc) | (set(acmg.genes) if acmg else set()))
+    held = HeldBack(sensitive_genes=evidence.sensitive_count)
+    shown = []
+    for f in visible:
+        if not filters.accepts({s for s, _ in f.match.genes}, acmg):
+            continue
+        if f.match.primary.stars < filters.min_stars:
             held.below_min_stars += 1
         else:
-            shown.append(f)
-    findings = []
-    for f in shown:
-        M, G, inh, conflicts = compute_modes(
-            [s for s, _ in f.genes], [(n, m) for n, m, _ in f.conditions], gencc, acmg)
-        findings.append(_render(f, M, G, inh, conflicts, acmg, min_stars, redact))
-    findings.sort(key=_sort_key)
-    total = len(findings)
-    page = findings[offset:offset + limit]
+            shown.append(_interpret_finding(f, evidence.gencc, acmg))
+    return shown, held
 
-    nxt = []
-    if held.below_min_stars:
-        held.below_min_stars_call = held_back_call(args, {"min_stars": 1})
-        nxt.append(held.below_min_stars_call)
-    if held.sensitive_genes:
-        held.sensitive_genes_call = held_back_call(args, {"include_sensitive": True})
-        nxt.append(held.sensitive_genes_call)
 
-    notes.insert(0, SOURCE_NOTE.format(date=meta["clinvar_release"],
-                                       gencc=meta.get("gencc_run_date") or "unknown"))
-    if sensitive_gene_query:
-        notes.append(SENSITIVE_GENE_QUERY_NOTE)
-    elif gate_closed and filtered:
-        notes.append(FILTERED_SENSITIVE_NOTE.format(
-            call=held_back_call(args, {"include_sensitive": True})))
-    # Even a quality note or an empty result must respect the sensitive gate.
-    # The existing no-call count covers the whole genome before query filters.
-    counts = Counter()
-    for loc, (kind, stars, _) in events.items():
-        syms = event_syms[loc]
-        if gate_closed and _is_sensitive(syms):
+def _event_counts(events: list[_Event], filters: Filters,
+                  acmg: Acmg | None) -> Counter[_EventKind]:
+    """All quality notes respect the sensitive gate. No-calls remain genome-wide."""
+    counts: Counter[_EventKind] = Counter()
+    for event in events:
+        if not filters.include_sensitive and _is_sensitive(event.symbols):
             continue
-        if kind != "no_call":
-            if stars < min_stars or (gene_key and gene_key not in {s.upper() for s in syms}):
-                continue
-            if acmg_only and not syms.intersection(acmg.genes):
-                continue
-        counts[kind] += 1
-    if total == 0 and not sensitive_gene_query and not counts["conflicting"]:
+        if event.kind != "no_call" and (event.stars < filters.min_stars
+                                        or not filters.accepts(event.symbols, acmg)):
+            continue
+        counts[event.kind] += 1
+    return counts
+
+
+def _selection_notes(evidence: _Evidence, filters: Filters, held: HeldBack,
+                     total: int, counts: Counter[_EventKind]) -> list[str]:
+    """A filtered sensitive query and an unresolved site must not imply a negative."""
+    notes: list[str] = []
+    min_stars = filters.min_stars
+    if filters.sensitive_query:
+        notes.append(SENSITIVE_GENE_QUERY_NOTE)
+    elif not filters.include_sensitive and filters.narrowed:
+        notes.append(FILTERED_SENSITIVE_NOTE.format(
+            call=held_back_call(filters.model_dump(), {"include_sensitive": True})))
+    if total == 0 and not filters.sensitive_query and not counts["conflicting"]:
         if held.below_min_stars or held.sensitive_genes:
             notes.append(f"all {held.below_min_stars + held.sensitive_genes} matching "
                          "finding(s) are held back by the current settings (see "
                          "held_back); this is not a negative result")
-        elif not gene_in_catalog:
-            notes.append(f"no ClinVar P/LP records for gene {gene_raw} in this catalog")
+        elif not evidence.gene_in_catalog:
+            notes.append(f"no ClinVar P/LP records for gene {filters.gene} in this catalog")
         else:
             notes.append(f"no matching P/LP ClinVar variants at >= {min_stars} stars" +
                          (" outside the genes that carry a second opt-in"
-                          if gate_closed and filtered else ""))
+                          if not filters.include_sensitive and filters.narrowed else ""))
     if held.below_min_stars:
         notes.append(f"{held.below_min_stars} finding(s) with fewer than {min_stars} "
                      "stars were not shown; see held_back.below_min_stars_call")
     if held.sensitive_genes:
         notes.append(SENSITIVE_NOTE.format(n=held.sensitive_genes))
+    return notes
+
+
+def _response_notes(evidence: _Evidence, filters: Filters, held: HeldBack,
+                    total: int, acmg: Acmg | None) -> list[str]:
+    counts = _event_counts(evidence.events, filters, acmg)
+    notes = [SOURCE_NOTE.format(date=evidence.catalog.release,
+                                gencc=evidence.catalog.gencc_run_date or "unknown"),
+             *evidence.sex_notes]
+    notes.extend(_selection_notes(evidence, filters, held, total, counts))
     if n_nocall := counts["no_call"]:
         notes.append(f"{n_nocall} catalog sites had a no-call genotype and were not "
                      "assessed")
@@ -1213,29 +1405,66 @@ def _clinical_variants(min_stars=1, gene=None, acmg_only=False, include_sensitiv
         notes.append(f"Conflicting calls at {resolved} catalog site(s) were resolved using "
                      "the one call that passed filters and had the best support from genotype "
                      "quality and read depth. A reference genotype produces no finding.")
-    if not wgs:
+    if not evidence.wgs:
         notes.append(NON_WGS_NOTE)
-    if gencc_empty:
+    if evidence.catalog.gencc_empty:
         notes.append(NO_GENCC_NOTE)
     if acmg is None:
         notes.append(ACMG_DEGRADED_NOTE)
 
+    return notes
+
+
+def _response(evidence: _Evidence, filters: Filters, held: HeldBack,
+              shown: list[_Interpretation], acmg: Acmg | None,
+              limit: int, offset: int) -> ClinicalVariantsOut:
+    # D28: the narrow opt-in affects only condition names on already visible findings.
+    redact = not filters.include_sensitive and not filters.show_withheld_condition_names
+    findings = [_render(result, filters.min_stars, redact) for result in shown]
+    findings.sort(key=_sort_key)
+    total = len(findings)
+    page = findings[offset:offset + limit]
+    args = filters.model_dump()
+    nxt = []
+    if held.below_min_stars:
+        held.below_min_stars_call = held_back_call(args, {"min_stars": 1})
+        nxt.append(held.below_min_stars_call)
+    if held.sensitive_genes:
+        held.sensitive_genes_call = held_back_call(args, {"include_sensitive": True})
+        nxt.append(held.sensitive_genes_call)
+
+    catalog = evidence.catalog
+    notes = _response_notes(evidence, filters, held, total, acmg)
     out = ClinicalVariantsOut(
-        clinvar_release=meta["clinvar_release"], catalog_built_at=meta.get("built_at"),
-        gencc_run_date=meta.get("gencc_run_date"), total_matches=total,
+        clinvar_release=catalog.release, catalog_built_at=catalog.built_at,
+        gencc_run_date=catalog.gencc_run_date, total_matches=total,
         returned=len(page), offset=offset,
-        filters=Filters(min_stars=min_stars, gene=gene_raw, acmg_only=acmg_only,
-                        include_sensitive=include_sensitive,
-                        show_withheld_condition_names=show_names),
+        filters=filters,
         held_back=held,
         acmg=(AcmgSummary(version=acmg.version, genes_on_list=len(acmg.genes),
                           reportable_findings=sum(f.acmg_reportable for f in findings))
               if acmg is not None else None),
-        sex_check=sex,
-        statement=STATEMENT.format(date=meta["clinvar_release"]),
+        sex_check=evidence.sex,
+        statement=STATEMENT.format(date=catalog.release),
         cannot_see=list(CANNOT_SEE), findings=page, notes=notes, next=nxt)
     out._page_order = ordered_digest((item.id, item.clinvar.variation_id) for item in findings)
     return out
+
+
+def _clinical_variants(min_stars: int = 1, gene: str | None = None,
+                       acmg_only: bool = False, include_sensitive: bool = True,
+                       show_withheld_condition_names: bool = False,
+                       limit: int = 10, offset: int = 0) -> ClinicalVariantsOut:
+    filters = _validate(min_stars, gene, acmg_only, include_sensitive,
+                        show_withheld_condition_names, limit, offset)
+    acmg = _load_acmg()
+    if acmg_only and acmg is None:
+        raise GenoscopeError("the ACMG list could not be loaded, so acmg_only cannot be "
+                             "applied", entity="acmg",
+                             suggestion="call clinical_variants() without acmg_only")
+    evidence = _load_evidence(filters)
+    shown, held = _select(evidence, filters, acmg)
+    return _response(evidence, filters, held, shown, acmg, limit, offset)
 
 
 @mcp.tool()

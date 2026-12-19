@@ -42,6 +42,7 @@ select = ["F401", "F811", "F821", "F823"]
 [tool.mypy]
 python_version = "3.12"
 files = [
+    "build_clinvar.py",
     "build_prs_precomputed.py",
     "build_pubtypes.py",
     "ncbi_eutils.py",
@@ -56,6 +57,7 @@ files = [
     "mcp_server/artifacts.py",
     "mcp_server/availability.py",
     "mcp_server/call_quality.py",
+    "mcp_server/clinical.py",
     "mcp_server/config.py",
     "mcp_server/coordinates.py",
     "mcp_server/coverage.py",

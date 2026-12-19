@@ -11,13 +11,6 @@
     "build_callable_regions.py": {
       "no-untyped-def": 6
     },
-    "build_clinvar.py": {
-      "arg-type": 1,
-      "call-overload": 1,
-      "no-untyped-def": 21,
-      "union-attr": 1,
-      "var-annotated": 4
-    },
     "build_finer_ancestry.py": {
       "assignment": 1,
       "no-untyped-def": 64,
@@ -103,13 +96,6 @@
     "mcp_server/auth_server.py": {
       "import-untyped": 2
     },
-    "mcp_server/clinical.py": {
-      "arg-type": 4,
-      "assignment": 1,
-      "no-untyped-def": 28,
-      "union-attr": 3,
-      "var-annotated": 4
-    },
     "mcp_server/finer_ancestry.py": {
       "arg-type": 1,
       "assignment": 12,
@@ -194,9 +180,6 @@
     },
     "mcp_server/app.py": {
       "B010": 2
-    },
-    "mcp_server/clinical.py": {
-      "C901 _clinical_variants": 1
     },
     "mcp_server/config.py": {
       "F402": 1
