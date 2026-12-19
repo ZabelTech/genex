@@ -29,7 +29,7 @@ import string
 import sys
 
 
-def parse_line(line: str, ordinal: int):
+def parse_line(line: str, ordinal: int) -> tuple[str, int, int, int] | None:
     """One BED-like line -> (chrom, start_1based, end, block_id), or None for
     blank/comment lines. Raises ValueError on a malformed row (fail loud)."""
     line = line.rstrip("\n")

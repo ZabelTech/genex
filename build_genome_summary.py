@@ -28,7 +28,7 @@ from mcp_server.variant_stats import variant_stats
 KEY = "genome_summary_stats"
 
 
-def main(argv=None) -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--genome", help="genome DB (default: config genome)")
     args = ap.parse_args(argv)

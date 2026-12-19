@@ -1,13 +1,5 @@
 {
   "mypy": {
-    "build_allele_freq.py": {
-      "arg-type": 1,
-      "assignment": 1,
-      "attr-defined": 1,
-      "call-overload": 3,
-      "no-untyped-def": 9,
-      "var-annotated": 3
-    },
     "build_callable_regions.py": {
       "no-untyped-def": 6
     },
@@ -16,31 +8,12 @@
       "no-untyped-def": 64,
       "var-annotated": 3
     },
-    "build_gene_lookup.py": {
-      "union-attr": 1
-    },
-    "build_genome_summary.py": {
-      "no-untyped-def": 1
-    },
-    "build_gwas.py": {
-      "no-untyped-def": 19,
-      "var-annotated": 2
-    },
-    "build_ld_blocks.py": {
-      "no-untyped-def": 1
-    },
     "build_lineage_data.py": {
       "assignment": 1,
       "call-overload": 2,
       "no-untyped-def": 55,
       "union-attr": 2,
       "var-annotated": 12
-    },
-    "build_litvar.py": {
-      "no-untyped-def": 1
-    },
-    "build_mesh.py": {
-      "var-annotated": 1
     },
     "build_pgx_data.py": {
       "arg-type": 1,
@@ -49,9 +22,6 @@
       "no-untyped-def": 21,
       "return-value": 1,
       "var-annotated": 1
-    },
-    "build_pop_freq.py": {
-      "no-untyped-def": 5
     },
     "build_prs_distributions.py": {
       "arg-type": 1,
@@ -67,15 +37,6 @@
     },
     "build_prs_performance.py": {
       "no-untyped-def": 6
-    },
-    "build_search_index.py": {
-      "no-untyped-def": 3
-    },
-    "build_snpedia.py": {
-      "no-untyped-def": 2
-    },
-    "build_snpedia_db.py": {
-      "no-untyped-def": 2
     },
     "estimate_callable_regions.py": {
       "no-untyped-def": 4
@@ -138,28 +99,13 @@
     "mcp_server/vocabulary.py": {
       "no-untyped-def": 3
     },
-    "pmc_fulltext.py": {
-      "union-attr": 1
-    },
-    "prepare_catalogs.py": {
-      "no-untyped-def": 4
-    },
     "prs_catalog_build.py": {
       "no-untyped-def": 11
-    },
-    "rsid_to_pmid.py": {
-      "no-untyped-def": 1
     }
   },
   "ruff": {
-    "build_allele_freq.py": {
-      "C901 _stream_sites": 1
-    },
     "build_finer_ancestry.py": {
       "B905": 1
-    },
-    "build_gwas.py": {
-      "F841": 1
     },
     "build_lineage_data.py": {
       "B023": 1,
@@ -229,9 +175,6 @@
     },
     "mcp_server/variant_stats.py": {
       "B905": 1
-    },
-    "pmc_fulltext.py": {
-      "C901 main": 1
     },
     "webapp.py": {
       "B008": 1

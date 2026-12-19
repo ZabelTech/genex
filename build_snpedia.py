@@ -31,6 +31,7 @@ import re
 import sqlite3
 import sys
 import time
+from collections.abc import Iterator
 from datetime import datetime, timezone
 
 DUMP_PATH = "data/snpedia_mirror.sql.gz"
@@ -44,14 +45,14 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 """
 
 
-def normalize_rsid(value) -> str | None:
+def normalize_rsid(value: object) -> str | None:
     if not value:
         return None
     m = RSID_RE.match(str(value).strip())
     return f"rs{int(m.group(1))}" if m else None
 
 
-def iter_wanted_statements(gz_path: str):
+def iter_wanted_statements(gz_path: str) -> Iterator[str]:
     """Yield the CREATE TABLE + INSERT statements for the WANT tables only.
 
     CREATE TABLE spans several lines (terminated by a line ending ');'); the

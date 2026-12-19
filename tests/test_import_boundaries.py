@@ -14,7 +14,12 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 BLOCKED = ("mcp", "fastapi", "mcp_server.app", "mcp_server.server", "mcp_server.tools", "webapp")
-OFFLINE = ("build_clinvar",
+OFFLINE = ("pmid_metadata", "prepare_catalogs", "rsid_to_pmid",
+           "build_snpedia_db", "ncbi_eutils", "pmc_fulltext",
+           "build_pubtypes", "build_search_index", "build_snpedia",
+           "build_ld_blocks", "build_litvar", "build_mesh", "build_pop_freq",
+           "build_allele_freq", "build_gene_lookup", "build_gwas",
+           "build_clinvar",
            "build_prs_distributions", "build_prs_precomputed", "mcp_server.prs_refresh",
            "build_genome_summary", "mcp_server.config", "mcp_server.coverage",
            "mcp_server.call_quality", "mcp_server.loci", "mcp_server.errors",

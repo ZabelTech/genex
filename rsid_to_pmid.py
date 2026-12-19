@@ -36,6 +36,7 @@ import sqlite3
 import sys
 import urllib.error
 import urllib.parse
+from typing import TextIO
 
 import ncbi_eutils as ncbi
 from mcp_server.artifacts import Counts
@@ -290,7 +291,7 @@ def run(rsids: list[str], sources: set[str], params: dict[str, str],
     return dbsnp, litvar, dbsnp_failed, litvar_failed
 
 
-def write_tsv(out, rsids: list[str],
+def write_tsv(out: TextIO, rsids: list[str],
               hits_by_source: dict[str, dict[str, set[str]]]
               ) -> tuple[int, dict[str, int]]:
     """Write rsid/pmid/source rows from an ordered {source: {rsid: {pmid}}} map.
