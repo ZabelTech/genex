@@ -1,5 +1,6 @@
 """Verify default Ruff and mypy discovery from the checkout root."""
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -9,6 +10,16 @@ from mypy.main import process_options
 
 
 PACKAGES = ("mcp_server", "mcp_oauth", "pyliftover")
+RUFF_EXEMPTIONS = {
+    # These imports register the public MCP interface. See test_interface_contract.
+    ("mcp_server/server.py", "F401", f"`.{module}` imported but unused")
+    for module in ("tools", "clinical", "resources", "vocabulary", "prompts", "pgx", "lineage")
+} | {
+    # These instance hooks are exercised by test_service_auth and test_publication_sessions.
+    ("mcp_server/app.py", "B010", "mcp._mcp_server.run = _run_session"),
+    ("mcp_server/app.py", "B010",
+     "mcp._mcp_server.create_initialization_options = _create_init_options_list_changed"),
+}
 
 
 def in_scope(path):
@@ -32,6 +43,31 @@ def expected_sources():
     return paths
 
 
+def check_ruff_exemptions():
+    result = subprocess.run(
+        [sys.executable, "-m", "ruff", "check", "--ignore-noqa", "--output-format=json-lines"],
+        capture_output=True, text=True,
+    )
+    if result.returncode not in (0, 1):
+        raise SystemExit(result.stderr or f"Ruff failed with exit {result.returncode}")
+    remaining = RUFF_EXEMPTIONS.copy()
+    unexpected = []
+    for line in result.stdout.splitlines():
+        diagnostic = json.loads(line)
+        path = str(Path(diagnostic["filename"]).relative_to(Path.cwd()))
+        rule = diagnostic["code"]
+        message = diagnostic["message"]
+        if rule == "B010" and diagnostic["fix"]:
+            message = diagnostic["fix"]["edits"][0]["content"]
+        identity = (path, rule, message)
+        if identity in remaining:
+            remaining.remove(identity)
+        else:
+            unexpected.append(f"{path}:{diagnostic['location']['row']}: {rule} {message}")
+    if unexpected:
+        raise SystemExit("Unexpected Ruff diagnostics with noqa disabled:\n" + "\n".join(unexpected))
+
+
 def check():
     expected = expected_sources()
     output = subprocess.check_output(
@@ -48,6 +84,7 @@ def check():
             missing.append(f"{checker} scope missing: {omitted}")
     if missing:
         raise SystemExit("\n".join(missing))
+    check_ruff_exemptions()
     print(f"Ruff and mypy cover all {len(expected)} application sources and stubs")
 
 

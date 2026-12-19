@@ -37,12 +37,16 @@ class StaticScopeTests(unittest.TestCase):
             self.assertIn(error, log)
 
     def test_new_sources_and_stubs_are_checked_without_git(self):
+        self.write("new_builder.py", "")
+        self.write("mcp_server/nested/module.py", "")
+        self.write("mcp_oauth/resource_server.pyi", "")
+        self.assertFalse((self.root / ".git").exists())
+        self.check(CHECK)
+
         self.write("new_builder.py", "answer: int = 'wrong'\n")
         self.write("mcp_server/nested/module.py", "answer: int = missing\n")
         self.write("mcp_oauth/resource_server.pyi", "def token() -> Unknown: ...\n")
         self.write("pyliftover/__init__.pyi", "def convert() -> Unknown: ...\n")
-        self.assertFalse((self.root / ".git").exists())
-        self.check(CHECK)
         self.check("-m", "mypy", errors=("new_builder.py:1: error:", "[assignment]"))
         self.check("-m", "ruff", "check", "--output-format=concise", errors=(
             "mcp_server/nested/module.py:1:15: F821",
@@ -85,6 +89,14 @@ class StaticScopeTests(unittest.TestCase):
     def test_ruff_rejects_undefined_names_and_bugbear_violations(self):
         self.write("clean.py", "answer = missing\npaired = list(zip([1], [2]))\n")
         self.check("-m", "ruff", "check", errors=("F821", "B905"))
+
+    def test_new_suppression_is_rejected_even_for_an_exempt_file_and_rule(self):
+        registration = "from . import tools as _tools  # noqa: F401\n"
+        self.write("mcp_server/server.py", registration)
+        self.check(CHECK)
+        self.write("mcp_server/server.py", registration + "from . import extra as _extra  # noqa: F401\n")
+        self.check("-m", "ruff", "check")
+        self.check(CHECK, errors=("mcp_server/server.py:2: F401 `.extra` imported but unused",))
 
     def test_complexity_limit_is_twenty(self):
         def function(decisions):
