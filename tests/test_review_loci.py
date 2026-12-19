@@ -14,6 +14,7 @@ from itertools import permutations
 from pathlib import Path
 from unittest.mock import patch
 
+from tests.test_variant_identity import CATALOG_SCHEMA
 from tests.interface_contract import next_args
 from mcp_server import genome_context, genotype_calls
 from mcp_server.schemas import ErrorOut
@@ -43,6 +44,7 @@ class LocusTests(unittest.TestCase):
             CREATE INDEX idx_rsid ON variants(rsid);
             CREATE INDEX idx_pos ON variants(chrom, pos);
         """)
+        self.genome.executescript(CATALOG_SCHEMA)
         self.ref.executescript("""
             CREATE TABLE genotype_attrs(rsid, allele1, allele2, magnitude, repute,
                                         summary, orientation);

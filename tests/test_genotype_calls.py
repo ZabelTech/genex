@@ -65,7 +65,7 @@ class GenotypeCalls(unittest.TestCase):
             markers = {"rs1", "rs2", "rs3"}
             ambiguous = {"rs0"}
             calls = resolved_genotypes(markers, ambiguous=ambiguous)
-            self.assertEqual({key: row["rsid"] for key, row in calls.items()}, {"rs1": "rs9"})
+            self.assertEqual({key: row["rsid"] for key, row in calls.items()}, {"rs1": None})
             self.assertEqual(ambiguous, {"rs0", "rs2"})
             self.assertEqual(user_plus_genotypes(markers), {"rs1": "A;T"})
 

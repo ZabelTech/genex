@@ -18,6 +18,7 @@ import uvicorn
 import ncbi_eutils
 from mcp_server import config
 from mcp_server.schemas import VariantsOut
+from tests.test_variant_identity import CATALOG_META
 from tests.service_client import Session, auth_environment, bearer, client, initialize, signing_key
 
 with patch.object(ncbi_eutils, "load_env"):
@@ -40,10 +41,10 @@ class ServiceTests(unittest.TestCase):
         cls.key = signing_key()
         genome = root / "synthetic.sqlite"
         with closing(sqlite3.connect(genome)) as db, db:
-            db.executescript(webapp.DDL)
+            db.executescript(webapp.DDL + CATALOG_META)
             db.execute("INSERT INTO meta VALUES ('build', 'GRCh37')")
-            db.execute("INSERT INTO variants (chrom,pos,rsid,ref,alt,gt,dp,gq) "
-                       "VALUES ('chr3',5,'rs53576','A','G','0/1',30,99)")
+            db.execute("INSERT INTO variants (chrom,pos,rsid,ref,alt,gt,dp,gq,rsid_status) "
+                       "VALUES ('chr3',5,'rs53576','A','G','0/1',30,99,'matched')")
         cls.enterClassContext(patch.dict(os.environ, {
             **auth_environment(cls.base, cls.key), "GENOME_DB": str(genome),
             "GENOSCOPE_AS_TOKEN_TTL": "600", "GENOSCOPE_MAX_RESPONSE_CHARS": "100000",

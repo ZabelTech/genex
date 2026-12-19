@@ -436,10 +436,19 @@ Implementation notes:
   the two target endpoints. Invalid tool and resource queries produce
   structured errors. The tool returns **`VariantsOut`** (a `total_matches` + `variants`
   list, PASS-first; usually one). `(chrom,pos)`/rsID can match several rows at
-  multiallelic sites, so all are returned. On an **rsID miss**, fall back to the
+  multiallelic sites or across placements, so all matching rows are returned.
+  `rsid` is the primary catalog match. `submitted_id` preserves the unverified
+  input ID for inspection. `rsid_status` is `matched`, `unmatched` or
+  `unverified`. A catalog run reports `rsid_source` (dbSNP) and `rsid_bundle`
+  (local bundle version) even on a miss. Primary and additional verified
+  catalog IDs can drive lookup. Older uploads and direct databases without
+  complete provenance expose their stored identifier only as unverified
+  provenance. Such IDs cannot drive counts, joins, follow-up links or
+  literature requests. On an **rsID miss**, fall back to the
   rsID's GRCh37 locus via `snpedia_loci` and retry by position, keeping only
   **allele-compatible** rows (recovers co-located / merged rsIDs, drops co-located
-  decoys — §7.2). A **`build`** parameter (default GRCh37, the genome's build; plus
+  decoys — §7.2). Independent placement evidence can resolve the query
+  without changing the row's stored ID or match status. A **`build`** parameter (default GRCh37, the genome's build; plus
   GRCh38/hg-style aliases) lets a **GRCh38** `(chrom,pos)` be lifted to GRCh37 via
   `pyliftover` + the UCSC chain before lookup. A missing dependency, missing
   chain or coordinate without a unique target returns a structured `not_found`.
@@ -457,8 +466,8 @@ Implementation notes:
   discriminator (`schemas.py`):
   - **`type="snpedia"`** — a genotype you carry that SNPedia annotates. Built by the
     live allele-match (§7.2) joined by **GRCh37 position** (`snpedia_loci`,
-    allele-matched against **all** genome rows at the site; rsID fallback for rsIDs
-    dbSNP didn't place). `id`=rsid, `content`=the page **wikitext** (always
+    allele-matched against **all** genome rows at the site, with a verified
+    catalog-ID fallback when the optional placement is absent). `id`=rsid, `content`=the page **wikitext** (always
     populated for the returned set), `pmids`=the papers the page **cites**
     (`snpedia_references`), `magnitude`/`repute` from `genotype_attrs`. Annotated with
     an LD **`clump_id`/`clump_size`** (`ld_blocks` — §7.2); **`clump=True`** collapses

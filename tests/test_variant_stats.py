@@ -1,4 +1,4 @@
-"""Version 3 storage and bounded validation on a synthetic, two-row upload."""
+"""Version 4 storage and bounded validation on a synthetic, two-row upload."""
 
 import json
 import sqlite3
@@ -7,6 +7,7 @@ import unittest
 from copy import deepcopy
 from pathlib import Path
 
+from tests.test_variant_identity import CATALOG_SCHEMA
 import build_genome_summary
 from mcp_server.variant_stats import (
     fold_stats, int_or_none, meta_values, row_count_matches, stored_stats,
@@ -28,12 +29,12 @@ class VariantStatsTests(unittest.TestCase):
             INSERT INTO meta VALUES ('total_variants', '2');
             INSERT INTO variants (chrom, pos, rsid, ref, alt, gt, dp, gq) VALUES
                 ('chrX', 60001, 'rs1', 'A', 'G', '1|0', 0, NULL),
-                ('chrX', 60000, '.',   'C', 'G', '1', NULL, 42);
+                ('chrX', 60000, NULL,  'C', 'G', '1', NULL, 42);
         """)
 
-    def test_version_three_storage_and_live_fold(self):
+    def test_version_four_storage_and_live_fold(self):
         expected = {
-            "stats_version": 3, "row_count": 2,
+            "stats_version": 4, "row_count": 2,
             "chroms": [{
                 "n": 2, "snv": 2, "ti": 1, "het": 1, "homalt": 0, "homref": 0,
                 "hap": 1, "norsid": 1, "dp_sum": 0, "dp_n": 1, "gq_sum": 42, "gq_n": 1,
@@ -41,6 +42,7 @@ class VariantStatsTests(unittest.TestCase):
             }],
             "frequency": None, "freq_built_at": None,
         }
+        self.conn.executescript(CATALOG_SCHEMA)
         self.conn.execute("PRAGMA query_only=ON")
         live = variant_stats(self.conn)
         self.assertEqual(build_genome_summary.main(["--genome", self.path]), 0)

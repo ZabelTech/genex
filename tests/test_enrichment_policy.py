@@ -13,6 +13,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 import webapp
+from tests.test_variant_identity import CATALOG_META
 from tests.test_review_ingest import VCF
 
 
@@ -101,9 +102,10 @@ class EnrichmentPolicy(unittest.TestCase):
         self.assertEqual(response.status_code, 202, response.text)
         directory = webapp._job_dir(response.json()["job_id"])
         with closing(sqlite3.connect(directory / "result.sqlite")) as db, db:
-            db.executescript(webapp.DDL)
+            db.executescript(webapp.DDL + CATALOG_META)
             db.execute("INSERT INTO meta VALUES ('published_ns','pending')")
-            db.execute("INSERT INTO variants (chrom,pos,ref,alt,rsid) VALUES ('1',100,'A','G','rs10')")
+            db.execute("INSERT INTO variants (chrom,pos,ref,alt,rsid,rsid_status) "
+                       "VALUES ('1',100,'A','G','rs10','matched')")
         # Resume at the enrichment boundary with no in-memory decisions.
         webapp._jobs.clear()
         self.trace.write_text("")
@@ -184,6 +186,14 @@ class EnrichmentPolicy(unittest.TestCase):
                     self.check_attempts([EFETCH, CONVERT], list(webapp.LIT_SCRIPTS.values()))
                 else:
                     self.check_attempts([ELINK], ["rsid_to_pmid.py"])
+
+    def test_stale_count_cannot_send_unverified_ids_after_restart(self):
+        worker = self.upload(**dict.fromkeys(FIELDS, "true"))
+        with closing(sqlite3.connect(worker.directory / "result.sqlite")) as db, db:
+            db.execute("UPDATE variants SET rsid_status='unverified', submitted_id=rsid")
+        # A stale positive count can start the local reader. It must not issue HTTP.
+        self.run_literature(worker)
+        self.check_attempts([], ["rsid_to_pmid.py"])
 
     def test_no_hits_never_fall_back_to_remote(self):
         self.indexes_present(False, True, hit=False)

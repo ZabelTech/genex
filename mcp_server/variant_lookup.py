@@ -6,7 +6,7 @@ import asyncio
 import sqlite3
 from contextlib import closing
 
-from . import availability, config, coordinates, coverage, genotype_calls, sqlite_checks
+from . import availability, config, coordinates, coverage, genotype_calls, sqlite_checks, variant_identity
 from .coverage import chrom_key, variant_chrom_aliases
 from .errors import GenoscopeError, InsufficientEvidence, NotFound
 from .schemas import FrequencyOut, VariantOut, VariantsOut
@@ -65,7 +65,7 @@ def _query_variant(
     if chrom is not None and pos is not None and b == "GRCh38":
         lifted_from = f"GRCh38 {chrom}:{pos}"  # record the input before we overwrite it
         chrom, pos = coordinates.lift_to_grch37(chrom, pos)
-    cols = "chrom,pos,rsid,ref,alt,gt,gq,dp,qual,filter"
+    cols = "chrom,pos,rsid,submitted_id,rsid_status,ref,alt,gt,gq,dp,qual,filter"
 
     def at_position(conn: sqlite3.Connection, ch: str | None, p: int) -> list[sqlite3.Row]:
         names = variant_chrom_aliases(ch)
@@ -75,11 +75,13 @@ def _query_variant(
 
     cover = None
     with closing(config.connect_ro("genome")) as c:
+        bundle = variant_identity.catalog_bundle(c)
         ent: str | None
         if rsid:
             ent = coordinates.norm_rsid(rsid)
-            rows = c.execute(f"SELECT {cols} FROM variants WHERE rsid=?",
-                             (ent,)).fetchall()
+            matched = variant_identity.matched_ids(c)
+            rows = c.execute(f"SELECT {cols} FROM variants WHERE rowid IN "
+                             f"(SELECT variant_id FROM ({matched}) WHERE rsid=?)", (ent,)).fetchall()
             sites = []
             if not rows:
                 # The genome may use a different rsID for the same allele.
@@ -120,6 +122,9 @@ def _query_variant(
     for row in rows:
         key = (row["chrom"], row["pos"], row["ref"], row["alt"])
         fields = sqlite_checks.row_dict(row)
+        if bundle:
+            fields["rsid_source"] = variant_identity.SOURCE
+            fields["rsid_bundle"] = bundle
         fields["frequency"] = FrequencyOut.model_validate(freq[key])
         variants.append(VariantOut.model_validate(fields))
     return VariantsOut(total_matches=len(rows), variants=variants,

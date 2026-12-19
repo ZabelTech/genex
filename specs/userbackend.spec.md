@@ -107,6 +107,8 @@ leaves the live phase at the last step reached.
    - `0` → success.
    - `2` → soft success: the pipeline reported zero new rsIDs but still wrote the
      output; the result is built and a warning is appended to the final message.
+   - `3` → reference allele mismatch. Fail during `normalize` before annotation,
+     enrichment or publication. The reason omits the site and alleles.
    - watchdog-killed, or any other non-zero → `error`.
 6. **Locate output.** Require the `input.rsid.vcf.gz` that `annotate_vcf.sh`
    writes. Any other filename leaves the job in `error`.
@@ -176,7 +178,36 @@ and declared lengths for shared contigs. Prepare missing files offline.
 Header and index checks cannot establish the provenance of the underlying
 sequences. Record the source versions and checksums during installation.
 
+### Identifier provenance in annotated downloads
+
+The caller's PASS filter does not establish reference agreement. Normalization
+checks each retained REF against the selected FASTA. Before splitting, the
+annotator saves a nonempty incoming ID in `INFO/GENOSCOPE_ID` and clears ID.
+The INFO value is a single string with percent, semicolon, comma and equals
+percent-escaped. Decode once to recover the submitted string for each split
+row. The tag and the `##GenoscopeDbSnpBundle` header are reserved. A collision
+rejects the upload.
+
+Both annotation paths match normalized chromosome, position, REF and an
+overlapping ALT against the selected dbSNP cache. In the downloadable VCF,
+ID contains the selected catalog record's IDs, or `.` for a miss. Multiple
+IDs on one catalog record are semicolon-separated. Separate co-located
+catalog records can be resolved independently through `snpedia_loci`.
+
+The bundle header identifies a local installation. It contains a digest of
+the device, inode, size and high-resolution modification and change times of
+the FASTA and dbSNP VCF. An identity change during annotation fails the job.
+Operators still need the installation checksums and release versions.
+
 ## 6. VCF → SQLite parsing (`parse_to_sqlite`)
+
+- The worker sets `annotated=True` only for its own annotator output.
+  Direct parsing defaults to unverified input regardless of VCF headers or
+  caller-supplied metadata. A trusted parse requires one bundle version.
+- Count each row with at least one matched dbSNP rsID once. Store the first
+  canonical rsID in `variants.rsid` and index additional IDs in
+  `variant_aliases`. Only matched IDs or independent allele-compatible local
+  catalog placements may initiate literature requests.
 
 - Checks for exactly one sample even when called outside the web worker.
   Reads the header to determine which FORMAT tags are present and builds a
@@ -203,7 +234,9 @@ CREATE TABLE variants (
     id     INTEGER PRIMARY KEY,
     chrom  TEXT    NOT NULL,
     pos    INTEGER NOT NULL,
-    rsid   TEXT,            -- NULL when VCF ID == '.'
+    rsid   TEXT,            -- NULL without a verified dbSNP match
+    submitted_id TEXT,      -- original VCF identifier string
+    rsid_status TEXT NOT NULL DEFAULT 'unverified',  -- matched, unmatched or unverified
     ref    TEXT    NOT NULL,
     alt    TEXT    NOT NULL,
     qual   REAL,            -- NULL when '.'
@@ -215,12 +248,25 @@ CREATE TABLE variants (
 );
 CREATE INDEX idx_variants_pos  ON variants(chrom, pos);
 CREATE INDEX idx_variants_rsid ON variants(rsid);
+CREATE TABLE variant_aliases (
+    rsid TEXT NOT NULL, variant_id INTEGER NOT NULL REFERENCES variants(id),
+    PRIMARY KEY (rsid, variant_id)
+) WITHOUT ROWID;
 ```
 
 `meta` rows: `source_filename`, `build`, `chr_style`, `created_utc`,
 `pipeline_exit_code`, `total_variants`, `variants_with_rsid`, `annotation_rate`,
 `published_ns`, and after publication `publication_id` and `publication_job`.
-Optional fields include subject metadata, summary caches and `literature_v1`.
+A trusted parse also stores `rsid_source` (dbSNP) and `rsid_bundle` (local
+bundle version). Optional fields include subject metadata, summary caches
+and `literature_v1`.
+
+**Upgrade.** Older results remain readable by coordinate. Their stored IDs
+may mix submitted and annotated identifiers. Serving exposes them as
+unverified provenance and omits them from identifier counts. Direct SQLite
+downloads retain the original schema and values. Summary cache version 4
+discards older counts. Reprocess the original VCF to produce a verified
+result. Adding a metadata label to an older file cannot establish a match.
 
 ## 7. Status endpoint (`GET /status/{job_id}`)
 

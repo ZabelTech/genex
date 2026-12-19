@@ -18,6 +18,7 @@ import unittest
 
 from unittest.mock import patch
 
+from tests.test_variant_identity import CATALOG_SCHEMA
 from rsid_to_pmid import colocated_rsids, query_dbsnp
 
 
@@ -29,6 +30,8 @@ def _build_genome(path):
         CREATE INDEX idx_pos ON variants(chrom,pos);
         CREATE INDEX idx_rsid ON variants(rsid);
     """)
+    c.execute("CREATE TABLE meta(key, value)")
+    c.executescript(CATALOG_SCHEMA)
     c.executemany("INSERT INTO variants(chrom,pos,rsid,ref,alt) VALUES (?,?,?,?,?)", [
         # ACTN3 R577X site: genome keys the co-located INDEL rsID, plus a decoy indel.
         ("11", 66328095, "rs1857733425", "T", "C"),   # the real SNV, wrong rsID

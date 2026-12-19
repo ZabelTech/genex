@@ -1,4 +1,4 @@
-"""Read-only aggregation and validation of version 3 genome summary statistics.
+"""Read-only aggregation and validation of version 4 genome summary statistics.
 
 The builder stores the grouped counts as JSON. Request handlers can fold either
 the validated cache or a live scan with their own response wording. Connections
@@ -10,12 +10,12 @@ import re
 import sqlite3
 from typing import NotRequired, TypedDict, cast
 
-from . import frequencies
+from . import frequencies, variant_identity
 from .coverage import chrom_key
 from .genotypes import SNV_BASES_SQL
 from .schemas import CallQualityStats, VariantCounts
 
-STATS_VERSION = 3       # v2 counted missing population frequencies as very rare
+STATS_VERSION = 4       # v3 counted submitted IDs as catalog matches
 PAR_GRCH37 = {"X": ((60001, 2699520), (154931044, 155260560)),
               "Y": ((10001, 2649520), (59034050, 59363566))}
 HET = "('0/1','1/0','0|1','1|0')"
@@ -51,12 +51,14 @@ class VariantStats(TypedDict):
 def variant_stats(conn: sqlite3.Connection) -> VariantStats:
     """Aggregate JSON-safe statistics with a grouped scan and indexed PAR queries."""
     snv = f"ref IN {SNV_BASES_SQL} AND alt IN {SNV_BASES_SQL}"
+    missing = (f"SUM(CASE WHEN {variant_identity.MATCHED} THEN 0 ELSE 1 END)"
+                if variant_identity.catalog_bundle(conn) else "COUNT(*)")
     sql = ("SELECT chrom, COUNT(*) n, "
            f"SUM({snv}) snv, "
            f"SUM(upper(ref||alt) IN ('AG','GA','CT','TC') AND {snv}) ti, "
            f"SUM(gt IN {HET}) het, SUM(gt IN ('1/1','1|1')) homalt, "
            f"SUM(gt IN ('0/0','0|0')) homref, SUM({HAP}) hap, "
-           "SUM(rsid IS NULL OR rsid IN ('','.')) norsid"
+           f"{missing} norsid"
            ", SUM(dp) dp_sum, COUNT(dp) dp_n, SUM(gq) gq_sum, COUNT(gq) gq_n"
            " FROM variants GROUP BY chrom")
     chroms: list[_ChromStats] = []
@@ -141,8 +143,11 @@ def meta_values(conn: sqlite3.Connection) -> dict[str, str | None]:
     """The upload metadata used by the summary."""
     keys = ("subject_name", "subject_sex", "subject_age", "genome_summary_stats",
             "total_variants", "variants_with_rsid")
-    return {r["key"]: r["value"] for r in conn.execute(
+    values = {r["key"]: r["value"] for r in conn.execute(
         f"SELECT key,value FROM meta WHERE key IN ({','.join('?' * len(keys))})", keys)}
+    if not variant_identity.catalog_bundle(conn):
+        values.pop("variants_with_rsid", None)
+    return values
 
 
 def upload_count(conn: sqlite3.Connection) -> int | None:
@@ -252,6 +257,8 @@ def stored_stats(
             or not _valid_frequency_counts(st.get("frequency"), st.get("freq_built_at"),
                                            row_count, sum(c["snv"] for c in chroms))
             or not row_count_matches(conn, row_count)):
+        return None
+    if not variant_identity.catalog_bundle(conn) and any(c["norsid"] != c["n"] for c in chroms):
         return None
     # Frequencies built (or rebuilt) after the stats were stored invalidate the cache.
     r = conn.execute("SELECT value FROM meta WHERE key='variant_freq_built_at'").fetchone()

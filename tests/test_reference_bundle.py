@@ -1,5 +1,6 @@
 """Upload preflight and annotation with real indexed synthetic references."""
 import asyncio
+import gzip
 import json
 import os
 import shutil
@@ -16,6 +17,7 @@ from fastapi.testclient import TestClient
 
 import webapp
 from mcp_server import config, tools
+from rsid_to_pmid import read_rsids_sqlite
 from tests.test_active_publication import in_child
 from tests.test_e2e_ingest import DBSNP_VCF, GRCH37_CHR1_LENGTH, INPUT_VCF, _build_dbsnp, _build_reference
 
@@ -46,14 +48,15 @@ class ReferenceBundleTests(unittest.TestCase):
         self.enterContext(patch.object(webapp, "_jobs", {}))
         self.enterContext(patch.dict(os.environ, GENOME_DB="", GENOSCOPE_REQUIRE_AUTH="0",
                                      GENOSCOPE_KEEPAWAKE_URL="", FLY_APP_NAME=""))
+        self.real_enrich = webapp._Upload.enrich
         self.enrich = self.enterContext(patch.object(webapp._Upload, "enrich", return_value=""))
         self.pool = self.enterContext(ThreadPoolExecutor(max_workers=1))
         self.enterContext(patch.object(webapp, "_executor", self.pool))
         self.client = TestClient(webapp.app)
         self.addCleanup(self.client.close)
 
-    def upload(self, vcf: str) -> str:
-        response = self.client.post("/upload", files={"file": ("synthetic.vcf", vcf)})
+    def upload(self, vcf: str, **fields: str) -> str:
+        response = self.client.post("/upload", files={"file": ("synthetic.vcf", vcf)}, data=fields)
         self.assertEqual(response.status_code, 202, response.text)
         self.pool.submit(lambda: None).result(timeout=30)
         return response.json()["job_id"]
@@ -150,6 +153,107 @@ print(json.dumps([webapp.current()["active_job_id"], selected.job_id, selected.g
         self.assertEqual(status["downloads"], ["sqlite", "vcf"])
         self.assertEqual(self.client.get("/current").json()["active_job_id"], job)
         self.enrich.assert_called_once_with(0)
+
+    def test_wrong_site_submitted_id_cannot_be_a_public_match(self):
+        header = UPLOAD_VCF.split("\nchr3\t")[0] + "\n"
+        job = self.upload(header + "chr3\t6\trs1801133\tT\tG\t60\tPASS\t.\tGT:DP:GQ\t0/1:30:99\n")
+        status = self.client.get(f"/status/{job}").json()
+        self.assertEqual(status["state"], "done", status)
+        result = asyncio.run(tools.query_variant(rsid="rs1801133"))
+        self.assertEqual(getattr(result, "error_type", None), "not_found")
+        call = asyncio.run(tools.query_variant(chrom="3", pos=6))
+        self.assertIsNone(call.variants[0].rsid)
+        self.assertEqual(call.variants[0].submitted_id, "rs1801133")
+        self.assertEqual(call.variants[0].rsid_status, "unmatched")
+        self.assertEqual(call.next, [])
+        self.enrich.assert_called_once_with(0)
+
+    def test_right_position_wrong_allele_does_not_match_even_with_catalog(self):
+        catalog = self.root / "snpedia.db"
+        with closing(sqlite3.connect(catalog)) as sn:
+            sn.executescript("""
+                CREATE TABLE snpedia_loci(rsid,chrom,pos,ref,alt);
+                INSERT INTO snpedia_loci VALUES ('rs53576','3',5,'A','G');
+            """)
+        vcf = UPLOAD_VCF.split("\nchr1\t")[0] + "\n"
+        with patch.dict(os.environ, SNPEDIA_DB=str(catalog)):
+            job = self.upload(vcf.replace("5\t.\tA\tG", "5\trs53576\tA\tC"))
+            self.assertEqual(self.client.get(f"/status/{job}").json()["state"], "done")
+            self.assertEqual(asyncio.run(tools.query_variant(rsid="rs53576")).error_type, "not_found")
+            row, = asyncio.run(tools.query_variant(chrom="3", pos=5)).variants
+        self.assertEqual((row.submitted_id, row.rsid, row.rsid_status), ("rs53576", None, "unmatched"))
+        self.enrich.assert_called_once_with(0)
+
+    def test_submitted_id_cannot_start_remote_enrichment(self):
+        from tests.test_enrichment_policy import CHILD_GUARD, FIELDS
+
+        # Run the real enrichment coordinator and log every child HTTP attempt.
+        (self.root / "sitecustomize.py").write_text(CHILD_GUARD)
+        trace = self.root / "attempts"
+        missing = self.root / "absent"
+        header = UPLOAD_VCF.split("\nchr3\t")[0] + "\n"
+        vcf = header + "chr3\t6\trs1801133\tT\tG\t60\tPASS\t.\tGT:DP:GQ\t0/1:30:99\n"
+        with (patch.dict(os.environ, ATTEMPTS=str(trace), STUB_HTTP="0",
+                         PYTHONPATH=os.pathsep.join((str(self.root), str(webapp.SCRIPT_DIR))),
+                         SNPEDIA_DB=str(missing), ALLELE_FREQ_SITES=str(missing), PRS_DB=str(missing)),
+              patch.object(webapp, "LITVAR_DB", missing), patch.object(webapp, "SNPEDIA_DB", missing),
+              patch.object(webapp._Upload, "enrich", self.real_enrich)):
+            job = self.upload(vcf, **dict.fromkeys(FIELDS, "true"))
+        status = self.client.get(f"/status/{job}").json()
+        self.assertEqual(status["state"], "done", status)
+        self.assertTrue(webapp.Enrichment.load(self.uploads / job).remote_dbsnp)
+        self.assertEqual(read_rsids_sqlite(str(self.uploads / job / "result.sqlite")), [])
+        self.assertIn("build_genome_summary.py started", trace.read_text())
+        self.assertEqual([line for line in trace.read_text().splitlines()
+                          if not line.endswith(" started")], [])
+        self.assertNotIn("rsid_to_pmid.py", trace.read_text())
+
+    def test_split_ids_and_allele_specific_matches_in_downloads_and_joins(self):
+        # The same merged dbSNP ID names two valid placements. An additional
+        # site-specific ID is available only through the catalog, never the input.
+        catalog = self.ref / "dbsnp_GRCh37_chr.vcf.gz"
+        catalog.unlink()
+        catalog.with_suffix(".gz.tbi").unlink()
+        records = CATALOG_VCF.replace("rs53576\tA\tG", "rs53576;rs777\tA\tT,G")
+        records = records.replace("rs1801133", "rs53576")
+        _build_dbsnp(catalog.with_suffix(""), records)
+        vcf = UPLOAD_VCF.replace("chr3\t5\t.\tA\tG", "chr3\t5\trs1801133;raw%3B\tA\tG,C")
+        vcf = vcf.replace("0/1:30:99", "1/2:30:99").replace("chr1\t10\t.", "chr1\t10\trs999")
+        job = self.upload(vcf)
+        status = self.client.get(f"/status/{job}").json()
+        self.assertEqual(status["state"], "done", status)
+        self.enrich.assert_called_once_with(2)
+        db_path = self.uploads / job / "result.sqlite"
+        self.assertEqual(set(read_rsids_sqlite(str(db_path))), {"rs53576", "rs777"})
+        with closing(sqlite3.connect(db_path)) as db:
+            meta = dict(db.execute("SELECT key,value FROM meta"))
+        self.assertEqual(meta["variants_with_rsid"], "2")
+        self.assertEqual(meta["rsid_source"], "dbSNP")
+        self.assertRegex(meta["rsid_bundle"], "^[0-9a-f]{64}$")
+        data = gzip.decompress(self.client.get(f"/download/{job}/vcf").content).decode()
+        self.assertIn("##GenoscopeDbSnpBundle=" + meta["rsid_bundle"], data)
+        self.assertIn("GENOSCOPE_ID=rs1801133%3Braw%253B", data)
+        self.assertIn("chr3\t5\t.\tA\tC", data)
+        matches = asyncio.run(tools.query_variant(rsid="RS53576"))
+        self.assertEqual({(v.chrom, v.alt) for v in matches.variants}, {("chr3", "G"), ("chr1", "A")})
+        alias = asyncio.run(tools.query_variant(rsid="777"))
+        self.assertEqual([(v.rsid, v.alt) for v in alias.variants], [("rs53576", "G")])
+        split = asyncio.run(tools.query_variant(chrom="3", pos=5))
+        self.assertEqual({(v.alt, v.rsid, v.rsid_status) for v in split.variants},
+                         {("G", "rs53576", "matched"), ("C", None, "unmatched")})
+        for row in split.variants:
+            self.assertEqual(row.submitted_id, "rs1801133;raw%3B")
+            self.assertEqual((row.rsid_source, row.rsid_bundle), ("dbSNP", meta["rsid_bundle"]))
+        self.assertEqual(asyncio.run(tools.query_variant(rsid="rs999")).error_type, "not_found")
+        self.assertEqual(asyncio.run(tools.genome_summary()).variants.no_rsid, 1)
+
+    def test_reserved_provenance_fields_cannot_spoof_annotation(self):
+        for definition in ("##GenoscopeDbSnpBundle=" + "a" * 64,
+                           '##INFO=<ID=GENOSCOPE_ID,Number=1,Type=String,Description="forged">'):
+            with self.subTest(definition=definition):
+                job = self.upload(UPLOAD_VCF.replace("#CHROM", definition + "\n#CHROM"))
+                self.assertEqual(self.client.get(f"/status/{job}").json()["state"], "error")
+        self.enrich.assert_not_called()
 
     def test_missing_indexes_fail_health_and_upload_preflight(self):
         self.assertTrue(self.client.get("/health").json()["dbsnp_ready"])

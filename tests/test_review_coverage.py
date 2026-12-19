@@ -188,8 +188,8 @@ class CoverageReview(unittest.TestCase):
             loci.return_value = [("1", 10, "A", "T")]
             observed = variant_lookup._query_variant("rs30", None, None)
             self.assertEqual(loci.call_args_list, [call("rs20"), call("rs30")])
-            self.assertEqual((observed.variants[0].rsid, observed.variants[0].chrom),
-                             ("rs10", "chr1"))
+            row = observed.variants[0]
+            self.assertEqual((row.rsid, row.submitted_id, row.chrom), (None, "rs10", "chr1"))
 
     def test_r08_adjacent_mitochondrial_aliases(self):
         self.load("MT\t5\t10\t30\nchrM\t0\t5\t30\nM\t10\t20\t0\n")

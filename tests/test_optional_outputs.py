@@ -17,6 +17,7 @@ import pmid_metadata
 import rsid_to_pmid
 import webapp
 from mcp_server import artifacts, config, publication, tools
+from tests.test_variant_identity import CATALOG_META
 from tests.test_publication_sessions import corpus, stage
 
 
@@ -106,10 +107,11 @@ class OptionalOutputs(unittest.TestCase):
         job.mkdir()
         webapp.Enrichment(True, True, True).save(job)
         with closing(sqlite3.connect(job / "result.sqlite")) as db, db:
-            db.executescript(webapp.DDL)
+            db.executescript(webapp.DDL + CATALOG_META)
             db.execute("INSERT INTO meta VALUES ('build','GRCh37')")
             db.execute("INSERT INTO meta VALUES ('published_ns','pending')")
-            db.executemany("INSERT INTO variants (chrom,pos,ref,alt,rsid) VALUES ('1',?,'A','T',?)",
+            db.executemany("INSERT INTO variants (chrom,pos,ref,alt,rsid,rsid_status) "
+                           "VALUES ('1',?,'A','T',?,'matched')",
                            [(1, "rs1"), (2, "rs2")])
         self.codes = {}
         self.work = None

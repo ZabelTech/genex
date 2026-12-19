@@ -35,6 +35,7 @@ except ImportError:  # pragma: no cover
 
 import build_allele_freq
 import build_genome_summary
+from tests.test_variant_identity import CATALOG_SCHEMA
 from mcp_server import ancestry_inference, summary_checks
 from mcp_server import config, frequencies, tools, variant_stats
 from mcp_server.errors import GenoscopeError
@@ -91,6 +92,7 @@ def make_genome(path, rows, with_meta=True):
                       (r[0], r[1], r[4] if len(r) > 4 else None, r[2], r[3]))
         if with_meta:
             c.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+            c.executescript(CATALOG_SCHEMA)
             c.execute("INSERT INTO meta VALUES ('build','GRCh37'), ('total_variants',?)", (str(len(rows)),))
         c.commit()
 
@@ -992,7 +994,7 @@ class GenomeSummaryTests(ToolBase):
         """Stats stored before the frequencies were built (or at the old version) must
         be recomputed live, and a rebuild of the frequencies alone invalidates them
         until build_genome_summary runs again."""
-        self.assertEqual(variant_stats.STATS_VERSION, 3)
+        self.assertEqual(variant_stats.STATS_VERSION, 4)
         live = summary_checks.LIVE_NOTE
         with redirect_stdout(io.StringIO()):
             build_genome_summary.main(["--genome", self.genome])   # stored, no frequencies

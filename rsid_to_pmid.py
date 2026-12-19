@@ -39,6 +39,7 @@ import urllib.parse
 
 import ncbi_eutils as ncbi
 from mcp_server.artifacts import Counts
+from mcp_server.variant_identity import matched_ids
 from mcp_server.coverage import chrom_aliases
 
 LITVAR = "https://www.ncbi.nlm.nih.gov/research/litvar2-api"
@@ -63,11 +64,11 @@ def read_rsids_stdin() -> list[str]:
 
 
 def read_rsids_sqlite(path: str) -> list[str]:
-    """Distinct non-null rsid values from a result.sqlite variants table."""
+    """Distinct verified catalog IDs from a result.sqlite, including aliases."""
     conn = sqlite3.connect(f"file:{urllib.parse.quote(path)}?mode=ro", uri=True)
     try:
         rows = conn.execute(
-            "SELECT DISTINCT rsid FROM variants WHERE rsid IS NOT NULL"
+            f"SELECT DISTINCT rsid FROM ({matched_ids(conn)})"
         ).fetchall()
     finally:
         conn.close()
@@ -104,7 +105,7 @@ def colocated_rsids(genome_path: str, loci_db_path: str) -> list[str]:
             "  WHERE n.label=sl.chrom "
             "  AND v.pos=sl.pos AND v.ref=sl.ref "
             "  AND instr(','||sl.alt||',', ','||v.alt||',')>0) "
-            "AND NOT EXISTS (SELECT 1 FROM variants v2 WHERE v2.rsid=sl.rsid)"
+            f"AND NOT EXISTS (SELECT 1 FROM ({matched_ids(conn)}) m WHERE m.rsid=sl.rsid)"
         ).fetchall()
         return [r[0] for r in rows]
     finally:
