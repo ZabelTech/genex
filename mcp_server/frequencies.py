@@ -60,7 +60,7 @@ class FreqState:
     has_rejected: bool = False
 
 
-def valid_rate(value: object) -> TypeGuard[float]:
+def valid_rate(value: object) -> TypeGuard[int | float]:
     """The closed interval check also rejects both infinities and NaN."""
     return isinstance(value, (int, float)) and 0 <= value <= 1
 
@@ -116,8 +116,10 @@ def freq_state(conn: sqlite3.Connection) -> FreqState | None:
 
 
 def _result(status: str, **kw: object) -> dict[str, object]:
-    d: dict[str, object] = {"status": status, "af": None, "ac": None, "an": None, "band": None,
-         "populations": None, "source": None, "note": None}
+    d: dict[str, object] = {
+        "status": status, "af": None, "ac": None, "an": None, "band": None,
+        "populations": None, "source": None, "note": None,
+    }
     d.update(kw)
     return d
 

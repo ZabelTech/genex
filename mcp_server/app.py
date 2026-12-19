@@ -10,7 +10,6 @@ from types import TracebackType
 from typing import Any, Self
 
 from anyio.streams.memory import MemoryObjectReceiveStream
-
 from mcp import types
 from mcp.server.fastmcp import FastMCP
 from mcp.server.lowlevel.server import NotificationOptions
@@ -157,7 +156,7 @@ class _InitializeReader:
 
     async def __aexit__(self, exc_type: type[BaseException] | None,
                         exc_val: BaseException | None, exc_tb: TracebackType | None) -> None:
-        await self.stream.__aexit__(exc_type, exc_val, exc_tb)
+        return await self.stream.__aexit__(exc_type, exc_val, exc_tb)
 
     async def __aiter__(self) -> AsyncIterator[SessionMessage | Exception]:
         async for message in self.stream:
