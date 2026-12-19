@@ -36,11 +36,16 @@ import tarfile
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
+from collections import Counter
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from typing import Literal, NamedTuple, NotRequired, TypedDict
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
-from mcp_server.lineage_placement import in_mask, max_emitted_steps, place_y  # noqa: E402
+from mcp_server.lineage_placement import (  # noqa: E402
+    MarkerState, YNode, YWalk, in_mask, max_emitted_steps, place_y,
+)
 
 SCRIPT_VERSION = "build_lineage_data.py 1"
 NOTICE_PATH = os.path.join(ROOT, "mcp_server", "LINEAGE_DATA.md")
@@ -162,12 +167,17 @@ class BuildError(Exception):
     """A source, filter or validation failure: exit 1, write nothing."""
 
 
-def say(msg):
+def say(msg: str) -> None:
     print(msg, flush=True)
 
 
 # ── tokens ─────────────────────────────────────────────────────────────────────
-def parse_token(tok):
+_Token = (tuple[int, Literal["snv", "insx"], str, str]
+          | tuple[int, Literal["del"], None, str]
+          | tuple[int, Literal["ins"], tuple[int, str], str])
+
+
+def parse_token(tok: str) -> _Token | None:
     """-> (pos, kind, payload, suffix) or None. kind: snv | del | ins | insx."""
     m = _TOKEN.match(tok)
     if not m:
@@ -183,7 +193,7 @@ def parse_token(tok):
     return pos, "insx", m.group(7), suffix
 
 
-def expand_insertion(token):
+def expand_insertion(token: str) -> list[str]:
     """Compound insertion `p.nXY..` -> per-base [`p.nX`, `p.(n+1)Y`, ...], the `!`/`!!`
     suffix carried to each. Every other token is returned unchanged in a one-item list."""
     p = parse_token(token)
@@ -193,7 +203,7 @@ def expand_insertion(token):
     return [f"{pos}.{n + i}{b}{suffix}" for i, b in enumerate(bases)]
 
 
-def normalise_tokens(tokens):
+def normalise_tokens(tokens: Iterable[str]) -> list[str]:
     """Expand every token to per-base form, keeping order and dropping duplicates."""
     out = []
     for t in tokens:
@@ -203,16 +213,18 @@ def normalise_tokens(tokens):
     return out
 
 
-def strip_suffix(token):
+def strip_suffix(token: str) -> str:
     return token.rstrip("!")
 
 
-def token_pos(token):
+def token_pos(token: str) -> int | None:
     p = parse_token(token)
     return p[0] if p else None
 
 
-def measure_insertion_form(named_token_lists):
+def measure_insertion_form(
+    named_token_lists: Mapping[str, Iterable[str]],
+) -> dict[str, dict[str, int]]:
     """Counts of single-base vs multi-base insertion tokens per input (and `.X` forms)."""
     out = {}
     for name, toks in named_token_lists.items():
@@ -231,16 +243,39 @@ def measure_insertion_form(named_token_lists):
 
 
 # ── mtDNA readers (pure, unit-tested on tiny inputs) ───────────────────────────────────
-def parse_tree_xml(text):
-    """HaploGrep tree.xml -> preorder [[name, parent_idx, polys]]."""
-    root = ET.fromstring(text)
-    nodes = []
+# The bundle and public readers use heterogeneous JSON arrays. Unpack those
+# through a single checked adapter before consuming names, indices or polys.
+_MtRows = list[list[object]]
 
-    def walk(el, parent):
+
+class _MtNode(NamedTuple):
+    name: str | None
+    parent: int
+    polys: list[str]
+
+
+def _mt_nodes(rows: _MtRows) -> Iterator[_MtNode]:
+    for name, parent, polys in rows:
+        if not ((name is None or isinstance(name, str)) and isinstance(parent, int)
+                and isinstance(polys, list) and all(isinstance(t, str) for t in polys)):
+            raise BuildError("tree.xml: malformed haplogroup")
+        yield _MtNode(name, parent, polys)
+
+
+def parse_tree_xml(text: str) -> _MtRows:
+    """HaploGrep tree.xml -> preorder [[name, parent_idx, polys]]."""
+    return [list(node) for node in _parse_mt_nodes(text)]
+
+
+def _parse_mt_nodes(text: str) -> list[_MtNode]:
+    root = ET.fromstring(text)
+    nodes: list[_MtNode] = []
+
+    def walk(el: ET.Element, parent: int) -> None:
         idx = len(nodes)
         polys = [p.text.strip() for d in el.findall("details") for p in d.findall("poly")
                  if p.text and p.text.strip()]
-        nodes.append([el.get("name"), parent, polys])
+        nodes.append(_MtNode(el.get("name"), parent, polys))
         for child in el.findall("haplogroup"):
             walk(child, idx)
 
@@ -252,12 +287,13 @@ def parse_tree_xml(text):
     return nodes
 
 
-def parse_weights(text):
+def parse_weights(text: str) -> tuple[dict[str, float], dict[str, int]]:
     """weights.txt -> (weights per-base token -> weight, stats). A multi-base insertion row
     expands to per-base tokens each inheriting the full weight; a collision keeps the
     larger weight. Rows for `X!` tokens are dropped (a profile never contains `!`)."""
-    weights, stats = {}, {"rows": 0, "backmutation_rows_dropped": 0, "rows_expanded": 0,
-                          "tokens_from_expansion": 0, "collisions": 0}
+    weights: dict[str, float] = {}
+    stats = {"rows": 0, "backmutation_rows_dropped": 0, "rows_expanded": 0,
+             "tokens_from_expansion": 0, "collisions": 0}
     for line in text.splitlines():
         if not line.strip():
             continue
@@ -269,8 +305,8 @@ def parse_weights(text):
             raise BuildError(f"weights.txt: malformed token {tok!r}")
         try:
             w = float(cols[1])
-        except (IndexError, ValueError):
-            raise BuildError(f"weights.txt: bad weight for {tok!r}")
+        except (IndexError, ValueError) as exc:
+            raise BuildError(f"weights.txt: bad weight for {tok!r}") from exc
         if not 1.0 <= w <= 10.0:
             raise BuildError(f"weights.txt: weight {w} for {tok!r} outside [1, 10]")
         if p[3]:
@@ -289,7 +325,12 @@ def parse_weights(text):
     return weights, stats
 
 
-def parse_rules(text):
+def _plain_token(token: str) -> bool:
+    parsed = parse_token(token)
+    return parsed is not None and not parsed[3]
+
+
+def parse_rules(text: str) -> tuple[list[list[list[str]]], dict[str, int], list[str]]:
     """rules.csv (`error,expected`, tokens space-separated) -> (rules, stats, malformed).
     A row without exactly two fields, or with a token of undefined shape, is skipped and
     listed. Tokens are expanded to per-base form."""
@@ -303,8 +344,7 @@ def parse_rules(text):
             malformed.append(ln)
             continue
         src, dst = fields[0].split(), fields[1].split()
-        if not src or not dst or any(parse_token(t) is None or parse_token(t)[3]
-                                     for t in src + dst):
+        if not src or not dst or any(not _plain_token(t) for t in src + dst):
             malformed.append(ln)
             continue
         raw_tokens += len(src) + len(dst)
@@ -314,7 +354,7 @@ def parse_rules(text):
     return rules, stats, malformed
 
 
-def parse_hotspots(yaml_text):
+def parse_hotspots(yaml_text: str) -> list[str]:
     """The `hotspots:` list of tree.yaml (a flat list of quoted tokens)."""
     out, inside = [], False
     for ln in yaml_text.splitlines():
@@ -328,22 +368,27 @@ def parse_hotspots(yaml_text):
             elif ln.strip() and not ln.startswith(" "):
                 break
     for t in out:
-        if parse_token(t) is None or parse_token(t)[3]:
+        if not _plain_token(t):
             raise BuildError(f"tree.yaml: malformed hotspot token {t!r}")
     return out
 
 
-def parse_fasta(text):
+def parse_fasta(text: str) -> str:
     lines = text.splitlines()
     if not lines or not lines[0].startswith(">"):
         raise BuildError("rcrs.fasta: no FASTA header")
     return "".join(ln.strip() for ln in lines[1:]).upper()
 
 
-def expand_tree(nodes):
+def expand_tree(nodes: _MtRows) -> tuple[_MtRows, int]:
     """Per-base form of every node's polys; -> (nodes, count of polys expanded)."""
+    expanded, count = _expand_nodes(_mt_nodes(nodes))
+    return [list(node) for node in expanded], count
+
+
+def _expand_nodes(nodes: Iterable[_MtNode]) -> tuple[list[_MtNode], int]:
     expanded = 0
-    out = []
+    out: list[_MtNode] = []
     for name, parent, polys in nodes:
         new = []
         for p in polys:
@@ -351,17 +396,21 @@ def expand_tree(nodes):
             if len(e) > 1:
                 expanded += 1
             new.extend(e)
-        out.append([name, parent, new])
+        out.append(_MtNode(name, parent, new))
     return out, expanded
 
 
-def check_back_mutations(nodes):
+def check_back_mutations(nodes: _MtRows) -> dict[str, int]:
     """Walk root-to-node: plain X adds, X! removes (X must be present), X!! re-adds.
     -> counts; raises BuildError listing unmatched `X!` or undefined suffix forms."""
+    return _back_mutations(_mt_nodes(nodes))
+
+
+def _back_mutations(nodes: Iterable[_MtNode]) -> dict[str, int]:
     bang = bang2 = 0
     unmatched, bad = [], []
-    state = [None] * len(nodes)
-    for i, (name, parent, polys) in enumerate(nodes):
+    state: list[set[str]] = []
+    for name, parent, polys in nodes:
         cur = set(state[parent]) if parent >= 0 else set()
         for t in polys:
             p = parse_token(t)
@@ -379,7 +428,7 @@ def check_back_mutations(nodes):
                 cur.add(base)
             else:
                 cur.add(base)
-        state[i] = cur
+        state.append(cur)
     if bad:
         raise BuildError(f"tree polys with an undefined form: {bad[:20]}")
     if unmatched:
@@ -387,21 +436,31 @@ def check_back_mutations(nodes):
     return {"bang": bang, "bang_bang": bang2, "unmatched": 0}
 
 
-def strip_ignored(nodes, weights, ignored, ignored_positions):
+def strip_ignored(
+    nodes: _MtRows, weights: dict[str, float], ignored: list[str], ignored_positions: list[int],
+) -> tuple[_MtRows, dict[str, float], int, int]:
     """Remove tokens in `ignored` (suffix-stripped) or at `ignored_positions` from node
     polys and weights. -> (nodes, weights, polys_removed, weight_rows_removed)."""
+    kept, weights, removed, wr = _strip_nodes(_mt_nodes(nodes), weights, ignored, ignored_positions)
+    return [list(node) for node in kept], weights, removed, wr
+
+
+def _strip_nodes(
+    nodes: Iterable[_MtNode], weights: dict[str, float], ignored: list[str],
+    ignored_positions: list[int],
+) -> tuple[list[_MtNode], dict[str, float], int, int]:
     ig, igp = set(ignored), set(ignored_positions)
 
-    def drop(t):
+    def drop(t: str) -> bool:
         b = strip_suffix(t)
         return b in ig or token_pos(b) in igp
 
     removed = 0
-    out = []
+    out: list[_MtNode] = []
     for name, parent, polys in nodes:
         keep = [t for t in polys if not drop(t)]
         removed += len(polys) - len(keep)
-        out.append([name, parent, keep])
+        out.append(_MtNode(name, parent, keep))
     w = {k: v for k, v in weights.items() if not drop(k)}
     wr = len(weights) - len(w)
     if any(drop(t) for _, _, polys in out for t in polys) or any(drop(k) for k in w):
@@ -409,10 +468,14 @@ def strip_ignored(nodes, weights, ignored, ignored_positions):
     return out, w, removed, wr
 
 
-def expected_sets(nodes):
+def expected_sets(nodes: _MtRows) -> list[set[str]]:
     """Expected per-node sets (plain add, X! remove, X!! re-add), root to node."""
-    sets = [None] * len(nodes)
-    for i, (_, parent, polys) in enumerate(nodes):
+    return _expected_sets(_mt_nodes(nodes))
+
+
+def _expected_sets(nodes: Iterable[_MtNode]) -> list[set[str]]:
+    sets: list[set[str]] = []
+    for _, parent, polys in nodes:
         cur = set(sets[parent]) if parent >= 0 else set()
         for t in polys:
             b = strip_suffix(t)
@@ -420,11 +483,11 @@ def expected_sets(nodes):
                 cur.add(b)
             else:
                 cur.discard(b)
-        sets[i] = cur
+        sets.append(cur)
     return sets
 
 
-def path_lengths(parents):
+def path_lengths(parents: list[int]) -> list[int]:
     depth = [0] * len(parents)
     for i, p in enumerate(parents):
         depth[i] = depth[p] + 1 if p >= 0 else 1
@@ -432,7 +495,7 @@ def path_lengths(parents):
 
 
 # ── sources: download, hash, notice ────────────────────────────────────────────────────
-def sha256_file(path):
+def sha256_file(path: str) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
@@ -440,11 +503,11 @@ def sha256_file(path):
     return h.hexdigest()
 
 
-def sha256_bytes(data):
+def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def hash_matches(expected, actual):
+def hash_matches(expected: str, actual: str) -> bool:
     """Full hex digest, or a `prefix...suffix` pin (both parts must match)."""
     if "..." in expected:
         pre, suf = expected.split("...", 1)
@@ -452,7 +515,7 @@ def hash_matches(expected, actual):
     return expected == actual
 
 
-def check_source_hash(key, actual):
+def check_source_hash(key: str, actual: str) -> None:
     expected = SOURCES[key].get("sha256") or ""
     if not expected:
         raise BuildError(f"{SOURCES[key]['file']}: no expected sha256 pinned in SOURCES; "
@@ -462,12 +525,12 @@ def check_source_hash(key, actual):
                          f"got {actual})")
 
 
-def part_keys(only):
+def part_keys(only: str) -> list[str]:
     parts = {"mt": ("mt",), "y": ("y",), "both": ("mt", "y")}[only]
     return [k for k, s in SOURCES.items() if s["part"] in parts]
 
 
-def fetch(keys, ddir):
+def fetch(keys: list[str], ddir: str) -> None:
     for k in keys:
         s = SOURCES[k]
         dest = os.path.join(ddir, s["file"])
@@ -483,7 +546,7 @@ def fetch(keys, ddir):
         os.replace(tmp, dest)
 
 
-def source_paths(keys, ddir):
+def source_paths(keys: list[str], ddir: str) -> dict[str, str]:
     paths = {}
     for k in keys:
         p = os.path.join(ddir, SOURCES[k]["file"])
@@ -494,15 +557,15 @@ def source_paths(keys, ddir):
     return paths
 
 
-def check_notice(keys, notice_path=None):
+def check_notice(keys: list[str], notice_path: str | None = None) -> None:
     """Every source of the part being built must be named, with its sha256, in the
     checked-in notice file, so the notice and the provenance cannot drift."""
     path = notice_path or NOTICE_PATH
     try:
         with open(path, encoding="utf-8") as fh:
             text = fh.read()
-    except OSError:
-        raise BuildError(f"notice file {path} is missing")
+    except OSError as exc:
+        raise BuildError(f"notice file {path} is missing") from exc
     missing = [SOURCES[k]["name"] for k in keys
                if SOURCES[k]["name"] not in text or SOURCES[k]["sha256"] not in text]
     if missing:
@@ -510,21 +573,22 @@ def check_notice(keys, notice_path=None):
                          f"sha256: {missing}")
 
 
-def provenance_entry(key, records_in, records_out):
+def provenance_entry(key: str, records_in: int, records_out: int) -> dict[str, str | int]:
     s = SOURCES[key]
-    e = {"name": s["name"], "url": s["url"], "version": s["version"], "sha256": s["sha256"],
-         "licence": s["licence"], "licence_note": s["licence_note"],
-         "records_in": records_in, "records_out": records_out, "retrieved": RETRIEVED}
+    e: dict[str, str | int] = {
+        "name": s["name"], "url": s["url"], "version": s["version"], "sha256": s["sha256"],
+        "licence": s["licence"], "licence_note": s["licence_note"],
+        "records_in": records_in, "records_out": records_out, "retrieved": RETRIEVED}
     if "commit" in s:
         e["commit"] = s["commit"]
     return e
 
 
-def dumps(obj):
+def dumps(obj: object) -> str:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n"
 
 
-def write_json(path, obj):
+def write_json(path: str, obj: object) -> int:
     data = dumps(obj).encode("ascii")
     tmp = path + ".tmp"
     with open(tmp, "wb") as fh:
@@ -534,7 +598,7 @@ def write_json(path, obj):
 
 
 # ── mtDNA build ────────────────────────────────────────────────────────────────────────
-def read_mt_zip(path):
+def read_mt_zip(path: str) -> dict[str, str]:
     with zipfile.ZipFile(path) as z:
         names = set(z.namelist())
         need = ("tree.xml", "weights.txt", "rules.csv", "tree.yaml", "rcrs.fasta")
@@ -550,11 +614,46 @@ def read_mt_zip(path):
     return {n: b.decode("utf-8") for n, b in raw.items()}
 
 
-def build_mt(files, expected=None):
+class _MtBundle(TypedDict):
+    schema_version: int
+    kind: str
+    tree_name: str
+    rcrs: str
+    insertion_form: str
+    ignored: list[str]
+    ignored_positions: list[int]
+    rules: list[list[list[str]]]
+    weights: dict[str, float]
+    nodes: _MtRows
+    provenance: NotRequired[dict[str, object]]
+
+
+class _MtReport(TypedDict, total=False):
+    nodes: int
+    polys_before_expansion: int
+    insertion_form: dict[str, dict[str, int]]
+    ignored_tokens_from_expansion: int
+    tree_polys_expanded: int
+    polys_after_expansion: int
+    back_mutations: dict[str, int]
+    ignored_polys_removed: int
+    ignored_weight_rows_removed: int
+    weight_rows_not_in_tree_dropped: int
+    weights: int
+    weights_stats: dict[str, int]
+    rules: dict[str, int]
+    rules_malformed: list[str]
+    common_h_polymorphisms: str
+    max_path_names: int
+
+
+def build_mt(
+    files: Mapping[str, str], expected: Mapping[str, int | None] | None = None,
+) -> tuple[_MtBundle, _MtReport]:
     """Pure conversion of the five phylotree inputs -> (bundle dict, report dict)."""
     exp = MT_EXPECTED if expected is None else expected
-    rep = {}
-    raw_nodes = parse_tree_xml(files["tree.xml"])
+    rep: _MtReport = {}
+    raw_nodes = _parse_mt_nodes(files["tree.xml"])
     n_polys = sum(len(p) for _, _, p in raw_nodes)
     rep["nodes"], rep["polys_before_expansion"] = len(raw_nodes), n_polys
     if exp.get("nodes") is not None and len(raw_nodes) != exp["nodes"]:
@@ -589,19 +688,19 @@ def build_mt(files, expected=None):
         "rule_targets": raw_rule_dst, "hotspots": hotspots})
     ignored = normalise_tokens(hotspots)
     rep["ignored_tokens_from_expansion"] = len(ignored) - len(hotspots)
-    nodes, polys_expanded = expand_tree(raw_nodes)
+    expanded, polys_expanded = _expand_nodes(raw_nodes)
     rep["tree_polys_expanded"] = polys_expanded
-    rep["polys_after_expansion"] = sum(len(p) for _, _, p in nodes)
-    rep["back_mutations"] = check_back_mutations(nodes)
-    nodes, weights, polys_removed, wrows_removed = strip_ignored(
-        nodes, weights, ignored, MT_IGNORED_POSITIONS)
+    rep["polys_after_expansion"] = sum(len(p) for _, _, p in expanded)
+    rep["back_mutations"] = _back_mutations(expanded)
+    nodes, weights, polys_removed, wrows_removed = _strip_nodes(
+        expanded, weights, ignored, MT_IGNORED_POSITIONS)
     rep["ignored_polys_removed"], rep["ignored_weight_rows_removed"] = polys_removed, wrows_removed
     used = {strip_suffix(t) for _, _, p in nodes for t in p}
     rep["weight_rows_not_in_tree_dropped"] = sum(1 for k in weights if k not in used)
     weights = {k: v for k, v in weights.items() if k in used}
     rep["weights"], rep["weights_stats"] = len(weights), wstats
     rep["rules"], rep["rules_malformed"] = rstats, malformed
-    sets = expected_sets(nodes)
+    sets = _expected_sets(nodes)
     names = [n for n, _, _ in nodes]
     if "H" in names:
         h = sets[names.index("H")]
@@ -614,17 +713,18 @@ def build_mt(files, expected=None):
     if max(depth) > MT_MAX_PATH:
         raise BuildError(f"deepest mtDNA path has {max(depth)} names (> {MT_MAX_PATH})")
     multi = [t for _, _, p in nodes for t in p
-             if parse_token(t)[1] == "ins" and len(parse_token(t)[2][1]) > 1]
+             if (token := parse_token(t)) and token[1] == "ins" and len(token[2][1]) > 1]
     if multi:
         raise BuildError(f"multi-base insertion tokens remain: {multi[:10]}")
-    bundle = {"schema_version": 1, "kind": "mtdna", "tree_name": "PhyloTree Build 17.3",
-              "rcrs": rcrs, "insertion_form": "per_base", "ignored": ignored,
-              "ignored_positions": list(MT_IGNORED_POSITIONS), "rules": rules,
-              "weights": weights, "nodes": nodes}
+    bundle: _MtBundle = {
+        "schema_version": 1, "kind": "mtdna", "tree_name": "PhyloTree Build 17.3",
+        "rcrs": rcrs, "insertion_form": "per_base", "ignored": ignored,
+        "ignored_positions": list(MT_IGNORED_POSITIONS), "rules": rules,
+        "weights": weights, "nodes": [list(node) for node in nodes]}
     return bundle, rep
 
 
-def run_mt(paths, out_dir, write=True):
+def run_mt(paths: Mapping[str, str], out_dir: str, write: bool = True) -> tuple[_MtBundle, _MtReport]:
     files = read_mt_zip(paths["phylotree_rcrs"])
     bundle, rep = build_mt(files)
     bundle["provenance"] = {
@@ -648,6 +748,16 @@ def run_mt(paths, out_dir, write=True):
 
 
 # ── Y readers (pure) ───────────────────────────────────────────────────────────────────
+class _YFullNode(TypedDict):
+    name: str
+    parent: int
+    snps: list[list[str]]
+
+
+_YBrowse = dict[str, list[tuple[int, int, str, str]]]
+_Branches = dict[int, set[tuple[str, str]]]
+
+
 def read_yfull_tree(obj):
     """YFull JSON -> preorder [{"name", "parent", "snps": [[alias, ...], ...]}]. The root
     (empty id) is named Y-Adam. Each comma-separated entry is one SNP with `/` aliases."""
@@ -668,7 +778,7 @@ def read_yfull_tree(obj):
     return out
 
 
-def check_yfull_version(text):
+def check_yfull_version(text: str) -> str:
     found = (text or "").strip()
     if found != SOURCES["yfull_tree"]["version"]:
         raise BuildError(f"YFull tree version is {found!r}, SOURCES pins "
@@ -676,10 +786,10 @@ def check_yfull_version(text):
     return found
 
 
-def read_ybrowse_csv(text_or_fh):
+def read_ybrowse_csv(text_or_fh: str | Iterable[str]) -> tuple[_YBrowse, int]:
     """YBrowse CSV -> {name: [(start, end, anc, der)]} for every row (Name and ID)."""
     fh = io.StringIO(text_or_fh) if isinstance(text_or_fh, str) else text_or_fh
-    out = {}
+    out: _YBrowse = {}
     n = 0
     for row in csv.DictReader(fh):
         n += 1
@@ -694,7 +804,7 @@ def read_ybrowse_csv(text_or_fh):
     return out, n
 
 
-def read_mask_bed(text):
+def read_mask_bed(text: str) -> list[list[int]]:
     """BED (0-based half-open) -> 1-based inclusive [[start, end]]."""
     out = []
     for ln in text.splitlines():
@@ -705,14 +815,15 @@ def read_mask_bed(text):
     return out
 
 
-def read_poznik_branch_rows(texts):
+def read_poznik_branch_rows(texts: Iterable[str]) -> tuple[_Branches, int]:
     """snps.unpolarized.*.txt -> ({pos: {(anc, der), ...}}, incompatible row count).
 
     D21: the file's own column 5 is "Dot (.) if compatible, otherwise x" (0.README.txt), and
     the README adds that SNPs separating the root are "arbitrarily assigned ... regardless of
     polarity". A row marked `x` is one the published tree calls incompatible, so it confirms
     nothing: only `.` rows are read. 4,425 of the 84,682 rows are `x`."""
-    out, incompatible = {}, 0
+    out: _Branches = {}
+    incompatible = 0
     for text in texts:
         for ln in text.splitlines():
             f = ln.split()
@@ -724,7 +835,7 @@ def read_poznik_branch_rows(texts):
     return out, incompatible
 
 
-def read_poznik_ancestral(text):
+def read_poznik_ancestral(text: str) -> dict[int, str]:
     out = {}
     for ln in text.splitlines():
         f = ln.split()
@@ -750,7 +861,7 @@ def read_poznik_tar(path):
     return branch_texts, anc_text
 
 
-def read_fasta_gz(path):
+def read_fasta_gz(path: str) -> bytes:
     with gzip.open(path, "rb") as fh:
         head = fh.readline()
         if not head.startswith(b">"):
@@ -759,7 +870,9 @@ def read_fasta_gz(path):
 
 
 # ── Y build (pure on parsed inputs) ────────────────────────────────────────────────────
-def _confirm(pos, anc, der, ref, branch, ancestral):
+def _confirm(
+    pos: int, anc: str, der: str, ref: str, branch: _Branches, ancestral: Mapping[int, str],
+) -> tuple[str, None] | tuple[None, str]:
     """-> ('poznik_branch' | 'poznik_ancestral+reference', None) or (None, filter name).
 
     D21: a branch row is read as confirmation of the **derived** allele only when Poznik's
@@ -779,15 +892,15 @@ def _confirm(pos, anc, der, ref, branch, ancestral):
     return None, "not_confirmed"
 
 
-def _children(parents):
-    ch = [[] for _ in parents]
+def _children(parents: list[int]) -> list[list[int]]:
+    ch: list[list[int]] = [[] for _ in parents]
     for i, p in enumerate(parents):
         if p >= 0:
             ch[p].append(i)
     return ch
 
 
-def _keep_with_reportable(parents, reportable):
+def _keep_with_reportable(parents: list[int], reportable: list[bool]) -> list[bool]:
     """Nodes that are reportable or have a reportable descendant (root always kept)."""
     keep = list(reportable)
     for i in range(len(parents) - 1, -1, -1):   # preorder: children after parents
@@ -797,7 +910,21 @@ def _keep_with_reportable(parents, reportable):
     return keep
 
 
-def reference_walk(nodes, states):
+def _dead_ends(
+    i: int, children: list[list[int]], counts: list[tuple[int, int, int]],
+) -> Iterator[int]:
+    """Look through transparent nodes, yielding only the walk's rejected children."""
+    for child in children[i]:
+        d, a, _ = counts[child]
+        if d == 0 and a == 0:
+            yield from _dead_ends(child, children, counts)
+        elif not (d >= 1 and d > a):
+            yield child
+
+
+def reference_walk(
+    nodes: list[YNode[int]], states: Mapping[int, MarkerState],
+) -> tuple[YWalk, set[int]]:
     """Treat the GRCh37 reference as a sample and walk it with the run-time `place_y`.
     Repair loop (plan.md Deviations): when the walk stops at a node one of whose children
     is a dead end (reference ancestral, a >= 1 and d <= a) although that child's subtree
@@ -814,21 +941,13 @@ def reference_walk(nodes, states):
     for i in range(len(nodes) - 1, 0, -1):
         derived_below[parents[i]] += derived_below[i] + own_d[i]
     st = dict(states)
-    repaired = set()
+    repaired: set[int] = set()
     while True:
         walk = place_y(nodes, st)
         counts = walk["counts"]
 
-        def dead_ends(i):
-            for c in children[i]:
-                d, a, _ = counts[c]
-                if d == 0 and a == 0:
-                    yield from dead_ends(c)
-                elif not (d >= 1 and d > a):
-                    yield c
-
         stop = walk["walked_path"][-1]
-        fix = [c for c in dead_ends(stop) if derived_below[c] > counts[c][1]]
+        fix = [c for c in _dead_ends(stop, children, counts) if derived_below[c] > counts[c][1]]
         if not fix:
             return walk, repaired
         c = max(fix, key=lambda c: (derived_below[c], -c))
@@ -838,21 +957,64 @@ def reference_walk(nodes, states):
                 repaired.add(k)
 
 
-def build_y(tree_nodes, ybrowse, mask, branch, ancestral, refseq, limits=None):
-    """Join, filter, confirm, check against the reference path, prune. Pure.
-    `refseq` is a bytes-like GRCh37 chrY (index pos-1). -> (bundle, report)."""
-    lim = {"min_nodes": Y_BUILD_MIN_REPORTABLE_NODES, "min_markers": Y_BUILD_MIN_MARKERS,
-           "max_bytes": Y_BUNDLE_MAX_BYTES}
-    lim.update(limits or {})
-    drops = {f: 0 for f in Y_FILTERS}
-    if len(mask) != Y_MASK_INTERVALS and not (limits or {}).get("any_mask"):
-        raise BuildError(f"callable mask has {len(mask)} intervals, expected {Y_MASK_INTERVALS}")
+class _Candidate(TypedDict):
+    name: str
+    aliases: list[str]
+    pos: int
+    end: int
+    anc: str
+    der: str
+    node: int
 
-    def refbase(pos):
-        return chr(refseq[pos - 1]) if 0 < pos <= len(refseq) else "N"
 
+class _Confirmed(TypedDict):
+    name: str
+    aliases: list[str]
+    pos: int
+    ref: str
+    anc: str
+    der: str
+    node: int
+    confirmed_by: str
+
+
+class _EmittedNode(YNode[str]):
+    id: int
+
+
+class _YBundle(TypedDict):
+    schema_version: int
+    kind: str
+    build: str
+    tree_name: str
+    callable_mask: list[list[int]]
+    nodes: list[_EmittedNode]
+    markers: list[_Confirmed]
+    provenance: NotRequired[dict[str, object]]
+
+
+class _YReport(TypedDict):
+    tree_nodes_in: int
+    snp_entries_in: int
+    drops: dict[str, int]
+    size_pruned: int
+    size_pruned_markers: int
+    nodes: int
+    reportable_nodes: int
+    markers: int
+    markers_by_confirmed_by: dict[str, int]
+    max_path_steps: int
+    reference_placement: str | None
+    reference_placement_in_bundle: str | None
+    reference_walked_path_nodes: int
+    cross_check: dict[str, float | None]
+
+
+def _y_candidates(
+    tree_nodes: list[_YFullNode], ybrowse: _YBrowse, mask: list[list[int]], drops: dict[str, int],
+) -> list[_Candidate]:
     # 1-2: join on every alias; one name at several positions -> ambiguous
-    cands = []
+    cands: list[_Candidate] = []
     for ni, nd in enumerate(tree_nodes):
         for aliases in nd["snps"]:
             recs = []
@@ -869,24 +1031,27 @@ def build_y(tree_nodes, ybrowse, mask, branch, ancestral, refseq, limits=None):
             start, end, anc, der = recs[0]
             cands.append({"name": aliases[0], "aliases": aliases[1:], "pos": start,
                           "end": end, "anc": anc, "der": der, "node": ni})
-    by_pos = {}
-    for c in cands:
-        by_pos.setdefault(c["pos"], []).append(c)
-    kept = []
-    for c in cands:   # one position on several markers (other alleles or other nodes)
-        if len(by_pos[c["pos"]]) > 1:
-            drops["ambiguous_alias_or_position"] += 1
-        else:
-            kept.append(c)
+    # Resolve duplicate positions before filtering alleles or the mask.
+    counts = Counter(c["pos"] for c in cands)
     stage = []
-    for c in kept:
-        if (len(c["anc"]) != 1 or len(c["der"]) != 1 or c["anc"] not in "ACGT"
+    for c in cands:
+        if counts[c["pos"]] > 1:
+            drops["ambiguous_alias_or_position"] += 1
+        elif (len(c["anc"]) != 1 or len(c["der"]) != 1 or c["anc"] not in "ACGT"
                 or c["der"] not in "ACGT" or c["anc"] == c["der"] or c["end"] != c["pos"]):
             drops["not_snv"] += 1
         elif not in_mask(c["pos"], mask):
             drops["outside_mask"] += 1
         else:
             stage.append(c)
+    return stage
+
+
+def _confirm_candidates(
+    stage: list[_Candidate], branch: _Branches, ancestral: Mapping[int, str],
+    refseq: bytes, drops: dict[str, int],
+) -> tuple[list[_Confirmed], dict[str, float | None]]:
+    """Measure agreement over all in-mask candidates before rejecting mismatches."""
     in_mask_candidates = len(stage)
     with_poznik_row = sum(1 for c in stage if c["pos"] in branch)
     poznik_agree = sum(1 for c in stage if c["pos"] in branch
@@ -894,28 +1059,57 @@ def build_y(tree_nodes, ybrowse, mask, branch, ancestral, refseq, limits=None):
     poznik_polarity_agree = sum(1 for c in stage if c["pos"] in branch   # D21
                                 and all(r == (c["anc"], c["der"]) for r in branch[c["pos"]])
                                 and ancestral.get(c["pos"]) == c["anc"])
-    confirmed = []
+    confirmed: list[_Confirmed] = []
     for c in stage:
-        c["ref"] = refbase(c["pos"])
-        if c["ref"] not in (c["anc"], c["der"]):
+        pos = c["pos"]
+        ref = chr(refseq[pos - 1]) if 0 < pos <= len(refseq) else "N"
+        if ref not in (c["anc"], c["der"]):
             drops["reference_base_matches_neither_allele"] += 1
             continue
-        tier, why = _confirm(c["pos"], c["anc"], c["der"], c["ref"], branch, ancestral)
+        tier, why = _confirm(c["pos"], c["anc"], c["der"], ref, branch, ancestral)
         if tier is None:
+            assert why is not None
             drops[why] += 1
             continue
-        c["confirmed_by"] = tier
-        confirmed.append(c)
+        confirmed.append({"name": c["name"], "aliases": c["aliases"], "pos": pos,
+                          "ref": ref, "anc": c["anc"], "der": c["der"], "node": c["node"],
+                          "confirmed_by": tier})
+    return confirmed, {
+        "in_mask_candidates": in_mask_candidates,
+        "with_poznik_branch_row": with_poznik_row,
+        "poznik_pos_anc_der_agree": poznik_agree,
+        "poznik_anc_der_and_polarity_agree": poznik_polarity_agree,
+        "agreement_rate_among_poznik_matched": round(poznik_agree / with_poznik_row, 4)
+        if with_poznik_row else None,
+        "confirmed_a_or_b": len(confirmed),
+        "confirmed_rate_among_in_mask": round(len(confirmed) / in_mask_candidates, 4)
+        if in_mask_candidates else None}
+
+
+def _group_markers(
+    tree_nodes: list[_YFullNode], markers: list[_Confirmed],
+) -> list[list[_Confirmed]]:
+    per_node: list[list[_Confirmed]] = [[] for _ in tree_nodes]
+    for marker in markers:
+        per_node[marker["node"]].append(marker)
+    return per_node
+
+
+def _reference_states(markers: list[_Confirmed]) -> dict[int, MarkerState]:
+    return {m["pos"]: "derived" if m["ref"] == m["der"] else "ancestral" for m in markers}
+
+
+def _reference_filter(
+    tree_nodes: list[_YFullNode], confirmed: list[_Confirmed], drops: dict[str, int],
+) -> tuple[list[_Confirmed], str | None, int]:
     # 6: reference as a sample, provisional reportable flags (>= 3 confirmed markers)
-    parents = [nd["parent"] for nd in tree_nodes]
-    per_node = [[] for _ in tree_nodes]
-    for c in confirmed:
-        per_node[c["node"]].append(c)
-    walk_nodes = [{"name": nd["name"], "parent": nd["parent"],
-                   "reportable": len(per_node[i]) >= Y_MIN_REPORTABLE_MARKERS,
-                   "markers": [c["pos"] for c in per_node[i]]}
-                  for i, nd in enumerate(tree_nodes)]
-    states = {c["pos"]: ("derived" if c["ref"] == c["der"] else "ancestral") for c in confirmed}
+    per_node = _group_markers(tree_nodes, confirmed)
+    walk_nodes: list[YNode[int]] = [
+        {"name": nd["name"], "parent": nd["parent"],
+         "reportable": len(per_node[i]) >= Y_MIN_REPORTABLE_MARKERS,
+         "markers": [c["pos"] for c in per_node[i]]}
+        for i, nd in enumerate(tree_nodes)]
+    states = _reference_states(confirmed)
     walk, repaired = reference_walk(walk_nodes, states)
     on_path = set(walk["walked_path"])
     survivors = []
@@ -928,10 +1122,16 @@ def build_y(tree_nodes, ybrowse, mask, branch, ancestral, refseq, limits=None):
     # the reference's placement once the inconsistent markers are gone (before pruning)
     after = place_y(walk_nodes, states)["result"]
     ref_node = tree_nodes[after]["name"] if after is not None else None
+    return survivors, ref_node, len(walk["walked_path"])
+
+
+def _prune_y(
+    tree_nodes: list[_YFullNode], survivors: list[_Confirmed], mask: list[list[int]],
+    lim: Mapping[str, int], drops: dict[str, int],
+) -> tuple[_YBundle, int, int, int]:
     # 7: prune (D4): reportable = >= 3 markers; keep pass-through ancestors only
-    per_node = [[] for _ in tree_nodes]
-    for c in survivors:
-        per_node[c["node"]].append(c)
+    parents = [nd["parent"] for nd in tree_nodes]
+    per_node = _group_markers(tree_nodes, survivors)
     reportable = [len(m) >= Y_MIN_REPORTABLE_MARKERS for m in per_node]
     size_pruned = 0
     keep = _keep_with_reportable(parents, reportable)
@@ -939,7 +1139,7 @@ def build_y(tree_nodes, ybrowse, mask, branch, ancestral, refseq, limits=None):
     bundle, n_markers, n_rep, new_idx = _emit_y(tree_nodes, parents, per_node, reportable,
                                                 keep, mask)
 
-    def check_min(n_rep, n_markers):
+    def check_min(n_rep: int, n_markers: int) -> None:
         if n_rep < lim["min_nodes"] or n_markers < lim["min_markers"]:
             raise BuildError(f"Y bundle below its minimums: {n_rep} reportable nodes (min "
                              f"{lim['min_nodes']}), {n_markers} markers (min "
@@ -955,7 +1155,7 @@ def build_y(tree_nodes, ybrowse, mask, branch, ancestral, refseq, limits=None):
         cost = [0] * len(parents)
         for orig, ni in new_idx.items():
             cost[orig] = len(dumps(bundle["nodes"][ni])) + 1
-        mcost = {}
+        mcost: dict[int, int] = {}
         for m in bundle["markers"]:
             mcost[m["node"]] = mcost.get(m["node"], 0) + len(dumps(m)) + 1
         for orig, ni in new_idx.items():
@@ -996,13 +1196,17 @@ def build_y(tree_nodes, ybrowse, mask, branch, ancestral, refseq, limits=None):
             est = len(dumps(bundle)) + Y_PROVENANCE_RESERVE
             if est <= lim["max_bytes"]:
                 break
-    size_pruned_markers = len(survivors) - drops["node_too_thin"] - n_markers
-    final_nodes = [{"name": nd["name"], "parent": nd["parent"], "reportable": nd["reportable"],
-                    "markers": []} for nd in bundle["nodes"]]
+    return bundle, n_markers, n_rep, size_pruned
+
+
+def _verify_y(bundle: _YBundle) -> tuple[str | None, int]:
+    """Reconstruct the emitted tree by position and check the response-size bound."""
+    final_nodes: list[YNode[int]] = [
+        {"name": nd["name"], "parent": nd["parent"], "reportable": nd["reportable"],
+         "markers": []} for nd in bundle["nodes"]]
     for m in bundle["markers"]:
         final_nodes[m["node"]]["markers"].append(m["pos"])
-    fwalk = place_y(final_nodes, {m["pos"]: "derived" if m["ref"] == m["der"] else "ancestral"
-                                  for m in bundle["markers"]})
+    fwalk = place_y(final_nodes, _reference_states(bundle["markers"]))
     ref_in_bundle = (bundle["nodes"][fwalk["result"]]["name"]
                      if fwalk["result"] is not None else None)
     max_steps = max_emitted_steps([nd["parent"] for nd in bundle["nodes"]],
@@ -1010,33 +1214,53 @@ def build_y(tree_nodes, ybrowse, mask, branch, ancestral, refseq, limits=None):
                                   [nd["reportable"] for nd in bundle["nodes"]])
     if max_steps * Y_STEP_MAX_CHARS > Y_PATH_MAX_CHARS:
         raise BuildError(f"max_path_steps {max_steps} * {Y_STEP_MAX_CHARS} > {Y_PATH_MAX_CHARS}")
-    by_tier = {}
+    return ref_in_bundle, max_steps
+
+
+def build_y(
+    tree_nodes: list[_YFullNode], ybrowse: _YBrowse, mask: list[list[int]],
+    branch: _Branches, ancestral: Mapping[int, str], refseq: bytes,
+    limits: Mapping[str, int] | None = None,
+) -> tuple[_YBundle, _YReport]:
+    """Join, filter, confirm, check against the reference path, prune. Pure.
+    `refseq` is a bytes-like GRCh37 chrY (index pos-1). -> (bundle, report)."""
+    lim = {"min_nodes": Y_BUILD_MIN_REPORTABLE_NODES, "min_markers": Y_BUILD_MIN_MARKERS,
+           "max_bytes": Y_BUNDLE_MAX_BYTES}
+    lim.update(limits or {})
+    drops = {f: 0 for f in Y_FILTERS}
+    if len(mask) != Y_MASK_INTERVALS and not (limits or {}).get("any_mask"):
+        raise BuildError(f"callable mask has {len(mask)} intervals, expected {Y_MASK_INTERVALS}")
+
+    stage = _y_candidates(tree_nodes, ybrowse, mask, drops)
+    confirmed, cross_check = _confirm_candidates(stage, branch, ancestral, refseq, drops)
+    survivors, ref_node, walked = _reference_filter(tree_nodes, confirmed, drops)
+    bundle, n_markers, n_rep, size_pruned = _prune_y(tree_nodes, survivors, mask, lim, drops)
+    size_pruned_markers = len(survivors) - drops["node_too_thin"] - n_markers
+    ref_in_bundle, max_steps = _verify_y(bundle)
+    by_tier: dict[str, int] = {}
     for m in bundle["markers"]:
         by_tier[m["confirmed_by"]] = by_tier.get(m["confirmed_by"], 0) + 1
-    rep = {"tree_nodes_in": len(tree_nodes),
-           "snp_entries_in": sum(len(nd["snps"]) for nd in tree_nodes),
-           "drops": drops, "size_pruned": size_pruned,
-           "size_pruned_markers": size_pruned_markers, "nodes": len(bundle["nodes"]),
-           "reportable_nodes": n_rep, "markers": n_markers, "markers_by_confirmed_by": by_tier,
-           "max_path_steps": max_steps, "reference_placement": ref_node,
-           "reference_placement_in_bundle": ref_in_bundle,
-           "reference_walked_path_nodes": len(walk["walked_path"]),
-           "cross_check": {
-               "in_mask_candidates": in_mask_candidates,
-               "with_poznik_branch_row": with_poznik_row,
-               "poznik_pos_anc_der_agree": poznik_agree,
-               "poznik_anc_der_and_polarity_agree": poznik_polarity_agree,
-               "agreement_rate_among_poznik_matched": round(poznik_agree / with_poznik_row, 4)
-               if with_poznik_row else None,
-               "confirmed_a_or_b": len(confirmed),
-               "confirmed_rate_among_in_mask": round(len(confirmed) / in_mask_candidates, 4)
-               if in_mask_candidates else None}}
+    rep: _YReport = {
+        "tree_nodes_in": len(tree_nodes),
+        "snp_entries_in": sum(len(nd["snps"]) for nd in tree_nodes),
+        "drops": drops, "size_pruned": size_pruned,
+        "size_pruned_markers": size_pruned_markers, "nodes": len(bundle["nodes"]),
+        "reportable_nodes": n_rep, "markers": n_markers, "markers_by_confirmed_by": by_tier,
+        "max_path_steps": max_steps, "reference_placement": ref_node,
+        "reference_placement_in_bundle": ref_in_bundle,
+        "reference_walked_path_nodes": walked,
+        "cross_check": cross_check}
     bundle["provenance"] = {"counts": rep, "max_path_steps": max_steps}
     return bundle, rep
 
 
-def _emit_y(tree_nodes, parents, per_node, reportable, keep, mask):
-    new_idx, nodes, markers = {}, [], []
+def _emit_y(
+    tree_nodes: list[_YFullNode], parents: list[int], per_node: list[list[_Confirmed]],
+    reportable: list[bool], keep: list[bool], mask: list[list[int]],
+) -> tuple[_YBundle, int, int, dict[int, int]]:
+    new_idx: dict[int, int] = {}
+    nodes: list[_EmittedNode] = []
+    markers: list[_Confirmed] = []
     for i in range(len(tree_nodes)):
         if not keep[i]:
             continue
@@ -1049,13 +1273,14 @@ def _emit_y(tree_nodes, parents, per_node, reportable, keep, mask):
             markers.append({"name": c["name"], "aliases": c["aliases"], "pos": c["pos"],
                             "ref": c["ref"], "anc": c["anc"], "der": c["der"],
                             "node": new_idx[i], "confirmed_by": c["confirmed_by"]})
-    bundle = {"schema_version": 1, "kind": "ydna", "build": "GRCh37",
-              "tree_name": f"YFull YTree {SOURCES['yfull_tree']['version']}",
-              "callable_mask": mask, "nodes": nodes, "markers": markers}
+    bundle: _YBundle = {
+        "schema_version": 1, "kind": "ydna", "build": "GRCh37",
+        "tree_name": f"YFull YTree {SOURCES['yfull_tree']['version']}",
+        "callable_mask": mask, "nodes": nodes, "markers": markers}
     return bundle, len(markers), sum(1 for n in nodes if n["reportable"]), new_idx
 
 
-def run_y(paths):
+def run_y(paths: Mapping[str, str]) -> tuple[_YBundle, _YReport]:
     with open(paths["yfull_version"], encoding="utf-8") as fh:
         check_yfull_version(fh.read())
     with open(paths["yfull_tree"], encoding="utf-8") as fh:
@@ -1106,12 +1331,12 @@ def run_y(paths):
 
 
 # ── main ───────────────────────────────────────────────────────────────────────────────
-def _inside_repo(path):
+def _inside_repo(path: str) -> bool:
     real, root = os.path.realpath(path), os.path.realpath(ROOT)
     return real == root or real.startswith(root + os.sep)
 
 
-def main(argv=None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--download-dir", required=True)
@@ -1152,7 +1377,7 @@ def main(argv=None) -> int:
             return 0
         for k in keys:
             check_source_hash(k, actual[k])
-        outputs = {}
+        outputs: dict[str, object] = {}
         if "phylotree_rcrs" in paths:
             outputs["lineage_mt.json"], _ = run_mt(paths, args.out_dir)
         if "yfull_tree" in paths:
