@@ -29,6 +29,7 @@ import sqlite3
 import sys
 import time
 import urllib.request
+from collections.abc import Iterable
 from datetime import datetime, timezone
 
 LITVAR_URL = "https://ftp.ncbi.nlm.nih.gov/pub/lu/LitVar/litvar2_variants.json.gz"
@@ -60,11 +61,50 @@ def download(url: str, dest: str) -> None:
         print(file=sys.stderr)
 
 
-def normalize_rsid(value) -> str | None:
+def normalize_rsid(value: object) -> str | None:
     if not value:
         return None
     m = RSID_RE.match(str(value).strip())
     return f"rs{int(m.group(1))}" if m else None
+
+
+def _parse_record(line: str) -> tuple[str, list[str]] | None:
+    line = line.strip().rstrip(",")
+    if not line or line in ("[", "]"):
+        return None
+    try:
+        record = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    rsid = normalize_rsid(record.get("rsid"))
+    if rsid is None:
+        return None
+    pmids = record.get("pmids") or []
+    return (rsid, [str(pmid) for pmid in pmids]) if pmids else None
+
+
+def _insert_pairs(lines: Iterable[str], conn: sqlite3.Connection) -> tuple[int, int]:
+    variants = pairs = 0
+    batch: list[tuple[str, str]] = []
+    t0 = time.time()
+    for line_number, line in enumerate(lines, start=1):
+        record = _parse_record(line)
+        if record is None:
+            continue
+        rsid, pmids = record
+        variants += 1
+        pairs += len(pmids)
+        batch.extend((rsid, pmid) for pmid in pmids)
+        if len(batch) >= INSERT_BATCH:
+            conn.executemany("INSERT INTO rsid2pmid(rsid,pmid) VALUES (?,?)", batch)
+            batch.clear()
+        if line_number % 1_000_000 == 0:
+            print(f"\r  {line_number/1e6:.1f}M lines, {variants} rsID variants, "
+                  f"{pairs} pairs, {time.time()-t0:.0f}s", end="", file=sys.stderr)
+    if batch:
+        conn.executemany("INSERT INTO rsid2pmid(rsid,pmid) VALUES (?,?)", batch)
+    print(file=sys.stderr)
+    return variants, pairs
 
 
 def build(gz_path: str, db_path: str) -> tuple[int, int]:
@@ -76,41 +116,8 @@ def build(gz_path: str, db_path: str) -> tuple[int, int]:
         conn.execute("PRAGMA journal_mode=OFF")
         conn.execute("PRAGMA synchronous=OFF")
         conn.executescript(DDL)
-
-        n_variants = n_pairs = n_lines = 0
-        batch: list[tuple[str, str]] = []
-        t0 = time.time()
         with gzip.open(gz_path, "rt", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                n_lines += 1
-                line = line.strip().rstrip(",")
-                if not line or line in ("[", "]"):
-                    continue
-                try:
-                    rec = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                rsid = normalize_rsid(rec.get("rsid"))
-                if rsid is None:
-                    continue
-                pmids = rec.get("pmids") or []
-                if not pmids:
-                    continue
-                n_variants += 1
-                for pmid in pmids:
-                    batch.append((rsid, str(pmid)))
-                    n_pairs += 1
-                if len(batch) >= INSERT_BATCH:
-                    conn.executemany(
-                        "INSERT INTO rsid2pmid(rsid,pmid) VALUES (?,?)", batch)
-                    batch.clear()
-                if n_lines % 1_000_000 == 0:
-                    print(f"\r  {n_lines/1e6:.1f}M lines, {n_variants} rsID variants, "
-                          f"{n_pairs} pairs, {time.time()-t0:.0f}s", end="",
-                          file=sys.stderr)
-        if batch:
-            conn.executemany("INSERT INTO rsid2pmid(rsid,pmid) VALUES (?,?)", batch)
-        print(file=sys.stderr)
+            n_variants, n_pairs = _insert_pairs(fh, conn)
 
         # The dump maps several _id forms (different HGVS) of the same variant to
         # one rsID with overlapping pmid lists, so the raw pairs contain
