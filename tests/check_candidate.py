@@ -58,11 +58,15 @@ FAULTS = [
      "                    pass",
      "tests.test_review_prs.PrsRegressionTests.test_fresh_score_cannot_bypass_upload_schema_check",
      'self.assertEqual(result, 1)'),
-    ("mcp_server/publication.py", "require_genome_schema(db)\n                if self.state == \"direct\":",
+    ("mcp_server/publication.py", "require_genome_schema(db)\n                require_storage_build(db, direct=self.state == \"direct\")",
      """if not db.execute("SELECT 1 FROM sqlite_master WHERE name='prs_precomputed'").fetchone():"""
-     "\n                    require_genome_schema(db)\n                if self.state == \"direct\":",
+     "\n                    require_genome_schema(db)\n                require_storage_build(db, direct=self.state == \"direct\")",
      "tests.test_review_prs.PrsRegressionTests.test_polygenic_scores_rejects_incompatible_genome_with_fresh_cache",
      'self.assertIsInstance(after, ErrorOut)'),
+    ("mcp_server/publication.py", "        require_storage_build(db)\n        stamp, pid, bound_job = _identity(db)",
+     "        stamp, pid, bound_job = _identity(db)",
+     "tests.test_active_publication.ActivePublicationTests.test_bad_build_rejected_before_publication_or_legacy_adoption",
+     'self.assertEqual(path.read_bytes(), before)'),
 ]
 
 PUBLICATION = [

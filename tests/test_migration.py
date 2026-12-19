@@ -79,6 +79,21 @@ class MigrationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "symlink"):
             inventory(self.root)
 
+    def test_inventory_rejects_incompatible_assemblies_without_relabeling(self) -> None:
+        active = self.stage("A", "pending")
+        publication.publish(active)
+        legacy = self.stage("legacy", "17")
+        pending = self.stage("interrupted", "pending")
+        for job in (active, legacy, pending):
+            with closing(sqlite3.connect(job / RESULT)) as db, db:
+                db.execute("UPDATE meta SET value='GRCh38' WHERE key='build'")
+        before = manifest(self.root)
+        report = inventory(self.root, (legacy / RESULT).relative_to(self.root))
+        self.assertEqual(report["registry"], "unavailable")
+        for info in (report["direct"], *report["jobs"].values()):
+            self.assertEqual((info["state"], info["build"]), ("incompatible", "GRCh38"))
+        self.assertEqual(manifest(self.root), before)
+
     def test_explicit_recovery_after_failed_switch_loss_or_damage(self) -> None:
         self.stage("A", "1")
         self.stage("B", "999")

@@ -181,7 +181,7 @@ class IngestReview(unittest.TestCase):
             db.execute("INSERT INTO variants (chrom,pos,ref,alt) VALUES ('1',100,'G','T')")
             db.executemany("INSERT INTO meta VALUES (?,?)", [
                 ("created_utc", "2025-01-01T10:00:00+00:00"), ("total_variants", str(total)),
-                ("pipeline_exit_code", "0")])
+                ("pipeline_exit_code", "0"), ("build", "GRCh37")])
             if stamp is not None:
                 db.execute("INSERT INTO meta VALUES ('published_ns',?)", (stamp,))
         if activate and stamp and stamp.isdigit() and int(stamp) > 0:
@@ -449,6 +449,7 @@ class IngestReview(unittest.TestCase):
         def build(worker, *_):
             with closing(sqlite3.connect(webapp._result_db(worker.directory))) as db, db:
                 db.executescript(webapp.DDL)
+                db.execute("INSERT INTO meta VALUES ('build', 'GRCh37')")
                 db.execute("INSERT INTO meta VALUES ('published_ns', 'pending')")
             return 0, 0
 

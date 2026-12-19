@@ -57,24 +57,27 @@ def require_genome_schema(conn: sqlite3.Connection) -> None:
         coverage_source(conn)
 
 
-def _require_direct_build(db: sqlite3.Connection) -> None:
+def require_storage_build(db: sqlite3.Connection, *, direct: bool = False) -> None:
+    """Stored coordinates must be GRCh37 even when a query can be lifted."""
     # coordinates imports config, which uses this module for genome selection.
     from .coordinates import normalize_build
 
+    source = "Direct genome database" if direct else "Upload database"
     suggestion = ("Reprocess the original VCF with the current uploader. Obtain a GRCh37 "
-                  "VCF first if the source uses another assembly. Point $GENOME_DB at the "
-                  "resulting result.sqlite.")
+                  "VCF first if the source uses another assembly.")
+    if direct:
+        suggestion += " Point $GENOME_DB at the resulting result.sqlite."
     rows = db.execute("SELECT value FROM meta WHERE key='build' LIMIT 2").fetchall()
     if len(rows) != 1 or rows[0][0] is None or not str(rows[0][0]).strip():
-        raise GenoscopeError("Direct genome database must have one nonempty meta.build value",
+        raise GenoscopeError(f"{source} must have one nonempty meta.build value",
                              entity="genome", suggestion=suggestion)
     try:
         build = normalize_build(rows[0][0])
     except GenoscopeError:
-        raise GenoscopeError("Direct genome database has an unknown meta.build value",
+        raise GenoscopeError(f"{source} has an unknown meta.build value",
                              entity="genome", suggestion=suggestion) from None
     if build != "GRCh37":
-        raise GenoscopeError(f"Direct genome database has meta.build {build}. GRCh37 is required.",
+        raise GenoscopeError(f"{source} has meta.build {build}. GRCh37 is required.",
                              entity="genome", suggestion=suggestion)
 
 
@@ -119,6 +122,7 @@ class UploadIdentity:
     def verify_copy(self, db: sqlite3.Connection) -> None:
         _check(_identity(db) == (self.stamp, self.publication_id, self.job))
         require_genome_schema(db)
+        require_storage_build(db)
 
 
 def _inspect_upload(path: Path, validate_schema: bool) -> UploadIdentity | Literal["pending"] | None:
@@ -132,6 +136,7 @@ def _inspect_upload(path: Path, validate_schema: bool) -> UploadIdentity | Liter
             return "pending"
         if not _complete(stamp) or stamp is None:
             return None
+        require_storage_build(db)
         if validate_schema:
             require_genome_schema(db)
             if job is not None or publication_id is not None:
@@ -158,6 +163,10 @@ def upload_publication(path: Path, *, validate_schema: bool = False) -> int | Li
     try:
         identity = _inspect_upload(path, validate_schema)
         return int(identity.stamp) if isinstance(identity, UploadIdentity) else identity
+    except GenoscopeError:
+        if validate_schema:
+            raise
+        return None
     except sqlite3.Error as exc:
         if _busy(exc):
             raise
@@ -205,8 +214,7 @@ class Selection:
             try:
                 db.row_factory = sqlite3.Row
                 require_genome_schema(db)
-                if self.state == "direct":
-                    _require_direct_build(db)
+                require_storage_build(db, direct=self.state == "direct")
                 if self.job_id:
                     stamp, publication_id, job = _identity(db)
                     _check(_complete(stamp) and publication_id == self.publication_id and job == self.job_id)
@@ -389,6 +397,7 @@ def _switch(uploads: Path, job: str, *, publishing: bool, adopt_legacy: bool = F
         db.execute("PRAGMA synchronous=FULL")
         db.execute("BEGIN IMMEDIATE")
         require_genome_schema(db)
+        require_storage_build(db)
         stamp, pid, bound_job = _identity(db)
         if publishing:
             if stamp != "pending" or pid is not None or bound_job is not None:

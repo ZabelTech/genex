@@ -26,6 +26,7 @@ class PublicationDecisionTests(unittest.TestCase):
         job.mkdir()
         with closing(sqlite3.connect(job / "result.sqlite")) as db, db:
             db.executescript(webapp.DDL)
+            db.execute("INSERT INTO meta VALUES ('build', 'GRCh37')")
             db.execute("INSERT INTO meta VALUES ('published_ns', 'pending')")
         return job
 
