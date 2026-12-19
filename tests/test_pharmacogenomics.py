@@ -1143,7 +1143,9 @@ class BundleIntegrityTests(unittest.TestCase):
         for v in (1, "1.00", "1.0", Decimal("1")):
             self.assertEqual(pgx.canonical_score(v), "1.0")
         self.assertEqual(pgx.canonical_score("0.50"), "0.5")
-        self.assertEqual(pgx.canonical_score("n/a"), "n/a")
+        for value in ("n/a", "NaN", "Infinity"):
+            self.assertFalse(pgx.is_numeric(value))
+            self.assertEqual(pgx.canonical_score(value), value)
 
     def test_null_phenotypes_have_reasons(self):
         for g, e in RAW["genes"].items():
