@@ -52,32 +52,25 @@ def experiment():
     expected = {"shipped_rule": hand_counts()}
     held, _ = study.dropout_cell("random", 0, 0, [fold], **args)
     measured = {"shipped_rule": held}
-    for obj in (expected, measured):
-        obj["clustered_dropout"] = dict(fractions=parity.FRACTIONS, repetitions=2,
-                                        baseline_top1_placed=22 / 23, schemes={})
+    expected["clustered_dropout"] = dict(fractions=parity.FRACTIONS, repetitions=2,
+                                         baseline_top1_placed=22 / 23, schemes={})
+    groups = study.ReferenceGroups(gids, np.arange(6), np.repeat(np.arange(6), 4))
+    with patch.object(study, "DROPOUT_REPS", 2):
+        measured["clustered_dropout"] = study._clustered_dropout(
+            [fold], groups, 1, 0.05, 0.6, held["overall"]["top1_placed"])
     for scheme in sorted(parity.SCHEMES):
-        actual, target = [], []
+        target = []
         for frac in parity.FRACTIONS:
             # At 60 markers, a 5% step is three markers. A chromosome is six.
             removed = math.ceil(frac * 10) / 10 if scheme == "whole_chromosomes" else frac
             target.append(dict(fraction=frac, n_repetitions=2, realised_fraction=removed,
                                placed_fraction=23 / 24, top1_placed=22 / 23, delta_top1_placed=0))
-            rates, accuracies, fractions = [], [], []
             for rep in range(2):
-                result, realised = study.dropout_cell(scheme, frac, rep, [fold], **args)
+                result, _ = study.dropout_cell(scheme, frac, rep, [fold], **args)
                 parity.check("dropout groups", set(result["per_group"]), set(gids))
                 for gid, row in result["per_group"].items():
                     parity.check(f"{scheme} {frac} {gid}", parity.held_out(row),
                                  parity.held_out(expected["shipped_rule"]["per_group"][gid]))
-                overall = result["overall"]
-                rates.append(overall["n_placed"] / overall["n"])
-                accuracies.append(overall["top1_placed"])
-                fractions.append(realised)
-            actual.append(dict(fraction=frac, n_repetitions=len(rates),
-                               realised_fraction=np.mean(fractions), placed_fraction=np.mean(rates),
-                               top1_placed=np.mean(accuracies),
-                               delta_top1_placed=np.mean(accuracies) - held["overall"]["top1_placed"]))
-        measured["clustered_dropout"]["schemes"][scheme] = actual
         expected["clustered_dropout"]["schemes"][scheme] = target
     return expected, measured
 
