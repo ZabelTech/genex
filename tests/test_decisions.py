@@ -172,6 +172,136 @@ class ScoreTests(unittest.TestCase):
         self.assertAlmostEqual(scoring.score_models([_model(2, "G", "A", "A", w=2)],
                                                     genotypes, "OR")[0], 2 * math.log(2))
 
+    def test_missing_site_is_never_an_observation_even_in_a_variant_only_genome(self):
+        # The old scorer turned an absent site into the same second percentile
+        # as an explicit A/A. More rows elsewhere cannot establish this call.
+        m = dict(_model(5, "G", "A", "A", freq=0.8), chrom="chr3")
+        calls = {("1", 10): [_rec("G", "A", "1/1")]}
+        score = scoring.score_evidence([m], calls, "beta")
+        self.assertEqual(score.counts.used, 0)
+        self.assertEqual(score.counts, scoring.EvidenceCounts(assumed=1))
+        decision = scoring.rank_eligibility(score.counts, score.mapped, 1)
+        self.assertEqual(decision.reason, "no_support")
+        self.assertIsNone(decision.percentile(score.raw, [0] + [1]*8 + [2]*16, score.abs_sum))
+
+    def test_single_site_evidence_preserves_the_reason_for_an_unresolved_dosage(self):
+        m = dict(_model(5, "G", "A", "A", freq=0.8), chrom="chr3")
+        counts = scoring.EvidenceCounts
+        ref = _rec("A", "G", "0/0")
+        het = _rec("A", "G", "0/1")
+        supplied = "homozygous_reference"
+        # Half of one tie at zero, or one lower plus half of eight ties at one.
+        panel = [0] + [1]*8 + [2]*16
+        for recs, status, raw, expected, reason, pct in [
+            ([], None, 0, counts(assumed=1), "no_support", None),
+            ([], "estimated_coverage", 0, counts(assumed=1, estimated=1), "estimated_coverage", None),
+            ([], "filtered", 1.6, counts(imputed=1, filtered=1), "filtered", None),
+            ([], "no_coverage", 1.6, counts(imputed=1, no_coverage=1), "no_coverage", None),
+            ([], supplied, 0, counts(supplied_reference=1), None, 2),
+            ([ref], None, 0, counts(observed=1), None, 2),
+            ([het], None, 1, counts(observed=1), None, 20),
+            ([het], "no_coverage", 1, counts(observed=1), None, 20),
+            ([ref, het], supplied, 1.6, counts(imputed=1, unresolved_split=1),
+             "unresolved_split", None),
+            ([het, _rec("A", "T", "0/0")], supplied, 1, counts(observed=1), None, 20),
+            ([_rec("A", "G", "./.")], supplied, 1.6, counts(imputed=1), "no_support", None),
+            ([_rec("A", "G", "1")], supplied, 1.6, counts(imputed=1), "no_support", None),
+        ]:
+            with self.subTest(recs=recs, status=status):
+                track = Mock(return_value=status) if status else None
+                calls = {("1", 10): [_rec("G", "A", "1/1")]}
+                if recs:
+                    calls["3", 5] = recs
+                score = scoring.score_evidence([m], calls, "beta", track)
+                self.assertEqual((score.raw, score.counts), (raw, expected))
+                decision = scoring.rank_eligibility(score.counts, score.mapped, 1)
+                self.assertEqual(decision.reason, reason)
+                self.assertTrue(decision.passes_filter(0))
+                self.assertEqual(decision.passes_filter(1), pct is not None)
+                self.assertEqual(decision.percentile(score.raw, panel, score.abs_sum), pct)
+                if track and recs:
+                    track.assert_not_called()
+
+    def test_coverage_cannot_resolve_an_unknown_or_ambiguous_panel_reference(self):
+        # Without the other allele an A/A could be T/T on the other strand.
+        for ref in (None, "A"):
+            with self.subTest(reference=ref):
+                row = _model(5, "T", None, ref, freq=0.25)
+                site = scoring.site_evidence(row, [], "homozygous_reference")
+                self.assertEqual(site, scoring.SiteEvidence("imputed", 0.5))
+
+    def test_unusable_rows_and_zero_frequency_have_separate_counts(self):
+        rows = [_model(1, "G", "A", None, freq=None),
+                _model(2, "G", "A", None, freq=0),
+                _model(3, "G", "A", "A", w=0),
+                _model(4, "T", "A", "A", w=2)]
+        calls = {("1", 4): [_rec("A", "T", "1/1")]}
+        # A nonpositive HR cannot be logged. The two missing panel sites
+        # also add zero, but only the second has an actual imputation mean.
+        result = scoring.score_evidence(rows, calls, "HR", lambda *_: "estimated_coverage")
+        self.assertEqual(result.counts,
+                         scoring.EvidenceCounts(observed=1, imputed=1, unusable=2, estimated=2))
+        self.assertEqual((result.mapped, result.palindromic, result.ref_frac), (4, True, 0.0))
+        self.assertAlmostEqual(result.raw, 2 * math.log(2))
+        self.assertTrue(scoring.consistent_counts(result.counts, result.mapped))
+
+    def test_invalid_denominators_and_impossible_partitions_never_rank(self):
+        counts = scoring.EvidenceCounts
+        for total in (None, 0, -1, True, 1.0, "1"):
+            with self.subTest(total=total):
+                decision = scoring.rank_eligibility(counts(observed=1), 1, total)
+                self.assertEqual(decision, (None, "invalid_denominator"))
+                self.assertTrue(decision.passes_filter(0))
+                self.assertFalse(decision.passes_filter(0.1))
+                self.assertIsNone(decision.percentile(1, [1], 1))
+        for evidence, mapped in [
+            (counts(observed=2), 2),  # more mapped than published
+            (counts(observed=1, assumed=1), 1),
+            (counts(observed=2, imputed=-1), 1),
+            (counts(observed=1.0), 1),
+            (counts(observed=1), True),
+            (counts(observed=1, estimated=1), 1),
+            (counts(assumed=1, filtered=1), 1),
+            (counts(imputed=1, filtered=1, no_coverage=1), 1),
+            (counts(unusable=1, estimated=1, unresolved_split=1), 1),
+        ]:
+            with self.subTest(counts=evidence, mapped=mapped):
+                decision = scoring.rank_eligibility(evidence, mapped, 1)
+                self.assertEqual(decision, (None, "inconsistent_counts"))
+                self.assertIsNone(decision.percentile(1, [1], 1))
+
+    def test_ranked_mixed_score_retains_the_weight_of_an_assumed_reference(self):
+        rows = [_model(i, "G", "A", "A") for i in range(1, 10)]
+        rows.append(_model(10, "A", "G", "A", freq=0.25, w=-4))
+        calls = {("1", i): [_rec("A", "G", "0/1")] for i in range(1, 10)}
+        # Exactly 90% supported. The unmeasured reference has two copies
+        # of the effect allele and adds -8, moving the raw sum from 9 to 1.
+        result = scoring.score_evidence(rows, calls, "beta")
+        self.assertEqual(result.counts, scoring.EvidenceCounts(observed=9, assumed=1))
+        self.assertEqual((result.raw, result.abs_sum), (1, 17))
+        decision = scoring.rank_eligibility(result.counts, result.mapped, 10)
+        self.assertEqual(decision.coverage, 0.9)
+        self.assertEqual(decision.percentile(result.raw, [0, 1, 2], result.abs_sum), 50)
+        self.assertFalse(decision.passes_filter(1))
+
+    def test_rank_gate_uses_unrounded_published_fraction_before_filtering(self):
+        # A single missing catalog row can change the decision. All three
+        # fractions display as 0.9000. The independent panel midrank is 25.
+        for used, reason in [(89_999, "insufficient_support"), (90_000, None), (90_001, None)]:
+            with self.subTest(used=used):
+                counts = scoring.EvidenceCounts(observed=used - 1, supplied_reference=1)
+                decision = scoring.rank_eligibility(counts, used, 100_000)
+                self.assertEqual(decision.coverage, used / 100_000)
+                self.assertEqual(round(decision.coverage, 4), 0.9)
+                self.assertEqual(decision.reason, reason)
+                self.assertTrue(decision.passes_filter(0))
+                self.assertEqual(decision.passes_filter(0.9), reason is None)
+                self.assertFalse(decision.passes_filter(1))
+                self.assertEqual(decision.percentile(2, [1, 3, 4, 5], 2),
+                                 None if reason else 25)
+        empty = scoring.rank_eligibility(scoring.EvidenceCounts(), 0, 5)
+        self.assertEqual(empty, (0.0, "no_support"))
+
     def test_scalar_and_panel_agree_on_multiallelic_split_and_reference_calls(self):
         rows = [_model(1, "C", "A/G", "A", freq=0.25),
                 _model(2, "G", "A", "A", freq=0.25),

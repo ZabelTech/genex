@@ -57,12 +57,29 @@ resolved_pair	Gt	GtE	len(calls) > 1	len(calls) >= 1
 resolved_pair	NotEq	Eq	len(alleles) != 2	len(alleles) == 2
 resolved_pair	NotEq	Eq	a != ref	a == ref
 resolved_pair	In	NotIn	a in unused	a not in unused
-score_models	In	NotIn	wtype in ('OR', 'HR')	wtype not in ('OR', 'HR')
-score_models	Gt	GtE	len(recs) > 1	len(recs) >= 1
-score_models	Mult	Add	w * dosage	w + dosage
-score_models	Eq	NotEq	(m['effect_allele'] or '').upper() == m['ref_allele'].upper()	(m['effect_allele'] or '').upper() != m['ref_allele'].upper()
-score_models	Mult	Add	2.0 * (m['effect_allele_freq'] or 0.0)	2.0 + (m['effect_allele_freq'] or 0.0)
-score_models	Eq	NotEq	len(al) == 2	len(al) != 2
+site_evidence	Gt	GtE	len(recs) > 1	len(recs) >= 1
+site_evidence	Eq	NotEq	len(al) == 2	len(al) != 2
+uncalled	Eq	NotEq	status == 'filtered'	status != 'filtered'
+uncalled	Eq	NotEq	status == 'no_coverage'	status != 'no_coverage'
+uncalled	Eq	NotEq	status == 'estimated_coverage'	status != 'estimated_coverage'
+uncalled	Eq	NotEq	status == 'homozygous_reference'	status != 'homozygous_reference'
+fallback	Mult	Add	2.0 * freq	2.0 + freq
+score_evidence	In	NotIn	wtype in ('OR', 'HR')	wtype not in ('OR', 'HR')
+score_evidence	Mult	Add	w * site.dosage	w + site.dosage
+score_evidence	Eq	NotEq	(m['effect_allele'] or '').upper() == m['ref_allele'].upper()	(m['effect_allele'] or '').upper() != m['ref_allele'].upper()
+consistent_counts	Eq	NotEq	counts.used + counts.assumed + fallback == mapped	counts.used + counts.assumed + fallback != mapped
+consistent_counts	LtE	Lt	excluded <= fallback	excluded < fallback
+consistent_counts	LtE	Lt	counts.estimated + excluded <= counts.assumed + fallback	counts.estimated + excluded < counts.assumed + fallback
+consistent_counts	Lt	LtE	n < 0	n <= 0
+rank_eligibility	Lt	LtE	100 * counts.used < MIN_SUPPORTED_PERCENT * published	100 * counts.used <= MIN_SUPPORTED_PERCENT * published
+rank_eligibility	LtE	Lt	published <= 0	published < 0
+rank_eligibility	Gt	GtE	mapped > published	mapped >= published
+rank_eligibility	Mult	Add	100 * counts.used	100 + counts.used
+rank_eligibility	Mult	Add	MIN_SUPPORTED_PERCENT * published	MIN_SUPPORTED_PERCENT + published
+rank_eligibility	Eq	NotEq	counts.estimated == mapped	counts.estimated != mapped
+rank_eligibility	Eq	NotEq	counts.filtered == mapped	counts.filtered != mapped
+rank_eligibility	Eq	NotEq	counts.no_coverage == mapped	counts.no_coverage != mapped
+rank_eligibility	Eq	NotEq	counts.unresolved_split == mapped	counts.unresolved_split != mapped
 prs_percentile	Mult	Add	8 * math.ulp(max(abs(raw), abs_sum))	8 + math.ulp(max(abs(raw), abs_sum))
 prs_percentile	Eq	NotEq	upper == 0	upper != 0
 prs_percentile	Eq	NotEq	lower == len(lattice)	lower != len(lattice)

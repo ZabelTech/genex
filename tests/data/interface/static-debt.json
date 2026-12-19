@@ -207,9 +207,6 @@
     "mcp_server/coordinates.py": {
       "B904": 1
     },
-    "mcp_server/coverage.py": {
-      "B905": 1
-    },
     "mcp_server/discovery.py": {
       "B905": 9,
       "C901 _discover_fun": 1

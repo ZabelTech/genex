@@ -2,10 +2,11 @@
 
 import bisect
 import math
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import Literal, Protocol, overload
+from typing import Literal, NamedTuple, Protocol, overload
 
-from .coverage import chrom_key
+from .coverage import CoverageLookup, CoverageStatus, chrom_key
 from .genotypes import COMPLEMENT as _COMP, PLACEHOLDER_ALTS, gt_alleles, resolved_pair
 
 # Bump this when raw scores change. Genome coverage has a separate version.
@@ -141,74 +142,193 @@ def prs_percentile(raw: float, lattice: Sequence[float], abs_sum: float) -> floa
     return max(0.1, min(99.9, round(rank, 1)))
 
 
+_Detail = Literal["estimated", "filtered", "no_coverage", "unresolved_split"]
+
+
+class SiteEvidence(NamedTuple):
+    """One dosage and its source. A detail describes a subset of a source."""
+    source: Literal["observed", "supplied_reference", "assumed", "imputed", "unusable"]
+    dosage: float
+    palindromic: bool = False
+    detail: _Detail | None = None
+
+
+class EvidenceCounts(NamedTuple):
+    observed: int = 0
+    supplied_reference: int = 0
+    assumed: int = 0
+    imputed: int = 0
+    unusable: int = 0
+    # Subcounts. Estimated depth can inform an assumption. Exclusions and
+    # unresolved records either take the frequency fallback or contribute zero.
+    estimated: int = 0
+    filtered: int = 0
+    no_coverage: int = 0
+    unresolved_split: int = 0
+
+    @property
+    def used(self) -> int:
+        return self.observed + self.supplied_reference
+
+
+class GenomeScore(NamedTuple):
+    raw: float
+    counts: EvidenceCounts
+    mapped: int
+    palindromic: bool
+    ref_frac: float
+    abs_sum: float
+
+
+def _fallback(m: _ModelRow, detail: _Detail | None = None) -> SiteEvidence:
+    # Preserve the panel arithmetic when neither catalog nor panel has a
+    # frequency. Distinguish that placeholder zero from a known zero frequency.
+    freq = m["effect_allele_freq"]
+    if freq is None:
+        return SiteEvidence("unusable", 0.0, detail=detail)
+    return SiteEvidence("imputed", 2.0 * freq, detail=detail)
+
+
+def site_evidence(
+    m: _ModelRow, recs: Sequence[_CallRow], status: CoverageStatus | None,
+) -> SiteEvidence:
+    """Resolve PASS calls first. Coverage cannot rescue an unresolved observation."""
+    effect, other = m["effect_allele"], m["other_allele"]
+    if len(recs) > 1:
+        dosage, pal = split_dosage(
+            ((v["ref"], v["alt"], gt_alleles(v["gt"], v["ref"], v["alt"]))
+             for v in recs), effect, other)
+        if dosage is None:
+            return _fallback(m, "unresolved_split")
+        return SiteEvidence("observed", dosage, pal)
+    if recs:
+        v = recs[0]
+        al = gt_alleles(v["gt"], v["ref"], v["alt"])
+        if al and len(al) == 2:
+            dosage, pal = effect_dosage(al, effect, other, (v["ref"], v["alt"]))
+            if dosage is not None:
+                return SiteEvidence("observed", dosage, pal)
+        return _fallback(m)
+    return _uncalled(m, status)
+
+
+def _uncalled(m: _ModelRow, status: CoverageStatus | None) -> SiteEvidence:
+    if status == "filtered":
+        return _fallback(m, "filtered")
+    if status == "no_coverage":
+        return _fallback(m, "no_coverage")
+    detail: _Detail | None = "estimated" if status == "estimated_coverage" else None
+    ref = m["ref_allele"]
+    if ref:
+        dosage, pal = effect_dosage((ref, ref), m["effect_allele"], m["other_allele"])
+        if dosage is not None:
+            if status == "homozygous_reference":
+                return SiteEvidence("supplied_reference", dosage, pal)
+            return SiteEvidence("assumed", dosage, pal, detail)
+    return _fallback(m, detail)
+
+
+def score_evidence(
+    model_rows: Sequence[_ModelRow], by_pos: Mapping[tuple[str, int], Sequence[_CallRow]],
+    wtype: str, coverage_at: CoverageLookup | None = None,
+) -> GenomeScore:
+    """Sum in model order and classify every row, including unusable weights."""
+    raw = abs_sum = 0.0
+    tally: Counter[str] = Counter()
+    palindromic = False
+    n_panel = n_effeqref = 0
+    for m in model_rows:
+        w = m["weight"]
+        if wtype in ("OR", "HR"):
+            try:
+                w = math.log(w)
+            except (ValueError, TypeError):
+                tally["unusable"] += 1
+                continue
+        if m["ref_allele"]:
+            n_panel += 1
+            n_effeqref += (m["effect_allele"] or "").upper() == m["ref_allele"].upper()
+        nc, pos = chrom_key(m["chrom"]), int(m["pos"])
+        recs = by_pos.get((nc, pos), ())
+        status = coverage_at(nc, pos) if not recs and coverage_at is not None else None
+        site = site_evidence(m, recs, status)
+        tally[site.source] += 1
+        if site.detail:
+            tally[site.detail] += 1
+        palindromic |= site.palindromic
+        contribution = w * site.dosage
+        raw += contribution
+        abs_sum += abs(contribution)
+    ref_frac = n_effeqref / n_panel if n_panel else 0.0
+    return GenomeScore(raw, EvidenceCounts(**tally), len(model_rows), palindromic, ref_frac, abs_sum)
+
+
+MIN_SUPPORTED_PERCENT = 90
+RankBlock = Literal[
+    "invalid_denominator", "inconsistent_counts", "no_support", "insufficient_support",
+    "estimated_coverage", "filtered", "no_coverage", "unresolved_split",
+]
+
+
+class RankEligibility(NamedTuple):
+    coverage: float | None
+    reason: RankBlock | None
+
+    def passes_filter(self, minimum: float) -> bool:
+        """Allow raw inspection by default, even with an invalid denominator."""
+        return (self.coverage or 0.0) >= minimum
+
+    def percentile(self, raw: float, lattice: Sequence[float], abs_sum: float) -> float | None:
+        return prs_percentile(raw, lattice, abs_sum) if self.reason is None else None
+
+
+def consistent_counts(counts: EvidenceCounts, mapped: int) -> bool:
+    """Validate the partition separately from the published catalog denominator."""
+    if any(type(n) is not int or n < 0 for n in (mapped, *counts)):
+        return False
+    fallback = counts.imputed + counts.unusable
+    excluded = counts.filtered + counts.no_coverage + counts.unresolved_split
+    return (counts.used + counts.assumed + fallback == mapped
+            and excluded <= fallback
+            and counts.estimated + excluded <= counts.assumed + fallback)
+
+
+def rank_eligibility(
+    counts: EvidenceCounts, mapped: int, published: int | None,
+) -> RankEligibility:
+    """Use the full published model, before display rounding or caller filters."""
+    if type(published) is not int or published <= 0:
+        return RankEligibility(None, "invalid_denominator")
+    if not consistent_counts(counts, mapped) or mapped > published:
+        return RankEligibility(None, "inconsistent_counts")
+    if not counts.used:
+        # Name a cause only if it accounts for every mapped site.
+        if mapped and counts.estimated == mapped:
+            return RankEligibility(0.0, "estimated_coverage")
+        if mapped and counts.filtered == mapped:
+            return RankEligibility(0.0, "filtered")
+        if mapped and counts.no_coverage == mapped:
+            return RankEligibility(0.0, "no_coverage")
+        if mapped and counts.unresolved_split == mapped:
+            return RankEligibility(0.0, "unresolved_split")
+        return RankEligibility(0.0, "no_support")
+    fraction = counts.used / published
+    if 100 * counts.used < MIN_SUPPORTED_PERCENT * published:
+        return RankEligibility(fraction, "insufficient_support")
+    return RankEligibility(fraction, None)
+
+
 def score_models(
     model_rows: Sequence[_ModelRow], by_pos: Mapping[tuple[str, int], Sequence[_CallRow]],
     wtype: str, callable_at: Callable[[str, int], bool] | None = None,
 ) -> tuple[float, int, int, bool, float, float]:
-    """Sum the per-variant effect dosages for one score against the genome's calls in
-    `by_pos` ({(chrom_key(chrom), pos): [variant rows]}). Returns
-    (raw, used, mapped, palindromic, effect_eq_ref_frac, abs_sum). The precompute
-    stores the sum of absolute contributions for percentile tie detection.
-
-    `callable_at(norm_chrom, pos) -> bool` (optional)
-    distinguishes genuine hom-ref from no-coverage at uncalled in-panel sites. Without
-    it, every uncalled in-panel site is scored hom-ref (the only option for a coverage-
-    less variant-only genome). With it, hom-ref is asserted ONLY where the genome was
-    actually sequenced; no-coverage sites fall through to mean-imputation — matching how
-    the panel mean-imputes a sample's missing genotype, so no-coverage sites don't pin
-    effect==ref scores to the distribution extremes."""
-    abs_sum = 0.0
-    raw = 0.0
-    used = 0
-    palindromic = False
-    n_panel = 0       # in-panel sites (ref_allele set) + how many have effect==ref. A high
-    n_effeqref = 0    # fraction means the (coverage-blind) hom-ref assumption drives the
-    for m in model_rows:  # score, so its percentile is fragile when there's no callable track
-        w = m["weight"]
-        if wtype in ("OR", "HR"):  # raw ratio -> log space; log(OR)/log(HR) weights
-            # are already additive and fall through to be summed directly
-            try:
-                w = math.log(w)
-            except (ValueError, TypeError):
-                continue
-        if m["ref_allele"]:
-            n_panel += 1
-            n_effeqref += (m["effect_allele"] or "").upper() == (m["ref_allele"]).upper()
-        nc, pos = chrom_key(m["chrom"]), int(m["pos"])
-        dosage: float | None = None
-        recs = by_pos.get((nc, pos), [])
-        if len(recs) > 1:
-            dosage, pal = split_dosage(
-                ((v["ref"], v["alt"], gt_alleles(v["gt"], v["ref"], v["alt"]))
-                 for v in recs), m["effect_allele"], m["other_allele"])
-            palindromic |= dosage is not None and pal
-        elif recs:
-            v = recs[0]
-            al = gt_alleles(v["gt"], v["ref"], v["alt"])
-            if al and len(al) == 2:
-                dosage, pal = effect_dosage(al, m["effect_allele"], m["other_allele"],
-                                            (v["ref"], v["alt"]))
-                palindromic |= dosage is not None and pal
-        if dosage is None and not recs and m["ref_allele"] and (
-                callable_at is None or callable_at(nc, pos)):
-            # Uncalled site that IS in the reference panel -> homozygous reference (a
-            # variant-only store omits hom-ref sites; the panel carries 0|0 rows, so this
-            # matches its observation model). Gated on `callable_at` so a no-coverage site
-            # is treated as no-data (mean-imputed below), not silently asserted hom-ref.
-            # Only when the genome has NO record here: a record we couldn't match (no-call,
-            # haploid, an indel at a SNP site, an allele outside the model's set) means
-            # the site is not an omitted hom-ref, so it is mean-imputed instead.
-            d, pal = effect_dosage(
-                (m["ref_allele"], m["ref_allele"]),
-                m["effect_allele"], m["other_allele"])
-            if d is not None:
-                dosage, palindromic = d, palindromic or pal
-        if dosage is not None:
-            used += 1
-        else:  # mean-impute, never silently 0 (coverage still reports it)
-            dosage = 2.0 * (m["effect_allele_freq"] or 0.0)
-        contribution = w * dosage
-        raw += contribution
-        abs_sum += abs(contribution)
-    ref_frac = n_effeqref / n_panel if n_panel else 0.0
-    return raw, used, len(model_rows), palindromic, ref_frac, abs_sum
+    """Compatibility for the coverage-v1 writer until the evidence schema lands."""
+    coverage_at: CoverageLookup | None = None
+    if callable_at is not None:
+        def lookup(key: str, pos: int) -> CoverageStatus:
+            return "homozygous_reference" if callable_at(key, pos) else "no_coverage"
+        coverage_at = lookup
+    result = score_evidence(model_rows, by_pos, wtype, coverage_at)
+    old_used = result.counts.used + result.counts.assumed
+    return (result.raw, old_used, result.mapped, result.palindromic,
+            result.ref_frac, result.abs_sum)

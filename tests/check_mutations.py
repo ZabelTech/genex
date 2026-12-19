@@ -27,7 +27,12 @@ PRS_TARGETS = {
     scoring.effect_dosage: cases.DosageTests,
     scoring.split_dosage: cases.SplitTests,
     genotypes.resolved_pair: cases.SplitTests,
-    scoring.score_models: cases.ScoreTests,
+    scoring.site_evidence: cases.ScoreTests,
+    scoring._uncalled: cases.ScoreTests,
+    scoring._fallback: cases.ScoreTests,
+    scoring.score_evidence: cases.ScoreTests,
+    scoring.consistent_counts: cases.ScoreTests,
+    scoring.rank_eligibility: cases.ScoreTests,
     scoring.prs_percentile: cases.PercentileTests,
 }
 TARGETS = {
@@ -48,10 +53,6 @@ EQUIVALENT = {
         "A single placeholder cannot supply a recognized indel to populate paired_refs.",
     ("mcp_server.pgx.resolve_site", "A in _PLACEHOLDER_ALTS -> A not in _PLACEHOLDER_ALTS"):
         "Only a mixture can populate and use paired_refs. Either condition is true for a mixture.",
-    ("mcp_server.scoring.score_models", "len(recs) > 1 -> len(recs) >= 1"):
-        "For one VCF record, both paths require diploidy and matching record kind. "
-        "Split resolution delegates the same pair to effect_dosage, including hom-ref. "
-        "Sorting cannot change a count and no second record can conflict.",
 }
 
 

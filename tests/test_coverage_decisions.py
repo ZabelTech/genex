@@ -12,7 +12,9 @@ from unittest.mock import patch
 
 import build_callable_regions as builder
 import estimate_callable_regions as estimator
-from mcp_server.coverage import build_callable_lookup, coverage_metadata
+from mcp_server.coverage import (
+    build_callable_lookup, build_coverage_lookup, callable_status, coverage_metadata,
+)
 from tests import stamp_coverage
 
 
@@ -71,6 +73,27 @@ class CoverageDecisions(unittest.TestCase):
                                      [10, 11, 12, 20, 21, 22])
                     self.assertTrue(lookup("Un_KI", 10))
                     self.assertFalse(lookup("Un_ki", 10))
+
+    def test_scoring_snapshot_preserves_source_and_failed_calls_across_aliases(self):
+        self.bed.write_text("1\t8\t11\tcallable\nchr1\t2\t6\tcallable\n1\t6\t7\tlow_coverage\n")
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertIsNone(build_coverage_lookup(db))
+            for estimated, expected in [(False, "homozygous_reference"),
+                                        (True, "estimated_coverage")]:
+                with self.subTest(estimated=estimated):
+                    builder.build(self.bed, self.db, vcf_path=self.raw, estimated=estimated)
+                    lookup = build_coverage_lookup(db)
+                    self.assertEqual([lookup("1", pos) for pos in range(1, 13)],
+                                     ["filtered", "no_coverage", expected, expected,
+                                      "filtered", expected, "no_coverage", "no_coverage",
+                                      expected, expected, expected, "no_coverage"])
+                    self.assertEqual(lookup("2", 5), "no_coverage")
+                    for pos in (1, 3, 5, 6, 7, 9, 11):
+                        self.assertEqual(lookup("1", pos), callable_status(db, [("chr1", pos)])[0])
+                    if not estimated:
+                        supplied = lookup
+            # Replacing the track cannot alter the earlier scoring snapshot.
+            self.assertEqual(supplied("1", 3), "homozygous_reference")
 
     def test_cli_masks_the_gap_before_the_bed_and_the_last_included_base(self):
         command = [sys.executable, "-m", "build_callable_regions", str(self.bed),

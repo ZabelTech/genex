@@ -75,6 +75,10 @@ FAULTS = [
      'Do not confirm health or medication decisions with a qualified clinician ',
      'tests.test_steering_text.HostGuidanceTests.test_prompts_work_without_initialize',
      'self.assertIn(phrase, _norm(text), where)'),
+    ('mcp_server/scoring.py', 'if status == "homozygous_reference":',
+     'if status in (None, "homozygous_reference"):',
+     'tests.test_decisions.ScoreTests.test_missing_site_is_never_an_observation_even_in_a_variant_only_genome',
+     'self.assertEqual(score.counts.used, 0)'),
 ]
 
 PUBLICATION = [

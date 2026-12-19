@@ -112,11 +112,8 @@ through and are summed as-is. Stored, not inferred. Scores whose `weight_type` i
    query-time stays single-build GRCh37 — consistent with the `snpedia_loci` invariant;
    **the v2 sketch's build-time liftover is unnecessary** and dropped.
 
-2. **Score at query time, by position.** Resolve all in-scope scores' model variants to
-   the genome in **one bulk position-join** over the union of their GRCh37 positions (the
-   `findings.carried_genotypes` candidate pattern), then aggregate per score —
-   not 5,000 per-score loops (the no-filter call scores every model, so this is the hot
-   path). For each model variant compute the **effect-allele dosage** — the *count* of
+2. **Precompute by position.** Resolve each mapped GRCh37 model position against
+   the genome. For each model variant compute the **effect-allele dosage** — the *count* of
    `effect_allele` copies (0/1/2), strand-aware: reuse `genotypes.gt_alleles` to read the called
    alleles and the `genotypes.COMPLEMENT` complement to strand-normalise, in a **new directional dosage
    helper**. `_alleles_match` is an unordered-pair *equality* test, not a per-allele
@@ -142,47 +139,36 @@ through and are summed as-is. Stored, not inferred. Scores whose `weight_type` i
      1) only matches an indel record, a SNV/MNV model only a non-indel record. Stops e.g.
      effect `G` / other `GC` counting the `G` of a `C>G` SNV call, or a SNP matching an
      indel record's anchor base.
-   "No match" means the site is **mean-imputed** (never 0, never hom-ref — below).
 
-   **Uncalled sites: homozygous-reference where the panel knows the site, else
-   mean-imputed (resolves the percentile-bias gap).** The genome is a **variant-only WGS
-   store** — homozygous-reference sites are simply absent rows, not "unknown". So a mapped
-   model variant the genome has **no record for** is handled in two ways (a site the
-   genome *does* have a record for that can't be matched — no-call, haploid, an allele
-   outside the model's set, an indel record at a SNP — is **mean-imputed**, never
-   hom-ref: the record proves it is not an omitted hom-ref site, and the panel imputes the
-   matching unmatched genotypes the same way):
-   - **In the reference panel** (`prs_models.ref_allele` populated from 1000G, step 5):
-     scored as **homozygous-reference** — dosage of the effect allele in `(REF, REF)`,
-     via the same directional helper. This is the **same observation model the panel
-     uses** (the panel carries explicit `0|0` rows), so the user and panel are scored
-     symmetrically. **Critical:** when the **effect allele *is* the reference**, hom-ref
-     is dosage **2**, not 0 — mean-imputing it (often `2·freq ≈ 0`, or 0 when the file has
-     no frequency) silently drops a large real contribution and pushes the score off the
-     panel distribution. Counted as **observed** (`variants_used`), not imputed.
-   - **Not in the panel** (no `ref_allele`): dosed at its **population expected dosage**
-     `2 · effect_allele_freq` — *not* 0 — so the score still spans the full mapped variant
-     set. Counted as imputed.
+   **What supports a contribution?** `scoring.score_evidence` assigns each
+   mapped model row one category. `scoring.site_evidence` resolves explicit
+   diploid calls first. Concordant duplicates count once. An unused split ALT
+   can coexist with a different called ALT. A competing call, a no-call, a
+   haploid call or an incompatible record cannot be rescued by coverage.
 
-   Either way the user's score spans the **full mapped variant set** and is directly
-   comparable to the panel distribution (step 5). Observed-vs-imputed counts feed coverage
-   (step 3); imputation is surfaced, never hidden as a real call.
+   | Category | Rule for the raw sum | Counts toward coverage |
+   |---|---|---|
+   | `observed` | Use the resolved genotype, including an explicit `0/0`. | Yes |
+   | `supplied_reference` | An absent record lies in a supplied callable interval and the model has a compatible panel reference. Use the dosage of (REF, REF). | Yes |
+   | `assumed` | With no track or only estimated callable depth, use that same reference dosage for an absent record with a compatible panel reference. | No |
+   | `imputed` | If no dosage resolves, use twice the catalog or panel frequency. A known frequency of zero is valid. | No |
+   | `unusable` | Without a usable frequency or with an invalid ratio weight, the term adds zero. | No |
 
-   **Coverage-aware hom-ref (calibration fix).** The hom-ref assumption above is only
-   valid where the genome was *actually sequenced*. A variant-only store can't, on its
-   own, tell genuine hom-ref from **no-coverage** — so a no-coverage in-panel site would
-   be wrongly asserted hom-ref, and where the **effect allele == reference** (dosage 2,
-   the max) this systematically pins such scores to the distribution extremes (observed
-   in prod: ~40/2173 at percentile 100, correlated with effect==ref fraction). When the
-   genome carries the optional **`callable_regions`** track (built by
-   `build_callable_regions.py` from a mosdepth/GATK/gVCF coverage track, ingested by the
-   upload pipeline's `callable` phase), `scoring.score_models` asserts hom-ref **only on
-   `callable` intervals**; no-coverage/low-coverage/untracked sites fall through to
-   mean-imputation — matching how the panel mean-imputes a sample's missing genotype, so
-   no-coverage sites no longer skew the percentile. The lookup (`coverage.build_callable_lookup`)
-   is an in-memory sorted-interval bisect, passed through `build_prs_precomputed`. With
-   no track present, behaviour is unchanged (assume hom-ref) — the only option for a
-   coverage-less variant-only VCF, which is what most uploads are.
+   When REF is the effect allele, a reference pair contributes two copies.
+   An assumed pair preserves this arithmetic even though neither a large
+   variant count nor an estimated interval establishes a measured call.
+   `estimated` counts absent sites in estimated callable intervals separately.
+   `filtered`, `no_coverage` and `unresolved_split` describe subsets of
+   imputed or unusable rows. These details never add to the number mapped.
+   A track gap, a missing chromosome or low depth counts as `no_coverage`.
+
+   **Supplying coverage.** Include a matching coverage BED with the VCF in
+   the upload. For example, `chr3<TAB>4<TAB>5<TAB>callable` covers position 5
+   on chromosome 3. Use intervals derived from the same sample and assembly,
+   for example from mosdepth on its aligned reads. The importer masks failed
+   calls in the raw VCF. `coverage.build_coverage_lookup` snapshots intervals
+   with their recorded source. It preserves those masks and distinguishes a
+   provided track from depth interpolated between VCF rows.
 
    **Imputation frequency (calibration fix 2).** `effect_allele_freq` is NULL for ~98% of
    catalog rows, so mean-imputation on both sides was dosage 0 — wrong wherever the
@@ -214,19 +200,35 @@ through and are summed as-is. Stored, not inferred. Scores whose `weight_type` i
    reason names that instead of "no trait in a tail" (Rule 11: never a silent
    measured-looking negative).
 
-3. **Report coverage honestly** (Rule 11; ties into mcp.spec.md §7.2 coverage track).
-   `coverage = variants_used / variants_total`, where **`variants_total` is the published
-   `variants_number`** (so coverage reflects *both* harmonisation loss and genome
-   no-calls — the honest denominator) and `variants_used` is the count the genome
-   actually **observed** (not imputed). `variants_mapped` (rows ingested into
-   `prs_models`) is surfaced too, so the loss sources separate cleanly:
-   `variants_total − variants_mapped` = harmonisation loss; `variants_mapped −
-   variants_used` = imputed no-calls (mapped sites the panel doesn't cover, so hom-ref
-   can't be resolved). In-panel uncalled sites resolve to hom-ref and count as observed. `min_coverage` (default 0.9) **drops** scores
-   whose observed fraction is so low the (imputed) score rests mostly on population
-   averages; a fixed `LOW_COVERAGE = 0.95` bar attaches a `low_coverage` caveat to the
-   rest — two distinct, non-overlapping behaviours. The raw score still uses the imputed
-   full set (step 2); coverage gates how far to trust it.
+3. **Check eligibility before ranking.** `scoring.rank_eligibility` uses
+   `variants_used = observed + supplied_reference` and divides by the
+   published `variants_number`. A catalog row lost during harmonisation
+   remains in the denominator. The five category counts must sum to
+   `variants_mapped`, which cannot exceed the published count. An invalid or
+   missing denominator, inconsistent counts, zero support or **less than 90%
+   supported coverage** withholds the percentile. Compare counts before any
+   display rounding. Exactly 90% qualifies if the panel is current and usable.
+
+   The caller's `min_coverage` filter defaults to 0.0 so raw results, reasons
+   and counts remain inspectable. Raising it can remove results. Lowering it
+   never enables a rank. The stricter `low_coverage` caveat still applies below
+   95%. Even a ranked mixed model can depend on assumed or imputed terms.
+   A threshold on sites says nothing about the share of total weight held by
+   those terms.
+
+   **Availability example.** The 22-autosome synthetic control in
+   [test_review_prs.py](../../tests/test_review_prs.py) has 2,200 model sites.
+   Its variant-only representation retains 440 calls and omits 1,760 reference
+   calls. Supported coverage falls from 100% to 20%, so the one eligible
+   rank is lost. A supplied callable BED restores 100% support and the 50th
+   percentile. The raw sum is 1,980 in all three cases. This fixture measures
+   the trade-off for one constructed score. Population-wide availability
+   depends on the upload and model.
+
+   **Integration status.** The evidence decisions above are staged for the
+   versioned cache upgrade. The coverage-v1 writer still uses the legacy
+   `score_models` tuple and counts assumptions. Do not serve its ranks under
+   this policy. Switch the writer, readers and cache version together.
 
 4. **Percentile from the reference distribution.** With `prs_distributions` populated
    (step 5, in scope), map the raw score to a percentile by binary search over the
@@ -238,10 +240,8 @@ through and are summed as-is. Stored, not inferred. Scores whose `weight_type` i
    tolerance for small scores. A constant panel tied with the sample
    gives 50. Only scores strictly below its minimum or above its maximum give
    0 or 100. For in-range ranks, round to one decimal within 0.1–99.9. Empty
-   panels provide no percentile. Because the user's score
-   and every panel score are computed over the **same mapped variant set with the same
-   mean-imputation**, the percentile is **comparable** — no partial-vs-full bias;
-   coverage stays a separate reliability signal. **Ancestry picks the reference**: pass
+   panels provide no percentile. Only apply this calculation to eligible
+   scores. **Ancestry picks the reference**: pass
    `population` (from `infer_ancestry`) → use that superpopulation's distribution and set
    `ancestry_flag` when the score's development ancestry differs (a EUR-derived score read
    against an AFR genome is poorly calibrated, [[ancestry-frequencies]]). With no
@@ -308,7 +308,7 @@ topic, first read `genome://prs/topics` and pass only those values.*
 ## Schema / API changes
 
 - **New tool** `polygenic_scores(topics: list[str] | None = None, score_id: str | None
-  = None, trait: str | None = None, min_coverage: float = 0.9, population: str | None =
+  = None, trait: str | None = None, min_coverage: float = 0.0, population: str | None =
   None, order_by: str = "percentile_then_coverage", limit: int = 25, offset: int = 0)`
   → `PrsOut`. Returns an **ordered list of evaluated risk factors**, one `RiskFactor`
   per in-scope score the genome can be evaluated against:
@@ -319,7 +319,8 @@ topic, first read `genome://prs/topics` and pass only those values.*
     score_id, trait_reported, trait_efo, topics: [str], weight_type,
     raw_score,
     variants_used, variants_mapped, variants_total, coverage,
-    # variants_total = published variants_number; variants_used = observed (non-imputed)
+    # variants_total = published variants_number
+    # variants_used = observed + supplied_reference
     percentile | null, reference_population | null,
     ancestry_flag | null,        # "reference_population_mismatch" when applicable
     caveats: [str]               # e.g. "low_coverage", "no_reference_distribution", "palindromic",
@@ -331,8 +332,8 @@ topic, first read `genome://prs/topics` and pass only those values.*
     category is kept), validated against `genome://prs/topics`. `score_id` narrows to one
     score (the by-id path); `trait` matches `trait_efo` (the stable EFO id —
     `trait_reported` is display-only) and may select **several** scores.
-  - `min_coverage` (default 0.9) **drops** scores below it; a fixed `LOW_COVERAGE=0.95`
-    bar **flags** (not drops) the rest as `low_coverage` — two distinct behaviours.
+  - `min_coverage` (default 0.0) filters by supported fraction. Step 3 sets
+    the independent eligibility threshold and the stricter coverage caveat.
   - **Default ordering `percentile_then_coverage` (decided):** the interpretable block
     first — scores with a percentile, most-elevated risk first — then the
     `percentile=null` scores ranked by `coverage` desc. `score_id` is the final
@@ -541,17 +542,16 @@ precompute is a per-genome step (run on upload / when the catalog changes), not 
   strand-flipped effect alleles dosed correctly via the directional helper (not
   `_alleles_match`); a palindromic (A/T) variant is frequency-aligned or `palindromic`-
   flagged, never silently mis-dosed; an `OR` fixture is summed in **log** space.
-- A mapped variant absent from the genome **and not in the panel** (`ref_allele` NULL) →
-  **mean-imputed** at `2·effect_allele_freq` (verify the imputed term is in `raw_score`,
-  *not* 0); excluded from `variants_used`, counted in `variants_mapped`.
-- A mapped variant absent from the genome **but in the panel** (`ref_allele` set) →
-  scored **homozygous-reference**, counted in `variants_used`. Decisive case
-  (`test_uncalled_panel_site_scored_as_homref`): effect allele == REF → dosage **2**, so
-  `raw_score` carries `weight·2`, *not* the imputed `2·freq` — proves an in-panel hom-ref
-  site is observed, not imputed. `coverage` uses the published `variants_number`, so a
-  score with harmonisation drops shows `variants_mapped < variants_total`. A score below
-  `min_coverage` is **dropped**; one between `min_coverage` and `LOW_COVERAGE` is **kept
-  with** `low_coverage` — verify both.
+- For a fictional one-site score at chr3 position 5, use effect G,
+  reference A, frequency 0.8, weight 1 and a panel of one zero, eight
+  ones and sixteen twos. An explicit `0/0` or supplied callable coverage
+  at an absent site yields the second percentile. An explicit `0/1` yields
+  the 20th. The missing, estimated, filtered, uncovered and conflicting
+  controls have no rank. Verify counts, raw sums and both coverage filters
+  in [ScoreTests](../../tests/test_decisions.py).
+- Verify support just below, at and above 90%, including missing catalog
+  rows and fractions that round to the same displayed value. Check that a
+  callable interval cannot resolve an absent or ambiguous panel reference.
 - `build_prs_distributions.py` over a fixture panel (with some samples missing a variant,
   mean-imputed identically) → a known raw score maps to the hand-computed percentile (the
   panel median → ~50th even with imputation); the right superpopulation lattice is
@@ -597,11 +597,9 @@ precompute is a per-genome step (run on upload / when the catalog changes), not 
 - **Percentile is relative to the reference panel** (1000G), not an absolute or clinical
   risk; a 90th-percentile PRS is "high vs this panel," not a diagnosis. Informational
   only, not a medical device (§17.C).
-- **Low coverage leans on imputation.** Missing variants are mean-imputed at the
-  population expected dosage, so a low-`coverage` score's percentile rests largely on
-  population averages rather than this genome — `low_coverage` flags it, and below
-  `min_coverage` the score is dropped entirely. Imputation keeps the percentile
-  *comparable*; it does not make a sparsely-covered score *reliable*.
+- **A raw score can contain assumptions.** The evidence counts let a reader
+  distinguish measured calls, reference inference and fallback terms. A
+  withheld percentile gives no evidence about the person's rank.
 - No PRS **distribution generation at query time / per user** (§17.C, as narrowed) — the
   panel build is offline and static; query time only *reads* `prs_distributions`.
 - No live PGS Catalog / GWAS Catalog / panel calls at query time — all network access is

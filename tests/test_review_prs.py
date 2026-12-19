@@ -31,6 +31,7 @@ import build_prs_models as catalog
 import build_prs_precomputed as precompute
 from mcp_server import polygenic_scores as prs_feature
 from mcp_server import trait_rules
+from mcp_server.coverage import build_coverage_lookup
 from mcp_server.errors import GenoscopeError
 from mcp_server import discovery, prs_store, scoring, tools
 from mcp_server.genotypes import gt_alleles
@@ -106,6 +107,64 @@ class PrsRegressionTests(unittest.TestCase):
         return prs_feature.read_scores(
             None, "PGS1", None, 0, "EUR", "coverage_desc", 1, 0
         ).factors[0]
+
+    def test_mixed_scores_count_missing_catalog_rows_against_the_published_model(self):
+        # Positions 99 and 100 were lost in harmonisation. The 89 supported
+        # sites would incorrectly pass the threshold if divided by 98.
+        rows = [dict(chrom="1", pos=i, effect_allele="G", other_allele="A",
+                     ref_allele="A", weight=1, effect_allele_freq=0.25)
+                for i in range(1, 99)]
+        bed = self.root / "supplied.bed"
+        bed.write_text("chr1\t96\t98\tcallable\n")
+        coverage.build(bed, self.genome)
+        with closing(sqlite3.connect(self.genome)) as db:
+            status = build_coverage_lookup(db)
+        # Each observed A/G adds one, the two supported references add zero,
+        # and a gap adds 0.5. Half of the tie contributes to each midrank.
+        for n, gaps, raw, pct in [(87, 9, 91.5, None), (88, 8, 92, 50), (89, 7, 92.5, 70)]:
+            with self.subTest(observed=n):
+                calls = {("1", i): [dict(ref="A", alt="G", gt="0/1")] for i in range(1, n+1)}
+                result = scoring.score_evidence(rows, calls, "beta", status)
+                self.assertEqual((result.mapped, result.raw, result.abs_sum), (98, raw, raw))
+                self.assertEqual(result.counts, scoring.EvidenceCounts(
+                    observed=n, supplied_reference=2, imputed=gaps, no_coverage=gaps))
+                decision = scoring.rank_eligibility(result.counts, result.mapped, 100)
+                self.assertEqual(decision.coverage, (n + 2) / 100)
+                self.assertEqual(decision.percentile(result.raw, [90, 91.5, 92, 92.5, 94],
+                                                     result.abs_sum), pct)
+
+    def test_variant_only_whole_genome_loses_rank_without_callable_evidence(self):
+        # A compact 22-autosome control. Each block of ten has one A/G,
+        # one G/G and eight A/A calls. The effect allele alternates G, A.
+        # Each block contributes 1 + 0 + 4*2 = 9 with or without explicit A/A.
+        rows, explicit, variants = [], {}, {}
+        bed = self.root / "autosomes.bed"
+        bed.write_text("".join(f"chr{ch}\t0\t100\tcallable\n" for ch in range(1, 23)))
+        coverage.build(bed, self.genome)
+        with closing(sqlite3.connect(self.genome)) as db:
+            status = build_coverage_lookup(db)
+        for chrom in map(str, range(1, 23)):
+            for pos in range(1, 101):
+                effect, other = ("G", "A") if pos % 2 else ("A", "G")
+                rows.append(dict(chrom=chrom, pos=pos, effect_allele=effect, other_allele=other,
+                                 ref_allele="A", weight=1, effect_allele_freq=0.25))
+                gt = {1: "0/1", 2: "1/1"}.get(pos % 10, "0/0")
+                explicit[chrom, pos] = [dict(ref="A", alt="G", gt=gt)]
+                if gt != "0/0":
+                    variants[chrom, pos] = explicit[chrom, pos]
+        counts = scoring.EvidenceCounts
+        for calls, track, expected, pct in [
+            (explicit, None, counts(observed=2200), 50),
+            (variants, None, counts(observed=440, assumed=1760), None),
+            (variants, status, counts(observed=440, supplied_reference=1760), 50),
+        ]:
+            with self.subTest(expected=expected):
+                result = scoring.score_evidence(rows, calls, "beta", track)
+                self.assertEqual((result.raw, result.abs_sum, result.ref_frac), (1980, 1980, 0.5))
+                self.assertEqual(result.counts, expected)
+                decision = scoring.rank_eligibility(result.counts, result.mapped, 2200)
+                self.assertEqual(decision.percentile(result.raw, [1500, 1980, 2400],
+                                                     result.abs_sum), pct)
 
     def test_empty_reference_lattice_preserves_raw_score_without_a_rank(self):
         self.build_catalog()
