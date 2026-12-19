@@ -129,6 +129,28 @@ class ServiceTests(unittest.TestCase):
                             self.assertRegex(reply.headers["www-authenticate"], r"^Bearer( |$)")
                         transport.assert_not_called()
 
+    def test_initialize_advertises_tool_changes_on_both_transports(self):
+        from tests.interface_contract import http_connection, stdio_connection
+
+        request = dict(jsonrpc="2.0", id=1, method="initialize",
+                       params=dict(protocolVersion="2025-06-18", capabilities={},
+                                   clientInfo=dict(name="probe", version="1")))
+        with (client(self.base, bearer(self.base, self.key)) as http,
+              http_connection(http) as send_http, stdio_connection() as send_stdio):
+            for mode, send in (("http", send_http), ("stdio", send_stdio)):
+                with self.subTest(mode=mode):
+                    capabilities = send(request)["result"]["capabilities"]
+                    self.assertIs(capabilities["tools"]["listChanged"], True)
+
+    def test_explicit_sdk_options_still_override_the_default(self):
+        from mcp.server.lowlevel.server import NotificationOptions
+
+        create = webapp.genoscope_mcp._mcp_server.create_initialization_options
+        opts = create(notification_options=NotificationOptions(tools_changed=False),
+                      experimental_capabilities={"probe": {}})
+        self.assertIs(opts.capabilities.tools.listChanged, False)
+        self.assertEqual(opts.capabilities.experimental, {"probe": {}})
+
     def test_mcp_paths_return_identical_genotypes(self):
         sessions, results = [], []
         for path in ("/mcp", "/mcp/"):

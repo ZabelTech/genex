@@ -49,7 +49,7 @@ class Capped(BaseModel):
     def page_hook(self, call: str) -> None:
         """Adjust tool-specific fields for a page with more results."""
 
-    def cap(self, budget: int, offset: int = 0):
+    def cap(self, budget: int, offset: int = 0) -> object | None:
         """Shed trailing items from the declared list until the serialized JSON is
         ≤ `budget`. Returns None when it fits — leaving the model trimmed with
         `truncated`/`truncation` set, the note naming the resume offset (`offset` +
@@ -658,7 +658,7 @@ class DiscoverOut(Capped):
         if not any(i.kind == "polygenic_score" for i in self.insights):
             self.base_rate = None
 
-    def cap(self, budget: int, offset: int = 0):
+    def cap(self, budget: int, offset: int = 0) -> object | None:
         """Shed trailing insights like the base class, then drop `base_rate` if no
         polygenic insight survived (claim-evidence D30). `base_rate` exists to be read
         AGAINST the extreme percentiles on the page; left behind alone it is a statement

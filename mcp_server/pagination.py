@@ -112,7 +112,8 @@ class Page:
         field = result.LIST_FIELD
         assert field is not None
         rows = getattr(result, field)
-        total = getattr(result, "total_matches")
+        total = getattr(result, "total_matches", None)
+        assert isinstance(total, int)  # Every paged response declares a total.
 
         def candidate(k: int, *, compact: bool = False) -> _Result:
             out = result.model_copy()

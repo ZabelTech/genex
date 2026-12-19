@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections.abc import Callable
 from contextlib import closing
 
 from . import config, coordinates, usage
@@ -19,7 +20,7 @@ from .tools import query_findings, query_variant, search_literature
 _REGION_LIMIT = 1000
 
 
-async def _emit_resource(name: str, args: dict, thunk) -> dict:
+async def _emit_resource(name: str, args: dict, thunk: Callable[[], dict]) -> dict:
     """Run a non-tool resource's blocking work off the event loop and log one usage
     event for it ([[usage-logging]]) — these bypass tool_guard, so they're instrumented
     here. Returns the payload dict unchanged."""

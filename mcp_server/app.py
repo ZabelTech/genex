@@ -5,12 +5,18 @@ here, never from `server`, which is what registers them)."""
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from types import TracebackType
+from typing import Any, Self
+
+from anyio.streams.memory import MemoryObjectReceiveStream
 
 from mcp import types
 from mcp.server.fastmcp import FastMCP
 from mcp.server.lowlevel.server import NotificationOptions
+from mcp.server.models import InitializationOptions
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.shared.message import SessionMessage
 
 from . import config
 
@@ -117,15 +123,20 @@ mcp.settings.streamable_http_path = "/"
 _create_init_options = mcp._mcp_server.create_initialization_options
 
 
-def _create_init_options_list_changed(notification_options=None,
-                                      experimental_capabilities=None):
+def _create_init_options_list_changed(
+    notification_options: NotificationOptions | None = None,
+    experimental_capabilities: dict[str, dict[str, Any]] | None = None,
+) -> InitializationOptions:
     return _create_init_options(
         notification_options or NotificationOptions(tools_changed=True),
         experimental_capabilities)
 
 
-# SDK v1 exposes no per-instance registration method for these two hooks.
-setattr(mcp._mcp_server, "create_initialization_options", _create_init_options_list_changed)
+# SDK v1 provides no per-instance registration API. Both method slots
+# are read-only to mypy, so install only these two hooks on this instance.
+setattr(mcp._mcp_server, "create_initialization_options", _create_init_options_list_changed)  # noqa: B010
+
+type _ReadStream = MemoryObjectReceiveStream[SessionMessage | Exception]
 
 
 class _InitializeReader:
@@ -136,18 +147,19 @@ class _InitializeReader:
     receiving initialize. Forward the original stream's lifetime and messages.
     """
 
-    def __init__(self, stream, session: config.GenomeSession):
+    def __init__(self, stream: _ReadStream, session: config.GenomeSession) -> None:
         self.stream = stream
         self.session = session
 
-    async def __aenter__(self):
+    async def __aenter__(self) -> Self:
         await self.stream.__aenter__()
         return self
 
-    async def __aexit__(self, *exc):
-        return await self.stream.__aexit__(*exc)
+    async def __aexit__(self, exc_type: type[BaseException] | None,
+                        exc_val: BaseException | None, exc_tb: TracebackType | None) -> None:
+        await self.stream.__aexit__(exc_type, exc_val, exc_tb)
 
-    async def __aiter__(self):
+    async def __aiter__(self) -> AsyncIterator[SessionMessage | Exception]:
         async for message in self.stream:
             if not isinstance(message, Exception):
                 request = message.message.root
@@ -159,11 +171,12 @@ class _InitializeReader:
 _run: Callable[..., Awaitable[None]] = mcp._mcp_server.run
 
 
-async def _run_session(read_stream, *args, **kwargs):
+async def _run_session(read_stream: _ReadStream, *args: object, **kwargs: object) -> None:
     # The SDK creates one task group per run. Its receive loop and concurrent
     # handlers inherit the same session object, disposed when the run ends.
     with config.session_scope() as session:
         await _run(_InitializeReader(read_stream, session), *args, **kwargs)
 
 
-setattr(mcp._mcp_server, "run", _run_session)
+# Keep the SDK class untouched so unrelated servers retain their own lifecycle.
+setattr(mcp._mcp_server, "run", _run_session)  # noqa: B010

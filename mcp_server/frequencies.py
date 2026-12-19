@@ -9,7 +9,9 @@ both work. Everything here is read-only SQL."""
 from __future__ import annotations
 
 import json
+import sqlite3
 from dataclasses import dataclass
+from typing import TypeGuard
 
 from .genotypes import SNV_BASES_SQL
 from .sqlite_checks import has_table
@@ -40,7 +42,7 @@ UNUSABLE_NOTE = ("the reference record for this allele has missing or invalid "
 _BASE_SET = set("ACGTacgt")
 
 
-def unreferenced_alt_sql(col="alt") -> str:
+def unreferenced_alt_sql(col: str = "alt") -> str:
     """Unsplit, missing and symbolic ALT fields cannot be looked up as one allele."""
     return (f"({col} IS NULL OR {col} IN ('','.') OR {col} LIKE '<%' "
             f"OR instr({col},'*')>0 OR instr({col},',')>0)")
@@ -51,25 +53,25 @@ UNREFERENCED_ALT_SQL = unreferenced_alt_sql()
 
 @dataclass(frozen=True)
 class FreqState:
-    contigs: frozenset      # covered contigs, normalised with _chrom_key
+    contigs: frozenset[str]      # covered contigs, normalised with _chrom_key
     source: str
     samples: int
     built_at: str
     has_rejected: bool = False
 
 
-def valid_rate(value) -> bool:
+def valid_rate(value: object) -> TypeGuard[float]:
     """The closed interval check also rejects both infinities and NaN."""
     return isinstance(value, (int, float)) and 0 <= value <= 1
 
 
-def valid_counts(ac, an, af) -> bool:
+def valid_counts(ac: object, an: object, af: object) -> bool:
     """Require a positive sample denominator and counts SQLite can represent."""
     return (isinstance(ac, int) and isinstance(an, int) and 0 <= ac <= an < 2**63
             and an > 0 and valid_rate(af) and (ac != 0 or af == 0))
 
 
-def _chrom_key(c) -> str:
+def _chrom_key(c: object) -> str:
     """Strip a leading 'chr', map M to MT and uppercase all frequency contig names."""
     c = str(c)
     if c.lower().startswith("chr"):
@@ -78,7 +80,7 @@ def _chrom_key(c) -> str:
     return "MT" if c == "M" else c
 
 
-def band(af) -> str:
+def band(af: object) -> str:
     """Only an observed rate can establish rarity. A measured zero is valid."""
     if not valid_rate(af):
         return "no_reference"
@@ -91,7 +93,7 @@ def band(af) -> str:
     return "very_rare"
 
 
-def freq_state(conn) -> FreqState | None:
+def freq_state(conn: sqlite3.Connection) -> FreqState | None:
     """The build's stamps, or None when frequencies are not built (no table, no meta, or an
     unreadable covered-contig list). May raise sqlite3.Error on a damaged database."""
     if not has_table(conn, "variant_freq"):
@@ -113,26 +115,26 @@ def freq_state(conn) -> FreqState | None:
     return FreqState(keys, source, samples, built_at, has_table(conn, "variant_freq_rejected"))
 
 
-def _result(status, **kw) -> dict:
-    d = {"status": status, "af": None, "ac": None, "an": None, "band": None,
+def _result(status: str, **kw: object) -> dict[str, object]:
+    d: dict[str, object] = {"status": status, "af": None, "ac": None, "an": None, "band": None,
          "populations": None, "source": None, "note": None}
     d.update(kw)
     return d
 
 
-def not_built_result(note: str | None = None) -> dict:
+def not_built_result(note: str | None = None) -> dict[str, object]:
     return _result("not_built", note=note or NOT_BUILT_NOTE)
 
 
-def not_seen_sentence(samples) -> str:
+def not_seen_sentence(samples: int) -> str:
     return NOT_SEEN_WORDING.format(n=f"{samples:,}")
 
 
-def _is_snv(ref, alt) -> bool:
+def _is_snv(ref: str, alt: str) -> bool:
     return len(ref) == 1 and len(alt) == 1 and ref in _BASE_SET and alt in _BASE_SET
 
 
-def _chrom_candidates(chrom) -> list:
+def _chrom_candidates(chrom: str) -> list[str]:
     c = str(chrom)
     key = _chrom_key(c)
     out = [c, "chr" + key, key]
@@ -141,7 +143,10 @@ def _chrom_candidates(chrom) -> list:
     return list(dict.fromkeys(out))
 
 
-def lookup_frequency(conn, chrom, pos, ref, alt, state: FreqState | None = None) -> dict:
+def lookup_frequency(
+    conn: sqlite3.Connection, chrom: str, pos: int, ref: str, alt: str | None,
+    state: FreqState | None = None,
+) -> dict[str, object]:
     """Frequency record for the genome's own (chrom, pos, ref, alt), matched by position
     and alleles (case-insensitive), never by rsID. Always returns the eight keys
     status, af, ac, an, band, populations, source, note."""
@@ -179,18 +184,20 @@ def lookup_frequency(conn, chrom, pos, ref, alt, state: FreqState | None = None)
     return _result("no_reference", source=state.source, note=NO_REFERENCE_NOTE)
 
 
-def _band_case(col) -> str:
+def _band_case(col: str) -> str:
     return (f"CASE WHEN {col} IS NULL OR {col} NOT BETWEEN 0 AND 1 THEN NULL "
             f"WHEN {col}>={COMMON_MIN} THEN 0 WHEN {col}>={LOW_FREQ_MIN} THEN 1 "
             f"WHEN {col}>={RARE_MIN} THEN 2 ELSE 3 END")
 
 
-def _empty_counts() -> dict:
+def _empty_counts() -> dict[str, int]:
     return {"common": 0, "low_frequency": 0, "rare": 0, "very_rare": 0,
             "not_seen": 0, "no_reference": 0, "ac_zero": 0}
 
 
-def band_counts(conn, state: FreqState | None = None) -> dict | None:
+def band_counts(
+    conn: sqlite3.Connection, state: FreqState | None = None,
+) -> dict[str, dict[str, dict[str, int]]] | None:
     """Per-view band counts over every variants row: {"overall": {"snv": {...},
     "indel_other": {...}}, "AFR": ..., ...}; None when not built. One grouped scan."""
     if state is None:

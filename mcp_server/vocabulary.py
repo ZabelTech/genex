@@ -49,7 +49,7 @@ class VocabularyOut(Capped):
         self.next = [call, *self.next]
 
 
-def _prs_topics(contains) -> tuple[list[VocabularyEntry], list[str]]:
+def _prs_topics(contains: str | None) -> tuple[list[VocabularyEntry], list[str]]:
     with closing(config.connect_ro("prs")) as prs:
         if not has_table(prs, "prs_score_topics"):
             return [], [NOTE_NO_PRS]
@@ -73,7 +73,7 @@ def _prs_topics(contains) -> tuple[list[VocabularyEntry], list[str]]:
         return out, []
 
 
-def _mesh(contains) -> tuple[list[VocabularyEntry], list[str]]:
+def _mesh(contains: str | None) -> tuple[list[VocabularyEntry], list[str]]:
     with pubmed() as pm:
         if not has_table(pm, "mesh"):
             return [], [NOTE_NO_MESH]
@@ -85,7 +85,7 @@ def _mesh(contains) -> tuple[list[VocabularyEntry], list[str]]:
             for r in rows if not contains or contains in (r["descriptor"] or "").lower()], []
 
 
-def _list_vocabulary(kind, contains, limit, offset) -> VocabularyOut:
+def _list_vocabulary(kind: str, contains: str | None, limit: int, offset: int) -> VocabularyOut:
     entries, notes = (_prs_topics if kind == "prs_topics" else _mesh)(
         contains.lower() if contains else None)
     total = len(entries)
