@@ -66,6 +66,81 @@ class PanelTests(PgxCase):
                               f"({reason}); the other genes are shown", panel.notes)
 
 
+class BundleValidationTests(PgxCase):
+    def test_invalid_reference_drops_only_its_gene_through_the_tool(self):
+        self.make_genome()
+        expected = [g for g in self.call_mcp({})["genes"] if g["gene"] != "CYP2C19"]
+        for ref in ([], {}, 0, None, "unknown"):
+            with self.subTest(reference=ref):
+                self.local_bundle(lambda b, ref=ref: b["genes"]["CYP2C19"].update(
+                    reference_allele=ref))
+                panel = self.call_mcp({})
+                self.assertIn("genes", panel)
+                self.assertEqual(panel["genes"], expected)
+                self.assertIn("gene CYP2C19 was dropped from the bundle as malformed "
+                              "(reference allele missing); the other genes are shown",
+                              panel["notes"])
+                error = self.call_mcp({"gene": "CYP2C19"})
+                self.assertEqual(error["error_type"], "not_available")
+                self.assertIn("gene CYP2C19 failed validation: reference allele missing",
+                              error["message"])
+
+    def test_one_bad_field_preserves_the_specific_gene_rejection(self):
+        gene = fixtures.RAW["genes"]["CYP2C19"]
+        site = gene["sites"][0]
+        sid, drug = site["id"], gene["drugs"][0]["drug"]
+        cases = [
+            ((), [], "gene entry is not an object"),
+            (("kind",), [], "bad kind"),
+            (("lookup",), {}, "bad lookup"),
+            (("sites",), [], "no sites"),
+            (("sites",), [site, site], "duplicate site id"),
+            (("sites", 0), None, "site is not an object"),
+            (("sites", 0, "grch38"), {"ref": "N"}, f"site {sid} has no GRCh38 reference base"),
+            (("sites", 0, "alts37"), [[]], f"site {sid} has bad alts37"),
+            (("sites", 0, "id"), [], "site [] id does not match chrom:pos37:ref37"),
+            (("sites", 0, "min"), {}, f"site {sid} has bad min forms"),
+            (("alleles",), {}, "no alleles"),
+            (("alleles", "*2", "defs"), [], "allele *2 has no defs"),
+            (("alleles", "*2", "score_dense"), 1, "allele *2 has a non-boolean score_dense"),
+            (("alleles", "*2", "label"), 7, "allele *2 has a non-string label"),
+            (("alleles", "*2", "defs"), {"bad": "G"}, "allele *2 names unknown site bad"),
+            (("alleles", "*2", "defs"), {sid: "N"}, f"allele *2 has an invalid allele string at {sid}"),
+            (("phenotypes",), [], "no phenotypes lookup"),
+            (("phenotype_gaps",), [1], "bad phenotype_gaps"),
+            (("phenotypes",), {}, "phenotypes lookup lacks Decreased function / Decreased function"),
+            (("drugs", 0, "level"), [], "bad drugs list"),
+            (("drugs", 0, "other_genes"), [False], f"drug {drug} has a bad other_genes list"),
+            (("kind",), "single_variant", "single-variant gene must have one site and two alleles"),
+        ]
+        for path, value, reason in cases:
+            with self.subTest(field=path, reason=reason):
+                def corrupt(data, path=path, value=value):
+                    parent = data["genes"]
+                    keys = ("CYP2C19", *path)
+                    for key in keys[:-1]:
+                        parent = parent[key]
+                    parent[keys[-1]] = value
+
+                self.local_bundle(corrupt)
+                self.assertEqual(pgx.load_bundle().dropped, {"CYP2C19": reason})
+
+    def test_unusable_panels_fail_at_load(self):
+        for fields, reason in [
+            ({"schema_version": True}, "no integer schema_version"),
+            ({"genes": {}}, "has no genes"),
+            ({"genes": {"CYP2C19": None}}, "no gene in pgx_panel.json passed validation"),
+        ]:
+            with self.subTest(reason=reason):
+                self.local_bundle(lambda b, fields=fields: b.update(fields))
+                with self.assertRaisesRegex(pgx.PgxBundleUnavailable, reason):
+                    pgx.load_bundle()
+        invalid = Path(self.tmpdir()) / "invalid.json"
+        invalid.write_bytes(b"\xff")
+        with self.assertRaisesRegex(pgx.PgxBundleUnavailable, "could not be read"):
+            pgx.load_bundle(str(invalid))
+
+
 class MixedCallTests(PgxCase):
     def test_missing_and_selected_placeholder_are_order_independent(self):
         # A selected placeholder outranks a missing diploid call in either order.
