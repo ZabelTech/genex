@@ -1,4 +1,4 @@
-"""Public-boundary checks for standalone literature builders using synthetic inputs."""
+"""Public-boundary checks for standalone catalog builders using synthetic inputs."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from contextlib import closing, redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
@@ -15,8 +16,23 @@ from urllib.error import HTTPError
 
 import build_litvar
 import build_mesh
+import build_snpedia_db
 import ncbi_eutils
 import pmc_fulltext
+
+
+class WikiRevisionTests(unittest.TestCase):
+    def test_revision_text_handles_both_export_formats_and_missing_pages(self):
+        for revision in ({"*": "text"}, {"slots": {"main": {"*": "text"}}}):
+            page = json.dumps({"revisions": [revision, {"*": "older"}]})
+            self.assertEqual(build_snpedia_db.wikitext(page), "text")
+        for raw in (None, "invalid", "{}", '{"revisions": []}'):
+            self.assertIsNone(build_snpedia_db.wikitext(raw))
+
+    def test_invalid_revision_structure_cannot_become_display_text(self):
+        for revisions in ({"*": "text"}, [None], [{"slots": {"main": []}}], [{"*": 42}]):
+            with self.subTest(revisions=revisions), self.assertRaises(TypeError):
+                build_snpedia_db.wikitext(json.dumps({"revisions": revisions}))
 
 
 class OfflineLiteratureInputsTests(unittest.TestCase):
@@ -45,6 +61,7 @@ class OfflineLiteratureInputsTests(unittest.TestCase):
         src.write_bytes(gzip.compress(
             b'[]\nnull\n17\nnot-json\n{"rsid":"rs3","pmids":"84"}\n'
             b'{"rsid":"rs4","pmids":{"84":1}}\n'
+            b'{"pmids":[84]}\n{"rsid":"rs8"}\n'
             b'{"rsid":"rs1","pmids":[17,"23","",null,true,{"pmid":99},-14,1.2]}\n'
             b'{"rsid":"rs2","pmids":["invalid"]}\n{"rsid":"rs1","pmids":[17]}\n'))
         self.assertEqual(build_litvar.build(str(src), str(db)), (2, 2))
@@ -96,6 +113,23 @@ class OfflineLiteratureInputsTests(unittest.TestCase):
             self.assertEqual(ncbi_eutils.request(url, user_agent="offline", min_interval=0), b"ok")
         self.assertEqual(open_url.call_count, 2)
         sleep.assert_called_once_with(1)
+
+    def test_license_falls_back_to_inline_text_and_ali_reference(self):
+        for reference in ('<ali:license_ref>urn:test</ali:license_ref>',
+                          '<ali:license_ref xlink:href="urn:test"/>'):
+            article = ET.fromstring(
+                '<article xmlns:ali="http://www.niso.org/schemas/ali/1.0/" '
+                'xmlns:xlink="http://www.w3.org/1999/xlink"><permissions><license>'
+                '<license-p>Use  <bold>with</bold> credit</license-p>'
+                f'{reference}</license></permissions></article>')
+            self.assertEqual(pmc_fulltext.extract_license(article), ("Use with credit", "urn:test"))
+
+    def test_id_converter_separates_confirmed_misses_from_retryable_errors(self):
+        records = [{"pmid": 11, "pmcid": 111}, {"requested-id": "12", "status": "ok"},
+                   {"pmid": 13, "pmcid": "malformed"}, {"pmid": 99, "pmcid": "PMC199"}]
+        with patch.object(pmc_fulltext.ncbi, "get_json", return_value={"records": records}):
+            resolved = pmc_fulltext.resolve_pmcids(["11", "12", "13"], {}, 0)
+        self.assertEqual(resolved, {"11": "111", "12": None})
 
     def test_fulltext_retries_failed_items_in_a_later_run_without_losing_manifest_rows(self):
         txt, report = self.root / "pmids.txt", self.root / "report.json"

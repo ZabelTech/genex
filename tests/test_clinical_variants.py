@@ -2420,6 +2420,9 @@ class ReviewFixTests(_World):
             # rejected by the pre-check itself, before any finding is read
             with use(dict(self.W, clinvar=path)), self.assertRaises(GenoscopeError):
                 clinical._open_catalog()
+        # SQLite allows a blob in a text column. Never display it as a valid annotation.
+        bad_status = bad("invalid-status.db", "UPDATE variants SET review_status=x'00'")
+        assert_unknown(call(dict(self.W, clinvar=bad_status)), "binary review status")
         # a damaged data page: the pre-check passes, the join then fails
         corrupt = os.path.join(self.tmp, "corrupt.db")
         shutil.copy(self.W["clinvar"], corrupt)

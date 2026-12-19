@@ -17,7 +17,6 @@ import re
 import shutil
 import signal
 import sqlite3
-import stat
 import struct
 import subprocess
 import sys
@@ -466,6 +465,15 @@ class BuildTests(Base):
         self.built()
         self.assertEqual(self.look("1", 500, "T", "C")["status"], "not_seen")
 
+    def test_every_matching_genome_row_receives_the_site_frequency(self):
+        genome = os.path.join(self.tmp, "repeated.sqlite")
+        make_genome(genome, [("1", 100, "A", "G"), ("chr1", 100, "a", "g"),
+                             ("1", 100, "A", "G"), ("1", 100, "A", "T")])
+        write_sites(self.sites, ["\n", "# comment\n", SITES[0]])
+        rc, _, err = build(genome, self.sites)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual([(r[0], r[1]) for r in table(genome)], [(1, 1507), (2, 1507), (3, 1507)])
+
     def test_valid_duplicate_wins_and_only_usable_population_rates_survive(self):
         bad = rec("chr1", 100, "A", "G", 3000, -0.3)
         good = rec("chr1", 100, "A", "G", 1500, 0.3, pops=("inf", -1, 1.1, 0.4, "NaN"))
@@ -604,6 +612,8 @@ class BuildTests(Base):
         before = (table(self.genome), meta(self.genome))
         bad = {
             "no header": ("##x\n", [rec("chr1", 100, "A", "G", 1, 0.1)]),
+            "metadata only": ("##x\n", []),
+            "header only": (HEADER, []),
             "reappearing contig": (HEADER, [rec("chr1", 100, "A", "G", 1, 0.1),
                                             rec("chr2", 1, "A", "G", 1, 0.1),
                                             rec("chr1", 200, "A", "G", 1, 0.1)]),

@@ -2250,6 +2250,29 @@ class ArchaicTests(_Base):
         self.assertEqual([i.id for i in out.archaic.items], ["synthetic_haplo"])
         self.assertTrue(any("synthetic_refarch" in n and "bad_source" in n for n in out.notes))
 
+    def test_malformed_tags_and_citations_leave_other_panel_items_available(self):
+        tag, evidence = _item()["snps"][0], _item()["evidence"]
+        cases = [
+            ("bad_snps", _item(snps=[])),
+            ("bad_snps", _item(snps=[{}])),
+            ("bad_snps.rsid", _item(snps=[dict(tag, rsid="unknown")])),
+            ("bad_snps.chrom", _item(snps=[dict(tag, chrom="unknown")])),
+            ("bad_snps.alleles", _item(snps=[dict(tag, ref=tag["alt"])])),
+            ("bad_snps.strand", _item(snps=[dict(tag, strand="-")])),
+            ("bad_snps.archaic_allele", _item(snps=[dict(tag, archaic_allele="both")])),
+            ("bad_evidence", _item(evidence={})),
+            ("bad_evidence", _item(evidence=dict(evidence, phenotype="unknown-grade"))),
+            ("bad_pmids", _item(evidence=dict(evidence, pmids=["11", "11"]))),
+            ("bad_caveats", _item(caveats=[" "])),
+            ("bad_curator_note", _item(curator_note=" ")),
+        ]
+        for reason, broken in cases:
+            with self.subTest(reason=reason, broken=broken):
+                out = self.arch([broken, _item()], [("3", 1000, "T", "C", "0/1")])
+                self.assertEqual([(i.id, i.copies) for i in out.archaic.items],
+                                 [("synthetic_haplo", 1)])
+                self.assertTrue(any(note.endswith("): " + reason) for note in out.notes), out.notes)
+
     def test_missing_panel_file_is_unavailable_and_population_still_set(self):
         """Why: a missing panel is a server fault reported per section; the other sections
         and the resolved population are unaffected."""

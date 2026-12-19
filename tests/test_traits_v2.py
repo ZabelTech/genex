@@ -12,7 +12,6 @@ import asyncio
 import copy
 import itertools
 import json
-import logging
 import os
 import sqlite3
 import unittest
@@ -710,6 +709,9 @@ class ModelLoaderTests(unittest.TestCase):
             ("bad_rule.counters", M, lambda e: e["rule"].update(counters=["a", "zzz"])),
             ("bad_rule.counter", T, lambda e: e["rule"].update(counter="zzz")),
             ("bad_rule.counter", A, lambda e: e["rule"].pop("counter")),
+            ("bad_rule.rows", M, lambda e: e["rule"].update(rows={})),
+            ("bad_rule.rows", M, lambda e: e["rule"].update(rows=[None])),
+            ("bad_rule.rows", M, lambda e: e["rule"]["rows"][0].update(note=" ")),
             ("bad_rule.rows", M, lambda e: e["rule"]["rows"][0].pop("when")),
             ("bad_rule.rows", M, lambda e: e["rule"]["rows"][0].update(when=[0])),
             ("bad_rule.rows", M, lambda e: e["rule"]["rows"][0].update(when=[0, 3])),
