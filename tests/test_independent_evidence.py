@@ -72,7 +72,7 @@ class IndependentEvidence(unittest.TestCase):
 
     def publish(self, job, annotated, raw, bed):
         genome = job / "result.sqlite"
-        counts = webapp.parse_to_sqlite(annotated, genome, {"published_ns": "pending"})
+        counts = webapp.parse_to_sqlite(annotated, genome, {"published_ns": "pending", "build": "GRCh37"})
         build_callable_regions.build(bed, genome, vcf_path=raw)
         self.assertIsNone(config.genome_db_path())
         webapp._publish_result(job)

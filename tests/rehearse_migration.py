@@ -87,13 +87,13 @@ def inspect_genome(path: Path, *, direct: bool = False) -> dict[str, Any]:
                         proof_present=bool(db.execute("SELECT 1 FROM meta WHERE key='literature_v1'").fetchone()),
                         snapshot_bytes=db.execute("PRAGMA page_size").fetchone()[0] *
                                        db.execute("PRAGMA page_count").fetchone()[0])
+            publication.require_storage_build(db)
             if not direct and stamp == "pending":
                 info["state"] = "pending"
                 return info
             if has_table(db, "callable_regions"):
                 info["coverage"], info["revision"] = coverage_metadata(db)
             publication.require_genome_schema(db)
-            publication._require_direct_build(db)
             info["variants"] = db.execute("SELECT count(*) FROM variants").fetchone()[0]
             if direct:
                 info["state"] = "direct"

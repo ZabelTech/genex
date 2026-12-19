@@ -18,8 +18,22 @@ from unittest.mock import patch
 from fastapi import HTTPException, UploadFile
 
 import webapp
-from mcp_server import config
+from mcp_server import config, coordinates, publication, tools
 from mcp_server.errors import GenoscopeError
+
+
+INVALID_BUILDS = ((), (None,), ("   ",), ("GRCh37", "GRCh37"), ("unknown",), ("GRCh38",))
+
+
+def set_build(path, values):
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("DELETE FROM meta WHERE key='build'")
+        if len(values) > 1:
+            # Old files can lack the uploader's primary key constraint.
+            db.execute("ALTER TABLE meta RENAME TO old_meta")
+            db.execute("CREATE TABLE meta AS SELECT * FROM old_meta")
+            db.execute("DROP TABLE old_meta")
+        db.executemany("INSERT INTO meta VALUES ('build', ?)", [(value,) for value in values])
 
 
 def in_child(*args, expected=0):
@@ -44,6 +58,7 @@ class ActivePublicationTests(unittest.TestCase):
         job.mkdir()
         with closing(sqlite3.connect(job / "result.sqlite")) as db, db:
             db.executescript(webapp.DDL)
+            db.execute("INSERT INTO meta VALUES ('build', 'GRCh37')")
             db.execute("INSERT INTO meta VALUES ('published_ns', ?)", (stamp,))
             db.execute("INSERT INTO meta VALUES ('subject_name', ?)", (name,))
         return job
@@ -55,15 +70,12 @@ class ActivePublicationTests(unittest.TestCase):
 
     def test_direct_build_is_checked_on_the_connection_returned_to_the_reader(self):
         path = self.stage("direct") / "result.sqlite"
-        with closing(sqlite3.connect(path)) as db, db:
-            db.execute("INSERT INTO meta VALUES ('build', 'GRCh37')")
         selection = webapp.publication.direct(str(path))
         with closing(selection.connect()) as db:
             self.assertEqual(db.execute("SELECT value FROM meta WHERE key='build'").fetchone()[0],
                              "GRCh37")
         wrong = self.stage("wrong") / "result.sqlite"
-        with closing(sqlite3.connect(wrong)) as db, db:
-            db.execute("INSERT INTO meta VALUES ('build', 'GRCh38')")
+        set_build(wrong, ("GRCh38",))
         with closing(sqlite3.connect(wrong)) as db, patch.object(
                 webapp.publication, "_open", return_value=db):
             with self.assertRaisesRegex(GenoscopeError, "meta.build") as err:
@@ -71,6 +83,99 @@ class ActivePublicationTests(unittest.TestCase):
             self.assertEqual(err.exception.entity, "genome")
             with self.assertRaises(sqlite3.ProgrammingError):
                 db.execute("SELECT 1")
+
+    def test_bad_build_cannot_initialize_the_registry(self):
+        job = self.stage("first")
+        path = job / "result.sqlite"
+        set_build(path, ("GRCh38",))
+        before = path.read_bytes()
+        with self.assertRaisesRegex(GenoscopeError, "meta.build"):
+            publication.publish(job)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(list(self.uploads.iterdir()), [job])
+
+    def test_bad_build_rejected_before_publication_or_legacy_adoption(self):
+        # A marked GRCh38 job previously exposed 1:100 as GRCh37 after adoption,
+        # even though the direct reader refused the very same database.
+        self.publish("current")
+        registry = self.uploads / publication.REGISTRY
+        previous = registry.read_bytes()
+        selected = self.after_restart()
+        for i, values in enumerate(INVALID_BUILDS):
+            for stamp in ("pending", "17"):
+                with self.subTest(builds=values, stamp=stamp):
+                    job = self.stage(f"candidate-{i}-{stamp}", stamp)
+                    path = job / "result.sqlite"
+                    with closing(sqlite3.connect(path)) as db, db:
+                        db.execute("INSERT INTO variants (chrom,pos,ref,alt) VALUES ('1',100,'A','G')")
+                        db.execute("INSERT INTO meta VALUES ('literature_v1','proof')")
+                    set_build(path, values)
+                    before = path.read_bytes()
+                    with self.assertRaisesRegex(GenoscopeError, "Direct genome database.*meta.build"):
+                        publication.direct(str(path)).connect().close()
+                    with self.assertRaisesRegex(GenoscopeError, "meta.build"):
+                        if stamp == "pending":
+                            publication.publish(job)
+                        else:
+                            publication.activate(self.uploads, job.name, adopt_legacy=True)
+                    self.assertEqual(path.read_bytes(), before)
+                    self.assertEqual(registry.read_bytes(), previous)
+                    self.assertEqual(self.after_restart(), selected)
+                    self.assertFalse(webapp._is_done(job.name))
+
+    def test_bad_build_blocks_rollback_and_explicit_job_access(self):
+        path = self.publish("Alpha")
+        self.publish("Beta")
+        registry = self.uploads / publication.REGISTRY
+        previous = registry.read_bytes()
+        selected = self.after_restart()
+        for values in INVALID_BUILDS:
+            with self.subTest(builds=values):
+                set_build(path, values)
+                before = path.read_bytes()
+                self.cli("rollback", "Alpha", expected=2)
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(registry.read_bytes(), previous)
+                self.assertEqual(self.after_restart(), selected)
+                self.assertIsNone(config.upload_published_ns(path))
+                with self.assertRaisesRegex(GenoscopeError, "meta.build"):
+                    publication.upload_identity(path)
+                with self.assertRaises(HTTPException) as error:
+                    webapp.download("Alpha", "sqlite")
+                self.assertEqual(error.exception.status_code, 404)
+
+    def test_corrupt_selected_build_stays_unavailable_after_restart(self):
+        self.publish("Alpha")
+        path = self.publish("Beta")
+        selected = config.resolve_selection()
+        for values in INVALID_BUILDS:
+            with self.subTest(builds=values):
+                set_build(path, values)
+                with self.assertRaisesRegex(GenoscopeError, "meta.build"):
+                    selected.connect().close()
+                self.assertEqual(self.after_restart(), ["unavailable", "Beta", selected.generation, None])
+                self.assertEqual(webapp.current(), {"job_id": "Beta", "active_job_id": None,
+                                                    "selection_state": "unavailable"})
+                status = json.loads(webapp.status("Beta").body)
+                self.assertEqual((status["state"], status["downloads"]), ("error", []))
+                self.assertIn("meta.build", status["message"])
+                with self.assertRaises(HTTPException) as error:
+                    webapp.download("Beta", "sqlite")
+                self.assertEqual(error.exception.status_code, 404)
+
+    def test_adopted_grch37_accepts_grch38_query_coordinates(self):
+        job = self.stage("legacy", "17")
+        with closing(sqlite3.connect(job / "result.sqlite")) as db, db:
+            db.execute("INSERT INTO variants (chrom,pos,ref,alt,gt) VALUES ('1',100,'A','G','0/1')")
+        self.cli("activate", "legacy", "--adopt-legacy")
+        chain = self.root / "synthetic.chain"
+        chain.write_text("chain 1 chr1 1000 + 200 300 chr1 1000 + 99 199 1\n100\n")
+        with patch.dict(os.environ, LIFTOVER_CHAIN=str(chain)), patch.dict(coordinates._LIFTOVER):
+            native = asyncio.run(tools.query_variant(chrom="1", pos=100))
+            lifted = asyncio.run(tools.query_variant(chrom="1", pos=201, build="GRCh38"))
+        self.assertEqual((native.variants[0].pos, native.variants[0].gt), (100, "0/1"))
+        self.assertEqual(lifted.variants, native.variants)
+        self.assertEqual((lifted.query_build, lifted.lifted_from), ("GRCh38", "GRCh38 1:201"))
 
     def test_corrupt_selected_database_never_reactivates_an_older_job(self):
         alpha = self.publish("Alpha")
@@ -315,6 +420,7 @@ publication.publish(Path(sys.argv[1]))
         self.assertEqual((path / "input.vcf").read_bytes(), b"synthetic")
         with closing(sqlite3.connect(path / "result.sqlite")) as db, db:
             db.executescript(webapp.DDL)
+            db.execute("INSERT INTO meta VALUES ('build', 'GRCh37')")
             db.execute("INSERT INTO meta VALUES ('published_ns', 'pending')")
         webapp._publish_result(path)
         self.assertEqual(config.resolve_selection().job_id, job)

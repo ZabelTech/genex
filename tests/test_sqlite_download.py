@@ -19,6 +19,7 @@ import build_prs_precomputed
 import sqlite_export
 import webapp
 from mcp_server import publication
+from mcp_server.errors import GenoscopeError
 
 
 class SQLiteDownloadTests(unittest.TestCase):
@@ -39,6 +40,7 @@ class SQLiteDownloadTests(unittest.TestCase):
         path = directory / "result.sqlite"
         with closing(sqlite3.connect(path)) as db, db:
             db.executescript(webapp.DDL)
+            db.execute("INSERT INTO meta VALUES ('build', 'GRCh37')")
             db.execute("INSERT INTO meta VALUES ('published_ns', 'pending')")
             db.execute("INSERT INTO meta VALUES ('subject_name', ?)", (job,))
         publication.publish(directory)
@@ -135,6 +137,16 @@ class SQLiteDownloadTests(unittest.TestCase):
                             db.execute("UPDATE meta SET value=? WHERE key=?", (original, key))
             prepare.assert_not_called()
 
+    def test_build_changed_after_download_approval_blocks_backup(self):
+        response = webapp.download("Alpha", "sqlite")
+        # A publication ID still matches after an in-place metadata edit.
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE meta SET value='GRCh38' WHERE key='build'")
+        with patch.object(sqlite_export, "_backup", side_effect=AssertionError("Invalid source reached backup")):
+            with self.assertRaisesRegex(GenoscopeError, "meta.build"):
+                response._prepare(threading.Event())
+        self.assert_clean()
+
     def test_explicit_legacy_download_never_activates_it(self):
         before = publication.resolve(self.uploads)
         legacy = self.uploads / "legacy"
@@ -143,12 +155,16 @@ class SQLiteDownloadTests(unittest.TestCase):
             db.executescript(webapp.DDL)
             with db:
                 db.execute("INSERT INTO meta VALUES ('published_ns', '17')")
+            self.assertEqual(self.http.get("/download/legacy/sqlite").status_code, 404)
+            with db:
+                db.execute("INSERT INTO meta VALUES ('build', 'GRCh37')")
             response = self.http.get("/download/legacy/sqlite")
             self.assertEqual(response.status_code, 200)
             path = self.root / "isolated.sqlite"
             path.write_bytes(response.content)
             with closing(sqlite3.connect(path.as_uri() + "?immutable=1", uri=True)) as copy:
-                self.assertEqual(dict(copy.execute("SELECT * FROM meta")), {"published_ns": "17"})
+                self.assertEqual(dict(copy.execute("SELECT * FROM meta")),
+                                 {"published_ns": "17", "build": "GRCh37"})
             with db:
                 db.execute("INSERT INTO meta VALUES ('publication_job','legacy')")
             self.assertEqual(self.http.get("/download/legacy/sqlite").status_code, 404)
@@ -234,7 +250,7 @@ class SQLiteDownloadTests(unittest.TestCase):
 
     def test_wrong_publication_or_corrupt_snapshot_rejected_before_stream(self):
         backup = sqlite_export._backup
-        for change in ("publication_id", "published_ns", "index", "replace"):
+        for change in ("publication_id", "published_ns", "build", "index", "replace"):
             def damage(source, path, stop):
                 backup(source, path, stop)
                 if change == "index":

@@ -107,6 +107,7 @@ class OptionalOutputs(unittest.TestCase):
         webapp.Enrichment(True, True, True).save(job)
         with closing(sqlite3.connect(job / "result.sqlite")) as db, db:
             db.executescript(webapp.DDL)
+            db.execute("INSERT INTO meta VALUES ('build','GRCh37')")
             db.execute("INSERT INTO meta VALUES ('published_ns','pending')")
             db.executemany("INSERT INTO variants (chrom,pos,ref,alt,rsid) VALUES ('1',?,'A','T',?)",
                            [(1, "rs1"), (2, "rs2")])
