@@ -416,8 +416,9 @@ rehearsal, the shuffled suite and the mutation checks.
 
 ## Deploying the current upload format
 
-**Keep the old image, installation and original single-sample VCFs with their
-matching coverage BEDs. Work on a private copy with public traffic disabled.**
+**Keep the old image, registry, reference, catalogs, configuration and
+volume together as one rollback set. Keep the original single-sample VCFs
+and their matching coverage BEDs. Work on private copies with traffic closed.**
 The registry controls which upload MCP serves. Completed jobs can still be
 downloaded by ID independently of selection. Keep jobs outside the serving
 tree if their identity, ownership or release status is uncertain.
@@ -429,6 +430,10 @@ tree if their identity, ownership or release status is uncertain.
    Record the running image ID or immutable registry digest, commit, settings,
    secrets **references**, volume identity, selected subject and known calls
    from the old installation. Include direct database and catalog overrides.
+   Save the old `/current`, per-job status, download hashes and availability,
+   summary counts, known calls by coordinate and by ID, score evidence,
+   percentiles and discovery grades. Record filters and reference population.
+   Separate the active ID from the last submission and retained jobs.
    Protect these records, inventories, logs, backups and exports as sensitive.
 2. Take a consistent offline snapshot of the **whole** tree including hidden
    files, locks and SQLite sidecars. Keep the original read-only. Test the
@@ -457,13 +462,22 @@ tree if their identity, ownership or release status is uncertain.
    ```
 
    Review every job, input and coverage hash, row count, build, coverage
-   source and revision, publication ID, registry and catalog versions. The
+   source and revision, publication ID, registry generation and catalog versions.
+   Include every direct installation, even when uploads also exist. Verify
+   its source and coverage separately if stored elsewhere. Compare `reference`
+   with the approved FASTA, dbSNP, sites and index hashes. The annotation
+   `rsid_bundle` identifies the files at ingest by filesystem metadata. It
+   cannot replace those hashes or establish the release on its own. The
    manifest covers relative names and file SHA-256s. It rejects symlinks,
    so inventory the actual volume root, e.g. `/data`, outside the app's
    symlink tree. Include external inputs and catalogs separately. Record
    upstream releases alongside checksums when SQLite has no version stamp.
    Check source hashes against independent upload records. A successful
-   scan alone cannot establish consent, identity or compatibility.
+   scan alone cannot establish consent, identity or compatibility. Compare
+   `summary_version`, `summary_current`, `score_signatures` and `score_revision`
+   with `target_versions`. A null revision means the scan could not prove
+   completeness against the local `data/prs.db`. Check catalog overrides on
+   the final filesystem. File copies can change the catalog signature.
 4. Reserve at least **two additional full copies** (isolated rollback and
    candidate), plus scratch and one `page_count × page_size` copy per concurrent
    SQLite transfer, including resumes. The command uses the largest current
@@ -484,24 +498,39 @@ top-level uploads directory. Unset `GENOME_DB`
 for upload mode. Run one path at a time, keeping the service isolated.
 Never infer selection from timestamps, directory order or `.last-upload`.
 
+**Check provenance before publication state.** Apply these rules to active,
+retained and direct databases, including any job chosen for rollback.
+
+- Require exactly one storage build identifying GRCh37. Never rewrite a
+  build to pass validation. For another assembly obtain compatible originals.
+  A GRCh38 coordinate query with a validated liftover chain is still supported.
+- Reprocess any upload from before strict REF validation and allele-specific
+  dbSNP annotation, even if marked or bound. A null `rsid_bundle`, uncertain
+  reference or missing evidence of how the database was produced also requires
+  reprocessing. `matched_rows` counts rows with usable catalog matches. A
+  submitted ID is provenance only. Never copy IDs into match fields or add
+  verification metadata to an old database.
+- Without verified originals, preserve the old job for recovery outside
+  `uploads/`, `GENOME_DB` and literature overrides. Keep interpretations and
+  downloads unavailable. Hold the affected installation if the selected
+  subject cannot be rebuilt safely. Recover the original VCF and any supplied
+  BED from the owner through the approved private channel. Never substitute
+  estimated intervals, an annotated export or a new ID stamp.
+
+Use the following table only after these checks.
+
 | Inventory | Action |
 | --- | --- |
 | Empty or deliberately cleared | Keep it empty until an intended new upload. |
-| Old result with a positive `meta.published_ns`, no publication ID or job binding | After identity and schema checks, explicitly adopt only the chosen compatible ID. Adoption writes an ID and job binding on the copy and discards unverified literature proof. |
-| Modern completed result | Check the bound job and publication ID against the saved record. A copied registry may point to a different inode. Verify and explicitly activate the selected ID on the final volume when required. |
+| Positive `meta.published_ns`, no publication ID or binding | Keep legacy adoption suspended for unverified uploads. Reprocess originals. A marker alone proves neither build nor annotation. |
+| Compatible completed result | Check the bound job and publication ID against the saved record. A copied registry may point to a different inode. After comparison explicitly activate the selected ID on the final volume when required. |
 | Missing, invalid or nonpositive marker, incompatible schema, interrupted or `pending` job | Never adopt, stamp or edit it into service. Reprocess the original inputs as a new job. If inputs are missing, recover verified originals first or keep that result unavailable. |
 | Mixed jobs, missing registry with `.registry-created`, damaged registry, mismatch or ambiguous identity | Stop admission. Preserve the evidence. Establish the intended selection from independent records. Resolve busy databases under the existing lock first. Recover a verified copy or explicitly activate the verified ID. Withhold service if identity cannot be proved. |
 
 Compare the subject, expected variant count, known genotypes and GRCh37
 reference against trusted records before acting. Check `PRAGMA integrity_check`,
 the complete uploader schema and any `callable_regions_meta` source and
-revision. A nearby BED cannot establish coverage provenance. For upload mode
-choose **one** command, substituting the verified ID.
-
-```sh
-python -m mcp_server.publication activate "$JOB_ID" --uploads /data/uploads --adopt-legacy
-python -m mcp_server.publication activate "$JOB_ID" --uploads /data/uploads
-```
+revision. A nearby BED cannot establish coverage provenance.
 
 A populated pre-registry tree can reject new submissions. If there is no
 verified target, start with a **fresh empty uploads directory** on another
@@ -510,10 +539,12 @@ catalogs below first. Submit each original VCF and matching BED via authenticate
 `/upload`. Require GRCh37, chr naming, declared chr1 length 249250621 and
 contig declarations matching the indexed FASTA and normalized dbSNP bundle.
 Obtain compatible originals if needed. Record the old-to-new job mapping and
-verify optional demographics. The worker activates each completed upload
-on this isolated copy. Explicitly select the intended final job before
-cutover. Recheck the mapping and active ID on reruns to avoid duplicate
-uploads or needless generation changes.
+verify optional demographics. A REF mismatch must end in error with no
+downloads and no selection change. Recover corrected source data from the
+owner. Never force normalization through the error. The worker activates
+each completed upload on this isolated copy. Check each result while
+selected. Leave the live installation untouched until step 4. Recheck the
+mapping and active ID on reruns to avoid duplicate submissions.
 
 **Direct installations.** `GENOME_DB` overrides the registry. A direct
 database needs the complete uploader schema and exactly one nonempty
@@ -522,7 +553,7 @@ missing, unknown or incompatible builds via the isolated uploader. Verify the
 result, then change the override to its new path while stopped, or atomically
 replace a standalone database after draining clients and writers. Never
 rewrite a subject in place. Keep the old path and database for rollback.
-In-place PRS refresh is supported.
+In-place PRS refresh is supported for a verified database on the working copy.
 
 ### 3. Prepare catalogs and control outbound access
 
@@ -532,17 +563,26 @@ In-place PRS refresh is supported.
   complete GRCh37-harmonised PGS files into a fresh database with
   `build_prs_models.py`, preserving the category map. Check skipped scores
   and dropped rows. Incremental mode retains existing models.
-- Scoring **v4** abstains on selected symbolic split siblings and handles
-  mixed-case genotypes consistently. Rebuild reference distributions on a
-  catalog copy using the panel procedure below with `--force --fill-eaf` and
-  the correct population. Old distributions withhold percentiles even after
-  genome refresh. Install the final catalog **before** running the following
-  for every retained genome. A copy can change the catalog identity.
+- The shared panel scoring version remains **4**. Rebuild older or changed
+  reference distributions on a catalog copy using the panel procedure
+  below with `--force --fill-eaf` and the correct population. Never just
+  edit the stamp. Old distributions withhold percentiles even after genome
+  refresh. Genome coverage version **2** requires a new precompute even
+  with an unchanged v4 catalog. After final catalog installation and
+  frequency updates, run the following for each verified result, including
+  retained and direct results. Replace the PRS path for an override.
 
   ```sh
   python build_prs_precomputed.py --genome "$GENOME" --prs data/prs.db --if-stale
+  python build_genome_summary.py --genome "$GENOME"
   ```
 
+  Require a complete `prs_precompute_meta` revision shared by every row,
+  matching coverage revision, current catalog signature and all score IDs.
+  A stale row blocks the cache during refresh. Check for a fresh revision
+  and current v4 summary in a second stopped inventory. The v3 summary
+  counted unverified IDs. Regenerate summaries after any input change.
+  A successful cache rebuild cannot validate the original upload.
 - Run `python build_pop_freq.py data/snpedia.db` for strand and missing-cell
   corrections. If an LD map has duplicate population spellings, reload it
   once from the authoritative BED, e.g.
@@ -562,6 +602,9 @@ In-place PRS refresh is supported.
 | `remote_fulltext` | PMIDs to the NCBI ID Converter as needed and PMCIDs to PMC Open Access on Amazon S3. |
 
 A local index can still generate `pmids.tsv`. Check stage outcomes and counts.
+When identity, reference or literature inputs change, quarantine the entire
+old job and regenerate its outputs through a fresh upload. Never carry
+forward a PMID list, article database, archive, manifest or proof.
 Job-local PMID lists, PubMed databases, full-text manifests and archives need
 valid `meta.literature_v1` completion proof. Adoption or reactivation cannot
 recreate it. Inode, size or ctime changes can invalidate it. Reprocess on the
@@ -569,6 +612,21 @@ final volume to restore those outputs. Verify current evidence and MeSH
 columns. Explicit shared mirrors outside uploads remain independent.
 
 ### 4. Verify, switch and roll back
+
+Prepare a private difference report before final activation. Record each
+old and replacement ID, previous and current counts, rows, downloads,
+score and grade changes, the reason and reviewer. Stop on any unexplained
+difference. In particular, check the following.
+
+- Look up a known allele by native coordinate and ID. Check submitted IDs
+  separately from catalog matches and compare the regenerated PMID inputs.
+- Compare `polygenic_scores` at default and full coverage, `genome_summary`
+  counts and `discover(lens="polygenic_extremes")` with the same population.
+  Only observed calls and references supported by supplied callable
+  intervals contribute to support. Less than 90% of the published count,
+  an invalid denominator or inconsistent evidence blocks a rank. Check
+  `rank_withheld_reason` even if a raw sum remains. Sparse uploads can
+  lose ranks and graded findings. Estimated depth alone cannot restore them.
 
 1. Before opening traffic, check `/health` commit, auth, `/current`, subject,
    variant count and known calls, filtered sites, coverage source and revision,
@@ -578,10 +636,18 @@ columns. Explicit shared mirrors outside uploads remain independent.
    compare publication identity and data. For resume, send the strong ETag
    as `If-Range`. Append only on a matching 206. Replace partial files on 200.
    Resolve 507 space or 503 preparation errors before retrying.
-2. Restart and repeat checks. If a switch fails or its reply is lost, inspect
+2. After every comparison passes, drain writers on the isolated installation.
+   Select the intended bound job explicitly with
+   `python -m mcp_server.publication activate "$JOB_ID" --uploads /data/uploads`
+   or set the verified direct override while stopped. Restart and repeat
+   checks. If a switch fails or its reply is lost, inspect
    the actual registry and result before retrying. The pointer may already
    have committed. A completed file alone does not prove selection. Keep
-   traffic closed on uncertainty. For a selection-only rollback use
+   traffic closed on uncertainty. After an interruption before publication,
+   expect an error with no downloads and the previous generation still
+   selected. After a durable switch but before acknowledgment, expect the
+   new job to recover as done and selected. Check `active_job_id` separately
+   from the `job_id` bookmark. For a selection-only rollback use
    `python -m mcp_server.publication rollback "$PREVIOUS_ID" --uploads /data/uploads`
    with a verified bound job.
 3. Switch traffic only to the verified image and matching volume. Require
@@ -590,23 +656,42 @@ columns. Explicit shared mirrors outside uploads remain independent.
    `more_results` exactly, including filters, page size, offset and any
    continuation. On `invalid_continuation`, discard prior pages and restart.
    Use `genome_summary` for demographics. Check connector renewal and log
-   retention in §2.
+   retention in §2. Discard old tokens even when result counts look unchanged.
+   Notify affected owners through their established private channel. Identify
+   superseded results and downloads, explain which calls were observed,
+   inferred or withheld and why, and describe how to reconnect, repeat the
+   query and obtain replacement downloads. Explain when verified coverage
+   would help. Follow the [O14 client guidance](specs/original-feel/decisions.md)
+   for health or medication decisions and direct owners to a qualified
+   clinician for confirmation. Record notice delivery and unresolved holds.
 4. For a release rollback, keep releases paused, stop traffic and writers,
    preserve the failed candidate and reconcile any post-cutover submissions.
    Restore the **previous image and its own pre-upgrade volume**, catalogs
    and settings together. Preserve credential retirements. Verify the saved
    commit, selected subject, calls, counts, coverage, scores and downloads
    before reopening. Record recovery time and peak disk consumption. Resolve
-   queued deployment intent before resuming automation.
+   queued deployment intent before resuming automation. A byte copy can
+   need explicit reactivation under the old software because inodes changed.
+   On versions with literature proofs the original may still serve PMIDs
+   while its copy correctly returns 404, even after reactivation. Check the
+   original manifest and proof separately. Preserve that set and leave
+   copied artifacts unavailable. Restore the intact matched volume or
+   reprocess verified originals with new permissions on a separate working
+   copy. Never edit file signatures or reuse old proofs. Older software can
+   offer files without proofs. Keep unverifiable features isolated through
+   rollback and notify affected owners of any continued loss of access.
 
 ### Disposable upgrade exercise
 
-From a clean checkout run `python -m unittest -v tests.test_migration`.
+From a clean checkout run
+`python -m unittest -v tests.test_migration tests.test_optional_outputs`.
 With two locally built tracked-archive images, use their full local
 `sha256:…` IDs and full source commits. The runner archives probes from HEAD,
-uses disposable keys and Docker with networking disabled, creates a legacy
-fixture, exercises two fresh copies and verifies the unchanged rollback
-manifest and old result. To reuse a retained **synthetic** fixture, append
+uses disposable keys and Docker with networking disabled, creates a
+two-subject fixture, exercises two fresh copies and runs the previous image
+on a separate rollback clone. Run once for a pre-registry image and once
+for a previous registry-based image. To reuse a retained **synthetic**
+two-subject fixture from this exercise, append
 `--volume "$FIXTURE" --sha256 "$MANIFEST"`. Never pass production data.
 
 ```sh
@@ -614,10 +699,15 @@ python -m tests.rehearse_migration rehearse "$OLD_IMAGE" "$NEW_IMAGE" \
   --old-commit "$OLD_SHA" --candidate-commit "$NEW_SHA"
 ```
 
-Keep the printed rollback volume ID, manifest hash and old image until
-recovery testing finishes. The tiny fixture checks raw score refresh against
-a stale v3 distribution stamp. A full reference panel rebuild, interruption
-drill and peak storage measurement are separate release checks.
+Keep the printed rollback volume ID, manifest hash and old image together.
+Check the source digest before and after the exercise. Require the supplied
+coverage control to keep its rank and the sparse result to lose its
+unsupported rank, grade and unverified ID link. The runner kills the service
+before and after publication and checks restart, stale rows, downloads and
+reconnection. Record elapsed times and allocated bytes at each checkpoint.
+These small synthetic checkpoints exclude transient peaks and image layers.
+Measure peak space on a representative isolated restore separately. This
+exercise never rebuilds a real reference panel.
 
 ## PRS catalog rollout (prs-scoring spec)
 

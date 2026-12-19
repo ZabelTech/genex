@@ -1,4 +1,4 @@
-"""Container-side synthetic fixtures and probes for tests.check_image only."""
+"""Container-side synthetic fixtures and probes for image and recovery tests."""
 from __future__ import annotations
 
 import hashlib
@@ -126,16 +126,18 @@ def paused_app():
 
     publish, read_meta = webapp._publish_result, genome_summary.meta_values
 
-    def before_publication(job_dir):
+    def around_publication(job_dir):
         pause("publish", job_dir.name)
-        return publish(job_dir)
+        result = publish(job_dir)
+        pause("committed", job_dir.name)
+        return result
 
     def after_first_read(gn):
         meta = read_meta(gn)
         pause("summary", meta["subject_name"])
         return meta
 
-    webapp._publish_result = before_publication
+    webapp._publish_result = around_publication
     genome_summary.meta_values = after_first_read
     return webapp.app
 
@@ -180,11 +182,10 @@ def meta(job):
         return dict(db.execute("SELECT key,value FROM meta"))
 
 
-def check_download(http, job, values):
+def check_download(http, job, values, *, resume=True):
     url = f"/download/{job}/sqlite"
     full = expect(http.get(url), 200)
-    tag = full.headers["etag"]
-    assert re.fullmatch(r'"[0-9a-f]{64}"', tag)
+    digest = hashlib.sha256(full.content).hexdigest()
     with tempfile.TemporaryDirectory() as root:
         path = Path(root) / "download.sqlite"
         path.write_bytes(full.content)
@@ -192,9 +193,19 @@ def check_download(http, job, values):
             assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
             assert dict(db.execute("SELECT key,value FROM meta")) == values
             assert db.execute("SELECT count(*) FROM variants").fetchone() == (2,)
+            with closing(sqlite3.connect(f"file:{UPLOADS / job}/result.sqlite?mode=ro", uri=True)) as source:
+                for table in ("variants", "prs_precomputed", "prs_precompute_meta"):
+                    if source.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
+                        query = f"SELECT * FROM {table} ORDER BY 1"
+                        assert db.execute(query).fetchall() == source.execute(query).fetchall()
+    if not resume:  # pre-registry images supplied only a full download
+        return digest
+    tag = full.headers["etag"]
+    assert tag == f'"{digest}"'
     tail = expect(http.get(url, headers={"Range": "bytes=17-", "If-Range": tag}), 206)
     assert tail.headers["etag"] == tag and full.content[17:] == tail.content
     assert expect(http.get(url, headers={"Range": "bytes=17-"}), 200).content == full.content
+    return digest
 
 
 def published(http, job, name):
