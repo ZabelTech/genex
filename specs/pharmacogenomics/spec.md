@@ -1,5 +1,12 @@
 # Spec: `pharmacogenomics(gene=None)` — CPIC star-allele calling from a variants-only genome
 
+**Current guidance (19 December 2026).** [Original feel, O10, O12 and O14](../original-feel/decisions.md)
+override the original schema and steering decisions below. Attribute quoted
+recommendations to CPIC and keep alternatives conditional on phenotype and population.
+Separate observed calls from assumptions and inferred phenotypes. Explain unresolved
+matches, panel scope and individual quality limitations. Recommend confirming medication
+decisions with a qualified clinician and appropriate testing.
+
 Status: **draft.** Stream S3 of insight surface v2 (`specs/plans/insight-surface-v2.plan.md`).
 Additive: one new tool in a new module, one new checked-in data bundle, one development-time
 build script. No change to existing tools, models, `INSTRUCTIONS`, prompts or skills.
@@ -33,8 +40,8 @@ ambiguity, genes needing copy-number or HLA typing).
 - CYP2D6, G6PD, HLA-A, HLA-B, MT-RNR1, CFTR, RYR1, CACNA1S, NAT2, CYP2B6, IFNL3, and any gene
   needing copy-number, structural or HLA typing. They are listed under `not_callable` (D3, D4);
   no SNV-only diplotype is ever emitted for CYP2D6.
-- Guideline recommendation prose, dosing advice, drug-interaction logic. Links and CPIC's
-  one-word classification only (D2).
+- Personal prescribing instructions and drug-interaction logic. CPIC's own recommendation
+  and implication text are included when available (O12).
 - Reading the raw DeepVariant VCF's RefCall records to confirm reference sites (first follow-up).
 - Showing results in `discover` (stream S7 reads this tool's output).
 - Instructions, prompts, skill text, other tools' docstrings (stream S8).
@@ -79,7 +86,8 @@ defaulting to today, so a rebuild with unchanged inputs and the same flag value 
 | `panel_version` | string, `cpic-<CPIC version>+pharmcat-<PharmCAT version>`, e.g. `cpic-1.61.0+pharmcat-3.4.0` |
 | `provenance` | `cpic_version`, `cpic_data_release_date`, `date_accessed` (ISO date), `pharmcat_version`, `pharmcat_positions_file`, `source_urls`, `genome_build` (`GRCh37`), `licence_note` (one sentence pointing to `PGX_DATA.md`) |
 | `counts` | `genes`, `sites`, `snv_sites`, `non_snv_sites`, `lifted`, `ref_verified`, `inverted_sites`, `skipped_alleles` (definition-less, with names), `skipped_structural`, `single_variant_dropped_sites`, `single_variant_dropped_alleles`, `drug_pairs`, `pairs_without_guideline_url`, `non_numeric_activity_alleles` (object gene -> count) |
-| `disclaimer` | the D10 wording, once, so the tool and tests read it from one place |
+
+Legacy `disclaimer` keys are ignored.
 
 ### Genes
 
@@ -105,7 +113,7 @@ defaulting to today, so a rebuild with unchanged inputs and the same flag value 
   explicit `null` value, and `phenotype_gaps` maps that key to a reason (build step 8); the loader
   accepts an explicit null and rejects only an absent key.
 - `drugs`: list of `{drug, rxnorm, level, guideline_name, guideline_url, classification,
-  other_genes}`. Only pairs with CPIC level `A`, `A/B` or `B` are bundled (D2; an `A/B` pair counts
+  recommendation, implication, other_genes}`. Only pairs with CPIC level `A`, `A/B` or `B` are bundled (D2; an `A/B` pair counts
   as both and is kept; the 52 pairs in research are A, A/B and B together), with `guideline_url`
   null when CPIC has none (such a pair is kept, shown without a link, and counted in
   `counts.pairs_without_guideline_url`).
@@ -277,8 +285,8 @@ did. It is run by a developer, never by the server. **The tool never calls an ou
    `/allele_definition` with nested `allele_location_value(sequence_location)`, `/allele`
    (function, activity value), `/gene_result` and `/gene_result_lookup` (function pair or
    activity score to phenotype), `/pair_view` (gene-drug pairs, CPIC level, guideline name and
-   URL, RxNorm id), and `/recommendation_view` read only for `classification` per
-   phenotype key (the prose is discarded, D2). Record the CPIC release (from the cpic-data
+   URL, RxNorm id), and `/recommendation_view` read for `classification`, `recommendation` and
+   `implication` per phenotype key (O12). Record the CPIC release (from the cpic-data
    repo's latest release tag) and the date accessed.
 2. **Positions.** Normalised GRCh38 REF/ALT per defining position from PharmCAT's
    `pharmcat_positions_<ver>.vcf` (release asset, `--pharmcat-positions` path or download into the
@@ -367,11 +375,12 @@ pharmacogenomics(gene: str | None = None) -> PgxOut | ErrorOut
 in `server.py` (`from . import pgx as _pgx  # noqa: E402,F401`). The sync worker runs under
 `asyncio.to_thread` like other tools, opens `config.connect_ro("genome")` and closes it.
 
-Docstring: opens "Use when ...", at most 1,500 characters after whitespace normalisation, and
+Docstring: opens "Use when ...", at most 2,000 characters after whitespace normalisation, and
 every `name(arg=...)` written in it is a real tool and parameter (`tests/test_steering_text.py`
 enforces). It names the tool's scope (star-allele phenotypes for the supported genes), says CYP2D6
-is reported as not callable, and carries the research-grade warning in one clause. It does not
-promise anything this spec does not.
+is reported as not callable, and asks for CPIC's guidance with its source. Clients must
+keep published guidance separate from personal instructions and recommend qualified
+confirmation before medication decisions.
 
 ### Arguments
 
@@ -391,14 +400,12 @@ promise anything this spec does not.
 | `not_callable` | list of `{gene, reason}` |
 | `bundle` | `{panel_version, cpic_version, date_accessed, pharmcat_version}` |
 | `genome` | `{looks_like_wgs, coverage_track, reference_assumption}` where `reference_assumption` is `"coverage_track"`, `"assumed_on_wgs_like_genome"` or `"none"` |
-| `disclaimer` | the D10 text (below) |
 | `notes` | degradations and explanations (Rule 11) |
 | `next` | ready-to-call follow-ups |
 
-The `disclaimer` states, in plain words: this is research-grade sequencing, not a clinical
-pharmacogenomic test; never start, stop or change a medicine on this basis without a clinician or
-pharmacist; a normal result does not rule out variants this panel does not cover. The disclaimer appears exactly once, at top level, and
-is not repeated inside any gene.
+The response has no `disclaimer` field. The first entry in `notes` states that a
+normal result cannot rule out variants outside this panel. The host guidance
+explains when to seek qualified confirmation.
 
 Model shape: one `PgxGene` model for all gene kinds. The fields in the tables below are common;
 the gene-specific fields are optional on that model (default `None`, omitted or null for other
@@ -432,7 +439,7 @@ chosen so the base prefix fits but the longer note does not).
 | `phenotype_candidates` | the distinct phenotypes among all consistent diplotypes, with the diplotypes giving each |
 | `phenotype_range` | a **string** or null (D12). Set when `phenotype` is null and at least two distinct non-null, non-`Indeterminate` candidate phenotypes exist; else null. Order and format: see "Phenotype range" below |
 | `ambiguity` | plain-English sentence when `phenotype` is null or there are several diplotypes; else null |
-| `drugs` | list of `{drug, level, guideline_url, classification}`, filtered by the "Drug relevance predicate". When `phenotype` is set: the pairs relevant to it. When candidates disagree (D12): not empty unless the predicate excludes every pair for every candidate; the pairs relevant to any candidate phenotype, each entry also carrying `applies_to_phenotypes` (exactly the candidates it is relevant to) and its `classification` per phenotype where bundled. Empty, with `drugs_note`, when: no candidate has a non-null phenotype (phenotype unresolved); the phenotype is withheld under D5 (calling step 6, withheld case); no defining site is determined (step 2a); or the predicate excludes every pair |
+| `drugs` | list of `{drug, level, guideline_url, classification, recommendation, implication}`, filtered by the "Drug relevance predicate". When `phenotype` is set: the pairs relevant to it. When candidates disagree (D12): not empty unless the predicate excludes every pair for every candidate; the pairs relevant to any candidate phenotype, each entry also carrying `applies_to_phenotypes` (exactly the candidates it is relevant to) and its `classification` per phenotype where bundled. Empty, with `drugs_note`, when: no candidate has a non-null phenotype (phenotype unresolved); the phenotype is withheld under D5 (calling step 6, withheld case); no defining site is determined (step 2a); or the predicate excludes every pair |
 | `drugs_note` | string or null; set whenever `drugs` is empty for a reason above, when candidates disagree (the list spans several possible phenotypes), for `activity_score` genes when the candidates' score keys differ (the list spans several activity scores; entries carry `applies_to_scores`), and for the SLCO1B1 fallback; templates in "Confidence vocabulary" and calling steps 2a, 6, 8 |
 | `confidence` | closed vocabulary (below) |
 | `caveats` | list of strings |
@@ -966,7 +973,7 @@ Required coverage:
 13. Multiple consistent diplotypes that **agree** on the phenotype report a phenotype, `moderate`
     confidence, and all candidates; more than 20 candidates truncate with a caveat and a true
     `diplotypes_total`.
-14. Disclaimer present exactly once at top level, with its three clauses; response under the size
+14. Panel scope appears exactly once in `notes`. The response fits the size
     cap on the four all-genes fixtures and each of `gene="CYP2C9"`, `gene="DPYD"` as a single item
     (see "Compact sites rule"); truncation note names the shed genes under a lowered
     `GENOSCOPE_MAX_RESPONSE_CHARS`; `tests/test_steering_text.py` still passes with the new docstring.

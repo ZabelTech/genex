@@ -71,6 +71,10 @@ FAULTS = [
      '-m -any -c w',
      'tests.test_reference_bundle.ReferenceBundleTests.test_pass_reference_mismatch_keeps_prior_publication',
      'self.assertEqual(status["state"], "error")'),
+    ('mcp_server/app.py', 'Recommend confirming health or medication decisions with a qualified clinician ',
+     'Do not confirm health or medication decisions with a qualified clinician ',
+     'tests.test_steering_text.HostGuidanceTests.test_prompts_work_without_initialize',
+     'self.assertIn(phrase, _norm(text), where)'),
 ]
 
 PUBLICATION = [

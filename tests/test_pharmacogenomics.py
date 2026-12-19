@@ -1003,18 +1003,13 @@ class ArgumentAndErrorTests(PgxCase):
 # ─── 14. disclaimer, size, truncation, steering ──────────────────────────────
 class ResponseShapeTests(PgxCase):
     def test_no_disclaimer_only_the_panel_scope(self):
-        """Why: original-feel O10 withdrew D10/D23. The response carries no disclaimer
-        field and no "ask a clinician" wording; what stays, once, is the sentence that
-        describes the data: what a normal result does and does not cover."""
+        """O14 keeps the response schema and the explanation of panel limits."""
         out = self.call()
         text = out.model_dump_json()
         self.assertNotIn("disclaimer", text)
         self.assertEqual(text.count(pgx.PANEL_SCOPE_NOTE), 1)
         self.assertIn(pgx.PANEL_SCOPE_NOTE, out.notes)
         self.assertIn("does not rule out variants", pgx.PANEL_SCOPE_NOTE)
-        for gone in ("clinician", "pharmacist", "prescriber", "research-grade",
-                     "not a clinical", "never start"):
-            self.assertNotIn(gone, text.lower())
 
     def test_responses_fit_the_cap(self):
         """Why: an over-cap response is truncated or refused; the default answers must fit."""
@@ -1901,16 +1896,14 @@ class WordingConstantTests(PgxCase):
         self.assertFalse(hasattr(pgx, "DISCLAIMER"))
 
     def test_docstring_asks_for_the_recommendation_itself(self):
-        """Why: original-feel O7 and O10. The model reports CPIC's recommendation for the
-        phenotype, dosing included, as fact; the description must ask for that and must
-        not route it through a prescriber or call the data research-grade."""
+        """O14 preserves attributed CPIC guidance and separates personal decisions."""
         d = " ".join(pharmacogenomics.__doc__.split())
         self.assertIn("`recommendation` (CPIC's text for that phenotype, dosing included)", d)
         self.assertIn("give CPIC's `recommendation` for the phenotype as returned", d)
         self.assertFalse(hasattr(pgx, "NEVER_ADVISE"))
-        for gone in ("never suggest", "prescriber", "not a clinical test", "research-grade",
-                     "never an instruction"):
-            self.assertNotIn(gone, d.lower())
+        self.assertIn("Cite the guideline link and keep alternatives conditional", d)
+        self.assertIn("Never tell someone to start, stop or change medication", d)
+        self.assertIn("confirming medication decisions with a qualified clinician", d)
         self.assertIn("X-linked", d)                      # G6PD's real reason (D3)
         self.assertNotIn("HLA typing would be needed", d)
         self.assertIn("X-linked", pgx.NOT_CALLABLE["G6PD"])

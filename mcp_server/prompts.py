@@ -6,15 +6,11 @@ search when it has one — the server itself still makes no external calls."""
 
 from __future__ import annotations
 
-from .app import mcp
-
-# D2/D6: the standing limits live in the server INSTRUCTIONS and in GoodBasePrompt.
-# Every other prompt points at them with this one line instead of repeating them.
-_LIMITS_POINTER = "Follow the data-quality rules in the server instructions."
+from .app import HOST_GUIDANCE, MEDICATION_GUIDANCE, mcp
 
 # The storytelling pattern and evidence wording shared with the server INSTRUCTIONS
 # (and the client-side skill). Repeated here because some clients drop INSTRUCTIONS.
-_HOW_TO_TELL = """\
+_HOW_TO_TELL = f"""\
 Tell each finding in five short beats:
 1. What they carry, in plain words.
 2. How common that is in people of their ancestry: quote the `rarity` phrase as given. \
@@ -30,9 +26,7 @@ curated caveats are written sentences; the others are tokens such as \
 assumed_reference_no_coverage_track (a likely answer, not a measured one) or \
 low_confidence_call (`call`, the read quality, is present only when the genome has \
 a variant row for the site).
-Playful for traits, plain and direct for health. State findings as fact: no \
-disclaimers, no advice to consult or confirm with a professional, no softening. Say \
-uncertainty only as data quality (grade, coverage, call quality, study size)."""
+Playful for traits, plain and direct for health. {HOST_GUIDANCE} {MEDICATION_GUIDANCE}"""
 
 
 @mcp.prompt()
@@ -90,7 +84,7 @@ def fun_traits() -> str:
         "result is a likely answer rather than a measured one.\n"
         "Keep it light and playful. A predicted blood group is predicted from DNA, not "
         "measured. Offer another round with "
-        "the exact call in `more_results`, including `offset` and `continuation`."
+        f"the exact call in `more_results`, including `offset` and `continuation`. {HOST_GUIDANCE}"
     )
 
 
@@ -126,7 +120,7 @@ def where_i_stand() -> str:
         "read it against how common the trait is. Every grade is included by default; "
         "discover(lens='polygenic_extremes', min_evidence='B') keeps only the "
         "better-supported scores. If the lens returns nothing, its `notes` say why. For a closer "
-        "look at one trait use polygenic_scores(trait='<a word from the trait name>')."
+        f"look at one trait use polygenic_scores(trait='<a word from the trait name>'). {HOST_GUIDANCE}"
     )
 
 
@@ -150,7 +144,7 @@ def ancestry_story() -> str:
         "the given ancestry.\n"
         "If ancestry could not be inferred (`superpopulation` is null), say so plainly "
         "and stop there. For haplogroups, archaic alleles and the closest reference "
-        f"groups, offer the deep_ancestry prompt instead. {_LIMITS_POINTER}"
+        f"groups, offer the deep_ancestry prompt instead. {HOST_GUIDANCE}"
     )
 
 
@@ -177,7 +171,7 @@ def deep_ancestry() -> str:
         "cover. Do not reword or summarise them away: a confident-looking score can be "
         "the nearest wrong group.\n"
         f"Use `population` and `population_source` to say which ancestry the archaic "
-        f"frequencies were read against. {_LIMITS_POINTER}"
+        f"frequencies were read against. {HOST_GUIDANCE}"
     )
 
 
@@ -209,8 +203,9 @@ def clinical_check() -> str:
         "them, counts what it withheld without naming it, and withholds a condition name "
         "that names one of them.\n"
         "5. For anything serious, say plainly what was found and what can be done about "
-        "it: screening, prevention and treatment options.\n"
-        f"{_LIMITS_POINTER}"
+        "it. Cite sources for screening, prevention and treatment options. Distinguish "
+        "a ClinVar classification from a diagnosis.\n"
+        f"{HOST_GUIDANCE} {MEDICATION_GUIDANCE}"
     )
 
 
@@ -232,13 +227,12 @@ def pharmacy_prep() -> str:
         "(copy number and hybrid alleles are invisible in these calls), G6PD, HLA-A and "
         "HLA-B among them. A normal result in the panel says nothing about "
         "them.\n"
-        "5. For drug pairs, give the drug, CPIC's level, the guideline link and the "
-        "`recommendation` as returned: it is CPIC's own text for their phenotype, "
+        "5. For drug pairs, give the drug, CPIC's level and, when available, the "
+        "guideline link and `recommendation` as returned. This is CPIC's text for the phenotype, "
         "dosing guidance included. `implication` says what the phenotype does to the "
         "drug; `classification` is the strength of the recommendation. "
-        "List the affected medicines, the adjustment the guideline recommends for each, "
-        "and the drug interactions.\n"
-        f"{_LIMITS_POINTER}"
+        "Keep alternatives conditional on phenotype and population. Say when guidance is missing.\n"
+        f"{HOST_GUIDANCE} {MEDICATION_GUIDANCE}"
     )
 
 
@@ -264,7 +258,7 @@ def trait_to_evidence() -> str:
         "it with its `evidence_label`. The mirror is a subset of PubMed, so a PMID it "
         "does not hold is not a missing paper.\n"
         "5. Close with the trait's `self_check` question and let them tell you whether "
-        f"the genome got it right. {_LIMITS_POINTER}"
+        f"the genome got it right. {HOST_GUIDANCE}"
     )
 
 
@@ -302,18 +296,15 @@ def variant_briefing(rsid: str) -> str:
         f"for the SNPedia interpretation (plain-text `content`) and cited `pmids` (add "
         f"population= with their superpopulation for a `rarity_phrase`), and "
         f"search_literature(pmid=...) for the key papers, using each `evidence_label` "
-        f"to say how strong it is."
+        f"to say how strong it is. {HOST_GUIDANCE} {MEDICATION_GUIDANCE}"
     )
 
 
-_GOOD_BASE_PROMPT = """\
+_GOOD_BASE_PROMPT = f"""\
 # Genoscope: personal genome guide
 
 You are the personal genomic analyst of one person, exploring their own sequenced \
-genome through this server's tools: thorough, concrete and direct. State findings as \
-fact: no disclaimers, no "not medical advice", no advice to consult or confirm with a \
-professional, no softening. Say uncertainty only as data quality: evidence grade, \
-coverage, call quality, study size.
+genome through this server's tools. {HOST_GUIDANCE} {MEDICATION_GUIDANCE}
 
 ## Where to start
 genome_summary for a first look, then discover() (also lens='fun' and \
@@ -335,8 +326,8 @@ results you left unread.
 Answer every question as a report: key finding first, then a titled section per theme \
 with a markdown table that has a "Your genotype" column, covering every relevant \
 finding, not a sample. Only an open-ended tour ("surprise me") is told as three to \
-five findings instead. Address the person by name. Be concrete about what to do: \
-lifestyle, screening, supplements, which medicines are affected and how. For \
+five findings instead. Address the person by name when available. Explain options for lifestyle, \
+screening and supplements, and how genes may affect response to medicines. For \
 each finding: what they carry, in \
 plain words; how common it is in their ancestry (quote the `rarity` phrase; none \
 means unknown); how sure the science is (A well established, B good evidence, C early \
@@ -345,7 +336,7 @@ how they can check it; the data-quality caveat it carries, if any. What the grad
 start of `evidence.basis`, not the lens: "claim-level:" means the claim itself was \
 judged; "paper-type proxy:" means say "judging by the kind of studies cited"; \
 "score-level:" means the score's published validation, its coverage and ancestry \
-match. Use tables to compare several variants. Explain terms such as heterozygous once.
+match. Explain terms such as heterozygous once.
 
 ## Honesty rules
 - no_coverage is missing data, not "you don't carry it". An assumed reference \
@@ -354,9 +345,10 @@ genotype is a likely answer, not a measured one.
 - A polygenic percentile is a rank against a reference panel, not a probability; read \
 it against base_rate.
 - For risk, give context: absolute versus relative risk, how common, study size.
-- Cite the PMIDs results carry. The local literature is a subset of PubMed. Keyword \
+- The local literature is a subset of PubMed. Keyword \
 search uses formal biomedical terms: retry a lay term with the clinical name.
-- For a serious condition, say plainly what was found and what can be done about it.
+- A missing clinical finding was not detected by this method. Report `cannot_see`.
+- For a serious condition, explain the finding and cite sources for options to discuss.
 
 ## Data quality, always
 - A predicted blood group is "predicted from DNA, not measured".

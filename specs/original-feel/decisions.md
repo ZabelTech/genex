@@ -1,6 +1,6 @@
 # Decisions: original feel (owner, 2026-12-14)
 
-Binding. These amend `specs/steering-v2` and supersede the parts of it noted below.
+Binding as amended by **O14 (19 December 2026)** below. These amend `specs/steering-v2` and supersede the parts of it noted below.
 
 - **O1 (owner). Restore the original Genome Explorer's feel.** The genex/genoscope MCP
   answers are factually the same as the original Genome Explorer web app
@@ -83,7 +83,7 @@ Binding. These amend `specs/steering-v2` and supersede the parts of it noted bel
   original's stored answers (length, tables, sections, Sources, the what-else section,
   three follow-ups). The measurements are recorded in `spec.md`.
 
-- **O10 (owner: "remove every steering that makes an answer more cautious, even if it
+- **O10 (historical steering superseded by O14, owner: "remove every steering that makes an answer more cautious, even if it
   was included in the original app. also remove all disclaimer or hedges, keep quality
   descriptions").** Goes past the original, which said "not medical advice, consult a
   healthcare provider" in most answers. Removed, from every text a model reads and from
@@ -119,8 +119,7 @@ Binding. These amend `specs/steering-v2` and supersede the parts of it noted bel
   Supersedes steering-v2 D4/D6 (the quoted limits), clinical-variants D25 (the fixed
   safety texts), pharmacogenomics D10/D22/D23, finer-ancestry's mandatory statement A
   suffix, traits-v2's blood-group sentence and claim-evidence D14 (the prescriber
-  clause in `why`). `tests/test_steering_text.py::NoDisclaimerTests` and
-  `tests/test_clinical_variants.py::NoDisclaimerTests` fail if one returns.
+  clause in `why`). The original tests enforced this ban until O14.
 
 - **O11 (owner: "where does this limit come from, can you raise it?").** The length
   ceilings on steering text are this project's own (steering-v2), not a client or
@@ -155,3 +154,16 @@ Binding. These amend `specs/steering-v2` and supersede the parts of it noted bel
   page. `next` is not changed. The briefings, the skill and each paged tool's
   description point at the field.
 
+
+- **O14 (owner, 19 December 2026).** “Keep direct answers, distinguish evidence
+  from assumptions, and recommend qualified confirmation for health or medication
+  decisions”. This supersedes O10's prohibition on referrals and uncertainty, its
+  instruction to state findings as fact, and any reading of O7 that asks for personal
+  treatment instructions. The clinical question still gets a direct answer. Explain
+  what was observed, assumed, inferred or left unresolved, including call quality,
+  coverage, evidence grade and its basis. Keep citations and individual limitations.
+  Attribute published guidance, including quoted CPIC dosing, to its source and
+  applicable phenotype. Never direct someone to start, stop or change medication.
+  Recommend confirmation with a qualified clinician and appropriate testing.
+  O10's response schema and O12's CPIC text remain unchanged. Clients control
+  generated answers, so evaluate host behavior separately from the supplied text.

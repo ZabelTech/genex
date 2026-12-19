@@ -1,6 +1,6 @@
 # Spec: original feel
 
-Read `brief.md` first, then `decisions.md` (O1 to O13). This file states what must hold
+Read `brief.md` first, then `decisions.md` (O1 to O14). This file states what must hold
 and records the measurements.
 
 ## What must hold
@@ -8,16 +8,18 @@ and records the measurements.
 1. **Answer shape** (O2 to O6). Both full briefings (`app.INSTRUCTIONS`,
    `prompts._GOOD_BASE_PROMPT`) and the skill ask for: every answer a report with the key
    finding first and a table per section that has a "Your genotype" column; the person
-   addressed by name; concrete advice; web research with a Sources section when the
+   addressed by name when available, concrete options, web research with a Sources section when the
    client has search; a "What else this means for you" section with one to three
    connections; exactly three follow-up questions under "You might also want to ask:".
    Three to five findings only for an open-ended tour.
-2. **No gate and no restraint** (O7). `clinical_variants` is called whenever a question
-   bears on disease risk and its findings are reported directly. Published dosing
-   guidelines are reported, attributed to the guideline.
-3. **No disclaimer, referral or hedge** (O10), in any text a model reads or any fixed
-   text a tool returns. Uncertainty is stated as data quality only: evidence grade,
-   coverage, call quality, study size. The quality descriptions listed in O10 stay.
+2. **Direct answers** (O7 as amended by O14). Call `clinical_variants` whenever
+   a question bears on disease risk. Distinguish the observed call from ClinVar's
+   classification, assumptions and unresolved matches.
+3. **Qualified confirmation** (O14 supersedes O10's steering). Explain the grade,
+   its basis, coverage, call quality, study size and relevant limits. Cite supporting
+   evidence. Keep published guidance, including CPIC dosing, separate from personal
+   instructions. Recommend confirming health or medication decisions with a
+   qualified clinician and appropriate testing.
 4. **CPIC's recommendation text is in the response** (O12): `recommendation` and
    `implication` on each drug pair that has a `classification`.
 5. **A partial page says so** (O13): `more_results` on every response from a tool with
@@ -26,14 +28,19 @@ and records the measurements.
 
 ## Tests
 
-`tests/test_steering_text.py` (`OriginalFeelTests`, `NoDisclaimerTests`,
+`tests/test_steering_text.py` (`OriginalFeelTests`, `HostGuidanceTests`,
 `DosingIsSourcedTests`, `LimitsPinnedTests`, `LengthBudgetTests`),
-`tests/test_clinical_variants.py` (`FixedTextLiteralTests`, `NoDisclaimerTests`),
+`tests/test_clinical_variants.py` (fixed text and quality tests),
 `tests/test_pharmacogenomics.py` (recommendation text, no disclaimer field),
 `tests/test_summary_hooks.py` (`MoreResultsTests`), and the wording tests in
 `test_finer_ancestry.py`, `test_traits_v2.py`, `test_claim_evidence.py`.
 
-## Measured behaviour
+These tests check text delivered to clients. To assess generated answers, replay
+synthetic cases for an absent site, a supported result, an ambiguous match and a
+medication request. Record host, model, date, prompt version, inputs, answers and
+review. Report clients that ignore the guidance separately.
+
+## Historical measurements before O14
 
 Method: six questions asked through `claude -p` with only this MCP server and web tools,
 against the test deployment. Four of the questions were asked of the original app, whose

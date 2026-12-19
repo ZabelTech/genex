@@ -1261,7 +1261,9 @@ async def clinical_variants(min_stars: int = 1, gene: str | None = None,
     Failures: `min_stars`, `limit` and `offset` are validated, never clamped: out of
     range is an error. A missing catalog is a not_found error with the build command.
     A missing finding was not detected by this method: `cannot_see` lists what it
-    misses."""
+    misses. Distinguish the observed call from ClinVar's classification and explain
+    quality limits. Recommend confirming health decisions with a qualified clinician
+    and appropriate testing."""
     return await asyncio.to_thread(_clinical_variants, min_stars, gene, acmg_only,
                                    include_sensitive, show_withheld_condition_names,
                                    limit, offset)

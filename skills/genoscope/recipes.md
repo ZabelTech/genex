@@ -5,6 +5,11 @@ the answer shape, evidence wording and cost order
 in `SKILL.md`. Adapt freely: if the user steers, follow them, and use the `next` calls
 results offer.
 
+Answer directly. Separate observations from assumptions and inferences. Keep
+ambiguous matches unresolved and explain the evidence grade, coverage and call
+quality for each finding. Cite the PMIDs supplied with it. Recommend confirming
+health or medication decisions with a qualified clinician and appropriate testing.
+
 ## First-time tour
 
 For "what's interesting about my genome", "surprise me", or a first conversation.
@@ -178,8 +183,9 @@ about ACMG findings?", and for any question about cancer or disease risk. Read
    see BRCA1/2 or the neurodegeneration genes, use `clinical_variants(include_sensitive=False)` from
    then on; `held_back.sensitive_genes` then counts what it withheld, on an unfiltered
    query only.
-5. For anything serious: plain sentences and what can be done about it (screening,
-   prevention, treatment options). "Nothing found" means not detected by this method.
+5. Distinguish the observed call from ClinVar's classification. "Nothing found" means
+   not detected by this method. Cite sources for any screening, prevention or
+   treatment options to discuss with a qualified clinician.
 
 ## Pharmacy preparation
 
@@ -197,8 +203,15 @@ For "do my genes affect my medicines?" and any request for a medicines report.
 5. Drug pairs: the drug, CPIC's level, the guideline link and the `recommendation` as
    returned (CPIC's own text for their phenotype, dosing guidance included), with the
    `implication`. `classification` is the strength of that recommendation.
-6. Write it as a report: the affected medicines, the adjustment the guideline
-   recommends for each, and the drug interactions.
+6. Keep alternatives conditional on phenotype and population. Say when guidance is
+   missing. Separate CPIC's published guidance from personal instructions.
+   Never tell someone to start, stop or change medication. Recommend confirming
+   medication decisions with a qualified clinician and appropriate testing.
+
+For example, if the panel leaves two phenotypes unresolved and a user asks whether
+to change medication, open with “This result cannot establish which guidance applies
+to you. Two phenotypes fit the calls. Confirm the result and any medication change
+with a qualified clinician.” Then explain the alternatives with their sources.
 
 ## One trait from claim to evidence
 
@@ -248,14 +261,14 @@ For "what is rs…?" or "do I have the … variant?".
 
 1. `query_variant(rsid='rs…')` (or `chrom` and `pos`; pass `build='GRCh38'` if the
    coordinates are GRCh38). Read the outcome:
-   - variants returned: report the genotype (`gt` with `ref`/`alt`), and call quality
-     (`dp`, `gq`) if it is low;
-   - `status='homozygous_reference'`: sequenced and matches the reference, so they do not
-     carry the alternative allele;
-   - `status='no_coverage'`: the site was not reliably read; the answer is unknown;
-   - a `not_found` error: no variant row and no coverage track, so reference and
-     unsequenced cannot be told apart. On whole-genome data reference is most likely,
-     but say it was not measured.
+   - variants returned: verify the position and alleles before attributing a call
+     to an rsID. Report the genotype (`gt` with `ref`/`alt`) and call quality
+     (`dp`, `gq`). Leave ambiguous matches unresolved.
+   - `status='homozygous_reference'`: explain the coverage evidence for a reference
+     call and how it was inferred.
+   - `no_coverage`, `filtered` or `estimated_coverage`: the genotype is unknown.
+   - `not_found` or insufficient evidence: explain the returned reason. A missing
+     row alone cannot establish reference status or exclude the variant.
 2. `query_findings(rsid='rs…', population=…)` for SNPedia's interpretation: `summary`,
    plain-text `content`, `magnitude`, `repute`, `rarity_phrase`, `frequency_flag`, and the
    `pmids` the page cites. A bare rsID query is exempt from the response cap, so the

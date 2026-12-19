@@ -1,5 +1,11 @@
 # Decisions: steering v2 (binding; settled by the orchestrator, owner may veto)
 
+**Amended 19 December 2026.** [Owner decision O14](../original-feel/decisions.md)
+supersedes the guidance in D2 and the later O7 and O10 amendments where they
+conflict. Distinguish observations from assumptions, attribute published
+guidance and recommend qualified confirmation for health and medication
+decisions. Preserve the limitations attached to each result.
+
 - **D1. Text only.** No logic, parameter or schema change in this stream. Anything the
   text cannot honestly describe becomes a named follow-up, not a quiet edit.
 - **D2. The limits are stated once, in `INSTRUCTIONS`, in plain sentences**, and the

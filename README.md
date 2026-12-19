@@ -68,6 +68,10 @@ env -i PATH="$PATH" PYTHONPATH="$PWD/tests/isolated:$PWD" GENOSCOPE_USAGE_LOG=of
   alleles before interpreting it. Associations and evidence grades describe
   the available evidence. Scores depend on variant coverage and reference
   population, and stale reference distributions withhold percentiles.
+  Genoscope asks clients to answer directly, distinguish observations
+  from assumptions and inferences, and cite the evidence. A quoted
+  guideline describes published guidance. It does not tell you to start,
+  stop or change medication. Clients can ignore these instructions.
   Use these results for exploration and confirm health or medication
   decisions with a qualified clinician and appropriate testing.
   [Interpretation and troubleshooting](docs/architecture.md#troubleshooting)

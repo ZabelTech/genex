@@ -669,10 +669,7 @@ class InterpretationTests(unittest.TestCase):
 
 
 # ─── D25: fixed texts, copied from spec.md as literals ───────────────────────
-# original-feel O10 (owner, 2026-12-14) removed every disclaimer and hedge from them:
-# "research-grade", "confirm in a clinical laboratory", "not a diagnosis", "discuss
-# with a genetic professional" and the counselling offer. What is left describes the
-# data. `NoDisclaimerTests` below fails if one comes back.
+# O14 keeps the fixed result text and puts confirmation in the host guidance.
 _LIT_STATEMENT = (
     "ClinVar release {date}. Whole-genome sequencing calls matched by position and "
     "alleles to ClinVar's pathogenic and likely pathogenic variants.")
@@ -788,10 +785,6 @@ _LIT_SENSITIVE_GENE_QUERY_NOTE = (
     "Findings in this gene are shown only with include_sensitive=True.")
 _LIT_DOCSTRING = ("A missing finding was not detected by this method: `cannot_see` "
                   "lists what it misses.")
-# The phrases O10 removed. Matched case-insensitively against every fixed text.
-_DISCLAIMERS = ("research-grade", "clinical laborator", "not a diagnosis", "diagnos",
-                "medical decision", "genetic professional", "counsel", "clean bill",
-                "want to know", "confirm it", "reassur")
 
 
 class FixedTextLiteralTests(unittest.TestCase):
@@ -829,31 +822,17 @@ class FixedTextLiteralTests(unittest.TestCase):
                       " ".join(tools["clinical_variants"].description.split()))
 
 
-class NoDisclaimerTests(unittest.TestCase):
-    """original-feel O10: the owner asked for every disclaimer and hedge to go, from the
-    tool's output as well as its description, keeping only descriptions of the data. A
-    later edit that puts one back would silently restore the cautious tone."""
-
-    def _texts(self):
+class ClinicalGuidanceTests(unittest.TestCase):
+    def test_description_explains_the_evidence_and_recommends_confirmation(self):
         tools = {t.name: t for t in run(mcp.list_tools())}
-        yield "docstring", tools["clinical_variants"].description
-        yield "STATEMENT", clinical.STATEMENT
-        for i, t in enumerate(CANNOT_SEE):
-            yield f"CANNOT_SEE[{i}]", t
-        for k, t in {**INTERPRETATION_TEXT, **CAVEAT_TEXT, **RULE_NOTES}.items():
-            yield k, t or ""
-        for name in ("SENSITIVE_NOTE", "SENSITIVE_GENE_QUERY_NOTE", "FILTERED_SENSITIVE_NOTE",
-                     "NO_CONSEQUENCE_NOTE", "RECESSIVE_CONDITION_NOTE"):
-            yield name, getattr(clinical, name)
-
-    def test_no_fixed_text_carries_a_disclaimer(self):
-        for where, text in self._texts():
-            for phrase in _DISCLAIMERS:
-                self.assertNotIn(phrase, text.lower(), f"{where} says {phrase!r}")
+        description = " ".join(tools["clinical_variants"].description.split())
+        self.assertIn("Distinguish the observed call from ClinVar's classification", description)
+        self.assertIn("confirming health decisions with a qualified clinician", description)
+        self.assertIn("appropriate testing", description)
+        self.assertNotIn("no need to confirm", description.lower())
 
     def test_what_describes_the_data_is_still_said(self):
-        """Why: removing the hedges must not remove the quality descriptions the owner
-        asked to keep: what the method cannot detect, and how weak a call is."""
+        """Keep method limitations and per-call quality in the actual result."""
         self.assertEqual(len(CANNOT_SEE), 5)
         self.assertIn("low read depth", CAVEAT_TEXT["low_confidence_call"])
         self.assertIn("low penetrance", INTERPRETATION_TEXT["risk_allele_low_penetrance"])
