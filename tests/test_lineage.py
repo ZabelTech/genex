@@ -19,6 +19,7 @@ import os
 import re
 import shutil
 import sqlite3
+import tarfile
 import tempfile
 import unittest
 import zipfile
@@ -605,6 +606,43 @@ class BuildYTests(unittest.TestCase):
         a, _ = B.build_y(*_tiny_y_inputs(), limits=_TINY_LIMITS)
         b, _ = B.build_y(*_tiny_y_inputs(), limits=_TINY_LIMITS)
         self.assertEqual(B.dumps(a), B.dumps(b))
+
+    def test_yfull_reader_rejects_bad_shapes_but_keeps_empty_defaults(self):
+        """Why: a bad source must use the build failure path before emitting a partial tree."""
+        for data, reason in [
+            (None, "node 0 is not an object"),
+            ({"id": 2}, "node 0 has invalid id or snps"),
+            ({"snps": ["a"]}, "node 0 has invalid id or snps"),
+            ({"children": "abc"}, "node 0 has invalid children"),
+            ({"children": [{}, None]}, "node 2 is not an object"),
+        ]:
+            with self.subTest(data=data), self.assertRaisesRegex(B.BuildError, reason):
+                B.read_yfull_tree(data)
+        for root in ({}, {"id": None, "snps": None, "children": None}):
+            self.assertEqual(B.read_yfull_tree(root), _ytree([("Y-Adam", -1, [])]))
+
+    def test_poznik_expected_members_must_be_files(self):
+        """Why: a matching directory name cannot supply a branch or ancestral allele."""
+        branch = "snps.unpolarized.a.txt"
+        ancestral = "snps.global.ancestral.alleles.txt"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "input.tar.gz")
+            for directory in (None, branch, ancestral):
+                with tarfile.open(path, "w:gz") as archive:
+                    for name, body in [(branch, b"3 100 C T ."), (ancestral, b"100 C")]:
+                        member = tarfile.TarInfo(name)
+                        if name == directory:
+                            member.type = tarfile.DIRTYPE
+                            archive.addfile(member)
+                        else:
+                            member.size = len(body)
+                            archive.addfile(member, io.BytesIO(body))
+                if directory is None:
+                    self.assertEqual(B.read_poznik_tar(path), (["3 100 C T ."], "100 C"))
+                else:
+                    with self.subTest(name=directory), self.assertRaisesRegex(
+                            B.BuildError, re.escape(directory) + " is not a readable file"):
+                        B.read_poznik_tar(path)
 
     def test_yfull_version_is_measured(self):
         """Why: the YFull tree updates monthly; the recorded version must be the file's."""

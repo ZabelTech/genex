@@ -758,22 +758,30 @@ _YBrowse = dict[str, list[tuple[int, int, str, str]]]
 _Branches = dict[int, set[tuple[str, str]]]
 
 
-def read_yfull_tree(obj):
+def read_yfull_tree(obj: object) -> list[_YFullNode]:
     """YFull JSON -> preorder [{"name", "parent", "snps": [[alias, ...], ...]}]. The root
     (empty id) is named Y-Adam. Each comma-separated entry is one SNP with `/` aliases."""
-    out = []
+    out: list[_YFullNode] = []
     stack = [(obj, -1)]
     while stack:
         node, parent = stack.pop()
         idx = len(out)
-        name = (node.get("id") or "").strip() or Y_ROOT_NAME
+        if not isinstance(node, dict):
+            raise BuildError(f"YFull tree node {idx} is not an object")
+        label, entries = node.get("id") or "", node.get("snps") or ""
+        if not isinstance(label, str) or not isinstance(entries, str):
+            raise BuildError(f"YFull tree node {idx} has invalid id or snps")
+        name = label.strip() or Y_ROOT_NAME
         snps = []
-        for entry in (node.get("snps") or "").split(","):
+        for entry in entries.split(","):
             aliases = [a.strip() for a in entry.split("/") if a.strip()]
             if aliases:
                 snps.append(aliases)
         out.append({"name": name, "parent": parent, "snps": snps})
-        for child in reversed(node.get("children") or []):
+        children = node.get("children") or []
+        if not isinstance(children, list):
+            raise BuildError(f"YFull tree node {idx} has invalid children")
+        for child in reversed(children):
             stack.append((child, idx))
     return out
 
@@ -844,7 +852,15 @@ def read_poznik_ancestral(text: str) -> dict[int, str]:
     return out
 
 
-def read_poznik_tar(path):
+def _read_member(tf: tarfile.TarFile, member: tarfile.TarInfo) -> str:
+    stream = tf.extractfile(member)
+    if stream is None:
+        raise BuildError(f"{member.name} is not a readable file")
+    with stream:
+        return stream.read().decode("ascii")
+
+
+def read_poznik_tar(path: str) -> tuple[list[str], str]:
     branch_texts, anc_text = [], None
     with tarfile.open(path, "r:gz") as tf:
         for m in tf.getmembers():
@@ -852,9 +868,9 @@ def read_poznik_tar(path):
             if "/subset.with.5x+.coverage/" in m.name or base.startswith("._"):
                 continue
             if re.fullmatch(r"snps\.unpolarized\.[a-z0-9]+\.txt", base):
-                branch_texts.append(tf.extractfile(m).read().decode("ascii"))
+                branch_texts.append(_read_member(tf, m))
             elif base == "snps.global.ancestral.alleles.txt":
-                anc_text = tf.extractfile(m).read().decode("ascii")
+                anc_text = _read_member(tf, m)
     if not branch_texts or anc_text is None:
         raise BuildError(f"{path}: snps.unpolarized.*.txt or snps.global.ancestral.alleles.txt "
                          "not found")
