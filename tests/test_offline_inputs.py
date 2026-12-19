@@ -14,6 +14,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 import build_litvar
+import build_mesh
 import ncbi_eutils
 import pmc_fulltext
 
@@ -62,6 +63,30 @@ class OfflineLiteratureInputsTests(unittest.TestCase):
         with closing(sqlite3.connect(db)) as conn:
             self.assertEqual(conn.execute("SELECT * FROM rsid2pmid ORDER BY rsid").fetchall(), [])
             self.assertEqual(dict(conn.execute("SELECT key, value FROM meta"))["pairs_raw"], "0")
+
+    def test_mesh_backfill_preserves_prior_rows_only_for_failed_parses(self):
+        db = self.root / "pubmed.db"
+        valid_xml = ("<PubmedArticle><MeshHeadingList><MeshHeading>"
+                     '<DescriptorName UI="D00" MajorTopicYN="Y">Updated</DescriptorName>'
+                     "</MeshHeading></MeshHeadingList></PubmedArticle>")
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute("CREATE TABLE articles (pmid TEXT PRIMARY KEY, raw_xml TEXT)")
+            conn.execute("CREATE TABLE mesh (pmid TEXT, descriptor TEXT, major INTEGER, ui TEXT)")
+            conn.executemany("INSERT INTO articles VALUES (?,?)", [
+                ("11", "<malformed"), ("12", valid_xml), ("13", "<PubmedArticle/>"),
+            ])
+            conn.executemany("INSERT INTO mesh VALUES (?,?,?,?)", [
+                ("11", "Retained", 1, "D11"), ("12", "Replaced", 0, "D12"),
+                ("13", "Removed", 0, "D13"),
+            ])
+            conn.commit()
+        for attempt in range(2):
+            with self.subTest(attempt=attempt):
+                self.assertEqual(build_mesh.backfill(str(db)), (2, 1))
+                with closing(sqlite3.connect(db)) as conn:
+                    self.assertEqual(conn.execute(
+                        "SELECT pmid, descriptor, major, ui FROM mesh ORDER BY pmid"
+                    ).fetchall(), [("11", "Retained", 1, "D11"), ("12", "Updated", 1, "D00")])
 
     def test_ncbi_http_retries_transient_status_then_returns_body(self):
         url = "https://offline.example/test"

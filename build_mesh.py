@@ -50,16 +50,17 @@ def backfill(path: str) -> tuple[int, int]:
                 f"SELECT pmid, raw_xml FROM articles WHERE pmid IN ({ph})",
                 chunk).fetchall()
             ins: list[tuple[str, str, int, str | None]] = []
+            parsed: set[str] = set()
             for pmid, raw in rows:
                 try:
                     art = ET.fromstring(raw)
                 except ET.ParseError:
                     continue  # keep this pmid's existing rows untouched
                 n_art += 1
+                parsed.add(pmid)
                 ins.extend((pmid, m["descriptor"], m["major"], m.get("ui"))
                            for m in _mesh(art))
             # Rewrite only the pmids we successfully re-parsed (idempotent).
-            parsed = {r[0] for r in rows}
             if parsed:
                 pp = ",".join("?" * len(parsed))
                 conn.execute(f"DELETE FROM mesh WHERE pmid IN ({pp})", list(parsed))
