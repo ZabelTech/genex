@@ -135,3 +135,44 @@ class VariantIdentityTests(unittest.TestCase):
             self.assertIsNone(variant_identity.catalog_bundle(db))
             self.assertEqual(db.execute("SELECT rsid,submitted_id,rsid_status FROM variants "
                                         "WHERE chrom='chr3'").fetchone(), (None, "rs1801133", "unverified"))
+
+    def test_trusted_parser_rejects_missing_invalid_or_duplicate_bundle_versions(self):
+        import webapp
+        from tests.test_e2e_ingest import INPUT_VCF
+
+        vcf = self.root / "annotated.vcf"
+        previous = self.path.read_bytes()
+        for versions in ([], ["unknown"], [BUNDLE, "b" * 64]):
+            with self.subTest(versions=versions):
+                header = "".join(f"##GenoscopeDbSnpBundle={v}\n" for v in versions)
+                vcf.write_text(INPUT_VCF.replace("#CHROM", header + "#CHROM"))
+                with self.assertRaisesRegex(ValueError, "annotation bundle version"):
+                    webapp.parse_to_sqlite(vcf, self.path, {}, annotated=True)
+                self.assertEqual(self.path.read_bytes(), previous)
+
+    def test_missing_metadata_table_disables_catalog_ids_for_offline_enrichment(self):
+        from rsid_to_pmid import read_rsids_sqlite
+
+        self.db.executescript(CATALOG_SCHEMA + "INSERT INTO variant_aliases VALUES ('rs42',1);")
+        self.assertEqual(set(read_rsids_sqlite(str(self.path))), {"rs1801133", "rs42"})
+        self.db.execute("DROP TABLE meta")
+        self.assertEqual(read_rsids_sqlite(str(self.path)), [])
+
+    def test_parser_keeps_aliases_on_their_own_rows_across_batch_flushes(self):
+        import webapp
+        from tests.test_e2e_ingest import INPUT_VCF
+
+        vcf = self.root / "annotated.vcf"
+        text = INPUT_VCF.replace("#CHROM", f"##GenoscopeDbSnpBundle={BUNDLE}\n#CHROM")
+        text = text.replace("chr3\t5\t.", "chr3\t5\trs10;rs11")
+        vcf.write_text(text.replace("chr1\t10\t.", "chr1\t10\trs20;rs21"))
+        path = self.root / "batched.sqlite"
+        progress = []
+        with patch.object(webapp, "INSERT_BATCH", 1):
+            counts = webapp.parse_to_sqlite(vcf, path, {}, progress.append, annotated=True)
+        self.assertEqual(counts, (2, 2))
+        self.assertEqual((progress[0], progress[-1]), (1, 2))
+        with closing(sqlite3.connect(path)) as db:
+            pairs = db.execute("SELECT v.rsid, a.rsid FROM variants v "
+                               "JOIN variant_aliases a ON a.variant_id=v.id ORDER BY v.id")
+            self.assertEqual(pairs.fetchall(), [("rs10", "rs11"), ("rs20", "rs21")])
