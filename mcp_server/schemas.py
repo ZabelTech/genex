@@ -9,7 +9,7 @@ from typing import ClassVar, Literal
 
 from pydantic import BaseModel, Field, PrivateAttr
 
-from .scoring import RankBlock
+from .scoring import MIN_SUPPORTED_PERCENT, RankBlock
 
 
 class ErrorOut(BaseModel):
@@ -356,9 +356,9 @@ RankWithheldReason = RankBlock | Literal["no_reference_distribution", "reference
 
 
 class RiskFactor(BaseModel):
-    """One published score. The raw sum includes assumed and imputed terms.
+    __doc__ = f"""One published score. The raw sum includes assumed and imputed terms.
     Coverage divides observed plus supplied-reference sites by the published
-    count, before rounding. A percentile needs 90% support and a current panel.
+    count, before rounding. A percentile needs {MIN_SUPPORTED_PERCENT}% support and a current panel.
     A withheld rank is explained even when a caller requests all raw scores.
     """
     score_id: str

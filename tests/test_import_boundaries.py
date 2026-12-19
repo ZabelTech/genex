@@ -165,8 +165,25 @@ def deferred():
             self.assertIsInstance(node, ast.AsyncFunctionDef)
             adapters.append(node.name)
             with self.subTest(tool=node.name):
-                self.assertEqual([ast.unparse(d) for d in node.decorator_list],
-                                 ["mcp.tool()", "tool_guard"])
+                registration, guard = node.decorator_list
+                self.assertEqual(ast.unparse(guard), "tool_guard")
+                self.assertIsInstance(registration, ast.Call)
+                self.assertEqual(ast.unparse(registration.func), "mcp.tool")
+                self.assertEqual(registration.args, [])
+                if node.name == "polygenic_scores":
+                    # Permit one support threshold in the text, never logic or calls.
+                    description, = registration.keywords
+                    self.assertEqual(description.arg, "description")
+                    self.assertIsInstance(description.value, ast.JoinedStr)
+                    before, threshold, after = description.value.values
+                    self.assertIsInstance(before, ast.Constant)
+                    self.assertIsInstance(after, ast.Constant)
+                    self.assertIsInstance(threshold, ast.FormattedValue)
+                    self.assertEqual(ast.unparse(threshold.value), "MIN_SUPPORTED_PERCENT")
+                    self.assertEqual(threshold.conversion, -1)
+                    self.assertIsNone(threshold.format_spec)
+                else:
+                    self.assertEqual(registration.keywords, [])
                 self.assertIsNotNone(ast.get_docstring(node))
                 self.assertEqual(len(node.body), 2)
                 result = node.body[1]

@@ -8,6 +8,7 @@ from . import polygenic_scores as prs_feature
 from .app import mcp
 from .schemas import (AncestryOut, DiscoverOut, ErrorOut, FindingsOut, GenomeSummaryOut,
                       LiteratureOut, PrsOut, VariantsOut)
+from .scoring import MIN_SUPPORTED_PERCENT
 from .tool_guard import tool_guard
 
 
@@ -141,22 +142,14 @@ async def search_literature(query: list[str] | str | None = None,
         query, max_results, include_abstract, pmid, offset, include_retracted, order_by)
 
 
-@mcp.tool()
-@tool_guard
-async def polygenic_scores(topics: list[str] | str | None = None,
-                           score_id: str | None = None, trait: str | None = None,
-                           min_coverage: float = 0.0, population: str | None = None,
-                           order_by: str = "percentile_then_coverage",
-                           limit: int = 25, offset: int = 0,
-                           best_per_trait: bool = False, *,
-                           continuation: str | None = None) -> PrsOut | ErrorOut:
-    """Use when the person asks about the polygenic score for a specific trait or
+@mcp.tool(
+    description=f"""Use when the person asks about the polygenic score for a specific trait or
     condition, or a topic's scores. For "where do I stand out" across all traits use
     `discover(lens='polygenic_extremes')` (tails and `base_rate`). Under a second.
     Returns one `RiskFactor` per PGS Catalog score: `raw_score` (weight x effect-allele
     count, OR/HR in log space), `evidence` counts and supported `coverage`.
     A `percentile` in a 1000 Genomes `reference_population` needs a current panel
-    and at least 90% of published variants observed or supported by supplied
+    and at least {MIN_SUPPORTED_PERCENT}% of published variants observed or supported by supplied
     callable intervals. Estimated depth, assumptions and imputation cannot add
     support. Lowering `min_coverage` lets you inspect raw sums and
     `rank_withheld_reason` without enabling a rank. Also returns `topics`, `caveats`
@@ -176,7 +169,16 @@ async def polygenic_scores(topics: list[str] | str | None = None,
     Failures: an unknown topic -> rejected with the valid list; an invalid `order_by`
     -> error with the choices; a `population` no stored panel has is not rejected:
     the most populated panel is used and `ancestry_flag` marks it. A percentile is a
-    rank in the panel, counting half of equally scoring samples as below."""
+    rank in the panel, counting half of equally scoring samples as below.""")
+@tool_guard
+async def polygenic_scores(topics: list[str] | str | None = None,
+                           score_id: str | None = None, trait: str | None = None,
+                           min_coverage: float = 0.0, population: str | None = None,
+                           order_by: str = "percentile_then_coverage",
+                           limit: int = 25, offset: int = 0,
+                           best_per_trait: bool = False, *,
+                           continuation: str | None = None) -> PrsOut | ErrorOut:
+    """Return polygenic scores for the requested topics, score or trait."""
     return await prs_feature.polygenic_scores(
         topics, score_id, trait, min_coverage, population, order_by, limit, offset, best_per_trait)
 
