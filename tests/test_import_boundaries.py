@@ -14,32 +14,56 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 BLOCKED = ("mcp", "fastapi", "mcp_server.app", "mcp_server.server", "mcp_server.tools", "webapp")
-OFFLINE = ("build_callable_regions", "build_prs_models", "build_prs_performance", "estimate_callable_regions", "prs_catalog_build",
-           "build_pgx_data", "mcp_server.pgx_bundle",
-           "build_finer_ancestry", "finer_ancestry_study",
-           "build_lineage_data", "mcp_server.lineage_placement",
-           "pmid_metadata", "prepare_catalogs", "rsid_to_pmid",
-           "build_snpedia_db", "ncbi_eutils", "pmc_fulltext",
-           "build_pubtypes", "build_search_index", "build_snpedia",
-           "build_ld_blocks", "build_litvar", "build_mesh", "build_pop_freq",
-           "build_allele_freq", "build_gene_lookup", "build_gwas",
-           "build_clinvar",
-           "build_prs_distributions", "build_prs_precomputed", "mcp_server.prs_refresh",
-           "build_genome_summary", "mcp_server.config", "mcp_server.coverage",
-           "mcp_server.call_quality", "mcp_server.loci", "mcp_server.errors",
-           "mcp_server.prs_lock", "mcp_server.sqlite_checks",
-           "mcp_server.genotypes", "mcp_server.scoring", "mcp_server.prs_store",
-           "mcp_server.finer_ancestry", "mcp_server.frequencies", "mcp_server.schemas",
-           "mcp_server.variant_identity", "mcp_server.variant_stats",
-           "mcp_server.page_sources", "mcp_server.pagination",
-           "mcp_server.tool_guard", "mcp_server.usage",
-           "mcp_server.coordinates", "mcp_server.genotype_calls", "mcp_server.retrieval",
-           "mcp_server.ancestry_inference", "mcp_server.availability", "mcp_server.genome_context",
-           "mcp_server.summary_checks", "mcp_server.trait_panel", "mcp_server.trait_rules",
-           "mcp_server.rarity", "mcp_server.variant_lookup", "mcp_server.findings",
-           "mcp_server.finding_evidence", "mcp_server.discovery_ranking",
-           "mcp_server.literature", "mcp_server.ancestry", "mcp_server.polygenic_scores",
-           "mcp_server.genome_summary", "mcp_server.discovery")
+# These root modules serve, orchestrate or export web uploads.
+SERVICE_ENTRY_POINTS = {"sqlite_export", "upload_jobs", "webapp"}
+OFFLINE_BUILDERS = tuple(sorted(
+    path.stem for path in ROOT.glob("*.py")
+    if path.is_file() and path.stem not in SERVICE_ENTRY_POINTS
+))
+OFFLINE_SERVER_MODULES = (
+    "mcp_server.ancestry",
+    "mcp_server.ancestry_inference",
+    "mcp_server.availability",
+    "mcp_server.call_quality",
+    "mcp_server.config",
+    "mcp_server.coordinates",
+    "mcp_server.coverage",
+    "mcp_server.discovery",
+    "mcp_server.discovery_ranking",
+    "mcp_server.errors",
+    "mcp_server.finding_evidence",
+    "mcp_server.findings",
+    "mcp_server.finer_ancestry",
+    "mcp_server.frequencies",
+    "mcp_server.genome_context",
+    "mcp_server.genome_summary",
+    "mcp_server.genotype_calls",
+    "mcp_server.genotypes",
+    "mcp_server.lineage_placement",
+    "mcp_server.literature",
+    "mcp_server.loci",
+    "mcp_server.page_sources",
+    "mcp_server.pagination",
+    "mcp_server.pgx_bundle",
+    "mcp_server.polygenic_scores",
+    "mcp_server.prs_lock",
+    "mcp_server.prs_refresh",
+    "mcp_server.prs_store",
+    "mcp_server.rarity",
+    "mcp_server.retrieval",
+    "mcp_server.schemas",
+    "mcp_server.scoring",
+    "mcp_server.sqlite_checks",
+    "mcp_server.summary_checks",
+    "mcp_server.tool_guard",
+    "mcp_server.trait_panel",
+    "mcp_server.trait_rules",
+    "mcp_server.usage",
+    "mcp_server.variant_identity",
+    "mcp_server.variant_lookup",
+    "mcp_server.variant_stats",
+)
+OFFLINE = OFFLINE_BUILDERS + OFFLINE_SERVER_MODULES
 
 
 def blocked(name):
