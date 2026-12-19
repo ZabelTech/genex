@@ -382,9 +382,9 @@ def _read_acmg(path: str) -> tuple[Acmg | None, str | None]:
         if not isinstance(phenotype, str) or not isinstance(added, str):
             return None, f"{sym}: phenotype/added missing"
         inheritance, rule = g.get("inheritance"), g.get("rule")
-        if inheritance not in ACMG_INHERITANCE:
+        if not isinstance(inheritance, str) or inheritance not in ACMG_INHERITANCE:
             return None, f"{sym}: inheritance {inheritance!r} not in closed set"
-        if rule not in ACMG_RULES:
+        if not isinstance(rule, str) or rule not in ACMG_RULES:
             return None, f"{sym}: rule {rule!r} not in closed set"
         entry = _AcmgGene(gene=sym, phenotype=phenotype, added=added,
                           inheritance=inheritance, rule=rule)

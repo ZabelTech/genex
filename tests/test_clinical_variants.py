@@ -1580,6 +1580,29 @@ class CatalogErrorTests(_World):
 
 
 class AcmgDegradedTests(_World):
+    def test_non_string_closed_set_entries_degrade_without_hiding_findings(self):
+        """Arrays and objects are valid JSON but cannot be inheritance or rule tokens."""
+        bad = os.path.join(self.tmp, "invalid_rule.json")
+        for field in ("inheritance", "rule"):
+            for value in ([], {}):
+                with self.subTest(field=field, value=value):
+                    gene = dict(gene="APC", phenotype="p", added="1.0",
+                                inheritance="AD", rule="any_plp")
+                    gene[field] = value
+                    with open(bad, "w") as fh:
+                        json.dump(dict(version="3.3", citation={"text": "x"}, genes=[gene]), fh)
+                    with mock.patch.object(clinical, "_ACMG_CACHE", None), \
+                            mock.patch.object(clinical, "ACMG_PATH", bad), \
+                            self.assertLogs("genoscope.acmg", "ERROR") as logged:
+                        out = call(self.W, gene="APC")
+                        error = call(self.W, acmg_only=True)
+                    self.assertIn(f"APC: {field}", logged.output[0])
+                    self.assertIsNone(out.acmg)
+                    self.assertIsNone(one(out, "APC").genes[0].on_acmg_list)
+                    self.assertIn(clinical.ACMG_DEGRADED_NOTE, out.notes)
+                    self.assertIsInstance(error, ErrorOut)
+                    self.assertEqual(error.entity, "acmg")
+
     def test_tool_degrades_when_the_acmg_list_cannot_load(self):
         """Why: a broken bundled file must not hide findings; ACMG fields go null, a note
         says why, and acmg_only (which needs the list) is refused."""
