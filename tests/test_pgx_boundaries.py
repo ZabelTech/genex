@@ -158,3 +158,31 @@ class BuilderTests(unittest.TestCase):
             self.assertEqual(builder.lift_record(convert, "chr1", 101, 5), ("2", 201))
             with self.assertRaisesRegex(builder.BuildError, "contiguously"):
                 builder.lift_record(convert, "chr1", 101, 6)
+
+    def test_unrelated_or_unused_source_fields_do_not_block_a_supported_gene(self):
+        # The recommendation feed spans other drugs and genes. Its unused
+        # fields, and a skipped allele's metadata, are outside this build.
+        cpic, rows = fixtures.BuildScriptTests()._mini_cpic()
+        cpic["release"] = {"tag_name": "v1"}
+        cpic["gene"].append({"symbol": "unknown", "notesondiplotype": 1})
+        cpic["definitions"].append({"genesymbol": "unknown", "allele_location_value": 1})
+        cpic["alleles"].append({"genesymbol": "CYP3A5", "name": "*4",
+                                "frequency": "unused", "clinicalfunctionalstatus": 3})
+        cpic["gene_results"].append({"genesymbol": "unknown", "gene_result_lookup": 2})
+        cpic["pairs"] = [{"genesymbol": "CYP3A5", "cpiclevel": "C"},
+                         {"genesymbol": "CYP3A5", "drugname": "x", "cpiclevel": "A"}]
+        cpic["recommendations"] = [{"drugname": "unused", "lookupkey": 1},
+                                   {"drugname": "x", "lookupkey": {"other": 1},
+                                    "classification": []},
+                                   {"drugname": "x", "lookupkey": {"CYP3A5": "Normal"},
+                                    "classification": "Strong"}]
+        fetch = Mock()
+        fetch.json.side_effect = [cpic[k] for k in ("gene", "definitions", "alleles",
+                                                     "gene_results", "pairs", "recommendations",
+                                                     "release")]
+        loaded = builder.fetch_cpic(fetch)
+        entry, _ = builder.assemble_gene("CYP3A5", loaded, rows, lambda c, p, n: ("7", p),
+                                         lambda c, p, n: "C", "3.4.0", lambda s: None)
+        self.assertEqual(list(entry["alleles"]), ["*1", "*3"])
+        drug, = entry["drugs"]
+        self.assertEqual(drug["classification"], {"Normal": {"general": "Strong"}})
