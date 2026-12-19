@@ -23,6 +23,8 @@ from .publication import upload_publication as upload_publication
 from .errors import GenoscopeError, NotFound, ReconnectRequired
 
 SCRIPT_DIR = Path(__file__).resolve().parent.parent  # repo root (mcp_server/ lives under it)
+ACMG_PATH = os.path.join(os.path.dirname(__file__), "acmg_sf.json")
+PGX_PANEL_PATH = os.path.join(os.path.dirname(__file__), "pgx_panel.json")
 
 
 def upload_published_ns(path: Path) -> int | None:

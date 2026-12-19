@@ -14,6 +14,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 from mcp_server import artifacts, config, publication
@@ -76,20 +77,38 @@ def configure(root):
         config.max_response_chars = lambda: int((root / "page-budget").read_text())
     metadata = genome_summary.meta_values
 
-    def pause(gn):
-        result = metadata(gn)
+    def barrier(label: str) -> None:
         if (root / "pause").exists():
             ready = root / "ready.tmp"
-            ready.write_text(result["subject_name"])
+            ready.write_text(label)
             ready.replace(root / "ready")
             deadline = time.monotonic() + 30
             while (root / "pause").exists():
                 if time.monotonic() >= deadline:
-                    raise TimeoutError("summary barrier")
+                    raise TimeoutError(f"{label} barrier")
                 time.sleep(0.01)
+
+    def pause(conn: sqlite3.Connection) -> dict[str, str | None]:
+        result = metadata(conn)
+        barrier(str(result.get("subject_name")))
         return result
 
     genome_summary.meta_values = pause
+
+    if (root / "score-pages").exists():
+        from mcp_server import polygenic_scores
+        from mcp_server.schemas import PrsOut
+
+        read = polygenic_scores.read_scores
+
+        def pause_scores(*args: Any, **kwargs: Any) -> PrsOut:
+            # Release all SQLite read transactions before the test runs the writer.
+            try:
+                return read(*args, **kwargs)
+            finally:
+                barrier("scores")
+
+        polygenic_scores.read_scores = pause_scores
 
 
 class Connection:
@@ -290,7 +309,7 @@ class SessionTransportTests(unittest.TestCase):
                        PYTHONPATH=os.pathsep.join([str(root / "tests/isolated"), str(root)]))
             if "COVERAGE_PROCESS_START" in os.environ:
                 env["COVERAGE_PROCESS_START"] = os.environ["COVERAGE_PROCESS_START"]
-            for step in ("start", "restart", "pages", "direct"):
+            for step in ("start", "restart", "pages", "direct", "refresh"):
                 result = subprocess.run(
                     [sys.executable, "-m", "tests.test_publication_sessions", mode, step],
                     env=env, cwd=root, text=True, capture_output=True, timeout=180)
@@ -528,6 +547,10 @@ if __name__ == "__main__":
         from tests.test_pagination import exercise_pages
 
         exercise_pages(sys.argv[1], Path(os.environ["TMPDIR"]) / "pages")
+    elif sys.argv[2] == "refresh":
+        from tests.test_pagination import exercise_refresh
+
+        exercise_refresh(sys.argv[1], Path(os.environ["TMPDIR"]) / "refresh")
     elif sys.argv[2] == "direct":
         exercise_direct_build(sys.argv[1], Path(os.environ["TMPDIR"]))
     else:

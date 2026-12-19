@@ -70,6 +70,7 @@ files = [
     "mcp_server/genotypes.py",
     "mcp_server/literature.py",
     "mcp_server/loci.py",
+    "mcp_server/page_sources.py",
     "mcp_server/pagination.py",
     "mcp_server/polygenic_scores.py",
     "mcp_server/prompts.py",

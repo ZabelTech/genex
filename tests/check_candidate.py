@@ -87,6 +87,10 @@ FAULTS = [
      '',
      'tests.test_prs_store.PrsPrecomputeFreshnessTests.test_completion_and_every_row_are_validated_even_for_a_single_score_query',
      'self.assertFalse(prs_store.precompute_fresh(self.genome, self.catalog))'),
+    ('mcp_server/pagination.py', 'sources.catalogs, sources.revision,',
+     'sources.catalogs, None,',
+     'tests.test_pagination.PageRefreshTests.test_new_revision_invalidates_identical_scores',
+     'self.assertEqual(getattr(replay, "error_type", None), "invalid_continuation")'),
 ]
 
 PUBLICATION = [

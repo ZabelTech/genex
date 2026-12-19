@@ -19,6 +19,7 @@ from . import discovery_ranking, finding_evidence, findings
 from . import polygenic_scores as prs_feature
 from . import rarity as rarity_text
 from .errors import GenoscopeError, NotFound
+from .page_sources import ordered_digest
 from .schemas import (AncestryOut, BaseRate, CallQuality, DiscoverOut, Evidence,
                       Finding, GwasStatement, Insight, PrsEvidence, PrsValidation, Rarity)
 from .sqlite_checks import has_table
@@ -550,6 +551,8 @@ class _LensResult:
     withheld_ids: list[str] | None = None
     # The PRS lens also supplies the comparison against the expected tail count.
     base_rate: BaseRate | None = None
+    page_order: bytes = b""
+    revision: str | None = None
 
 
 def _drill_next(
@@ -673,7 +676,8 @@ def _discover_genotype_lenses(
             }[lens]
             _shortfall(notes, shortfall, f"no candidates for lens '{lens}': {reason}")
     return _LensResult(insights, total, withheld, notes, withheld_ids=withheld_ids,
-                       shortfall_notes=shortfall, gwas_note=gwas_note)
+                       shortfall_notes=shortfall, gwas_note=gwas_note,
+                       page_order=ordered_digest((c.kind, c.id) for c in ordered))
 
 
 def _discover_prs(
@@ -805,7 +809,8 @@ def _discover_prs(
             notes.append(note)
     return _LensResult(insights, total, len(withheld), notes,
                       withheld_ids=[f.score_id for f, _ in withheld],
-                      shortfall_notes=shortfall, base_rate=base)
+                      shortfall_notes=shortfall, base_rate=base, revision=out._revision,
+                      page_order=ordered_digest(f.score_id for f, _ in eligible))
 
 
 # ─── pharmacogenomics as a discover source (claim-evidence spec §5; D14, D17) ─
@@ -1529,7 +1534,8 @@ def _discover_fun(
         _shortfall(notes, shortfall,
                    "no candidates for lens 'fun': the panel has no valid entries")
     return _LensResult(insights, total, withheld, notes, shortfall_notes=shortfall,
-                       withheld_ids=withheld_ids)
+                       withheld_ids=withheld_ids,
+                       page_order=ordered_digest((i.kind, i.id) for _, i, _ in ranked))
 
 
 # ─── lens 'highlights' (the default) and lens 'actionable' (spec §6, §7) ─────
@@ -1555,6 +1561,8 @@ class _DeckResult:
     population: str | None
     population_source: str | None
     base_rate: BaseRate | None = None
+    page_order: bytes = b""
+    revision: str | None = None
 
 
 def _deck_withheld(results: Mapping[str, _LensResult]) -> int:
@@ -1706,7 +1714,9 @@ def _discover_highlights(
     prs = results.get("polygenic_extremes")
     base = (prs.base_rate if prs is not None
             and any(i.kind == "polygenic_score" for i in page) else None)
-    return _DeckResult(page, total, w, notes, [], pop, src, base_rate=base)
+    return _DeckResult(page, total, w, notes, [], pop, src, base_rate=base,
+                       revision=prs.revision if prs else None,
+                       page_order=ordered_digest((i.kind, i.id) for i in interleaved))
 
 
 def _discover_actionable(
@@ -1735,7 +1745,8 @@ def _discover_actionable(
         notes.append("no candidates for lens 'actionable'")
     # D3: one fixed entry, unconditional. `discover` never asks clinvar.db whether that
     # tool would find anything.
-    return _DeckResult(page, total, w, notes, [_CLINICAL_NEXT], pop, src)
+    return _DeckResult(page, total, w, notes, [_CLINICAL_NEXT], pop, src,
+                       page_order=ordered_digest((i.kind, i.id) for i in insights))
 
 
 def _discover(
@@ -1761,11 +1772,14 @@ def _discover(
         notes = list(d.notes)
         insights = d.insights
         base = d.base_rate if any(i.kind == "polygenic_score" for i in insights) else None
-        return DiscoverOut(
+        out = DiscoverOut(
             total_matches=d.total_matches, lens=lens, population=d.population,
             population_source=d.population_source, min_evidence=min_evidence,
             withheld_below_evidence=d.withheld_below_evidence, insights=insights,
             base_rate=base, notes=notes, next=d.next)
+        out._page_order = d.page_order
+        out._revision = d.revision
+        return out
     pop, src, notes, has_pf, gate_pop = _discover_population(population, lens)
     base = None
     try:
@@ -1788,10 +1802,13 @@ def _discover(
     if r.gwas_note:                     # single lenses: after the lens's own notes
         lens_notes.append(r.gwas_note)
     all_notes = notes + lens_notes
-    return DiscoverOut(
+    out = DiscoverOut(
         total_matches=r.total_matches, lens=lens, population=pop, population_source=src,
         min_evidence=min_evidence, withheld_below_evidence=r.withheld_below_evidence,
         insights=r.insights, base_rate=base, notes=all_notes, next=[])
+    out._page_order = r.page_order
+    out._revision = r.revision
+    return out
 
 
 async def discover(lens: str = "highlights", min_evidence: str = "D",

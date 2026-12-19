@@ -1,5 +1,6 @@
 """Request scope, structured errors, response size, pagination and usage for MCP tools."""
 
+import asyncio
 import functools
 import inspect
 import time
@@ -9,7 +10,7 @@ from typing import ParamSpec, TypeVar, cast
 from pydantic import BaseModel
 
 from . import config, usage
-from .errors import GenoscopeError
+from .errors import GenoscopeError, ReconnectRequired
 from .pagination import Page, too_large
 from .schemas import Capped, ErrorOut
 
@@ -31,10 +32,19 @@ def tool_guard(
         try:
             arguments = sig.bind_partial(*a, **k).arguments
             async with config.request_scope(fn.__name__, arguments):
-                page = (Page.bind(fn.__name__, sig, arguments)
+                page = (await asyncio.to_thread(Page.bind, fn.__name__, sig, arguments)
                         if "continuation" in sig.parameters else None)
-                result = await fn(*a, **k)
-                final = cap_response(result, arguments, page)
+                try:
+                    result = await fn(*a, **k)
+                    final = cap_response(result, arguments, page)
+                except ReconnectRequired:
+                    raise
+                except GenoscopeError:
+                    if page and page.sources:
+                        await asyncio.to_thread(page.check_sources)
+                    raise
+                if page and page.sources:
+                    await asyncio.to_thread(page.check_sources)
         except GenoscopeError as e:
             final = ErrorOut(error_type=e.error_type, message=e.message,
                              entity=e.entity, suggestion=e.suggestion)

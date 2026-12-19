@@ -38,7 +38,7 @@ from .tool_guard import tool_guard
 
 _log = logging.getLogger("genoscope.pgx")
 
-PANEL_PATH = os.path.join(os.path.dirname(__file__), "pgx_panel.json")
+PANEL_PATH = config.PGX_PANEL_PATH
 SCHEMA_VERSION = 1
 MAX_DIPLOTYPES = 20
 MAX_DEFINES = 8

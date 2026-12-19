@@ -44,6 +44,7 @@ class Capped(BaseModel):
     LIST_FIELD: ClassVar[str | None] = None
     COUNT_FIELD: ClassVar[str | None] = None
     _cap_exempt: bool = PrivateAttr(False)
+    _page_order: bytes = PrivateAttr(default=b"")
 
     def page_hook(self, call: str) -> None:
         """Adjust tool-specific fields for a page with more results."""
@@ -636,6 +637,7 @@ class BaseRate(BaseModel):           # polygenic_extremes only
 
 
 class DiscoverOut(Capped):
+    _revision: str | None = PrivateAttr(default=None)
     LIST_FIELD: ClassVar[str | None] = "insights"
     total_matches: int               # eligible insights after clumping/collapse, before paging
     lens: str
