@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import re
 import sqlite3
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing
+from dataclasses import dataclass
 
 from . import config, coordinates, retrieval, trait_rules
 from .errors import NotFound
@@ -120,6 +121,102 @@ def _mesh_match_pmids(pm: sqlite3.Connection, keyword: Keyword) -> set[str] | No
     return None
 
 
+def _citing_rsids(rsids: Iterable[str]) -> dict[str, set[str]]:
+    """Only citations on a carried variant's SNPedia page can support a finding."""
+    titles = {f"Rs{r[2:]}": r for r in rsids}
+    cited: dict[str, set[str]] = {}  # carried rsIDs citing each PMID
+    with closing(config.connect_ro("snpedia")) as sn:
+        if not (has_table(sn, "snpedia_pages")
+                and has_table(sn, "snpedia_references")):
+            return {}
+        page_rsid: dict[int, str] = {}
+        tl = list(titles)
+        for i in range(0, len(tl), 900):
+            ch = tl[i:i + 900]
+            ph = ",".join("?" * len(ch))
+            for row in sn.execute(f"SELECT page_id,title FROM snpedia_pages "
+                                  f"WHERE title IN ({ph})", ch):
+                rr = titles.get(row["title"])
+                if rr:
+                    page_rsid[row["page_id"]] = rr
+        pids = list(page_rsid)
+        for i in range(0, len(pids), 900):
+            page_ids = pids[i:i + 900]
+            ph = ",".join("?" * len(page_ids))
+            for row in sn.execute("SELECT page_id,pmid FROM snpedia_references "
+                                  f"WHERE page_id IN ({ph}) AND pmid IS NOT NULL "
+                                  "AND pmid<>''", page_ids):
+                rr = page_rsid.get(row["page_id"])
+                if rr:
+                    cited.setdefault(str(row["pmid"]), set()).add(rr)
+    return cited
+
+
+@dataclass(frozen=True, slots=True)
+class _Article:
+    pmid: str
+    title: str | None
+    abstract: str | None
+    year: int | None
+    journal: str | None
+    tier: int | None
+    retracted: bool | None
+
+
+def _matching_articles(
+    pm: sqlite3.Connection, cited: Collection[str], keyword: Keyword, terms: Sequence[str],
+) -> Iterator[_Article]:
+    allp = sorted(cited)
+    # MeSH-tag recall: cited papers whose descriptors match the keyword, even
+    # when the title/abstract don't (mesh-enrichment spec). Scoped to the
+    # cited set so the per-batch predicate stays bounded.
+    mesh_hit = _mesh_match_pmids(pm, keyword)
+    mesh_hit = (mesh_hit & set(cited)) if mesh_hit else set()
+    like_clause, like_params = retrieval.like_or(terms, "abstract", "title")
+    for i in range(0, len(allp), 900):
+        ch = allp[i:i + 900]
+        ph = ",".join("?" * len(ch))
+        mh = [p for p in ch if p in mesh_hit]
+        cond = like_clause
+        params = [*ch, *like_params]
+        if mh:
+            cond += f" OR pmid IN ({','.join('?' * len(mh))})"
+            params += mh
+        for r in pm.execute(
+                "SELECT pmid,title,abstract,year,journal,evidence_tier,retracted FROM articles "
+                f"WHERE pmid IN ({ph}) AND ({cond})", params):
+            yield _Article(str(r["pmid"]), r["title"], r["abstract"], r["year"],
+                           r["journal"], r["evidence_tier"], retrieval.row_retracted(r))
+
+
+def _filter_articles(
+    articles: Iterable[_Article], include_retracted: bool,
+) -> tuple[dict[str, _Article], int]:
+    """A missing tier has no bearing on the retraction flag."""
+    kept = {}
+    excluded = 0
+    for paper in articles:
+        retracted = paper.retracted
+        if retracted and not include_retracted:
+            excluded += 1
+            continue
+        kept[paper.pmid] = paper
+    return kept, excluded
+
+
+def _publication_types(pm: sqlite3.Connection, pmids: Collection[str]) -> dict[str, list[str]]:
+    ptypes: dict[str, list[str]] = {}
+    if pmids and has_table(pm, "pub_types"):
+        matched = sorted(pmids)
+        for i in range(0, len(matched), 900):
+            ch = matched[i:i + 900]
+            ph = ",".join("?" * len(ch))
+            for r in pm.execute("SELECT pmid,pub_type FROM pub_types "
+                                f"WHERE pmid IN ({ph})", ch):
+                ptypes.setdefault(str(r["pmid"]), []).append(r["pub_type"])
+    return ptypes
+
+
 def pmid_findings(
     carried: Sequence[Finding], keyword: Keyword, include_retracted: bool = True,
 ) -> tuple[list[Finding], int]:
@@ -142,87 +239,27 @@ def pmid_findings(
         cur = anchor.get(f.id)
         if cur is None or (f.magnitude or 0.0) > (cur.magnitude or 0.0):
             anchor[f.id] = f
-    titles = {f"Rs{r[2:]}": r for r in anchor}
-    cited: dict[str, set[str]] = {}  # carried rsIDs citing each PMID
-    with closing(config.connect_ro("snpedia")) as sn:
-        if not (has_table(sn, "snpedia_pages")
-                and has_table(sn, "snpedia_references")):
-            return [], 0
-        page_rsid: dict[int, str] = {}
-        tl = list(titles)
-        for i in range(0, len(tl), 900):
-            ch = tl[i:i + 900]
-            ph = ",".join("?" * len(ch))
-            for row in sn.execute(f"SELECT page_id,title FROM snpedia_pages "
-                                  f"WHERE title IN ({ph})", ch):
-                rr = titles.get(row["title"])
-                if rr:
-                    page_rsid[row["page_id"]] = rr
-        pids = list(page_rsid)
-        for i in range(0, len(pids), 900):
-            page_ids = pids[i:i + 900]
-            ph = ",".join("?" * len(page_ids))
-            for row in sn.execute("SELECT page_id,pmid FROM snpedia_references "
-                                  f"WHERE page_id IN ({ph}) AND pmid IS NOT NULL "
-                                  "AND pmid<>''", page_ids):
-                rr = page_rsid.get(row["page_id"])
-                if rr:
-                    cited.setdefault(str(row["pmid"]), set()).add(rr)
+    cited = _citing_rsids(anchor)
     if not cited:
         return [], 0
-    meta: dict[str, tuple[str | None, str | None, int | None, str | None,
-                          int | None, bool | None]] = {}
-    ptypes: dict[str, list[str]] = {}
-    retracted_excluded = 0
-    allp = sorted(cited)
     try:
         with retrieval.pubmed() as pm:
-            # MeSH-tag recall: cited papers whose descriptors match the keyword, even
-            # when the title/abstract don't (mesh-enrichment spec). Scoped to the
-            # cited set so the per-batch predicate stays bounded.
-            mesh_hit = _mesh_match_pmids(pm, keyword)
-            mesh_hit = (mesh_hit & set(cited)) if mesh_hit else set()
-            like_clause, like_params = retrieval.like_or(terms, "abstract", "title")
-            for i in range(0, len(allp), 900):
-                ch = allp[i:i + 900]
-                ph = ",".join("?" * len(ch))
-                mh = [p for p in ch if p in mesh_hit]
-                cond = like_clause
-                params = [*ch, *like_params]
-                if mh:
-                    cond += f" OR pmid IN ({','.join('?' * len(mh))})"
-                    params += mh
-                for r in pm.execute(
-                        "SELECT pmid,title,abstract,year,journal,evidence_tier,retracted FROM articles "
-                        f"WHERE pmid IN ({ph}) AND ({cond})", params):
-                    retracted = retrieval.row_retracted(r)
-                    if retracted and not include_retracted:
-                        retracted_excluded += 1
-                        continue
-                    meta[str(r["pmid"])] = (
-                        r["title"], r["abstract"], r["year"], r["journal"],
-                        r["evidence_tier"], retracted)
-            if meta and has_table(pm, "pub_types"):
-                matched = sorted(meta)
-                for i in range(0, len(matched), 900):
-                    ch = matched[i:i + 900]
-                    ph = ",".join("?" * len(ch))
-                    for r in pm.execute("SELECT pmid,pub_type FROM pub_types "
-                                        f"WHERE pmid IN ({ph})", ch):
-                        ptypes.setdefault(str(r["pmid"]), []).append(r["pub_type"])
+            articles = _matching_articles(pm, cited, keyword, terms)
+            meta, retracted_excluded = _filter_articles(articles, include_retracted)
+            ptypes = _publication_types(pm, meta)
     except NotFound:
         return [], 0
     out = []
     for pmid in sorted(meta):
-        title, abstract, year, journal, tier, retracted = meta[pmid]
+        paper = meta[pmid]
         a = min((anchor[r] for r in cited[pmid]),
                 key=lambda f: (-(f.magnitude or 0.0), f.id))
         out.append(Finding(
-            type="pmid", id=pmid, variant_id=a.id, summary=title, content=abstract,
+            type="pmid", id=pmid, variant_id=a.id, summary=paper.title, content=paper.abstract,
             pmids=None, gene=a.gene, chrom=a.chrom, pos=a.pos, genotype=a.genotype,
-            year=year, journal=journal, pub_types=ptypes.get(pmid) or None,
-            evidence_tier=tier, evidence_label=retrieval.tier_label(tier),
-            retracted=retracted))
+            year=paper.year, journal=paper.journal, pub_types=ptypes.get(pmid) or None,
+            evidence_tier=paper.tier, evidence_label=retrieval.tier_label(paper.tier),
+            retracted=paper.retracted))
     return out, retracted_excluded
 
 
