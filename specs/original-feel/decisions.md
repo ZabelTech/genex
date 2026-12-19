@@ -63,7 +63,7 @@ Binding as amended by **O14 (19 December 2026)** below. These amend `specs/steer
     finding"* (SKILL.md section 12, the tour prompts).
   Kept, because they are facts about the data and not style: a predicted blood group is
   predicted, not measured; ancestry is similarity to a reference set; `no_coverage` is
-  unread; an assumed reference is not a measurement; a percentile is a rank; a missing
+  [unread](#coverage-status); an assumed reference is not a measurement; a percentile is a rank; a missing
   clinical finding was not detected by this method. `include_sensitive=False` stays as
   an option for a person who says they would rather not see BRCA1/2 or the
   neurodegeneration genes. A dose the model invents is still out: a test requires every
@@ -167,3 +167,11 @@ Binding as amended by **O14 (19 December 2026)** below. These amend `specs/steer
   Recommend confirmation with a qualified clinician and appropriate testing.
   O10's response schema and O12's CPIC text remain unchanged. Clients control
   generated answers, so evaluate host behavior separately from the supplied text.
+
+## Coverage status
+
+O14 requires distinguishing evidence from assumptions. The current coverage
+contract supersedes O7’s “unread” shorthand. A `no_coverage` status means coverage
+was insufficient to call the genotype. Coverage may be low or absent, so the
+genotype remains unknown. The status alone cannot exclude the variant or establish
+exact depth. [MCP coverage contract](../mcp.spec.md#L206)
