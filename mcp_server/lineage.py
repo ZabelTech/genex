@@ -37,6 +37,10 @@ from .finer_ancestry import FinerAccuracy, FinerProvenance
 from .genome_context import GenotypeContext, determine_genotype
 from .genotype_calls import PLACEHOLDER_ALTS
 from .genotypes import gt_alleles, resolved_pair
+from .lineage_placement import (
+    Y_ANCESTRAL_DENOM, Y_MAX_ANCESTRAL as Y_MAX_ANCESTRAL, Y_MIN_DERIVED,
+    in_mask as _in_mask, max_emitted_steps as _max_emitted_steps, place_y, y_allowed_ancestral,
+)
 from .schemas import Capped, ErrorOut
 from .sqlite_checks import has_table
 from .summary_checks import NO_RSID_NOTE, Y_CALLS_MALE_MIN, sex_check
@@ -67,13 +71,6 @@ MT_SCORE_LOW = 0.80
 MT_SCORE_HIGH = 0.90
 MT_GAP_MIN = 0.02
 Y_INMASK_CALLS_MIN = 20            # unvalidated heuristic
-Y_MIN_DERIVED = 2
-Y_MAX_ANCESTRAL = 0
-# D15: ancestral markers are tolerated in proportion to a node's own evidence, never as an
-# absolute ceiling (a 160-derived-to-4-ancestral node is better supported than a 3-to-0 one).
-# `max(Y_MAX_ANCESTRAL, (d + a) // denom)` with the denominators below; measured in
-# specs/lineage/spec.md ("Error-rate sweep").
-Y_ANCESTRAL_DENOM = 20             # result rule: at most 1 ancestral marker in 20
 Y_CONF_HIGH_ANCESTRAL_DENOM = 50   # `high` needs at most 1 in 50 on the path
 Y_CONF_LOW_ANCESTRAL_DENOM = 10    # over 1 in 10 on the path is `low`
 Y_CONF_HIGH_DERIVED = 3            # unvalidated heuristics
@@ -811,26 +808,6 @@ def _load_y():
     return _Y_CACHE
 
 
-def _in_mask(pos, mask):
-    lo, hi = 0, len(mask)
-    while lo < hi:
-        mid = (lo + hi) // 2
-        if mask[mid][1] < pos:
-            lo = mid + 1
-        else:
-            hi = mid
-    return lo < len(mask) and mask[lo][0] <= pos <= mask[lo][1]
-
-
-def _max_emitted_steps(parents, marker_counts, reportable):
-    steps, best = [0] * len(parents), 0
-    for i, p in enumerate(parents):
-        steps[i] = (steps[p] if p >= 0 else 0) + (1 if marker_counts[i] else 0)
-        if reportable[i]:
-            best = max(best, steps[i])
-    return best
-
-
 def _read_y():
     label = "the paternal-line marker bundle (lineage_y.json)"
     data, err = _read_json(_Y_PATH, label)
@@ -901,69 +878,6 @@ def _read_y():
         _log.warning("lineage_y.json markers skipped at load: %s", skipped)
     return _YTree(names, parents, reportable, node_markers, markers, mask,
                   str(data.get("tree_name") or "YFull YTree"), skipped)
-
-
-# ── paternal line: placement (pure) ───────────────────────────────────────────────────
-def y_allowed_ancestral(d, a, denom=Y_ANCESTRAL_DENOM):
-    """D15: how many ancestral markers a node (or a path) may carry, in proportion to the
-    markers that have a state at all. An absolute ceiling of zero rejects exactly the
-    best-supported nodes: a node with 160 derived against 4 ancestral is better evidence
-    than a three-marker node with 3 against 0, and the result must say so."""
-    return max(Y_MAX_ANCESTRAL, (d + a) // denom)
-
-
-def place_y(nodes, marker_states):
-    """Walk a Y tree. `nodes`: preorder dicts {name, parent, reportable, markers: [keys]};
-    `marker_states`: key -> 'derived' | 'ancestral' | 'no_call' (missing keys are no_call).
-    A child is a candidate when d >= 1 and d > a; a child with d == a == 0 is transparent
-    and replaced by its own children (it joins the walked path when passed through); any
-    other child is a dead end. Descend into the candidate with the largest d - a, then the
-    larger d, then the name. The result is the deepest reportable node on the walked path
-    with d >= Y_MIN_DERIVED and a <= y_allowed_ancestral(d, a) (D15: proportional to the
-    node's own evidence, not an absolute ceiling of zero).
-    -> {"counts": [(d, a, n)], "walked_path": [idx], "result": idx | None}."""
-    counts = []
-    children = [[] for _ in nodes]
-    for i, nd in enumerate(nodes):
-        d = a = n = 0
-        for k in nd["markers"]:
-            s = marker_states.get(k, "no_call")
-            if s == "derived":
-                d += 1
-            elif s == "ancestral":
-                a += 1
-            else:
-                n += 1
-        counts.append((d, a, n))
-        if nd["parent"] >= 0:
-            children[nd["parent"]].append(i)
-
-    def gather(i, via, out):
-        for c in children[i]:
-            d, a, _ = counts[c]
-            if d >= 1 and d > a:
-                out.append((c, via))
-            elif d == 0 and a == 0:
-                gather(c, via + [c], out)
-
-    path, cur = [0], 0
-    while True:
-        cands = []
-        gather(cur, [], cands)
-        if not cands:
-            break
-        best = min(cands, key=lambda x: (-(counts[x[0]][0] - counts[x[0]][1]),
-                                         -counts[x[0]][0], nodes[x[0]]["name"]))
-        path.extend(best[1])
-        path.append(best[0])
-        cur = best[0]
-    result = None
-    for i in reversed(path):
-        d, a, _ = counts[i]
-        if nodes[i]["reportable"] and d >= Y_MIN_DERIVED and a <= y_allowed_ancestral(d, a):
-            result = i
-            break
-    return {"counts": counts, "walked_path": path, "result": result}
 
 
 # ── paternal line: section ────────────────────────────────────────────────────────────

@@ -40,7 +40,7 @@ import zipfile
 ROOT = os.path.dirname(os.path.abspath(__file__))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
-from mcp_server.lineage import place_y  # noqa: E402  (the package never imports this script)
+from mcp_server.lineage_placement import in_mask, max_emitted_steps, place_y  # noqa: E402
 
 SCRIPT_VERSION = "build_lineage_data.py 1"
 NOTICE_PATH = os.path.join(ROOT, "mcp_server", "LINEAGE_DATA.md")
@@ -705,17 +705,6 @@ def read_mask_bed(text):
     return out
 
 
-def in_mask(pos, mask):
-    lo, hi = 0, len(mask)
-    while lo < hi:
-        mid = (lo + hi) // 2
-        if mask[mid][1] < pos:
-            lo = mid + 1
-        else:
-            hi = mid
-    return lo < len(mask) and mask[lo][0] <= pos <= mask[lo][1]
-
-
 def read_poznik_branch_rows(texts):
     """snps.unpolarized.*.txt -> ({pos: {(anc, der), ...}}, incompatible row count).
 
@@ -806,17 +795,6 @@ def _keep_with_reportable(parents, reportable):
             keep[parents[i]] = True
     keep[0] = True
     return keep
-
-
-def max_emitted_steps(parents, marker_counts, reportable):
-    """Largest number of nodes with at least one marker on any root-to-reportable path."""
-    steps = [0] * len(parents)
-    best = 0
-    for i, p in enumerate(parents):
-        steps[i] = (steps[p] if p >= 0 else 0) + (1 if marker_counts[i] else 0)
-        if reportable[i]:
-            best = max(best, steps[i])
-    return best
 
 
 def reference_walk(nodes, states):
