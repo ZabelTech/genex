@@ -1,8 +1,11 @@
 # Engineering roadmap
 
-**Next phase** — See the [release readiness roadmap](release-readiness.plan.md)
-for the four milestones following the review of `12ce32d`. The plan below
-preserves the original scope and baseline.
+**Current proposal** — The [correctness and maintainability roadmap](maintainability-roadmap.plan.md)
+addresses the review of `9d60ca7`. It includes a corrective release, a
+[task list](maintainability-tasks.json) and ten checks for reassessment.
+
+The [release readiness roadmap](release-readiness.plan.md) covers the earlier
+review of `12ce32d`. The plan below preserves the original scope and baseline.
 
 **Status** — proposed work on `codex/genoscope-review-fixes`, reviewed
 against [3ea682c](https://github.com/ZabelTech/genex/commit/3ea682c2bd320eaec36d55407b8de90c100b18fe).

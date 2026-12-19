@@ -1,0 +1,650 @@
+{
+  "title": "Genoscope correctness and maintainability",
+  "workers": 2,
+  "branch": "codex/genoscope-review-fixes",
+  "reference": "9d60ca798baefa5eb9594aa99b7dbb53e2ee6ed5",
+  "source": "specs/plans/maintainability-roadmap.plan.md",
+  "scope": "Proposed work for the single-operator service through an independent reassessment. Keep execution evidence under test-results/maintainability/. Inherit model and reasoning settings. The lead integrates shared static configuration and inventories at each handoff. Confirm proposed file reservations before implementation. No deployment.",
+  "tasks": [
+    {
+      "id": "BASE",
+      "title": "Reproduce the six failure modes and capture contracts",
+      "owner": "Lead",
+      "model": "inherit",
+      "effort": "inherit",
+      "after": [],
+      "files": [],
+      "brief": "#base",
+      "accept": "Record the integration SHA, environment, both transport captures, test inventory and failing synthetic cases with positive controls. Record the proposed score and public contract decisions."
+    },
+    {
+      "id": "GUARD",
+      "title": "Prevent new unchecked code",
+      "owner": "Quality",
+      "model": "inherit",
+      "effort": "inherit",
+      "after": [
+        "BASE"
+      ],
+      "files": [
+        "pyproject.toml",
+        ".github/workflows/tests.yml",
+        "tests/check_static_scope.py",
+        "tests/test_static_scope.py",
+        "tests/data/interface/static-debt.json",
+        "build_pgx_data.py",
+        "prs_catalog_build.py"
+      ],
+      "brief": "#guard",
+      "accept": "Check at least the 45 clean mypy targets and all 84 sources with current Ruff rules. Reject an unlisted module, an added diagnostic and planted lint and typing faults."
+    },
+    {
+      "id": "BUILD",
+      "title": "Validate storage assembly on every access path",
+      "owner": "Publication",
+      "model": "inherit",
+      "effort": "inherit",
+      "after": [
+        "BASE"
+      ],
+      "files": [
+        "mcp_server/publication.py",
+        "sqlite_export.py",
+        "tests/test_active_publication.py",
+        "tests/test_publication_decisions.py",
+        "tests/test_sqlite_download.py",
+        "tests/rehearse_migration.py",
+        "tests/test_migration.py"
+      ],
+      "brief": "#build",
+      "accept": "Reject wrong or ambiguous builds before a write and on later access. Preserve the prior generation and candidate data. Test valid coordinate conversion separately."
+    },
+    {
+      "id": "REF",
+      "title": "Stop incompatible reference rows before publication",
+      "owner": "Ingest",
+      "model": "inherit",
+      "effort": "inherit",
+      "after": [
+        "BASE"
+      ],
+      "files": [
+        "annotate_vcf.sh",
+        "webapp.py",
+        "tests/test_reference_bundle.py",
+        "tests/test_e2e_ingest.py"
+      ],
+      "brief": "#ref",
+      "accept": "Fail the mismatched upload before enrichment, publication and download. Keep the prior selection across restart. Preserve the valid zero-new-ID case."
+    },
+    {
+      "id": "IDENT",
+      "title": "Separate submitted identifiers from verified catalog matches",
+      "owner": "Ingest",
+      "model": "inherit",
+      "effort": "inherit",
+      "after": [
+        "BUILD",
+        "REF"
+      ],
+      "files": [
+        "annotate_vcf.sh",
+        "webapp.py",
+        "mcp_server/publication.py",
+        "mcp_server/schemas.py",
+        "mcp_server/variant_lookup.py",
+        "mcp_server/genotype_calls.py",
+        "mcp_server/tools.py",
+        "rsid_to_pmid.py",
+        "tests/test_reference_bundle.py",
+        "tests/test_enrichment_policy.py",
+        "tests/test_review_loci.py",
+        "tests/test_rsid_to_pmid.py",
+        "specs/userbackend.spec.md",
+        "specs/mcp.spec.md"
+      ],
+      "brief": "#ident",
+      "accept": "Verify normalized matches in both annotation paths. Unmatched IDs remain traceable but cannot drive counts, joins, public matches or outbound requests. Preserve valid multi-record lookups."
+    },
+    {
+      "id": "SCORE",
+      "title": "Count only supported contributions as coverage",
+      "owner": "Scoring",
+      "model": "inherit",
+      "effort": "inherit",
+      "after": [
+        "BASE"
+      ],
+      "files": [
+        "mcp_server/scoring.py",
+        "mcp_server/coverage.py",
+        "tests/test_decisions.py",
+        "tests/test_coverage_decisions.py",
+        "tests/test_review_prs.py",
+        "specs/implemented/prs-scoring.spec.md"
+      ],
+      "brief": "#score",
+      "accept": "Agree the rank policy, classify every contribution, test all six site cases and mixed boundaries with independent expected counts and preserve supported arithmetic."
+    },
+    {
+      "id": "STORE",
+      "title": "Use the same eligibility rule in every consumer",
+      "owner": "Scoring",
+      "model": "inherit",
+      "effort": "inherit",
+      "after": [
+        "SCORE",
+        "IDENT"
+      ],
+      "files": [
+        "build_prs_precomputed.py",
+        "build_prs_distributions.py",
+        "build_callable_regions.py",
+        "mcp_server/scoring.py",
+        "mcp_server/prs_store.py",
+        "mcp_server/prs_refresh.py",
+        "mcp_server/polygenic_scores.py",
+        "mcp_server/trait_rules.py",
+        "mcp_server/discovery.py",
+        "mcp_server/genome_summary.py",
+        "mcp_server/ancestry.py",
+        "mcp_server/schemas.py",
+        "mcp_server/tools.py",
+        "tests/test_prs_store.py",
+        "tests/test_prs.py",
+        "tests/test_review_prs.py",
+        "tests/test_independent_evidence.py",
+        "tests/test_import_boundaries.py",
+        "tests/test_discover.py",
+        "tests/test_summary_hooks.py",
+        "tests/test_score_evidence.py",
+        "specs/implemented/prs-scoring.spec.md",
+        "specs/mcp.spec.md"
+      ],
+      "brief": "#store",
+      "accept": "Persist counts and refresh identity atomically. Reject stale or incomplete data through refresh and restart. Replay SCORE from HTTP upload through score, discovery and summary on both transports."
+    },
+    {
+      "id": "POLICY",
+      "title": "Resolve the conflict between published and host guidance",
+      "owner": "Service",
+      "model": "inherit",
+      "effort": "inherit",
+      "after": [
+        "BASE"
+      ],
+      "files": [
+        "README.md",
+        "mcp_server/app.py",
+        "mcp_server/prompts.py",
+        "mcp_server/pgx.py",
+        "mcp_server/clinical.py",
+        "skills/genoscope/SKILL.md",
+        "skills/genoscope/recipes.md",
+        "specs/original-feel/decisions.md",
+        "specs/original-feel/spec.md",
+        "specs/steering-v2/spec.md",
+        "specs/pharmacogenomics/spec.md",
+        "specs/clinical-variants/spec.md",
+        "tests/test_steering_text.py",
+        "tests/test_host_guidance.py"
+      ],
+      "brief": "#policy",
+      "accept": "Record the product decision on O10. Make all surfaces agree. Test claimed certainty, quality, citations and medication requests. Record host limitations and rerun after integration."
+    },
+    {
+      "id": "PAGES",
+      "title": "Invalidate continuations when the ordered result changes",
+      "owner": "Service",
+      "model": "inherit",
+      "effort": "inherit",
+      "after": [
+        "STORE"
+      ],
+      "files": [
+        "mcp_server/pagination.py",
+        "mcp_server/tool_guard.py",
+        "mcp_server/config.py",
+        "mcp_server/discovery.py",
+        "mcp_server/prs_store.py",
+        "mcp_server/polygenic_scores.py",
+        "tests/test_pagination.py",
+        "tests/test_publication_sessions.py",
+        "tests/test_discover.py",
+        "tests/interface_contract.py",
+        "specs/mcp.spec.md",
+        "specs/implemented/insight-discover.spec.md"
+      ],
+      "brief": "#pages",
+      "accept": "Verify real refresh, reordered equal totals, failures and truncation in live HTTP and stdio sessions. Restart stale traversals explicitly and preserve exact stable results."
+    },
+    {
+      "id": "UPGRADE",
+      "title": "Reconcile existing data and rehearse rollback",
+      "owner": "Recovery",
+      "model": "inherit",
+      "effort": "inherit",
+      "after": [
+        "PAGES",
+        "POLICY"
+      ],
+      "files": [
+        "DEPLOY.md",
+        "tests/rehearse_migration.py",
+        "tests/test_migration.py",
+        "tests/image_service.py",
+        "tests/test_optional_outputs.py"
+      ],
+      "brief": "#upgrade",
+      "accept": "Verify reprocessing, stale caches, unknown provenance, missing inputs, interrupted activation and rollback on isolated copies. Retain the old image with matching data."
+    },
+    {
+      "id": "SAFE",
+      "title": "Decide whether a limited corrective release is ready",
+      "owner": "Lead",
+      "model": "inherit",
+      "effort": "inherit",
+      "after": [
+        "GUARD",
+        "UPGRADE"
+      ],
+      "files": [
+        "tests/inventory.txt",
+        "tests/data/interface/registrations.json",
+        "tests/data/interface/mutations.tsv",
+        "tests/check_candidate.py",
+        "tests/check_mutations.py",
+        "tests/test_check_candidate.py",
+        "tests/test_interface_contract.py"
+      ],
+      "brief": "#safe",
+      "accept": "Integrate the six regression controls and approvals. Run shared checks, migration and client examples at one revision. Record the limited-use decision and any hold."
+    },
+    {
+      "id": "PROFILE",
+      "title": "Measure the workload with score calculation enabled",
+      "owner": "Performance",
+      "model": "inherit",
+      "effort": "inherit",
+      "after": [
+        "SAFE"
+      ],
+      "files": [
+        "tests/check_prs_scale.py",
+        "tests/test_prs_scale.py"
+      ],
+      "brief": "#profile",
+      "accept": "Keep the historical benchmark intact. Verify real score calculation, workload identity, refresh, cache reuse, service peak, disk, time and result parity on the corrected baseline."
+    },
+    {
+      "id": "BOUND",
+      "title": "Meet the scoring memory budget",
+      "owner": "Performance",
+      "model": "inherit",
+      "effort": "inherit",
+      "after": [
+        "PROFILE"
+      ],
+      "files": [
+        "build_prs_precomputed.py",
+        "mcp_server/scoring.py",
+        "mcp_server/coverage.py",
+        "tests/check_prs_scale.py",
+        "tests/test_prs_scale.py",
+        "tests/test_prs_store.py",
+        "tests/test_review_prs.py"
+      ],
+      "brief": "#bound",
+      "accept": "Demonstrate the peak under load. If needed, use bounded model and call reads with exact parity across chunk boundaries, interruption, stale writers and split records. Retain the measurements."
+    },
+    {
+      "id": "CLINICAL",
+      "title": "Type clinical matching and separate rendering",
+      "owner": "Clinical",
+      "model": "inherit",
+      "effort": "inherit",
+      "after": [
+        "SAFE"
+      ],
+      "files": [
+        "build_clinvar.py",
+        "mcp_server/clinical.py",
+        "tests/test_clinical_variants.py",
+        "tests/test_review_clinical.py"
+      ],
+      "brief": "#maintenance-packages",
+      "accept": "Validate all optional fields, redaction and ambiguous observations. Match approved output and clear the package diagnostics."
+    },
+    {
+      "id": "PGX",
+      "title": "Separate bundle validation and site decisions",
+      "owner": "Pharmacogenomics",
+      "model": "inherit",
+      "effort": "inherit",
+      "after": [
+        "SAFE"
+      ],
+      "files": [
+        "build_pgx_data.py",
+        "mcp_server/pgx.py",
+        "tests/test_pharmacogenomics.py",
+        "tests/test_pgx_boundaries.py"
+      ],
+      "brief": "#maintenance-packages",
+      "accept": "Verify partial and unsupported calls, unchanged panel results and typed boundary definitions. Remove the remaining package diagnostics."
+    },
+    {
+      "id": "LINEAGE",
+      "title": "Isolate lineage parsing and section assembly",
+      "owner": "Lineage",
+      "model": "inherit",
+      "effort": "inherit",
+      "after": [
+        "SAFE"
+      ],
+      "files": [
+        "build_lineage_data.py",
+        "mcp_server/lineage.py",
+        "tests/test_lineage.py"
+      ],
+      "brief": "#maintenance-packages",
+      "accept": "Preserve section defaults, uncertain placements and abstentions. Cover parser failures and remove package diagnostics."
+    },
+    {
+      "id": "ANCESTRY",
+      "title": "Type the study and separate reporting from computation",
+      "owner": "Ancestry",
+      "model": "inherit",
+      "effort": "inherit",
+      "after": [
+        "SAFE"
+      ],
+      "files": [
+        "build_finer_ancestry.py",
+        "finer_ancestry_study.py",
+        "mcp_server/finer_ancestry.py",
+        "tests/test_finer_ancestry.py",
+        "tests/test_ancestry_parity.py"
+      ],
+      "brief": "#maintenance-packages",
+      "accept": "Verify structured records, comparisons and ties. Preserve frozen results and repeat the independent study when inputs change. Remove package diagnostics."
+    },
+    {
+      "id": "PRSTYPES",
+      "title": "Finish coverage, scoring and catalog types",
+      "owner": "Scoring",
+      "model": "inherit",
+      "effort": "inherit",
+      "after": [
+        "BOUND"
+      ],
+      "files": [
+        "build_callable_regions.py",
+        "build_prs_distributions.py",
+        "build_prs_models.py",
+        "build_prs_performance.py",
+        "build_prs_precomputed.py",
+        "estimate_callable_regions.py",
+        "mcp_server/coverage.py",
+        "mcp_server/polygenic_scores.py",
+        "mcp_server/prs_lock.py",
+        "mcp_server/prs_refresh.py",
+        "mcp_server/prs_store.py",
+        "mcp_server/scoring.py",
+        "prs_catalog_build.py",
+        "tests/test_prs.py",
+        "tests/test_prs_store.py",
+        "tests/test_review_prs.py",
+        "tests/test_coverage_decisions.py",
+        "tests/test_prs_lock.py"
+      ],
+      "brief": "#maintenance-packages",
+      "accept": "Type all score and coverage boundaries. Preserve SCORE, cache behavior, racing refresh checks and measured resource use. Remove package diagnostics."
+    },
+    {
+      "id": "SERVICE",
+      "title": "Complete the server and upload checks",
+      "owner": "Service",
+      "model": "inherit",
+      "effort": "inherit",
+      "after": [
+        "SAFE"
+      ],
+      "files": [
+        "mcp_server/__init__.py",
+        "mcp_server/__main__.py",
+        "mcp_server/ancestry.py",
+        "mcp_server/ancestry_inference.py",
+        "mcp_server/app.py",
+        "mcp_server/artifacts.py",
+        "mcp_server/auth.py",
+        "mcp_server/auth_server.py",
+        "mcp_server/availability.py",
+        "mcp_server/call_quality.py",
+        "mcp_server/config.py",
+        "mcp_server/coordinates.py",
+        "mcp_server/discovery.py",
+        "mcp_server/discovery_ranking.py",
+        "mcp_server/errors.py",
+        "mcp_server/finding_evidence.py",
+        "mcp_server/findings.py",
+        "mcp_server/frequencies.py",
+        "mcp_server/genome_context.py",
+        "mcp_server/genome_summary.py",
+        "mcp_server/genotype_calls.py",
+        "mcp_server/genotypes.py",
+        "mcp_server/literature.py",
+        "mcp_server/loci.py",
+        "mcp_server/pagination.py",
+        "mcp_server/prompts.py",
+        "mcp_server/publication.py",
+        "mcp_server/rarity.py",
+        "mcp_server/resources.py",
+        "mcp_server/retrieval.py",
+        "mcp_server/schemas.py",
+        "mcp_server/server.py",
+        "mcp_server/sqlite_checks.py",
+        "mcp_server/summary_checks.py",
+        "mcp_server/tool_guard.py",
+        "mcp_server/tools.py",
+        "mcp_server/trait_panel.py",
+        "mcp_server/trait_rules.py",
+        "mcp_server/usage.py",
+        "mcp_server/variant_lookup.py",
+        "mcp_server/variant_stats.py",
+        "mcp_server/vocabulary.py",
+        "sqlite_export.py",
+        "upload_jobs.py",
+        "webapp.py",
+        "tests/test_discover.py",
+        "tests/test_review_evidence.py",
+        "tests/test_fun_traits.py",
+        "tests/test_claim_evidence_review.py",
+        "tests/test_api_upgrades.py",
+        "tests/test_auth_wiring.py",
+        "tests/test_health.py",
+        "tests/test_usage.py",
+        "tests/test_tools.py",
+        "tests/test_tool_guard.py",
+        "tests/test_pagination.py",
+        "tests/test_service_auth.py"
+      ],
+      "brief": "#maintenance-packages",
+      "accept": "Separate trait validation, evidence filtering and discovery assembly. Verify authentication, sessions, pagination, error mapping and both public transports. Clear remaining package diagnostics."
+    },
+    {
+      "id": "BUILDERS",
+      "title": "Finish the remaining standalone builders",
+      "owner": "Offline",
+      "model": "inherit",
+      "effort": "inherit",
+      "after": [
+        "SAFE"
+      ],
+      "files": [
+        "build_allele_freq.py",
+        "build_gene_lookup.py",
+        "build_genome_summary.py",
+        "build_gwas.py",
+        "build_ld_blocks.py",
+        "build_litvar.py",
+        "build_mesh.py",
+        "build_pop_freq.py",
+        "build_pubtypes.py",
+        "build_search_index.py",
+        "build_snpedia.py",
+        "build_snpedia_db.py",
+        "ncbi_eutils.py",
+        "pmc_fulltext.py",
+        "pmid_metadata.py",
+        "prepare_catalogs.py",
+        "rsid_to_pmid.py",
+        "tests/test_allele_frequencies.py",
+        "tests/test_prepare_catalogs.py",
+        "tests/test_catalog_resume.py",
+        "tests/test_gwas_build.py",
+        "tests/test_rsid_to_pmid.py",
+        "tests/test_offline_inputs.py"
+      ],
+      "brief": "#maintenance-packages",
+      "accept": "Isolate and type file parsing, aggregation and I/O. Verify malformed inputs, empty data, retries and resumable output. Clear package diagnostics."
+    },
+    {
+      "id": "ENFORCE",
+      "title": "Remove static debt allowances and check all sources",
+      "owner": "Quality",
+      "model": "inherit",
+      "effort": "inherit",
+      "after": [
+        "CLINICAL",
+        "PGX",
+        "LINEAGE",
+        "ANCESTRY",
+        "PRSTYPES",
+        "SERVICE",
+        "BUILDERS"
+      ],
+      "files": [
+        "pyproject.toml",
+        ".github/workflows/tests.yml",
+        "tests/check_static_scope.py",
+        "tests/test_static_scope.py",
+        "tests/data/interface/static-debt.json",
+        "tests/test_import_boundaries.py"
+      ],
+      "brief": "#enforce",
+      "accept": "Compare all source paths with required CI targets, enforce F and B rules and complexity at most 20, and demonstrate planted scope, import and typing violations are caught."
+    },
+    {
+      "id": "GUIDE",
+      "title": "Document decision owners and short verification commands",
+      "owner": "Maintainer",
+      "model": "inherit",
+      "effort": "inherit",
+      "after": [
+        "ENFORCE"
+      ],
+      "files": [
+        "docs/architecture.md",
+        "tests/README.md",
+        "DEPLOY.md",
+        "README.md"
+      ],
+      "brief": "#guide",
+      "accept": "Exercise the documented commands within 60 seconds per area on a prepared clean checkout. Verify owner links, test IDs, cache impact and migration instructions."
+    },
+    {
+      "id": "FREEZE",
+      "title": "Record the integrated candidate and image",
+      "owner": "Lead",
+      "model": "inherit",
+      "effort": "inherit",
+      "after": [
+        "GUIDE"
+      ],
+      "files": [
+        "tests/inventory.txt",
+        "tests/data/interface/registrations.json",
+        "tests/data/interface/mutations.tsv",
+        "tests/check_candidate.py",
+        "tests/check_mutations.py",
+        "tests/test_check_candidate.py",
+        "tests/test_interface_contract.py"
+      ],
+      "brief": "#freeze",
+      "accept": "Review all inventory and interface differences. Record one clean revision with retained image ID, fixtures, settings, dependency versions and rerun commands."
+    },
+    {
+      "id": "VERIFY",
+      "title": "Check behavior, contracts, host examples and CI scope",
+      "owner": "Reviewer",
+      "model": "inherit",
+      "effort": "inherit",
+      "after": [
+        "FREEZE"
+      ],
+      "files": [],
+      "brief": "#verify",
+      "accept": "Repeat both suite orders, planted faults, mutations, independent results, interface captures and client examples against the same candidate.",
+      "batch": "candidate"
+    },
+    {
+      "id": "DRILL",
+      "title": "Rehearse upgrade, interruption and rollback",
+      "owner": "Recovery reviewer",
+      "model": "inherit",
+      "effort": "inherit",
+      "after": [
+        "FREEZE"
+      ],
+      "files": [],
+      "brief": "#drill",
+      "accept": "Reproduce the upgrade on disposable copies with the retained image. Confirm old and missing inputs, rejected assemblies, active selection, disk and recovery outcomes.",
+      "batch": "candidate"
+    },
+    {
+      "id": "LOAD",
+      "title": "Verify scored and historical performance",
+      "owner": "Performance reviewer",
+      "model": "inherit",
+      "effort": "inherit",
+      "after": [
+        "FREEZE"
+      ],
+      "files": [],
+      "brief": "#load",
+      "accept": "Run existing full comparisons and five scored pairs with workload parity. Verify successful phases, memory limits, timing and warning dispositions.",
+      "batch": "candidate"
+    },
+    {
+      "id": "CHANGE",
+      "title": "Test whether another contributor can safely change two rules",
+      "owner": "Contributor",
+      "model": "inherit",
+      "effort": "inherit",
+      "after": [
+        "FREEZE"
+      ],
+      "files": [],
+      "brief": "#change",
+      "accept": "In a disposable copy demonstrate the guide, two failures and localized edits and reruns within the time limits. Record assistance and discard the trial edits.",
+      "batch": "candidate"
+    },
+    {
+      "id": "REVIEW",
+      "title": "Issue separate release and maintainability decisions",
+      "owner": "Lead",
+      "model": "inherit",
+      "effort": "inherit",
+      "after": [
+        "VERIFY",
+        "DRILL",
+        "LOAD",
+        "CHANGE"
+      ],
+      "files": [],
+      "brief": "#review",
+      "accept": "Link the exact revision to each of the ten criteria, open risks and owners. Require all findings closed before recommending full marks. Recheck on the next two shared rule changes."
+    }
+  ]
+}
