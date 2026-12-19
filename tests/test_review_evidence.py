@@ -180,6 +180,18 @@ class EvidenceReview(unittest.TestCase):
                 self.assertEqual([(f.type, f.id, f.variant_id) for f in out.findings],
                                  [("pmid", "1001", "rs106")])
 
+    def test_shared_paper_uses_one_stable_anchor_after_retraction_filter(self):
+        # The strongest two citing variants tie. Break the tie by ID and
+        # retain the publication metadata even if other papers are excluded.
+        self.edit("snpedia", "UPDATE genotype_attrs SET magnitude=2.2 WHERE rsid='rs101'")
+        self.edit("pubmed", "CREATE TABLE pub_types(pmid TEXT, pub_type TEXT)")
+        self.edit("pubmed", "INSERT INTO pub_types VALUES ('1001','Meta-Analysis')")
+        out = run(tools.query_findings(keyword="zebrafishword", include_retracted=False))
+        paper, = [f for f in out.findings if f.type == "pmid" and f.id == "1001"]
+        self.assertEqual((paper.variant_id, paper.gene), ("rs101", "GENA"))
+        self.assertEqual((paper.pub_types, paper.evidence_tier), (["Meta-Analysis"], 4))
+        self.assertEqual(out.retracted_excluded, 2)
+
     def test_retractions_remain_visible_with_a_null_tier(self):
         self.edit("pubmed", "UPDATE articles SET evidence_tier=NULL")
         # A retraction remains known when the quality annotation is unavailable.

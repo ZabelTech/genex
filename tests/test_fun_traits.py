@@ -1042,6 +1042,31 @@ class LensOrderingTests(FunCase):
         out = self.fun(min_evidence="A", limit=2)
         self.assertFalse(any("withheld" in n for n in out.notes))
 
+    def test_malformed_rows_and_withheld_models_do_not_change_page_order(self):
+        from tests.test_traits_v2 import model_entry
+
+        # A bad lookup width skips the entry before grading. Neither a skipped nor
+        # a below-floor model can reserve sites or add missing-call notes.
+        short, long = model_entry(1), model_entry(2)
+        short["rule"]["rows"][0]["when"] = [0]
+        long["rule"]["rows"][0]["when"] = [0, 0, 0]
+        below = model_entry(3, evidence=_entry2()["evidence"])
+        panel = _panel_obj([_entry(), _entry2()], models=[short, long, below, model_entry()])
+        self.world(panel, rows=[G1, ("11", 50000, "G", "A", "1/1"),
+                               ("11", 50050, "T", "C", "1/1")])
+        first = self.fun(min_evidence="A", limit=1)
+        self.assertEqual((first.total_matches, first.withheld_below_evidence), (2, 2))
+        self.assertEqual(first.insights[0].id, "rs9000001")
+        self.assertIn("2 panel entries were skipped as malformed (synthetic_model_1: "
+                      "bad_rule.rows, synthetic_model_2: bad_rule.rows); the rest are shown",
+                      first.notes)
+        self.assertFalse(any("determined" in n for n in first.notes))
+        second = run(discover(**next_args(first)))
+        self.assertEqual(second.insights[0].id, "synthetic_model_0")
+        self.assertEqual(second.insights[0].outcome, "You carry both.")
+        self.assertEqual(second.notes, first.notes)
+        self.assertIsNone(second.more_results)
+
     def test_paging_and_clamping(self):
         self.world(rows=[G1, G2, G3])
         full = [i.id for i in self.fun().insights]

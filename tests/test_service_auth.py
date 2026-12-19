@@ -83,6 +83,14 @@ class ServiceTests(unittest.TestCase):
         cookie = webapp.mcp_auth_server.make_session("tester")
         yield "web session", {"Cookie": "genoscope_session=" + cookie}, 202, 401
 
+    def test_upload_requires_primary_file_even_with_coverage(self):
+        with (client(self.base, bearer(self.base, self.key)) as http,
+              patch.object(webapp._executor, "submit") as submit):
+            reply = http.post("/upload", files={"coverage": ("track.bed", b"chr1\t0\t1")})
+            self.assertEqual(reply.status_code, 422)
+            self.assertEqual([d["loc"] for d in reply.json()["detail"]], [["body", "file"]])
+            submit.assert_not_called()
+
     def test_upload_gate(self):
         body = INPUT_VCF.replace("chr1,length=15>", "chr1,length=249250621>").encode()
         for case, headers, expected, _ in self.credentials():
