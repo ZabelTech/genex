@@ -5,6 +5,13 @@ for jobs recovered from disk.
 """
 from __future__ import annotations
 
+import asyncio
+import re
+import tempfile
+from contextlib import ExitStack
+from fastapi import HTTPException, UploadFile
+from starlette.requests import Request
+from mcp_server.admission import Lease
 from dataclasses import asdict, dataclass
 from enum import StrEnum, auto
 import json
@@ -91,6 +98,7 @@ class Demographics(TypedDict, total=False):
 
 
 class JobFields(Demographics, total=False):
+    _lease: Lease
     source_filename: str
     message: str
     phase: Phase | Literal["preparing", "done"]
@@ -185,3 +193,172 @@ def phase_view(job: Job, now: float) -> tuple[list[PhaseRow], float | None]:
             row["progress"] = {"parsed": parsed, "total": total, "eta": eta}
         rows.append(row)
     return rows, round(stop - started, 1)
+
+
+def _disposition(raw: bytes) -> tuple[str, str | None]:
+    from email.parser import BytesHeaderParser
+
+    if len(raw) > 16384:
+        raise HTTPException(413, "Part headers too large.")
+    part = BytesHeaderParser().parsebytes(raw + b"\r\n\r\n")
+    if (part.defects or part.get_content_disposition() != "form-data"
+            or len(part.get_all("content-disposition", [])) != 1
+            or part.get("content-transfer-encoding") is not None):
+        raise HTTPException(400, "Invalid form headers.")
+    params = part.get_params(header="content-disposition", unquote=True) or []
+    names = [name for name, value in params]
+    if len(names) != len(set(names)):
+        raise HTTPException(400, "Duplicate form parameter.")
+    name = part.get_param("name", header="content-disposition")
+    if not isinstance(name, str):
+        raise HTTPException(400, "Invalid form field.")
+    return name, part.get_filename()
+
+
+_PERMISSIONS = {"remote_dbsnp", "remote_metadata", "remote_fulltext"}
+
+
+class _Parts:
+    """Parse just the multipart subset used by the upload form.
+
+    Carry only one delimiter across reads. Files go to unnamed, accounted
+    spools on the upload filesystem. There is no system temp fallback.
+    """
+    def __init__(self, boundary: bytes, stack: ExitStack, root: Path, limit: int):
+        self.marker = b"\r\n--" + boundary
+        self.stack, self.root, self.limit = stack, root, limit
+        self.buffer = bytearray(b"\r\n")
+        self.state = "boundary"
+        self.files: dict[str, UploadFile] = {}
+        self.values: dict[str, str] = {}
+        self.scalar = bytearray()
+        self.total_files = 0
+
+    def _begin(self, raw: bytes) -> None:
+        self.key, filename = _disposition(raw)
+        if self.key in self.files or self.key in self.values:
+            raise HTTPException(400, "Duplicate form field.")
+        self.size = 0
+        if self.key in ("file", "coverage") and filename:
+            stream = self.stack.enter_context(tempfile.TemporaryFile(dir=self.root))
+            self.files[self.key] = UploadFile(stream, filename=filename)
+        elif self.key in _PERMISSIONS | {"name", "sex", "age"} and filename is None:
+            self.scalar.clear()
+        else:
+            raise HTTPException(400, "Unexpected form field or missing filename.")
+
+    def _write(self, data: bytearray) -> None:
+        self.size += len(data)
+        if self.key in self.files:
+            if self.size > self.limit:
+                raise HTTPException(413, "Upload exceeds the per-file limit.")
+            self.total_files += len(data)
+            if self.files[self.key].file.write(data) != len(data):
+                raise OSError("Short spool write")
+        elif self.size <= 4096:
+            self.scalar.extend(data)
+        else:
+            raise HTTPException(413, "Form field exceeds 4 KiB.")
+
+    def _end(self) -> None:
+        if self.key in self.files:
+            self.files[self.key].file.seek(0)
+        else:
+            try:
+                self.values[self.key] = self.scalar.decode()
+            except UnicodeError as exc:
+                raise HTTPException(400, "Invalid text field.") from exc
+
+    def feed(self, data: bytes) -> None:
+        buf = self.buffer
+        buf.extend(data)
+        n = len(self.marker)
+        while True:
+            if self.state == "boundary":
+                if len(buf) < n + 2:
+                    return
+                if not buf.startswith(self.marker) or buf[n:n+2] not in (b"--", b"\r\n"):
+                    raise HTTPException(400, "Invalid multipart delimiter.")
+                self.state = "done" if buf[n:n+2] == b"--" else "header"
+                del buf[:n+2]
+            elif self.state == "header":
+                pos = buf.find(b"\r\n\r\n")
+                if pos < 0:
+                    if len(buf) > 16387:
+                        raise HTTPException(413, "Part headers too large.")
+                    return
+                self._begin(bytes(buf[:pos]))
+                del buf[:pos+4]
+                self.state = "data"
+            elif self.state == "data":
+                pos = buf.find(self.marker)
+                if pos < 0:
+                    self._write(buf[:-n])
+                    del buf[:-n]
+                    return
+                self._write(buf[:pos])
+                del buf[:pos]
+                self._end()
+                self.state = "boundary"
+            elif len(buf) > 2:
+                raise HTTPException(400, "Unexpected multipart trailer.")
+            else:
+                return
+
+    def permitted(self, key: str) -> bool:
+        value = self.values.get(key, "false").lower()
+        if value in ("1", "on", "yes", "true", "t", "y"):
+            return True
+        if value in ("0", "off", "no", "false", "f", "n"):
+            return False
+        raise HTTPException(422, "Invalid permission value.")
+
+
+async def read_form(request: Request, stack: ExitStack, root: Path, limit: int) -> _Parts:
+    from email.message import Message
+    from mcp_server.admission import limits
+
+    headers = request.headers
+    lengths = headers.getlist("content-length")
+    transfer = headers.getlist("transfer-encoding")
+    if (len(lengths) > 1 or len(headers.getlist("content-type")) != 1 or
+            (lengths and not re.fullmatch(r"[0-9]{1,19}", lengths[0])) or
+            (transfer and (lengths or [t.lower() for t in transfer] != ["chunked"]))):
+        raise HTTPException(400, "Invalid request framing.")
+    length = int(lengths[0]) if lengths else None
+    maximum = 2 * limit + limits.framing
+    if length is not None and length > maximum:
+        raise HTTPException(413, "Request too large.")
+    content = Message()
+    content["Content-Type"] = headers["content-type"]
+    boundary = content.get_boundary() or ""
+    if (content.get_content_type() != "multipart/form-data" or
+            not re.fullmatch(r"[ -~]{1,70}", boundary) or
+            sum(k == "boundary" for k, _ in content.get_params() or []) != 1):
+        raise HTTPException(400, "Invalid multipart boundary.")
+    parts = _Parts(boundary.encode(), stack, root, limit)
+    total = 0
+    stream = request.stream()
+    while True:
+        async with asyncio.timeout(limits.idle):
+            chunk = await anext(stream, None)
+        if chunk is None:
+            break
+        for offset in range(0, len(chunk), 65536):
+            block = chunk[offset:offset+65536]
+            total += len(block)
+            if total > maximum:
+                raise HTTPException(413, "Request too large.")
+            if length is not None and total > length:
+                raise HTTPException(400, "Incorrect request length.")
+            parts.feed(block)
+            # Discount only a possible partial file delimiter until EOF.
+            if total - parts.total_files > limits.framing + len(parts.marker):
+                raise HTTPException(413, "Multipart overhead exceeds limit.")
+            await asyncio.sleep(0)
+    if (parts.state != "done" or parts.buffer not in (b"", b"\r\n") or
+            (length is not None and length != total) or "file" not in parts.files):
+        raise HTTPException(400, "Incomplete upload or incorrect request length.")
+    if total - parts.total_files > limits.framing:
+        raise HTTPException(413, "Multipart overhead exceeds limit.")
+    return parts

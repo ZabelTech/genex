@@ -10,15 +10,16 @@ import asyncio
 import errno
 import fcntl
 import hashlib
+import io
 import os
 import re
 import shutil
 import sqlite3
 import tempfile
-from contextlib import closing, suppress
+from contextlib import ExitStack, closing, suppress
 from pathlib import Path
 from threading import Event
-from typing import BinaryIO
+from typing import BinaryIO, cast
 from urllib.parse import quote
 
 import anyio
@@ -26,7 +27,7 @@ from starlette.datastructures import Headers
 from starlette.responses import JSONResponse, Response
 from starlette.types import Receive, Scope, Send
 
-from mcp_server import prs_store, publication
+from mcp_server import admission, prs_lock, prs_store, publication
 from mcp_server.errors import GenoscopeError
 
 _PREFIX = ".sqlite-export-"
@@ -46,6 +47,7 @@ def scores_available(source: Path) -> bool:
 
 def recover(uploads: Path) -> None:
     """Sweep interrupted builds. Another worker may still be preparing a copy."""
+    prs_lock.service_owner(uploads)
     for job in uploads.iterdir():
         if job.is_symlink() or not job.is_dir():
             continue
@@ -96,6 +98,18 @@ def _resume(headers: Headers, etag: str, size: int) -> tuple[int, int] | None:
     return int(left), min(size, int(right) + 1) if right else size
 
 
+class _Snapshot(io.BufferedReader):
+    def __init__(self, path: Path, stack: ExitStack) -> None:
+        super().__init__(io.FileIO(path, "rb"))
+        self._guards = stack.pop_all()
+
+    def close(self) -> None:
+        try:
+            super().close()
+        finally:
+            self._guards.close()
+
+
 class SQLiteDownload(Response):
     """Pin the approved file now. Allocate scratch only when ASGI consumes it."""
 
@@ -111,32 +125,33 @@ class SQLiteDownload(Response):
 
     def _prepare(self, stop: Event) -> tuple[BinaryIO, str]:
         job = self.source.parent
-        fd = os.open(job, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_SH)
-            with tempfile.TemporaryDirectory(dir=job, prefix=_PREFIX) as scratch:
-                path = Path(scratch) / "snapshot.sqlite"
-                uri = self.source.resolve().as_uri() + "?mode=ro"
-                with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as db:
-                    db.execute("BEGIN")
-                    self.identity.verify_copy(db)
-                    prs_store.require_exportable_scores(db)
+        with ExitStack() as stack:
+            stack.enter_context(prs_lock.job_lock(job, exclusive=False))
+            uri = self.source.resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as db:
+                db.execute("BEGIN")
+                self.identity.verify_copy(db)
+                prs_store.require_exportable_scores(db)
+                pages = db.execute("PRAGMA page_count").fetchone()[0]
+                image = pages * db.execute("PRAGMA page_size").fetchone()[0]
+                stack.enter_context(admission.hold(job.parent, "export", image=image, directory=job))
+                with tempfile.TemporaryDirectory(dir=job, prefix=_PREFIX) as scratch:
+                    path = Path(scratch) / "snapshot.sqlite"
                     _backup(db, path, stop)
-                # Reopen only the main file. A sidecar must never be needed.
-                with closing(sqlite3.connect(path.as_uri() + "?immutable=1", uri=True)) as copy:
-                    self.identity.verify_copy(copy)
-                    prs_store.require_exportable_scores(copy)
-                    copy.set_progress_handler(stop.is_set, 10000)
-                    _check(copy.execute("PRAGMA integrity_check(1)").fetchall() == [("ok",)])
-                digest = hashlib.sha256()
-                with path.open("rb") as stream:
-                    while block := stream.read(_CHUNK):
-                        _check(not stop.is_set())
-                        digest.update(block)
-                _check(publication.upload_identity(self.source) == self.identity and not stop.is_set())
-                return path.open("rb"), f'"{digest.hexdigest()}"'
-        finally:
-            os.close(fd)
+                    db.rollback()
+                    # Reopen only the main file. A sidecar must never be needed.
+                    with closing(sqlite3.connect(path.as_uri() + "?immutable=1", uri=True)) as copy:
+                        self.identity.verify_copy(copy)
+                        prs_store.require_exportable_scores(copy)
+                        copy.set_progress_handler(stop.is_set, 10000)
+                        _check(copy.execute("PRAGMA integrity_check(1)").fetchall() == [("ok",)])
+                    digest = hashlib.sha256()
+                    with path.open("rb") as stream:
+                        while block := stream.read(_CHUNK):
+                            _check(not stop.is_set())
+                            digest.update(block)
+                    _check(publication.upload_identity(self.source) == self.identity and not stop.is_set())
+                    return cast(BinaryIO, _Snapshot(path, stack)), f'"{digest.hexdigest()}"'
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         stop = Event()
@@ -155,7 +170,7 @@ class SQLiteDownload(Response):
                         or getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL)
                 if not stop.is_set():
                     error = JSONResponse({"detail": "Cannot prepare SQLite download. Please retry."},
-                                         status_code=507 if full else 503)
+                                         status_code=409 if isinstance(exc, BlockingIOError) else 507 if full else 503)
                     await error(scope, receive, send)
                 return
             with stream:

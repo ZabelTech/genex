@@ -13,6 +13,8 @@ bundle is an offline operator task.
 from __future__ import annotations
 
 import asyncio
+import gzip
+import zlib
 import json
 import logging
 import os
@@ -33,9 +35,9 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
-from typing import IO, Annotated, Literal, Unpack
+from typing import IO, Literal, Unpack
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.templating import Jinja2Templates
 from starlette.requests import Request
@@ -43,9 +45,10 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 import ncbi_eutils as ncbi
 import sqlite_export
-from mcp_server import artifacts, config, prs_lock, prs_refresh, publication, variant_identity
+from mcp_server import admission, artifacts, config, prs_lock, prs_refresh, publication, variant_identity
 from mcp_server.errors import GenoscopeError
 from upload_jobs import (
+    read_form,
     Demographics, Enrichment, Job, JobFields, JobState, Outcome, Phase, SubmittedJob, TerminalJob,
     job_record, phase_view,
 )
@@ -722,7 +725,8 @@ def run_job(job_id: str, input_path: Path) -> None:
         # submit() can enqueue work before failing to start an executor thread.
         # Wait for submission or rollback before touching the job's files.
         job = _get(job_id)
-        if job is None or job["state"] != "queued":
+        if (job is None or job["state"] != "queued" or not job.get("_lease")
+                or job["_lease"] is not admission.current(input_path.parent)):
             return
     try:
         _run_job_body(job_id, input_path)
@@ -743,6 +747,10 @@ def _worker_failed(job_id: str, detail: str | None) -> None:
 
 
 def _upload_finished(job_id: str, future: Future[None]) -> None:
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+        if job and (lease := job.pop("_lease", None)):
+            lease.release()
     if future.cancelled():
         _worker_failed(job_id, "cancelled")
     else:
@@ -1136,6 +1144,33 @@ def _clean_demographics(name: str | None, sex: str | None,
     return demo
 
 
+def _file_limit() -> int:
+    return min(MAX_UPLOAD_BYTES, admission.limits.file)
+
+
+async def _decoded(path: Path, compressed: bool) -> None:
+    limits = admission.limits
+    size = headers = contigs = 0
+    checkpoint = CHUNK
+    try:
+        with gzip.open(path, "rb") if compressed else path.open("rb") as stream:
+            while line := stream.readline(limits.line + 1):
+                size += len(line)
+                if line.startswith(b"#"):
+                    headers += len(line)
+                    contigs += int(line.startswith(b"##contig="))
+                if (len(line) > limits.line or size > limits.decoded or
+                        headers > limits.header or contigs > limits.contigs):
+                    raise HTTPException(413, "Decoded file, header, contig or line limit exceeded.")
+                if size >= checkpoint:
+                    checkpoint += CHUNK
+                    await asyncio.sleep(0)
+    except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
+        raise HTTPException(400, "Uploaded gzip is corrupt or truncated.") from exc
+    if not size:
+        raise HTTPException(400, "Uploaded file is empty.")
+
+
 async def _save_upload(file: UploadFile, job_dir: Path, stem: str, what: str) -> Path:
     """Stream an upload to job_dir/<stem>[.gz], enforcing the size limit. Routed by
     content, not filename: a gzip magic-byte prefix means gzip whatever the
@@ -1151,10 +1186,14 @@ async def _save_upload(file: UploadFile, job_dir: Path, stem: str, what: str) ->
         chunk = first
         while chunk:
             size += len(chunk)
-            if size > MAX_UPLOAD_BYTES:
+            if size > _file_limit():
                 raise HTTPException(413, f"{what} upload exceeds 500 MB limit")
-            out.write(chunk)
+            if out.write(chunk) != len(chunk):
+                raise OSError("Short upload write")
             chunk = await file.read(CHUNK)
+        out.flush()
+        os.fsync(out.fileno())
+    await _decoded(path, is_gz)
     return path
 
 
@@ -1167,22 +1206,49 @@ def _discard_upload(job_id: str, job_dir: Path, cancelled: threading.Event) -> N
         shutil.rmtree(job_dir, ignore_errors=True)
 
 
-_COVERAGE_FILE = File(None)
+def _storage_response(exc: OSError) -> HTTPException:
+    if isinstance(exc, BlockingIOError):
+        return HTTPException(409, "Upload or cleanup in progress. Check current status before retrying.")
+    if admission.storage_fault(exc):
+        return HTTPException(507, "Upload storage or retention limit reached. Check space and inodes, "
+                            "finish downloads and verify backups before removing any results.")
+    return HTTPException(503, "Cannot verify upload storage. Check current status and storage before retrying.")
 
 
 @app.post("/upload", status_code=202, response_model=None)
+async def receive_upload(request: Request) -> dict[str, str]:
+    try:
+        prs_lock.service_owner(UPLOADS)
+        lease = admission.Lease(UPLOADS, "upload").reserve()
+        try:
+            async with asyncio.timeout(admission.limits.intake):
+                with ExitStack() as stack:
+                    form = await read_form(request, stack, UPLOADS, _file_limit())
+                    return await upload(
+                        form.files["file"], form.files.get("coverage"), form.values.get("name"),
+                        form.values.get("sex"), form.values.get("age"),
+                        form.permitted("remote_dbsnp"), form.permitted("remote_metadata"),
+                        form.permitted("remote_fulltext"), lease=lease, spools=stack,
+                    )
+        except BaseException:
+            lease.release()
+            raise
+    except TimeoutError as exc:
+        raise HTTPException(408, "Upload timed out. Check current status and retry.") from exc
+    except OSError as exc:
+        raise _storage_response(exc) from exc
+
+
 async def upload(
     file: UploadFile,
-    coverage: UploadFile | None = _COVERAGE_FILE,
-    name: str | None = Form(None),
-    sex: str | None = Form(None),
-    age: str | None = Form(None),
-    remote_dbsnp: Annotated[bool, Form(
-        description="Send rsIDs to NCBI dbSNP if no local index exists")] = False,
-    remote_metadata: Annotated[bool, Form(
-        description="Send PMIDs to NCBI PubMed")] = False,
-    remote_fulltext: Annotated[bool, Form(
-        description="Send PMIDs to NCBI as needed and PMCIDs to Amazon S3")] = False,
+    coverage: UploadFile | None = None,
+    name: str | None = None,
+    sex: str | None = None,
+    age: str | None = None,
+    remote_dbsnp: bool = False,
+    remote_metadata: bool = False,
+    remote_fulltext: bool = False,
+    *, lease: admission.Lease | None = None, spools: ExitStack | None = None,
 ) -> dict[str, str]:
     if not file or not file.filename:
         raise HTTPException(400, "no file provided")
@@ -1201,42 +1267,59 @@ async def upload(
     cancelled = threading.Event()
 
     def reserve() -> None:
+        nonlocal lease
         try:
             with publication.writer(UPLOADS):
                 if cancelled.is_set():
                     return
+                if lease is None:
+                    lease = admission.Lease(UPLOADS, "upload").reserve()
+                if cancelled.is_set():
+                    lease.release()
+                    return
+                lease.directory = job_dir
+                lease.check()
                 publication.reserve(UPLOADS, job_id)
                 with _jobs_lock:
                     if cancelled.is_set():
                         return
                     job_dir.mkdir()
-                    _jobs[job_id] = SubmittedJob(state="queued", message="queued",
+                    _jobs[job_id] = SubmittedJob(state="queued", message="queued", _lease=lease,
                                                  source_filename=source_filename, **demographics)
         except BlockingIOError as exc:
             raise HTTPException(409, "Upload volume busy. Please retry.") from exc
         except GenoscopeError as exc:
             raise HTTPException(503, "Verify or migrate the active selection before uploading.") from exc
         except OSError as exc:
-            raise HTTPException(503, "Unable to reserve the upload.") from exc
+            raise _storage_response(exc) from exc
 
     # bcftools is the final VCF validator either way (so a VCF named sample.gz /
     # sample.txt / no extension is still accepted); the filename is kept only for
     # display + download naming.
     try:
         await asyncio.to_thread(reserve)
+        assert lease is not None
+        lease.check()
         try:
             Enrichment(remote_dbsnp, remote_metadata, remote_fulltext).save(job_dir)
         except OSError as exc:
-            raise HTTPException(503, "Unable to save upload preferences.") from exc
+            raise _storage_response(exc) from exc
         input_path = await _save_upload(file, job_dir, "input.vcf", "file")
         # Optional coverage/callability BED (e.g. mosdepth --quantize output): saved
         # as callable.bed[.gz] so the pipeline's `callable` phase ingests it before
         # PRS precompute (see _coverage_track, build_callable_regions.py).
         if coverage is not None and coverage.filename:
             await _save_upload(coverage, job_dir, "callable.bed", "coverage file")
-    except BaseException:
+        if spools is not None:
+            spools.close()
+        lease.check()
+    except BaseException as exc:
         # Also release the reservation if the client disconnects mid-stream.
         _discard_upload(job_id, job_dir, cancelled)
+        if lease is not None and spools is None:
+            lease.release()
+        if isinstance(exc, OSError):
+            raise _storage_response(exc) from exc
         raise
 
     with _submission_lock:
@@ -1244,6 +1327,7 @@ async def upload(
             future = _executor.submit(run_job, job_id, input_path)
         except BaseException as exc:
             _discard_upload(job_id, job_dir, cancelled)
+            lease.release()
             if isinstance(exc, (OSError, RuntimeError)):
                 raise HTTPException(503, "Unable to start the upload worker. Please retry.") from exc
             raise
@@ -1315,7 +1399,7 @@ def current() -> dict[str, str | None]:
 def clean() -> dict[str, bool | int]:
     """Durably clear the selection before removing any job, even on partial failure."""
     try:
-        with publication.writer(UPLOADS), ExitStack() as locks:
+        with publication.writer(UPLOADS), admission.hold(UPLOADS, "clean"), ExitStack() as locks:
             with _jobs_lock:
                 if any(j["state"] in ("queued", "running") for j in _jobs.values()):
                     raise HTTPException(409, "a job is still running — wait for it to finish")
