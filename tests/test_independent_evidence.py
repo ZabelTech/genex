@@ -81,7 +81,7 @@ class IndependentEvidence(unittest.TestCase):
         return genome, counts
 
     def benchmark(self):
-        """Index GIAB IDs as an annotation cache. Genotypes come from the raw upload."""
+        """Shared-source cache and worksheet. Tests normalization, not ID accuracy."""
         job = self.root / "uploads" / "benchmark"
         job.mkdir(parents=True)
         reference = job / "hg19.fa"
@@ -279,6 +279,7 @@ class IndependentEvidence(unittest.TestCase):
                        "chr7\t99200000\t99300000\tcallable\n")
         # ACMG SF v3.3 reports HFE C282Y only in homozygotes.
         hfe_expected = {
+            "supplied": [("rs1800562", "0/1", "heterozygous", False)],
             "one": [("rs1800562", "0/1", "heterozygous", False)],
             "two": [("rs1800562", "1/1", "homozygous", True)],
             "tie": [],
@@ -286,12 +287,14 @@ class IndependentEvidence(unittest.TestCase):
         # The GRCh37 reference C encodes *3. A conflict at the sole
         # informative site leaves all three possible pairs unresolved.
         cyp_expected = {
+            "supplied": ("C/C", ["*3/*3"], "Poor Metabolizer"),
             "one": ("measured", "C/C", ["*3/*3"], "Poor Metabolizer"),
             "two": ("measured", "C/T", ["*1/*3"], "Intermediate Metabolizer"),
             "tie": ("conflicting", None, ["*1/*1", "*1/*3", "*3/*3"], None),
         }
         hfe_calls, cyp_calls = {}, {}
-        for name, hfe, cyp in [("one", ["0/1"], []), ("two", ["1/1"], ["0/1"]),
+        for name, hfe, cyp in [("supplied", ["0/1"], []), ("one", ["0/1"], ["0/0"]),
+                               ("two", ["1/1"], ["0/1"]),
                                ("tie", ["0/1", "1/1"], ["0/1", "1/1"])]:
             job = self.root / name / "uploads" / "control"
             job.mkdir(parents=True)
@@ -306,7 +309,14 @@ class IndependentEvidence(unittest.TestCase):
                                          ("chr7\t99270539\trs776746\tC\tT", cyp)]
                                      for gt in calls))
             with patch.object(config, "SCRIPT_DIR", self.root / name):
-                self.publish(job, raw, raw, bed)
+                genome, _ = self.publish(job, raw, raw, bed)
+                with closing(sqlite3.connect(genome)) as db:
+                    rows = db.execute("SELECT gt FROM variants "
+                                      "WHERE chrom='chr7' AND pos=99270539").fetchall()
+                if name == "one":
+                    self.assertEqual(rows, [("0/0",)])
+                if name == "supplied":
+                    self.assertEqual(rows, [])
                 clin = asyncio.run(clinical.clinical_variants(gene="HFE"))
                 drug = asyncio.run(pgx.pharmacogenomics(gene="CYP3A5"))
             self.assertIsInstance(clin, clinical.ClinicalVariantsOut)
@@ -316,8 +326,11 @@ class IndependentEvidence(unittest.TestCase):
             self.assertTrue(site.inverted)
             hfe_calls[name] = [(f.rsid, f.gt, f.zygosity, f.acmg_reportable)
                                for f in clin.findings]
-            cyp_calls[name] = (site.call, site.genotype,
-                               sorted(d.diplotype for d in gene.diplotypes), gene.phenotype)
+            interpretation = (site.genotype, sorted(d.diplotype for d in gene.diplotypes),
+                              gene.phenotype)
+            # Supplied coverage checks inversion and interpretation only.
+            # The PGx provenance suite owns the separate inference label.
+            cyp_calls[name] = interpretation if name == "supplied" else (site.call, *interpretation)
             if name == "tie":
                 self.assertEqual((clin.total_matches, clin.acmg.reportable_findings), (0, 0))
                 self.assertIn("undetermined", " ".join(clin.notes))
