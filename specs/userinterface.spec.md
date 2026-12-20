@@ -31,8 +31,7 @@ Top to bottom:
    - **Message line** — final/terminal status text (§7, §8).
    - A link to `/connect` only when this job is done and also active.
    - **Download links** (§6).
-   - **"Pipeline log"** — the tail of the run log, always shown (a labelled
-     `<pre>`).
+   - **Optional results notice** when frequency or summary work did not finish successfully.
 5. **Upload and cleanup notices**, and a **Clear all upload jobs** button (§4.1).
 
 ## 3. dbSNP readiness banner
@@ -130,15 +129,15 @@ The selection and progress are checked after a rejection or an ambiguous reply.
   "message": "string",
   "phases": [ {phase row}, ... ],
   "elapsed_total": 55.4,            // seconds, or null if no timing
-  "log_tail": "string",
-  // only when done; any subset of the five keys, by which files exist:
+  "log_tail": "",
+  // Only for completed jobs, from the current set of verified artifacts
   "downloads": ["sqlite","vcf","pmids","pubmed","fulltext"]
 }
 ```
 
 ### 5.1 Phase stepper
 
-The worker records up to 11 outcomes. The stepper displays nine rows in this order.
+The stepper displays eleven worker phases in order.
 
 | Key | Label | Group |
 |---|---|---|
@@ -148,38 +147,40 @@ The worker records up to 11 outcomes. The stepper displays nine rows in this ord
 | `callable` | Callable regions | Coverage |
 | `catalogs` | Prepare catalogs | Enrichment |
 | `prs_precompute` | PRS precompute | Enrichment |
+| `allele_freq` | Allele frequencies | Enrichment |
+| `genome_summary` | Genome summary | Enrichment |
 | `pmids` | Find PubMed IDs | Literature |
 | `metadata` | PubMed metadata | Literature |
 | `fulltext` | Full text | Literature |
 
-The live `phase` may advance through `allele_freq` and `genome_summary` between
-PRS precompute and PMID lookup. Neither has a row in `phases`. Validation
-(`preparing`) and completion (`done`) also have no rows. A queued or
-disk-recovered job has an empty `phase` string and an empty `phases` list.
+Validation (`preparing`) and completion (`done`) have no separate rows.
+A queued job has no rows until the worker starts. Each row shows an icon,
+label and text status. The active row has a highlighted background and
+spinner. Timed rows show elapsed time at the right, formatted as `1m05s`.
+Pending, skipped and unknown rows omit the timer.
 
-Coverage failure prevents publication. Estimation can skip when there is
-neither usable depth nor a filtered call to mask. Enrichment and literature
-are best-effort. Their rows can show failures or skips even when the job
-finishes successfully.
+| Status | Text | Icon |
+|---|---|---|
+| `pending` | Pending | ○ |
+| `active` | Running | Spinner |
+| `done` | Done | ✓ |
+| `failed` | Failed | ✗ |
+| `skipped` | Skipped | – |
+| `timeout` | Timed out | ✗ |
+| `unknown` | Unknown | ? |
 
-Each phase row carries a `status` and `elapsed` (seconds) and renders:
+A coverage failure prevents publication. Estimation can skip when there
+is neither usable depth nor a filtered call to mask. A successful upload
+can include optional failures and skips. On completion, a notice explains
+that allele frequencies may be unavailable or that the summary can still
+be computed from variants if the corresponding builder did not succeed.
+The two rows distinguish a timeout from other failures.
 
-- **icon** by status: `done` → green `✓`; `active` → animated spinner;
-  `pending` → grey `○`; `failed` → red `✗`; `skipped` → grey `–` (e.g. a
-  literature step without permission, a usable input or a completed upstream
-  step). `pending`/`skipped` rows show no elapsed time.
-- **label**.
-- **elapsed**, right-aligned, formatted `<m>m<ss>s` (e.g. `1m05s`) — blank for
-  `pending` rows.
-
-The `active` row is bold with a highlighted background. Status is derived
-server-side (see backend spec §7): an **explicit recorded outcome wins** —
-each literature step stores its own `done`/`failed`/`skipped` when it finishes,
-which is how a literature row shows `skipped` or `failed` while the job overall
-still ends `done`. A phase with no recorded outcome falls back to positional
-inference from phase-transition timestamps: `done` once a later phase has started
-(or the job completed), `active` while it is the current phase of a running job,
-`failed` if it was the current phase when the job errored, else `pending`.
+After a restart, `phase` is empty and the eleven rows show recovered
+outcomes or explicit unknowns. Missing, invalid and incomplete history
+includes older uploads and restored copies with changed file identity.
+The page omits all elapsed times, progress and ETA for recovered jobs.
+Only the server's current download list and active selection control links.
 
 ### 5.2 Build-database progress bar + ETA
 
@@ -206,8 +207,7 @@ phase's elapsed, the total elapsed, and counts the ETA down — so timers advanc
 once per second rather than jumping every poll. Each poll reconciles to the
 server's authoritative values.
 
-When `phases` is empty (e.g. a job recovered from disk after a server restart,
-or the brief pre-phase moment), the stepper and total-elapsed line are omitted.
+When `phases` is empty the stepper and total elapsed line are omitted.
 
 ## 6. Downloads
 
@@ -250,11 +250,10 @@ The message line shows:
 - **Non-OK `/status` HTTP response** (e.g. the job id became unknown → `404`):
   the UI shows an `error` state ("status request failed") and stops polling.
 
-## 9. Log tail
+## 9. Diagnostics
 
-The "Pipeline log" is always shown and displays the last ~50 lines of the job's
-run log, updated each poll. It is rendered as text (not HTML) — pipeline output
-is never interpreted as markup.
+The page displays status text and actionable errors. Worker logs stay on
+the server. The compatibility field `log_tail` is always empty.
 
 ## 10. Non-goals (not implemented in the UI)
 

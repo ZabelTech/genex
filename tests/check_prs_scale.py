@@ -29,6 +29,13 @@ import tempfile
 import threading
 import time
 
+# Bind the validator from the driver's checkout before sys.path is pointed
+# at a historical service archive. Fixture generation still uses that archive.
+if __package__:
+    from . import check_scale as projections
+else:
+    import check_scale as projections
+
 SAFE = "65d5c7f9f3b45e3678af89d946da6cb104056c70"
 DRIVER = Path(__file__).resolve()
 ROOT = DRIVER.parents[1]
@@ -180,14 +187,11 @@ def validate_scores(payload, n, updated):
         require(factor["evidence"], dict(zip(COUNTS, counts, strict=True)), f"{sid} public evidence")
 
 
-def validate_phases(status, visible):
+def validate_phases(status, visible, layout=projections.CURRENT):
     outcomes = {key: value for key, (value, _) in status["phase_outcomes"].items()}
     require(outcomes, {**dict.fromkeys(REQUIRED, "done"), **dict.fromkeys(SKIPPED, "skipped")},
             "upload phases")
-    require((visible["state"], visible["phase"]), ("done", "done"), "visible job state")
-    require({row["key"]: row["status"] for row in visible["phases"]},
-            {key: outcomes[key] for key in ("normalize", "annotate", "build_db", "callable",
-             "catalogs", "prs_precompute", "pmids", "metadata", "fulltext")}, "visible phases")
+    projections.validate_projection(visible, outcomes, layout)
     began, = [when for phase, when in status["phase_log"] if phase == "prs_precompute"]
     return status["phase_outcomes"]["prs_precompute"][1] - began
 
@@ -248,7 +252,7 @@ def distribution(timings):
             "p95": values[(95 * len(values) + 99) // 100 - 1]}
 
 
-def initial(client, n, repo):
+def initial(client, n, repo, layout):
     import webapp
     from mcp_server import config
     from tests.service_client import Session
@@ -274,7 +278,7 @@ def initial(client, n, repo):
         require(status["state"], "done", "job state")
         view = client.get(f"/status/{job}")
         require(view.status_code, 200, "status HTTP result")
-        precompute_s = validate_phases(status, view.json())
+        precompute_s = validate_phases(status, view.json(), layout)
         genome = webapp._result_db(home)
         stamp = webapp._publication(home, validate_schema=True)
         require(isinstance(stamp, int) and stamp > 0, True, "publication stamp")
@@ -348,7 +352,7 @@ def refresh(client, genome, n, old_revision):
     return revision
 
 
-def boot(repo, n, stage, state):
+def boot(repo, n, stage, state, layout):
     started = time.monotonic()
     sys.path.insert(0, str(repo))
     from fastapi.testclient import TestClient
@@ -364,13 +368,17 @@ def boot(repo, n, stage, state):
         boot_s = time.monotonic() - started
         if stage == "serve":
             emit("runtime", scoring_version=scoring.SCORING_VERSION)
-            genome, revision = initial(client, n, repo)
+            genome, revision = initial(client, n, repo, layout)
             revision = refresh(client, genome, n, revision)
             state.write_text(json.dumps({"genome": str(genome), "revision": revision}))
         else:
             previous = json.loads(state.read_text())
             genome = Path(previous["genome"])
             require(config.genome_db_path(), str(genome), "restart publication")
+            view = client.get("/status/" + genome.parent.name)
+            require(view.status_code, 200, "restart status HTTP result")
+            outcomes = {**dict.fromkeys(REQUIRED, "done"), **dict.fromkeys(SKIPPED, "skipped")}
+            projections.validate_projection(view.json(), outcomes, layout, recovered=True)
             session = Session(client)
             _, score_s = score_request(session, n, updated=True)
             lookup_s = lookup(session, 1, 5)
@@ -477,7 +485,7 @@ def child(*args, cwd, tmp):
     subprocess.run([sys.executable, DRIVER, *map(str, args)], cwd=cwd, env=env, check=True)
 
 
-def trial_in_unit(repo, source, n):
+def trial_in_unit(repo, source, n, layout):
     tmp = repo.parent / "tmp"
     tmp.mkdir()
     with observe_trial(repo.parent):
@@ -490,8 +498,8 @@ def trial_in_unit(repo, source, n):
         require(copied, expected, "trial fixture identity")
         emit("trial_inputs", files=copied)
         state = repo.parent / "warm.json"
-        child("_serve", n, state, cwd=repo, tmp=tmp)
-        child("_restart", n, state, cwd=repo, tmp=tmp)
+        child("_serve", n, state, layout, cwd=repo, tmp=tmp)
+        child("_restart", n, state, layout, cwd=repo, tmp=tmp)
 
 
 def archive(revision, repo):
@@ -590,7 +598,11 @@ def benchmark(args):
     refs = {"baseline": resolve(args.baseline)}
     if args.candidate:
         refs["candidate"] = resolve(args.candidate)
+    layouts = {"baseline": projections.baseline_layout(refs["baseline"], args.baseline_layout)}
+    if "candidate" in refs:
+        layouts["candidate"] = projections.CURRENT
     emit("configuration", **versions(cpus), revisions=refs, fixture_revision=SAFE,
+         phase_layouts=layouts, projection_sha256=file_hash(Path(projections.__file__)),
          driver_sha256=file_hash(DRIVER), budget_bytes=BUDGET, trials=args.pairs,
          timeout_s=args.timeout, hash_seed=37, scope="synthetic capacity")
     all_passed = True
@@ -619,8 +631,9 @@ def benchmark(args):
                     with tempfile.TemporaryDirectory(prefix="trial-", dir=work) as trial:
                         repo = Path(trial) / "repo"
                         archive(revision, repo)
-                        emit("trial_start", case=case, repeat=repeat, revision=revision, label=label)
-                        rc, events = unit("_trial", repo, source, n, cpus=cpus, repo=repo,
+                        emit("trial_start", case=case, repeat=repeat, revision=revision, label=label,
+                             phase_layout=layouts[label])
+                        rc, events = unit("_trial", repo, source, n, layouts[label], cpus=cpus, repo=repo,
                                           timeout=args.timeout)
                         resources = events.get("resources", {})
                         cap_peak = resources.get("memory_peak_bytes")
@@ -650,16 +663,17 @@ def main():
         sys.path.insert(0, repo)
         build_inputs(Path(source), int(n))
     elif args and args[0] == "_trial":
-        repo, source, n = args[1:]
-        trial_in_unit(Path(repo), Path(source), int(n))
+        repo, source, n, layout = args[1:]
+        trial_in_unit(Path(repo), Path(source), int(n), layout)
     elif args and args[0] in ("_serve", "_restart"):
-        stage, n, state = args
-        boot(Path.cwd(), int(n), stage[1:], Path(state))
+        stage, n, state, layout = args
+        boot(Path.cwd(), int(n), stage[1:], Path(state), layout)
     else:
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("--scratch", type=Path, required=True, help="directory on disk for synthetic trials")
         parser.add_argument("--case", choices=CASES, action="append", help="repeat for multiple cases")
         parser.add_argument("--baseline", default=SAFE, help="local commit reference (default: SAFE)")
+        parser.add_argument("--baseline-layout", choices=projections.LAYOUTS)
         parser.add_argument("--candidate", help="local commit reference for paired comparisons")
         parser.add_argument("--pairs", type=int, default=1, help="trials per revision and case")
         parser.add_argument("--cpus", help="two comma-separated CPU numbers (default: first two available)")

@@ -47,7 +47,7 @@ import sqlite_export
 from mcp_server import admission, artifacts, config, prs_lock, prs_refresh, publication, variant_identity
 from mcp_server.errors import GenoscopeError
 from upload_jobs import (
-    read_form,
+    TIMED_BUILDERS, read_form, read_outcomes, save_outcomes,
     Demographics, Enrichment, Job, JobFields, JobState, Outcome, Phase, SubmittedJob, TerminalJob,
     job_record, phase_view,
 )
@@ -67,7 +67,6 @@ MAX_UPLOAD_BYTES = 500 * 1024 * 1024  # 500 MB
 CHUNK = 1024 * 1024  # 1 MB
 PIPELINE_TIMEOUT = 2 * 60 * 60  # 2 h hard ceiling (preflight removes the worst case)
 LIT_TIMEOUT = 6 * 60 * 60  # generous backstop per literature step ("no cap" chosen)
-LOG_TAIL_LINES = 50
 INSERT_BATCH = 5000
 
 # ─── Upload reference ──────────────────────────────────────────────────
@@ -227,9 +226,7 @@ def _enter_phase(job_id: str, phase: Phase) -> None:
 
 
 def _finish_phase(job_id: str, phase: Phase, status: Outcome) -> None:
-    """Record an explicit terminal outcome for a phase: 'done' | 'failed' |
-    'skipped'. Lets best-effort literature phases display accurately even when
-    the job overall still finishes 'done'."""
+    """Record each step independently of the overall publication state."""
     now = time.time()
     with _jobs_lock:
         j = _jobs.setdefault(job_id, {"state": "running"})
@@ -570,7 +567,8 @@ def _safe_step(
     log: Callable[[str], None], script: str, *args: str,
 ) -> Outcome:
     """Run a step and record its outcome. rc 0 -> done, 2 -> skipped (nothing to
-    do), other errors -> failed. Storage faults abort publication."""
+    do). The frequency and summary builders also distinguish timeouts.
+    Other errors -> failed. Storage faults abort publication."""
     try:
         rc = _run_step(job_id, phase, log_path, job_dir, script, *args)
         admission.check_exit(rc)
@@ -580,10 +578,13 @@ def _safe_step(
         if admission.storage_fault(e):
             raise
         outcome = "failed"
-        if phase == Phase.PRS_PRECOMPUTE:
+        if phase == Phase.PRS_PRECOMPUTE or phase in TIMED_BUILDERS:
             # TimeoutExpired includes the command and filesystem paths.
-            reason = "timed out" if isinstance(e, subprocess.TimeoutExpired) else "errored"
-            log(f"{phase}: {reason} -> failed")
+            timed_out = isinstance(e, (subprocess.TimeoutExpired, TimeoutError))
+            if timed_out and phase in TIMED_BUILDERS:
+                outcome = "timeout"
+            reason = "timed out" if timed_out else "errored"
+            log(f"{phase}: {reason} -> {outcome}")
         else:
             log(f"{phase}: errored -> failed ({e})")
     if phase == Phase.PRS_PRECOMPUTE and outcome == "failed":
@@ -826,14 +827,13 @@ class _Upload:
             chk = subprocess.run(["gzip", "-t", str(self.input_path)],
                                  capture_output=True, text=True, timeout=PIPELINE_TIMEOUT)
             if chk.returncode != 0:
-                msg = ("upload is gzip but corrupt or truncated — re-create it "
-                       f"and re-upload ({chk.stderr.strip()})")
+                msg = "upload is gzip but corrupt or truncated — re-create it and re-upload"
                 self.log("VALIDATION FAILED: " + msg)
                 raise _InputRejected(msg)
         try:
             header = _header_lines(self.input_path)
         except subprocess.CalledProcessError as e:
-            raise RuntimeError(f"not a readable VCF: {e.stderr.strip()}") from e
+            raise _InputRejected("Not a readable VCF. Check the original file and retry.") from e
 
         build = detect_build(header)
         contigs = _vcf_contigs(header)
@@ -841,8 +841,8 @@ class _Upload:
         self.log(f"Detected build={build}, chr_style={style}")
         _set(self.job_id, build=build, chr_style=style)
 
-        _require_one_sample(header)
         try:
+            _require_one_sample(header)
             if style == "mixed":
                 raise ValueError("VCF uses mixed chromosome names. Use GRCh37 with chr-prefixed chromosomes.")
             if (build, style) != (_UPLOAD_BUILD, _UPLOAD_STYLE):
@@ -856,7 +856,11 @@ class _Upload:
             _require_declared_contigs(self.input_path, contigs)
         except ValueError as exc:
             self.log(f"PREFLIGHT FAILED: {exc}")
-            raise _InputRejected(str(exc)) from exc
+            # A malformed header can put arbitrary text in a contig identifier.
+            detail = str(exc)
+            if not re.fullmatch(r"[a-zA-Z0-9._ :,()-]{1,256}", detail):
+                detail = "Check the VCF header and contigs against the GRCh37 reference."
+            raise _InputRejected(detail) from exc
         return bundle
 
     def annotate(self, bundle: _ReferenceBundle) -> tuple[Path, int, str | None]:
@@ -911,7 +915,7 @@ class _Upload:
         self.log(f"Pipeline exit code: {rc}")
 
         if timed_out.is_set():
-            raise RuntimeError(
+            raise TimeoutError(
                 f"pipeline exceeded the {PIPELINE_TIMEOUT // 3600} h timeout "
                 "and was killed; see run.log")
 
@@ -973,12 +977,12 @@ class _Upload:
             outcome = self.step(Phase.CALLABLE, "build_callable_regions.py", cov.name,
                                 "--genome", "result.sqlite", "--vcf", self.input_path.name)
             if outcome != "done":
-                raise RuntimeError("could not ingest the supplied coverage track; see run.log")
+                raise _InputRejected("Could not ingest the supplied coverage track. Check the BED and retry.")
         else:
             outcome = self.step(Phase.CALLABLE, "estimate_callable_regions.py",
                                 self.input_path.name, "--genome", "result.sqlite")
             if outcome == "failed":
-                raise RuntimeError("could not estimate coverage; see run.log")
+                raise _InputRejected("Could not estimate coverage. Check the original VCF and retry.")
         return total, with_rsid
 
     def enrich(self, with_rsid: int) -> str:
@@ -993,7 +997,7 @@ class _Upload:
             if admission.storage_fault(e):
                 raise
             self.log(f"literature pipeline error: {e}")
-            return "Literature: error (see log)."
+            return "Literature unavailable."
 
     def process(self) -> str:
         prs_lock.service_owner(self.directory.parent)
@@ -1010,6 +1014,8 @@ class _Upload:
             message += " " + literature
         try:
             admission.recheck(self.directory)
+            if job := _get(self.job_id):
+                save_outcomes(self.directory, job)
             _publish_result(self.directory)
         except Exception:
             # A failure returning from activation cannot undo a visible switch.
@@ -1033,7 +1039,13 @@ def _run_job_body(job_id: str, input_path: Path) -> None:
             except Exception as exc:
                 message = ("Storage limit reached or write failed. Check space and inodes before "
                            "resubmitting with fresh permissions." if admission.storage_fault(exc) else str(exc))
-                terminal = {"state": "error", "message": message}
+                # Worker diagnostics can contain command lines, paths or private input.
+                public = "Upload failed. Verify the input and storage before retrying."
+                if admission.storage_fault(exc) or isinstance(exc, _InputRejected):
+                    public = message
+                elif isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+                    public = "Upload timed out. Check worker capacity before retrying."
+                terminal = {"state": "error", "message": message, "public_message": public}
                 if not isinstance(exc, _InputRejected):
                     with suppress(OSError):  # even a full volume must release the worker
                         worker.log(f"ERROR: {exc}")
@@ -1116,16 +1128,6 @@ class _McpSlashNormalizer:
 app.add_middleware(mcp_auth_server.WebappSessionMiddleware)
 # Outermost: normalize bare /mcp -> /mcp/ before routing so the mount serves both.
 app.add_middleware(_McpSlashNormalizer)
-
-
-def _read_log_tail(job_dir: Path) -> str:
-    log_path = job_dir / "run.log"
-    if not log_path.is_file():
-        return ""
-    with log_path.open("rb") as stream:
-        stream.seek(max(0, os.fstat(stream.fileno()).st_size - 65536))
-        lines = stream.read(65536).decode(errors="replace").splitlines()
-    return "\n".join(lines[-LOG_TAIL_LINES:])
 
 
 def _public_base_url(request: Request) -> str:
@@ -1436,21 +1438,17 @@ def status(job_id: str) -> JSONResponse:
         stages = artifacts.read(job_dir)
         downloads = [k for k in _ARTIFACTS if _artifact_path(job_id, k, stages) is not None]
 
-    # A recovered file can contain historical derived outputs in its log.
-    # Preserve diagnostics for a failed upload from this worker.
-    local = _get(job_id) if state == "error" else None
-    held = ((state == "error" and (local is None or local["state"] != "error"))
-            or (state == "done" and "sqlite" not in downloads))
-    phases, elapsed_total = phase_view(j, time.time())
+    recovered = read_outcomes(job_dir) if state == "done" and "started" not in j else None
+    phases, elapsed_total = phase_view(j, time.time(), recovered)
 
     return JSONResponse({
         "job_id": job_id,
         "state": state,
         "phase": j.get("phase", ""),
-        "message": j.get("message", ""),
+        "message": j.get("public_message", j.get("message", "")),
         "phases": phases,
         "elapsed_total": elapsed_total,
-        "log_tail": "" if held else _read_log_tail(job_dir),
+        "log_tail": "",  # Compatibility field. Child diagnostics stay local.
         "downloads": downloads,
         **({"literature": {key: value.public() for key, value in stages.items()}} if stages else {}),
     })

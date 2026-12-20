@@ -24,6 +24,13 @@ class UploadPageContract(unittest.TestCase):
         age = elements["age"][1]
         self.assertEqual((age["type"], age["min"], age["max"]), ("number", "0", "120"))
 
+    def test_optional_notice_is_separate_from_private_worker_diagnostics(self):
+        elements = Controls().element
+        self.assertIn("stepper", elements)
+        self.assertEqual(elements["optional-note"][1]["role"], "status")
+        self.assertIn("hidden", elements["optional-note"][1])
+        self.assertNotIn("log", elements)
+
     def test_cleanup_outcome_and_selection_have_independent_live_regions(self):
         elements = Controls().element
         self.assertEqual(elements["selection"][1]["role"], "status")

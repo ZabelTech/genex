@@ -31,7 +31,7 @@ SYMLINK_TARGET = Path("/data/symlink-target")
 A = fixture.INPUT_VCF.replace("chr1,length=15>", f"chr1,length={fixture.GRCH37_CHR1_LENGTH}>")
 B = A.replace("\tA\tG\t60", "\tA\tT\t60").replace("0/1:30", "1/1:30")
 # Catalogs are seeded, PRS absent, and the local PMID index deliberately has no hits.
-PHASES = [
+LEGACY_PHASES = [
     ("normalize", "Normalize", "done"),
     ("annotate", "Annotate rsIDs", "done"),
     ("build_db", "Build database", "done"),
@@ -42,6 +42,29 @@ PHASES = [
     ("metadata", "PubMed metadata", "skipped"),
     ("fulltext", "Full text", "skipped"),
 ]
+PHASES = [*LEGACY_PHASES[:6],
+          ("allele_freq", "Allele frequencies", "done"),
+          ("genome_summary", "Genome summary", "done"),
+          *LEGACY_PHASES[6:]]
+
+
+def check_projection(status, *, layout="current-11", recovered=False, unknown=False):
+    """Use the declared fixture, never choose an oracle from the observed rows."""
+    assert layout in ("current-11", "legacy-9")
+    if layout == "current-11":
+        assert status["log_tail"] == ""
+        expected = PHASES
+    else:
+        expected = [] if recovered else LEGACY_PHASES
+    if unknown:
+        assert recovered and layout == "current-11"
+        expected = [(key, label, "unknown") for key, label, _ in PHASES]
+    assert status["phase"] == ("" if recovered else "done")
+    rows = [(row["key"], row["label"], row["status"]) for row in status["phases"]]
+    assert rows == expected, rows
+    if recovered:
+        assert status["elapsed_total"] is None
+        assert all(row["elapsed"] is None and "progress" not in row for row in status["phases"])
 
 
 def seed():
@@ -212,11 +235,11 @@ def published(http, job, name):
     def finished():
         status = get(http, "/status/" + job)
         state = status["state"]
-        phases = [(row["key"], row["label"], row["status"]) for row in status["phases"]]
         if state in ("queued", "running"):
             assert not status["downloads"]
             return False
-        assert state == status["phase"] == "done" and phases == PHASES, (state, status["phase"], phases)
+        assert state == "done", state
+        check_projection(status)
         assert sorted(status["downloads"]) == ["pmids", "sqlite", "vcf"]
         return True
 
@@ -275,7 +298,7 @@ def resume(http):
         "selection_state": "active"}
     status = get(http, "/status/" + interrupted)
     assert status["state"] == "error" and status["downloads"] == []
-    assert status["phase"] == "" and status["phases"] == [] and status["elapsed_total"] is None
+    check_projection(status, recovered=True, unknown=True)
     expect(http.get(f"/download/{interrupted}/sqlite"), 404)
     check_variant(http, "A")
     session = Session(http)
@@ -332,7 +355,7 @@ def run(step, commit):
                 "job_id": previous, "active_job_id": previous, "selection_state": "active"}
             status = get(http, "/status/" + previous)
             assert status["state"] == "done" and "sqlite" in status["downloads"]
-            assert status["phase"] == "" and status["phases"] == [] and status["elapsed_total"] is None
+            check_projection(status, recovered=True)
             expect(http.get(f"/download/{previous}/sqlite"), 200)
             check_variant(http, "A")
             (DATA / "publish.pause").touch()
