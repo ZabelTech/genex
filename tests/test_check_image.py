@@ -30,8 +30,8 @@ class ImageCheckTest(unittest.TestCase):
     def assert_probes(self, image):
         self.runtime.assert_called_once_with(image, COMMIT, SCRIPTS)
         self.assertEqual(self.scenario.call_args_list, [
-            call(image, COMMIT, SCRIPTS, interrupted=True),
-            call(image, COMMIT, SCRIPTS, interrupted=False),
+            call(image, COMMIT, SCRIPTS, interrupted=True, scratch=None),
+            call(image, COMMIT, SCRIPTS, interrupted=False, scratch=None),
         ])
 
     def assert_rejected(self, image, message):
@@ -102,3 +102,74 @@ class ImageCheckTest(unittest.TestCase):
         self.docker.side_effect = subprocess.CalledProcessError(1, "docker image inspect")
         self.assert_rejected(IMAGE_ID, "Cannot inspect local image")
         self.assertEqual(self.docker.call_count, 1)
+
+
+class ArchiveTests(unittest.TestCase):
+    def archive(self, *, variant=False, duplicate=False, corrupt=False, wrong_layer=False):
+        import gzip
+        import hashlib
+        from io import BytesIO
+        import tarfile
+
+        archive = BytesIO()
+        with tarfile.open(fileobj=archive, mode="w") as tar:
+            def add(name, data):
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                tar.addfile(info, BytesIO(data))
+
+            def blob(kind, value):
+                data = value if isinstance(value, bytes) else json.dumps(value).encode()
+                digest = hashlib.sha256(data).hexdigest()
+                add("blobs/sha256/" + digest, b"x" * len(data) if corrupt and kind.endswith("gzip") else data)
+                return dict(mediaType="application/vnd.oci.image." + kind, size=len(data), digest="sha256:" + digest)
+
+            layer = blob("layer.v1.tar+gzip", gzip.compress(b"contents"))
+            diff = IMAGE_ID if wrong_layer else "sha256:" + hashlib.sha256(b"contents").hexdigest()
+            config = blob("config.v1+json",
+                          dict(os="linux", architecture="arm64" if variant else "amd64",
+                               config=dict(Env=["GIT_COMMIT_SHA=" + COMMIT]), rootfs=dict(diff_ids=[diff])))
+            child = blob("manifest.v1+json", dict(config=config, layers=[layer]))
+            child.update(platform=dict(os="linux", architecture="amd64"))
+            root = blob("index.v1+json", dict(manifests=[child] * (2 if duplicate else 1)))
+            add("index.json", json.dumps(dict(manifests=[root])).encode())
+        archive.seek(0)
+        return self.enterContext(tarfile.open(fileobj=archive)), root["digest"], child["digest"], config["digest"]
+
+    def test_index_child_config_and_layer_relationships(self):
+        archive, local, child, config = self.archive()
+        record = check_image.read_oci(archive, local, COMMIT)
+        self.assertEqual((record["local_id"], record["manifest"], record["config"]), (local, child, config))
+        for substitution in (child, config):
+            with self.assertRaises(ValueError):
+                check_image.read_oci(archive, substitution, COMMIT)
+        with self.assertRaises(ValueError):
+            check_image.read_oci(archive, local, "f" * 40)
+        for change in ("variant", "duplicate", "corrupt", "wrong_layer"):
+            archive, local, *_ = self.archive(**{change: True})
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                check_image.read_oci(archive, local, COMMIT)
+
+    def test_new_bind_backing_only_and_no_cleanup_after_failed_volume_removal(self):
+        import tempfile
+        from pathlib import Path
+
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        keep = scratch / "preserve"
+        keep.touch()
+        docker = self.enterContext(patch.object(check_image, "docker"))
+        docker.return_value.stdout = b"a"*64 + b"\n"
+        name, device = check_image.fresh_volume(scratch)
+        self.assertIn(f"device={device}", docker.call_args.args)
+        self.assertEqual(device.parent.parent, scratch)
+        self.assertEqual(device.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(device.parent.stat().st_mode & 0o777, 0o700)
+        docker.side_effect = subprocess.CalledProcessError(1, ["docker"])
+        with self.assertRaises(subprocess.CalledProcessError):
+            check_image.discard_volume(name, device, IMAGE_ID)
+        self.assertTrue(device.is_dir())
+        docker.side_effect = None
+        check_image.discard_volume(name, device, IMAGE_ID)
+        self.assertIn("--network=none", docker.call_args.args)
+        self.assertIn("--pull=never", docker.call_args.args)
+        self.assertEqual(list(scratch.iterdir()), [keep])

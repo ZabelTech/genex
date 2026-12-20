@@ -420,7 +420,14 @@ def restore() -> None:
     from tests import image_service as probe
 
     assert fingerprint(manifest(ROOT)) == os.environ["SOURCE_SHA256"]
-    active, = [j.name for j in UPLOADS.iterdir() if j.is_dir() and probe.meta(j.name)["subject_name"] == "A"]
+    # Simulate operator withdrawal of B's provenance. Old readers have no
+    # coverage guard. Quarantine the whole job on this clone before startup.
+    jobs = {probe.meta(j.name)["subject_name"]: j for j in UPLOADS.iterdir() if j.is_dir()}
+    active, withheld = jobs["A"].name, jobs["B"]
+    assert {j.name for j in UPLOADS.iterdir() if j.is_dir()} == {active, withheld.name}
+    held = ROOT / "held"
+    withheld.rename(held)
+    before = manifest(held)
     if (UPLOADS / ".active.json").exists():
         assert json.loads((UPLOADS / ".active.json").read_text())["job_id"] == active
         activate(active)  # cp changed the result inode
@@ -428,6 +435,9 @@ def restore() -> None:
         probe.wait_until("old catalog copy refresh", lambda: prs_store.precompute_fresh(
             str(UPLOADS / active / RESULT), str(PRS)))
         compare(http, active, "A", prior=True, restored=True)
+        for kind in ("sqlite", "vcf", "pmids"):
+            probe.expect(http.get(f"/download/{withheld.name}/{kind}"), 404)
+    assert manifest(held) == before
     disk("restored")
 
 
@@ -699,8 +709,12 @@ def forward() -> None:
 
 
 def rehearse(old: str, candidate: str, volume: str | None, expected: str | None,
-             old_commit: str, candidate_commit: str) -> None:
-    from tests.check_image import verify_image
+             old_commit: str, candidate_commit: str, *, scratch: Path | None = None,
+             receipt: Path | None = None, run_id: str | None = None) -> None:
+    from tests.check_image import discard_volume, fresh_volume, image_record, verify_image, write_receipt
+
+    if bool(receipt) != bool(run_id) or not __debug__:
+        raise ValueError("Require Python assertions and supply both --receipt and --run-id or neither")
 
     if candidate_commit != subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip():
         raise ValueError("Check out the candidate commit before archiving the probes")
@@ -714,9 +728,6 @@ def rehearse(old: str, candidate: str, volume: str | None, expected: str | None,
         "tests/service_client.py", "tests/rehearse_migration.py"])
     print("Probe archive sha256", hashlib.sha256(scripts).hexdigest(), flush=True)
 
-    def fresh() -> str:
-        return subprocess.check_output(["docker", "volume", "create"], text=True).strip()
-
     def run(image: str, mount: str, command: str, *extra: str, capture: bool = False) -> bytes:
         result = subprocess.run(
             ["docker", "run", "--rm", "-i", "--pull=never", "--network=none", "-v", mount,
@@ -729,8 +740,8 @@ def rehearse(old: str, candidate: str, volume: str | None, expected: str | None,
     if (volume is None) != (expected is None):
         raise ValueError("Supply both fixture volume ID and manifest hash, or neither")
     if volume is None:
-        volume = fresh()
-        print("Retain rollback", old, volume, flush=True)
+        volume, backing = fresh_volume(scratch)
+        print("Retain rollback", old, volume, "backing", backing, flush=True)
         run(old, volume + ":/data", "python -c 'from tests.image_service import seed; seed()'; exec /app/entrypoint.sh " +
             invoke + "seed_old; seed_old()'")
     else:
@@ -750,21 +761,31 @@ def rehearse(old: str, candidate: str, volume: str | None, expected: str | None,
         raise ValueError("Wrong rollback fixture")
     run(candidate, source, invoke + "preflight; preflight()'", "--user", "appuser",
         "-e", "SOURCE_SHA256=" + digest)
+    copies = []
     for step, image in (("forward", candidate), ("forward", candidate), ("restore", old)):
         start = time.monotonic()
-        copy = fresh()
+        copy, device = fresh_volume(scratch)
         print(step, image, copy, flush=True)
         try:
             run(image, copy + ":/data", "cp -a /source/. /data/; chown appuser /data; exec /app/entrypoint.sh " +
                 invoke + f"{step}; {step}()'", "-v", volume + ":/source:ro",
                 "-e", "SOURCE_SHA256=" + digest)
-            print(step, "seconds", time.monotonic() - start, flush=True)
+            elapsed = time.monotonic() - start
+            copies.append(dict(step=step, image=image, volume=copy, seconds=elapsed))
+            print(step, "seconds", elapsed, flush=True)
         finally:
-            subprocess.run(["docker", "volume", "rm", copy], check=True)
+            discard_volume(copy, device, candidate)
     start = time.monotonic()
-    if verify_source() != digest:
+    after = verify_source()
+    if after != digest:
         raise AssertionError("Rollback fixture changed")
     print("Read-only rollback probe seconds", time.monotonic() - start)
+    if receipt:
+        write_receipt(receipt, dict(
+            version=1, run=run_id, candidate=candidate_commit, local_id=candidate,
+            probes=hashlib.sha256(scripts).hexdigest(),
+            previous=image_record(old, old_commit, scratch),
+            source=volume, before=digest, after=after, copies=copies))
 
 
 def _private_inventory(args: argparse.Namespace) -> None:
@@ -817,9 +838,13 @@ def main() -> None:
     exercise.add_argument("--candidate-commit", required=True)
     exercise.add_argument("--volume")
     exercise.add_argument("--sha256")
+    if "rehearse" in sys.argv:
+        from tests.check_image import add_receipt_options
+        add_receipt_options(exercise)
     args = parser.parse_args()
     if args.mode == "rehearse":
-        rehearse(args.old, args.candidate, args.volume, args.sha256, args.old_commit, args.candidate_commit)
+        rehearse(args.old, args.candidate, args.volume, args.sha256, args.old_commit, args.candidate_commit,
+                 scratch=args.scratch, receipt=args.receipt, run_id=args.run_id)
     else:
         try:
             _private_inventory(args)

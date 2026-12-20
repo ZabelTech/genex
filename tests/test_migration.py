@@ -281,3 +281,45 @@ class MigrationTests(unittest.TestCase):
         with self.assertRaises(GenoscopeError):
             publication.activate(uploads, "B", adopt_legacy=True)
         self.assertEqual(publication.resolve(uploads).job_id, "A")
+
+
+class MigrationReceiptTests(unittest.TestCase):
+    def test_receipt_requires_verified_source_and_separate_restore_clone(self):
+        import json
+        from tests import check_image, rehearse_migration
+
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        old, image = ("sha256:" + char * 64 for char in "ab")
+        previous, candidate = ("1"*40, "2"*40)
+        source, digest = "f"*64, "d"*64
+        invoke = self.enterContext(patch.object(rehearse_migration.subprocess, "run"))
+        self.enterContext(patch.object(rehearse_migration.subprocess, "check_output",
+                                       side_effect=[candidate, b"probes"] * 2))
+        self.enterContext(patch.object(check_image, "verify_image"))
+        self.enterContext(patch.object(check_image, "image_record", return_value={"local_id": old}))
+        devices = [(char*64, None) for char in "123456"]
+        self.enterContext(patch.object(check_image, "fresh_volume", side_effect=devices))
+        discard = self.enterContext(patch.object(check_image, "discard_volume"))
+        for index, final in enumerate((digest, "9"*64)):
+            receipt = directory / str(index)
+            # Volume inspect, source verification, preflight, three clones, final read.
+            from subprocess import CompletedProcess
+            invoke.side_effect = [CompletedProcess([], 0, stdout=value.encode())
+                                  for value in ("", digest, "", "", "", "", final)]
+            args = old, image, source, digest, previous, candidate
+            if final != digest:
+                with self.assertRaisesRegex(AssertionError, "fixture changed"):
+                    rehearse_migration.rehearse(*args, receipt=receipt, run_id="test")
+                self.assertFalse(receipt.exists())
+                continue
+            rehearse_migration.rehearse(*args, receipt=receipt, run_id="test")
+            data = json.loads(receipt.read_bytes())
+            self.assertEqual(data["source"], source)
+            self.assertEqual(data["before"], data["after"])
+            self.assertEqual([copy["image"] for copy in data["copies"]], [image, image, old])
+            self.assertEqual([copy["volume"] for copy in data["copies"]], [d[0] for d in devices[:3]])
+        self.assertEqual([item.args[0] for item in discard.call_args_list], [d[0] for d in devices])
+        for item in invoke.call_args_list:
+            for field in item.args[0]:
+                if field.startswith(source + ":"):
+                    self.assertTrue(field.endswith(":ro"))
