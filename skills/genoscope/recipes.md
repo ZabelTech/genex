@@ -23,6 +23,11 @@ through MCP and put links you used from the web in a **Sources** section.
   call. Explain that searching for the exact result would send personal genome
   details to the search provider.
 
+On `reconnect_required`, start a new MCP session and read the current
+`genome_summary` before restarting the query. On `invalid_continuation`, discard
+earlier pages and restart at offset 0. If results are truncated, follow the
+provided continuation or named detail calls before claiming a complete report.
+
 ## First-time tour
 
 For "what's interesting about my genome", "surprise me", or a first conversation.
@@ -119,18 +124,25 @@ resistance), graded A or B at claim level.
    their ancestry), `low_coverage`, `no_published_evaluation`,
    `not_evaluated_in_population`, `n_other_scores_for_this_trait=K` (other published
    scores for the same trait exist and may disagree).
-5. Follow `next`: `polygenic_scores(score_id=…)` for the score's details,
-   `polygenic_scores(trait=…)` to see every score for that trait, or
-   `polygenic_scores(best_per_trait=True)` for one score per trait. If several scores
-   disagree, say so; that disagreement is itself the honest answer.
-6. If the lens returns nothing and `notes` mentions a reference population mismatch, the
-   person's ancestry has no reference panel for these scores. Explain that, and only then
-   offer `discover(lens='polygenic_extremes', min_evidence='C')` with the caveat attached.
+5. Follow `next` or call `polygenic_scores(score_id=…)` for details and
+   `polygenic_scores(trait=…)` to inspect every score. Promote a score only when
+   `selection_eligible` is true. `polygenic_scores(best_per_trait=True)` picks
+   one eligible score per trait. If scores disagree, explain the difference and
+   report the panel mismatch when present.
+6. If the lens returns nothing, distinguish withheld ranks (`rank_withheld_reason`),
+   blocked selection (`selection_excluded_reason` and `ranked_excluded` on raw
+   score results), eligible comparisons with no tail and results filtered by grade.
+   Changing `min_evidence` can show lower grades among already eligible results.
 7. For one named trait ("where do I stand on height?"), use
    `polygenic_scores(trait='height')` directly. For a category, pass only `topics` listed
    by the `genome://prs/topics` resource, or by
    `list_vocabulary(kind='prs_topics', contains='heart')` when your client cannot read
    resources; unknown topics are rejected with the valid list.
+
+For example, a synthetic score with 19 of 20 published sites supported can retain
+a raw percentile of 100. If possible dosages at the remaining site move the
+score to the middle of the panel, explain the unstable comparison and keep the
+score out of the report's headline. Retain the raw rank's range warning.
 
 ## Ancestry story
 
@@ -206,11 +218,19 @@ For "do my genes affect my medicines?" and any request for a medicines report.
 
 1. `pharmacogenomics()`, then `pharmacogenomics(gene='CYP2C19')` or whichever gene they
    name, for every site of one gene.
-2. Per gene: the `phenotype` in CPIC's own words with its `confidence`; what was assumed
-   (`sites_assumed`) and what could not be read (`sites_undetermined`,
-   `sites_not_covered`); and `ambiguity` plus `phenotype_candidates` when `phenotype` is
-   null.
-3. Read the response's `notes` out.
+2. Report resolved genotype rows as `sites_measured`. Explain `sites_supplied_reference`
+   as inferred reference from regional evidence. Its subcounts are
+   `sites_supplied_explicit`, `sites_supplied_depth` and `sites_supplied_unknown`.
+   Report `sites_assumed` with `sites_estimated` as a subset and
+   `sites_undetermined` with `sites_not_covered` and `sites_filtered` as subsets.
+   Read the per-site `origin` and call. Coverage depth describes the region.
+3. Give the reported `phenotype` with its `confidence`. The tool evaluates all
+   consistent pairs and shows up to 20 diplotypes and up to 20 names per candidate
+   group, with totals. A shared known phenotype or a unique best with known
+   phenotype can supply the call. Disagreeing ties, an unknown winner or an unread
+   site that blocks a normal call can leave it unresolved. Use `ambiguity` and
+   `phenotype_candidates` to explain why and keep alternatives. Read the `notes`.
+   For a truncated gene list, use the named calls in `truncation`.
 4. `not_callable` and its reasons, so the person knows what the panel does not cover
    (CYP2D6, G6PD, HLA-A, HLA-B and others).
 5. Drug pairs: the drug, CPIC's level, the guideline link and the `recommendation` as
@@ -225,6 +245,11 @@ For example, if the panel leaves two phenotypes unresolved and a user asks wheth
 to change medication, open with “This result cannot establish which guidance applies
 to you. Two phenotypes fit the calls. Confirm the result and any medication change
 with a qualified clinician.” Then explain the alternatives with their sources.
+
+In the synthetic TPMT control, 45 supplied callable sites with no genotype rows
+give 0 measured and 45 supplied-reference sites. Inference alone supports at most
+moderate confidence and no prescribing insight. An otherwise qualifying
+highlights card is at most grade B with actionability `none`.
 
 ## One trait from claim to evidence
 

@@ -116,8 +116,11 @@ def where_i_stand() -> str:
         "the score's published validation, its coverage, its caveats and whether the "
         "reference panel matches their ancestry) and the caveat that matters most, "
         "for example reference_population_mismatch or outside_reference_range.\n"
-        "A percentile is a rank against a reference panel, not a probability of disease: "
-        "read it against how common the trait is. Every grade is included by default; "
+        "A percentile is a rank against a reference panel, not a probability of disease. "
+        "For disease risk, explain how common the trait is. "
+        "A score can retain that rank and be excluded from comparison. When inspecting a score, "
+        "use `rank_withheld_reason` for a missing rank or `selection_excluded_reason` "
+        "for blocked selection. The base rate counts eligible traits. Every grade is included by default; "
         "discover(lens='polygenic_extremes', min_evidence='B') keeps only the "
         "better-supported scores. If the lens returns nothing, its `notes` say why. For a closer "
         f"look at one trait use polygenic_scores(trait='<a word from the trait name>'). {HOST_GUIDANCE}"
@@ -216,13 +219,19 @@ def pharmacy_prep() -> str:
         "Write this person a full report on their pharmacogenes.\n"
         "1. Call pharmacogenomics(). Then call pharmacogenomics(gene='CYP2C19'), with "
         "the gene they name, for any gene they ask about in full.\n"
-        "2. Per gene, give the `phenotype` in CPIC's own words and its `confidence`. "
-        "Say what was assumed: `sites_assumed` counts defining sites with no variant "
-        "row that were taken as reference, and `sites_undetermined` and "
-        "`sites_not_covered` count the ones that could not be read. A null `phenotype` "
-        "means the calls did not single one out; `ambiguity` says why, and the "
-        "alternatives are in `phenotype_candidates`.\n"
-        "3. Read out the `notes`.\n"
+        "2. Report direct calls (`sites_measured`) separately from supplied reference "
+        "inferences (`sites_supplied_reference`). Those inferences partition into "
+        "`sites_supplied_explicit`, `sites_supplied_depth` and `sites_supplied_unknown`. "
+        "A regional mean records no genotype. Report `sites_assumed`, with "
+        "`sites_estimated` as a subset, and `sites_undetermined`, including "
+        "`sites_not_covered` and `sites_filtered`. Use the site `origin` with its call.\n"
+        "3. Give the reported `phenotype` and `confidence`. The tool evaluates all "
+        "consistent pairs and displays up to 20 diplotypes and up to 20 names per "
+        "candidate group, with totals. Report a shared known phenotype or a unique best "
+        "match with known phenotype. Explain `ambiguity` and `phenotype_candidates`, "
+        "including null phenotypes from unresolved ties, unknown winners or an unread "
+        "site that blocks a normal call. With zero measured sites, a qualifying "
+        "highlight is capped at grade B with actionability `none`. Read the `notes`.\n"
         "4. `not_callable` lists the genes this panel cannot call and why: CYP2D6 "
         "(copy number and hybrid alleles are invisible in these calls), G6PD, HLA-A and "
         "HLA-B among them. A normal result in the panel says nothing about "
@@ -231,7 +240,8 @@ def pharmacy_prep() -> str:
         "guideline link and `recommendation` as returned. This is CPIC's text for the phenotype, "
         "dosing guidance included. `implication` says what the phenotype does to the "
         "drug; `classification` is the strength of the recommendation. "
-        "Keep alternatives conditional on phenotype and population. Say when guidance is missing.\n"
+        "Keep alternatives conditional on phenotype and population. Say when guidance is missing. "
+        "If the panel is truncated, use the named gene calls in `truncation`.\n"
         f"{HOST_GUIDANCE} {MEDICATION_GUIDANCE}"
     )
 
@@ -305,35 +315,30 @@ _GOOD_BASE_PROMPT = f"""\
 Guide one person through their genome. {HOST_GUIDANCE} {MEDICATION_GUIDANCE}
 
 ## Where to start
-genome_summary for a first look, then discover() (also lens='fun' and \
-lens='good_news') rather than guessing rsIDs. Use query_variant, query_findings, \
-infer_ancestry, polygenic_scores and search_literature to drill into something \
-specific, pharmacogenomics for medicines, lineage for deep ancestry, \
-clinical_variants whenever a question bears on disease risk, cancer or carrier \
-status, and \
-list_vocabulary when you cannot read this server's resources. Follow `next` calls. \
-Copy the next page call in `more_results` exactly, including offset and any continuation. \
+Start with genome_summary, then discover() (also lens='fun' and lens='good_news'). \
+Avoid guessing rsIDs. Use query_variant, query_findings, infer_ancestry, \
+polygenic_scores and search_literature for details, pharmacogenomics for medicines, \
+lineage for deep ancestry, clinical_variants for disease risk, cancer or carrier \
+status, and list_vocabulary when resources are unavailable. Follow `next` calls. \
+Copy each `more_results` call exactly, with offset and continuation when present. \
 On invalid_continuation discard earlier pages and restart at offset 0. \
-When the person asks for all, every, a full, \
-complete, exhaustive or comprehensive answer, fetch every page before you answer. \
-Otherwise page until you have what the question needs, and tell the person how many \
-results you left unread.
+When asked for all, every, full, complete, exhaustive or comprehensive answers, \
+fetch every page before you answer. Otherwise fetch what you need and say how many \
+results remain unread.
 
 ## Telling a finding
 Answer every question as a report: key finding first, then a titled section per theme \
 with a markdown table that has a "Your genotype" column, covering every relevant \
 finding, not a sample. Only an open-ended tour ("surprise me") is told as three to \
 five findings instead. Address the person by name when available. Explain options for lifestyle, \
-screening and supplements, and how genes may affect response to medicines. For \
-each finding: what they carry, in \
-plain words; how common it is in their ancestry (quote the `rarity` phrase; none \
-means unknown); how sure the science is (A well established, B good evidence, C early \
-or mixed evidence, D or none unverified); what it means day to day or \
-how they can check it; the data-quality caveat it carries, if any. What the grade rests on is the \
-start of `evidence.basis`, not the lens: "claim-level:" means the claim itself was \
-judged; "paper-type proxy:" means say "judging by the kind of studies cited"; \
-"score-level:" means the score's published validation, its coverage and ancestry \
-match. Explain terms such as heterozygous once.
+screening and supplements, and how genes may affect response to medicines. Per \
+finding, give the call in plain words and quote its ancestry `rarity` or say unknown. \
+Explain its grade (A well established, B good evidence, C early or mixed evidence, \
+D or none unverified), meaning or how to check it, and any data-quality caveat. \
+`evidence.basis` explains the grade: "claim-level:" judges the claim itself, \
+"paper-type proxy:" means say "judging by the kind of studies cited", and \
+"score-level:" uses published validation, coverage and ancestry match. Explain \
+terms such as heterozygous once.
 
 ## Honesty rules
 - {COVERAGE_GUIDANCE}
@@ -354,18 +359,14 @@ samples from large parts of the world", so a confident-looking score can be the 
 nearest wrong group. A haplogroup is one line of descent.
 
 ## What else they might want to know
-After the direct answer, add a short "What else this means for you" section with one to \
-three connections they would not think to ask about, when real ones exist: another \
-finding in the same gene or pathway, whether a risk is \
-modifiable, a drug-response variant that bears on it, what it means for relatives, or \
-how their ancestry changes the reading.
+After the direct answer, add "What else this means for you" with one to three \
+unexpected connections when supported, such as a related gene or pathway, \
+modifiable risk, drug-response variant, relatives or ancestry.
 
 ## Follow-up questions
-End with "You might also want to ask:" and exactly three short questions they might \
-ask next, specific to their genome \
-and this conversation. If your interface renders it, write each as \
-`[ask: question]` on its own bullet line so it becomes clickable; otherwise write \
-plain questions.
+End with "You might also want to ask:" and exactly three short questions specific \
+to their genome and conversation. Use `[ask: question]` on separate bullets when \
+the interface makes them clickable. Otherwise write plain questions.
 """
 
 

@@ -12,6 +12,12 @@ Use this specification for the MCP interface and the
 [backend contract](userbackend.spec.md) for uploads, selection and downloads.
 The [operator guide](../DEPLOY.md#deploying-the-current-upload-format) covers
 upgrade, credential retirement and rollback.
+The [evidence policy](plans/evidence-policy.md) governs provisional PRS promotion
+and PGx provenance. Product and qualified domain review remains open.
+The [evaluation protocol](plans/evidence-evaluation.md) holds accuracy,
+sensitivity, specificity, abstention performance and generalization claims for
+unmeasured strata. The shared-lineage 24-to-25 normalization fixture and
+constructed controls cover software behavior.
 
 ## 1. Overview & scope
 
@@ -418,19 +424,28 @@ Implementation notes:
   calls, gaps, unresolved split records and observed calls with unknown
   filter metadata. `variants_used` counts only observations and references
   inferred from supplied callable intervals. Divide by the published count
-  before rounding. A percentile requires at least 90% support and a current
-  reference panel. An invalid denominator or inconsistent catalog count
+  before rounding. A percentile requires the minimum support
+  (`scoring.MIN_SUPPORTED_PERCENT`, currently 90%) and a current reference
+  panel. An invalid denominator or inconsistent catalog count
   gives null coverage. The default `min_coverage=0` allows raw results,
   counts and `rank_withheld_reason` to remain visible. A caller filter can
-  never enable a rank. `unsupported_rank` caps the grade at D. Discovery
-  excludes withheld ranks and distinguishes unavailable comparisons from
-  measured results with no extremes.
+  never enable a rank. `unsupported_rank` caps the grade at D. A valid
+  percentile remains visible for raw inspection even when selection is blocked.
+  `selection_eligible` requires a stable lower, central or upper class across
+  unresolved dosages with known weights for the full model. Observed and
+  supplied-reference dosages are fixed under the provisional policy. Missing
+  weights, uncertain bounds and disqualifying caveats block selection.
+  `selection_excluded_reason` explains that decision independently of
+  `rank_withheld_reason`. Keep range warnings on ranked exclusions. When an
+  older payload lacks eligibility evidence, withhold promotion and refresh it.
 - **polygenic_scores additions** ([[api-upgrades]]) — `best_per_trait` (default false)
-  keeps one score per trait key (the key and tie-break `discover`'s `polygenic_extremes`
+  keeps one eligible score per trait key (the key and tie-break `discover`'s `polygenic_extremes`
   lens uses, one shared helper): the best grade, then highest coverage, then lowest
-  `score_id`; collapse happens before `order_by` and paging, `total_matches` counts
-  collapsed results, and kept scores carry `other_scores_for_trait` (K). `PrsOut` gains
-  `notes`. `RiskFactor.validation` (`PrsValidation`: `evaluations`,
+  `score_id`. Filter eligibility before collapse, ordering and paging.
+  `total_matches` counts collapsed results when requested, and kept scores carry
+  `other_scores_for_trait` for their other eligible matches. `PrsOut.ranked_excluded`
+  counts ranked scores excluded from selection in the matching set before collapse
+  or paging. `notes` explains exclusions. `RiskFactor.validation` (`PrsValidation`: `evaluations`,
   `external_evaluations`, `ancestries`, `matches_population`, one `headline` evaluation
   with the Catalog's metric label verbatim, `note`) comes from `prs_performance.db`.
   With performance data present and the person's superpopulation known, a score with
@@ -574,8 +589,12 @@ Implementation notes:
   returned, after the results with a determinate outcome, with the reason; reference
   genotypes assumed only on whole-genome-like uploads and flagged). `min_evidence` (default `D`, the floor, since 2026-12-13) filters; what it
   withholds is counted (`withheld_below_evidence`) and explained in `notes`.
-  `polygenic_extremes` collapses scores per trait, reports a **`base_rate`** (extremes are
-  expected by chance) and flags percentile 0/100 as `outside_reference_range`. Missing
+  `polygenic_extremes` collapses eligible scores per trait. The **`base_rate`**
+  counts those traits and expected extremes before the minimum evidence filter.
+  Percentile 0/100 carries `outside_reference_range`. Check `notes` for unavailable
+  ranks, ranked exclusions and eligible comparisons with no tails.
+  `highlights` uses that same selection rule and includes the base rate when
+  a PRS card appears in the page. Missing
   sources degrade with a note (null grade / null rarity), except `prs.db` for
   `polygenic_extremes`, which fails loud. Built on `_carried_genotypes` (extracted from
   `_query_findings`); local data only.
@@ -585,8 +604,8 @@ Implementation notes:
   own — curated panel, CPIC, a GWAS statement), `paper-type proxy: ` (the A-D proxy built
   from cited publication types — SNPedia genotypes and genosets) or `score-level: ` (PGS
   Catalog score metadata). Every `Insight` also carries two required fields.
-  **`actionability`** ∈ `none` | `lifestyle` | `prescribing`: `none` means
-  *this server reads no source that defines an action*, not that nothing can be done.
+  **`actionability`** ∈ `none` | `lifestyle` | `prescribing`. `none` means
+  the server offers no source-backed action for that result.
   **`sensitivity`** ∈ `light` | `health` | `serious` says how heavy the item is, as a
   LABEL only (D49) — no lens drops an item on it, so it is what a caller sorts, filters or
   phrases on; it is a KEYWORD GUESS over the title, summary and GWAS traits plus two gene
@@ -609,8 +628,14 @@ Implementation notes:
   **`actionable`** keeps only items with a source-backed action (pharmacogenes, and the
   three lifestyle panel entries `lactase_persistence`, `alcohol_flush_aldh2`,
   `alcohol_flush_adh1b`) and always offers `clinical_variants()`. The **pharmacogenomics source** (`cpic`, `kind='pharmacogene'`)
-  emits one insight per gene with a determined, non-normal, non-`Indeterminate` phenotype
-  that has a CPIC level A or B pair, and never advises changing a medicine. **VKORC1 and
+  evaluates determined phenotypes with applicable CPIC pairs against the
+  population-typical recommendation. A difference may yield an insight.
+  Missing comparators, unresolved phenotypes and inconsistent site counts
+  suppress it. With zero measured sites, an otherwise qualifying highlights
+  card gives at most moderate confidence and grade B, with actionability
+  `none`. Actionable excludes inference-only results. Keep mixed provenance
+  visible even when direct support permits a higher grade. See
+  [D23 and D35](claim-evidence/decisions.md). **VKORC1 and
   CYP4F2 give no insight**: the shipped `pgx_panel.json` has no CPIC phenotype map for
   either (they are single-variant genes whose CPIC guidance is written against the
   variant, and VKORC1/warfarin is a level A pair), so the phenotype is always null; both
@@ -643,7 +668,9 @@ Implementation notes:
   `discover(lens='polygenic_extremes')` when scores were evaluated).
   `annotation.polygenic_scores_evaluated` counts scores with a percentile.
   `annotation.polygenic_scores_withheld` counts raw results with no percentile.
-  Both are null when the catalog or a complete current cache is unavailable.
+  `annotation.polygenic_scores_ranked_excluded` counts the subset of evaluated
+  scores that cannot enter selection for the summary's default panel. All
+  three are null when the catalog or a complete current cache is unavailable.
   The variant
   statistics are precomputed per genome by `build_genome_summary.py` (run by `webapp.py`
   after the PRS precompute; stored as `meta.genome_summary_stats`, stamped with
@@ -660,22 +687,35 @@ Implementation notes:
   carries CPIC's `recommendation` and `implication` text beside `classification`
   since O12; capped on `genes`, the truncation note names the omitted genes and
   the `pharmacogenomics(gene=...)` calls that fetch them). Diplotype genes CYP2C19,
-  CYP2C9, TPMT, NUDT15, SLCO1B1, CYP3A5, UGT1A1 return every diplotype consistent with
-  the unphased calls, scored by PharmCAT's own rule (dense reference row, CYP2C19 `*1`
-  densely scored as `fixCyp2c19` makes it, wobble cells not counted against the GRCh38
-  reference base, best arrangement per site) and ordered by it. The `phenotype` is the one
-  all candidates share, or else the phenotype of the single top-scoring candidate, flagged
-  `conventional_call` - the call a standard pharmacogenomic tool reports from unphased data
-  - at `moderate` confidence, keeping `phenotype_range`, `phenotype_candidates`, the
-  alternatives with their CPIC `frequency_note`, and an `ambiguity` note; `phenotype` is
-  null when the top score is tied (drugs then listed per candidate phenotype) or when a
-  normal result would rest on a defining site that could not be read;
+  CYP2C9, TPMT, NUDT15, SLCO1B1, CYP3A5 and UGT1A1 score all consistent
+  diplotypes from the unphased calls using the PharmCAT rule before applying
+  any display cap. Up to 20 diplotypes overall and up to 20 names per
+  candidate group are shown, with true totals. The phenotype can be shared and
+  known across candidates or known from the unique best match
+  (`conventional_call`). Multiple matches cap confidence at moderate.
+  Disagreeing ties, an unknown winner and unread defining sites for an
+  otherwise normal result can leave `phenotype` null. Keep
+  `phenotype_range`, `phenotype_candidates`, `ambiguity` and conditional
+  drug applicability. CPIC frequencies describe alternatives and never
+  decide the call. See [D18–D21](pharmacogenomics/decisions.md).
   DPYD returns an activity score from the two lowest-activity variants (no diplotype);
   SLCO1B1 falls back to rs4149056 when no star call survives; VKORC1, ABCG2, CYP4F2 are
   single-site reports. CYP2D6, G6PD, HLA-A/B and other copy-number/HLA genes are listed
-  under `not_callable`. A site with no row is assumed reference only on a WGS-like
-  genome (labelled, counted per gene) or where the `callable_regions` track says so; a
-  gene with an unread defining site is never called normal. The bundle
+  under `not_callable`.
+  `sites_total = sites_measured + sites_supplied_reference + sites_assumed + sites_undetermined`.
+  Only a resolved genotype row counts as measured and can carry site quality.
+  Supplied-reference inference comes from regional callability and is split
+  into `sites_supplied_explicit`, `sites_supplied_depth` and
+  `sites_supplied_unknown`. Old valid tracks may lack an origin discriminator.
+  `sites_assumed` tracks WGS-like reference assumptions, with
+  `sites_estimated` as a subset. `sites_not_covered` and `sites_filtered` fall
+  under `sites_undetermined`. Site detail carries `origin` (such as
+  `row`, `supplied_explicit`, `supplied_depth`, `supplied_unknown`, `estimated`,
+  `assumed`, `filtered` or `track_gap`) alongside its call. A row origin alone
+  can still be unresolved. Use counts for a compact response or request
+  gene detail for all sites. High confidence requires direct support. A client
+  with an older payload lacking origin or the supplied count needs a fresh result
+  before interpreting the measurement count. The bundle
   (`mcp_server/pgx_panel.json`, built by `build_pgx_data.py` from the CPIC API and
   PharmCAT's positions VCF, lifted to GRCh37 and reference-checked; see
   `mcp_server/PGX_DATA.md`) stores the GRCh37 base per site, so the inverted sites
@@ -760,6 +800,45 @@ Implementation notes:
   detected, `discover(lens='fun')` when the traits panel loads. Full contract:
   `specs/lineage/spec.md`.
 
+### Changing evidence rules
+
+Start with the [provisional evidence policy](plans/evidence-policy.md) and its
+pending product and qualified domain decisions. Change the rule in its owning
+module, then exercise the public readers before updating examples.
+
+1. **PRS support.** Change `MIN_SUPPORTED_PERCENT` in
+   [scoring.py](../mcp_server/scoring.py). The rank gate, registered
+   `polygenic_scores` and `discover` descriptions, and `RiskFactor` schema text
+   read that value. Replay the 89/90/91 support controls and the changed-threshold
+   control in
+   [test_steering_text.py](../tests/test_steering_text.py). If an adopted threshold
+   changes, revise the as-built description and boundary examples.
+2. **PRS promotion.** Start in [score_stability.py](../mcp_server/score_stability.py)
+   for `TAIL_PERCENT`, rank classes and exclusion.
+   [polygenic_scores.py](../mcp_server/polygenic_scores.py) applies exclusion
+   before comparison, grouping and paging, and discovery uses the same tail
+   cutoff. Preserve raw ranks and explanation of withheld ranks and blocked
+   selections. Replay the rank competition, stable controls and group counts in
+   [test_score_stability.py](../tests/test_score_stability.py).
+3. **PGx site evidence.** Follow the site resolver and `_common` counts in
+   [pgx.py](../mcp_server/pgx.py). Where regional evidence changes, trace origin
+   from [build_callable_regions.py](../build_callable_regions.py) through
+   [coverage.py](../mcp_server/coverage.py). Discovery checks
+   `SiteCounts.discovery_support` in [pgx_evidence.py](../mcp_server/pgx_evidence.py)
+   before either deck can promote a PGx conclusion. Use
+   [D18–D21](pharmacogenomics/decisions.md) for phenotype, ambiguity and
+   confidence and [D23(b)](claim-evidence/decisions.md) for the inference-only
+   deck cap. Replay measured, mixed, supplied-only and unread controls
+   through the site view, gene totals and both decks.
+4. **Clients and compatibility.** Review cache and continuation invalidation
+   for changed semantics. `PRS_POLICY_VERSION` and `PGX_POLICY_VERSION` in
+   [page_sources.py](../mcp_server/page_sources.py) bind the affected pages.
+   Compare the registered schema and descriptions, initialization, selected
+   prompts, skill and examples. Check both transports, direct and stable
+   controls, missing provenance, capped pages and reconnect behavior. Keep the
+   [O15 search boundary](original-feel/decisions.md) and
+   [client verification holds](original-feel/spec.md#client-search-verification).
+
 ## 9. Resources (in scope)
 
 `genome://variants/{rsid}`, `genome://findings/{rsid}`,
@@ -824,8 +903,8 @@ result's `next` calls and `notes`), with the seven lenses and all 11 tool names;
 withdrawn by `specs/original-feel` O7, 2026-12-14); **paging and the cap**, stated once
 here with per-tool pointers in the docstrings (D2); the A-D ladder and the three `basis`
 prefixes; the **answer shape** of the original Genome Explorer (`specs/original-feel`
-O2-O6: every answer a report with a table per section, concrete advice, web research
-with Sources, a "What else this means for you" section, exactly three follow-up
+O2-O6: every answer a report with a table per section, concrete options, Sources
+for any web links used under O15, a "What else this means for you" section, exactly three follow-up
 questions; three to five findings only for an open-ended tour); and the **standing
 limits** as a closing block, quoted
 from the constants that own them (D4) — see the limits table in §8. The correctness
@@ -836,6 +915,15 @@ clumped odds ratios** (§7.2); read a polygenic percentile as a rank against a r
 panel, against `base_rate`; retry lay keywords with the clinical term; prefer
 `genome://prs/topics` for PRS topics, with `list_vocabulary` as the fallback for clients
 that cannot read resources.
+Apply the same guidance in selected prompts that may be delivered without
+initialization. Report supplied and assumed reference separately from direct
+PGx calls and withhold promotion unless `selection_eligible` is true. O15
+defaults to no client web search. Send only a general public topic when it can
+stand on its own. Exclude raw tool outputs, genotypes, coordinates, variant and
+subject identifiers, quoted unique text and combinations that identify a person
+from search arguments. Skip search and explain why if safe separation is
+impossible. The assistant controls search independently of MCP tool calls.
+[Client capture protocol and status](original-feel/spec.md#client-search-verification)
 `tests/test_steering_text.py` pins the budgets, the exact tool set, every parameter and
 its default, the tool and lens references, the limits in both full statements and their
 sources, the prompt-to-tool coverage, the clinical workflow and the distinction between published dosing guidance
@@ -916,6 +1004,12 @@ an earlier `polygenic_scores`, `discover(lens="highlights")` or
 `discover(lens="polygenic_extremes")` continuation, even with the same
 score catalog and total. A failed refresh that leaves the same scores
 available preserves those continuations.
+
+Policy versions also bind `polygenic_scores`, `polygenic_extremes` and
+`highlights` to PRS selection, and `highlights` and `actionable` to PGx
+promotion. Earlier policy continuations are invalid even with identical
+ordering, including actionable pages with no PRS source. On invalidation,
+discard earlier pages and start again at offset 0.
 
 A rollback is a new activation. The session checks below run first, so a
 stale session still needs a reconnect. A global catalog accepts bare offsets

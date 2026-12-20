@@ -279,12 +279,21 @@ CYP2C19, CYP2C9, TPMT, NUDT15, SLCO1B1, DPYD, CYP3A5 and UGT1A1, plus single-sit
 VKORC1, ABCG2 and CYP4F2. `pharmacogenomics(gene='CYP2C19')` lists every site for one
 gene.
 
-- Tell the `phenotype` in CPIC's own words, with its `confidence`. A null `phenotype`
-  means the unphased calls did not single one out: `ambiguity` says why and
-  `phenotype_candidates` holds the alternatives.
-- Say what was assumed. `sites_assumed` counts defining sites with no variant row that
-  were taken as reference; `sites_undetermined` and `sites_not_covered` count the ones
-  that could not be read. A gene with an unread defining site is never called normal.
+- Give the reported `phenotype` and `confidence`. All consistent pairs are
+  evaluated. The tool shows up to 20 diplotypes overall and up to 20 names per
+  candidate group, with totals. A shared known phenotype or unique best match
+  with known phenotype can supply the call. Disagreeing ties, an unknown winner
+  or an unread site that blocks a normal call can leave `phenotype` null. Read
+  `ambiguity` and `phenotype_candidates` for the explanation and alternatives.
+- `sites_measured` counts only resolved direct genotype rows.
+  `sites_supplied_reference` counts inferences from supplied regional coverage,
+  split into `sites_supplied_explicit`, `sites_supplied_depth` and
+  `sites_supplied_unknown` for historical ambiguity. A regional mean records no
+  genotype. Read site `origin` alongside its call. `sites_estimated` is a subset
+  of `sites_assumed`. `sites_not_covered` and `sites_filtered` fall under
+  `sites_undetermined`. With zero measured sites, confidence is at most moderate
+  with no prescribing insight. A qualifying highlights card is at most grade B,
+  with actionability `none`.
 - `not_callable` lists what this panel cannot call and why: CYP2D6 (copy number and
   hybrid alleles are invisible in SNV calls), G6PD (CPIC alleles without rsIDs, plus
   X-linked logic), HLA-A and HLA-B (HLA typing), and others. A normal panel result says
@@ -319,6 +328,12 @@ and appropriate testing.
   likely answer, not a measured one.
 - **A polygenic percentile is a rank against a reference panel, not a probability;** read
   it against `base_rate`. Do not multiply odds ratios of findings sharing a `clump_id`.
+  Promote a score only when `selection_eligible` is true. Percentiles use supported
+  coverage before rounding and a current panel. Eligibility for comparison also needs
+  known weights and a stable rank class across unresolved dosages. See
+  `rank_withheld_reason` for a missing percentile and `selection_excluded_reason`
+  when a result cannot enter comparisons. Missing eligibility evidence means no
+  promotion. Use `ranked_excluded` to explain exclusions from the matching score set.
 - **A clinical finding that is missing was not detected by this method.** `cannot_see`
   lists what the method misses.
 

@@ -287,11 +287,14 @@ class ToolContractTests(unittest.TestCase):
         self.assertEqual(set(_tools()), EXPECTED_TOOLS)
 
     def test_percentile_descriptions_match_support_gate(self):
-        """Clients see the threshold both in the tool description and its output schema."""
-        tool = _tools()["polygenic_scores"]
+        """One threshold governs the rank gate and all three descriptions."""
+        tools = _tools()
+        tool = tools["polygenic_scores"]
+        deck = tools["discover"]
         support = f"{scoring.MIN_SUPPORTED_PERCENT}%"
         self.assertIn(f"at least {support} of published variants observed or supported "
                       "by supplied callable intervals", _norm(tool.description))
+        self.assertIn(f"{support} support", _norm(deck.description))
         factor = tool.outputSchema["$defs"]["RiskFactor"]
         self.assertIn(f"A percentile needs {support} support and a current panel",
                       _norm(factor["description"]))
@@ -302,21 +305,37 @@ class ToolContractTests(unittest.TestCase):
 import asyncio
 import json
 from mcp_server import scoring
-scoring.MIN_SUPPORTED_PERCENT += 1
+threshold = scoring.MIN_SUPPORTED_PERCENT
+scoring.MIN_SUPPORTED_PERCENT = threshold + 1
 from mcp_server.server import mcp
-tool = next(t for t in asyncio.run(mcp.list_tools()) if t.name == "polygenic_scores")
-print(json.dumps([tool.description, tool.outputSchema["$defs"]["RiskFactor"]["description"]]))
+tools = {t.name: t for t in asyncio.run(mcp.list_tools())}
+tool = tools["polygenic_scores"]
+reasons = [scoring.rank_eligibility(scoring.EvidenceCounts(observed=n), n, 100).reason
+           for n in (threshold - 1, threshold, threshold + 1)]
+print(json.dumps([tool.description, tools["discover"].description,
+                  tool.outputSchema["$defs"]["RiskFactor"]["description"], reasons]))
 """
         result = subprocess.run(
             [sys.executable, "-c", probe], cwd=Path(__file__).resolve().parents[1],
             capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
-        description, schema = json.loads(result.stdout)
+        description, discover_description, schema, reasons = json.loads(result.stdout)
+        self.assertEqual(reasons, ["insufficient_support", "insufficient_support", None])
         alternate = f"{scoring.MIN_SUPPORTED_PERCENT + 1}%"
         for name, actual, original in (("tool", description, tool.description),
+                                      ("discover", discover_description, deck.description),
                                       ("RiskFactor", schema, factor["description"])):
             with self.subTest(description=name):
                 self.assertEqual(actual, original.replace(support, alternate))
+
+    def test_score_descriptions_distinguish_withheld_ranks_from_excluded_selection(self):
+        tools = _tools()
+        for where in ("polygenic_scores", "discover"):
+            with self.subTest(where=where):
+                text = _norm(tools[where].description)
+                for phrase in ("selection_eligible", "rank_withheld_reason",
+                               "selection_excluded_reason", "stable", "ranked_excluded"):
+                    self.assertTrue(_has(phrase, text), phrase)
 
     def test_every_description_opens_with_when_to_use_the_tool(self):
         """Why: models pick tools from the first sentence; implementation detail there
@@ -775,6 +794,27 @@ class OriginalFeelTests(unittest.TestCase):
 
 class HostGuidanceTests(unittest.TestCase):
     """O14. These checks cover instructions sent to a host, not generated answers."""
+
+    def test_all_prompt_modes_require_selection_evidence_and_reconnect(self):
+        surfaces = {"initialize": mcp._mcp_server.create_initialization_options().instructions,
+                    **_prompt_texts(), **_skill_files()}
+        for where, text in surfaces.items():
+            with self.subTest(where=where):
+                text = _norm(text)
+                required = ("`selection_eligible` is true", "at most moderate",
+                            "no prescribing insight", "reconnect_required", "new MCP session")
+                self.assertEqual([phrase for phrase in required if phrase not in text], [])
+
+    def test_pgx_reports_name_site_provenance_and_abstention(self):
+        surfaces = {"pharmacy_prep": _render("pharmacy_prep"), **_skill_files()}
+        for where, text in surfaces.items():
+            with self.subTest(where=where):
+                text = _norm(text)
+                required = ("`sites_measured`", "`sites_supplied_reference`",
+                            "`sites_supplied_explicit`", "`sites_supplied_depth`",
+                            "`sites_supplied_unknown`", "`sites_estimated`", "`origin`",
+                            "unique best", "up to 20", "ties", "grade B")
+                self.assertEqual([phrase for phrase in required if phrase not in text], [])
 
     def test_no_surface_demands_certainty_or_blocks_confirmation(self):
         fixed = {"pgx.PANEL_SCOPE_NOTE": pgx.PANEL_SCOPE_NOTE,
