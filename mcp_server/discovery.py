@@ -15,14 +15,13 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from . import (ancestry_inference, call_quality, config, genome_context, genotype_calls,
                retrieval, trait_panel, trait_rules)
-from . import discovery_ranking, finding_evidence, findings
+from . import discovery_ranking, finding_evidence, findings, score_stability
 from . import polygenic_scores as prs_feature
 from . import rarity as rarity_text
 from .errors import GenoscopeError, NotFound
 from .page_sources import ordered_digest
 from .schemas import (AncestryOut, BaseRate, CallQuality, DiscoverOut, Evidence,
                       Finding, GwasStatement, Insight, PrsEvidence, PrsOut, PrsValidation, Rarity)
-from .score_stability import TAIL_PERCENT, rank_class
 from .sqlite_checks import has_table
 
 
@@ -730,14 +729,15 @@ def _discover_prs(
     grade = {f.score_id: trait_rules.prs_grade(f) for f in scored}
     traits = trait_rules.collapse_best_per_trait(scored, lambda f: grade[f.score_id])  # (kept, K)
     tails = [(f, k) for f, k in traits
-             if f.percentile is not None and rank_class(f.percentile) != "central"]
+             if f.percentile is not None and score_stability.rank_class(f.percentile) != "central"]
     n = len(traits)
-    expected = n * 2 * TAIL_PERCENT / 100
+    tail_percent = score_stability.TAIL_PERCENT
+    expected = n * 2 * tail_percent / 100
     base = BaseRate(
         traits_evaluated=n, traits_in_tails=len(tails), expected_in_tails=expected,
-        tail_percent=TAIL_PERCENT,
+        tail_percent=tail_percent,
         statement=(f"{len(tails)} of {n} traits are in the top/bottom "
-                   f"{TAIL_PERCENT:g}% of the reference distribution; about "
+                   f"{tail_percent:g}% of the reference distribution; about "
                    f"{expected:.1f} would be expected for anyone by chance (more if "
                    "scores are correlated). Being extreme on some traits is normal."))
     eligible = [(f, k) for f, k in tails

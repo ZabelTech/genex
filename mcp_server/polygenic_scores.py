@@ -391,9 +391,10 @@ RANGE_NOTE = ("A raw percentile of 0 or 100 lies outside the reference range and
 
 
 def exclusion_note(count: int) -> str:
-    return (f"{count} ranked score(s) excluded from trait comparison because stability "
-            "or reliable support could not be established. Inspect raw results and "
-            "selection_excluded_reason with polygenic_scores(best_per_trait=False).")
+    return (f"{count} ranked score(s) excluded from trait comparison despite "
+            f"{scoring.MIN_SUPPORTED_PERCENT}% or greater support. Unresolved weights or "
+            "caveats prevent reliable selection. Inspect selection_excluded_reason with "
+            "polygenic_scores(best_per_trait=False).")
 
 
 def _page(

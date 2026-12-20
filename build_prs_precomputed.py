@@ -21,6 +21,7 @@ server serves. Override with --genome / --prs.
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import sqlite3
 import sys
@@ -178,6 +179,9 @@ def _score(gn: sqlite3.Connection, genome_path: str, genome_file: os.stat_result
                 "WHERE score_id=? ORDER BY chrom,pos", (s["score_id"],)).fetchall()
             result = score_evidence(mv, by_pos, s["weight_type"], coverage_at)
             del mv  # Release this model before fetching the next one.
+            if not math.isfinite(result.abs_sum):
+                raise GenoscopeError("Nonfinite score contribution. Check catalog weights.",
+                                     entity="prs")
             row = (s["score_id"], result.raw, result.counts.used, result.mapped,
                    int(result.palindromic), result.ref_frac, result.abs_sum,
                    sig, revision, *result.counts)

@@ -393,6 +393,34 @@ class StabilityTests(unittest.TestCase):
             self.assertEqual(unknown.selection_excluded_reason, "unknown_caveat")
             self.assertEqual(asyncio.run(tools.polygenic_scores(best_per_trait=True)).total_matches, 0)
 
+    def test_shared_tail_change_updates_discovery_and_selection_together(self):
+        from mcp_server import score_stability
+
+        self.add("boundary", [0]*8 + [19, 19], [1]*20)
+        self.refresh()
+        raw, = asyncio.run(tools.polygenic_scores()).factors
+        self.assertEqual(raw.selection_excluded_reason, "unstable_class")
+        with patch.object(score_stability, "TAIL_PERCENT", 10):
+            best, = asyncio.run(tools.polygenic_scores(best_per_trait=True)).factors
+            deck = asyncio.run(tools.discover(lens="polygenic_extremes", population="EUR"))
+            self.assertEqual(best.score_id, deck.insights[0].id)
+            self.assertEqual((deck.base_rate.tail_percent, deck.base_rate.expected_in_tails), (10, .2))
+        with patch.object(scoring, "MIN_SUPPORTED_PERCENT", 96):
+            raw, = asyncio.run(tools.polygenic_scores()).factors
+            self.assertEqual(raw.rank_withheld_reason, "insufficient_support")
+
+    def test_overflowing_raw_score_cannot_publish_an_unreadable_generation(self):
+        self.add("finite", Q)
+        self.refresh()
+        previous = prs_store.current_revision()
+        self.assertTrue(previous)
+        self.add("overflow", Q, [1]*19 + [1e308])
+        self.catalog.commit()
+        self.assertEqual(build_prs_precomputed.main([]), 1)
+        with closing(sqlite3.connect(self.genome)) as db:
+            self.assertEqual(db.execute("SELECT revision FROM prs_precompute_meta").fetchone()[0],
+                             previous)
+
     def test_both_transports(self):
         if __name__ != "__main__":
             run = subprocess.run([sys.executable, "-m", "tests.test_score_stability",
