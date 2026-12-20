@@ -210,9 +210,10 @@ def build(bed_path: str, db_path: str, callable_min: float = 10.0,
         if not os.path.samestat(original, os.stat(db_path)):
             raise RuntimeError("genome changed while preparing coverage")
         conn.execute("BEGIN IMMEDIATE")
-        if not os.path.samestat(original, os.stat(db_path)):
+        current = os.stat(db_path)
+        if not os.path.samestat(original, current):
             raise RuntimeError("genome changed while waiting to write coverage")
-        if original.st_nlink != 1:
+        if current.st_nlink != 1:
             raise BlockingIOError("Refusing to write a hard-linked genome")
         # Without the original VCF even a missing table can hide lost masks.
         # Distinguish genuine trackless inputs before carrying exclusions over.

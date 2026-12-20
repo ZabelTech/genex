@@ -640,6 +640,7 @@ def _run_literature(
 ) -> str:
     """Run rsID->PMID->metadata->full-text after annotation. Best-effort: each
     step records its own phase outcome and the job still finishes 'done'."""
+    prs_lock.service_owner(job_dir.parent)
     empty = artifacts.Counts(0, 0, 0, 0)
     stages = {str(ph): artifacts.Stage("skipped", empty) for ph in LIT_SCRIPTS}
     # Fresh attempt prevents stale reports, rows or archives from being
@@ -764,7 +765,7 @@ class _Upload:
         return self.directory / "run.log"
 
     def log(self, msg: str) -> None:
-        with open(self.log_path, "a") as fh:
+        with prs_lock.volume(self.directory.parent), open(self.log_path, "a") as fh:
             fh.write(msg + "\n")
 
     def step(self, phase: Phase, script: str, *args: str) -> Outcome:
@@ -1139,6 +1140,7 @@ async def _save_upload(file: UploadFile, job_dir: Path, stem: str, what: str) ->
     """Stream an upload to job_dir/<stem>[.gz], enforcing the size limit. Routed by
     content, not filename: a gzip magic-byte prefix means gzip whatever the
     extension. Raises HTTPException (the caller removes job_dir)."""
+    prs_lock.service_owner(job_dir.parent)
     first = await file.read(CHUNK)
     if not first:
         raise HTTPException(400, f"uploaded {what} is empty")

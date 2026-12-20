@@ -2,7 +2,9 @@
 
 Run `python -m mcp_server.publication activate JOB_ID` to select a completed
 upload or `rollback JOB_ID` to return to a previous one. Both commands validate
-the target and create a fresh generation. On a pre-registry volume, inspect the
+the target and create a fresh generation. With a running service add --live
+to switch between bound results. Stop the service for adoption or repair.
+On a pre-registry volume, inspect the
 upload first and use `activate JOB_ID --adopt-legacy` for a compatible, positively
 marked result with no publication ID. Unmarked results need reprocessing.
 If a volume copy changes file inodes, inspect the copy and run activate again
@@ -26,7 +28,7 @@ import time
 import uuid
 import weakref
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
@@ -321,42 +323,40 @@ def refresh_writer(genome: Path) -> Iterator[tuple[int, ...]]:
         yield prs_lock.child_fds(path.parent.parent)
 
 
-@contextmanager
-def _registry_lock(uploads: Path, *, live: bool = False) -> Iterator[None]:
-    from . import prs_lock
-
-    # This file never moves with the registry. Never unlink it during cleanup.
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-    fd = os.open(uploads / PUBLICATION_LOCK, flags if live else flags | os.O_CREAT, 0o600)
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise OSError("Invalid publication lock")
-        prs_lock.bounded_lock(fd)
-        yield
-    finally:
-        os.close(fd)
-
-
 _writing = threading.local()
 
 
 @contextmanager
-def writer(uploads: Path) -> Iterator[None]:
-    """Take service or offline authority before serializing registry changes."""
+def writer(uploads: Path, *, live: bool = False) -> Iterator[None]:
+    """Take service or offline authority before serializing registry changes.
+
+    The live operator may only switch a verified active pointer. Reserve,
+    clear, publication and legacy adoption still require full ownership.
+    """
     from . import prs_lock
 
-    uploads.mkdir(parents=True, exist_ok=True)
-    with prs_lock.volume(uploads), _registry_lock(uploads):
+    with ExitStack() as stack:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        if not live:
+            uploads.mkdir(parents=True, exist_ok=True)
+            stack.enter_context(prs_lock.volume(uploads))
+            flags |= os.O_CREAT
+        # The sidecar never moves with the registry. Never unlink it during cleanup.
+        fd = os.open(uploads / PUBLICATION_LOCK, flags, 0o600)
+        stack.callback(os.close, fd)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("Invalid publication lock")
+        prs_lock.bounded_lock(fd)
         previous = getattr(_writing, "root", None)
-        _writing.root = (os.getpid(), uploads.resolve())
+        _writing.root = (os.getpid(), uploads.resolve(), live)
         try:
             yield
         finally:
             _writing.root = previous
 
 
-def _require_writer(uploads: Path) -> None:
-    if getattr(_writing, "root", None) != (os.getpid(), uploads.resolve()):
+def _require_writer(uploads: Path, *, live: bool = False) -> None:
+    if getattr(_writing, "root", None) != (os.getpid(), uploads.resolve(), live):
         raise BlockingIOError("Requires the uploads writer")
 
 
@@ -418,7 +418,11 @@ def clear(uploads: Path) -> None:
     (uploads / LAST_UPLOAD).unlink(missing_ok=True)
 
 
-def _switch(uploads: Path, job: str, *, publishing: bool, adopt_legacy: bool = False) -> Selection:
+def _switch(uploads: Path, job: str, *, publishing: bool, adopt_legacy: bool = False,
+            live: bool = False) -> Selection:
+    _require_writer(uploads, live=live)
+    if live:
+        _check(not publishing and not adopt_legacy and resolve(uploads).state == "active")
     _check(bool(_JOB.fullmatch(job)))
     path = uploads / job / "result.sqlite"
     _check(path.is_file() and not path.is_symlink() and not path.parent.is_symlink())
@@ -431,9 +435,8 @@ def _switch(uploads: Path, job: str, *, publishing: bool, adopt_legacy: bool = F
         _check(previous.state != "unavailable")
 
     inode = path.stat().st_ino
-    mutating = publishing or adopt_legacy
-    with closing(_open(path, "rw" if mutating else "ro")) as db, db:
-        if mutating:
+    with closing(_open(path, "ro" if live else "rw")) as db, db:
+        if not live:
             db.execute("PRAGMA synchronous=FULL")
             db.execute("BEGIN IMMEDIATE")
         else:
@@ -477,14 +480,8 @@ def publish(job_dir: Path) -> Selection:
 
 
 def activate(uploads: Path, job: str, *, adopt_legacy: bool = False, live: bool = False) -> Selection:
-    if live:
-        # A live operator can only re-point an existing healthy registry to
-        # a completed, bound result. Neither adoption nor repair is allowed.
-        with _registry_lock(uploads, live=True):
-            _check(not adopt_legacy and resolve(uploads).state == "active")
-            return _switch(uploads, job, publishing=False)
-    with writer(uploads):
-        return _switch(uploads, job, publishing=False, adopt_legacy=adopt_legacy)
+    with writer(uploads, live=live):
+        return _switch(uploads, job, publishing=False, adopt_legacy=adopt_legacy, live=live)
 
 
 def main() -> None:

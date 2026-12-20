@@ -34,7 +34,7 @@ from mcp_server.coverage import (
     TRACK_COUNTS_INDEX, build_coverage_lookup, chrom_key, guard_track, guarded_revision,
 )
 from mcp_server.errors import GenoscopeError
-from mcp_server.prs_lock import prs_writer_lock, recover_upload_journals
+from mcp_server.prs_lock import genome_writer, prs_writer_lock, recover_upload_journals
 from mcp_server.prs_store import coverage_stamp, freq_expr, precompute_fresh, precompute_sig
 from mcp_server.scoring import EvidenceCounts, GenomeCall, score_evidence
 
@@ -137,7 +137,8 @@ def _precompute(genome_path: str, prs_path: str) -> int:
     # Keep one connection across both transactions. PRAGMA data_version is
     # comparable only on that connection. mode=rw never creates a missing file.
     genome_uri = Path(genome_path).as_uri()
-    with closing(sqlite3.connect(genome_uri + "?mode=rw", uri=True, timeout=120)) as db:
+    with (genome_writer(Path(genome_path)),
+          closing(sqlite3.connect(genome_uri + "?mode=rw", uri=True, timeout=120)) as db):
         return _score(db, genome_path, genome_file, prs_path, sig)
 
 

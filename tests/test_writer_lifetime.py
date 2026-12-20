@@ -2,9 +2,9 @@
 
 import fcntl
 import os
+import select
 import signal
 import sqlite3
-import select
 import subprocess
 import sys
 import tempfile
@@ -256,6 +256,11 @@ else:
         cli([*publish, "activate", "A", "--live", "--adopt-legacy"], 2)
         cli(["build_prs_precomputed.py", "--genome", str(alias), "--prs", str(prs)], 1)
         cli(["build_callable_regions.py", str(bed), "--genome", str(alias)], 1)
+        vcf = self.root / "input.vcf"
+        from tests.test_review_ingest import VCF
+        vcf.write_text(VCF)
+        cli(["estimate_callable_regions.py", str(vcf), "--genome", str(target)], 1)
+        self.assertFalse(target.with_name("callable.estimated.bed").exists())
         self.assertEqual(self.probe("""
 try:
     file = webapp.UploadFile(io.BytesIO(b"data"), filename="x")
@@ -278,6 +283,8 @@ except webapp.HTTPException as exc:
         self.assertFalse(Path(str(target) + ".prs-precompute.lock").exists())
         self.start(owner)
         self.assertEqual(owner.wait(WAIT), 0)
+        cli(["estimate_callable_regions.py", str(vcf), "--genome", str(target)], 0)
+        self.assertTrue(target.with_name("callable.estimated.bed").exists())
         cli(["build_callable_regions.py", str(bed), "--genome", str(alias)], 0)
         cli(["build_prs_precomputed.py", "--genome", str(alias), "--prs", str(prs)], 0)
         self.assertTrue(prs_store.precompute_fresh(str(target), str(prs)))
@@ -317,3 +324,75 @@ except webapp.HTTPException as exc:
                 with prs_lock.prs_writer_lock(genome) as nested:
                     self.assertFalse(nested)
         self.assertEqual(publication.resolve(self.uploads), old)
+
+    def test_entrypoint_holds_through_exec_before_permission_repair(self):
+        # Substitute only disposable paths and stand-ins for privileged tools.
+        # Both lock acquisition and the command's exec into Python are real.
+        script = (Path(__file__).resolve().parents[1] / "entrypoint.sh").read_text()
+        entrypoint = self.root / "entrypoint.sh"
+        entrypoint.write_text(script.replace("/data/", str(self.root) + "/"))
+        probe = self.root / "repairs"
+        for name, body in (
+            ("find", f'echo repair >> "{probe}"'),
+            ("gosu", 'shift\nexec "$@"'),
+            ("uvicorn", 'exec python -c \'from pathlib import Path\n'
+                        'from mcp_server import prs_lock\n'
+                        'import sys\n'
+                        'assert prs_lock.service_owner(Path(sys.argv[1])) == 9\n'
+                        'print("started", flush=True)\ninput()\' "$1"'),
+        ):
+            command = self.root / name
+            command.write_text("#!/bin/bash\n" + body + "\n")
+            command.chmod(0o700)
+        env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"])
+        args = ["bash", entrypoint, "uvicorn", self.uploads]
+        proc = subprocess.Popen(args, text=True, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        try:
+            self.assertEqual(self.line(proc), "started")
+            self.assertEqual(probe.read_text(), "repair\nrepair\n")
+            loser = subprocess.run(args, env=env, capture_output=True, timeout=WAIT)
+            self.assertNotEqual(loser.returncode, 0)
+            self.assertIn(b"BlockingIOError", loser.stderr)
+            self.assertEqual(probe.read_text(), "repair\nrepair\n")
+            self.start(proc)
+            self.assertEqual(proc.wait(WAIT), 0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(WAIT)
+            proc.stdin.close()
+            proc.stdout.close()
+
+    def test_descriptor_number_or_wrong_root_cannot_authorize_child(self):
+        self.seed("A")
+        proc = self.launch()
+        self.start(proc)
+        self.assertEqual(self.line(proc), "started -")
+        for root in (self.root, self.uploads):
+            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                env = dict(os.environ, GENOSCOPE_JOB_FD=str(fd))
+                writer = subprocess.run([sys.executable, "-c", """
+from pathlib import Path
+import sys
+from mcp_server import prs_lock
+with prs_lock.genome_writer(Path(sys.argv[1])):
+    raise AssertionError("unexpected child authority")
+""", self.uploads / "A/result.sqlite"], env=env, pass_fds=(fd,), capture_output=True, timeout=WAIT)
+                self.assertNotEqual(writer.returncode, 0)
+                self.assertIn(b"BlockingIOError", writer.stderr)
+            finally:
+                os.close(fd)
+
+    def test_cleanup_refuses_open_export_or_refresh(self):
+        import webapp
+
+        genome = self.seed("A")
+        old = publication.resolve(self.uploads)
+        with patch.object(webapp, "UPLOADS", self.uploads), patch.object(webapp, "_jobs", {}):
+            prs_lock.service_owner(self.uploads)
+            with publication.refresh_writer(genome), self.assertRaises(webapp.HTTPException) as busy:
+                webapp.clean()
+            self.assertEqual(busy.exception.status_code, 409)
+            self.assertEqual(publication.resolve(self.uploads), old)
+            self.assertEqual(webapp.clean()["removed"], 1)
