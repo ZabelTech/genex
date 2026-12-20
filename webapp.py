@@ -567,7 +567,8 @@ def _safe_step(
     log: Callable[[str], None], script: str, *args: str,
 ) -> Outcome:
     """Run a step and record its outcome. rc 0 -> done, 2 -> skipped (nothing to
-    do), other errors -> failed. Storage faults abort publication."""
+    do). The frequency and summary builders also distinguish timeouts.
+    Other errors -> failed. Storage faults abort publication."""
     try:
         rc = _run_step(job_id, phase, log_path, job_dir, script, *args)
         admission.check_exit(rc)
@@ -855,7 +856,11 @@ class _Upload:
             _require_declared_contigs(self.input_path, contigs)
         except ValueError as exc:
             self.log(f"PREFLIGHT FAILED: {exc}")
-            raise _InputRejected(str(exc)) from exc
+            # A malformed header can put arbitrary text in a contig identifier.
+            detail = str(exc)
+            if not re.fullmatch(r"[a-zA-Z0-9._ :,()-]{1,256}", detail):
+                detail = "Check the VCF header and contigs against the GRCh37 reference."
+            raise _InputRejected(detail) from exc
         return bundle
 
     def annotate(self, bundle: _ReferenceBundle) -> tuple[Path, int, str | None]:

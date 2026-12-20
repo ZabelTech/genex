@@ -935,6 +935,21 @@ class IngestReview(unittest.TestCase):
                 self.assertEqual(summary.variants.total, 1)
                 self.assertIsNone(summary.frequency)
 
+    def test_required_failures_keep_guidance_without_disclosing_paths(self):
+        for key, error, expected in (("bad_contig", ValueError("VCF contig /private/CANARY"), "GRCh37"),
+                                     ("timeout", TimeoutError("/private/CANARY"), "timed out"),
+                                     ("exception", RuntimeError("/private/CANARY"), "Verify")):
+            directory = webapp._job_dir(key)
+            directory.mkdir(parents=True)
+            with synthetic_annotation(directory), patch.object(webapp, "_require_declared_contigs", side_effect=error):
+                webapp._run_job_body(key, self.raw)
+            status = json.loads(webapp.status(key).body)
+            self.assertEqual(status["state"], "error")
+            self.assertIn(expected, status["message"])
+            self.assertNotIn("CANARY", json.dumps(status))
+            self.assertEqual(status["downloads"], [])
+            self.assertFalse((directory / "result.sqlite").exists())
+
     def test_optional_builder_outcomes_survive_restart_independently(self):
         import build_allele_freq
         import build_genome_summary

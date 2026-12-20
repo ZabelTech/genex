@@ -1,6 +1,7 @@
 """Publication edge cases. Run python -m unittest tests.test_publication_decisions."""
 import json
 import os
+import shutil
 import sqlite3
 import tempfile
 import unittest
@@ -13,7 +14,7 @@ from fastapi import HTTPException
 import webapp
 from mcp_server import admission, config
 from tests import image_service
-from upload_jobs import DISPLAY, Phase, save_outcomes
+from upload_jobs import DISPLAY, Phase, read_outcomes, save_outcomes
 
 
 class PublicationDecisionTests(unittest.TestCase):
@@ -134,6 +135,16 @@ class PublicationDecisionTests(unittest.TestCase):
             image_service.check_projection(live, layout="legacy-9")
         with self.assertRaises(AssertionError):
             image_service.check_projection(dict(recovered, phases=[]), recovered=True)
+
+    def test_restored_database_with_changed_inode_has_unknown_outcomes(self):
+        job = self.pending("job")
+        save_outcomes(job, {"state": "running", "phase_outcomes": dict.fromkeys(Phase, ("done", 0.0))})
+        webapp._publish_result(job)
+        self.assertEqual(read_outcomes(job), dict.fromkeys(Phase, "done"))
+        restored = self.root / "backup" / "job"
+        restored.mkdir(parents=True)
+        shutil.copyfile(job / "result.sqlite", restored / "result.sqlite")
+        self.assertEqual(read_outcomes(restored), {})
 
     def test_unverified_phase_record_never_supplies_a_success_or_leaks_diagnostics(self):
         job = self.pending("job")

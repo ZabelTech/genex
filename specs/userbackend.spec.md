@@ -113,9 +113,8 @@ isolated test environment to exercise these boundaries.
 | `CHUNK` | 1 MiB | Upload streaming chunk size |
 | `PIPELINE_TIMEOUT` | 2 h | Watchdog kill ceiling for the pipeline subprocess |
 | `LIT_TIMEOUT` | 6 h | Backstop per literature step (`_run_step`, §4.1) |
-| `LOG_TAIL_LINES` | 50 | Lines returned in `/status` `log_tail` |
 | `INSERT_BATCH` | 5000 | SQLite insert batch size |
-| `upload_jobs.Phase`, `upload_jobs.DISPLAY` | 11 worker phases, nine display rows | Worker keys (§4) and ordered UI labels (§7) |
+| `upload_jobs.Phase`, `upload_jobs.DISPLAY` | 11 worker phases, 11 display rows | Worker keys (§4) and ordered UI labels (§7) |
 
 ## 2. HTTP endpoints
 
@@ -279,8 +278,10 @@ leaves the live phase at the last step reached.
    statistics are best-effort.
 9. Run the eligible literature steps (§4.1). An optional stage can fail
    without preventing publication of a valid genome.
-10. Commit the result and advance the selection (§9), then record `done`,
-    a summary and `ended_at`.
+10. Store a complete outcome record in the pending result when available (§7).
+    A storage failure, including a failed outcome write or exhausted capacity
+    during optional work, stops publication. Commit the result and advance the
+    selection (§9), then record `done`, a summary and `ended_at`.
 
 ### 4.1 Literature pipeline
 
@@ -441,43 +442,56 @@ Response JSON:
   "phase": "preparing|normalize|annotate|build_db|callable|catalogs|prs_precompute|allele_freq|genome_summary|pmids|metadata|fulltext|done",
   "message": "string",
   "phases": [
-    {"key":"normalize","label":"Normalize","status":"done|active|pending|failed|skipped","elapsed": 1.7},
+    {"key":"normalize","label":"Normalize","status":"done|active|pending|failed|skipped|timeout|unknown","elapsed": 1.7},
     {"key":"annotate","label":"Annotate rsIDs","status":"...","elapsed": 2.0},
     {"key":"build_db","label":"Build database","status":"...","elapsed": 4.8,
      "progress": {"parsed": 400000, "total": 400000, "eta": null}},
     {"key":"callable","label":"Callable regions","status":"...","elapsed": 0.8},
     {"key":"catalogs","label":"Prepare catalogs","status":"...","elapsed": 0.3},
     {"key":"prs_precompute","label":"PRS precompute","status":"...","elapsed": 2.4},
+    {"key":"allele_freq","label":"Allele frequencies","status":"done","elapsed": 0.6},
+    {"key":"genome_summary","label":"Genome summary","status":"timeout","elapsed": 10.1},
     {"key":"pmids","label":"Find PubMed IDs","status":"...","elapsed": 3.2},
     {"key":"metadata","label":"PubMed metadata","status":"...","elapsed": 18.4},
     {"key":"fulltext","label":"Full text","status":"...","elapsed": 570.1}
   ],
-  "elapsed_total": 8.6,
-  "log_tail": "last ~50 lines of run.log",
+  "elapsed_total": 616.0,
+  "log_tail": "",
   "downloads": ["sqlite","vcf","pmids","pubmed","fulltext"]
 }
 ```
 
-`upload_jobs.phase_view` derives nine display rows from a locked snapshot.
-The live `phase` can include `allele_freq` and `genome_summary`, both omitted
-from the rows. Queued and recovered jobs have an empty `phase` string and no
-timing rows.
+`upload_jobs.phase_view` displays all eleven phases in worker order. Queued
+jobs without a start time have no rows. The live projection reads the job
+snapshot under the registry lock. Each explicit outcome wins. The two
+optional builders `allele_freq` and `genome_summary` distinguish `timeout`
+from `failed`, `skipped` and `done`. A successful job with a missing outcome
+reports that row as `unknown`. During execution or after an error, a phase
+without an outcome is pending until it starts, active while running, done
+when a later phase starts or failed when the job errors during it.
 
-- Per-phase **status**: an **explicit recorded outcome** wins — `_finish_phase`
-  stores `done`/`failed`/`skipped` per phase (with an end time), which is what
-  lets the best-effort literature steps display accurately even though the job
-  ends `done`. Phases without a recorded outcome fall back to positional
-  inference: `done` once a later phase started (or job complete), `active` for the
-  current phase of a running job, `failed` for the current phase of an errored
-  job, else `pending`.
+Before activation, the worker stores `upload_phases_v1` in the pending SQLite
+`meta` table. It contains only the eleven outcomes and a digest binding the
+job ID to the result file's device and inode. The write uses the same service
+capacity and database page limits as publication. Only a published result
+with matching publication metadata and a complete, correctly bound record
+of at most 2048 bytes can supply restart outcomes. Interrupted, legacy,
+invalid and incomplete records yield eleven `unknown` rows, as do restored
+copies with a changed device or inode. This digest identifies a file within
+the trusted volume. It does not authenticate data from untrusted storage.
+
+Recovery leaves `phase` empty, every `elapsed` and `elapsed_total` null and
+`progress` absent. Outcome history never authorizes a download or a query.
+The compatibility field `log_tail` is always empty. Diagnostics, command
+lines and worker paths stay out of status responses.
+
 - Per-phase **elapsed**: from recorded start/end timestamps (for in-progress
   phases, `now − start`).
 - `build_db.progress` is included when that phase is active/done: `parsed` from
   `parsed_variants`, `total` from `total_variants`; `eta` =
   `(total − parsed) / (parsed / phase_elapsed)` while active with `parsed > 0`,
   else `null`.
-- `elapsed_total` = `ended_at`(or now) − `started`; `null` (and `phases: []`) for
-  jobs with no timing (e.g. recovered from disk).
+- Live `elapsed_total` is the difference between `ended_at` (or now) and `started`.
 - **`downloads`** is populated **only when `state == "done"`** — the `_ARTIFACTS`
   keys (§8) eligible for download, in registry order.
 - When the job has a readable completion record, `literature` maps each
