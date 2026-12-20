@@ -452,8 +452,12 @@ async def read_form(request: Request, stack: ExitStack, root: Path, limit: int) 
                 raise HTTPException(413, "Multipart overhead exceeds limit.")
             await asyncio.sleep(0)
     if (parts.state != "done" or parts.buffer not in (b"", b"\r\n") or
-            (length is not None and length != total) or "file" not in parts.files):
+            (length is not None and length != total)):
         raise HTTPException(400, "Incomplete upload or incorrect request length.")
     if total - parts.total_files > limits.framing:
         raise HTTPException(413, "Multipart overhead exceeds limit.")
+    if "file" not in parts.files:
+        # Preserve the required multipart field error without echoing any form values.
+        raise HTTPException(422, [{"type": "missing", "loc": ["body", "file"],
+                                   "msg": "Field required", "input": None}])
     return parts

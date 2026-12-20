@@ -123,7 +123,7 @@ isolated test environment to exercise these boundaries.
 | `GET /` | Serve the single-page UI | 200 HTML | — |
 | `GET /connect` | Show the MCP address and client steps | 200 HTML | — |
 | `GET /health` | Check the GRCh37 reference bundle | 200 `{ok, commit, dbsnp_ready}` | — |
-| `POST /upload` | Reserve a job and save the inputs | 202 `{job_id}` | 400 invalid input, 408 timeout, 409 busy, 413 over cap, 422 invalid flag, 503 unavailable, 507 capacity |
+| `POST /upload` | Reserve a job and save the inputs | 202 `{job_id}` | 400 invalid input, 408 timeout, 409 busy, 413 over cap, 422 missing required file or invalid flag, 503 unavailable, 507 capacity |
 | `GET /status/{job_id}` | Poll progress | 200 job JSON (§7) | 404 unknown job, 503 busy |
 | `GET /download/{job_id}/{artifact}` | Retrieve an eligible file | 200 or 206 | 404 unavailable, 409 busy, 416 unsatisfiable range, 503 temporary failure, 507 insufficient space |
 | `GET /current` | Distinguish progress from active selection | 200 `{job_id, active_job_id, selection_state}` | 503 busy |

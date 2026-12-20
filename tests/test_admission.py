@@ -98,6 +98,49 @@ class AdmissionTests(unittest.TestCase):
                 self.assertEqual(self.post(body(("file", b"one"), (field, b"two"))).status_code, 400)
         self.assertFalse(webapp._jobs)
 
+    def test_missing_primary_file_releases_coverage_spool_and_allows_retry(self):
+        track = b"private-CANARY"
+        data = body(("name", track), ("coverage", track)).replace(b"coverage.vcf", b"private-CANARY.bed")
+        expected = {"detail": [{"type": "missing", "loc": ["body", "file"],
+                                "msg": "Field required", "input": None}]}
+        create = tempfile.TemporaryFile
+        handles = []
+
+        def spool(**kwargs):
+            handles.append(create(**kwargs))
+            return handles[-1]
+
+        with patch.object(tempfile, "TemporaryFile", side_effect=spool):
+            for form in (body(), body(("name", track)), data):
+                with self.subTest(size=len(form)):
+                    response = self.post(form)
+                    self.assertEqual(response.status_code, 422)
+                    self.assertEqual(response.json(), expected)
+        self.assertEqual(len(handles), 1)
+        self.assertTrue(handles[0].closed)
+        webapp._executor.submit.assert_not_called()
+        self.assertFalse(webapp._jobs)
+        self.assertEqual(publication.resolve(self.uploads), self.old)
+        self.assertEqual(self.post(body(("file", b"sample"))).status_code, 202)
+        webapp._executor.submit.assert_called_once()
+
+    def test_missing_file_does_not_mask_invalid_framing_or_overhead(self):
+        track = b"sample"
+        data = body(("coverage", track))
+        wrong = [(b"content-length", str(len(data) + 1).encode())]
+        chunked = [(b"transfer-encoding", b"chunked")]
+        chunks = [bytes([byte]) for byte in data]
+        self.assertEqual(asyncio.run(self.stream([data], wrong))[0], 400)
+        self.assertEqual(self.post(data[:-3]).status_code, 400)
+        self.assertEqual(self.post(data[:-2] + b"xx").status_code, 400)
+        overhead = len(data) - len(track)
+        for limit, expected in ((overhead - 1, 413), (overhead, 422)):
+            with patch.object(admission, "limits", replace(admission.limits, framing=limit)):
+                self.assertEqual(asyncio.run(self.stream(chunks, chunked)), (expected, len(chunks)))
+        webapp._executor.submit.assert_not_called()
+        self.assertFalse(webapp._jobs)
+        self.assertEqual(publication.resolve(self.uploads), self.old)
+
     def test_auth_then_busy_then_cancel_cleans_unnamed_spool(self):
         partial = body(("file", b"x" * 77777))[:-18]
         data = body(("file", b"sample"))
