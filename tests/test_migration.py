@@ -116,6 +116,32 @@ class MigrationTests(unittest.TestCase):
             self.assertIsNone(info["score_revision"])
         self.assertEqual(before, manifest(self.root))
 
+    def test_inventory_requires_stability_epoch_and_complete_snapshot(self) -> None:
+        import build_prs_models
+        import build_prs_precomputed
+        from mcp_server import prs_store
+
+        prs = self.root / "data/prs.db"
+        prs.parent.mkdir()
+        with closing(sqlite3.connect(prs)) as db, db:
+            build_prs_models.create_schema(db)
+            db.execute("INSERT INTO prs_scores VALUES ('one','one',NULL,'beta',1,'GRCh37',NULL)")
+            db.execute("INSERT INTO prs_models VALUES ('one','1',1,'G','A',1,.5,'A')")
+        genome = self.stage("A") / RESULT
+        args = ["--genome", str(genome), "--prs", str(prs), "--if-stale"]
+        with patch.object(prs_store, "COVERAGE_VERSION", 4):
+            self.assertEqual(build_prs_precomputed.main(args), 0)
+        self.assertIsNone(inventory(self.root)["jobs"]["A"]["score_revision"])
+        self.assertEqual(build_prs_precomputed.main(args), 0)
+        current = inventory(self.root)["jobs"]["A"]
+        self.assertTrue(current["score_revision"])
+        self.assertTrue(current["score_signatures"][0].endswith(":v4:coverage5"))
+        with closing(sqlite3.connect(genome)) as db, db:
+            db.execute("UPDATE prs_precomputed SET stability='damaged'")
+        before = manifest(self.root)
+        self.assertIsNone(inventory(self.root)["jobs"]["A"]["score_revision"])
+        self.assertEqual(manifest(self.root), before)
+
     def test_direct_and_unsafe_input(self) -> None:
         genome = self.stage("A") / RESULT
         relative = genome.relative_to(self.root)

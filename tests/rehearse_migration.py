@@ -353,6 +353,9 @@ def compare(http: Any, job: str, name: str, *, prior: bool = False, restored: bo
         assert absent.evidence.supplied_reference == int(eligible)
         assert absent.evidence.assumed == int(not eligible)
         assert absent.rank_withheld_reason == (None if eligible else "no_support")
+        assert observed.selection_eligible and absent.selection_eligible == eligible
+        assert absent.selection_excluded_reason == (None if eligible else "rank_withheld")
+        assert scores.ranked_excluded == summary.annotation.polygenic_scores_ranked_excluded == 0
         assert summary.annotation.polygenic_scores_withheld == int(not eligible)
     assert summary.annotation.polygenic_scores_evaluated == 1 + int(eligible)
     deck = session.call("discover", DiscoverOut, lens="polygenic_extremes",

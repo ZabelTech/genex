@@ -238,7 +238,7 @@ through and are summed as-is. Stored, not inferred. Scores whose `weight_type` i
    `insufficient_support`. With zero support, a single cause covering the
    entire mapped model is named more specifically as `estimated_coverage`,
    `filtered`, `no_coverage` or `unresolved_split`. An unsupported score
-   carries `unsupported_rank` and receives grade D in trait selection.
+   carries `unsupported_rank` and stays outside trait selection.
    Coverage is null for an invalid denominator or inconsistent published
    count. With sufficient support, a missing or outdated panel gives
    `no_reference_distribution` or `reference_distribution_outdated`.
@@ -255,13 +255,10 @@ through and are summed as-is. Stored, not inferred. Scores whose `weight_type` i
    gives 50. Only scores strictly below its minimum or above its maximum give
    0 or 100. For in-range ranks, round to one decimal within 0.1–99.9. Empty
    panels provide no percentile. Only apply this calculation to eligible
-   scores. **Ancestry picks the reference**: pass
-   `population` (from `infer_ancestry`) → use that superpopulation's distribution and set
-   `ancestry_flag` when the score's development ancestry differs (a EUR-derived score read
-   against an AFR genome is poorly calibrated, [[ancestry-frequencies]]). With no
-   `population`, default to the score's majority development ancestry and say so. A score
-   with **no** distribution row (panel coverage gap) returns `percentile=null` with
-   `no_reference_distribution` — never a fabricated percentile.
+   scores. Use the requested panel when available. Otherwise select the
+   largest available panel and flag a mismatch if the caller specified a
+   population. With no valid panel, return `percentile=null` and
+   `no_reference_distribution`. Recompute the decision for each panel.
    When the coverage track was estimated from the variant file, mark scores
    with `estimated_coverage` and cap their discovery grade at C. Interpolated
    depth can leave gaps in the evidence for individual sites.
@@ -276,6 +273,32 @@ through and are summed as-is. Stored, not inferred. Scores whose `weight_type` i
    bimodal (368 of 2,697 scores ≥0.95, only 11 in 0.7–0.95), so the threshold sits in
    the gap. The proper fix is a high-coverage panel — backlog spec
    `prs-high-coverage-panel`.
+
+   **Check stability before trait selection.** The
+   [provisional policy](../plans/evidence-policy.md#2-prs-rank-and-promotion)
+   fixes observed and supplied reference dosages. Supplied evidence remains
+   inference. Each assumed, imputed or unusable term can take zero, one or
+   two effect copies independently. In scoring units its contribution lies
+   between `min(0, 2w)` and `max(0, 2w)`. Missing published terms, unknown
+   units, invalid weights and nonfinite bounds prevent selection.
+
+   Add the two extreme contributions in model order and separately add
+   bounds on their absolute values. Rounded addition is monotone, so these
+   bounds survive cancellation. With a fixed tie tolerance, the two
+   attainable endpoint ranks bound every completion. When tolerance can
+   change, replay all completions for models of at most 256 rows with
+   at most five unresolved nonzero weights. Otherwise bound each end
+   of the tie window independently. For sum bounds `[l,h]` and tolerance
+   bounds `[a,b]`, the left search key lies in `[l-b,h-a]` and the right
+   key in `[l+a,h+b]`. Both counts and the displayed midrank are monotone
+   in these keys. A proof must keep the original class throughout, including
+   ties at the inclusive lower and upper cutoffs. An inconclusive large
+   case stays excluded as `stability_unproved`.
+
+   Apply the existing extreme-rank reference flags using unrounded
+   `ref_frac`. At ≤1 or ≥99, a fraction of at least 0.30 without supplied
+   coverage excludes the score as `homref_sensitive`. The 0.95 platform
+   flag caps grade at C. Unregistered caveats block selection.
 
 5. **Build the reference distribution from a public panel (in scope).**
    `build_prs_distributions.py` runs each ingested scoring file over the **1000 Genomes**
@@ -328,14 +351,14 @@ topic, first read `genome://prs/topics` and pass only those values.*
   including raw results for which a rank has been withheld.
 
   ```
-  PrsOut { total_matches, factors: [RiskFactor], notes, next, truncated, truncation }   # Capped
+  PrsOut { total_matches, ranked_excluded, factors: [RiskFactor], notes, next, truncated, truncation }   # Capped
   RiskFactor {
     score_id, trait_reported, trait_efo, topics: [str], weight_type,
     raw_score,
     variants_used, variants_mapped, variants_total | null, coverage | null,
     evidence: { observed, supplied_reference, assumed, imputed, unusable,
                 estimated, filtered, no_coverage, unresolved_split, unknown_filter },
-    rank_withheld_reason | null,
+    rank_withheld_reason | null, selection_eligible, selection_excluded_reason | null,
     # variants_total = published variants_number
     # variants_used = observed + supplied_reference
     percentile | null, reference_population | null,
@@ -351,13 +374,20 @@ topic, first read `genome://prs/topics` and pass only those values.*
     `trait_reported` is display-only) and may select **several** scores.
   - `min_coverage` (default 0.0) filters by supported fraction. Step 3 sets
     the independent eligibility threshold and the stricter coverage caveat.
-  - With `best_per_trait=True`, keep the highest grade for each trait,
-    breaking ties by coverage then score ID. Report how many other scores
-    were folded into each result. A score without a rank loses to a ranked
-    score graded B or C. Discovery excludes unranked scores and
-    `homref_sensitive` extremes before selecting a score per trait. It
-    explains the difference between unavailable ranks and a successful
-    comparison with no extremes.
+  - Uncollapsed results retain supported ranks including excluded scores.
+    `ranked_excluded` counts them across the query before paging. See
+    `selection_excluded_reason` for `rank_withheld`, `unmapped_weights`,
+    `unknown_bounds`, `unstable_class`, `stability_unproved`,
+    `homref_sensitive` or `unknown_caveat`. A missing decision cannot
+    authorize selection. Inspect the uncollapsed factors for range warnings,
+    counts and withholding details.
+  - With `best_per_trait=True`, discovery and the score tool use the same
+    eligible group. Keep the highest grade, then highest coverage, then
+    lowest score ID. Count only eligible siblings in `other_scores_for_trait`.
+    A group with no eligible score disappears. The summary preserves raw
+    percentile and withholding counts and reports
+    `polygenic_scores_ranked_excluded` for the default panel separately.
+    This count is null when scores are unavailable.
   - **Default ordering `percentile_then_coverage` (decided):** the interpretable block
     first — scores with a percentile, most-elevated risk first — then the
     `percentile=null` scores ranked by `coverage` desc. `score_id` is the final
@@ -482,7 +512,10 @@ set of per-score results without another scan of the model sites.
   intervals in one snapshot. Stream `prs_models` by score through
   `scoring.score_evidence`. Persist `score_id`, `raw_score`, `variants_used`,
   `variants_mapped`, `palindromic`, `ref_frac`, `abs_sum`, `catalog_sig`,
-  `refresh_revision` and the ten `evidence` counts in `prs_precomputed`.
+  `refresh_revision`, the ten `evidence` counts and a `stability` payload
+  in `prs_precomputed`. A content checksum detects damage to the bounds
+  or score fields. The refresh revision is checked independently against
+  the completion record. These checks assume trusted database provenance.
   Percentiles, coverage, grading and ancestry caveats are computed at query time.
 - **Publication.** Recheck the genome file identity, catalog signature and
   coverage stamps under the genome write lock. Abort on change. Publish
@@ -493,9 +526,12 @@ set of per-score results without another scan of the model sites.
   Replacing the coverage track drops both tables in the track transaction.
 - **Versions.** `prs_store.precompute_sig(prs.db)` is
   `device:inode:size:mtime_ns:ctime_ns:vN:coverageK`. Genome evidence
-  requires `COVERAGE_VERSION=2`. Previous caches must be rebuilt. Shared
-  panel arithmetic remains at `SCORING_VERSION=4`, so current reference
-  distributions can be reused.
+  requires `COVERAGE_VERSION=5`. Rebuild previous caches from verified
+  inputs before use or export. Existing v4 reference distributions remain
+  usable because panel genotype resolution, weight transformations and
+  arithmetic are unchanged. Stored variant summary statistics remain v4.
+  A separate PRS policy revision invalidates continuations for scores,
+  extremes and highlights even when score IDs and order stay the same.
 - **Query-time policy.** When catalog scores match, read the completion
   record and every cached row in a single snapshot. Validate the entire
   catalog ID set, signature, revision, track stamps and evidence counts,
@@ -578,6 +614,9 @@ precompute is a per-genome step (run on upload / when the catalog changes), not 
   in [ScoreTests](../../tests/test_decisions.py). Repeat these controls from
   [multipart upload through both MCP transports](../../tests/test_score_evidence.py),
   including discovery and summary counts.
+- Compare the [independent exhaustive controls](../../tests/test_score_stability.py)
+  with the reader, including signed tie windows, raw 43 versus observed 31,
+  threshold neighbors, within-trait competition and both transports.
 - Verify support just below, at and above 90%, including missing catalog
   rows and fractions that round to the same displayed value. Check that a
   callable interval cannot resolve an absent or ambiguous panel reference.

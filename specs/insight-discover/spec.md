@@ -326,47 +326,20 @@ report (tier 2)"`. The proxy's known limit is
 stated in the tool description: a cited paper's design says nothing about whether it
 tested this genotype, and a meta-analysis on the page may concern a neighbouring variant.
 
-**Polygenic score** (B..D, never A). `_polygenic_scores` (tools.py:1686-1708) can attach
-`no_reference_distribution`, `low_coverage` (coverage < `_PRS_LOW_COVERAGE` 0.95),
-`palindromic` (any scored variant is A/T or C/G, likely for most multi-variant scores) and
-`homref_sensitive`, plus `ancestry_flag='reference_population_mismatch'`. §8 step 2 has
-already required a percentile (so no `no_reference_distribution`) and dropped
-`homref_sensitive`, so only `low_coverage`, `palindromic` and the ancestry flag can reach the
-grader. Grade, exhaustively:
+**Polygenic score.** Grade only eligible scores. `trait_rules.PRS_CAVEAT_CAP`
+defines the caps. An eligible score starts at B. Low coverage, estimated depth,
+platform sensitivity, an ancestry mismatch, no published evaluation in the
+available performance data or no evaluation for the specified population cap
+it at C. Palindromic sites and missing FILTER metadata remain visible.
+An unregistered caveat fails closed before selection.
 
-| caveats / flag on the kept score | grade |
-|---|---|
-| none | B |
-| `palindromic` alone | B (caveat stays visible on the insight) |
-| `ancestry_flag` alone (with or without `palindromic`) | C |
-| `low_coverage` (with or without `palindromic`, with or without `ancestry_flag`) | C |
-| any caveat string not listed above (future-proofing) | D |
-
-**Consequence for populations without a reference panel.** When the inferred or passed
-population has no PRS reference panel (the repo's panel builder is `panel_build_eur.sh`, so
-distributions may be EUR-only), `_polygenic_scores` falls back to the most-populated panel and
-sets `ancestry_flag='reference_population_mismatch'` on every score, so every score grades C
-and default `discover(lens='polygenic_extremes')` returns zero insights with
-`withheld_below_evidence` > 0 and the mismatch-specific note defined below in the `min_evidence` paragraph. This follows from the
-grade rules and is intended; `min_evidence='C'` returns them with the caveat. Listed in
-Caveats.
-
-D is therefore unreachable in v1 and exists so a new `_polygenic_scores` caveat fails closed
-under the default `min_evidence='B'` instead of being graded B silently. See the
-decision on `palindromic` (B). Capped at B because `prs_scores` stores no
-validation metric. **PRS `basis` template** (exact): `"published PGS Catalog score; coverage
-{coverage:.2f}; no validation metric stored"` followed by one clause per cause, in this order,
-each introduced by `"; "`: `low_coverage` -> `"low coverage (below 0.95)"`;
-`reference_population_mismatch` -> `"reference population mismatch (genome population differs
-from the reference panel used)"`; any unlisted caveat string (grade D) -> `"unrecognised
-caveat '{caveat}' (graded D, fail closed)"` (one clause per such caveat, in input order).
-`palindromic` adds no clause (it is already a visible caveat). Examples: B `"published PGS
-Catalog score; coverage 0.97; no validation metric stored"`; C `"...; coverage 0.91; no
-validation metric stored; low coverage (below 0.95)"`; C `"...; coverage 0.98; no validation
-metric stored; reference population mismatch (genome population differs from the reference
-panel used)"`; D `"...; coverage 0.98; no validation metric stored; unrecognised caveat
-'foo' (graded D, fail closed)"`. `pmids` = [] in v1 (PGS publication PMIDs are not carried in the tables
-`_polygenic_scores` reads).
+**Population fallback.** With no matching reference panel, use the
+largest available panel for that score. A specified population then gets
+`reference_population_mismatch`. The C cap can suppress all such extremes
+at a B minimum. At the default D minimum otherwise eligible results retain
+the caveat. The score-level evidence basis describes coverage, evaluation
+availability and relevant limitations. It reports inferred and fallback
+site counts when present.
 
 **Missing and incompatible sources.** A present PubMed corpus requires
 `articles.evidence_tier` and `articles.retracted`. An incompatible corpus produces
@@ -452,9 +425,9 @@ ordering key ends in `id` so offset paging is stable.
 `low_confidence` calls sort **after** all confident ones in every lens (first key
 component), and still appear when the page has room.
 
-Constants (module level in tools.py, final names): `_DISCOVER_RARE_FREQ=0.05`,
+The implementation uses `_DISCOVER_RARE_FREQ=0.05`,
 `_DISCOVER_MIN_MAGNITUDE=1.0` (genotype/genoset floor so magnitude-0 trivia never leads),
-`_DISCOVER_TAIL_PERCENT=5.0`, `_DISCOVER_LIMIT_MAX=25`. `_DP_MIN` / `_GQ_MIN` (§5) keep their
+`score_stability.TAIL_PERCENT=5.0`, `_DISCOVER_LIMIT_MAX=25`. `_DP_MIN` / `_GQ_MIN` (§5) keep their
 unprefixed names because the backlog confidence spec may reuse them.
 
 | lens | candidates | order (after low_confidence last) |
@@ -491,27 +464,25 @@ not present them as independent. Genosets and PRS are not clumped.
 
 ### 8. `polygenic_extremes`
 
-1. `scores = _polygenic_scores(None, None, None, 0.9, population, "coverage_desc",
-   limit=10**9, offset=0)` (reuse; no refactor). `population` is the §3 result, so
-   percentiles use the user's reference panel when it exists. A `GenoscopeError` here
-   (missing `prs.db` / not precomputed) propagates as the tool's `ErrorOut` because the user
-   explicitly asked for this lens (fail loud); it is not swallowed.
-2. Keep scores with a percentile; drop `homref_sensitive` ones (extreme-by-artifact) and
-   count them in a note.
-3. **Collapse duplicates per trait *before* testing tails, with the choice of sibling not
-   depending on the percentile** (so we do not cherry-pick the most extreme sibling). One
-   exception: step 2 has already dropped `homref_sensitive` scores, which tools.py:1706-1708
-   attaches only at percentile >= 99 or <= 1, so the dropped scores were all extreme. That
-   removes tail observations selectively and can change which sibling represents a trait;
-   `traits_in_tails` is therefore slightly biased low relative to `expected_in_tails`, and the
-   base-rate comparison is slightly conservative (Caveats). The homref-dropped note says so. Trait key: split
+1. Read all matching scores through `polygenic_scores.read_scores` with
+   minimum coverage zero and the lens population. A missing catalog or
+   unavailable precompute returns a structured error for this lens.
+2. Keep only scores with `selection_eligible` under the
+   [shared stability rule](../implemented/prs-scoring.spec.md). Explain
+   withheld ranks, ranked exclusions and range warnings in the notes.
+   Highlights retains these notes even when no PRS survives. Actionable
+   has no PRS source.
+3. **Collapse duplicates per trait before testing tails.** The eligible
+   winner and sibling count match `best_per_trait=True` for the same
+   score set and population. Groups without an eligible score disappear.
+   For the trait key split
    `trait_efo` on `,`, strip, upper-case, drop empties, sort, and join with `,` (the full
    sorted id set); if that is empty, the lower-cased, stripped `trait_reported`. Two scores
    sharing one EFO id but not the whole set are **different traits** (conservative: never
    merges distinct traits; costs a slightly higher `traits_evaluated`). Scores with neither
    field are each their own trait. Within a trait keep the score ordered by grade (B before
    C), `coverage` desc, `score_id`; so the §4 PRS grade is computed for **every**
-   percentile-bearing score before collapse. The kept score carries caveat
+   eligible score before collapse. The kept score carries caveat
    `n_other_scores_for_this_trait=K` when K > 0 and `next` also lists a
    `polygenic_scores(trait='…')` entry. **Value of `trait=`:** `_prs_candidates`
    (tools.py:1500-1507) matches `trait` as ONE exact comma-delimited token of the raw
@@ -525,17 +496,17 @@ not present them as independent. Genosets and PRS are not clumped.
    matching scores, so a bottom-tail kept score may sit on a later page. The string is
    emitted without `limit`/`offset`; the caller pages with the returned `total_matches` /
    `offset`. The kept score is guaranteed to be among the `total_matches`, not on page one.
-4. Tails: percentile >= `100 - _DISCOVER_TAIL_PERCENT` or <= `_DISCOVER_TAIL_PERCENT`.
+4. `score_stability.rank_class` uses inclusive tail cutoffs at 5 and 95.
 5. `base_rate` (always present for this lens, even with zero hits), computed over the
    collapsed traits **before** the `min_evidence` filter so it does not change with that
-   filter: `traits_evaluated` = collapsed traits with a percentile, `traits_in_tails` =
-   those in a tail, `tail_percent = _DISCOVER_TAIL_PERCENT`, `expected_in_tails =
-   traits_evaluated * 2 * _DISCOVER_TAIL_PERCENT / 100`, and `statement`
+   filter: `traits_evaluated` = collapsed eligible traits, `traits_in_tails` =
+   those in a tail, `tail_percent = score_stability.TAIL_PERCENT`, `expected_in_tails =
+   traits_evaluated * 2 * score_stability.TAIL_PERCENT / 100`, and `statement`
    `"{k} of {n} traits are in the top/bottom {tail_percent:g}% of the reference
    distribution; about {e:.1f} would be expected for anyone by chance (more if scores are
    correlated). Being extreme on some traits is normal."`.
-   **Pipeline order for this lens:** (1) fetch, (2) percentile / `homref_sensitive` filter,
-   (2b) grade every percentile-bearing score (needed by step 3), (3) collapse, (4)
+   **Pipeline order for this lens** (1) fetch, (2) check selection eligibility,
+   (2b) grade every eligible score (needed by step 3), (3) collapse, (4)
    `base_rate` over the collapsed traits, (5) tail test, (6) `min_evidence` filter on in-tail
    traits only (grades already known), (7) rank, (8) page. `withheld_below_evidence`
    for this lens = in-tail collapsed traits graded below `min_evidence` (not all scores
@@ -592,7 +563,7 @@ here because `instructions` may be dropped by clients. Required content:
 - `mcp_server/tools.py`: `_carried_genotypes` extraction from `_query_findings`;
   `_discover` + helpers (`_rarity_phrase`, `_grade_snpedia`, `_grade_prs`, `_rank`); the
   `discover` tool; constants `_DP_MIN`, `_GQ_MIN`, `_DISCOVER_RARE_FREQ`, `_DISCOVER_MIN_MAGNITUDE`,
-  `_DISCOVER_TAIL_PERCENT`, `_DISCOVER_LIMIT_MAX`; helpers also `_title_and_why`, `_trait_key`.
+  `score_stability.TAIL_PERCENT`, `_DISCOVER_LIMIT_MAX`; helpers also `_title_and_why`, `_trait_key`.
 - `tests/test_discover.py` (new, self-contained fixtures; also holds the two
   `_carried_genotypes` regression tests of §6, independent filtering of a firing genoset and the
   `kw_snpedia` split; do **not** edit
@@ -716,13 +687,12 @@ Tests are hermetic over fixture DBs and run the CI way:
   `traits_in_tails` is slightly biased low versus `expected_in_tails`; the base-rate comparison
   is slightly conservative.
 - Genomes whose inferred or passed population has no PRS reference panel get
-  `reference_population_mismatch` on every score (grade C), so the default
-  `polygenic_extremes` call returns nothing for them until `min_evidence='C'`; the note says
-  why. Panels may be EUR-only (`panel_build_eur.sh`).
+  `reference_population_mismatch` on scores using the fallback panel. The C cap
+  can withhold them at a B minimum. Panels may be EUR-only (`panel_build_eur.sh`).
 
 ## Open questions
 
-All earlier open questions are resolved by `decisions.md` (2026-12-10); none remain.
+Product and domain review remains open for stable class selection and the supplied reference assumption.
 
 - **MCP SDK bump:** out of scope. `mcp>=1.30,<2` is already committed on `integration`
   (`68d0fd7`) and ships with this feature in one later pull request; this spec does not

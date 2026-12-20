@@ -209,10 +209,17 @@ class StabilityTests(unittest.TestCase):
                     pct, [], [], 20, 20, actual.bounds,
                     lambda lo, hi: scoring.window_rank(panel, lo, hi))
                 self.assertEqual(reason is None, all(item[2] == category for item in possible))
-                for x, expected_rank, expected_category in possible:
+                unresolved = [i for i, d in enumerate(dosages) if d is None]
+                choices = product(("0/0", "0/1", "1/1"), repeat=len(unresolved))
+                for (x, expected_rank, expected_category), genotypes in zip(possible, choices, strict=True):
                     self.assertLessEqual(actual.bounds.low, x)
                     self.assertLessEqual(x, actual.bounds.high)
-                    self.assertEqual(score_stability.rank_class(expected_rank), expected_category)
+                    complete = calls | {("1", i): [scoring.GenomeCall("A", "G", gt)]
+                                        for i, gt in zip(unresolved, genotypes, strict=True)}
+                    result = scoring.score_evidence(rows, complete, "beta")
+                    rank = scoring.prs_percentile(result.raw, panel, result.abs_sum)
+                    self.assertEqual((result.raw, rank, score_stability.rank_class(rank)),
+                                     (x, expected_rank, expected_category))
 
     def test_large_bounds_allow_proofs_but_hold_inconclusive_cases(self):
         weights = [1]*19 + [0]*280 + [12]
@@ -308,6 +315,83 @@ class StabilityTests(unittest.TestCase):
         raw = asyncio.run(tools.polygenic_scores())
         self.assertEqual([f.rank_withheld_reason for f in raw.factors], ["reference_distribution_outdated"]*2)
         self.assertFalse(any(f.selection_eligible for f in raw.factors))
+
+    def test_reference_fraction_flag_uses_unrounded_counts(self):
+        # Both left neighbors display as the threshold at four decimal places.
+        size = 25000
+        with closing(sqlite3.connect(self.genome)) as db, db:
+            db.executemany("INSERT INTO variants(chrom,pos,ref,alt,filter,gt) "
+                           "VALUES ('1',?,'A','G','PASS','0/1')", [(i,) for i in range(20, size+1)])
+        for n in (7499, 7500, 23749, 23750):
+            sid = str(n)
+            self.add(sid, P, [1]*size, published=size, reverse_last=False)
+            self.catalog.execute("UPDATE prs_models SET effect_allele='A',other_allele='G' "
+                                 "WHERE score_id=? AND pos<=?", (sid, n))
+        self.refresh()
+        results = asyncio.run(tools.polygenic_scores()).factors
+        self.assertEqual(len(results), 4)
+        for f in results:
+            n = int(f.score_id)
+            self.assertEqual("homref_sensitive" in f.caveats, n >= 7500)
+            self.assertEqual("platform_sensitive" in f.caveats, n >= 23750)
+            self.assertEqual(f.selection_eligible, n < 7500)
+
+    def test_bed_recipe_withheld_rank_and_excluded_rank_are_distinct(self):
+        import build_callable_regions as coverage
+
+        panel = [10, 15, 17, 18, 19]
+        self.add("bed", panel, [1]*10, published=10, positions=[*range(1, 10), 11])
+        self.catalog.execute("UPDATE prs_models SET effect_allele='C',other_allele='T',"
+                             "ref_allele='C',effect_allele_freq=.25")
+        with closing(sqlite3.connect(self.genome)) as db, db:
+            db.execute("DELETE FROM variants WHERE pos<=11")
+        expected = oracle([1]*10, [2]*9 + [None], panel)
+        self.assertEqual([x[1] for x in expected], [70, 90, 100])
+        for token, raw, pct, reason in (("0", 17, None, "rank_withheld"),
+                                         ("callable", 18.5, 80, "unstable_class"),
+                                         ("callable\t30", 18.5, 80, "unstable_class")):
+            bed = self.root / "recipe.bed"
+            bed.write_text(f"chr1\t0\t1\t{token}\nchr1\t1\t9\t30\n")
+            coverage.build(bed, self.genome)
+            self.refresh()
+            f, = asyncio.run(tools.polygenic_scores()).factors
+            self.assertEqual((f.raw_score, f.percentile, f.selection_excluded_reason), (raw, pct, reason))
+            self.assertEqual(asyncio.run(tools.polygenic_scores(best_per_trait=True)).total_matches, 0)
+            deck = asyncio.run(tools.discover(lens="polygenic_extremes", population="EUR"))
+            self.assertEqual((deck.base_rate.traits_evaluated, deck.withheld_below_evidence), (0, 0))
+            self.assertIn("no eligible percentile", " ".join(deck.notes))
+
+    def test_invalid_units_or_overflow_bounds_cannot_win_with_a_raw_rank(self):
+        from mcp_server import trait_rules
+
+        self.add("overflow", Q, [1]*19 + [1e308], reverse_last=False)
+        self.add("units", Q, kind=None)
+        self.add("unmapped", Q, [1]*19, reverse_last=False)
+        self.refresh()
+        out = asyncio.run(tools.polygenic_scores())
+        self.assertEqual(out.ranked_excluded, 3)
+        for f in out.factors:
+            self.assertEqual((f.percentile, trait_rules.prs_grade(f)), (100, "D"))
+            self.assertEqual(f.selection_excluded_reason,
+                             "unmapped_weights" if f.score_id == "unmapped" else "unknown_bounds")
+        deck = asyncio.run(tools.discover(lens="polygenic_extremes", population="EUR"))
+        self.assertEqual((deck.total_matches, deck.withheld_below_evidence), (0, 0))
+        self.assertIn("artifact", " ".join(deck.notes))
+
+    def test_caveat_not_registered_is_excluded_before_grading(self):
+        from mcp_server import trait_rules
+
+        self.add("A", Q)
+        self.refresh()
+        with patch.object(trait_rules, "PRS_KNOWN_CAVEATS", ()):
+            out = asyncio.run(tools.polygenic_scores())
+            self.assertTrue(out.factors[0].selection_eligible)
+            with closing(sqlite3.connect(self.genome)) as db, db:
+                db.execute("UPDATE variants SET filter=NULL")
+            self.refresh()
+            unknown, = asyncio.run(tools.polygenic_scores()).factors
+            self.assertEqual(unknown.selection_excluded_reason, "unknown_caveat")
+            self.assertEqual(asyncio.run(tools.polygenic_scores(best_per_trait=True)).total_matches, 0)
 
     def test_both_transports(self):
         if __name__ != "__main__":

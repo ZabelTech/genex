@@ -2,6 +2,20 @@
 
 Every decision here is binding for all later agents.
 
+## 2026-12-20 — provisional PRS selection rule
+
+[Evidence policy §2](../plans/evidence-policy.md#2-prs-rank-and-promotion)
+governs raw ranks, stable classes and exclusion before grading or collapse.
+A synthetic score with 19 of 20 sites supported has raw sum 43 and rank 100.
+Its unresolved weight permits sum 31 and rank 50. Exclude that score on
+this panel and allow a stable sibling to represent the trait. Preserve
+the original rank, a reason and the outside-range warning for inspection.
+
+Use eligible collapsed traits as the base-rate denominator before applying
+the grade filter. The historical calibration below predates this rule.
+Approval of the cutoffs, fixed supplied reference dosages, interpretation
+and broader performance claims remains with product and domain owners.
+
 ## 2026-12-10 — spec round
 
 - **Q:** Should this feature's spec and plan cover the MCP SDK bump?
