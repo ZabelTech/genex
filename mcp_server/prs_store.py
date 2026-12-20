@@ -1,5 +1,7 @@
 """Shared storage rules for PRS precomputes and reference distributions."""
 
+import hashlib
+import json
 import math
 import re
 import sqlite3
@@ -10,15 +12,16 @@ from typing import NamedTuple
 from . import config, scoring
 from .coverage import guarded_revision, verified_track as coverage_stamp
 from .errors import GenoscopeError
+from .score_stability import Bounds
 
 # Genome-only coverage changes must refresh raw scores without changing panel scoring.
-COVERAGE_VERSION: int = 4
+COVERAGE_VERSION: int = 5
 
 # An incomplete table cannot support reference sensitivity checks or floating-point ties.
 PRECOMPUTED_SQL: str = (
     "SELECT score_id,raw_score,variants_used,variants_mapped,palindromic,ref_frac,abs_sum,"
     "catalog_sig,refresh_revision," + ",".join(scoring.EvidenceCounts._fields)
-    + " FROM prs_precomputed"
+    + ",stability FROM prs_precomputed"
 )
 
 
@@ -77,6 +80,44 @@ def _valid_counts(counts: scoring.EvidenceCounts, mapped: int, used: int,
     return source != "estimated" or counts.estimated >= counts.assumed
 
 
+def stability_payload(row: tuple[object, ...], bounds: Bounds | None) -> str:
+    """Bind proof to score content. read_snapshot checks generation separately.
+
+    The checksum detects accidental edits and mixed restores. It cannot certify
+    an untrusted database. Unknown weights use an explicit checksummed null.
+    """
+    payload = json.dumps(bounds, separators=(",", ":"), allow_nan=False)
+    return _checksum(row, payload) + ":" + payload
+
+
+def _checksum(row: tuple[object, ...], payload: str) -> str:
+    # Preserve deterministic row content across refreshes. The independently
+    # validated refresh_revision is the only field that changes on a replay.
+    content = row[:8] + row[9:]
+    return hashlib.blake2s((repr(content) + payload).encode(), digest_size=16).hexdigest()
+
+
+def _read_bounds(row: tuple[object, ...], encoded: object) -> Bounds | None:
+    if not isinstance(encoded, str):
+        raise ValueError
+    stamp, _, payload = encoded.partition(":")
+    if _checksum(row, payload) != stamp:
+        raise ValueError
+    values = json.loads(payload)
+    if values is None:
+        return None
+    low, high, smallest, largest, exact = values
+    if not (math.isfinite(largest) and 0 <= smallest <= largest
+            and -largest <= low <= high <= largest and isinstance(exact, list)):
+        raise ValueError
+    points = []
+    for value, scale in exact:
+        if not (low <= value <= high and smallest <= scale <= largest and abs(value) <= scale):
+            raise ValueError
+        points.append((value, scale))
+    return Bounds(low, high, smallest, largest, points)
+
+
 def read_snapshot(genome: sqlite3.Connection, sig: str, catalog_ids: set[str]) -> ScoreSnapshot | None:
     """Read the entire small cache, including its completion marker, in one snapshot.
 
@@ -99,14 +140,18 @@ def read_snapshot(genome: sqlite3.Connection, sig: str, catalog_ids: set[str]) -
             return None
         scores: dict[str, scoring.GenomeScore] = {}
         for row in genome.execute(PRECOMPUTED_SQL):
-            sid, raw, used, mapped, pal, fraction, scale, row_sig, tag, *values = row
+            sid, raw, used, mapped, pal, fraction, scale, row_sig, tag, *values, payload = row
             if (sid in scores or sid not in catalog_ids or row_sig != sig or tag != revision
                     or not _valid_values(raw, scale, fraction, pal)):
                 return None
             counts = scoring.EvidenceCounts(*values)
             if not _valid_counts(counts, mapped, used, source):
                 return None
-            scores[sid] = scoring.GenomeScore(raw, counts, mapped, bool(pal), fraction, scale)
+            try:
+                bounds = _read_bounds(tuple(row[:-1]), payload)
+            except (TypeError, ValueError, RecursionError, OverflowError):
+                return None
+            scores[sid] = scoring.GenomeScore(raw, counts, mapped, bool(pal), fraction, scale, bounds)
     except sqlite3.OperationalError as exc:
         # Missing table or column in old and partially restored caches.
         if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_ERROR:

@@ -71,7 +71,7 @@ def trait_key(trait_efo: str | None, trait_reported: str | None, score_id: str) 
 
 def prs_grade(f: RiskFactor) -> str:
     """The evidence grade of one RiskFactor (shared by discover and best_per_trait)."""
-    return grade_prs(f.caveats, f.ancestry_flag)
+    return grade_prs(f.caveats, f.ancestry_flag) if f.selection_eligible else "D"
 
 
 def collapse_best_per_trait(
@@ -84,6 +84,8 @@ def collapse_best_per_trait(
     RiskFactor to its grade letter."""
     groups: dict[str, list[RiskFactor]] = {}
     for f in factors:
+        if not f.selection_eligible:
+            continue
         groups.setdefault(trait_key(f.trait_efo, f.trait_reported, f.score_id),
                           []).append(f)
     return [(min(members, key=lambda f: (GRADE_ORDER[grade_of(f)], -(f.coverage or 0.0),

@@ -168,7 +168,8 @@ class ScoreTests(unittest.TestCase):
         callable_at = Mock(return_value="no_coverage")
         counts = scoring.EvidenceCounts(observed=2, imputed=1, no_coverage=1)
         self.assertEqual(scoring.score_evidence(rows, genotypes, "beta", callable_at),
-                         scoring.GenomeScore(6, counts, 3, False, 1/3, 10))
+                         scoring.GenomeScore(6, counts, 3, False, 1/3, 10,
+                                             scoring.Bounds(4, 12, 8, 16, [(4, 8), (8, 12), (12, 16)])))
         callable_at.assert_called_once_with("1", 3)
         self.assertAlmostEqual(scoring.score_evidence([_model(2, "G", "A", "A", w=2)],
                                                     genotypes, "OR").raw, 2 * math.log(2))

@@ -6,6 +6,7 @@ from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Literal, NamedTuple, Protocol, overload
 
+from .score_stability import Bounds, Completions, tie_tolerance
 from .coverage import CoverageLookup, CoverageStatus, chrom_key
 from .genotypes import COMPLEMENT as _COMP, PLACEHOLDER_ALTS, gt_alleles, resolved_pair
 
@@ -132,9 +133,14 @@ def prs_percentile(raw: float, lattice: Sequence[float], abs_sum: float) -> floa
     # Region workers and the genome can add identical weights in different
     # orders. With cancellation, the sum of absolute contributions sets the
     # roundoff scale, not the tiny residual. Never use a fixed absolute floor.
-    tolerance = 8 * math.ulp(max(abs(raw), abs_sum))
-    lower = bisect.bisect_left(lattice, raw - tolerance)
-    upper = bisect.bisect_right(lattice, raw + tolerance)
+    tolerance = tie_tolerance(max(abs(raw), abs_sum))
+    return window_rank(lattice, raw - tolerance, raw + tolerance)
+
+
+def window_rank(lattice: Sequence[float], low: float, high: float) -> float:
+    """Rank a tie window on a verified nonempty lattice."""
+    lower = bisect.bisect_left(lattice, low)
+    upper = bisect.bisect_right(lattice, high)
     if upper == 0:
         return 0.0
     if lower == len(lattice):
@@ -180,6 +186,7 @@ class GenomeScore(NamedTuple):
     palindromic: bool
     ref_frac: float
     abs_sum: float
+    bounds: Bounds | None
 
 
 def _fallback(m: _ModelRow, detail: _Detail | None = None) -> SiteEvidence:
@@ -245,14 +252,17 @@ def score_evidence(
     tally: Counter[str] = Counter()
     palindromic = False
     n_panel = n_effeqref = 0
+    completions = Completions(len(model_rows))
+    known = wtype in ("beta", "OR", "HR", "log(OR)", "ln(OR)", "log(HR)")
     for m in model_rows:
         w = m["weight"]
-        if wtype in ("OR", "HR"):
-            try:
-                w = math.log(w)
-            except (ValueError, TypeError):
-                tally["unusable"] += 1
-                continue
+        ratio = wtype in ("OR", "HR")
+        if type(w) not in (int, float) or not math.isfinite(w) or (ratio and w <= 0):
+            known = False
+            tally["unusable"] += 1
+            continue
+        if ratio:
+            w = math.log(w)
         if m["ref_allele"]:
             n_panel += 1
             n_effeqref += (m["effect_allele"] or "").upper() == m["ref_allele"].upper()
@@ -268,10 +278,13 @@ def score_evidence(
             tally[site.detail] += 1
         palindromic |= site.palindromic
         contribution = w * site.dosage
+        fixed = site.source in ("observed", "supplied_reference")
+        completions.add(contribution, None if fixed else w)
         raw += contribution
         abs_sum += abs(contribution)
     ref_frac = n_effeqref / n_panel if n_panel else 0.0
-    return GenomeScore(raw, EvidenceCounts(**tally), len(model_rows), palindromic, ref_frac, abs_sum)
+    return GenomeScore(raw, EvidenceCounts(**tally), len(model_rows), palindromic, ref_frac,
+                       abs_sum, completions.finish() if known else None)
 
 
 MIN_SUPPORTED_PERCENT = 90

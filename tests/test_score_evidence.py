@@ -189,10 +189,10 @@ class ScoreEvidenceTests(unittest.TestCase):
                              "inconsistent_counts" if i == 4 else "invalid_denominator")
         strict = asyncio.run(tools.polygenic_scores(min_coverage=0.9))
         self.assertEqual({f.score_id for f in strict.factors}, {"PGS90", "PGS91"})
-        kept, = asyncio.run(tools.polygenic_scores(best_per_trait=True)).factors
-        self.assertEqual((kept.score_id, kept.other_scores_for_trait), ("PGS91", 7))
+        kept = asyncio.run(tools.polygenic_scores(best_per_trait=True))
+        self.assertEqual((kept.factors, kept.ranked_excluded), ([], 2))
         deck = asyncio.run(tools.discover(lens="polygenic_extremes", population="EUR"))
-        self.assertEqual(deck.base_rate.traits_evaluated, 1)
+        self.assertEqual(deck.base_rate.traits_evaluated, 0)
         self.assertEqual(deck.total_matches, 0)
         summary = asyncio.run(tools.genome_summary()).annotation
         self.assertEqual((summary.polygenic_scores_evaluated, summary.polygenic_scores_withheld),

@@ -35,7 +35,8 @@ from mcp_server.coverage import (
 )
 from mcp_server.errors import GenoscopeError
 from mcp_server.prs_lock import genome_writer, prs_writer_lock, recover_upload_journals
-from mcp_server.prs_store import coverage_stamp, freq_expr, precompute_fresh, precompute_sig
+from mcp_server.prs_store import (coverage_stamp, freq_expr, precompute_fresh, precompute_sig,
+                                  stability_payload)
 from mcp_server.scoring import EvidenceCounts, GenomeCall, score_evidence
 
 _COUNT_COLUMNS = ", ".join(f"{key} INTEGER NOT NULL" for key in EvidenceCounts._fields)
@@ -51,7 +52,8 @@ CREATE TABLE prs_precomputed (
     abs_sum         REAL    NOT NULL,  -- scale for floating-point tie comparisons
     catalog_sig     TEXT    NOT NULL,
     refresh_revision TEXT   NOT NULL,
-    {_COUNT_COLUMNS}
+    {_COUNT_COLUMNS},
+    stability       TEXT NOT NULL
 );
 """
 
@@ -162,7 +164,7 @@ def _score(gn: sqlite3.Connection, genome_path: str, genome_file: os.stat_result
     # 2) stream prs_models per score (PK-ordered index range scan) and score it.
     revision = uuid4().hex
     # Fixed SQL prefix followed by EvidenceCounts in its declared column order.
-    rows: list[tuple[str, float, int, int, int, float, float, str, str, *tuple[int, ...]]] = []
+    rows: list[tuple[object, ...]] = []
     with closing(sqlite3.connect(Path(prs_path).resolve().as_uri() + "?mode=ro", uri=True)) as prs:
         prs.row_factory = sqlite3.Row
         prs.execute("BEGIN")
@@ -176,9 +178,10 @@ def _score(gn: sqlite3.Connection, genome_path: str, genome_file: os.stat_result
                 "WHERE score_id=? ORDER BY chrom,pos", (s["score_id"],)).fetchall()
             result = score_evidence(mv, by_pos, s["weight_type"], coverage_at)
             del mv  # Release this model before fetching the next one.
-            rows.append((s["score_id"], result.raw, result.counts.used, result.mapped,
-                         int(result.palindromic), round(result.ref_frac, 4), result.abs_sum,
-                         sig, revision, *result.counts))
+            row = (s["score_id"], result.raw, result.counts.used, result.mapped,
+                   int(result.palindromic), result.ref_frac, result.abs_sum,
+                   sig, revision, *result.counts)
+            rows.append((*row, stability_payload(row, result.bounds)))
             if i % 25 == 0 or i == len(scores):
                 print(f"  scored {i}/{len(scores)}  last={s['score_id']} "
                       f"used={result.counts.used}/{result.mapped}", flush=True)
@@ -208,7 +211,7 @@ def _score(gn: sqlite3.Connection, genome_path: str, genome_file: os.stat_result
         out.execute(META_SCHEMA)
         if coverage == (None, None):
             out.execute(TRACK_COUNTS_INDEX)
-        fields = ",".join("?" * (9 + len(EvidenceCounts._fields)))
+        fields = ",".join("?" * (10 + len(EvidenceCounts._fields)))
         out.executemany(f"INSERT INTO prs_precomputed VALUES ({fields})", rows)
         out.execute("INSERT INTO prs_precompute_meta VALUES (?,?,?,?,?)",
                     (revision, sig, *coverage, len(rows)))

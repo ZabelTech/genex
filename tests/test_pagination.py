@@ -153,6 +153,25 @@ class PageRefreshTests(unittest.IsolatedAsyncioTestCase):
         replay = await tools.polygenic_scores(**request)
         self.assertEqual(getattr(replay, "error_type", None), "invalid_continuation")
 
+    async def test_policy_change_invalidates_only_score_consumers_with_identical_order(self):
+        from mcp_server import page_sources, tools
+        from tests.test_discover import _PRS_MINI, build_world, use
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(use(build_world(root, prs=_PRS_MINI)))
+        for tool, args in ((tools.polygenic_scores, {}), (tools.discover, {"lens": "highlights"}),
+                           (tools.discover, {"lens": "polygenic_extremes"}),
+                           (tools.discover, {"lens": "good_news"})):
+            with self.subTest(args=args):
+                first = await tool(limit=1, **args)
+                replay = next_args(first)
+                with patch.object(page_sources, "PRS_POLICY_VERSION", 2):
+                    result = await tool(**replay)
+                if args.get("lens") == "good_news":
+                    self.assertTrue(result.insights)
+                else:
+                    self.assertEqual(result.error_type, "invalid_continuation")
+
     async def test_snapshot_actually_read_must_match_both_revision_probes(self) -> None:
         from mcp_server import prs_store, tools
         from tests.test_discover import _PRS_MINI, build_world, use
@@ -420,8 +439,17 @@ def _equal_totals(session: Connection, paths: dict[str, str], cap: Path) -> None
         first = session.tool(name, **query, limit=1)
         saved.append(([item[key] for item in full[field]], next_args(first)))
     with closing(sqlite3.connect(paths["genome"])) as db, db:
-        db.execute("UPDATE prs_precomputed SET raw_score=970 WHERE score_id='PGS030'")
-        db.execute("UPDATE prs_precomputed SET raw_score=2000,abs_sum=2000 WHERE score_id='PGS031'")
+        from mcp_server.score_stability import Bounds
+
+        # Fabricate complete fixed scores in the same generation. A torn
+        # row without matching stability evidence must now fail freshness.
+        for sid, value in (("PGS030", 970.0), ("PGS031", 2000.0)):
+            db.execute("UPDATE prs_precomputed SET raw_score=?,abs_sum=? WHERE score_id=?",
+                       (value, value, sid))
+            row = db.execute(prs_store.PRECOMPUTED_SQL + " WHERE score_id=?", (sid,)).fetchone()
+            proof = Bounds(value, value, value, value, [])
+            db.execute("UPDATE prs_precomputed SET stability=? WHERE score_id=?",
+                       (prs_store.stability_payload(row[:-1], proof), sid))
     check.assertEqual(prs_store.current_revision(), previous)
     for (name, field, key, query), (before, replay) in zip(cases, saved, strict=True):
         fresh = session.tool(name, **query, limit=25)

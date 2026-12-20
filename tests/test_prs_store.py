@@ -92,7 +92,9 @@ class PrsPrecomputeFreshnessTests(unittest.TestCase):
         self.assertTrue(revision)
         row_faults = ("refresh_revision='different'", "catalog_sig='old'", "variants_used=0",
                       "variants_mapped=2", "observed=-1", "unknown_filter=2",
-                      "abs_sum=1", "ref_frac=2", "palindromic=2", "raw_score=1e999")
+                      "abs_sum=1", "ref_frac=2", "palindromic=2", "raw_score=1e999",
+                      "stability='[]'", "stability=x'00'", "raw_score=0",
+                      "stability=(SELECT stability FROM prs_precomputed WHERE score_id='one')")
         mutations = ["UPDATE prs_precomputed SET " + fault + " WHERE score_id='two'"
                      for fault in row_faults]
         mutations += ["UPDATE prs_precompute_meta SET score_count=1",
@@ -147,7 +149,7 @@ class PrsPrecomputeFreshnessTests(unittest.TestCase):
         _build_genome(self.genome)
         self.refresh()
         self.assertEqual(prs_store.precompute_sig(self.catalog),
-                         f"{config.catalog_sig(self.catalog)}:v4:coverage4")
+                         f"{config.catalog_sig(self.catalog)}:v4:coverage5")
         self.assertTrue(prs_store.precompute_fresh(self.genome, self.catalog))
         with patch.object(prs_store, "COVERAGE_VERSION", 1):
             self.assertFalse(prs_store.precompute_fresh(self.genome, self.catalog))

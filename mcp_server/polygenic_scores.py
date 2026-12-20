@@ -9,9 +9,10 @@ import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import closing
 from dataclasses import dataclass, field
+from functools import partial
 from typing import NamedTuple
 
-from . import ancestry_inference, availability, config, prs_store, scoring, trait_rules
+from . import ancestry_inference, availability, config, prs_store, score_stability, scoring, trait_rules
 from .errors import GenoscopeError, NotFound
 from .page_sources import ordered_digest
 from .schemas import PrsEvidence, PrsHeadline, PrsOut, PrsValidation, RankWithheldReason, RiskFactor
@@ -382,25 +383,52 @@ def read_scores(
     # before, one note). Looked up for every surviving factor because the new caveats feed
     # the grade, which the per-trait collapse below ranks by.
     vals, perf_note = _prs_validation([f.score_id for f in factors], pop_known)
-    return _page(factors, vals, perf_note, snapshot.revision, order_by, limit, offset, best_per_trait)
+    return _page(inputs, factors, vals, perf_note, order_by, limit, offset, best_per_trait)
+
+
+RANGE_NOTE = ("A raw percentile of 0 or 100 lies outside the reference range and can "
+              "indicate a scoring artifact.")
+
+
+def exclusion_note(count: int) -> str:
+    return (f"{count} ranked score(s) excluded from trait comparison because stability "
+            "or reliable support could not be established. Inspect raw results and "
+            "selection_excluded_reason with polygenic_scores(best_per_trait=False).")
 
 
 def _page(
-    factors: list[RiskFactor], vals: dict[str, PrsValidation], perf_note: str | None,
-    revision: str, order_by: str, limit: int, offset: int, best_per_trait: bool,
+    inputs: _ScoreInputs, factors: list[RiskFactor], vals: dict[str, PrsValidation],
+    perf_note: str | None, order_by: str, limit: int, offset: int, best_per_trait: bool,
 ) -> PrsOut:
     """Apply validation before grading and bind the page to the complete sorted order."""
     for f in factors:
         v = vals.get(f.score_id)
-        if v is None:
-            continue
         f.validation = v
-        if v.evaluations == 0:
+        if v and v.evaluations == 0:
             f.caveats.append("no_published_evaluation")
-        elif v.matches_population is False:
+        elif v and v.matches_population is False:
             f.caveats.append("not_evaluated_in_population")
+        panels = inputs.candidates[f.score_id].panels
+        lattice = panels[f.reference_population].lattice if f.reference_population else []
+        f.selection_excluded_reason = score_stability.exclusion(
+            f.percentile, f.caveats, trait_rules.PRS_KNOWN_CAVEATS,
+            f.variants_mapped, f.variants_total, inputs.snapshot.scores[f.score_id].bounds,
+            partial(scoring.window_rank, lattice))
+        f.selection_eligible = f.selection_excluded_reason is None
     notes = [perf_note] if perf_note else []
+    ranked_excluded = sum(f.percentile is not None and not f.selection_eligible for f in factors)
+    if ranked_excluded:
+        notes.append(exclusion_note(ranked_excluded))
+    if any(f.percentile in (0, 100) for f in factors):
+        notes.append(RANGE_NOTE)
+    if any(f.evidence.supplied_reference for f in factors):
+        notes.append("Reference dosages inferred from supplied callable intervals are held "
+                     "fixed for selection.")
     if best_per_trait:
+        withheld = sum(f.percentile is None for f in factors)
+        if withheld:
+            notes.append(f"{withheld} score(s) without percentiles excluded before selection. "
+                         "Inspect polygenic_scores(best_per_trait=False) for withholding reasons.")
         kept = trait_rules.collapse_best_per_trait(factors, trait_rules.prs_grade)
         for f, k in kept:
             f.other_scores_for_trait = k
@@ -410,8 +438,9 @@ def _page(
                          "highest coverage); call without best_per_trait for every score "
                          "of a trait (see other_scores_for_trait)")
     factors.sort(key=_PRS_ORDER[order_by])
-    out = PrsOut(total_matches=len(factors), factors=factors[offset:offset + limit], notes=notes)
-    out._revision = revision
+    out = PrsOut(total_matches=len(factors), ranked_excluded=ranked_excluded,
+                 factors=factors[offset:offset + limit], notes=notes)
+    out._revision = inputs.snapshot.revision
     out._page_order = ordered_digest(f.score_id for f in factors)
     if any(f.evidence.assumed or f.evidence.imputed or f.evidence.unusable for f in out.factors):
         out.notes.append("Raw sums can include assumed references, frequency imputation and "

@@ -15,6 +15,9 @@ from .errors import GenoscopeError, ReconnectRequired
 from .sqlite_checks import has_table
 
 
+PRS_POLICY_VERSION = 1
+
+
 def ordered_digest(keys: Iterable[object]) -> bytes:
     """Hash identities before slicing, including their order and multiplicity."""
     encoded = json.dumps(list(keys), separators=(",", ":")).encode()
@@ -74,6 +77,7 @@ def _catalogs(name: str, lens: str, scores: bool) -> tuple[object, ...]:
     if name == "discover" and lens in ("highlights", "actionable"):
         stamps.append(_stamp(config.PGX_PANEL_PATH))
     if scores:
+        stamps.append(("prs_policy", PRS_POLICY_VERSION))
         stamps.extend((_database(config.prs_db_path()), _database(config.prs_performance_db_path())))
     return tuple(stamps)
 

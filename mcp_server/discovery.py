@@ -21,7 +21,8 @@ from . import rarity as rarity_text
 from .errors import GenoscopeError, NotFound
 from .page_sources import ordered_digest
 from .schemas import (AncestryOut, BaseRate, CallQuality, DiscoverOut, Evidence,
-                      Finding, GwasStatement, Insight, PrsEvidence, PrsValidation, Rarity)
+                      Finding, GwasStatement, Insight, PrsEvidence, PrsOut, PrsValidation, Rarity)
+from .score_stability import TAIL_PERCENT, rank_class
 from .sqlite_checks import has_table
 
 
@@ -44,7 +45,6 @@ _log = logging.getLogger("genoscope.tools")
 # (title, why, basis, notes, caveats, next) is built from the spec templates.
 _DISCOVER_RARE_FREQ = 0.05
 _DISCOVER_MIN_MAGNITUDE = 1.0
-_DISCOVER_TAIL_PERCENT = 5.0
 _DISCOVER_LIMIT_MAX = 25
 _DISCOVER_LENSES = ("surprising", "good_news", "risks", "polygenic_extremes", "fun",
                     "highlights", "actionable")
@@ -680,12 +680,8 @@ def _discover_genotype_lenses(
                        page_order=ordered_digest((c.kind, c.id) for c in ordered))
 
 
-def _discover_prs(
-    pop: str | None, min_evidence: str, limit: int, offset: int,
-) -> _LensResult:
-    """polygenic_extremes (spec §8). A GenoscopeError from `prs_feature.read_scores` (no
-    prs.db / not precomputed) propagates: the user asked for this lens, so fail loud."""
-    out = prs_feature.read_scores(None, None, None, 0.0, pop, "coverage_desc", 10 ** 9, 0)
+def _prs_notes(out: PrsOut) -> tuple[list[str], bool]:
+    """These exclusions and warnings also survive shortfall filtering in highlights."""
     notes = []
     unsupported = sum("unsupported_rank" in f.caveats for f in out.factors)
     if unsupported:
@@ -709,27 +705,39 @@ def _discover_prs(
             "rather than served miscalibrated. Raw scores and coverage are unaffected. "
             "Rebuild with build_prs_distributions.py --fill-eaf (see DEPLOY.md, PRS "
             "catalog rollout).")
-    scored = [f for f in out.factors if f.percentile is not None]
-    homref = [f for f in scored if "homref_sensitive" in f.caveats]
-    scored = [f for f in scored if "homref_sensitive" not in f.caveats]
+    if out.ranked_excluded:
+        notes.append(prs_feature.exclusion_note(out.ranked_excluded))
+    if prs_feature.RANGE_NOTE in out.notes:
+        notes.append(prs_feature.RANGE_NOTE)
+    homref = [f for f in out.factors if f.selection_excluded_reason == "homref_sensitive"]
     if homref:
         notes.append(f"{len(homref)} score(s) flagged homref_sensitive were excluded "
                      "(an extreme percentile there may be an artifact); all were "
                      "extreme (percentile >= 99 or <= 1), so traits_in_tails is "
                      "slightly biased low relative to expected_in_tails and the "
                      "base-rate comparison is slightly conservative")
+    return notes, bool(outdated)
+
+
+def _discover_prs(
+    pop: str | None, min_evidence: str, limit: int, offset: int,
+) -> _LensResult:
+    """polygenic_extremes (spec §8). A GenoscopeError from `prs_feature.read_scores` (no
+    prs.db / not precomputed) propagates: the user asked for this lens, so fail loud."""
+    out = prs_feature.read_scores(None, None, None, 0.0, pop, "coverage_desc", 10 ** 9, 0)
+    notes, outdated = _prs_notes(out)
+    scored = [f for f in out.factors if f.selection_eligible]
     grade = {f.score_id: trait_rules.prs_grade(f) for f in scored}
     traits = trait_rules.collapse_best_per_trait(scored, lambda f: grade[f.score_id])  # (kept, K)
-    lo, hi = _DISCOVER_TAIL_PERCENT, 100 - _DISCOVER_TAIL_PERCENT
     tails = [(f, k) for f, k in traits
-             if f.percentile is not None and (f.percentile >= hi or f.percentile <= lo)]
+             if f.percentile is not None and rank_class(f.percentile) != "central"]
     n = len(traits)
-    expected = n * 2 * _DISCOVER_TAIL_PERCENT / 100
+    expected = n * 2 * TAIL_PERCENT / 100
     base = BaseRate(
         traits_evaluated=n, traits_in_tails=len(tails), expected_in_tails=expected,
-        tail_percent=_DISCOVER_TAIL_PERCENT,
+        tail_percent=TAIL_PERCENT,
         statement=(f"{len(tails)} of {n} traits are in the top/bottom "
-                   f"{_DISCOVER_TAIL_PERCENT:g}% of the reference distribution; about "
+                   f"{TAIL_PERCENT:g}% of the reference distribution; about "
                    f"{expected:.1f} would be expected for anyone by chance (more if "
                    "scores are correlated). Being extreme on some traits is normal."))
     eligible = [(f, k) for f, k in tails

@@ -565,19 +565,12 @@ class VocabularyTests(unittest.TestCase):
         self.assertTrue(tools_["list_vocabulary"].description.startswith("Use when"))
 
 
-def rf(sid, efo="EFO_1", rep="T", pct=50.0, cov=0.99, caveats=(), flag=None):
+def rf(sid, efo="EFO_1", rep="T", pct=50.0, cov=0.99, caveats=(), flag=None, eligible=True):
     from mcp_server.schemas import PrsEvidence, RiskFactor
     from mcp_server.scoring import EvidenceCounts
     return RiskFactor(evidence=PrsEvidence(**EvidenceCounts(observed=1)._asdict()), score_id=sid, trait_reported=rep, trait_efo=efo, raw_score=1.0,
                       variants_used=1, variants_mapped=1, variants_total=1, coverage=cov,
-                      percentile=pct, ancestry_flag=flag, caveats=list(caveats))
-
-
-def discover_set(factors):
-    """discover's collapse input: a percentile and not homref_sensitive; NO grade filter
-    (min_evidence is applied only after the collapse)."""
-    return [f for f in factors if f.percentile is not None
-            and "homref_sensitive" not in f.caveats]
+                      percentile=pct, ancestry_flag=flag, caveats=list(caveats), selection_eligible=eligible)
 
 
 class CollapseHelperTests(unittest.TestCase):
@@ -591,47 +584,18 @@ class CollapseHelperTests(unittest.TestCase):
         question gets different scores depending on the tool."""
         fs = [rf("PGS3"), rf("PGS1"), rf("PGS2")]
         self.assertEqual(self.collapse(fs), {"EFO_1": ("PGS1", 2)})
-        self.assertEqual(self.collapse(discover_set(fs)), {"EFO_1": ("PGS1", 2)})
 
-    def test_extras_do_not_change_the_kept_score_but_raise_k(self):
-        """A no-percentile score is graded D and a homref_sensitive one C (registered in
-        `_PRS_CAVEAT_CAP`), so a B member keeps winning in both tools; K differs by
-        exactly the two extras (documented)."""
-        fs = [rf("PGS5", cov=0.97), rf("PGS1", pct=None, cov=1.0,
-                                      caveats=["no_reference_distribution"]),
-              rf("PGS2", cov=1.0, caveats=["homref_sensitive"])]
-        self.assertEqual(self.collapse(fs), {"EFO_1": ("PGS5", 2)})
-        self.assertEqual(self.collapse(discover_set(fs)), {"EFO_1": ("PGS5", 0)})
+    def test_excluded_scores_never_count_as_other_or_win_on_coverage(self):
+        for caveats in ([], ["low_coverage"]):
+            fs = [rf("PGS5", cov=0.92, caveats=caveats),
+                  rf("PGS1", pct=None, cov=1.0, eligible=False, caveats=["no_reference_distribution"]),
+                  rf("PGS2", cov=1.0, eligible=False, caveats=["homref_sensitive"])]
+            self.assertEqual(self.collapse(fs), {"EFO_1": ("PGS5", 0)})
 
-    def test_trait_only_in_extras_is_absent_from_discover(self):
-        """polygenic_scores(best_per_trait) lists a trait whose scores all lack a percentile
-        or are homref_sensitive; discover never evaluates it. Documented divergence."""
-        fs = [rf("PGS1", efo="EFO_9", pct=None, caveats=["no_reference_distribution"]),
-              rf("PGS2", efo="EFO_9", caveats=["homref_sensitive"]), rf("PGS3")]
-        self.assertEqual(set(self.collapse(fs)), {"EFO_9", "EFO_1"})
-        self.assertEqual(set(self.collapse(discover_set(fs))), {"EFO_1"})
-
-    def test_all_c_group_may_differ_now_that_homref_is_registered_at_c(self):
-        """The cost of capping `homref_sensitive` at C instead of leaving it to the
-        fail-closed D: in a trait group whose best discover member is C, an X-only
-        homref member is also C and can win on coverage. Spec 1.1's invariant therefore
-        holds for a B member, no longer for "a B or C member". Pinned so the narrowing is
-        a decision on record, not something a later reader has to rediscover. Both are C,
-        so neither reaches the default `min_evidence='B'` deck, and the kept factor still
-        carries `homref_sensitive` in `caveats`."""
-        fs = [rf("PGS1", cov=0.92, caveats=["low_coverage"]),
-              rf("PGS2", cov=0.99, caveats=["homref_sensitive"])]
-        self.assertEqual(self.collapse(fs), {"EFO_1": ("PGS2", 1)})
-        self.assertEqual(self.collapse(discover_set(fs)), {"EFO_1": ("PGS1", 0)})
-
-    def test_all_d_group_may_differ_by_documented_divergence(self):
-        """When every discover member is D, an extra D member with higher coverage wins in
-        polygenic_scores. Accepted behaviour (spec 1.1 invariant), pinned so a change is
-        deliberate, not a bug fix by accident."""
-        fs = [rf("PGS1", cov=0.92, caveats=["weird"]),
-              rf("PGS2", pct=None, cov=0.99, caveats=["no_reference_distribution"])]
-        self.assertEqual(self.collapse(fs), {"EFO_1": ("PGS2", 1)})
-        self.assertEqual(self.collapse(discover_set(fs)), {"EFO_1": ("PGS1", 0)})
+    def test_no_winner_for_excluded_group(self):
+        fs = [rf("PGS1", efo="EFO_9", eligible=False, caveats=["weird"]),
+              rf("PGS2", efo="EFO_9", eligible=False, caveats=["homref_sensitive"]), rf("PGS3")]
+        self.assertEqual(self.collapse(fs), {"EFO_1": ("PGS3", 0)})
 
     def test_first_seen_trait_order_preserved(self):
         """Stable trait order keeps offset paging over collapsed results consistent."""

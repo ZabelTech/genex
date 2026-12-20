@@ -9,6 +9,7 @@ from typing import ClassVar, Literal
 
 from pydantic import BaseModel, Field, PrivateAttr
 
+from .score_stability import SelectionBlock
 from .scoring import MIN_SUPPORTED_PERCENT, RankBlock
 
 
@@ -359,7 +360,10 @@ class RiskFactor(BaseModel):
     __doc__ = f"""One published score. The raw sum includes assumed and imputed terms.
     Coverage divides observed plus supplied-reference sites by the published
     count, before rounding. A percentile needs {MIN_SUPPORTED_PERCENT}% support and a current panel.
-    A withheld rank is explained even when a caller requests all raw scores.
+    A rank alone does not qualify a score for selection. Selection needs a stable
+    tail or central class across unresolved dosages and known weights for the full
+    model. Supplied reference dosages are provisionally fixed. Inspect
+    selection_excluded_reason separately from rank_withheld_reason.
     """
     score_id: str
     trait_reported: str | None = None
@@ -373,6 +377,8 @@ class RiskFactor(BaseModel):
     coverage: float | None
     evidence: PrsEvidence
     rank_withheld_reason: RankWithheldReason | None = None
+    selection_eligible: bool = False
+    selection_excluded_reason: SelectionBlock | None = None
     percentile: float | None = None
     reference_population: str | None = None
     ancestry_flag: str | None = None   # "reference_population_mismatch" when applicable
@@ -403,6 +409,7 @@ class PrsOut(Capped):
     _revision: str | None = PrivateAttr(default=None)
     LIST_FIELD: ClassVar[str | None] = "factors"  # response-size-limit spec
     total_matches: int
+    ranked_excluded: int = 0  # full matching set, before collapse or paging
     factors: list[RiskFactor]
     next: list[str] = []
     notes: list[str] = []
@@ -481,6 +488,7 @@ class AnnotationSummary(BaseModel):
     snpedia: SnpediaCounts | None
     polygenic_scores_evaluated: int | None
     polygenic_scores_withheld: int | None
+    polygenic_scores_ranked_excluded: int | None = None
     literature_articles: int | None
     ancestry: AncestrySummary | None
 

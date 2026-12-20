@@ -1,0 +1,351 @@
+"""Independent completion oracle and public PRS selection controls on synthetic data."""
+import asyncio
+from contextlib import closing
+from itertools import product
+import json
+import math
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import build_prs_models
+import build_prs_precomputed
+from mcp_server import prs_store, scoring, tools
+from tests.interface_contract import next_args
+
+
+P = [12, 22, 31, 34, 41]
+Q = [1, 4, 8, 11, 18]
+
+
+def oracle(weights, dosages, panel):
+    """No production helpers. Enumerate in model order with binary64 accumulation."""
+    results = []
+    for copies in product(*(range(3) if d is None else [d] for d in dosages)):
+        value = scale = 0.0
+        for weight, dose in zip(weights, copies, strict=True):
+            term = weight * dose
+            value += term
+            scale += abs(term)
+        t = 8 * math.ulp(max(abs(value), scale))
+        left = sum(x < value - t for x in panel)
+        right = sum(x <= value + t for x in panel)
+        rank = max(0.1, min(99.9, round(50 * (left + right) / len(panel), 1)))
+        if not right:
+            rank = 0
+        elif left == len(panel):
+            rank = 100
+        results.append((value, rank, "lower" if rank <= 5 else "upper" if rank >= 95 else "central"))
+    return results
+
+
+def mirror(panel, sign):
+    return sorted(sign * value for value in panel)
+
+
+class StabilityTests(unittest.TestCase):
+    def setUp(self):
+        from webapp import DDL
+
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.genome = str(self.root / "genome.db")
+        self.prs = str(self.root / "prs.db")
+        missing = str(self.root / "absent")
+        self.enterContext(patch.dict(os.environ, GENOME_DB=self.genome, PRS_DB=self.prs,
+                                     PRS_PERF_DB=missing, SNPEDIA_DB=missing,
+                                     ALLELE_FREQ_SITES=missing, GENOSCOPE_USAGE_LOG="off",
+                                     GENOSCOPE_KEEPAWAKE_URL="", FLY_APP_NAME=""))
+        with closing(sqlite3.connect(self.genome)) as db, db:
+            db.executescript(DDL)
+            db.execute("INSERT INTO meta VALUES ('build','GRCh37'),('total_variants','19')")
+            db.executemany("INSERT INTO variants(chrom,pos,ref,alt,filter,gt,dp,gq) "
+                           "VALUES ('1',?,'A','G','PASS','0/1',30,99)", [(i,) for i in range(1, 20)])
+        self.catalog = self.enterContext(closing(sqlite3.connect(self.prs)))
+        build_prs_models.create_schema(self.catalog)
+        self.catalog.execute("INSERT INTO prs_meta VALUES ('distributions_version','4')")
+
+    def add(self, sid, panel, weights=None, trait=None, kind="beta", published=20,
+            positions=None, reverse_last=True):
+        weights = weights or [1] * 19 + [12]
+        positions = positions or range(1, len(weights) + 1)
+        self.catalog.execute("INSERT INTO prs_scores VALUES (?, ?, ?, ?, ?, 'GRCh37', NULL)",
+                             (sid, sid, trait or sid, kind, published))
+        for i, (pos, w) in enumerate(zip(positions, weights, strict=True)):
+            ea, other = ("A", "G") if reverse_last and i == len(weights)-1 else ("G", "A")
+            self.catalog.execute("INSERT INTO prs_models VALUES (?, '1', ?, ?, ?, ?, 0.5, 'A')",
+                                 (sid, pos, ea, other, w))
+        self.panel(sid, panel, "EUR")
+
+    def panel(self, sid, panel, population):
+        self.catalog.execute("INSERT INTO prs_distributions VALUES (?,?,?,'synthetic',?)",
+                             (sid, population, json.dumps(panel), len(panel)))
+
+    def refresh(self):
+        self.catalog.commit()
+        self.assertEqual(build_prs_precomputed.main([]), 0)
+
+    def competition(self):
+        self.add("A", P, trait="same")
+        self.add("B", Q, trait="same")
+        self.add("C", [-17.75] + [0] * 9, [-1] * 18 + [-0.125, 0.125],
+                 positions=[*range(1, 19), 20, 21], reverse_last=False)
+        self.add("D", P, [1] * 18 + [13], published=19, reverse_last=False)
+        self.refresh()
+
+    def test_competition(self):
+        self.competition()
+        out = asyncio.run(tools.discover(lens="polygenic_extremes", population="EUR"))
+        self.assertEqual([x.id for x in out.insights], ["B", "C"])
+        self.assertEqual((out.base_rate.traits_evaluated, out.base_rate.traits_in_tails,
+                          out.base_rate.expected_in_tails), (3, 2, 0.3))
+        self.assertEqual([x.evidence.grade for x in out.insights], ["B", "C"])
+        self.assertTrue(all("outside_reference_range" in x.caveats for x in out.insights))
+        self.assertIn("excluded", " ".join(out.notes))
+        highlights = asyncio.run(tools.discover(population="EUR", limit=25))
+        self.assertEqual([i.id for i in highlights.insights if i.kind == "polygenic_score"], ["B", "C"])
+        self.assertEqual(highlights.base_rate, out.base_rate)
+        self.assertIn("excluded", " ".join(highlights.notes))
+        actionable = asyncio.run(tools.discover(lens="actionable", population="EUR"))
+        self.assertFalse(any(i.kind == "polygenic_score" for i in actionable.insights))
+        self.assertIsNone(actionable.base_rate)
+        raw = asyncio.run(tools.polygenic_scores(score_id="A"))
+        factor, = raw.factors
+        self.assertEqual((factor.raw_score, factor.percentile, factor.coverage), (43, 100, .95))
+        self.assertFalse(factor.selection_eligible)
+        self.assertEqual(factor.selection_excluded_reason, "unstable_class")
+        self.assertIn("artifact", " ".join(raw.notes))
+        with closing(sqlite3.connect(self.genome)) as db, db:
+            db.execute("INSERT INTO variants(chrom,pos,ref,alt,filter,gt,dp,gq) "
+                       "VALUES ('1',20,'A','G','PASS','0/1',30,99)")
+        self.refresh()
+        observed, = asyncio.run(tools.polygenic_scores(score_id="A")).factors
+        self.assertEqual((observed.raw_score, observed.percentile, observed.selection_eligible),
+                         (31, 50, True))
+
+    def test_panels_weights_and_missing_bounds(self):
+        for sign in (-1, 1):
+            for kind in ("beta", "OR", "HR", "log(OR)", "ln(OR)", "log(HR)"):
+                unit = 1 if kind == "beta" else math.log(2)
+                weights = [sign] * 19 + [sign * 12]
+                self.add(kind + str(sign), mirror([x*unit for x in P], sign),
+                         [2.**w if kind in ("OR", "HR") else w*unit for w in weights], kind=kind)
+                self.panel(kind + str(sign), mirror([x*unit for x in Q], sign), "AFR")
+        self.add("missing", Q, [1]*19, reverse_last=False)
+        self.add("units", Q, kind="NR")
+        for i, w in enumerate((None, "invalid", math.inf, 0, -2)):
+            self.add(f"invalid{i}", Q, [2]*19 + [w], kind="OR" if i >= 3 else "beta")
+        self.refresh()
+        for population in ("EUR", "AFR", "EUR"):
+            out = asyncio.run(tools.polygenic_scores(population=population))
+            self.assertEqual(out.total_matches, 19)
+            for f in out.factors:
+                if f.score_id.startswith(("invalid", "missing", "units")):
+                    self.assertFalse(f.selection_eligible)
+                    self.assertEqual(f.selection_excluded_reason,
+                                     "unmapped_weights" if f.score_id == "missing" else "unknown_bounds")
+                    continue
+                sign = -1 if "-" in f.score_id else 1
+                self.assertEqual(f.percentile, 0 if sign < 0 else 100)
+                self.assertEqual(f.selection_eligible, population == "AFR")
+                self.assertEqual(f.reference_population, population)
+
+    def test_signed_changing_tolerance(self):
+        d = 2 ** 53
+        with closing(sqlite3.connect(self.genome)) as db, db:
+            db.execute("UPDATE variants SET gt='0/0' WHERE pos IN (18,19)")
+        for sign, gap in product((-1, 1), (13, 15)):
+            sid = f"{sign}_{gap}"
+            weights = [sign * x / d for x in
+                       [d//16]*15 + [d//16-gap-2, gap, d//2, d//2, 2]]
+            panel = [sign * (d-gap-2)/d] * 503
+            self.add(sid, panel, weights)
+            values = oracle(weights, [1]*17 + [0, 0, None], panel)
+            tail = 100 if sign > 0 else 0
+            self.assertEqual([x[1] for x in values], [tail, 50 if gap == 13 else tail, tail])
+        self.refresh()
+        results = asyncio.run(tools.polygenic_scores(population="EUR"))
+        self.assertEqual(len(results.factors), 4)
+        for f in results.factors:
+            self.assertEqual(f.coverage, .95)
+            self.assertEqual(f.percentile, 0 if f.score_id.startswith("-") else 100)
+            self.assertEqual(f.selection_eligible, f.score_id.endswith("_15"))
+        deck = asyncio.run(tools.discover(lens="polygenic_extremes", population="EUR"))
+        self.assertEqual({i.id for i in deck.insights}, {"-1_15", "1_15"})
+
+    def test_independent_completions_include_mixed_sign_and_exact_tail_ties(self):
+        from mcp_server import score_stability
+
+        cases = []
+        for sign, ties in product((-1, 1), (1, 2)):
+            for n, weights, boundary in ((19, [1]*20, 19), (18, [1]*18 + [.125, -.125], 17.75)):
+                cases.append(([sign*w for w in weights], [1]*n + [None]*(20-n),
+                              mirror([0]*(10-ties) + [boundary]*ties, sign)))
+        # Signed terms before, after and between observed contributions.
+        for first, last in product((-1e16, -2., 0., 1/16, 1e16), repeat=2):
+            weights = [1e16, first, -1e16] + [1]*15 + [last, -.25]
+            doses = [1, None, 1] + [1]*15 + [None, 1]
+            for panel in (P, Q, [-2e16, -1e16, 0, 0, 0, 1e16, 2e16]):
+                cases.append((weights, doses, panel))
+        for weights, dosages, panel in cases:
+            with self.subTest(weights=weights, panel=panel):
+                possible = oracle(weights, dosages, panel)
+                raw, rank, category = possible[0]
+                rows = [dict(chrom="1", pos=i, effect_allele="G", other_allele="A",
+                             weight=w, ref_allele="A", effect_allele_freq=None)
+                        for i, w in enumerate(weights)]
+                calls = {("1", i): [scoring.GenomeCall("A", "G", "0/1")]
+                         for i, d in enumerate(dosages) if d == 1}
+                actual = scoring.score_evidence(rows, calls, "beta")
+                self.assertEqual(actual.raw, raw)
+                pct = scoring.prs_percentile(actual.raw, panel, actual.abs_sum)
+                self.assertEqual(pct, rank)
+                self.assertEqual(score_stability.rank_class(pct), category)
+                reason = score_stability.exclusion(
+                    pct, [], [], 20, 20, actual.bounds,
+                    lambda lo, hi: scoring.window_rank(panel, lo, hi))
+                self.assertEqual(reason is None, all(item[2] == category for item in possible))
+                for x, expected_rank, expected_category in possible:
+                    self.assertLessEqual(actual.bounds.low, x)
+                    self.assertLessEqual(x, actual.bounds.high)
+                    self.assertEqual(score_stability.rank_class(expected_rank), expected_category)
+
+    def test_large_bounds_allow_proofs_but_hold_inconclusive_cases(self):
+        weights = [1]*19 + [0]*280 + [12]
+        for sid, panel in (("possible", P), ("stable", Q)):
+            self.add(sid, panel, weights, published=300)
+        with closing(sqlite3.connect(self.genome)) as db, db:
+            db.executemany("INSERT INTO variants(chrom,pos,ref,alt,filter,gt) "
+                           "VALUES ('1',?,'A','G','PASS','0/1')", [(i,) for i in range(20, 300)])
+        self.refresh()
+        possible, stable = asyncio.run(tools.polygenic_scores()).factors
+        self.assertEqual(possible.selection_excluded_reason, "stability_unproved")
+        self.assertTrue(stable.selection_eligible)
+
+    def test_threshold_89_90_91_with_all_terms_mapped(self):
+        with closing(sqlite3.connect(self.genome)) as db, db:
+            db.executemany("INSERT INTO variants(chrom,pos,ref,alt,filter,gt) "
+                           "VALUES ('1',?,'A','G','PASS','0/1')", [(i,) for i in range(20, 92)])
+        for n in (89, 90, 91):
+            self.add(str(n), P, [1]*n + [0]*(100-n), published=100, reverse_last=False,
+                     positions=[*range(1, n+1), *range(101, 201-n)])
+        self.refresh()
+        deck = asyncio.run(tools.discover(lens="polygenic_extremes", population="EUR"))
+        self.assertEqual({(i.id, i.evidence.grade) for i in deck.insights}, {("90", "C"), ("91", "C")})
+        withheld, = asyncio.run(tools.polygenic_scores(score_id="89")).factors
+        self.assertIsNone(withheld.percentile)
+        self.assertEqual(withheld.selection_excluded_reason, "rank_withheld")
+
+    def test_filtered_missing_split_unusable_and_covered_control(self):
+        import build_callable_regions as coverage
+
+        self.add("A", P)
+        self.add("B", Q)
+        for case in ("missing_ref", "unusable", "filtered", "conflict", "uncovered",
+                     "estimated", "provided", "observed"):
+            with self.subTest(case=case):
+                with closing(sqlite3.connect(self.genome)) as db, db:
+                    db.execute("DELETE FROM variants WHERE pos=20")
+                    if case in ("filtered", "conflict", "observed"):
+                        db.execute("INSERT INTO variants(chrom,pos,ref,alt,gt,filter) "
+                                   "VALUES ('1',20,'A','G','0/0',?)",
+                                   ("LowQual" if case == "filtered" else "PASS",))
+                    if case == "conflict":
+                        db.execute("INSERT INTO variants(chrom,pos,ref,alt,gt,filter) "
+                                   "VALUES ('1',20,'A','G','0/1','PASS')")
+                if case in ("uncovered", "estimated", "provided"):
+                    depth = 0 if case == "uncovered" else 30
+                    bed = self.root / "depth.bed"
+                    bed.write_text(f"1\t19\t20\t{depth}\n")
+                    coverage.build(bed, self.genome, estimated=case == "estimated")
+                self.catalog.execute("UPDATE prs_models SET ref_allele=?,effect_allele_freq=? WHERE pos=20",
+                                     (None if case in ("missing_ref", "unusable") else "A",
+                                      None if case == "unusable" else .5))
+                self.refresh()
+                fixed = case in ("provided", "observed")
+                raw, rank = (43, 100) if fixed or case == "estimated" else (
+                    (19, 20) if case == "unusable" else (31, 50))
+                a, = asyncio.run(tools.polygenic_scores(score_id="A")).factors
+                self.assertEqual((a.raw_score, a.percentile, a.selection_eligible), (raw, rank, fixed))
+                self.assertEqual(a.variants_used, 20 if fixed else 19)
+                if case == "provided":
+                    self.assertEqual(a.evidence.supplied_reference, 1)
+                if case == "observed":
+                    self.assertEqual(a.evidence.observed, 20)
+                deck = asyncio.run(tools.discover(lens="polygenic_extremes", population="EUR"))
+                self.assertEqual([i.id for i in deck.insights], ["A", "B"] if fixed else ["B"])
+                self.assertEqual(deck.insights[0].evidence.grade, "C" if case == "estimated" else "B")
+
+    def test_old_epoch_torn_export_and_stale_panel(self):
+        from mcp_server.errors import GenoscopeError
+
+        self.add("A", P)
+        self.add("B", Q)
+        with patch.object(prs_store, "COVERAGE_VERSION", 4):
+            self.refresh()
+        for damage in (None, "UPDATE prs_precomputed SET stability='bad' WHERE score_id='B'",
+                       "ALTER TABLE prs_precomputed DROP COLUMN stability"):
+            with closing(sqlite3.connect(self.genome)) as db, db:
+                if damage:
+                    db.execute(damage)
+                with self.assertRaises(GenoscopeError):
+                    prs_store.require_exportable_scores(db)
+            self.assertFalse(prs_store.precompute_fresh(self.genome, self.prs))
+            with patch("mcp_server.prs_refresh.refresh_prs_precompute", return_value=False):
+                self.assertEqual(asyncio.run(tools.polygenic_scores(score_id="A")).entity, "prs_precomputed")
+                summary = asyncio.run(tools.genome_summary()).annotation
+                self.assertIsNone(summary.polygenic_scores_ranked_excluded)
+            self.assertEqual(build_prs_precomputed.main(["--if-stale"]), 0)
+            with closing(sqlite3.connect(self.genome)) as db:
+                prs_store.require_exportable_scores(db)
+            self.assertTrue(prs_store.precompute_fresh(self.genome, self.prs))
+        self.catalog.execute("UPDATE prs_meta SET value='3'")
+        self.refresh()
+        raw = asyncio.run(tools.polygenic_scores())
+        self.assertEqual([f.rank_withheld_reason for f in raw.factors], ["reference_distribution_outdated"]*2)
+        self.assertFalse(any(f.selection_eligible for f in raw.factors))
+
+    def test_both_transports(self):
+        if __name__ != "__main__":
+            run = subprocess.run([sys.executable, "-m", "tests.test_score_stability",
+                                  "StabilityTests.test_both_transports"],
+                                 capture_output=True, text=True, timeout=90)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            return
+        from fastapi.testclient import TestClient
+        import webapp
+        from tests.interface_contract import http_connection, stdio_connection
+        from tests.test_publication_sessions import Connection
+
+        self.competition()
+        self.enterContext(patch.dict(os.environ, GENOSCOPE_REQUIRE_AUTH="0"))
+        self.enterContext(patch.object(webapp, "UPLOADS", self.root / "uploads"))
+        client = self.enterContext(TestClient(webapp.app, base_url="http://127.0.0.1:8000"))
+        for mode, transport in (("http", http_connection(client)), ("stdio", stdio_connection())):
+            with self.subTest(mode=mode), transport as send:
+                session = Connection(send)
+                session.initialize()
+                scores = session.tool("polygenic_scores", population="EUR")
+                self.assertEqual([f["score_id"] for f in scores["factors"]], ["A", "B", "D", "C"])
+                self.assertEqual(scores["ranked_excluded"], 1)
+                best = session.tool("polygenic_scores", best_per_trait=True, population="EUR")
+                winner = best["factors"][0]
+                self.assertEqual((winner["score_id"], winner["other_scores_for_trait"]), ("B", 0))
+                summary = session.tool("genome_summary")["annotation"]
+                self.assertEqual([summary["polygenic_scores_" + key]
+                                  for key in ("evaluated", "withheld", "ranked_excluded")], [4, 0, 1])
+                first = session.tool("discover", lens="polygenic_extremes", population="EUR", limit=1)
+                second = session.tool("discover", **next_args(first))
+                self.assertEqual([p["insights"][0]["id"] for p in (first, second)], ["B", "C"])
+                b = session.tool("discover", lens="polygenic_extremes", min_evidence="B", population="EUR")
+                self.assertEqual((b["total_matches"], b["withheld_below_evidence"]), (1, 1))
+                self.assertEqual(first["base_rate"], second["base_rate"])
+                self.assertEqual(first["base_rate"], b["base_rate"])
+
+
+if __name__ == "__main__":
+    unittest.main()

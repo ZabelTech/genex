@@ -345,6 +345,11 @@ def _build_prs(path, specs, stamped=True):
             for pos in range(2001, 2001 + s["n_models"]):
                 c.execute("INSERT INTO prs_models VALUES (?,?,?,?,?,?,?,?)",
                           (s["id"], "19", pos, "G", "A", raw / (2 * s["n_models"]), 0.1, "A"))
+            # These are stable low-coverage controls. Keep the final weight
+            # mapped and unresolved so every possible dosage preserves rank.
+            if s["id"] in ("PGS040", "PGS090"):
+                c.execute("INSERT INTO prs_models VALUES (?,?,?,?,?,?,?,?)",
+                          (s["id"], "19", 4000, "G", "A", 0.0, 0.1, "A"))
         else:
             c.execute("INSERT INTO prs_models VALUES (?,?,?,?,?,?,?,?)",
                       (s["id"], "19", 1000, "G", "A", raw / 2, 0.1, "A"))
@@ -1573,6 +1578,8 @@ class DiscoverPrsAllMismatchTests(_WorldCase):
         self.assertEqual(out.insights, [])
         self.assertEqual(out.withheld_below_evidence, 2)
         self.assertEqual(out.notes, [
+            "A raw percentile of 0 or 100 lies outside the reference range and can "
+            "indicate a scoring artifact.",
             "2 of the 2 in-tail traits graded below B have a reference population "
             "mismatch (the genome's population (AFR) has no reference panel for those "
             "scores); pass min_evidence='C' to include them",
