@@ -402,9 +402,9 @@ asyncio.run(webapp.upload(source(), source(), remote_metadata=True))
                 self.assertEqual(asyncio.run(self.stream([payload])), (507, 0))
         with patch.object(admission, "probe", side_effect=OSError):
             self.assertEqual(asyncio.run(self.stream([payload])), (503, 0))
-        for limits in (replace(limits, jobs=1), replace(limits, retained=limits.job),
+        for budget in (replace(limits, jobs=1), replace(limits, retained=limits.job),
                        replace(limits, inodes=limits.files)):
-            with patch.object(admission, "limits", limits):
+            with patch.object(admission, "limits", budget):
                 self.assertEqual(asyncio.run(self.stream([payload])), (507, 0))
         self.assertEqual(publication.resolve(self.uploads), self.old)
         with patch.object(admission, "probe", return_value=(size, inodes, 4096)):
