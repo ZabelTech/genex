@@ -69,12 +69,26 @@ env -i PATH="$PATH" PYTHONPATH="$PWD/tests/isolated:$PWD" GENOSCOPE_USAGE_LOG=of
   the available evidence. Scores depend on variant coverage and reference
   population, and stale reference distributions withhold percentiles.
   Genoscope asks clients to answer directly, distinguish observations
-  from assumptions and inferences, and cite the evidence. A quoted
+  from assumptions and inferences, and cite the evidence. A PRS percentile can
+  remain visible when the score is excluded from comparisons. Check
+  `selection_eligible` and the reason before promoting it. In pharmacogenomics,
+  `sites_measured` counts resolved genotype rows. References inferred from
+  supplied regional coverage and other assumptions have separate counts.
+  Inference alone supports at most moderate confidence and no prescribing
+  insight. A quoted
   guideline describes published guidance. It does not tell you to start,
   stop or change medication. Clients can ignore these instructions.
   Use these results for exploration and confirm health or medication
   decisions with a qualified clinician and appropriate testing.
   [Interpretation and troubleshooting](docs/architecture.md#troubleshooting)
+
+The evidence policy is provisional pending product and qualified domain review.
+The tracked normalization control covers 24 source records and 25 normalized
+rows from one interval. Its input, truth and catalog share ancestry. Synthetic
+checks exercise software behavior. Accuracy, sensitivity, specificity,
+abstention performance and generalization claims remain held for unmeasured
+populations and assay types.
+[Evidence policy](specs/plans/evidence-policy.md) · [Evaluation gates](specs/plans/evidence-evaluation.md)
 
 ## Data leaving the server
 
@@ -107,4 +121,5 @@ clients and versions in the connection guide.
 
 - [Architecture and troubleshooting](docs/architecture.md)
 - [Decision owners](docs/architecture.md#decision-map) and [focused regression checks](tests/README.md#focused-checks)
+- [Changing evidence rules](specs/mcp.spec.md#changing-evidence-rules)
 - [Deployment, upgrade and rollback](DEPLOY.md#deploying-the-current-upload-format)

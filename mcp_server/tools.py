@@ -148,28 +148,25 @@ async def search_literature(query: list[str] | str | None = None,
     `discover(lens='polygenic_extremes')` (tails and `base_rate`). Under a second.
     Returns one `RiskFactor` per PGS Catalog score: `raw_score` (weight x effect-allele
     count, OR/HR in log space), `evidence` counts and supported `coverage`.
-    A `percentile` in a 1000 Genomes `reference_population` needs a current panel
-    and at least {MIN_SUPPORTED_PERCENT}% of published variants observed or supported by supplied
-    callable intervals. Estimated depth, assumptions and imputation cannot add
-    support. Lowering `min_coverage` lets you inspect raw sums and
-    `rank_withheld_reason` without enabling a rank. Also returns `topics`, `caveats`
-    (unsupported_rank, low_coverage, estimated_coverage, no_reference_distribution,
-    unknown_filter, palindromic, homref_sensitive,
-    platform_sensitive, no_published_evaluation, not_evaluated_in_population,
-    reference_distribution_outdated = no percentile), `validation` (evaluations and
-    ancestries) and `next`.
-    Parameters, default none unless said: `topics` (a string or list; values from
-    `genome://prs/topics` or `list_vocabulary`), `score_id`, `trait` (an EFO id like
-    EFO_0001645, or a label like 'height'), `population` (EUR/EAS/AFR/SAS/AMR, from
-    `infer_ancestry`; picks the panel), `min_coverage` 0.0 (raise to drop sparse),
+    A `percentile` needs a current panel and at least {MIN_SUPPORTED_PERCENT}% of published
+    variants observed or supported by supplied callable intervals, before rounding.
+    Estimated depth, assumptions and imputation add no support. `min_coverage` filters
+    raw results. `rank_withheld_reason` explains missing ranks. Selection needs a stable
+    tail or central class across unresolved dosages and known weights for the full model.
+    Supplied reference is provisionally fixed.
+    Inspect `selection_eligible`, `selection_excluded_reason` and `ranked_excluded`
+    (ranked scores blocked from selection before grouping or paging). Read `caveats`
+    including range warnings, estimated_coverage, unknown_filter, homref_sensitive
+    and reference_distribution_outdated, plus `validation` and `next`.
+    Parameters default to none unless stated. `topics` (string or list from
+    `genome://prs/topics` or `list_vocabulary`), `score_id`, `trait` (EFO ID or label),
+    `population` (EUR/EAS/AFR/SAS/AMR panel), `min_coverage` 0.0,
     `order_by` 'percentile_then_coverage' (default), 'coverage_desc' or 'trait',
     `limit` 25 (clamped 1-100) + `offset` 0 (copy `continuation` from `more_results`),
-    `best_per_trait` false (true keeps the
-    best-graded score per trait).
-    Failures: an unknown topic -> rejected with the valid list; an invalid `order_by`
-    -> error with the choices; a `population` no stored panel has is not rejected:
-    the most populated panel is used and `ancestry_flag` marks it. A percentile is a
-    rank in the panel, counting half of equally scoring samples as below.""")
+    `best_per_trait` false (true keeps the best eligible score per trait).
+    Unknown topics and invalid order give errors with choices. If a requested panel
+    is absent, use the largest and mark `ancestry_flag`. A percentile ranks the
+    `reference_population` and counts half of tied samples as below.""")
 @tool_guard
 async def polygenic_scores(topics: list[str] | str | None = None,
                            score_id: str | None = None, trait: str | None = None,
@@ -190,7 +187,7 @@ async def genome_summary() -> GenomeSummaryOut | ErrorOut:
     what to look up. No parameters. An overview: stored variant-row counts and kinds
     (SNV/indel, het/hom, Ti/Tv, rows not matched to dbSNP), an inferred sex check beside
     the recorded sex, call quality, coverage, how much annotated material exists
-    (SNPedia genotypes, polygenic scores with ranked and withheld counts,
+    (SNPedia genotypes, polygenic score counts for ranked, withheld and ranked exclusions,
     literature, ancestry), a `frequency` section
     (how many variants are common, rare or not seen in the 1000 Genomes reference set),
     degradation `notes` and `next` calls to make.
@@ -202,33 +199,36 @@ async def genome_summary() -> GenomeSummaryOut | ErrorOut:
     return await summary_feature.genome_summary()
 
 
-@mcp.tool()
+@mcp.tool(
+    description=f"""Use when the user asks what is interesting, surprising, good or
+    notable about their genome and you don't know what to look up. Returns a deck
+    with title, why, evidence grade, actionability,
+    sensitivity and `next` calls. 1-4s by lens. Examples: discover();
+    discover(lens='good_news'); discover(lens='polygenic_extremes', min_evidence='C').
+    `lens` (default 'highlights'): highlights (all five sources), actionable
+    (source-backed actions), surprising, good_news, risks, polygenic_extremes, fun
+    (curated traits with self_check). `min_evidence` (default 'D') keeps A-D at or
+    above it. `population` EUR/EAS/AFR/SAS/AMR is inferred if omitted. Genotypes
+    outside the LD map stay ungrouped with a note. `limit` (8 for highlights, else
+    5, max 25) and `offset` 0 page. Copy `continuation` from `more_results`.
+    PRS comparisons require a current panel, at least {MIN_SUPPORTED_PERCENT}% support
+    and `selection_eligible` (stable rank class across unresolved dosages with all
+    weights known). `base_rate` counts eligible grouped traits before grade filtering.
+    Check `notes` for withheld ranks and ranked exclusions. Use uncollapsed
+    polygenic_scores() for `ranked_excluded`, `rank_withheld_reason` and
+    `selection_excluded_reason`. Inference-only PGx can reach grade B and moderate
+    confidence in highlights, with actionability none. Actionable excludes it.
+    Use pharmacogenomics(gene=...) for VKORC1 and CYP4F2.
+    `evidence.basis` starts claim-level: (claim grade), paper-type proxy: (a PROXY
+    from cited paper types) or score-level:. A `low_confidence_call` weakens evidence.
+    `clump_size` above 1 marks a shared signal. Actionability none means no
+    source-backed action. See the server instructions for limits and do not re-rank.
+    Invalid lens, grade or population errors list choices. Empty lenses explain why
+    in `notes`.""")
 @tool_guard
 async def discover(lens: str = "highlights", min_evidence: str = "D",
                    population: str | None = None, limit: int | None = None,
                    offset: int = 0, *,
                    continuation: str | None = None) -> DiscoverOut | ErrorOut:
-    """Use when the user asks what is interesting, surprising, good or notable about
-    their genome and you don't know what to look up. Returns a short, varied deck
-    (title, why, evidence grade, actionability, sensitivity, `next` drill-down calls).
-    1-4s by lens. Examples: discover(); discover(lens='good_news');
-    discover(lens='polygenic_extremes', min_evidence='C').
-    `lens` (default 'highlights'): highlights (a mixed deck over all five sources),
-    actionable (items with a source-backed action),
-    surprising, good_news, risks, polygenic_extremes, fun (curated checkable traits
-    such as lactose or earwax type; each has a self_check question). `min_evidence`
-    (default 'D') keeps grade A-D at or above it. `population` (EUR/EAS/AFR/SAS/AMR) is
-    inferred when omitted. Genotypes outside the population's LD map stay ungrouped
-    with a warning in `notes`. `limit` (8 for highlights, else 5; max 25) + `offset` 0 page;
-    copy `continuation` from `more_results`.
-    Rules: `evidence.basis` starts claim-level: (grade is the claim's own),
-    paper-type proxy: (a PROXY from cited paper types) or score-level:. Read extremes
-    against `base_rate`. Check `notes` for withheld percentiles before interpreting
-    an empty polygenic lens. A `low_confidence_call` or `clump_size`>1 is not an
-    independent strong fact. `actionability` none means no
-    source-backed action, not that nothing can be done. VKORC1 and CYP4F2 give no
-    pharmacogene insight; use pharmacogenomics(gene=...). Limits are in the server
-    instructions. Rank order is computed by the server; do not re-rank.
-    Failures: an invalid `lens`, `min_evidence` or `population` -> error listing the
-    choices; an empty lens says why in `notes`."""
+    """Return a deck of findings selected for the requested lens."""
     return await discovery.discover(lens, min_evidence, population, limit, offset)
