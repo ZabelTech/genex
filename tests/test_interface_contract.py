@@ -51,6 +51,37 @@ class InterfaceContractTests(unittest.TestCase):
                     self.assertTrue(tool["inputSchema"])
                     self.assertTrue(tool["outputSchema"])
 
+    def test_score_selection_and_site_provenance_schema(self):
+        for key, doc in self.docs.items():
+            with self.subTest(capture=key):
+                schemas = {tool["name"]: tool["outputSchema"].get("$defs", {})
+                           for tool in doc["tools"]["tools"]}
+                prs = schemas["polygenic_scores"]
+                factor = prs["RiskFactor"]["properties"]
+                self.assertIs(factor["selection_eligible"]["default"], False)
+                self.assertEqual(factor["selection_excluded_reason"]["anyOf"],
+                                 [{"$ref": "#/$defs/SelectionBlock"}, {"type": "null"}])
+                self.assertCountEqual(prs["SelectionBlock"]["enum"], [
+                    "rank_withheld", "homref_sensitive", "unmapped_weights", "unknown_bounds",
+                    "unstable_class", "stability_unproved", "unknown_caveat",
+                ])
+                self.assertEqual(prs["PrsOut"]["properties"]["ranked_excluded"]["default"], 0)
+                summary = schemas["genome_summary"]["AnnotationSummary"]["properties"]
+                self.assertIsNone(summary["polygenic_scores_ranked_excluded"]["default"])
+                pgx = schemas["pharmacogenomics"]
+                self.assertIn("origin", pgx["PgxSite"]["required"])
+                options = pgx["PgxSite"]["properties"]["origin"]["anyOf"]
+                self.assertCountEqual([value for group in options for value in group["enum"]], [
+                    "row", "assumed", "no_track", "track_gap", "filtered", "no_coverage",
+                    "estimated", "supplied_explicit", "supplied_depth", "supplied_unknown",
+                ])
+                gene = pgx["PgxGene"]
+                self.assertIn("sites_supplied_reference", gene["required"])
+                for field in ("sites_measured", "sites_supplied_reference", "sites_supplied_explicit",
+                              "sites_supplied_depth", "sites_supplied_unknown", "sites_estimated",
+                              "sites_filtered"):
+                    self.assertEqual(gene["properties"][field]["type"], "integer")
+
     def test_paging_truncation_and_error_entities(self):
         for key, doc in self.docs.items():
             with self.subTest(capture=key):

@@ -17,10 +17,15 @@ resolve_site	NotEq	Eq	o['id'] != site['id']	o['id'] == site['id']
 resolve_site	Eq	NotEq	k.kind == 'ref_mismatch'	k.kind != 'ref_mismatch'
 resolve_site	Eq	NotEq	k.kind == 'unexpected_allele'	k.kind != 'unexpected_allele'
 resolve_site	Eq	NotEq	k.kind == 'match'	k.kind != 'match'
-resolve_site	Eq	NotEq	st[0] == 'filtered'	st[0] != 'filtered'
-resolve_site	Eq	NotEq	st[0] == 'homozygous_reference'	st[0] != 'homozygous_reference'
-resolve_site	NotEq	Eq	st[0] != 'estimated_coverage'	st[0] == 'estimated_coverage'
 resolve_site	In	NotIn	A in _PLACEHOLDER_ALTS	A not in _PLACEHOLDER_ALTS
+resolve_site	Eq	NotEq	evidence.status == 'filtered'	evidence.status != 'filtered'
+resolve_site	Eq	NotEq	evidence.status == 'homozygous_reference'	evidence.status != 'homozygous_reference'
+resolve_site	NotEq	Eq	evidence.status != 'estimated_coverage'	evidence.status == 'estimated_coverage'
+discovery_support	NotEq	Eq	resolved + self.sites_undetermined != self.sites_total	resolved + self.sites_undetermined == self.sites_total
+discovery_support	NotEq	Eq	supplied != self.sites_supplied_reference	supplied == self.sites_supplied_reference
+discovery_support	Gt	GtE	self.sites_estimated > self.sites_assumed	self.sites_estimated >= self.sites_assumed
+discovery_support	Gt	GtE	self.sites_not_covered + self.sites_filtered > self.sites_undetermined	self.sites_not_covered + self.sites_filtered >= self.sites_undetermined
+discovery_support	Lt	LtE	n < 0	n <= 0
 matching_call	NotEq	Eq	len(got) != 2	len(got) == 2
 matching_call	In	NotIn	x in _PLACEHOLDER_ALTS	x not in _PLACEHOLDER_ALTS
 matching_call	NotEq	Eq	mapped != ref37	mapped == ref37
@@ -67,6 +72,10 @@ fallback	Mult	Add	2.0 * freq	2.0 + freq
 score_evidence	In	NotIn	wtype in ('OR', 'HR')	wtype not in ('OR', 'HR')
 score_evidence	Mult	Add	w * site.dosage	w + site.dosage
 score_evidence	Eq	NotEq	(m['effect_allele'] or '').upper() == m['ref_allele'].upper()	(m['effect_allele'] or '').upper() != m['ref_allele'].upper()
+score_evidence	In	NotIn	wtype in ('beta', 'OR', 'HR', 'log(OR)', 'ln(OR)', 'log(HR)')	wtype not in ('beta', 'OR', 'HR', 'log(OR)', 'ln(OR)', 'log(HR)')
+score_evidence	In	NotIn	site.source in ('observed', 'supplied_reference')	site.source not in ('observed', 'supplied_reference')
+score_evidence	NotIn	In	type(w) not in (int, float)	type(w) in (int, float)
+score_evidence	LtE	Lt	w <= 0	w < 0
 consistent_counts	Eq	NotEq	counts.used + counts.assumed + fallback == mapped	counts.used + counts.assumed + fallback != mapped
 consistent_counts	LtE	Lt	counts.unknown_filter <= counts.observed	counts.unknown_filter < counts.observed
 consistent_counts	LtE	Lt	excluded <= fallback	excluded < fallback
@@ -81,7 +90,14 @@ rank_eligibility	Eq	NotEq	counts.estimated == mapped	counts.estimated != mapped
 rank_eligibility	Eq	NotEq	counts.filtered == mapped	counts.filtered != mapped
 rank_eligibility	Eq	NotEq	counts.no_coverage == mapped	counts.no_coverage != mapped
 rank_eligibility	Eq	NotEq	counts.unresolved_split == mapped	counts.unresolved_split != mapped
-prs_percentile	Mult	Add	8 * math.ulp(max(abs(raw), abs_sum))	8 + math.ulp(max(abs(raw), abs_sum))
-prs_percentile	Eq	NotEq	upper == 0	upper != 0
-prs_percentile	Eq	NotEq	lower == len(lattice)	lower != len(lattice)
-prs_percentile	Mult	Add	50.0 * (lower + upper)	50.0 + (lower + upper)
+tie_tolerance	Mult	Add	8 * math.ulp(scale)	8 + math.ulp(scale)
+window_rank	Eq	NotEq	upper == 0	upper != 0
+window_rank	Eq	NotEq	lower == len(lattice)	lower != len(lattice)
+window_rank	Mult	Add	50.0 * (lower + upper)	50.0 + (lower + upper)
+rank_class	LtE	Lt	rank <= TAIL_PERCENT	rank < TAIL_PERCENT
+rank_class	GtE	Gt	rank >= 100 - TAIL_PERCENT	rank > 100 - TAIL_PERCENT
+exclusion	In	NotIn	'homref_sensitive' in caveats	'homref_sensitive' not in caveats
+exclusion	NotEq	Eq	mapped != published	mapped == published
+exclusion	Eq	NotEq	math.ulp(bounds.min_scale) == math.ulp(scale)	math.ulp(bounds.min_scale) != math.ulp(scale)
+exclusion	Eq	NotEq	rank_class(window_rank(value - t, value + t)) == target	rank_class(window_rank(value - t, value + t)) != target
+exclusion	NotIn	In	c not in known	c in known

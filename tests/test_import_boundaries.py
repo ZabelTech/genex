@@ -21,6 +21,7 @@ OFFLINE_BUILDERS = tuple(sorted(
     if path.is_file() and path.stem not in SERVICE_ENTRY_POINTS
 ))
 OFFLINE_SERVER_MODULES = (
+    "mcp_server.admission",
     "mcp_server.ancestry",
     "mcp_server.ancestry_inference",
     "mcp_server.availability",
@@ -45,6 +46,7 @@ OFFLINE_SERVER_MODULES = (
     "mcp_server.page_sources",
     "mcp_server.pagination",
     "mcp_server.pgx_bundle",
+    "mcp_server.pgx_evidence",
     "mcp_server.polygenic_scores",
     "mcp_server.prs_lock",
     "mcp_server.prs_refresh",
@@ -52,6 +54,7 @@ OFFLINE_SERVER_MODULES = (
     "mcp_server.rarity",
     "mcp_server.retrieval",
     "mcp_server.schemas",
+    "mcp_server.score_stability",
     "mcp_server.scoring",
     "mcp_server.sqlite_checks",
     "mcp_server.summary_checks",
@@ -170,7 +173,7 @@ def deferred():
                 self.assertIsInstance(registration, ast.Call)
                 self.assertEqual(ast.unparse(registration.func), "mcp.tool")
                 self.assertEqual(registration.args, [])
-                if node.name == "polygenic_scores":
+                if node.name in ("polygenic_scores", "discover"):
                     # Permit one support threshold in the text, never logic or calls.
                     description, = registration.keywords
                     self.assertEqual(description.arg, "description")

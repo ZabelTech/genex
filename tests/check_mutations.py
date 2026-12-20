@@ -13,12 +13,14 @@ import inspect
 import json
 import os
 import sys
+import textwrap
 import unittest
 from collections import Counter
 from pathlib import Path
 from unittest.mock import patch
 
-from mcp_server import call_quality, clinical, genotypes, pgx, scoring
+from mcp_server import call_quality, clinical, genotypes, pgx, pgx_evidence, score_stability, scoring
+from tests import test_check_candidate as boundaries
 from tests import test_decisions as cases
 
 
@@ -33,7 +35,10 @@ PRS_TARGETS = {
     scoring.score_evidence: cases.ScoreTests,
     scoring.consistent_counts: cases.ScoreTests,
     scoring.rank_eligibility: cases.ScoreTests,
-    scoring.prs_percentile: cases.PercentileTests,
+    score_stability.tie_tolerance: cases.PercentileTests,
+    scoring.window_rank: cases.PercentileTests,
+    score_stability.rank_class: boundaries.SelectionChecks,
+    score_stability.exclusion: boundaries.SelectionChecks,
 }
 TARGETS = {
     call_quality._quality: cases.QualityTests,
@@ -43,6 +48,7 @@ TARGETS = {
     pgx.resolve_site: cases.SiteTests,
     pgx._matching_call: cases.SiteTests,
     pgx._resolve_dosages: cases.SiteTests,
+    pgx_evidence.SiteCounts.discovery_support: boundaries.SelectionChecks,
     **PRS_TARGETS,
 }
 REPLACE = {ast.Eq: ast.NotEq, ast.NotEq: ast.Eq, ast.In: ast.NotIn, ast.NotIn: ast.In,
@@ -59,7 +65,7 @@ EQUIVALENT = {
 
 
 def mutations(fn):
-    tree = ast.parse(inspect.getsource(fn))
+    tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
     ast.increment_lineno(tree, fn.__code__.co_firstlineno - 1)
     for node in ast.walk(tree):
         if isinstance(node, ast.Compare) and len(node.ops) == 1 and type(node.ops[0]) in REPLACE:
@@ -148,14 +154,22 @@ def main():
     failed = False
     justified = set()
     for fn, cls in TARGETS.items():
-        name = f"{fn.__module__}.{fn.__name__}"
+        name = f"{fn.__module__}.{fn.__qualname__}"
         clean = run_cases(cls)
         if not clean.wasSuccessful():
             raise SystemExit(f"Broken controls for {name}: {clean.errors or clean.failures}")
         counts = Counter()
         for tree, old, new in mutations(fn):
             change = f"{ast.unparse(old)} -> {ast.unparse(new)}"
-            status, detail = trial(fn, cls, tree, old, new)
+            # The new ratio guard needs an explicit assertion about log(0).
+            # A math-domain exception in the general score suite is an invalid trial.
+            controls = cls
+            if fn is scoring.score_evidence and ast.unparse(old) == "w <= 0":
+                controls = boundaries.RatioChecks
+                clean = run_cases(controls)
+                if not clean.wasSuccessful():
+                    raise SystemExit(f"Broken ratio controls: {clean.errors or clean.failures}")
+            status, detail = trial(fn, controls, tree, old, new)
             counts[status] += 1
             if (status == 'surviving' and (name, change) in EQUIVALENT
                     and (name, change) not in justified):

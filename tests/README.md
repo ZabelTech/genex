@@ -31,7 +31,7 @@ processes that clear the environment need OS isolation for the same
 guarantee. Use a loopback-only network namespace as in CI for that boundary.
 
 Review collected IDs and outcomes in `test-results/{unittest,upload}.json`.
-The reviewed inventory contains 2,131 unittest cases and 9 standalone
+The reviewed inventory contains 2,234 unittest cases and 9 standalone
 upload cases.
 A skip, a missing result, a duplicate ID or a changed inventory fails the
 run. When a change is intentional, collect both suites without running them,
@@ -74,10 +74,16 @@ tests/offline.sh env PYTHONPATH="$PWD/tests/isolated:$PWD" PYTHONHASHSEED=37 \
   python -m tests.browser_upload --browser "$browser" --browser-version Chrome/147.0.7727.15
 ```
 
+Use on-disk scratch with enough free bytes and inodes for the
+[upload reservation](../specs/plans/upload-capacity.md). This also applies
+to the Python suites. When necessary, set `TMPDIR` to a private directory
+on that filesystem for each runner.
+
 The exercise checks the exact DevTools version before submitting two
 synthetic subjects to a loopback backend. It verifies both summaries,
 permissions, pending edits, retries, confirmation and the displayed
-selection after cleanup failures and late replies. It disables the browser
+selection after cleanup failures and late replies. It forces individual
+frequency and summary failures, skips, timeouts and unverified reloads. It disables the browser
 sandbox inside this isolated runner and creates a temporary profile. Use
 only disposable fixtures. A missing browser or a version mismatch fails
 the job. The ordinary Python suites collect the page contract tests without
@@ -94,12 +100,12 @@ python -m tests.check_static_scope && python -m ruff check && python -m mypy
 The [configuration](../pyproject.toml) discovers root Python files and
 recursively checks the server, OAuth and liftover packages. The static scope
 check compares tracked and on-disk files with the default Ruff and mypy
-targets, currently 88 Python files and 4 stubs. Ruff runs Pyflakes,
+targets, currently 91 Python files and 4 stubs. Ruff runs Pyflakes,
 flake8-bugbear and McCabe (`F`, `B`, `C901`, maximum complexity 20).
 The scope check audits seven registration imports and two `B010` SDK hooks
 by file, rule and symbol. Mypy requires typed definitions and checks bodies.
 The offline [import boundary tests](test_import_boundaries.py) exercise
-29 auto-discovered root builders and 41 helper modules in fresh processes.
+29 auto-discovered root builders and 44 helper modules in fresh processes.
 
 ## Focused checks
 
@@ -120,8 +126,8 @@ export PYTHONPATH="$PWD/tests/isolated:$PWD" GENOSCOPE_USAGE_LOG=off PYTHONHASHS
 | [Coverage recovery](#coverage-recovery) | Refuse historical contradictions, lost intervals and incomplete restores. Check legacy upgrades, backups and rollback. | 14 |
 | [IDs](#ids) | Keep legacy and wrong-site submitted IDs out of verified lookup, summaries and outbound enrichment. | 10 |
 | [Score eligibility](#score-eligibility) | Compare 89, 90 and 91 supported sites out of 100 published, check the cutoff in client descriptions, exercise both transports and reject stale or partial caches. | 9 |
-| [Paging](#paging) | Reject replay after a new score revision with identical scores, check mid-request source changes, and exercise both transports. | 10 |
-| [Host guidance](#host-guidance) | Check initialization, prompts, skill and README, including shallow coverage and medication guidance in a prompt-only client. | 8 |
+| [Paging](#paging) | Reject replay after a new score revision with identical scores, check mid-request source changes, and exercise both transports. | 12 |
+| [Host guidance](#host-guidance) | Check initialization, prompts, skill and README, including shallow coverage and medication guidance in a prompt-only client. | 10 |
 
 The [decision map](../docs/architecture.md#decision-map) links to the owners
 and explains the expected migration and cache changes.
@@ -168,22 +174,38 @@ python -m unittest -v tests.test_variant_identity \
 
 ### Score eligibility
 
-Start at [`test_published_denominator_applies_before_filtering_collapse_and_summary`](test_score_evidence.py#L154)
+Start at [`test_published_denominator_applies_before_filtering_collapse_and_summary`](test_score_evidence.py#L155)
 for a mixed-support fixture and independent expected counts and ranks.
 If the approved 90% policy changes, revisit the hand-calculated expectations
 just below, at and above the cutoff in that fixture and in
-[`test_rank_gate_uses_unrounded_published_fraction_before_filtering`](test_decisions.py#L291).
-Recheck the [mixed-score control](test_decisions.py#L277), where an assumed
+[`test_rank_gate_uses_unrounded_published_fraction_before_filtering`](test_decisions.py#L292).
+Recheck the [mixed-score control](test_decisions.py#L278), where an assumed
 site changes the raw sum but adds no support. Keep the expected boundaries
 and ranks independent of the production constant. Update the agreed
 [scoring specification](../specs/implemented/prs-scoring.spec.md#design) and
 [MCP contract](../specs/mcp.spec.md#8-tools-in-scope--local-data-only) for the
-intentional change. The [description test](test_steering_text.py#L289) tries an
-alternate constant in a fresh interpreter to check the tool and schema text.
+intentional change. The [description test](test_steering_text.py#L289) tries a
+different value in a fresh interpreter to check both tool descriptions
+and the schema text.
 
 ```sh
 python -m unittest -v tests.test_score_evidence tests.test_prs_store.PrsPrecomputeFreshnessTests \
   tests.test_steering_text.ToolContractTests.test_percentile_descriptions_match_support_gate
+```
+
+For tail decisions, change [`TAIL_PERCENT`](../mcp_server/score_stability.py#L8)
+and check [both boundaries](test_check_candidate.py#L37) and the independent
+[completion oracle](test_score_stability.py). A raw rank can remain visible
+when selection is unsafe. For PGx provenance wording start with
+[`SiteCounts.supplied_note`](../mcp_server/pgx_evidence.py#L44).
+Check the [decision record](../specs/plans/evidence-policy.md) before
+changing either rule. Keep independent labels and synthetic controls
+separate under the [evaluation protocol](../specs/plans/evidence-evaluation.md).
+
+```sh
+python -m unittest -v tests.test_check_candidate tests.test_score_stability
+python -m unittest -v tests.test_pharmacogenomics.NonWgsTests tests.test_pgx_boundaries
+python -m unittest -v tests.test_evidence_evaluation tests.test_client_privacy
 ```
 
 ### Paging
@@ -213,12 +235,13 @@ python -m unittest -v tests.test_decisions tests.test_review_clinical
 
 | Change | Starting points | Modules and classes to run | Cases |
 |---|---|---|---:|
-| Resolving contradictory observations | `mcp_server/genotypes.py`, `mcp_server/lineage.py`, `mcp_server/call_quality.py`, `mcp_server/clinical.py`, `mcp_server/pgx.py` | `tests.test_decisions` `tests.test_review_clinical` `tests.test_review_loci` `tests.test_lineage` | 201 |
-| Loci and coverage provenance | `mcp_server/variant_lookup.py`, `mcp_server/genome_context.py`, `mcp_server/trait_panel.py`, `mcp_server/ancestry.py`, `mcp_server/ancestry_inference.py`, `mcp_server/genotype_calls.py`, `mcp_server/coordinates.py`, `mcp_server/genotypes.py`, `mcp_server/loci.py`, `mcp_server/coverage.py`, `mcp_server/finer_ancestry.py`, `build_callable_regions.py`, `estimate_callable_regions.py` | `tests.test_coordinates` `tests.test_ancestry_parity` `tests.test_genotype_calls` `tests.test_call_validation` `tests.test_locus_decisions` `tests.test_coverage_decisions` `tests.test_review_coverage` | 54 |
-| PRS scoring or cache validity | `mcp_server/trait_rules.py`, `mcp_server/scoring.py`, `mcp_server/prs_store.py`, `build_prs_precomputed.py`, `mcp_server/prs_lock.py`, `build_prs_distributions.py`, `mcp_server/prs_refresh.py`, `mcp_server/polygenic_scores.py` | `tests.test_decisions.ScoreTests` `tests.test_decisions.SplitTests` `tests.test_prs_store` `tests.test_review_prs` `tests.test_independent_evidence` `tests.test_prs_lock` `tests.test_prs.PrsAutoRefreshTests` | 86 |
+| Resolving contradictory observations | `mcp_server/genotypes.py`, `mcp_server/lineage.py`, `mcp_server/call_quality.py`, `mcp_server/clinical.py`, `mcp_server/pgx.py`, `mcp_server/pgx_evidence.py` | `tests.test_decisions` `tests.test_review_clinical` `tests.test_review_loci` `tests.test_lineage` | 201 |
+| Loci and coverage provenance | `mcp_server/variant_lookup.py`, `mcp_server/genome_context.py`, `mcp_server/trait_panel.py`, `mcp_server/ancestry.py`, `mcp_server/ancestry_inference.py`, `mcp_server/genotype_calls.py`, `mcp_server/coordinates.py`, `mcp_server/genotypes.py`, `mcp_server/loci.py`, `mcp_server/coverage.py`, `mcp_server/finer_ancestry.py`, `build_callable_regions.py`, `estimate_callable_regions.py` | `tests.test_coordinates` `tests.test_ancestry_parity` `tests.test_genotype_calls` `tests.test_call_validation` `tests.test_locus_decisions` `tests.test_coverage_decisions` `tests.test_review_coverage` | 55 |
+| PRS scoring or cache validity | `mcp_server/trait_rules.py`, `mcp_server/scoring.py`, `mcp_server/score_stability.py`, `mcp_server/prs_store.py`, `build_prs_precomputed.py`, `mcp_server/prs_lock.py`, `build_prs_distributions.py`, `mcp_server/prs_refresh.py`, `mcp_server/polygenic_scores.py` | `tests.test_decisions.ScoreTests` `tests.test_decisions.SplitTests` `tests.test_prs_store` `tests.test_review_prs` `tests.test_independent_evidence` `tests.test_prs_lock` `tests.test_prs.PrsAutoRefreshTests` `tests.test_score_stability` | 102 |
 | Summary reads or pagination | `mcp_server/findings.py`, `mcp_server/finding_evidence.py`, `mcp_server/rarity.py`, `mcp_server/summary_checks.py`, `mcp_server/availability.py`, `mcp_server/variant_stats.py`, `mcp_server/sqlite_checks.py`, `build_genome_summary.py`, `mcp_server/genome_summary.py`, `mcp_server/tool_guard.py`, `mcp_server/pagination.py`, `mcp_server/resources.py` | `tests.test_review_ingest.IngestReview.test_summary_cannot_mix_genomes_during_publication` `tests.test_review_evidence` `tests.test_tool_guard` `tests.test_pagination` `tests.test_variant_stats` `tests.test_summary_hooks` `tests.test_api_upgrades` `tests.test_sqlite_checks` | 208 |
-| Upload state or startup | `webapp.py`, `upload_jobs.py`, `mcp_server/publication.py`, `mcp_server/config.py`, `mcp_server/artifacts.py`, `sqlite_export.py` | `tests.test_active_publication` `tests.test_review_ingest` `tests.test_publication_decisions` `tests.test_prepare_catalogs` `tests.test_allele_frequencies.WiringTests` `tests.test_reference_bundle` `tests.test_optional_outputs` `tests.test_sqlite_download` `tests.test_enrichment_policy` `tests.test_migration` | 129 |
-| Public MCP surface | `mcp_server/discovery.py`, `mcp_server/discovery_ranking.py`, `mcp_server/literature.py`, `mcp_server/retrieval.py`, `mcp_server/server.py`, `mcp_server/app.py` and registrations in `mcp_server/resources.py` and `mcp_server/tools.py` | `tests.test_discover` `tests.test_retrieval` `tests.test_service_auth` `tests.test_publication_sessions` `tests.test_steering_text` `tests.test_import_boundaries` `tests.test_interface_contract` | 189 |
+| Upload state or startup | `webapp.py`, `upload_jobs.py`, `mcp_server/admission.py`, `mcp_server/publication.py`, `mcp_server/config.py`, `mcp_server/artifacts.py`, `sqlite_export.py` | `tests.test_active_publication` `tests.test_review_ingest` `tests.test_publication_decisions` `tests.test_prepare_catalogs` `tests.test_allele_frequencies.WiringTests` `tests.test_reference_bundle` `tests.test_optional_outputs` `tests.test_sqlite_download` `tests.test_enrichment_policy` `tests.test_migration` `tests.test_admission` `tests.test_writer_lifetime` | 169 |
+| Public MCP surface | `mcp_server/discovery.py`, `mcp_server/discovery_ranking.py`, `mcp_server/literature.py`, `mcp_server/retrieval.py`, `mcp_server/server.py`, `mcp_server/app.py` and registrations in `mcp_server/resources.py` and `mcp_server/tools.py` | `tests.test_discover` `tests.test_retrieval` `tests.test_service_auth` `tests.test_publication_sessions` `tests.test_steering_text` `tests.test_import_boundaries` `tests.test_interface_contract` | 193 |
+| Held releases and measurements | `tests/check_image.py`, `tests/check_release.py`, `tests/rehearse_migration.py`, `tests/check_prs_scale.py`, `tests/check_scale.py` and `tests/check_scale_gate.py` | `tests.test_release` `tests.test_release_smoke` `tests.test_check_image` `tests.test_migration` `tests.test_prs_scale` `tests.test_scale_gate` | 51 |
 
 Counts refer to the reviewed IDs in [inventory.txt](inventory.txt).
 For the carried-citation and rank-key rules, run the focused cases directly.
@@ -328,20 +351,16 @@ grep -F '(constraint) fastapi==0.114.2' "$work/conflict.log"
 After committing, run `"$work/test/bin/python" -m tests.check_image`. It
 builds the candidate at HEAD, imports `tests.service_client` using only the
 image dependencies and compares the image packages with the test environment.
-The image manifest is saved to `test-results/image-runtime.json` before the
+The Python package inventory is saved to `test-results/image-runtime.json` before the
 publication and restart probes. Keep the prior dependency inputs in Git so
 the previous commit can be rebuilt or the dependency change reverted.
 
-Update the two Fly pins in `.github/workflows/deploy.yml` together as needed.
-Review `setup-flyctl/action.yml` and the installer at the proposed upstream
-commit, then put the full commit SHA after `setup-flyctl@`. Select a published
-stable CLI release and put its numeric version in `with.version`. Verify the
-commit and tag with `git ls-remote` and check that the Fly resolver returns the
-release's Linux x86_64 asset for that exact version. Re-run `tests.test_release`
-in the clean test environment to rehearse the successful-main-push filter,
-checkout SHA and build argument with the credential-free shell stub.
-[Fly action source](https://github.com/superfly/flyctl-actions/tree/master/setup-flyctl)
-[CLI releases](https://github.com/superfly/flyctl/releases)
+[Deploy](../.github/workflows/deploy.yml) stops even a successful current
+main push before any provider action. Run `tests.test_release` and
+`tests.test_release_smoke` after changing the hold or private readiness.
+The [offline drill](../DEPLOY.md#collect-offline-drill-and-measurement-receipts)
+requires a retained image and protected receipts. A successful local
+comparison leaves provider verification and operator approval open.
 
 ## Candidate checks
 
@@ -367,8 +386,11 @@ the in-repository mutation tool v1 on CPython 3.12. It negates equality
 and membership comparisons, toggles inclusive bounds and replaces score
 multiplication with addition. The reviewed
 [operator and expression inventory](data/interface/mutations.tsv) contains
-86 cases, including repeated sites. The expected report is 83 detected and
-3 equivalent (one clinical and two PGx).
+102 cases, including repeated sites. The expected report is 99 detected and
+3 equivalent (one clinical and two PGx). Check both edges of the shared
+tail rule, dosage stability, PGx counts, and the percentile window and
+tolerance helpers. The zero ratio guard has its own assertion that
+nonpositive weights are unusable without taking their logarithms.
 Review the explanations in [check_mutations.py](check_mutations.py) when
 changing these functions. Invalid, unexecuted and unexplained changes fail
 the check. By default the image check builds Git HEAD, verifies the
@@ -435,7 +457,9 @@ checksums for the VCF, reference files and local catalog inputs across runs.
 Each trial submits an authenticated multipart upload through FastAPI's
 in-process test client. Both historical and current upload paths must
 publish and select the new database, write the expected row and rsID counts,
-and report the same completed and skipped pipeline phases. The trial checks
+and report the expected outcomes for their declared phase layout.
+Historical runs expose nine live rows and none on restart. The current
+layout includes allele frequency and genome summary in its eleven rows. The trial checks
 66 typed `query_variant` results at the first, second and final site on each
 chromosome. Connected MCP sessions are covered by VERIFY.
 
@@ -482,18 +506,33 @@ python -m tests.check_prs_scale --scratch "$PRS_SCRATCH" --baseline HEAD --case 
   | tee test-results/scale/prs-smoke.jsonl
 ```
 
-For LOAD, run five paired 4-million-row trials against the built-in SAFE
-baseline. Both the baseline and frozen candidate commits must be available
-locally. Run this separately from the other scale comparisons.
+For LOAD use the [collection commands](../DEPLOY.md#collect-offline-drill-and-measurement-receipts)
+from a clean checkout at F. Pin each `--prepare` file before timing.
+Keep raw JSON Lines and runner receipts separately. Use five matched
+pairs per row in this table.
 
-```bash
-python -m tests.check_prs_scale --scratch "$PRS_SCRATCH" --candidate HEAD --case 4m --pairs 5 \
-  | tee test-results/scale/prs-4m.jsonl
-```
+| Profile | Historical SHA | Synthetic shape at four million variants |
+| --- | --- | --- |
+| `4m` | `65d5c7f9f3b45e3678af89d946da6cb104056c70` | 2,697 scores, 22 intervals |
+| `4m-fragmented` | `a55072c1d66e4bfdfee66df83fff086ae36ceb49` | Same scored truth, 250,030 intervals |
+| `4m-model-mix` | `a55072c1d66e4bfdfee66df83fff086ae36ceb49` | Signed supplemental models with 32, 256 or 4,096 terms, EUR and AFR panels |
 
-Keep the JSON Lines report with its source hashes, dependency versions,
-per-trial timings, memory peaks and medians. Check the upload, concurrent
-refresh, stale continuation and warm restart assertions. Investigate OOM
-events, failed stages and median regressions over 20%. The benchmark
-measures this synthetic workload. Capacity for a representative catalog
-requires a separate measurement.
+Both archive layouts use scoring and panel version 4. The old 19-column
+cache uses coverage epoch 2. Current code uses 20 columns, coverage epoch 5
+and origin checks. The revision selects the expected layout even when
+HEAD occupies the baseline slot. A version mismatch stops the comparison.
+
+Validate each report with `python -m tests.check_scale_gate REPORT --expect
+PREPARED_JSON --sha256 APPROVED_REPORT_SHA256` using independent receipts.
+Check upload, concurrent lookup, stale continuation, first ready score,
+warm restart, memory pressure events and disk samples. The scored peak
+covers the entire cgroup. The lightweight comparison reports individual
+process RSS and skips score precomputation.
+
+For each median regression above 20%, repeat the original comparison
+with `--start candidate`. Collect a separate `--start candidate
+--gc-diagnostics` block. Both drivers keep roles and baseline revisions
+fixed. Preserve every block, recompute medians and follow the
+[repeat rule](../specs/plans/evidence-and-operations.plan.md#scale-protocol).
+A scored warning keeps the local decision open. The scheduled lightweight
+run alone cannot clear release or establish target machine capacity.
