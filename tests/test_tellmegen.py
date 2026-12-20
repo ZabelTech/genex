@@ -250,6 +250,18 @@ class ReportCheckTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             sources.pair_table("traits", [page, footer], web)
 
+    def test_table_page_cannot_hide_a_row_after_a_footer_marker(self):
+        web = [["Name", "Results"], ["A", "X"]]
+        page = [(45.3, 156, "Name"), (350, 156, "Results"), (45.3, 180, "A"), (350, 180, "X")]
+        marker = (40.5, 215, "Footer")
+        ending = [(40.5, 245, "Issued"), (63.8, 245, "by"), (40.5, 255, "software")]
+        self.assertEqual(sources.pair_table("traits", [page + [marker] + ending], web),
+                         [(1, "A", "X", None, "exact", 1)])
+        hidden = [marker, (45.3, 233, "B"), (350, 233, "Y")]
+        for tail in [hidden, hidden + ending, [(45.3, 860, "B"), (350, 860, "Y")]]:
+            with self.subTest(tail=tail), self.assertRaises(ValueError):
+                sources.pair_table("traits", [page + tail], web)
+
     def test_header_identity_order_and_action_agreement(self):
         web = json.loads((self.folder / "pharmacology.web.json").read_text())
         cells = cells_for(True)
