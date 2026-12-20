@@ -211,8 +211,11 @@ else:
         prs = self.root / "prs.db"
         _build_prs(prs)
         builder = Path(__file__).resolve().parents[1] / "build_prs_precomputed.py"
+        # run_path keeps the temporary wrapper's import path. A direct builder
+        # invocation puts the builder's directory first, even under isolated tests.
         (self.root / builder.name).write_text(
-            _WORKER + f'\nimport runpy\nrunpy.run_path({str(builder)!r}, run_name="__main__")\n')
+            _WORKER + f'\nimport runpy\nsys.path.insert(0, {str(builder.parent)!r})\n'
+            f'runpy.run_path({str(builder)!r}, run_name="__main__")\n')
         owner = self.launch(mode="refresh")
         self.start(owner)
         self.assertEqual(self.line(owner), "started -")
