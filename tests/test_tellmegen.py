@@ -37,9 +37,13 @@ def cells_for(pharma):
     return cells
 
 
-def words(pharma):
-    cells = cells_for(pharma)
-    body = "".join(f'<word xMin="{x}" yMin="{y}">{word}</word>' for x, y, word in cells)
+def bbox(cells):
+    identity = [(40.5, 110.8, "Name:"), (80, 110.8, "private-sentinel"),
+                (40.5, 125.2, "Date:"), (80, 125.2, "example")]
+    body = "".join(
+        f'<word xMin="{x}" yMin="{y}" xMax="{x + 4 * len(word)}" yMax="{y + 8}">{word}</word>'
+        for x, y, word in identity + cells
+    )
     return ('<doc xmlns="urn:synthetic"><page>' + body + '</page></doc>').encode()
 
 
@@ -48,7 +52,7 @@ def converter(data, mode):
         return ANCESTRY if data == b"ancestry" else ANCESTRY.replace(b"first", b"second")
     if mode == "-layout":
         return HEADER
-    return words(data == b"pharmacology")
+    return bbox(cells_for(data == b"pharmacology"))
 
 
 def snapshot(folder):
@@ -242,25 +246,33 @@ class ReportCheckTests(unittest.TestCase):
     def test_footer_only_page_cannot_hide_a_row(self):
         web = [["Name", "Results"], ["Example", "private-sentinel"]]
         page = cells_for(False)
-        footer = [(40.5, 43.5, "Footer"), (40.5, 149.6, "Issued"),
+        footer = [(40.5, 43.5, "Study"), (70, 43.5, "limitations"), (40.5, 149.6, "Issued"),
                   (63.8, 149.6, "by"), (40.5, 159.2, "software")]
         self.assertEqual(sources.pair_table("traits", [page, footer], web),
                          [(1, "Example", "private-sentinel", None, "exact", 1)])
-        footer[1:1] = [(45.3, 70, "B"), (350, 70, "y")]
+        footer[2:2] = [(45.3, 70, "B"), (350, 70, "y")]
         with self.assertRaises(ValueError):
             sources.pair_table("traits", [page, footer], web)
 
     def test_table_page_cannot_hide_a_row_after_a_footer_marker(self):
-        web = [["Name", "Results"], ["A", "X"]]
-        page = [(45.3, 156, "Name"), (350, 156, "Results"), (45.3, 180, "A"), (350, 180, "X")]
-        marker = (40.5, 215, "Footer")
-        ending = [(40.5, 245, "Issued"), (63.8, 245, "by"), (40.5, 255, "software")]
-        self.assertEqual(sources.pair_table("traits", [page + [marker] + ending], web),
-                         [(1, "A", "X", None, "exact", 1)])
-        hidden = [marker, (45.3, 233, "B"), (350, 233, "Y")]
-        for tail in [hidden, hidden + ending, [(45.3, 860, "B"), (350, 860, "Y")]]:
+        web = [["Name", "Results"], ["Probe", "traits"]]
+        page = [(45.3, 154, "Name"), (400, 154, "Results"), (45.3, 180, "Probe"), (400, 180, "traits")]
+        heading = [(40.5, 214, "Study"), (70, 214, "limitations")]
+        ending = [(40.5, 250, "Issued"), (65, 250, "by"), (40.5, 270, "software")]
+        self.assertEqual(sources.pair_table("traits", [page + heading + ending], web),
+                         [(1, "Probe", "traits", None, "exact", 1)])
+        hidden = heading + [(45.3, 233, "B"), (400, 233, "Y")]
+        for tail in [
+            hidden, hidden + ending, [(45.3, 860, "B"), (400, 860, "Y")],
+            heading + [(40.5, 233, "Probe"), (400, 233, "opposite")] + ending,
+            [(40.5, 214, "."), (45.3, 214, "Probe"), (400, 214, "opposite")] + ending,
+            [(40.5, 214, "Probe"), (400, 214, "opposite")] + ending,
+        ]:
             with self.subTest(tail=tail), self.assertRaises(ValueError):
                 sources.pair_table("traits", [page + tail], web)
+        above = [(45.3, 124, "Probe"), (400, 124, "opposite")]
+        with self.assertRaises(ValueError):
+            sources.pair_table("traits", [above + page], web)
 
     def test_header_identity_order_and_action_agreement(self):
         web = json.loads((self.folder / "pharmacology.web.json").read_text())
@@ -276,6 +288,22 @@ class ReportCheckTests(unittest.TestCase):
         web[1][1] = "wrong"
         with self.assertRaises(ValueError):
             sources.pair_table("pharmacology", [cells], web)
+
+        # Keep the web text consistent so only the printed geometry can disqualify a row.
+        def pair_boxes(page, label):
+            self.convert.side_effect = None
+            self.convert.return_value = bbox(page)
+            rows = [["Name", "Results"], [label, "traits"]]
+            return sources.pair_table("traits", sources.words(b"traits"), rows)
+
+        normal = [(45.3, 154, "Name"), (400, 154, "Results"), (45.3, 180, "Probe"), (400, 180, "traits")]
+        self.assertEqual(pair_boxes(normal + [(80, 180, "two")], "Probe two"),
+                         [(1, "Probe two", "traits", None, "exact", 1)])
+        overlapping = [(46 if x == 400 else x, y, word) for x, y, word in normal]
+        with self.subTest(overlap="columns"), self.assertRaises(ValueError):
+            pair_boxes(overlapping, "Probe")
+        with self.subTest(overlap="body"), self.assertRaises(ValueError):
+            pair_boxes(normal + [(46, 180, "two")], "Probe two")
 
     def test_composition_values_require_valid_agreement(self):
         web = json.loads((self.folder / "ancestry.web.json").read_text())
