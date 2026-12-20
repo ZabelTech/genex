@@ -316,11 +316,21 @@ def resolve(uploads: Path) -> Selection:
 @contextmanager
 def refresh_writer(genome: Path) -> Iterator[tuple[int, ...]]:
     """Keep refresh, its child, and failure recovery inside one admission."""
-    from . import prs_lock
+    from . import admission, prs_lock, prs_refresh
 
     path = genome.resolve()
-    with prs_lock.genome_writer(path), prs_lock.job_lock(path.parent, exclusive=False):
-        yield prs_lock.child_fds(path.parent.parent)
+    managed = path.name == "result.sqlite"
+    root = path.parent.parent if managed else path.parent
+    with (prs_lock.genome_writer(path), prs_lock.job_lock(path.parent, exclusive=False),
+          admission.hold(root, "refresh", directory=path.parent, managed=managed)):
+        command = admission.prefix(path.parent, "refresh")
+        if path.stat().st_size > int(command[5]):
+            raise admission.Full("refresh")
+        token = prs_refresh.command_prefix.set(command)
+        try:
+            yield prs_lock.child_fds(path.parent.parent)
+        finally:
+            prs_refresh.command_prefix.reset(token)
 
 
 _writing = threading.local()

@@ -13,7 +13,6 @@ bundle is an offline operator task.
 from __future__ import annotations
 
 import asyncio
-import gzip
 import zlib
 import json
 import logging
@@ -85,7 +84,7 @@ def _header_lines(vcf: Path) -> list[str]:
     """Return the VCF header lines, or raise if bcftools can't read it."""
     out = subprocess.run(
         ["bcftools", "view", "-h", str(vcf)],
-        capture_output=True, text=True, check=True,
+        capture_output=True, text=True, check=True, timeout=PIPELINE_TIMEOUT,
     )
     return out.stdout.splitlines()
 
@@ -291,7 +290,8 @@ def _job_status(job_id: str) -> Job:
     else:
         if isinstance(stamp, int):
             return j or {"state": "done", "message": "(recovered from disk)"}
-        message = "Incomplete or unavailable result. Reprocess the original VCF."
+        message = ("Incomplete or unavailable result. Check the active selection and storage. "
+                   "Reprocess the original VCF with explicit permissions.")
     if j is None:
         return {"state": "error", "message": message}
     j["message"] = message
@@ -387,33 +387,32 @@ def parse_to_sqlite(
         staged = Path(tmp) / db_path.name
         bundle = variant_identity.annotation_bundle(header) if annotated else None
         counts = _write_variants(vcf, staged, meta, header, progress_cb, bundle)
+        admission.recheck(db_path.parent)
         staged.replace(db_path)
         return counts
 
 
 @contextmanager
 def _query_lines(vcf: Path, fmt: str) -> Iterator[IO[str]]:
-    # A stderr pipe could fill up while we stream stdout. Collect it separately
-    # and read it only after waiting for the exit status.
-    with tempfile.TemporaryFile() as errors:
-        proc = subprocess.Popen(
-            ["bcftools", "query", "-f", fmt, str(vcf)],
-            stdout=subprocess.PIPE, stderr=errors, text=True,
-        )
-        assert proc.stdout is not None
-        try:
-            yield proc.stdout
-        except BaseException:
-            # A malformed row or SQLite error can end iteration before EOF.
-            proc.kill()
-            raise
-        finally:
-            proc.stdout.close()
-            rc = proc.wait()
-        if rc != 0:
-            errors.seek(0)
-            err = errors.read().decode(errors="replace").strip()
-            raise RuntimeError(f"bcftools query failed (rc={rc}): {err}")
+    # Never spool attacker-controlled diagnostics on the system temp mount.
+    proc = subprocess.Popen(
+        ["bcftools", "query", "-f", fmt, str(vcf)],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+    )
+    assert proc.stdout is not None
+    watchdog = threading.Timer(admission.timeout(vcf.parent, PIPELINE_TIMEOUT), lambda: proc.kill())
+    try:
+        watchdog.start()
+        yield proc.stdout
+    except BaseException:
+        proc.kill()
+        raise
+    finally:
+        proc.stdout.close()
+        rc = proc.wait()
+        watchdog.cancel()
+    if rc != 0:
+        raise RuntimeError(f"bcftools query failed (rc={rc})")
 
 
 def _require_declared_contigs(vcf: Path, contigs: dict[str, int | None]) -> None:
@@ -456,8 +455,14 @@ def _write_variants(
 
     conn = sqlite3.connect(str(db_path))
     try:
+        limit = admission.allowance(db_path.parent.parent, 1)
+        pages = limit // conn.execute("PRAGMA page_size").fetchone()[0]
+        if pages < 1:
+            raise admission.Full("result database")
+        conn.execute(f"PRAGMA max_page_count={pages}")
+        conn.execute("PRAGMA temp_store=MEMORY")
         conn.execute("PRAGMA journal_mode=MEMORY")
-        conn.execute("PRAGMA synchronous=OFF")
+        conn.execute("PRAGMA synchronous=FULL")
         conn.executescript(DDL)
 
         total = with_rsid = 0
@@ -502,6 +507,7 @@ def _write_variants(
         }
         conn.executemany("INSERT INTO meta(key,value) VALUES (?,?)",
                          list(meta_rows.items()))
+        admission.recheck(db_path.parent.parent)
         conn.commit()
         return total, with_rsid
     finally:
@@ -529,13 +535,25 @@ def _run_step(job_id: str, phase: Phase, log_path: Path, job_dir: Path,
     run log. Inherits the environment (NCBI_EMAIL/NCBI_API_KEY). Returns the rc."""
     _enter_phase(job_id, phase)
     timeout = prs_refresh.PRS_TIMEOUT if phase == Phase.PRS_PRECOMPUTE else LIT_TIMEOUT
+    articles = 0
+    if phase == Phase.FULLTEXT:
+        with (job_dir / "pmids.tsv").open("rb") as rows:
+            for _ in rows:
+                articles += 1
+                if articles > admission.limits.files:
+                    raise admission.Full("full text")
+    command = admission.prefix(job_dir, phase, articles=articles)
     with prs_lock.volume(job_dir.parent) as fd, open(log_path, "a") as logfh:
         logfh.write(f"\n=== {phase}: {script} {' '.join(args)} ===\n")
         logfh.flush()
-        return subprocess.run(
-            [sys.executable, str(SCRIPT_DIR / script), *args],
+        status = subprocess.run(
+            [*command, sys.executable, str(SCRIPT_DIR / script), *args],
             stdout=logfh, stderr=subprocess.STDOUT, cwd=str(job_dir),
-            text=True, timeout=timeout, pass_fds=(fd,), env=prs_lock.child_env((fd,))).returncode
+            text=True, timeout=admission.timeout(job_dir, timeout),
+            pass_fds=(fd,), env=prs_lock.child_env((fd,))).returncode
+    admission.check_exit(status)
+    admission.recheck(job_dir)
+    return status
 
 
 def _safe_step(
@@ -543,12 +561,15 @@ def _safe_step(
     log: Callable[[str], None], script: str, *args: str,
 ) -> Outcome:
     """Run a step and record its outcome. rc 0 -> done, 2 -> skipped (nothing to
-    do), anything else (or an exception/timeout) -> failed. Never raises."""
+    do), other errors -> failed. Storage faults abort publication."""
     try:
         rc = _run_step(job_id, phase, log_path, job_dir, script, *args)
+        admission.check_exit(rc)
         outcome: Outcome = "done" if rc == 0 else ("skipped" if rc == 2 else "failed")
         log(f"{phase}: exit {rc}" if phase in LIT_SCRIPTS else f"{phase}: exit {rc} -> {outcome}")
     except Exception as e:  # noqa: BLE001 — best-effort; degrade this step
+        if admission.storage_fault(e):
+            raise
         outcome = "failed"
         if phase == Phase.PRS_PRECOMPUTE:
             # TimeoutExpired includes the command and filesystem paths.
@@ -575,11 +596,16 @@ def _make_tgz(src_dir: Path, dest: Path) -> None:
     `gzip -1` in a subprocess runs off the GIL at ~15 MB/s (~200x). `tar -C parent
     name` preserves the same `<dir>/...` layout the previous tarfile call produced.
     Both source and destination are private to this attempt."""
-    subprocess.run(
-        ["tar", "-C", str(src_dir.parent), "--use-compress-program", "gzip -1",
+    directory = dest.parent.parent
+    command = admission.prefix(directory, "archive")
+    result = subprocess.run(
+        [*command, "tar", "-C", str(src_dir.parent), "--use-compress-program", "gzip -1",
          "-cf", str(dest), src_dir.name],
-        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-        pass_fds=prs_lock.child_fds(UPLOADS), timeout=LIT_TIMEOUT)
+        check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True,
+        pass_fds=prs_lock.child_fds(UPLOADS), timeout=admission.timeout(directory, LIT_TIMEOUT))
+    if result.returncode:
+        # gzip or tar may translate SIGXFSZ or ENOSPC to an ordinary rc.
+        raise admission.Full("archive")
     with dest.open("rb") as archive:
         if archive.read(3) != b"\x1f\x8b\x08":
             raise ValueError("Missing gzip archive")
@@ -678,6 +704,8 @@ def _run_literature(
             stages[phase] = artifacts.Stage.verified(job_dir, phase, counts)
             return True
         except Exception as exc:
+            if admission.storage_fault(exc):
+                raise
             # Without a final report, no attempted item is confirmed.
             if counts is None and phase != Phase.PMIDS:
                 counts = artifacts.Counts(len(pmids), 0, 0, len(pmids))
@@ -711,10 +739,11 @@ def _run_literature(
         if policy.remote_fulltext:
             # Only a verified metadata DB can be authoritative for PMCID lookup.
             reuse = ["--from-sqlite", "pubmed.sqlite"] if metadata else []
-            run(Phase.FULLTEXT, "pmids.tsv", "--outdir", str(work / "fulltext"), *reuse)
+            run(Phase.FULLTEXT, "pmids.tsv", "--outdir", str(work / "fulltext"), "--workers", "4", *reuse)
     for ph in LIT_SCRIPTS:
         if stages[ph].status == "skipped":
             _finish_phase(job_id, ph, "skipped")
+    admission.recheck(job_dir)
     artifacts.save(job_dir, stages)
     return "Literature: " + ", ".join(f"{ph} {s.status}" for ph, s in stages.items()) + "."
 
@@ -774,6 +803,8 @@ class _Upload:
 
     def log(self, msg: str) -> None:
         with prs_lock.volume(self.directory.parent), open(self.log_path, "a") as fh:
+            if fh.tell() + len(msg.encode()) > 4 * admission.MiB:
+                raise admission.Full("log")
             fh.write(msg + "\n")
 
     def step(self, phase: Phase, script: str, *args: str) -> Outcome:
@@ -784,7 +815,7 @@ class _Upload:
         # clear error instead of a generic bcftools "not a readable VCF".
         if self.input_path.name.endswith(".gz"):
             chk = subprocess.run(["gzip", "-t", str(self.input_path)],
-                                 capture_output=True, text=True)
+                                 capture_output=True, text=True, timeout=PIPELINE_TIMEOUT)
             if chk.returncode != 0:
                 msg = ("upload is gzip but corrupt or truncated — re-create it "
                        f"and re-upload ({chk.stderr.strip()})")
@@ -826,7 +857,7 @@ class _Upload:
         self.log(f"Launching annotate_vcf.sh on {input_path.name} ...")
         output = self.directory / _ARTIFACTS["vcf"][0]
         proc = subprocess.Popen(
-            ["bash", str(ANNOTATE), str(input_path), str(output), str(bundle.fasta), str(bundle.dbsnp)],
+            [*admission.prefix(self.directory, "annotate"), "bash", str(ANNOTATE), str(input_path), str(output), str(bundle.fasta), str(bundle.dbsnp)],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=str(self.directory),
             text=True, bufsize=1, start_new_session=True,
             pass_fds=(prs_lock.service_owner(self.directory.parent),),
@@ -843,12 +874,14 @@ class _Upload:
             timed_out.set()
             _stop_pipeline()
 
-        watchdog = threading.Timer(PIPELINE_TIMEOUT, _kill_on_timeout)
+        watchdog = threading.Timer(admission.timeout(self.directory, PIPELINE_TIMEOUT), _kill_on_timeout)
         try:
             assert proc.stdout is not None
             with proc.stdout, open(self.log_path, "a") as logfh:
                 watchdog.start()
                 for line in proc.stdout:
+                    if logfh.tell() + len(line.encode()) > 4 * admission.MiB:
+                        raise admission.Full("log")
                     logfh.write(line)
                     logfh.flush()
                     if "=== Stage 1" in line:
@@ -872,6 +905,8 @@ class _Upload:
                 f"pipeline exceeded the {PIPELINE_TIMEOUT // 3600} h timeout "
                 "and was killed; see run.log")
 
+        admission.check_exit(rc)
+        admission.recheck(self.directory)
         warning = self._check_pipeline_exit(rc)
         final = _artifact_path(job_id, "vcf")
         if final is None:
@@ -945,11 +980,14 @@ class _Upload:
         try:
             return _run_literature(self.job_id, self.directory, self.log_path, self.log, with_rsid)
         except Exception as e:  # noqa: BLE001 — never fail the job for lit errors
+            if admission.storage_fault(e):
+                raise
             self.log(f"literature pipeline error: {e}")
             return "Literature: error (see log)."
 
     def process(self) -> str:
         prs_lock.service_owner(self.directory.parent)
+        admission.recheck(self.directory)
         bundle = self.validate()
         final, rc, warning = self.annotate(bundle)
         total, with_rsid = self.build_database(final, _UPLOAD_BUILD, _UPLOAD_STYLE, rc)
@@ -961,6 +999,7 @@ class _Upload:
         if literature:
             message += " " + literature
         try:
+            admission.recheck(self.directory)
             _publish_result(self.directory)
         except Exception:
             # A failure returning from activation cannot undo a visible switch.
@@ -982,7 +1021,9 @@ def _run_job_body(job_id: str, input_path: Path) -> None:
             try:
                 terminal = {"state": "done", "phase": "done", "message": worker.process()}
             except Exception as exc:
-                terminal = {"state": "error", "message": str(exc)}
+                message = ("Storage limit reached or write failed. Check space and inodes before "
+                           "resubmitting with fresh permissions." if admission.storage_fault(exc) else str(exc))
+                terminal = {"state": "error", "message": message}
                 if not isinstance(exc, _InputRejected):
                     with suppress(OSError):  # even a full volume must release the worker
                         worker.log(f"ERROR: {exc}")
@@ -1148,24 +1189,54 @@ def _file_limit() -> int:
     return min(MAX_UPLOAD_BYTES, admission.limits.file)
 
 
+def _blocks(path: Path, compressed: bool) -> Iterator[bytes]:
+    # zlib checks every member's CRC and size. Bound both compressed work
+    # and inflated output per iteration, even for empty members or long
+    # gzip headers, so cancellation can be observed before the next block.
+    decoder = None
+    with path.open("rb") as stream:
+        while chunk := stream.read(65536):
+            if not compressed:
+                yield chunk
+                continue
+            while chunk:
+                if decoder is None:
+                    decoder = zlib.decompressobj(31)
+                yield decoder.decompress(chunk, 65536)
+                if decoder.eof:
+                    chunk = decoder.unused_data
+                    decoder = None
+                else:
+                    chunk = decoder.unconsumed_tail
+    if decoder is not None:
+        raise HTTPException(400, "Uploaded gzip is corrupt or truncated.")
+
+
 async def _decoded(path: Path, compressed: bool) -> None:
     limits = admission.limits
-    size = headers = contigs = 0
-    checkpoint = CHUNK
+    size = headers = contigs = members = 0
+    partial = b""
     try:
-        with gzip.open(path, "rb") if compressed else path.open("rb") as stream:
-            while line := stream.readline(limits.line + 1):
-                size += len(line)
+        for block in _blocks(path, compressed):
+            await asyncio.sleep(0)
+            size += len(block)
+            members += 1
+            if size > limits.decoded or members > 262144:
+                raise HTTPException(413, "Decoded file or compression work limit exceeded.")
+            rows = (partial + block).split(b"\n")
+            partial = rows.pop()
+            if len(partial) > limits.line:
+                raise HTTPException(413, "Decoded line too long.")
+            for line in rows:
                 if line.startswith(b"#"):
-                    headers += len(line)
+                    headers += len(line) + 1
                     contigs += int(line.startswith(b"##contig="))
-                if (len(line) > limits.line or size > limits.decoded or
-                        headers > limits.header or contigs > limits.contigs):
-                    raise HTTPException(413, "Decoded file, header, contig or line limit exceeded.")
-                if size >= checkpoint:
-                    checkpoint += CHUNK
-                    await asyncio.sleep(0)
-    except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
+                if (len(line) + 1 > limits.line or headers > limits.header or contigs > limits.contigs):
+                    raise HTTPException(413, "Decoded header, contig or line limit exceeded.")
+        if partial.startswith(b"#") and (headers + len(partial) > limits.header or
+                                        contigs + int(partial.startswith(b"##contig=")) > limits.contigs):
+            raise HTTPException(413, "Decoded header or contig limit exceeded.")
+    except zlib.error as exc:
         raise HTTPException(400, "Uploaded gzip is corrupt or truncated.") from exc
     if not size:
         raise HTTPException(400, "Uploaded file is empty.")
@@ -1324,6 +1395,7 @@ async def upload(
 
     with _submission_lock:
         try:
+            lease.started = time.monotonic()
             future = _executor.submit(run_job, job_id, input_path)
         except BaseException as exc:
             _discard_upload(job_id, job_dir, cancelled)
@@ -1429,6 +1501,21 @@ def clean() -> dict[str, bool | int]:
     return {"ok": True, "removed": removed}
 
 
+class _ArtifactDownload(FileResponse):
+    """Keep cleanup out until the last byte is consumed, including ranges."""
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(prs_lock.job_lock(Path(self.path).parent, exclusive=False))
+            except OSError:
+                await JSONResponse({"detail": "Download unavailable. Retry after cleanup."},
+                                   status_code=409)(scope, receive, send)
+                return
+            # pathsend would let the server open it after releasing the lock.
+            await super().__call__({**scope, "extensions": {}}, receive, send)
+
+
 @app.get("/download/{job_id}/{artifact}")
 def download(job_id: str, artifact: str) -> Response:
     """Serve any registered artifact (sqlite, vcf, pmids, pubmed, fulltext).
@@ -1447,4 +1534,4 @@ def download(job_id: str, artifact: str) -> Response:
             return sqlite_export.SQLiteDownload(path, media_type, filename)
         except (OSError, sqlite3.Error, GenoscopeError) as exc:
             raise HTTPException(503, "Result temporarily unavailable. Please retry.") from exc
-    return FileResponse(str(path), media_type=media_type, filename=filename)
+    return _ArtifactDownload(str(path), media_type=media_type, filename=filename)

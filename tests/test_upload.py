@@ -200,8 +200,9 @@ def test_corrupt_gzip_distinct_error():
     try:
         # Valid gzip, trailer chopped off -> magic bytes ok, `gzip -t` fails.
         (job / "input.vcf.gz").write_bytes(gzip.compress(VCF)[:-5])
-        webapp._set(job_id, state="queued", source_filename="x.vcf.gz")
-        webapp.run_job(job_id, job / "input.vcf.gz")
+        with webapp.admission.hold(job.parent, "upload", directory=job) as lease:
+            webapp._set(job_id, state="queued", source_filename="x.vcf.gz", _lease=lease)
+            webapp.run_job(job_id, job / "input.vcf.gz")
         j = webapp._get(job_id)
         assert j["state"] == "error", j
         assert "corrupt or truncated" in j["message"], j["message"]
@@ -219,8 +220,9 @@ def test_valid_gzip_passes_validation():
     job.mkdir(parents=True, exist_ok=True)
     try:
         (job / "input.vcf.gz").write_bytes(gzip.compress(VCF))
-        webapp._set(job_id, state="queued", source_filename="x.vcf.gz")
-        with patch.object(webapp, "_reference_bundle", side_effect=ValueError("Reference bundle not ready")):
+        with (webapp.admission.hold(job.parent, "upload", directory=job) as lease,
+              patch.object(webapp, "_reference_bundle", side_effect=ValueError("Reference bundle not ready"))):
+            webapp._set(job_id, state="queued", source_filename="x.vcf.gz", _lease=lease)
             webapp.run_job(job_id, job / "input.vcf.gz")
         j = webapp._get(job_id)
         assert j["state"] == "error", j

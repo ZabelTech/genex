@@ -224,3 +224,147 @@ def current(directory: Path) -> Lease | None:
     with _guard:
         lease = _live.get((key, "upload"))
     return lease if lease and lease.directory == directory else None
+
+
+def recheck(directory: Path) -> None:
+    if lease := current(directory):
+        try:
+            lease.check()
+        except OSError as exc:
+            raise Full("job storage") from exc
+        timeout(directory, limits.worker)
+
+
+def timeout(directory: Path, maximum: float) -> float:
+    lease = current(directory)
+    if lease:
+        maximum = min(maximum, lease.started + limits.worker - time.monotonic())
+    if maximum <= 0:
+        raise TimeoutError("Worker deadline reached")
+    return maximum
+
+
+def allowance(directory: Path, files: int) -> int:
+    """Bound each possible new or growing file, never crediting overwrites."""
+    recheck(directory)
+    dev = identity(directory)[0]
+    used, count = inventory(directory, dev)
+    _, _, unit = probe(directory)
+    # Reserve 32 inodes and 16 MiB for control writes, reports, lock files,
+    # mkdir, parent diagnostics, stamp and rollback during final publication.
+    remaining = limits.job - used - 16 * MiB - unit * (files + 32)
+    if files + count + 32 > limits.files or remaining < files * unit:
+        raise Full("job work")
+    return min(limits.database, remaining // files)
+
+
+_STOP = 73
+
+
+def prefix(directory: Path, role: str, *, articles: int = 0) -> tuple[str, ...]:
+    """Serialize fixed fan-out stages. The isolated launcher enforces each cap.
+
+    All Python steps write to the log, one DB and a rollback journal at
+    most, plus a stage DB/estimated BED, lock, report and atomic replacement.
+    Full text adds at most one XML per verified PMID. Annotation uses a
+    single pass (no per-contig files), two BGZF/index pairs and shell scratch.
+    """
+    import sys
+
+    if role == "refresh":
+        _, _, unit = probe(directory)
+        # One DB, WAL and SHM (or rollback journal), plus a fixed-size
+        # service event log and empty sidecar locks. No upload log here.
+        cap = min(limits.database, (limits.refresh - MiB - 128 * unit) // 3)
+    elif role == "archive":
+        cap = allowance(directory, 1)
+    else:
+        cap = allowance(directory, 8 + articles)
+        if role == "annotate":
+            cap = min(cap, limits.scratch // 6)
+    if cap < 4096:
+        raise Full("child work")
+    return (sys.executable, "-S", str(Path(__file__).resolve()), str(directory.resolve()),
+            role, str(cap), str(articles))
+
+
+def check_exit(status: int) -> None:
+    import signal
+
+    if status in (_STOP, -signal.SIGXFSZ, 128 + signal.SIGXFSZ):
+        raise Full("child work")
+
+
+def _python_child(script: str, args: list[str], directory: Path, role: str, articles: int) -> None:
+    import runpy
+    import site
+    import sys
+    import tempfile
+    from typing import Any
+
+    sys.argv = [script, *args]
+    sys.path[0] = str(Path(script).parent)
+    sys.dont_write_bytecode = True
+    site.main()
+    tempfile.tempdir = str(directory)
+    connect = sqlite3.connect
+
+    def memory_temp(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        conn = connect(*args, **kwargs)
+        conn.execute("PRAGMA temp_store=MEMORY")
+        return conn
+
+    sqlite3.connect = memory_temp  # type: ignore[assignment]
+
+    def raised(code: object, offset: int, exc: BaseException) -> None:
+        # Some CLI stages intentionally swallow per-record failures. A disk
+        # fault anywhere in the writer is a fatal loss of containment.
+        if storage_fault(exc):
+            os._exit(_STOP)
+
+    def verify(event: str, args: tuple[Any, ...]) -> None:
+        nonlocal articles
+        # prepare_catalogs --skip-sites may still replace SNPedia. The
+        # service can probe prebuilt catalogs but may not derive them.
+        if role == "catalogs" and event in ("shutil.copyfile", "os.remove", "os.rename"):
+            raise PermissionError("Prebuild genosets offline")
+        if role == "fulltext" and event == "open" and str(args[0]).endswith(".xml"):
+            if args[2] & (os.O_WRONLY | os.O_RDWR):
+                articles -= 1
+                if articles < 0:
+                    os._exit(_STOP)
+
+    sys.addaudithook(verify)
+    monitor = sys.monitoring
+    monitor.use_tool_id(4, "service storage guard")
+    monitor.register_callback(4, monitor.events.RAISE, raised)
+    monitor.set_events(4, monitor.events.RAISE)
+    runpy.run_path(script, run_name="__main__")
+
+
+def _launch() -> None:
+    """Set hard limits before exec, without unsafe preexec_fn in the server."""
+    import resource
+    import signal
+    import sys
+
+    directory, role, maximum, articles, *command = sys.argv[1:]
+    cap = int(maximum)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (cap, cap))
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    for key in ("TMPDIR", "TMP", "TEMP", "SQLITE_TMPDIR"):
+        os.environ[key] = directory
+    if role in ("annotate", "archive"):
+        # annotate_vcf.sh asks nproc for both --threads and xargs fanout.
+        # Pin its tree too, in case the shell discards exported functions.
+        os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
+        os.environ["OMP_THREAD_LIMIT"] = "1"
+        os.environ["BASH_FUNC_nproc%%"] = "() { echo 1; }"
+        signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+        os.execvp(command[0], command)
+    _python_child(command[1], command[2:], Path(directory), role, int(articles))
+
+
+if __name__ == "__main__":
+    _launch()
