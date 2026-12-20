@@ -44,6 +44,35 @@ class ImageCheckTest(unittest.TestCase):
         self.runtime.assert_not_called()
         self.scenario.assert_not_called()
 
+    def test_receipt_requires_retained_input_and_successful_probes(self):
+        import tempfile
+        from pathlib import Path
+
+        destination = Path(self.enterContext(tempfile.TemporaryDirectory())) / "image.json"
+        args = ["--receipt", str(destination), "--run-id", "trial-1"]
+        with self.assertRaises(SystemExit):
+            check_image.main(args)
+        self.build.assert_not_called()
+        self.assertFalse(destination.exists())
+        self.git.side_effect = [COMMIT.encode(), SCRIPTS, b"source", b"settings"]
+        self.docker.return_value.stdout = b""
+        self.docker.side_effect = [
+            subprocess.CompletedProcess([], 0, stdout=json.dumps([IMAGE_ID, ["GIT_COMMIT_SHA="+COMMIT]]).encode()),
+            subprocess.CompletedProcess([], 0, stdout=b"tabix\t1.2\n"),
+        ]
+        self.runtime.return_value = {"example": "1"}
+        with patch.object(check_image, "image_record", return_value={"local_id": IMAGE_ID}):
+            check_image.main(["--image-id", IMAGE_ID, *args])
+        self.assert_probes(IMAGE_ID)
+        self.build.assert_not_called()
+        record = json.loads(destination.read_bytes())
+        self.assertEqual(record["native"], {"tabix": "1.2"})
+        self.assertEqual(record["image"]["local_id"], IMAGE_ID)
+        self.assertEqual(record["run"], "trial-1")
+        self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
+        with self.assertRaises(FileExistsError):
+            check_image.write_receipt(destination, {})
+
     def test_default_builds_probes_and_removes_its_tag(self):
         check_image.main([])
 

@@ -1,5 +1,7 @@
 # Deploying genoscope to Fly.io
 
+**[Promotion is held](#promotion-is-held).** Keep live changes paused, including bootstrap and manual deployment.
+
 Hosts the full app (annotation webapp + `/upload` pipeline + `/mcp`) behind
 auth on one Fly machine per app, with the reference/corpus data on a volume.
 The checked-in configuration allows the machine to stop when idle and start on
@@ -888,6 +890,108 @@ must repeat the tip check after waiting and verification, immediately before
 use. Require protected origin and authorization, exact digest transfer and
 per-machine readback with traffic closed. A matching local drill, public
 health or a scheduled lightweight benchmark cannot clear the hold.
+
+### Collect offline drill and measurement receipts
+
+Use a clean checkout of the frozen commit F and separate, protected
+collection storage outside the checkout. The release reviewer records the
+exact F, one unique drill attempt ID, approved image IDs, profile baselines,
+runner reservation ID and the hashes at their sources. Only trusted
+collectors write receipts. A digest copied from an incoming bundle cannot
+authenticate it. Keep the two original synthetic rollback sets, the retained
+candidate and their build records through review. Never supply real data.
+
+For this rehearsal use the approved offline build kit. Keep its verified
+`deps.json` and the single tracked-archive build's `build.json` with the
+original and offline Dockerfiles. The kit verifies the cached dependency
+layers and the unchanged requirement files and recipe prefix. Pin both
+JSON files in the protected record when accepting them. Build once. Reuse
+the full local ID throughout. In the tested containerd store this names
+an OCI index. The receipt writer verifies the exact saved index, unique
+Linux amd64 manifest, config, commit, stored layers and uncompressed
+layer hashes. It records Python and native versions and binds the probe
+archive and tracked `fly.toml`. A registry transfer or alternate deployment
+configuration would need its own evidence.
+
+For **DRILL**, set absolute `EVIDENCE` and `SCRATCH` directories, private
+to this run, with sufficient disk for image archives and the active copies.
+Set `PINS` to an independently protected, initially empty receipt list.
+Use shell error checking throughout. The following assumes the approved
+build and dependency JSON files have been placed in `EVIDENCE`, with
+their original source hashes already in `PINS`. Use `sha256sum` with bare
+filenames inside the producing directory at collection time. Record exactly
+one line per required file, as lowercase hex, two spaces and the filename.
+
+```bash
+set -euo pipefail
+umask 077
+test "$(git rev-parse HEAD)" = "$F"
+test -z "$(git status --porcelain)"
+python -m tests.check_image --image-id "$NEW_IMAGE" --scratch "$SCRATCH" \
+  --run-id "$DRILL_ID" --receipt "$EVIDENCE/image.json"
+(cd "$EVIDENCE" && sha256sum image.json) >> "$PINS"
+
+rollback_drill() {
+  local name=$1 old_commit=$2 old_image=$3
+  python -m tests.rehearse_migration rehearse "$old_image" "$NEW_IMAGE" \
+    --old-commit "$old_commit" --candidate-commit "$F" --scratch "$SCRATCH" \
+    --run-id "$DRILL_ID" --receipt "$EVIDENCE/$name.json"
+  (cd "$EVIDENCE" && sha256sum "$name.json") >> "$PINS"
+}
+rollback_drill pre-registry 12ce32d1d9d02051c576012bdd353cfd964ad151 "$PRE_IMAGE"
+rollback_drill registry 9d60ca798baefa5eb9594aa99b7dbb53e2ee6ed5 "$REGISTRY_IMAGE"
+```
+
+The optional scratch flag creates a new local bind-backed anonymous volume
+per use. Only disposable working copies are removed. Retain the printed
+source volume and its backing directory together. Reuse only a known
+synthetic source via the documented volume and SHA-256 pair. The two
+forward runs and rollback use separate clones. On the restore clone the
+exercise treats B as withdrawn, moves it out of uploads before starting
+the old reader, verifies A and checks that B's downloads remain denied.
+Record peak disk separately from the point samples.
+
+For **LOAD**, use the same clean F, dedicated runner and
+[scale protocol](specs/plans/evidence-and-operations.plan.md#scale-protocol).
+For each primary block, independently review and pin the prepare file
+before measuring. Keep the report bytes unchanged and pin them when the
+runner finishes. Use the same `PINS` collection or combine the independently
+protected receipt lines under review. Never replace a failed primary
+block with a reverse or diagnostic block.
+
+```bash
+scored_block() {
+  local name=$1 baseline=$2 profile=$3
+  local options=(--scratch "$PRS_SCRATCH" --cpus "$CPUS" --runner-id "$RUNNER_ID"
+                 --baseline "$baseline" --candidate "$F" --case "$profile" --pairs 5)
+  python -m tests.check_prs_scale "${options[@]}" --prepare > "$EVIDENCE/$name.expected.json"
+  (cd "$EVIDENCE" && sha256sum "$name.expected.json") >> "$PINS"
+  python -m tests.check_prs_scale "${options[@]}" > "$EVIDENCE/$name.jsonl"
+  (cd "$EVIDENCE" && sha256sum "$name.jsonl") >> "$PINS"
+}
+scored_block historical-4m 65d5c7f9f3b45e3678af89d946da6cb104056c70 4m
+scored_block fragmented-4m a55072c1d66e4bfdfee66df83fff086ae36ceb49 4m-fragmented
+scored_block model-mix-4m a55072c1d66e4bfdfee66df83fff086ae36ceb49 4m-model-mix
+```
+
+For **DECIDE**, use the independently retained SHA-256 of the completed
+11-line list from the reviewer. Run in a clean full-history checkout at F.
+
+```bash
+python -m tests.check_release --candidate "$F" --image-id "$NEW_IMAGE" \
+  --run-id "$DRILL_ID" --runner-id "$RUNNER_ID" --evidence "$EVIDENCE" \
+  --pins "$PINS" --pins-sha256 "$APPROVED_PINS_SHA256"
+```
+
+Exit 1 rejects missing, mismatched or invalid evidence. A matched result
+with scored timing warnings exits 2 and lists the holds. Preserve the
+primary observations, repeat flagged blocks in reverse order, collect GC
+diagnostics and record the workload, absolute latency, variance or owner
+decision separately. Exit 0 means these local records match without
+scored warnings. Independently check the lightweight runs, ancestry,
+host capacity and any unresolved warnings. **Promotion remains held for
+all outcomes.** This command cannot verify origin, custody, provider
+state or approval on its own.
 
 ### Private smoke
 

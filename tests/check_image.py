@@ -269,6 +269,7 @@ def main(argv=None):
                 version=1, run=args.run_id, image=record, packages=packages,
                 native=dict(line.split("\t") for line in native.stdout.decode().splitlines()),
                 inputs=hashlib.sha256(git("archive", commit)).hexdigest(),
+                settings=hashlib.sha256(git("show", commit + ":fly.toml")).hexdigest(),
                 probes=hashlib.sha256(scripts).hexdigest(),
                 checks=["private-empty", "private-active", "restart", "interrupted", "broken-schema"]))
 

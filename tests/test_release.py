@@ -196,3 +196,230 @@ class ReleaseTest(unittest.TestCase):
                 result = rehearse_deploy(sha, tip, lookup_status=status)
                 self.assertEqual(result.stdout, "")
                 self.assertNotEqual(result.returncode, 0)
+
+
+def drill_fixture(candidate, git):
+    """Invented local custody records for exercising the joins. No provider authority."""
+    from tests import check_release as release
+    from tests.check_release import sha
+
+    def digest(text):
+        return "sha256:" + sha(text.encode())
+
+    layers = [digest(str(i)) for i in range(8)]
+
+    def image(commit):
+        return dict(commit=commit, local_id=digest(commit), platform="linux/amd64",
+                    manifest=digest(commit+"child"), config=digest(commit+"config"),
+                    layers=layers + [digest(commit+"app")])
+
+    retained = image(candidate)
+    inputs = sha(git("archive", candidate))
+    recipe = git("show", candidate + ":Dockerfile")
+    tag = "example.invalid/deps"
+    dependency = digest(tag)
+    build = dict(commit=candidate, input_sha256=inputs, local_id=retained["local_id"],
+                 dependencies=dependency, recipe_sha256=sha(recipe),
+                 offline_recipe_sha256=sha(b"FROM " + tag.encode() + b"\nCOPY . ." + recipe.split(b"COPY . .", 1)[1]))
+    deps = dict(tag=tag, deps=dict(digest=dependency), layers=layers,
+                source_material=dict(digest=dict(sha256=sha(b"base"))))
+    probe = dict(version=1, run="trial-1", image=retained, inputs=inputs,
+                 settings=sha(git("show", candidate + ":fly.toml")),
+                 probes=sha(git("archive", candidate, *release.PROBES)),
+                 native=dict.fromkeys(("bcftools", "samtools", "tabix", "gosu"), "1"),
+                 packages=dict.fromkeys(release.scored.RUNNER_PACKAGES, "package-v1"),
+                 checks=["private-empty", "private-active", "restart", "interrupted", "broken-schema"])
+    data = {"image.json": probe, "build.json": build, "deps.json": deps}
+    for layout, commit in release.LAYOUTS.items():
+        old = image(commit)
+        copies = [dict(step="restore" if i == 2 else "forward", seconds=1,
+                       image=(old if i == 2 else retained)["local_id"], volume=sha((layout+str(i)).encode()))
+                  for i in range(3)]
+        data[layout+".json"] = dict(version=1, run="trial-1", candidate=candidate, local_id=retained["local_id"],
+                                    probes=sha(git("archive", candidate, *release.PROBES, "tests/rehearse_migration.py")),
+                                    previous=old, source=sha(layout.encode()), before=sha(commit.encode()),
+                                    after=sha(commit.encode()), copies=copies)
+    return data
+
+
+def synthetic_profile(candidate, case, baseline):
+    """Expand BENCH's small synthetic event templates, without doing any performance measurement."""
+    from copy import deepcopy
+    from tests import check_prs_scale as scored, check_scale
+    from tests.test_scale_gate import example, report_bytes
+
+    events, expected = example()
+    conf = expected["configuration"]
+    conf.update(revisions=dict(baseline=baseline, candidate=candidate), pairs=5, start="baseline",
+                gc_diagnostics=False, cases=[case])
+    fixture = expected["fixtures"].pop("smoke")
+    shape = fixture["shape"] = scored.workload(case)
+    expected["fixtures"][case] = fixture
+    count, n = shape["coverage_intervals"], shape["variants"]
+    panels = []
+    if case.endswith("-model-mix"):
+        previous = None
+        for model, _, width in scored.models(n, case):
+            if width != previous:
+                panels.extend([model, width, 0.75 * width, cohort, 50.0] for cohort in ("EUR", "AFR"))
+            previous = width
+    templates = {}
+    for start in (2, 13):
+        label = events[start]["label"]
+        trial = {row["event"]: row for row in events[start+1:start+10] if not row["event"].startswith("gc_")}
+        trial["initial"].update(variant_rows=n, model_mix_panels=panels,
+                                lookup_s=scored.distribution([0.05] * (70 if shape["fragmented"] else 68)))
+        for event in ("initial", "refresh", "restart"):
+            schema = conf["contracts"][label]
+            updated = event != "initial"
+            trial[event].update(scores=scored.score_truth(n, updated, schema),
+                                cache_sha256=scored.cache_truth(n, updated, case),
+                                coverage_intervals=count, explicit_origins=count if schema["origins"] else 0)
+        templates[label] = trial
+    rows = [dict(event="configuration", **conf), dict(event="fixture", case=case, **fixture)]
+    samples = dict(baseline=[], candidate=[])
+    for repeat in range(1, 6):
+        for label in check_scale.trial_order(samples, repeat, "baseline"):
+            identity = dict(case=case, repeat=repeat, revision=conf["revisions"][label], label=label)
+            rows.append(dict(event="trial_start", **identity))
+            trial = deepcopy(templates[label])
+            rows.extend(trial.values())
+            samples[label].append(trial)
+            rows.append(dict(event="trial_end", **identity, exit_code=0))
+    rows.append(dict(event="medians", case=case, **scored.summarize(samples)))
+    return expected, report_bytes(rows)
+
+
+class LocalEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        from unittest.mock import patch
+        from tests import check_release
+
+        self.release = check_release
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.candidate = "f"*40
+
+        def git(*args):
+            if args[0] == "status":
+                return b""
+            if args[0] == "rev-parse":
+                return self.candidate.encode()
+            if args[0] == "show" and args[1].endswith("Dockerfile"):
+                return b"FROM python\nCOPY . .\n"
+            return " ".join(args).encode()
+
+        self.enterContext(patch.object(check_release, "git", side_effect=git))
+        self.data = drill_fixture(self.candidate, git)
+        self.policy = dict(candidate=self.candidate, local_id=self.data["build.json"]["local_id"],
+                           run="trial-1", runner_id="test-runner")
+        for name, (case, baseline) in check_release.PROFILES.items():
+            self.data[name+".expected.json"] = dict(configuration=dict(
+                cases=[case], revisions=dict(candidate=self.candidate, baseline=baseline),
+                pairs=5, start="baseline", gc_diagnostics=False, runner=dict(
+                    id="test-runner", dependencies=self.data["image.json"]["packages"])))
+            self.data[name+".jsonl"] = b"stub"
+
+    def collect(self):
+        import json
+        pins = []
+        for name, value in self.data.items():
+            raw = value if isinstance(value, bytes) else json.dumps(value).encode()
+            (self.root / name).write_bytes(raw)
+            pins.append(f"{self.release.sha(raw)}  {name}\n")
+        return "".join(pins).encode()
+
+    def validate(self, pins, **changes):
+        return self.release.validate(self.root, pins, **(dict(self.policy, pins_sha256=self.release.sha(pins)) | changes))
+
+    def test_exact_profiles_through_real_report_checker(self):
+        for name, (case, baseline) in self.release.PROFILES.items():
+            expected, report = synthetic_profile(self.candidate, case, baseline)
+            self.data[name+".expected.json"] = expected
+            self.data[name+".jsonl"] = report
+        pins = self.collect()
+        self.assertEqual(self.validate(pins), {})
+        self.data["historical-4m.jsonl"] = self.data["historical-4m.jsonl"].replace(
+            b'"prs_precompute": "done"', b'"prs_precompute": "skipped"', 1)
+        with self.assertRaisesRegex(ValueError, "scored phase"):
+            self.validate(self.collect())
+
+    def test_pins_cannot_be_substituted_or_filled_from_report(self):
+        pins = self.collect()
+        (self.root / "image.json").write_bytes(b"{}")
+        with self.assertRaisesRegex(ValueError, "receipt mismatch"):
+            self.validate(pins)
+        pins = self.collect()
+        self.data["image.json"]["settings"] = self.release.sha(b"other")
+        with self.assertRaisesRegex(ValueError, "untrusted receipt list"):
+            self.validate(self.collect(), pins_sha256=self.release.sha(pins))
+        for bad in (pins + pins, pins.split(b"\n", 1)[1]):
+            with self.assertRaises(ValueError):
+                self.validate(bad)
+        changed = self.collect()
+        (self.root / "historical-4m.jsonl").unlink()
+        with self.assertRaisesRegex(ValueError, "missing or linked"):
+            self.validate(changed)
+
+    def test_wrong_joins_fail_even_with_new_byte_hashes(self):
+        from copy import deepcopy
+        from unittest.mock import patch
+
+        # No invalid join below may reach BENCH, even if a report stub would fail there too.
+        self.enterContext(patch.object(self.release.gate, "validate_report",
+                                       side_effect=AssertionError("accepted invalid join")))
+        original = self.data
+        variants = [
+            ("image.json", ["run"], "trial-2"), ("image.json", ["settings"], "0"*64),
+            ("image.json", ["image", "platform"], "linux/arm64"),
+            ("image.json", ["image", "local_id"], "sha256:" + "1"*64),
+            ("image.json", ["image", "manifest"], original["image.json"]["image"]["config"]),
+            ("image.json", ["checks"], ["restart"]), ("build.json", ["dependencies"], "sha256:"+"2"*64),
+            ("deps.json", ["layers", 3], "sha256:"+"3"*64),
+            ("pre-registry.json", ["after"], "2"*64), ("registry.json", ["candidate"], "1"*40),
+            ("registry.json", ["source"], original["pre-registry.json"]["source"]),
+            ("registry.json", ["copies", 1, "volume"], original["registry.json"]["source"]),
+            ("registry.json", ["copies", 2, "image"], self.policy["local_id"]),
+            ("registry.json", ["previous", "commit"], self.candidate),
+            ("registry.json", ["copies"], []),
+        ]
+        for key, value in (("pairs", 1), ("gc_diagnostics", True), ("start", "candidate"), ("cases", ["smoke"]),
+                           ("revisions", dict(candidate="a"*40, baseline="b"*40))):
+            variants.append(("historical-4m.expected.json", ["configuration", key], value))
+        for name, path, value in variants:
+            self.data = deepcopy(original)
+            item = self.data[name]
+            for part in path[:-1]:
+                item = item[part]
+            item[path[-1]] = value
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                self.validate(self.collect())
+
+    def test_no_silent_warning_clearance_or_promotion(self):
+        from contextlib import redirect_stdout, redirect_stderr
+        from io import StringIO
+        from unittest.mock import patch
+
+        pins = self.collect()
+        path = self.root / "protected"
+        path.write_bytes(pins)
+        args = ["--candidate", self.candidate, "--evidence", str(self.root), "--run-id", "trial-1",
+                "--runner-id", "test-runner", "--image-id", self.policy["local_id"], "--pins", str(path),
+                "--pins-sha256", self.release.sha(pins)]
+        for warning in ([], ["upload_s"]):
+            observed = StringIO()
+            results = [{case: warning} for case, _ in self.release.PROFILES.values()]
+            with (patch.object(self.release.gate, "validate_report", side_effect=results) as checker,
+                  redirect_stdout(observed), redirect_stderr(StringIO())):
+                if warning:
+                    with self.assertRaises(SystemExit) as caught:
+                        self.release.main(args)
+                    self.assertEqual(caught.exception.code, 2)
+                    self.assertIn("upload_s", observed.getvalue())
+                else:
+                    self.release.main(args)
+                self.assertIn('"promotion": "held"', observed.getvalue())
+                self.assertEqual(checker.call_count, 3)
+        for changes in (dict(runner_id="other"), dict(run="trial-0"), dict(candidate="a"*40)):
+            with self.assertRaises(ValueError):
+                self.validate(pins, **changes)
