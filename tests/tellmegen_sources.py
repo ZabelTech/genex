@@ -128,15 +128,30 @@ def page_cells(page, number, starts):
     return columns
 
 
+def footer_only(page):
+    # A long footer can continue onto a final page. Check every line so the
+    # first footer marker cannot hide a table row further down the page.
+    lines = defaultdict(list)
+    for x, y, text in page:
+        lines[y].append((x, text))
+    if len(lines) < 2 or min(lines) != 43.5 or max(lines) > 160:
+        return False
+    ordered = []
+    for _, words in sorted(lines.items()):
+        words.sort()
+        if words[0][0] != 40.5:
+            return False
+        ordered.append([text for _, text in words])
+    return ordered[-2][:2] == ["Issued", "by"] and ordered[-1][0] == "software"
+
+
 def table(pages, pharma):
     require(pages, "Missing PDF pages")
     starts = column_starts(pages[0], pharma)
     for number, page in enumerate(pages, 1):
         columns = page_cells(page, number, starts)
         if not any(columns):
-            # A final page can contain just the wrapped footer.
-            require(1 < number == len(pages) and page and page[0][:2] == (40.5, 43.5)
-                    and max(y for _, y, _ in page) <= 87.5, "Empty table page")
+            require(1 < number == len(pages) and footer_only(page), "Empty table page")
             continue
         for cells in zip(*columns, strict=True):
             centres = [(a + b) / 2 for a, b, _ in cells]
