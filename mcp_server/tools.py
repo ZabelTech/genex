@@ -200,8 +200,9 @@ async def genome_summary() -> GenomeSummaryOut | ErrorOut:
 
 
 @mcp.tool(
-    description=f"""Use when the user asks what is notable about their genome without
-    a specific lookup. Returns a deck with title, why, evidence grade, actionability,
+    description=f"""Use when the user asks what is interesting, surprising, good or
+    notable about their genome and you don't know what to look up. Returns a deck
+    with title, why, evidence grade, actionability,
     sensitivity and `next` calls. 1-4s by lens. Examples: discover();
     discover(lens='good_news'); discover(lens='polygenic_extremes', min_evidence='C').
     `lens` (default 'highlights'): highlights (all five sources), actionable
@@ -218,11 +219,12 @@ async def genome_summary() -> GenomeSummaryOut | ErrorOut:
     `selection_excluded_reason`. Inference-only PGx can reach grade B and moderate
     confidence in highlights, with actionability none. Actionable excludes it.
     Use pharmacogenomics(gene=...) for VKORC1 and CYP4F2.
-    `evidence.basis` starts claim-level: (claim grade), paper-type proxy: (cited
-    paper types) or score-level:. Low call quality weakens evidence. Clumped
-    calls share a signal. Actionability none means no source-backed action. Preserve
-    server order. Invalid lens, grade or population errors list choices. Empty
-    lenses explain why in `notes`.""")
+    `evidence.basis` starts claim-level: (claim grade), paper-type proxy: (a PROXY
+    from cited paper types) or score-level:. A `low_confidence_call` weakens evidence.
+    `clump_size` above 1 marks a shared signal. Actionability none means no
+    source-backed action. See the server instructions for limits and do not re-rank.
+    Invalid lens, grade or population errors list choices. Empty lenses explain why
+    in `notes`.""")
 @tool_guard
 async def discover(lens: str = "highlights", min_evidence: str = "D",
                    population: str | None = None, limit: int | None = None,
