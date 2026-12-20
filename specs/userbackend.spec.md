@@ -136,17 +136,21 @@ isolated test environment to exercise these boundaries.
    optional `name`, `sex` and `age`. Validate demographics and keep-awake
    settings before reserving a job. When enabled the keep-awake interval
    must be finite and positive. Startup checks it too.
-2. Under the upload writer lock, reserve a server-generated UUID, create
-   `uploads/<job_id>/` and register a queued job. A cancelled request
-   releases its reservation even if the lock acquisition is still pending.
+2. Under the upload writer lock, check capacity for the measured parts,
+   reserve a server-generated UUID, create `uploads/<job_id>/` and register
+   a queued job. Cancellation releases the reservation even when the
+   request is still waiting for the lock.
 3. Save the per-job choices from §4.1. Stream each file in 1 MiB chunks
    with a 500 MiB limit. Gzip magic bytes select the suffix for
    `input.vcf[.gz]` and `callable.bed[.gz]`. Use the client filename for
    display and attachment names. Empty input, cancellation or failure
-   during admission removes the partial job.
+   during admission drops the pending bookmark before attempting to
+   remove the partial job. Count any residue against retention.
 4. Submit `run_job` under the submission lock. The worker proceeds only if
-   the queued reservation still exists. Rejected submissions release it and
-   return 503. Successful admission returns 202 without waiting for annotation.
+   the queued reservation still exists and the intake bookmark has been
+   promoted. Rejected submissions release the reservation. A failed
+   promotion also stops queued work before it can touch the result.
+   Successful admission returns 202 without waiting for annotation.
    A failed or cancelled worker reaches a terminal state while the process
    survives. Failure during keep-awake teardown cannot undo a publication
    that already succeeded.
@@ -170,6 +174,16 @@ count each other's full promises. No admission mutex spans I/O or another
 lock acquisition. Group charges by device, include allocation rounding,
 and compare unprivileged free bytes and inodes independently. Recheck
 before saving, child launches, database commits, publication and backup.
+Before creating the job directory, charge one allocation unit for the
+directory, the exact encoded permission record and the measured file and
+optional coverage part. Round each entry up separately to a whole block.
+Within the per-job limit, keep the same 16 MiB and 32 inodes used by the
+worker for logs, reports, lock files and publication rollback, including a
+block of slack per reserved inode. Recount actual allocations before saving
+each entry and cap every streamed write by the remaining whole blocks.
+Direct streams with no known length receive the same cap. A job that cannot
+fit returns 507. Its full promise is charged once against aggregate retention.
+
 A lost reservation, unknown storage, nested mount or unexpected link
 blocks work. Keep one slot each for upload, refresh and export. Cleanup
 conflicts with all three. Hold shared job locks through artifact streaming.
@@ -556,8 +570,17 @@ rollback gets a fresh generation.
 
 The registry and `.registry-created` marker distinguish a fresh or cleared
 volume from a populated volume needing migration or repair. The
-`.last-upload` bookmark is only for progress. A missing, damaged or
-inconsistent active selection leaves reads unavailable. Never rank jobs
+`.last-upload` and temporary `.receiving-upload` bookmarks serve only
+progress. Neither selects a genome. A valid pending marker with a job
+directory allows reattachment after an intake crash. Save any such
+interruption as the previous bookmark before recording another attempt.
+A rejected retry leaves the earlier job discoverable. After submission the
+single intake lease excludes cleanup and other intakes while the submission
+lock keeps the worker waiting for the atomic bookmark rename. No second
+registry lock is acquired. Clear removes both markers.
+
+A missing, damaged or inconsistent active selection leaves reads
+unavailable. Never rank jobs
 by time. After restart the server verifies a completed job on demand.
 Pending work recovers as an error. Reprocess the original inputs when needed.
 

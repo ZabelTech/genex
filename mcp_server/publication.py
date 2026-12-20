@@ -31,16 +31,20 @@ from collections.abc import Iterator
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from . import variant_identity
 from .coverage import verified_track
 from .errors import GenoscopeError, NotFound
 
+if TYPE_CHECKING:
+    from .admission import Lease
+
 PUBLICATION_LOCK = ".publication.lock"
 REGISTRY = ".active.json"
 INITIALIZED = ".registry-created"
 LAST_UPLOAD = ".last-upload"
+_RECEIVING = ".receiving-upload"
 _JOB = re.compile(r"[a-zA-Z0-9_-]{1,128}")
 _ID = re.compile(r"[a-f0-9]{32}")
 State = Literal["empty", "cleared", "active", "direct", "migration_required", "busy", "unavailable"]
@@ -411,20 +415,30 @@ def _advance(uploads: Path, selected: Selection) -> None:
     _write(uploads / REGISTRY, _encode(selected))
 
 
-def reserve(uploads: Path, job: str) -> None:
+def reserve(uploads: Path, job: str, intake: Lease | None = None) -> None:
     """Called under writer() before the first byte of a new upload."""
+    from . import admission
+
     _require_writer(uploads)
     selected = _read_registry(uploads)
     _check(selected.state not in ("migration_required", "unavailable"))
     if selected.state == "empty" and not (uploads / REGISTRY).exists():
         _advance(uploads, Selection("empty"))
-    _write(uploads / LAST_UPLOAD, job.encode())
+    if intake is not None:
+        if admission.current(uploads / job) is not intake:
+            raise BlockingIOError("Upload reservation changed")
+        # Keep a prior interruption discoverable if this retry is rejected.
+        if _receiving(uploads):
+            os.replace(uploads / _RECEIVING, uploads / LAST_UPLOAD)
+        _write(uploads / _RECEIVING, job.encode())
+    else:
+        _write(uploads / LAST_UPLOAD, job.encode())
+        (uploads / _RECEIVING).unlink(missing_ok=True)
 
 
-def last_upload(uploads: Path) -> str | None:
+def _bookmark(path: Path) -> str | None:
     try:
-        path = uploads / LAST_UPLOAD
-        if not path.is_file() or path.is_symlink():
+        if path.is_symlink() or not path.is_file():
             return None
         with path.open("rb") as f:
             job = f.read(129).decode("ascii")
@@ -433,10 +447,42 @@ def last_upload(uploads: Path) -> str | None:
         return None
 
 
+def _receiving(uploads: Path) -> str | None:
+    job = _bookmark(uploads / _RECEIVING)
+    if job is not None and _ID.fullmatch(job):
+        directory = uploads / job
+        # No worker can build a result before the pending marker is promoted.
+        if (not directory.is_symlink() and directory.is_dir()
+                and not (directory / "result.sqlite").exists()):
+            return job
+    return None
+
+
+def finish_intake(directory: Path, *, accepted: bool) -> None:
+    """Only the live intake may move its progress pointer, never the active registry."""
+    from . import admission, prs_lock
+
+    uploads = directory.parent
+    prs_lock.service_owner(uploads)
+    if not admission.current(directory) or _bookmark(uploads / _RECEIVING) != directory.name:
+        raise OSError("Upload reservation changed")
+    # The unique intake lease excludes cleanup and other submissions. Either
+    # name of the synced marker is readable if the owner dies during a rename.
+    if accepted:
+        os.replace(uploads / _RECEIVING, uploads / LAST_UPLOAD)
+    else:
+        (uploads / _RECEIVING).unlink()
+
+
+def last_upload(uploads: Path) -> str | None:
+    return _receiving(uploads) or _bookmark(uploads / LAST_UPLOAD)
+
+
 def clear(uploads: Path) -> None:
     """Called under writer() before deleting job files."""
     _require_writer(uploads)
     _advance(uploads, Selection("cleared", uuid.uuid4().hex))
+    (uploads / _RECEIVING).unlink(missing_ok=True)
     (uploads / LAST_UPLOAD).unlink(missing_ok=True)
 
 

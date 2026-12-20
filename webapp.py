@@ -1314,13 +1314,21 @@ async def _save_upload(file: UploadFile, job_dir: Path, stem: str, what: str) ->
         raise HTTPException(400, f"uploaded {what} is empty")
     is_gz = first[:2] == b"\x1f\x8b"
     path = job_dir / (f"{stem}.gz" if is_gz else stem)
+    lease = admission.current(job_dir)
+    if lease is None:
+        raise OSError("Missing upload reservation")
+    # HTTP sizes were measured while spooling. Direct callers can supply
+    # streams of unknown size, so enforce the remaining budget on every write.
+    room = lease.input_room(file.size or 0)
     size = 0
-    with open(path, "wb") as out:
+    with open(path, "xb") as out:
         chunk = first
         while chunk:
             size += len(chunk)
             if size > _file_limit():
                 raise HTTPException(413, f"{what} upload exceeds 500 MB limit")
+            if size > room:
+                raise admission.Full("job inputs")
             if out.write(chunk) != len(chunk):
                 raise OSError("Short upload write")
             chunk = await file.read(CHUNK)
@@ -1336,6 +1344,9 @@ def _discard_upload(job_id: str, job_dir: Path, cancelled: threading.Event) -> N
         reserved = _jobs.pop(job_id, None)
     if reserved is not None:
         prs_lock.service_owner(job_dir.parent)
+        # Forget this attempt even if its directory cannot be removed.
+        with suppress(OSError):
+            publication.finish_intake(job_dir, accepted=False)
         shutil.rmtree(job_dir, ignore_errors=True)
 
 
@@ -1397,7 +1408,12 @@ async def upload(
 
     job_id = uuid.uuid4().hex
     source_filename = file.filename
+    inputs = [getattr(file, "size", None) or 0]
+    if coverage is not None and coverage.filename:
+        inputs.append(getattr(coverage, "size", None) or 0)
+    choices = Enrichment(remote_dbsnp, remote_metadata, remote_fulltext)
     job_dir = _job_dir(job_id)
+    permission_bytes = len(choices.encoded(job_dir))
     # Waiting for a cleanup or an activation integrity check must not block
     # the event loop. The executor callback may outlive a cancelled request.
     cancelled = threading.Event()
@@ -1414,8 +1430,10 @@ async def upload(
                     lease.release()
                     return
                 lease.directory = job_dir
-                lease.check()
-                publication.reserve(UPLOADS, job_id)
+                # Include the directory and the fixed-size consent record
+                # before creating either. Unknown direct streams start at one block.
+                lease.input_room(1, permission_bytes, *inputs)
+                publication.reserve(UPLOADS, job_id, lease)
                 with _jobs_lock:
                     if cancelled.is_set():
                         return
@@ -1435,11 +1453,8 @@ async def upload(
     try:
         await asyncio.to_thread(reserve)
         assert lease is not None
-        lease.check()
-        try:
-            Enrichment(remote_dbsnp, remote_metadata, remote_fulltext).save(job_dir)
-        except OSError as exc:
-            raise _storage_response(exc) from exc
+        lease.input_room(permission_bytes, *inputs)
+        choices.save(job_dir)
         input_path = await _save_upload(file, job_dir, "input.vcf", "file")
         # Optional coverage/callability BED (e.g. mosdepth --quantize output): saved
         # as callable.bed[.gz] so the pipeline's `callable` phase ingests it before
@@ -1462,9 +1477,12 @@ async def upload(
         try:
             lease.started = time.monotonic()
             future = _executor.submit(run_job, job_id, input_path)
+            publication.finish_intake(job_dir, accepted=True)
         except BaseException as exc:
             _discard_upload(job_id, job_dir, cancelled)
             lease.release()
+            if isinstance(exc, OSError) and admission.storage_fault(exc):
+                raise _storage_response(exc) from exc
             if isinstance(exc, (OSError, RuntimeError)):
                 raise HTTPException(503, "Unable to start the upload worker. Please retry.") from exc
             raise

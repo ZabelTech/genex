@@ -38,14 +38,16 @@ class Enrichment:
     remote_metadata: bool
     remote_fulltext: bool
 
+    def encoded(self, directory: Path) -> bytes:
+        return json.dumps({"job_id": directory.name, **asdict(self)}).encode()
+
     def save(self, directory: Path) -> None:
         from mcp_server import prs_lock
 
-        record = {"job_id": directory.name, **asdict(self)}
+        data = self.encoded(directory)
         with (prs_lock.volume(directory.parent),
-              (directory / "enrichment.json").open("x", encoding="utf-8") as out):
-            text = json.dumps(record)
-            if out.write(text) != len(text):
+              (directory / "enrichment.json").open("xb") as out):
+            if out.write(data) != len(data):
                 raise OSError("Short permission write")
             out.flush()
             os.fsync(out.fileno())
@@ -355,6 +357,7 @@ class _Parts:
 
     def _end(self) -> None:
         if self.key in self.files:
+            self.files[self.key].size = self.size
             self.files[self.key].file.seek(0)
         else:
             try:
