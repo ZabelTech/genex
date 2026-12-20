@@ -28,9 +28,11 @@
   .step .label { flex: 1; }
   .step .elapsed { color: #57606a; font-variant-numeric: tabular-nums;
                    font-size: .9rem; }
-  .step.pending, .step.skipped { color: #8b949e; }
+  .step.pending, .step.skipped, .step.unknown { color: #57606a; }
+  .step .outcome { font-size: .9rem; }
+  .step.failed .outcome, .step.timeout .outcome { font-weight: 600; color: #b42318; }
   .step.done .icon { color: #1a7f37; }
-  .step.failed .icon { color: #b42318; }
+  .step.failed .icon, .step.timeout .icon { color: #b42318; }
   .step.active { background: #f6f8fa; font-weight: 600; }
   .spinner { display: inline-block; width: .95rem; height: .95rem;
              border: 2px solid #d0d7de; border-top-color: #0969da;
@@ -47,9 +49,6 @@
   #message.error, #operation-message.error { color: #b42318; font-weight: 600; }
   .downloads a { display: inline-block; margin-right: 1rem; }
   .muted { color: #57606a; font-size: .85rem; }
-  .log-label { margin: 1rem 0 .3rem; }
-  pre { background: #0d1117; color: #d1d5da; padding: .8rem; border-radius: 6px;
-        overflow: auto; max-height: 320px; font-size: .82rem; }
 </style>
 </head>
 <body>
@@ -101,8 +100,7 @@ compressed max.</p>
     <a href="/connect">Connect an AI assistant &rarr;</a>
   </div>
   <div class="downloads" id="downloads"></div>
-  <p class="muted log-label">Pipeline log</p>
-  <pre id="log">(waiting for log…)</pre>
+  <p class="muted" id="optional-note" role="status" hidden></p>
 </div>
 
 <p id="operation-message" role="status"></p>
@@ -125,7 +123,7 @@ const totalElapsedEl = document.getElementById('total-elapsed');
 const messageEl = document.getElementById('message');
 const downloadsEl = document.getElementById('downloads');
 const readyEl = document.getElementById('ready');
-const logEl = document.getElementById('log');
+const optionalNote = document.getElementById('optional-note');
 
 let pollTimer = null;   // fetches /status
 let tickTimer = null;   // smooths displayed timers between polls
@@ -139,7 +137,9 @@ let cleaning = false;
 let current = null;     // last /status payload
 let polledAt = 0;       // ms timestamp of last successful poll
 
-const STEP_ICONS = { done: '✓', failed: '✗', pending: '○', skipped: '–' };
+const STEP_ICONS = { done: '✓', failed: '✗', pending: '○', skipped: '–', timeout: '✗', unknown: '?' };
+const STEP_STATUS = { done: 'Done', failed: 'Failed', pending: 'Pending', skipped: 'Skipped',
+                      active: 'Running', timeout: 'Timed out', unknown: 'Unknown' };
 
 function fmt(sec) {
   if (sec == null || sec < 0) sec = 0;
@@ -196,7 +196,7 @@ function render() {
 
   const phases = current.phases || [];
   if (phases.length === 0) {
-    // No timing (e.g. recovered-from-disk, or pre-phase queued state).
+    // Waiting for the first phase.
     stepperEl.innerHTML = '';
     totalElapsedEl.textContent = '';
   } else {
@@ -204,6 +204,7 @@ function render() {
     for (const p of phases) {
       const row = document.createElement('div');
       row.className = 'step ' + p.status;
+      row.dataset.phase = p.key;
 
       const icon = document.createElement('span');
       icon.className = 'icon';
@@ -216,10 +217,15 @@ function render() {
       label.textContent = p.label;
       row.appendChild(label);
 
+      const outcome = document.createElement('span');
+      outcome.className = 'outcome';
+      outcome.textContent = STEP_STATUS[p.status] || 'Unknown';
+      row.appendChild(outcome);
+
       const elapsed = document.createElement('span');
       elapsed.className = 'elapsed';
       const shown = p.elapsed + (p.status === 'active' ? delta : 0);
-      elapsed.textContent = (p.status === 'pending' || p.status === 'skipped')
+      elapsed.textContent = (p.elapsed == null || p.status === 'pending' || p.status === 'skipped')
         ? '' : fmt(shown);
       row.appendChild(elapsed);
 
@@ -249,8 +255,19 @@ function render() {
       }
     }
     const total = (current.elapsed_total || 0) + delta;
-    totalElapsedEl.textContent = 'Whole run: ' + fmt(total);
+    totalElapsedEl.textContent = current.elapsed_total == null ? '' : 'Whole run: ' + fmt(total);
   }
+
+  const notes = [];
+  if (current.state === 'done') {
+    for (const phase of phases) {
+      if (phase.status === 'done') continue;
+      if (phase.key === 'allele_freq') notes.push('Allele frequencies may be unavailable.');
+      if (phase.key === 'genome_summary') notes.push('The summary can still be computed from the variants.');
+    }
+  }
+  optionalNote.hidden = notes.length === 0;
+  optionalNote.textContent = notes.join(' ');
 
   // Once the stepper is visible it conveys live status, so suppress the
   // transient "queued"/"uploading…" line; keep the final done/error message.
@@ -304,7 +321,6 @@ function newView() {
   current = null;
   readyEl.hidden = true;
   downloadsEl.innerHTML = '';
-  logEl.textContent = '(waiting for log…)';
   selectionEl.textContent = 'Checking which genome MCP serves…';
   render();
   return view;
@@ -349,7 +365,6 @@ async function poll(jobId, expectedView) {
     message: status ? 'This upload is no longer available.' : 'Could not verify upload status. Retrying…',
   };
   polledAt = Date.now();
-  logEl.textContent = current.log_tail || '(no log yet)';
   render();
   // Schedule only after both requests finish. Slower responses cannot
   // overtake a newer poll for the same job.

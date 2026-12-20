@@ -6,6 +6,7 @@ for jobs recovered from disk.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import re
 import tempfile
@@ -13,6 +14,7 @@ import sqlite3
 from contextlib import ExitStack, closing
 from fastapi import HTTPException, UploadFile
 from starlette.requests import Request
+from mcp_server import admission
 from mcp_server.admission import Lease
 from dataclasses import asdict, dataclass
 from enum import StrEnum, auto
@@ -161,7 +163,8 @@ class PhaseRow(TypedDict):
 
 def _binding(directory: Path) -> str:
     info = (directory / "result.sqlite").stat()
-    return f"{directory.name}:{info.st_dev}:{info.st_ino}"
+    identity = f"{directory.name}:{info.st_dev}:{info.st_ino}"
+    return hashlib.sha256(identity.encode()).hexdigest()
 
 
 def _complete(outcomes: dict[str, object]) -> bool:
@@ -190,6 +193,11 @@ def save_outcomes(directory: Path, job: Job) -> None:
     record = json.dumps({"binding": _binding(directory), "outcomes": outcomes})
     uri = (directory / "result.sqlite").resolve().as_uri() + "?mode=rw"
     with closing(sqlite3.connect(uri, uri=True)) as db, db:
+        if admission.current(directory):
+            admission.recheck(directory)
+            pages = admission.limits.database // db.execute("PRAGMA page_size").fetchone()[0]
+            if not pages or db.execute(f"PRAGMA max_page_count={pages}").fetchone()[0] > pages:
+                raise admission.Full("result database")
         cursor = db.execute("INSERT INTO meta(key,value) SELECT 'upload_phases_v1',? "
                             "WHERE EXISTS (SELECT 1 FROM meta WHERE key='published_ns' AND value='pending')",
                             (record,))

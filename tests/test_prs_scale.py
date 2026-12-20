@@ -108,8 +108,10 @@ class PrsScaleChecks(unittest.TestCase):
                     scale.validate_phases(status, visible)
 
     def test_declared_status_layouts_are_exact_in_both_drivers(self):
-        for baseline in (scale.SAFE, check_scale.BASE):
+        for baseline in (scale.SAFE, check_scale.BASE, "a55072c1d66e4bfdfee66df83fff086ae36ceb49"):
             self.assertEqual(check_scale.baseline_layout(baseline), "legacy-9")
+            with self.assertRaisesRegex(ValueError, "contradictory"):
+                check_scale.baseline_layout(baseline, "current-11")
         self.assertEqual(check_scale.baseline_layout("HEAD"), "current-11")
         self.assertEqual(check_scale.baseline_layout("other", "legacy-9"), "legacy-9")
         with self.assertRaises(ValueError):

@@ -11,7 +11,8 @@ from unittest.mock import patch
 from fastapi import HTTPException
 
 import webapp
-from mcp_server import config
+from mcp_server import admission, config
+from tests import image_service
 from upload_jobs import DISPLAY, Phase, save_outcomes
 
 
@@ -96,6 +97,43 @@ class PublicationDecisionTests(unittest.TestCase):
                 "downloads": ["sqlite"] if state == "done" else [],
             })
             self.assertIsNone(webapp._get("job"))
+
+    def test_phase_record_obeys_database_page_cap(self):
+        job = self.pending("job")
+        with patch.object(admission, "current", return_value=True), \
+                patch.object(admission, "recheck") as recheck, \
+                patch.object(admission, "limits", admission.Limits(database=4096)):
+            with self.assertRaises(admission.Full):
+                save_outcomes(job, {"state": "running", "phase_outcomes": dict.fromkeys(Phase, ("done", 0.0))})
+            recheck.assert_called_once_with(job)
+        with closing(sqlite3.connect(job / "result.sqlite")) as db:
+            self.assertIsNone(db.execute("SELECT value FROM meta WHERE key='upload_phases_v1'").fetchone())
+            self.assertEqual(db.execute("SELECT value FROM meta WHERE key='published_ns'").fetchone(), ("pending",))
+
+    def test_exact_live_and_recovered_image_projections(self):
+        job = self.pending("job")
+        image_service.check_projection(json.loads(webapp.status("job").body), recovered=True, unknown=True)
+        outcomes = {p: ("skipped" if p in ("catalogs", "prs_precompute", "metadata", "fulltext")
+                        else "done", 1.0) for p in Phase}
+        save_outcomes(job, {"state": "running", "phase_outcomes": outcomes})
+        webapp._publish_result(job)
+        recovered = json.loads(webapp.status("job").body)
+        image_service.check_projection(recovered, recovered=True)
+        image_service.check_projection(dict(recovered, phases=[]), layout="legacy-9", recovered=True)
+        webapp._set("job", state="done", phase="done", phase_outcomes=outcomes, started=1.0, ended_at=2.0)
+        live = json.loads(webapp.status("job").body)
+        image_service.check_projection(live)
+        rows = live["phases"]
+        historical = dict(live, phases=rows[:6] + rows[8:])
+        image_service.check_projection(historical, layout="legacy-9")
+        for broken in (historical, dict(live, phases=rows[:6] + rows[7:]),
+                       dict(live, phases=rows[::-1]), dict(live, log_tail="private")):
+            with self.assertRaises(AssertionError):
+                image_service.check_projection(broken)
+        with self.assertRaises(AssertionError):
+            image_service.check_projection(live, layout="legacy-9")
+        with self.assertRaises(AssertionError):
+            image_service.check_projection(dict(recovered, phases=[]), recovered=True)
 
     def test_unverified_phase_record_never_supplies_a_success_or_leaks_diagnostics(self):
         job = self.pending("job")

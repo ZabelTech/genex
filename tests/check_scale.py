@@ -33,7 +33,7 @@ ROOT = HERE.parents[1]
 LEGACY = "legacy-9"
 CURRENT = "current-11"
 HISTORICAL = {BASE, "12ce32d1d9d02051c576012bdd353cfd964ad151",
-              "65d5c7f9f3b45e3678af89d946da6cb104056c70"}
+              "65d5c7f9f3b45e3678af89d946da6cb104056c70", "a55072c1d66e4bfdfee66df83fff086ae36ceb49"}
 ROWS = (
     ("normalize", "Normalize"), ("annotate", "Annotate rsIDs"),
     ("build_db", "Build database"), ("callable", "Callable regions"),
@@ -48,6 +48,8 @@ def baseline_layout(revision, declared=None):
     if declared is not None:
         if declared not in LAYOUTS:
             raise ValueError("unknown baseline phase layout")
+        if revision in HISTORICAL and declared != LEGACY:
+            raise ValueError("contradictory baseline phase layout")
         return declared
     return LEGACY if revision in HISTORICAL else CURRENT
 

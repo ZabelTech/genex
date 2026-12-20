@@ -540,8 +540,87 @@ def removed_job_stops_polling(browser, http, root):
     print("PASS transient status loss retries, confirmed disappearance stops polling")
 
 
+def optional_outcomes(browser, url, http, root):
+    fixture = root / "optional.vcf"
+    fixture.write_text(UPLOAD_VCF)
+    labels = {"done": "Done", "failed": "Failed", "skipped": "Skipped", "timeout": "Timed out"}
+    targets = {"allele_freq": "Allele frequencies", "genome_summary": "Genome summary"}
+    run = webapp._run_step
+
+    def step(job, phase, *args):
+        if phase not in targets:
+            return run(job, phase, *args)
+        webapp._enter_phase(job, phase)
+        outcome = outcomes[phase]
+        if outcome == "timeout":
+            raise subprocess.TimeoutExpired(["private-CANARY"], 1)
+        if outcome == "exception":
+            raise RuntimeError("private-CANARY")
+        return {"done": 0, "failed": 1, "skipped": 2}[outcome]
+
+    def enrich(worker, count):
+        for phase in webapp.Phase:
+            if phase in targets:
+                worker.step(phase, "synthetic.py")
+            elif phase in webapp.LIT_SCRIPTS or phase in ("catalogs", "prs_precompute"):
+                webapp._finish_phase(worker.job_id, phase, "skipped")
+        return ""
+
+    for freq, stats in (("failed", "timeout"), ("timeout", "skipped"), ("skipped", "exception"),
+                        ("exception", "done"), ("done", "failed"), ("done", "done")):
+        outcomes = {"allele_freq": freq, "genome_summary": stats}
+        previous = current(http)["job_id"]
+        browser.navigate(url)
+        if previous:
+            browser.done(previous)
+        browser.until("!document.querySelector('#submit-btn').disabled", "ready for upload")
+        browser.file(fixture)
+        with patch.object(webapp._Upload, "enrich", enrich), patch.object(webapp, "_run_step", step):
+            browser.js("document.querySelector('#submit-btn').click()")
+            request = browser.until("probe.requests.find(r => r.path === '/upload' && r.released)",
+                                    "accepted optional upload")
+            assert request["status"] == 202, request
+            job = request["job"]
+            browser.done(job)
+            webapp._executor.submit(lambda: None).result(timeout=10)
+        for restarted in (False, True):
+            if restarted:
+                with webapp._jobs_lock:
+                    webapp._jobs.clear()
+                browser.navigate(url)
+                browser.done(job)
+            rows = browser.js("""[...document.querySelectorAll('#stepper .step')].map(row =>
+                [row.dataset.phase, row.querySelector('.label').textContent,
+                 row.querySelector('.outcome').textContent, row.querySelector('.elapsed').textContent])""")
+            assert [r[0] for r in rows] == list(webapp.Phase), rows
+            for key, name, status, elapsed in rows:
+                if key in targets:
+                    expected = "failed" if outcomes[key] == "exception" else outcomes[key]
+                    assert [name, status] == [targets[key], labels[expected]], rows
+                if restarted:
+                    assert elapsed == "", rows
+            if restarted:
+                assert browser.js("document.querySelector('#total-elapsed').textContent") == ""
+            assert browser.js("document.querySelector('#optional-note').hidden") == (freq == stats == "done")
+            assert browser.js("!document.body.textContent.includes('private-CANARY')")
+            paths = browser.js("[...document.querySelectorAll('#downloads a')].map(a => a.pathname)")
+            assert paths == [f"/download/{job}/sqlite", f"/download/{job}/vcf"], paths
+            assert current(http)["active_job_id"] == job
+    with patch.object(webapp, "read_outcomes", return_value={}):
+        browser.navigate(url)
+        browser.done(job)
+        assert browser.js("""[...document.querySelectorAll('#stepper .outcome')].map(e => e.textContent)""") == [
+            "Unknown"] * 11
+        assert browser.js("document.querySelector('#total-elapsed').textContent") == ""
+        assert browser.js("[...document.querySelectorAll('#downloads a')].map(a => a.pathname)") == paths
+    print("PASS independent builder failures, exceptions, timeouts, skips, success and unknown on reload")
+
+
 def run_case(browser, url, http, root, case):
     browser.navigate(url)
+    if case == "phases":
+        optional_outcomes(browser, url, http, root)
+        return
     if case == "opaque-clean":
         cleanup_without_receipt(browser, http, root)
         return
@@ -575,6 +654,7 @@ def run_case(browser, url, http, root, case):
         cleanup_without_receipt(browser, http, root)
         removed_job_stops_polling(browser, http, root)
         ambiguous_responses(browser, url, http, root)
+        optional_outcomes(browser, url, http, root)
 
 
 def main():
@@ -585,7 +665,7 @@ def main():
     parser.add_argument("--browser", required=True, help="Absolute path to the Chromium executable")
     parser.add_argument("--browser-version", required=True, help="Exact DevTools Browser version, e.g. Chrome/159.0.8154.113")
     parser.add_argument("--case", default="all",
-                        choices=["all", "identity", "cancel", "partial", "opaque-clean", "removed-poll"])
+                        choices=["all", "identity", "cancel", "partial", "opaque-clean", "removed-poll", "phases"])
     args = parser.parse_args()
     browser = str(Path(args.browser).absolute())
     if os.geteuid() == 0 or {name for _, name in socket.if_nameindex()} != {"lo"}:

@@ -910,7 +910,7 @@ class _Upload:
         self.log(f"Pipeline exit code: {rc}")
 
         if timed_out.is_set():
-            raise RuntimeError(
+            raise TimeoutError(
                 f"pipeline exceeded the {PIPELINE_TIMEOUT // 3600} h timeout "
                 "and was killed; see run.log")
 
