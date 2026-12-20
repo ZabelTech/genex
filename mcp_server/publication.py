@@ -2,7 +2,9 @@
 
 Run `python -m mcp_server.publication activate JOB_ID` to select a completed
 upload or `rollback JOB_ID` to return to a previous one. Both commands validate
-the target and create a fresh generation. On a pre-registry volume, inspect the
+the target and create a fresh generation. With a running service add --live
+to switch between bound results. Stop the service for adoption or repair.
+On a pre-registry volume, inspect the
 upload first and use `activate JOB_ID --adopt-legacy` for a compatible, positively
 marked result with no publication ID. Unmarked results need reprocessing.
 If a volume copy changes file inodes, inspect the copy and run activate again
@@ -26,7 +28,7 @@ import time
 import uuid
 import weakref
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
@@ -35,6 +37,7 @@ from . import variant_identity
 from .coverage import verified_track
 from .errors import GenoscopeError, NotFound
 
+PUBLICATION_LOCK = ".publication.lock"
 REGISTRY = ".active.json"
 INITIALIZED = ".registry-created"
 LAST_UPLOAD = ".last-upload"
@@ -311,17 +314,60 @@ def resolve(uploads: Path) -> Selection:
 
 
 @contextmanager
-def writer(uploads: Path) -> Iterator[None]:
-    """Serialize web and CLI changes on the stable uploads directory inode."""
-    import fcntl
+def refresh_writer(genome: Path) -> Iterator[tuple[int, ...]]:
+    """Keep refresh, its child, and failure recovery inside one admission."""
+    from . import prs_lock
 
-    uploads.mkdir(parents=True, exist_ok=True)
-    fd = os.open(uploads, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    path = genome.resolve()
+    with prs_lock.genome_writer(path), prs_lock.job_lock(path.parent, exclusive=False):
+        yield prs_lock.child_fds(path.parent.parent)
+
+
+_writing = threading.local()
+
+
+@contextmanager
+def writer(uploads: Path) -> Iterator[None]:
+    """A direct reservation starts service ownership even without ASGI."""
+    from . import prs_lock
+
+    prs_lock.service_owner(uploads)
+    with _registry_lock(uploads):
         yield
-    finally:
-        os.close(fd)
+
+
+@contextmanager
+def _registry_lock(uploads: Path, *, live: bool = False) -> Iterator[None]:
+    """Take service or offline authority before serializing registry changes.
+
+    The live operator may only switch a verified active pointer. Reserve,
+    clear, publication and legacy adoption still require full ownership.
+    """
+    from . import prs_lock
+
+    with ExitStack() as stack:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        if not live:
+            uploads.mkdir(parents=True, exist_ok=True)
+            stack.enter_context(prs_lock.volume(uploads))
+            flags |= os.O_CREAT
+        # The sidecar never moves with the registry. Never unlink it during cleanup.
+        fd = os.open(uploads / PUBLICATION_LOCK, flags, 0o600)
+        stack.callback(os.close, fd)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("Invalid publication lock")
+        prs_lock.bounded_lock(fd)
+        previous = getattr(_writing, "root", None)
+        _writing.root = (os.getpid(), uploads.resolve(), live)
+        try:
+            yield
+        finally:
+            _writing.root = previous
+
+
+def _require_writer(uploads: Path, *, live: bool = False) -> None:
+    if getattr(_writing, "root", None) != (os.getpid(), uploads.resolve(), live):
+        raise BlockingIOError("Requires the uploads writer")
 
 
 def _sync_directory(path: Path) -> None:
@@ -355,6 +401,7 @@ def _advance(uploads: Path, selected: Selection) -> None:
 
 def reserve(uploads: Path, job: str) -> None:
     """Called under writer() before the first byte of a new upload."""
+    _require_writer(uploads)
     selected = _read_registry(uploads)
     _check(selected.state not in ("migration_required", "unavailable"))
     if selected.state == "empty" and not (uploads / REGISTRY).exists():
@@ -376,11 +423,16 @@ def last_upload(uploads: Path) -> str | None:
 
 def clear(uploads: Path) -> None:
     """Called under writer() before deleting job files."""
+    _require_writer(uploads)
     _advance(uploads, Selection("cleared", uuid.uuid4().hex))
     (uploads / LAST_UPLOAD).unlink(missing_ok=True)
 
 
-def _switch(uploads: Path, job: str, *, publishing: bool, adopt_legacy: bool = False) -> Selection:
+def _switch(uploads: Path, job: str, *, publishing: bool, adopt_legacy: bool = False,
+            live: bool = False) -> Selection:
+    _require_writer(uploads, live=live)
+    if live:
+        _check(not publishing and not adopt_legacy and resolve(uploads).state == "active")
     _check(bool(_JOB.fullmatch(job)))
     path = uploads / job / "result.sqlite"
     _check(path.is_file() and not path.is_symlink() and not path.parent.is_symlink())
@@ -393,9 +445,12 @@ def _switch(uploads: Path, job: str, *, publishing: bool, adopt_legacy: bool = F
         _check(previous.state != "unavailable")
 
     inode = path.stat().st_ino
-    with closing(_open(path, "rw")) as db, db:
-        db.execute("PRAGMA synchronous=FULL")
-        db.execute("BEGIN IMMEDIATE")
+    with closing(_open(path, "ro" if live else "rw")) as db, db:
+        if not live:
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("BEGIN IMMEDIATE")
+        else:
+            db.execute("BEGIN")
         require_genome_schema(db)
         require_storage_build(db)
         stamp, pid, bound_job = _identity(db)
@@ -430,13 +485,13 @@ def _switch(uploads: Path, job: str, *, publishing: bool, adopt_legacy: bool = F
 
 
 def publish(job_dir: Path) -> Selection:
-    with writer(job_dir.parent):
+    with _registry_lock(job_dir.parent):
         return _switch(job_dir.parent, job_dir.name, publishing=True)
 
 
-def activate(uploads: Path, job: str, *, adopt_legacy: bool = False) -> Selection:
-    with writer(uploads):
-        return _switch(uploads, job, publishing=False, adopt_legacy=adopt_legacy)
+def activate(uploads: Path, job: str, *, adopt_legacy: bool = False, live: bool = False) -> Selection:
+    with _registry_lock(uploads, live=live):
+        return _switch(uploads, job, publishing=False, adopt_legacy=adopt_legacy, live=live)
 
 
 def main() -> None:
@@ -444,12 +499,14 @@ def main() -> None:
     parser.add_argument("action", choices=("activate", "rollback"))
     parser.add_argument("job_id")
     parser.add_argument("--uploads", type=Path, default=Path(__file__).resolve().parents[1] / "uploads")
+    parser.add_argument("--live", action="store_true",
+                        help="switch a healthy active registry to an already published result")
     parser.add_argument("--adopt-legacy", action="store_true")
     args = parser.parse_args()
     if args.adopt_legacy and args.action != "activate":
         parser.error("Use activate to adopt a legacy result.")
     try:
-        selected = activate(args.uploads, args.job_id, adopt_legacy=args.adopt_legacy)
+        selected = activate(args.uploads, args.job_id, adopt_legacy=args.adopt_legacy, live=args.live)
     except (GenoscopeError, sqlite3.Error, OSError) as exc:
         parser.error(f"Cannot confirm activation. Verify the active selection. {exc}")
     print(f"Active upload {selected.job_id}, generation {selected.generation}")

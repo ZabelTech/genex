@@ -28,7 +28,7 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 
-from mcp_server import config, prs_lock
+from mcp_server import config, prs_lock, publication
 from mcp_server.errors import GenoscopeError
 from mcp_server.prs_store import coverage_stamp, precompute_fresh
 
@@ -167,6 +167,18 @@ def _recover_after_failure(genome: str, log: Path) -> None:
 
 
 def _run_precompute(genome: str, prs: str) -> None:
+    try:
+        with publication.refresh_writer(Path(genome)) as fds:
+            _refresh(genome, prs, fds)
+    except OSError:
+        _logger.info("PRS refresh skipped (upload writer unavailable)")
+    finally:
+        with _refresh_lock:
+            if _refreshing.get(genome) is threading.current_thread():
+                del _refreshing[genome]
+
+
+def _refresh(genome: str, prs: str, fds: tuple[int, ...]) -> None:
     log = Path(genome).parent / "prs_refresh.log"
     try:
         _record(log, "started")
@@ -177,7 +189,7 @@ def _run_precompute(genome: str, prs: str) -> None:
                 [sys.executable, str(SCRIPT_DIR / "build_prs_precomputed.py"),
                  "--genome", genome, "--prs", prs, "--if-stale"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                timeout=PRS_TIMEOUT, check=False).returncode
+                timeout=PRS_TIMEOUT, check=False, pass_fds=fds, env=prs_lock.child_env(fds)).returncode
         if rc == 0:
             _record(log, "succeeded")
         elif rc == 2:
@@ -190,7 +202,3 @@ def _run_precompute(genome: str, prs: str) -> None:
         _record(log, "timed out")
     except (OSError, RuntimeError, ValueError):
         _record(log, "failed (worker setup or execution)")
-    finally:
-        with _refresh_lock:
-            if _refreshing.get(genome) is threading.current_thread():
-                del _refreshing[genome]

@@ -28,8 +28,11 @@ class Enrichment:
     remote_fulltext: bool
 
     def save(self, directory: Path) -> None:
+        from mcp_server import prs_lock
+
         record = {"job_id": directory.name, **asdict(self)}
-        with (directory / "enrichment.json").open("x", encoding="utf-8") as out:
+        with (prs_lock.volume(directory.parent),
+              (directory / "enrichment.json").open("x", encoding="utf-8") as out):
             json.dump(record, out)
 
     @classmethod

@@ -28,7 +28,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import asynccontextmanager, closing, contextmanager, suppress
+from contextlib import ExitStack, asynccontextmanager, closing, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
@@ -379,7 +379,8 @@ def parse_to_sqlite(
     _require_one_sample(header)
     # Keep both the previous file and the uploads/*/result.sqlite selector
     # insulated from a partial build, including failures at proc.wait().
-    with tempfile.TemporaryDirectory(dir=db_path.parent, prefix=".parse-") as tmp:
+    with (prs_lock.genome_writer(db_path),
+          tempfile.TemporaryDirectory(dir=db_path.parent, prefix=".parse-") as tmp):
         staged = Path(tmp) / db_path.name
         bundle = variant_identity.annotation_bundle(header) if annotated else None
         counts = _write_variants(vcf, staged, meta, header, progress_cb, bundle)
@@ -525,13 +526,13 @@ def _run_step(job_id: str, phase: Phase, log_path: Path, job_dir: Path,
     run log. Inherits the environment (NCBI_EMAIL/NCBI_API_KEY). Returns the rc."""
     _enter_phase(job_id, phase)
     timeout = prs_refresh.PRS_TIMEOUT if phase == Phase.PRS_PRECOMPUTE else LIT_TIMEOUT
-    with open(log_path, "a") as logfh:
+    with prs_lock.volume(job_dir.parent) as fd, open(log_path, "a") as logfh:
         logfh.write(f"\n=== {phase}: {script} {' '.join(args)} ===\n")
         logfh.flush()
         return subprocess.run(
             [sys.executable, str(SCRIPT_DIR / script), *args],
             stdout=logfh, stderr=subprocess.STDOUT, cwd=str(job_dir),
-            text=True, timeout=timeout).returncode
+            text=True, timeout=timeout, pass_fds=(fd,), env=prs_lock.child_env((fd,))).returncode
 
 
 def _safe_step(
@@ -574,7 +575,8 @@ def _make_tgz(src_dir: Path, dest: Path) -> None:
     subprocess.run(
         ["tar", "-C", str(src_dir.parent), "--use-compress-program", "gzip -1",
          "-cf", str(dest), src_dir.name],
-        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+        pass_fds=prs_lock.child_fds(UPLOADS), timeout=LIT_TIMEOUT)
     with dest.open("rb") as archive:
         if archive.read(3) != b"\x1f\x8b\x08":
             raise ValueError("Missing gzip archive")
@@ -638,6 +640,7 @@ def _run_literature(
 ) -> str:
     """Run rsID->PMID->metadata->full-text after annotation. Best-effort: each
     step records its own phase outcome and the job still finishes 'done'."""
+    prs_lock.service_owner(job_dir.parent)
     empty = artifacts.Counts(0, 0, 0, 0)
     stages = {str(ph): artifacts.Stage("skipped", empty) for ph in LIT_SCRIPTS}
     # Fresh attempt prevents stale reports, rows or archives from being
@@ -762,7 +765,7 @@ class _Upload:
         return self.directory / "run.log"
 
     def log(self, msg: str) -> None:
-        with open(self.log_path, "a") as fh:
+        with prs_lock.volume(self.directory.parent), open(self.log_path, "a") as fh:
             fh.write(msg + "\n")
 
     def step(self, phase: Phase, script: str, *args: str) -> Outcome:
@@ -818,6 +821,7 @@ class _Upload:
             ["bash", str(ANNOTATE), str(input_path), str(output), str(bundle.fasta), str(bundle.dbsnp)],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=str(self.directory),
             text=True, bufsize=1, start_new_session=True,
+            pass_fds=(prs_lock.service_owner(self.directory.parent),),
         )
         timed_out = threading.Event()
 
@@ -937,6 +941,7 @@ class _Upload:
             return "Literature: error (see log)."
 
     def process(self) -> str:
+        prs_lock.service_owner(self.directory.parent)
         bundle = self.validate()
         final, rc, warning = self.annotate(bundle)
         total, with_rsid = self.build_database(final, _UPLOAD_BUILD, _UPLOAD_STYLE, rc)
@@ -959,6 +964,7 @@ class _Upload:
 
 
 def _run_job_body(job_id: str, input_path: Path) -> None:
+    prs_lock.service_owner(UPLOADS)
     worker = _Upload(job_id, input_path, _job_dir(job_id))
     _set(job_id, state="running", phase="preparing", started=time.time())
     terminal: TerminalJob | None = None
@@ -993,14 +999,15 @@ _mcp_app = genoscope_mcp.streamable_http_app()
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     prs_refresh.keep_awake_settings()
-    UPLOADS.mkdir(exist_ok=True)
-    sqlite_export.recover(UPLOADS)
-    # A previous process may have died during publication. Restore read-only
-    # access before verifying the selected upload, even if the catalog is absent.
-    if genome := os.getenv("GENOME_DB"):
-        prs_lock.recover_prs_journal(genome)
-    else:
-        prs_lock.recover_upload_journals(UPLOADS)
+    prs_lock.service_owner(UPLOADS)
+    with publication.writer(UPLOADS):
+        sqlite_export.recover(UPLOADS)
+        # A previous process may have died during publication. Restore read-only
+        # access before verifying the selected upload, even if the catalog is absent.
+        if genome := os.getenv("GENOME_DB"):
+            prs_lock.recover_prs_journal(genome)
+        else:
+            prs_lock.recover_upload_journals(UPLOADS)
     # After a deploy (scoring-code change) or a prs.db swap the served genome's PRS
     # precompute is stale: rebuild it in the background (no-op when fresh / no prs.db).
     refresh_prs_precompute()
@@ -1133,6 +1140,7 @@ async def _save_upload(file: UploadFile, job_dir: Path, stem: str, what: str) ->
     """Stream an upload to job_dir/<stem>[.gz], enforcing the size limit. Routed by
     content, not filename: a gzip magic-byte prefix means gzip whatever the
     extension. Raises HTTPException (the caller removes job_dir)."""
+    prs_lock.service_owner(job_dir.parent)
     first = await file.read(CHUNK)
     if not first:
         raise HTTPException(400, f"uploaded {what} is empty")
@@ -1155,6 +1163,7 @@ def _discard_upload(job_id: str, job_dir: Path, cancelled: threading.Event) -> N
         cancelled.set()
         reserved = _jobs.pop(job_id, None)
     if reserved is not None:
+        prs_lock.service_owner(job_dir.parent)
         shutil.rmtree(job_dir, ignore_errors=True)
 
 
@@ -1203,6 +1212,8 @@ async def upload(
                     job_dir.mkdir()
                     _jobs[job_id] = SubmittedJob(state="queued", message="queued",
                                                  source_filename=source_filename, **demographics)
+        except BlockingIOError as exc:
+            raise HTTPException(409, "Upload volume busy. Please retry.") from exc
         except GenoscopeError as exc:
             raise HTTPException(503, "Verify or migrate the active selection before uploading.") from exc
         except OSError as exc:
@@ -1304,13 +1315,15 @@ def current() -> dict[str, str | None]:
 def clean() -> dict[str, bool | int]:
     """Durably clear the selection before removing any job, even on partial failure."""
     try:
-        with publication.writer(UPLOADS):
+        with publication.writer(UPLOADS), ExitStack() as locks:
             with _jobs_lock:
                 if any(j["state"] in ("queued", "running") for j in _jobs.values()):
                     raise HTTPException(409, "a job is still running — wait for it to finish")
                 with os.scandir(UPLOADS) as entries:
                     directories = [Path(e.path) for e in entries if e.is_dir(follow_symlinks=False)]
                 jobs = list(_jobs)
+            for directory in directories:
+                locks.enter_context(prs_lock.job_lock(directory, exclusive=True))
             publication.clear(UPLOADS)
             removed = 0
             for directory in directories:
@@ -1325,6 +1338,8 @@ def clean() -> dict[str, bool | int]:
             with _jobs_lock:
                 for job_id in jobs:
                     _jobs.pop(job_id, None)
+    except BlockingIOError as exc:
+        raise HTTPException(409, "Upload volume busy. Please retry.") from exc
     except OSError as exc:
         raise HTTPException(503, "Unable to remove all jobs. Please retry.") from exc
     return {"ok": True, "removed": removed}

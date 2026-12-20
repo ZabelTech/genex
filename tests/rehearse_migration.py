@@ -404,9 +404,11 @@ def verify_result() -> None:
     print("Verified", os.environ["GIT_COMMIT_SHA"], path, "A, G 0/1, original scores")
 
 
-def activate(job: str, *, rollback: bool = False) -> None:
+def activate(job: str, *, rollback: bool = False, live: bool = False) -> None:
     subprocess.run([sys.executable, "-m", "mcp_server.publication",
-                    "rollback" if rollback else "activate", job], check=True, timeout=30)
+                    "rollback" if rollback else "activate", job, "--uploads", str(UPLOADS),
+                    *(["--live"] if live else [])],
+                   check=True, timeout=35)
 
 
 def restore() -> None:
@@ -555,7 +557,8 @@ def interrupt(http: Any, server: subprocess.Popen, files: dict[str, tuple[str, s
 
 def refresh(http: Any, job: str) -> None:
     """Block the real refresh to observe the stale interval deterministically."""
-    from mcp_server import prs_lock, prs_store, publication
+    import fcntl
+    from mcp_server import prs_store, publication
     from mcp_server.schemas import ErrorOut, PrsOut
     from tests import image_service as probe
     from tests.service_client import Session
@@ -566,8 +569,10 @@ def refresh(http: Any, job: str) -> None:
     session = Session(http)
     page = session.call("polygenic_scores", PrsOut, limit=1)
     token, = re.findall(r"continuation='([a-f0-9]+)'", page.more_results)
-    with prs_lock.prs_writer_lock(path) as locked:
-        assert locked
+    # Deliberate fault injection on this disposable fixture. Production
+    # writers must never enter through an offline lease under a live owner.
+    with open(str(path) + ".prs-precompute.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with closing(sqlite3.connect(path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             publication.require_storage_build(db)
@@ -658,13 +663,13 @@ def forward() -> None:
     with service() as (http, _):
         session = Session(http)
         assert probe.summary(session).subject.name == "B"
-        activate(active)
+        activate(active, live=True)
         stale = session.call("genome_summary", ErrorOut)
         assert stale.error_type == "reconnect_required" and "first page" in stale.suggestion
         compare(http, active, "A")
-        activate(retained, rollback=True)
+        activate(retained, rollback=True, live=True)
         compare(http, retained, "B")
-        activate(active)
+        activate(active, live=True)
         compare(http, active, "A")
     reject_build(active)
     registry = UPLOADS / publication.REGISTRY

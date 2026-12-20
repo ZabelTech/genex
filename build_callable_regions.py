@@ -43,6 +43,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import IO
 
+from mcp_server.prs_lock import genome_writer
 from mcp_server.coverage import COVERAGE_INDEX, chrom_aliases, chrom_key, guard_track, verified_track
 
 ESTIMATED_HEADER = "#genoscope_coverage=estimated"
@@ -182,7 +183,8 @@ def build(bed_path: str, db_path: str, callable_min: float = 10.0,
     # The CLI operates on an existing upload. Standalone callers can also
     # create a new database from scratch.
     target = Path(db_path).resolve().as_uri() + "?mode=rw" if expected_genome else db_path
-    with closing(sqlite3.connect(target, timeout=120, uri=expected_genome is not None)) as conn, conn:
+    with (genome_writer(Path(db_path), estimate=estimated and expected_genome is not None),
+          closing(sqlite3.connect(target, timeout=120, uri=expected_genome is not None)) as conn, conn):
         original = expected_genome or os.stat(db_path)
         conn.execute("CREATE TEMP TABLE incoming(k,chrom,start INTEGER,end INTEGER,status,dp)")
         conn.execute("CREATE TEMP TABLE excluded(k,pos INTEGER,PRIMARY KEY(k,pos)) WITHOUT ROWID")
@@ -208,8 +210,11 @@ def build(bed_path: str, db_path: str, callable_min: float = 10.0,
         if not os.path.samestat(original, os.stat(db_path)):
             raise RuntimeError("genome changed while preparing coverage")
         conn.execute("BEGIN IMMEDIATE")
-        if not os.path.samestat(original, os.stat(db_path)):
+        current = os.stat(db_path)
+        if not os.path.samestat(original, current):
             raise RuntimeError("genome changed while waiting to write coverage")
+        if current.st_nlink != 1:
+            raise BlockingIOError("Refusing to write a hard-linked genome")
         # Without the original VCF even a missing table can hide lost masks.
         # Distinguish genuine trackless inputs before carrying exclusions over.
         if not vcf_path and verified_track(conn)[0] is not None:

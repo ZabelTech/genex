@@ -245,7 +245,9 @@ def exercise(mode, root, *, restarted=False):
                 check.assertEqual(third.tool("query_variant", rsid="rs2")["variants"][0]["gt"], "1/1")
                 check.assertEqual(third.tool("search_literature", **search)["articles"][0]["title"],
                                   "Beta pagingdoc one")
-                publication.activate(root / "uploads", "Alpha")
+                subprocess.run([sys.executable, "-m", "mcp_server.publication", "rollback",
+                                "Alpha", "--uploads", str(root / "uploads"), "--live"],
+                               check=True, timeout=35)
                 verify_reconnect(first.tool("query_variant", rsid="rs2"))
                 verify_reconnect(third.resource("variants/rs2"))
         if mode == "http":

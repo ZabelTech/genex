@@ -27,6 +27,84 @@ upgrading old uploads, verifying backups and rolling back.
   cache) and the `data/` rsID→PMID indexes regardless of the process working
   directory (layout in §10).
 
+### Volume ownership and lock order
+
+Use one service process per stable uploads directory on a local Linux
+filesystem supporting `flock`. Directory aliases share a device and inode.
+Never replace or remount that directory, delete lock files, or run older
+writers or uncoordinated maintenance scripts against a mounted service.
+These locks coordinate cooperating processes with filesystem access.
+They provide no security boundary against arbitrary filesystem writes.
+
+1. Bootstrap the uploads directory if absent. Take its exclusive nonblocking
+   lock before permission repairs, startup recovery, refresh or direct service
+   mutations. The image entrypoint passes descriptor 9 through the same PID's
+   exec into Uvicorn. Other commands drop it after setup. Uvicorn verifies
+   the descriptor against the directory and checks the lock again. Direct
+   startup acquires its own descriptor. A direct reservation under
+   `publication.writer` also starts process-lifetime ownership, even without
+   ASGI startup. A competitor must fail startup.
+   Hold through ASGI teardown and executor shutdown until process exit.
+2. Serialize recovery, reservation, publication, switches and cleanup on
+   `uploads/.publication.lock`. Under it the service can briefly take
+   `_jobs_lock` for registry work. Release the memory lock before descent
+   into job directories. Never wait for children while holding the
+   publication or memory lock. An upload or cleanup refused for contention
+   returns 409. Cleanup refuses queued or running work before durable clear.
+3. Refresh and export preparation hold a shared lock on the job directory.
+   Cleanup must first obtain nonblocking exclusive locks on every job.
+   Startup skips export scratch still in use. A prepared export streams
+   from an unlinked file. Ordinary status, selection and SQLite readers
+   take no service or publication lock.
+4. Serialize PRS writes on the resolved genome's `.prs-precompute.lock`
+   before opening SQLite for recovery or scoring. Journal recovery probes
+   immediately. Registry and PRS lock acquisition retry for at most 30 s.
+   SQLite and subprocess timeouts are separate. A failed lock can still
+   permit an `--if-stale` read of verified fresh scores.
+
+Writing subprocesses explicitly inherit the service's locked open file
+description. For a managed `uploads/<job>/result.sqlite`, coverage and
+PRS builders verify the passed descriptor against the resolved uploads
+root and the exclusive lock. A descriptor number alone grants no authority.
+The job descriptor cannot authorize service startup or cleanup. Ordinary
+exec closes the service descriptor and a Python fork drops service
+authority. Closing the final descriptor releases ownership even after a
+kill. Never issue an explicit unlock on a shared description.
+
+For offline activation, rollback, adoption, or registry repair stop the
+service and wait for every child to exit. Use `python -m mcp_server.publication
+activate JOB` or `rollback JOB`. Use `--adopt-legacy` only with offline
+activation of a verified legacy result. Offline job writers take shared
+volume locks, incompatible with service ownership and offline registry
+changes. The estimator retains exclusive ownership through the final BED
+rename and process exit. Use isolated roots for direct database builds.
+
+For a deliberate live switch, run one of these commands with the same
+uploads root and application identity.
+
+```sh
+python -m mcp_server.publication activate JOB --live
+python -m mcp_server.publication rollback JOB --live
+```
+
+The operator takes only the publication lock, requires a verified active
+registry and opens the bound, completed target read-only. Only the pointer
+changes. Another successful upload can supersede this choice. Drain uploads
+first when the target must remain selected. Verify `/current`, reconnect MCP
+and restart paging. The procedure cannot adopt or repair damaged results.
+
+| Interruption | Recovery |
+|---|---|
+| Second startup or directory alias | Refuse before sweeping scratch or touching job files. Other roots remain independent. |
+| Owner dies during a writing child | Refuse restart until that child and any inheriting descendants exit. Inspect a stuck worker before terminating it. Retry startup. |
+| Child dies during PRS publication | Let SQLite roll back a hot journal under the PRS lock. Recheck freshness before retry. |
+| Owner dies before activation | Keep the prior selection. Pending work needs replay. Verify a completed result before deliberate activation. |
+| Owner dies after activation or clear | Recheck the durable registry and file identity. Retry partial cleanup after verifying the cleared selection. |
+
+Run `python -m unittest -v tests.test_writer_lifetime tests.test_prs_lock
+tests.test_active_publication tests.test_publication_sessions` in the
+isolated test environment to exercise these boundaries.
+
 ### Configuration constants
 
 | Constant | Value | Meaning |
@@ -46,11 +124,11 @@ upgrading old uploads, verifying backups and rolling back.
 | `GET /` | Serve the single-page UI | 200 HTML | — |
 | `GET /connect` | Show the MCP address and client steps | 200 HTML | — |
 | `GET /health` | Check the GRCh37 reference bundle | 200 `{ok, commit, dbsnp_ready}` | — |
-| `POST /upload` | Reserve a job and save the inputs | 202 `{job_id}` | 400 invalid input, 413 over cap, 422 invalid form, 503 unavailable |
+| `POST /upload` | Reserve a job and save the inputs | 202 `{job_id}` | 400 invalid input, 409 volume busy, 413 over cap, 422 invalid form, 503 unavailable |
 | `GET /status/{job_id}` | Poll progress | 200 job JSON (§7) | 404 unknown job, 503 busy |
 | `GET /download/{job_id}/{artifact}` | Retrieve an eligible file | 200 or 206 | 404 unavailable, 416 unsatisfiable range, 503 temporary failure, 507 insufficient space |
 | `GET /current` | Distinguish progress from active selection | 200 `{job_id, active_job_id, selection_state}` | 503 busy |
-| `POST /clean` | Clear selection and remove uploads | 200 `{ok, removed}` | 409 live job, 503 cleanup failure |
+| `POST /clean` | Clear selection and remove uploads | 200 `{ok, removed}` | 409 live job or volume busy, 503 cleanup failure |
 
 ## 3. Upload handling (`POST /upload`)
 
