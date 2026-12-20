@@ -5,9 +5,11 @@ from decimal import Decimal
 import hashlib
 from itertools import pairwise
 import json
+import math
 from pathlib import Path
 import re
 import subprocess
+from typing import NamedTuple
 import unicodedata
 import xml.etree.ElementTree as ET
 
@@ -76,42 +78,86 @@ def identity(lines):
     return header
 
 
+class Word(NamedTuple):
+    x: float
+    y: float
+    text: str
+    right: float
+
+
+def word_box(element):
+    x, y, right, bottom = (float(element.get(attr, "nan"))
+                           for attr in ("xMin", "yMin", "xMax", "yMax"))
+    require(0 <= x < right and 0 <= y < bottom and math.isfinite(right) and math.isfinite(bottom)
+            and norm(element.text), "Invalid PDF word bounds")
+    # Round line and column anchors only. Keep the right edge for overlap checks.
+    return Word(round(x, 1), round(y, 1), element.text, right)
+
+
 def words(data):
     tree = ET.fromstring(extract(data, "-bbox"))
-    return [[(round(float(w.get("xMin")), 1), round(float(w.get("yMin")), 1), w.text)
-             for w in p.findall(".//{*}word")] for p in tree.findall(".//{*}page")]
+    return [[word_box(w) for w in p.findall(".//{*}word")] for p in tree.findall(".//{*}page")]
+
+
+def horizontal_lines(page):
+    lines = defaultdict(list)
+    for word in page:
+        lines[word.y].append(word)
+    for _, line in sorted(lines.items()):
+        line.sort()
+        require(all(a.right < b.x for a, b in pairwise(line)), "Overlapping PDF words")
+        yield line
+
+
+def check_preamble(page, expected):
+    # The only text above the titles is the same two-line identity seen in -layout.
+    lines = list(horizontal_lines(w for w in page if w.y <= 140))
+    if not lines and expected is None:
+        return
+    require(len(lines) == 2 and lines[0][0].x == lines[1][0].x, "Unexpected PDF preamble")
+    actual = identity([" ".join(w.text for w in line) for line in lines])
+    if expected is not None:
+        require(list(map(norm, actual)) == list(map(norm, expected)), "PDF identity mismatch")
+
+
+def column_for(word, starts):
+    require(word.x >= starts[0] - .15, "Unexpected table text")
+    column = max(i for i, start in enumerate(starts) if word.x >= start - .15)
+    if column + 1 < len(starts):
+        require(word.right < starts[column + 1] - .15, "Word crosses PDF columns")
+    return column
 
 
 def column_starts(page, pharma):
     # Sort by position *with* the title so reversed headings cannot silently swap cells.
-    titles = sorted((x, y, text) for x, y, text in page if 140 < y < 165)
+    titles = sorted(w for w in page if 140 < w.y < 165)
     expected = ["Name", "Pharmacological", "action", "Results"] if pharma else ["Name", "Results"]
-    require([title for _, _, title in titles] == expected, "Unknown PDF header")
+    require([w.text for w in titles] == expected, "Unknown PDF header")
     first, last = titles[0], titles[-1]
-    require(first[0] == 45.3 and first[1] == last[1], "Misaligned PDF header")
-    starts = [first[0], last[0]]
+    require(first.x == 45.3 and first.y == last.y, "Misaligned PDF header")
+    starts = [first.x, last.x]
     if pharma:
         top, bottom = titles[1:3]
-        require(top[0] == bottom[0] and top[1] < first[1] < bottom[1], "Unknown action heading")
-        starts.insert(1, top[0])
-    require(all(b - a > .3 for a, b in pairwise(starts)),
+        require(top.x == bottom.x and top.y < first.y < bottom.y, "Unknown action heading")
+        starts.insert(1, top.x)
+    # Adjacent column starts in the supported layouts are more than 78 points apart.
+    require(all(b - a > 78 for a, b in pairwise(starts)),
             "Overlapping PDF headings")
+    for title in titles:
+        column_for(title, starts)
     return starts
 
 
 def page_cells(body, starts):
     lines = defaultdict(list)
-    for x, y, text in body:
-        require(x >= starts[0] - .15 and norm(text), "Unexpected table text")
-        col = max(i for i, start in enumerate(starts) if x >= start - .15)
-        lines[col, y].append((x, text))
+    for line in horizontal_lines(body):
+        for word in line:
+            lines[column_for(word, starts), word.y].append(word)
 
     columns = [[] for _ in starts]
     for (col, y), items in sorted(lines.items()):
-        items.sort()
-        require(abs(items[0][0] - starts[col]) <= .15, "Shifted cell")
-        require(len({x for x, _ in items}) == len(items), "Overlapping words")
-        line = " ".join(text for _, text in items)
+        require(abs(items[0].x - starts[col]) <= .15, "Shifted cell")
+        line = " ".join(w.text for w in items)
         cells = columns[col]
         if cells and y - cells[-1][1] < 15:
             # Only the middle action column can wrap immediately after a hyphen.
@@ -124,42 +170,45 @@ def page_cells(body, starts):
 
 
 def valid_footer(page):
-    # Check every line so the first footer marker cannot hide a table row.
-    lines = defaultdict(list)
-    for x, y, text in page:
-        lines[y].append((x, text))
-    if len(lines) < 2:
-        return False
+    # The supported footer is left-aligned prose. A gap across table columns
+    # can hide an extra result even on a line that starts at the left margin.
+    # Successive word starts in this prose are within 80 points of each other.
     ordered = []
-    for _, words in sorted(lines.items()):
-        words.sort()
-        if words[0][0] != 40.5:
+    for line in horizontal_lines(page):
+        if line[0].x != 40.5 or any(b.x - a.x > 80 for a, b in pairwise(line)):
             return False
-        ordered.append([text for _, text in words])
-    return ordered[-2][:2] == ["Issued", "by"] and ordered[-1][0] == "software"
+        ordered.append([w.text for w in line])
+    return (len(ordered) >= 3 and ordered[0] == ["Study", "limitations"]
+            and ordered[-2][:2] == ["Issued", "by"] and ordered[-1][0] == "software")
 
 
 def table_body(page, number, final):
     # Only the first page has identity text and headings above the table.
-    require(all(0 <= y < 850 and (number > 1 or not 165 <= y < 168)
-                for _, y, _ in page), "Unexpected table coordinates")
-    body = [(x, y, text) for x, y, text in page if number > 1 or y >= 168]
+    require(all(0 <= w.y < 850 and (number > 1 or not 165 <= w.y < 168)
+                for w in page), "Unexpected table coordinates")
+    body = [w for w in page if number > 1 or w.y >= 168]
     require(body, "Empty table page")
-    marker = min((y for x, y, _ in body if x == 40.5), default=None)
+    marker = min((w.y for w in body if w.x == 40.5), default=None)
     if marker is None:
         return body
-    footer = [word for word in body if word[1] >= marker]
+    footer = [word for word in body if word.y >= marker]
     require(final and valid_footer(footer), "Unexpected table footer")
     if len(footer) == len(body):
-        require(number > 1 and marker == 43.5 and max(y for _, y, _ in footer) <= 160,
+        require(number > 1 and marker == 43.5 and max(w.y for w in footer) <= 160,
                 "Unexpected footer-only page")
-    return [word for word in body if word[1] < marker]
+    return [word for word in body if word.y < marker]
 
 
-def table(pages, pharma):
+def table(pages, pharma, expected_identity):
     require(pages, "Missing PDF pages")
-    starts = column_starts(pages[0], pharma)
-    for number, page in enumerate(pages, 1):
+    for number, raw in enumerate(pages, 1):
+        # Direct synthetic controls supply only point positions. Poppler words
+        # always have validated extents and a first-page identity.
+        page = [w if isinstance(w, Word) else Word(*w, w[0]) for w in raw]
+        require(all(math.isfinite(w.x) and norm(w.text) for w in page), "Invalid PDF word")
+        if number == 1:
+            check_preamble(page, expected_identity)
+            starts = column_starts(page, pharma)
         body = table_body(page, number, number == len(pages))
         columns = page_cells(body, starts)
         for cells in zip(*columns, strict=True):
@@ -168,7 +217,7 @@ def table(pages, pharma):
             yield number, [norm(text) for _, _, text in cells]
 
 
-def pair_table(report, pages, web):
+def pair_table(report, pages, web, *, expected_identity=None):
     require(report in REPORTS[:-1], "Unknown table")
     pharma = report == "pharmacology"
     header = ["Name", "Pharmacological action", "Results"] if pharma else ["Name", "Results"]
@@ -181,7 +230,7 @@ def pair_table(report, pages, web):
         visible[label] = (number, [norm(t) for t in row[1:]])
 
     rows = []
-    for page, row in table(pages, pharma):
+    for page, row in table(pages, pharma, expected_identity):
         require(row[0] in visible, "No unique web match")
         number, expected = visible.pop(row[0])
         require(row[1:] == expected, "Web/PDF disagreement")
@@ -301,7 +350,7 @@ def verify(folder):
         if report == "ancestry":
             paired = pair_ancestry(lines, layout(sources[REPEAT], single_page=True), web)
         else:
-            paired = pair_table(report, words(sources[pdf]), web)
+            paired = pair_table(report, words(sources[pdf]), web, expected_identity=current)
         for page, label, value, action, scope, source_row in paired:
             key = report, norm(label)
             require(key not in index, "Duplicate label")
