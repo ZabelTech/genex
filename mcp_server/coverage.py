@@ -6,7 +6,7 @@ from bisect import bisect_right
 from collections.abc import Callable, Iterable
 from itertools import product
 from operator import itemgetter
-from typing import Literal, cast
+from typing import Literal, NamedTuple, cast
 from uuid import uuid4
 
 from .errors import GenoscopeError
@@ -55,24 +55,39 @@ def variant_chrom_aliases(chrom: object) -> tuple[str, ...]:
 # Each trigger belongs to one generation of the table. Dropping/recreating
 # the table loses its triggers even if the metadata and scores survive.
 _GUARD_PREFIX = "guard1-"
+_ORIGIN_TOKEN = "origins_"
 
 
 def guarded_revision(revision: str) -> bool:
     return revision.startswith(_GUARD_PREFIX)
 
 
-def _triggers(token: str) -> dict[str, str]:
+def _triggers(token: str, table: str = "callable_regions") -> dict[str, str]:
     statements = {}
+    prefix = "coverage" if table == "callable_regions" else "origins"
+    invalidate = ("DELETE FROM coverage_witness" if table == "callable_regions"
+                  else "DELETE FROM coverage_origins WHERE chrom='' AND start=0")
     for operation in ("INSERT", "UPDATE", "DELETE"):
-        name = f"coverage_changed_{operation.lower()}_{token}"
-        statements[name] = (f"CREATE TRIGGER {name} AFTER {operation} ON callable_regions "
-                            "BEGIN DELETE FROM coverage_witness; END")
+        name = f"{prefix}_changed_{operation.lower()}_{token}"
+        statements[name] = (f"CREATE TRIGGER {name} AFTER {operation} ON {table} "
+                            f"BEGIN {invalidate}; END")
     return statements
 
 
-def guard_track(conn: sqlite3.Connection, source: str) -> str:
+def guard_track(conn: sqlite3.Connection, source: str, *, origins: bool = False) -> str:
     """Bind the final intervals to their stamps in the import or upgrade transaction."""
     token = uuid4().hex
+    if origins:
+        token = _ORIGIN_TOKEN + token
+        # The reserved empty chromosome is impossible on import. A local
+        # marker keeps the triggers independent of a legacy witness restore.
+        conn.execute("INSERT INTO coverage_origins VALUES ('',0,?)", (_GUARD_PREFIX + token,))
+        for sql in _triggers(token, "coverage_origins").values():
+            conn.execute(sql)
+    else:
+        # Rescoring a legacy track cannot recover its input syntax. Do not
+        # carry an unrelated side table over from a partial restore.
+        conn.execute("DROP TABLE IF EXISTS coverage_origins")
     revision = _GUARD_PREFIX + token
     conn.execute("CREATE TABLE coverage_witness(source TEXT NOT NULL, revision TEXT NOT NULL)")
     conn.execute("INSERT INTO coverage_witness VALUES (?,?)", (source, revision))
@@ -103,6 +118,16 @@ def _check_witness(conn: sqlite3.Connection, source: str, revision: str) -> None
     if (not witness or witness[0] != "table"
             or triggers != _triggers(revision.removeprefix(_GUARD_PREFIX))):
         raise _unsafe()
+    token = revision.removeprefix(_GUARD_PREFIX)
+    if token.startswith(_ORIGIN_TOKEN):
+        origins = dict(conn.execute(
+            "SELECT name,sql FROM sqlite_master WHERE type='trigger' AND name GLOB 'origins_changed_*'"))
+        if source != "provided" or origins != _triggers(token, "coverage_origins"):
+            raise _unsafe()
+        marker = _checked_query(conn, "SELECT origin FROM coverage_origins "
+                                "WHERE chrom='' AND start=0").fetchone()
+        if not marker or marker[0] != revision:
+            raise _unsafe()
     rows = _checked_query(conn, "SELECT source,revision FROM coverage_witness LIMIT 2").fetchall()
     if len(rows) != 1 or tuple(rows[0]) != (source, revision):
         raise _unsafe()
@@ -182,8 +207,8 @@ def _track_present(conn: sqlite3.Connection) -> bool:
         "SELECT name,type FROM sqlite_master WHERE name COLLATE NOCASE IN "
         "('callable_regions','callable_regions_meta')"))
     if not layout:
-        if conn.execute("SELECT 1 FROM sqlite_master WHERE name='coverage_witness' "
-                        "COLLATE NOCASE OR name GLOB 'coverage_changed_*'").fetchone():
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name COLLATE NOCASE IN "
+                        "('coverage_witness','coverage_origins') OR name GLOB 'coverage_changed_*'").fetchone():
             raise _unsafe()
         _check_trackless_cache(conn)
         return False
@@ -221,7 +246,23 @@ def _interval_status(source: _CoverageSource, status: str) -> CoverageStatus:
 def callable_status(
     conn: sqlite3.Connection, sites: Iterable[tuple[str, int]],
 ) -> tuple[CoverageStatus, float | None] | None:
-    """Distinguish a confirmed reference, estimated depth and an excluded site.
+    """Keep the original two-field projection used by variant and trait lookups."""
+    evidence = site_coverage(conn, sites)
+    return (evidence.status, evidence.mean_dp) if evidence else None
+
+
+CoverageOrigin = Literal["filtered", "no_coverage", "estimated", "supplied_explicit",
+                         "supplied_depth", "supplied_unknown"]
+
+
+class SiteCoverage(NamedTuple):
+    status: CoverageStatus
+    mean_dp: float | None
+    origin: CoverageOrigin
+
+
+def site_coverage(conn: sqlite3.Connection, sites: Iterable[tuple[str, int]]) -> SiteCoverage | None:
+    """Distinguish an inferred reference, estimated depth and an excluded site.
 
     Coverage describes a single site and cannot resolve competing placements.
     Uploaded intervals are validated across aliases, so only the most recent start
@@ -231,16 +272,30 @@ def callable_status(
     if len(locations) != 1 or not _track_present(conn):
         return None
     ch, p = locations.pop()
-    source = coverage_source(conn)
+    source, revision = coverage_metadata(conn)
     for name in chrom_aliases(ch):
         row = _checked_query(
-            conn, f"SELECT status,mean_dp,end,({_INVALID}) FROM callable_regions "
+            conn, f"SELECT status,mean_dp,end,({_INVALID}),start FROM callable_regions "
             "WHERE chrom=? AND start<=? ORDER BY start DESC LIMIT 1", (name, p)).fetchone()
         if row and row[3]:
             raise _unsafe()
         if row and row[2] >= p:
             status = _interval_status(source, row[0])
-            return status, None if status == "filtered" else row[1]
+            if status == "filtered":
+                return SiteCoverage(status, None, "filtered")
+            if status == "no_coverage":
+                return SiteCoverage(status, row[1], "no_coverage")
+            if status == "estimated_coverage":
+                return SiteCoverage(status, row[1], "estimated")
+            if not revision.startswith(_GUARD_PREFIX + _ORIGIN_TOKEN):
+                return SiteCoverage(status, row[1], "supplied_unknown")
+            origin = _checked_query(conn, "SELECT origin FROM coverage_origins "
+                                    "WHERE chrom=? AND start=?", (name, row[4])).fetchone()
+            if origin and origin[0] == "explicit":
+                return SiteCoverage(status, row[1], "supplied_explicit")
+            if origin and origin[0] == "depth" and row[1] is not None:
+                return SiteCoverage(status, row[1], "supplied_depth")
+            raise _unsafe()
     return None
 
 

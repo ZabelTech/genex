@@ -836,8 +836,7 @@ _PGX_LEVEL_RANK = {"A": 0, "A/B": 1, "B": 2}    # the qualifying CPIC levels, be
 _PGX_MAX_DRUGS = 5
 _PGX_INDETERMINATE = "Indeterminate"
 _PGX_TITLE = "{gene}: {phenotype}"
-# D14 puts the prescriber clause in `why`, not only in `caveats`: a client that shows only
-# `title` and `why` must still show it.
+# Keep the inference qualification visible even in a title-and-why-only client.
 # D24: the level is stated PER DRUG. The old template put the best level on every drug in
 # the list, so "guidance (level A) for amitriptyline, brivaracetam, citalopram ..." was
 # false for each level-B drug in it, and `basis` repeated the same claim.
@@ -847,9 +846,8 @@ _PGX_BASIS = ("CPIC guidance for {n} gene-drug pair(s) ({counts}); grades the gu
 _PGX_PLACEHOLDERS = ("{gene}", "{phenotype}", "{levels}", "{counts}", "{n}")
 # D23(b): said on the insight itself, not only in the response notes.
 _PGX_OTHER_GENE_RE = re.compile(r"; see the ([^;]*?) result in this response")
-_PGX_ASSUMED_CAVEAT = ("phenotype_from_assumed_reference: no site of this gene was "
-                       "measured in this upload; the result is read from the absence of "
-                       "variant rows, so it is not graded A and names no action")
+_PGX_ASSUMED_CAVEAT = ("phenotype_from_inference: no direct genotype call supports this "
+                       "phenotype. Grade is capped at B and no action is assigned.")
 # D14, machine-checkable: none of these stems may occur in the FIXED TEMPLATE TEXT of
 # `title` and `why`. Phenotype and drug names are data, not wording (pgx_panel.json has
 # `Decreased Function`, `Increased Function`, `Possible Decreased Function`), so the
@@ -1010,15 +1008,19 @@ def _pgx_insight(g: pgx.PgxGene, bundle: pgx.Bundle, pgx: _PhenotypeLookup) -> I
         return None
     best = min((d.level for d in pairs), key=lambda v: _PGX_LEVEL_RANK[v])
     title = _PGX_TITLE.format(gene=g.gene, phenotype=g.phenotype)
-    caveats = [f"call_confidence:{g.confidence}"]
-    # D23(b). A phenotype resting ENTIRELY on assumed-reference sites is an inference from
-    # the absence of rows, not a measurement: it never carries grade A and never carries
-    # `prescribing`, because a card that invites a conversation with a
-    # prescriber must rest on something the sequencing actually saw.
-    assumed_only = g.sites_measured == 0 and g.sites_assumed > 0
-    grade = "B" if (assumed_only or best != "A") else "A"
-    if assumed_only:
+    support = g.discovery_support()
+    if support is None:
+        return None
+    inferred = support == "inferred"
+    grade = "B" if (inferred or best != "A") else "A"
+    confidence = "moderate" if inferred and g.confidence == "high" else g.confidence
+    caveats = [f"call_confidence:{confidence}"]
+    why = _PGX_WHY.format(phenotype=g.phenotype, gene=g.gene, levels=_pgx_level_phrase(pairs))
+    if inferred:
         caveats.append(_PGX_ASSUMED_CAVEAT)
+        why = "Phenotype inferred without a direct genotype call. " + why
+    if note := g.supplied_note():
+        caveats.append(note)
     # D30: `pharmacogenomics()` says "see the ABCG2 result in this response", which is
     # true there and false here — the deck shows at most one pharmacogene per round and
     # may not show that gene at all. Point at the call that does have it.
@@ -1026,14 +1028,13 @@ def _pgx_insight(g: pgx.PgxGene, bundle: pgx.Bundle, pgx: _PhenotypeLookup) -> I
                 for c in g.caveats if c not in caveats]
     return Insight(
         id=g.gene, kind="pharmacogene", source="cpic", title=title,
-        why=_PGX_WHY.format(phenotype=g.phenotype, gene=g.gene,
-                            levels=_pgx_level_phrase(pairs)),
+        why=why,
         gene=g.gene,
         evidence=Evidence(grade=grade,
                           basis=_CLAIM_PREFIX + _PGX_BASIS.format(
                               counts=_pgx_level_counts(pairs), n=len(pairs)),
                           pmids=[]),
-        actionability="none" if assumed_only else _actionability("cpic"),
+        actionability="none" if inferred else _actionability("cpic"),
         sensitivity=_sensitivity("cpic", title=title, gene=g.gene),
         caveats=caveats, next=[f'pharmacogenomics(gene="{g.gene}")'])
 

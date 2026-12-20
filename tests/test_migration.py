@@ -52,6 +52,74 @@ class MigrationTests(unittest.TestCase):
             self.assertEqual(rolled_back.job_id, "B")
             self.assertNotEqual(selected.generation, rolled_back.generation)
 
+    def test_coverage_origins_bind_publication_refresh_and_export(self):
+        import os
+        from fastapi.testclient import TestClient
+        import build_callable_regions
+        import build_prs_precomputed
+        from mcp_server import config, coverage, pgx, prs_store
+        from tests.test_coverage_recovery import CoverageRecoveryTests, seed
+
+        self.enterContext(patch.object(config, "SCRIPT_DIR", self.root))
+        self.enterContext(patch.object(webapp, "UPLOADS", self.uploads))
+        self.enterContext(patch.object(webapp, "_jobs", {}))
+        self.enterContext(patch.dict(os.environ, GENOME_DB="", PRS_DB="", SNPEDIA_DB="",
+                                     GENOSCOPE_REQUIRE_AUTH="0"))
+        http = TestClient(webapp.app)
+        self.addCleanup(http.close)
+        genome = seed(self.root, "callable\t30")
+        prs = self.root / "data/prs.db"
+        args = ["--genome", str(genome), "--prs", str(prs), "--if-stale"]
+        url = "/download/Old/sqlite"
+
+        def check(origin):
+            self.assertTrue(prs_store.precompute_fresh(str(genome), str(prs)))
+            gene, = pgx._pharmacogenomics("TPMT").genes
+            self.assertEqual((gene.sites_measured, gene.sites_supplied_reference), (0, 45))
+            self.assertEqual({s.origin for s in gene.sites}, {origin})
+            download = http.get(url)
+            self.assertEqual(download.status_code, 200)
+            copy = self.root / "backup.sqlite"
+            copy.write_bytes(download.content)
+            with closing(sqlite3.connect(copy)) as db:
+                prs_store.require_exportable_scores(db)
+                self.assertEqual(coverage.site_coverage(db, [("1", 1)]).origin, origin)
+            self.assertEqual(inventory(self.root)["jobs"]["Old"]["decision"], "clean")
+
+        check("supplied_explicit")
+        before = genome.read_bytes()
+        for change in ("DELETE FROM coverage_origins WHERE chrom='1'",
+                       "UPDATE coverage_origins SET origin='depth' WHERE start=1",
+                       "DELETE FROM coverage_origins WHERE chrom=''",
+                       "DROP TABLE coverage_origins",
+                       "CREATE TABLE restored AS SELECT * FROM coverage_origins LIMIT 1;"
+                       "DROP TABLE coverage_origins; ALTER TABLE restored RENAME TO coverage_origins"):
+            with self.subTest(change=change):
+                with closing(sqlite3.connect(genome)) as db:
+                    db.executescript(change)
+                self.assertIsNone(prs_store.current_revision())
+                self.assertEqual(publication.resolve(self.uploads).state, "unavailable")
+                self.assertEqual(http.get(url).status_code, 404)
+                self.assertEqual(inventory(self.root)["jobs"]["Old"]["decision"], "unknown")
+                self.assertEqual(build_prs_precomputed.main(args), 1)
+                genome.write_bytes(before)
+
+        # A previous guarded five-column track can still be read. Rescoring
+        # cannot say which form its BED used. Original-input replay can.
+        with closing(sqlite3.connect(genome)) as db, db:
+            CoverageRecoveryTests.legacy_track(db)
+            db.execute("DROP TABLE coverage_origins")
+            coverage.guard_track(db, "provided")
+        self.assertEqual(http.get(url).status_code, 404)
+        self.assertEqual(build_prs_precomputed.main(args), 0)
+        check("supplied_unknown")
+        prior = prs_store.current_revision()
+        build_callable_regions.build(genome.parent / "callable.bed", genome)
+        self.assertIsNone(prs_store.current_revision())
+        self.assertEqual(build_prs_precomputed.main(args), 0)
+        self.assertNotEqual(prs_store.current_revision(), prior)
+        check("supplied_explicit")
+
     def test_inventory_and_space_requirements(self) -> None:
         self.assertEqual(inventory(self.root)["registry"], "empty")
         raw = self.stage("raw")

@@ -504,6 +504,7 @@ def pgene(gene, phenotype, drugs=(), *, candidates=None, confidence="high",
     cands = [pgx.PgxPhenotypeCandidate(phenotype=p, diplotypes=[], diplotypes_total=0)
              for p in names if p is not None] if (phenotype or candidates) else []
     return pgx.PgxGene(gene=gene, kind=kind, phenotype=phenotype,
+                       sites_measured=1, sites_total=1, sites_supplied_reference=0,
                        phenotype_candidates=cands, ambiguity=ambiguity,
                        drugs=list(drugs), confidence=confidence, caveats=list(caveats),
                        fallback=fallback)

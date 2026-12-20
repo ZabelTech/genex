@@ -172,6 +172,39 @@ class PageRefreshTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertEqual(result.error_type, "invalid_continuation")
 
+    async def test_pgx_policy_changes_only_decks_even_without_prs(self):
+        from mcp_server import page_sources, tools
+        from tests.test_claim_evidence import pgene, pdrug, pgx_genes
+        from tests.test_discover import build_world, use
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(use(build_world(root)))
+        self.enterContext(pgx_genes(pgene("CYP2C19", "Poor Metabolizer", [pdrug("x", "A")]),
+                                    pgene("TPMT", "Poor Metabolizer", [pdrug("y", "A")])))
+        current = page_sources._catalogs
+
+        def previous(*args):
+            return tuple(stamp for stamp in current(*args)
+                         if stamp != ("pgx_policy", page_sources.PGX_POLICY_VERSION))
+
+        for lens in ("actionable", "highlights", "good_news"):
+            with self.subTest(lens=lens):
+                args = dict(lens=lens, population="EUR", limit=1)
+                first = await tools.discover(**args)
+                replay = next_args(first)
+                self.assertTrue((await tools.discover(**replay)).insights)
+                with patch.object(page_sources, "_catalogs", side_effect=previous):
+                    legacy = next_args(await tools.discover(**args))
+                after_upgrade = await tools.discover(**legacy)
+                with patch.object(page_sources, "PGX_POLICY_VERSION", 2):
+                    self.assertEqual((await tools.discover(**args)).insights, first.insights)
+                    after_bump = await tools.discover(**replay)
+                for result in (after_upgrade, after_bump):
+                    if lens == "good_news":
+                        self.assertTrue(result.insights)
+                    else:
+                        self.assertEqual(getattr(result, "error_type", None), "invalid_continuation")
+
     async def test_snapshot_actually_read_must_match_both_revision_probes(self) -> None:
         from mcp_server import prs_store, tools
         from tests.test_discover import _PRS_MINI, build_world, use

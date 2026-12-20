@@ -42,6 +42,46 @@ class CoverageDecisions(unittest.TestCase):
                 "SELECT chrom,start,end,status,mean_dp FROM callable_regions ORDER BY start"
             ).fetchall())
 
+    def test_origin_guard_and_split_intervals_survive_backup_and_replacement(self):
+        from mcp_server import coverage
+        from mcp_server.errors import GenoscopeError
+
+        self.bed.write_text("chr1\t0\t7\tcallable\t30\nchr1\t7\t9\t30\n")
+        builder.build(self.bed, self.db, vcf_path=self.raw)
+        def origins(db):
+            return [coverage.site_coverage(db, [("1", i)]).origin for i in (1, 3, 5, 6, 8)]
+        with closing(sqlite3.connect(self.db)) as db, closing(sqlite3.connect(":memory:")) as backup:
+            db.backup(backup)
+            initial = coverage.verified_track(db)
+            self.assertEqual(origins(db), ["filtered", "supplied_explicit", "filtered",
+                                           "supplied_explicit", "supplied_depth"])
+            self.assertEqual(origins(backup), origins(db))
+            for sql in ("UPDATE coverage_origins SET origin='depth'",
+                        "DELETE FROM coverage_origins",
+                        "INSERT OR REPLACE INTO coverage_origins VALUES('chr1',2,'depth')",
+                        "DROP TABLE coverage_origins",
+                        "ALTER TABLE coverage_origins DROP COLUMN origin"):
+                with self.subTest(sql=sql):
+                    backup.execute("BEGIN")
+                    backup.execute(sql)
+                    for read in (coverage.verified_track, build_coverage_lookup, origins):
+                        with self.assertRaises(GenoscopeError):
+                            read(backup)
+                    backup.rollback()
+                    self.assertEqual(origins(backup), origins(db))
+            # Fail after DDL and a partial insert. Both tables and their guards roll back.
+            self.bed.write_text("chr1\t0\t7\t30\nchr1\t6\t9\tcallable\t30\n")
+            with self.assertRaisesRegex(ValueError, "overlapping"):
+                builder.build(self.bed, self.db)
+            self.assertEqual(origins(db), origins(backup))
+            self.assertEqual(coverage.verified_track(db), initial)
+            self.bed.write_text("chr1\t0\t7\t30\nchr1\t7\t9\tcallable\t30\n")
+            builder.build(self.bed, self.db)
+            self.assertNotEqual(initial, coverage.verified_track(db))
+            self.assertEqual(origins(db), ["filtered", "supplied_depth", "filtered",
+                                           "supplied_depth", "supplied_explicit"])
+            self.assertNotEqual(origins(backup), origins(db))
+
     def test_metadata_accepts_tuple_and_sqlite_rows(self):
         with closing(sqlite3.connect(self.db)) as db:
             db.execute("CREATE TABLE callable_regions_meta(key, value)")

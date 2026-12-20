@@ -108,7 +108,7 @@ class SiteTests(unittest.TestCase):
             log.assert_called_once()
 
     def test_coverage_provenance(self):
-        for source, status, expected in (("provided", "callable", "measured"),
+        for source, status, expected in (("provided", "callable", "supplied_reference"),
                                          ("provided", "no_coverage", "not_covered"),
                                          ("provided", "filtered", "no_call"),
                                          ("estimated", "callable", "assumed_reference")):

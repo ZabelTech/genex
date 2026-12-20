@@ -3,11 +3,11 @@
 build_pgx_data.py from CPIC + PharmCAT positions, lifted to GRCh37) and the genome; it
 never calls an outside service.
 
-Honesty rules this module enforces: every consistent diplotype is returned and a
-phenotype is set only when they all agree; a site with no row is reference only on a
-WGS-like genome (labelled and counted) or where the coverage track says so; inverted
-sites need no special case because the bundle stores the GRCh37 reference base; CYP2D6
-and the other copy-number / HLA genes are refused, never approximated."""
+Evaluate every consistent diplotype and list up to 20 with true totals. Report
+a shared known phenotype or a unique best candidate's phenotype under D18,
+subject to lookup gaps and unread-site safeguards. Separate direct genotype
+rows from supplied and assumed reference calls. Inverted sites use the GRCh37
+reference base. Copy-number and HLA genes remain outside this panel."""
 
 from __future__ import annotations
 
@@ -27,7 +27,8 @@ from pydantic import BaseModel, TypeAdapter
 from . import config
 from .app import mcp
 from .call_quality import clear_winner, independent_references, low_confidence
-from .coverage import callable_status
+from .coverage import CoverageOrigin, site_coverage, verified_track
+from .pgx_evidence import SiteCounts
 from .errors import GenoscopeError, NotFound
 from .genome_context import looks_like_wgs
 from .genotype_calls import PLACEHOLDER_ALTS as _PLACEHOLDER_ALTS
@@ -40,7 +41,6 @@ from .pgx_bundle import (
     canonical_score, expand_wildcard as expand_wildcard, function_key, is_numeric, trim_min,
 )
 from .schemas import Capped, ErrorOut
-from .sqlite_checks import has_table
 from .tool_guard import tool_guard
 
 _log = logging.getLogger("genoscope.pgx")
@@ -136,6 +136,9 @@ def load_bundle(path: str | None = None) -> Bundle:
 
 
 # ─── site resolution ─────────────────────────────────────────────────────────
+SiteOrigin = CoverageOrigin | Literal["row", "assumed", "no_track", "track_gap"]
+
+
 @dataclass
 class SiteCall:
     site: Site
@@ -144,6 +147,7 @@ class SiteCall:
     quality: str | None = None
     has_row: bool = False
     quality_selected: bool = False
+    origin: SiteOrigin = "row"
 
     @property
     def undetermined(self) -> bool:
@@ -171,7 +175,7 @@ class _Ctx:
     @property
     def track(self) -> bool:
         if self._track is None:
-            self._track = has_table(self.conn, "callable_regions")
+            self._track = verified_track(self.conn)[0] is not None
         return self._track
 
 
@@ -275,19 +279,23 @@ def resolve_site(ctx: _Ctx, site: Site) -> SiteCall:
     if matching:
         return _matching_call(site, matching)
     c, p = site["chrom"], site["pos37"]
-    if ctx.track:                                     # the coverage track decides
-        st = callable_status(ctx.conn, [(c, p), (f"chr{c}", p)])
-        if st and st[0] == "filtered":
-            return SiteCall(site, call="no_call")
-        if st and st[0] == "homozygous_reference":
-            q = "low_confidence" if site.get("repeat") else "ok"
-            return SiteCall(site, genotype=(ref37, ref37), call="measured", quality=q)
-        # Interpolated depth can support the WGS assumption below, never a measurement.
-        if not st or st[0] != "estimated_coverage":
-            return SiteCall(site, call="not_covered")
-    if not ctx.wgs:
-        return SiteCall(site, call="not_covered")
-    return SiteCall(site, genotype=(ref37, ref37), call="assumed_reference")
+    if ctx.track:
+        evidence = site_coverage(ctx.conn, [(c, p)])
+        if evidence is None:
+            return SiteCall(site, origin="track_gap")
+        if evidence.status == "filtered":
+            return SiteCall(site, call="no_call", origin=evidence.origin)
+        if evidence.status == "homozygous_reference":
+            return SiteCall(site, genotype=(ref37, ref37), call="supplied_reference",
+                            origin=evidence.origin)
+        if evidence.status != "estimated_coverage" or not ctx.wgs:
+            return SiteCall(site, origin=evidence.origin)
+        origin: SiteOrigin = "estimated"
+    elif ctx.wgs:
+        origin = "assumed"
+    else:
+        return SiteCall(site, origin="no_track")
+    return SiteCall(site, genotype=(ref37, ref37), call="assumed_reference", origin=origin)
 
 
 def _matching_call(site: Site, matching: list[_Classified]) -> SiteCall:
@@ -366,6 +374,12 @@ def _resolve_dosages(site: Site, by_alt: dict[str, list[tuple[_Observation, int]
 
 # ─── output models ───────────────────────────────────────────────────────────
 class PgxSite(BaseModel):
+    """Origin describes the evidence, including masks and gaps for unread sites.
+
+    A supplied_reference genotype is inferred from regional callability.
+    Only a measured genotype has site quality.
+    """
+    origin: SiteOrigin
     rsid: str | None = None
     chrom: str
     pos37: int
@@ -427,16 +441,11 @@ class PgxFallback(BaseModel):
     interpretation: str | None = None
 
 
-class PgxGene(BaseModel):
+class PgxGene(SiteCounts):
     gene: str
     kind: str
     reference_allele: str | None = None
     sites: list[PgxSite] = []
-    sites_total: int = 0
-    sites_measured: int = 0
-    sites_assumed: int = 0
-    sites_undetermined: int = 0
-    sites_not_covered: int = 0
     diplotypes: list[PgxDiplotype] = []
     diplotypes_total: int = 0
     phenotype: str | None = None
@@ -706,7 +715,7 @@ def _site_out(gd: GeneData, i: int, c: SiteCall) -> PgxSite:
     s = c.site
     d = gd.defines[i]
     rsid = _OPTIONAL_TEXT.validate_python(s.get("rsid"))
-    return PgxSite(rsid=rsid, chrom=s["chrom"], pos37=s["pos37"], ref37=s["ref37"],
+    return PgxSite(origin=c.origin, rsid=rsid, chrom=s["chrom"], pos37=s["pos37"], ref37=s["ref37"],
                    alts37=list(s["alts37"]), genotype=_gt_str(c.genotype), call=c.call,
                    quality=c.quality, inverted=bool(s.get("inverted")),
                    defines=d[:MAX_DEFINES], defines_more=max(0, len(d) - MAX_DEFINES))
@@ -720,14 +729,20 @@ def _listed(c: SiteCall, full: bool) -> bool:
 
 
 def _common(gd: GeneData, calls: Sequence[SiteCall], full: bool) -> PgxGene:
-    out = PgxGene(gene=gd.name, kind=gd.kind, reference_allele=gd.ref_allele)
-    out.sites = [_site_out(gd, i, c) for i, c in enumerate(calls) if _listed(c, full)]
-    out.sites_total = len(calls)
-    out.sites_measured = sum(1 for c in calls if c.call == "measured")
-    out.sites_assumed = sum(1 for c in calls if c.call == "assumed_reference")
-    out.sites_undetermined = sum(1 for c in calls if c.undetermined)
-    out.sites_not_covered = sum(1 for c in calls if c.call == "not_covered")
-    return out
+    counts = Counter(c.call for c in calls)
+    origins = Counter(c.origin for c in calls)
+    return PgxGene(
+        gene=gd.name, kind=gd.kind, reference_allele=gd.ref_allele,
+        sites=[_site_out(gd, i, c) for i, c in enumerate(calls) if _listed(c, full)],
+        sites_total=len(calls), sites_measured=counts["measured"],
+        sites_supplied_reference=counts["supplied_reference"],
+        sites_supplied_explicit=origins["supplied_explicit"],
+        sites_supplied_depth=origins["supplied_depth"],
+        sites_supplied_unknown=origins["supplied_unknown"],
+        sites_assumed=counts["assumed_reference"],
+        sites_estimated=sum(c.origin == "estimated" and c.call == "assumed_reference" for c in calls),
+        sites_undetermined=sum(c.undetermined for c in calls),
+        sites_filtered=origins["filtered"], sites_not_covered=counts["not_covered"])
 
 
 def _standard_caveats(gd: GeneData, calls: Sequence[SiteCall], bundle: Bundle) -> list[str]:
@@ -988,8 +1003,7 @@ def _report_phenotype(out: PgxGene, gd: GeneData, calls: Sequence[SiteCall],
     any_undet = any(c.undetermined for c in calls)
     agreed = phens.pop() if len(phens) == 1 else None
     # D18: when exactly one candidate has the top match score, its phenotype is reported -
-    # the call a standard pharmacogenomic tool makes from unphased data - while every other
-    # candidate stays in the output. A tied top score still reports no phenotype (D12).
+    # unless the result is withheld. A tie cannot resolve disagreement.
     conv = next((c for c in cands if c.conventional), None)
     reported = agreed if agreed is not None else (conv.phenotype if conv else None)
     normal = _normal_phenotype(gd)
@@ -1279,7 +1293,7 @@ def _dpyd_activity(gd: GeneData, calls: Sequence[SiteCall], cav: list[str]) -> _
     normal: list[PgxVariant] = []
     for name, i, k in entries:
         c = calls[i]
-        assert c.genotype is not None  # only measured or assumed calls supply copies
+        assert c.genotype is not None  # only determined sites supply copies
         v = PgxVariant(allele=name, site=_site_label(c.site), genotype="/".join(c.genotype),
                        zygosity="homozygous" if k == 2 else "heterozygous",
                        activity=gd.activity.get(name))
@@ -1429,7 +1443,13 @@ def call_gene(ctx: _Ctx, gd: GeneData, full: bool) -> PgxGene:
         out.caveats.append("For repeated calls of the same allele, one call passed the "
                            "filters and had the best support from genotype quality and "
                            "read depth. Only that call was used. Confidence is at most moderate.")
-    if ctx.track and out.sites_assumed:
+    if note := out.supplied_note():
+        out.caveats.insert(0, note)
+    if out.sites_filtered:
+        out.caveats.append(f"Defining sites excluded by the filter mask: {out.sites_filtered}.")
+    if any(c.origin == "estimated" and c.undetermined for c in calls):
+        out.caveats.append("Estimated depth alone leaves sites unread on this non-WGS-like genome.")
+    if out.sites_estimated:
         out.caveats.append("The assumed sites have estimated coverage from nearby depths. "
                            "That estimate cannot confirm their genotypes.")
     return out
@@ -1475,6 +1495,8 @@ def _build_response(gene: str | None) -> PgxOut:
         "pharmcat_version": prov.get("pharmcat_version"),
     })
     with closing(config.connect_ro("genome")) as conn:
+        # Read all defining rows and their guarded origins from one generation.
+        conn.execute("BEGIN")
         ctx = _Ctx(conn, bundle)
         wgs, track = ctx.wgs, ctx.track
         genome = PgxGenomeInfo(
@@ -1511,11 +1533,12 @@ async def pharmacogenomics(gene: str | None = None) -> PgxOut | ErrorOut:
     """Use when the user asks how their genes may affect their response to medicines
     (clopidogrel, statins, warfarin, thiopurines). Milliseconds.
     Covers CYP2C19, CYP2C9, TPMT, NUDT15, SLCO1B1, DPYD, CYP3A5, UGT1A1, plus
-    single-site VKORC1, ABCG2 and CYP4F2. Per gene: the defining-site calls with
-    `sites_assumed`/`sites_undetermined`/`sites_not_covered` counts, every CPIC
-    diplotype the unphased calls allow, and a `phenotype`: the one all candidates share,
-    else the top-scoring candidate's (`conventional_call`), with `phenotype_candidates`
-    and an `ambiguity` note. A tie across phenotypes leaves the result unresolved.
+    single-site VKORC1, ABCG2 and CYP4F2. Per gene, `sites_measured` counts direct
+    genotype calls. `sites_supplied_reference` counts references inferred from
+    regional coverage. Assumed and undetermined sites are counted separately.
+    Lists up to 20 consistent diplotypes with totals. Reports a shared phenotype
+    or a unique best match (`conventional_call`), with `phenotype_candidates` and `ambiguity`.
+    A tie cannot resolve disagreement.
     Unread defining sites can withhold a normal result. Drug pairs carry CPIC
     level, the guideline link, `recommendation`
     (CPIC's text for that phenotype, dosing included), `implication` and
@@ -1527,7 +1550,7 @@ async def pharmacogenomics(gene: str | None = None) -> PgxOut | ErrorOut:
     Failures: an unknown gene symbol is a not_found error listing the supported and
     not-callable genes. A supported gene without readable sites has confidence
     `not_determined`. A gene outside the panel can be listed under `not_callable`.
-    Report what was assumed and what is ambiguous, and give CPIC's `recommendation`
+    Report inferred, assumed and ambiguous evidence and give CPIC's `recommendation`
     for the phenotype as returned. Cite the guideline link and keep alternatives
     conditional. Separate published guidance from personal instructions. Never tell
     someone to start, stop or change medication. Recommend confirming medication
