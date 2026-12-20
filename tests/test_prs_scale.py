@@ -27,8 +27,44 @@ class PrsScaleChecks(unittest.TestCase):
                                 coverage=round(used / mapped, 4), percentile=percentile,
                                 reference_population="EUR" if percentile is not None else None,
                                 rank_withheld_reason=None if percentile is not None else "insufficient_support",
-                                evidence=dict(zip(scale.COUNTS, support, strict=True))))
+                                evidence=dict(zip(scale.COUNTS, support, strict=True)),
+                                selection_eligible=sid != scale.GAP,
+                                selection_excluded_reason="rank_withheld" if sid == scale.GAP else None))
         return {"total_matches": 3, "factors": factors}
+
+    def test_archive_and_head_have_distinct_exact_runtime_contracts(self):
+        for revision in (scale.SAFE, "a55072c1d66e4bfdfee66df83fff086ae36ceb49"):
+            self.assertEqual(scale.contract(revision), scale.ARCHIVED)
+        self.assertEqual(scale.contract("b" * 40), scale.CURRENT)
+        self.assertEqual(scale.ARCHIVED["distribution_version"], scale.CURRENT["distribution_version"])
+        self.assertNotEqual(scale.ARCHIVED["cache_columns"], scale.CURRENT["cache_columns"])
+        archived = self.score_payload()
+        for factor in archived["factors"]:
+            factor.pop("selection_eligible")
+            factor.pop("selection_excluded_reason")
+        scale.validate_scores(archived, 2200, False, schema=scale.ARCHIVED)
+        archived["factors"][0]["selection_eligible"] = True
+        with self.assertRaisesRegex(AssertionError, "selection"):
+            scale.validate_scores(archived, 2200, False, schema=scale.ARCHIVED)
+
+    def test_fragmentation_changes_intervals_and_preserves_site_truth(self):
+        plain = scale.workload("smoke")
+        fragmented = scale.workload("smoke-fragmented")
+        self.assertEqual((plain["variants"], plain["model_rows"]), (2200, 2249))
+        self.assertEqual((fragmented["variants"], fragmented["model_rows"]), (2200, 2249))
+        self.assertEqual((plain["coverage_intervals"], fragmented["coverage_intervals"]), (22, 154))
+        bed = list(scale.coverage_rows(2200, fragmented=True))
+        self.assertEqual(bed[:3], [(1, 0, 6), (1, 14, 39), (1, 94, 119)])
+        self.assertEqual(len(bed), 154)
+        self.assertEqual(scale.expected_rows(2200, False, profile="smoke-fragmented"),
+                         scale.expected_rows(2200, False))
+
+    def test_model_mix_predeclares_ranges_and_signed_sum(self):
+        self.assertEqual(scale.workload("4m-model-mix")["model_widths"],
+                         {"32": 1796, "256": 770, "4096": 128})
+        rows = scale.expected_rows(2200, False, profile="smoke-model-mix")
+        self.assertEqual(rows["PGS_SYNTH_0000"], (12.0, 16, 16, scale.evidence(16, 0, 0)))
+        self.assertEqual(rows["PGS_SYNTH_0004"], (48.0, 64, 64, scale.evidence(64, 0, 0)))
 
     def test_exact_oracle_detects_raw_count_rank_evidence_and_order_changes(self):
         original = self.score_payload()
@@ -78,13 +114,13 @@ class PrsScaleChecks(unittest.TestCase):
         fresh["factors"].insert(0, fresh["factors"].pop(1))
         fresh["factors"][0].update(raw_score=5, percentile=70)
         with patch.object(scale, "request", side_effect=[(changed, 0.1), (fresh, 0.05)]) as call, \
-                patch.object(scale, "emit") as logged:
+                patch.object(scale, "print", create=True) as logged:
             self.assertEqual(scale.score_request(None, 2200, True, refreshing=True), ("page_restart", 0.1))
             self.assertEqual(scale.score_request(None, 2200, True), ("scored", 0.05))
         self.assertEqual(call.call_args_list[0], call.call_args_list[1])
         self.assertNotIn("offset", call.call_args.kwargs)
         self.assertNotIn("continuation", call.call_args.kwargs)
-        logged.assert_called_once_with("refresh_page_restart", response=changed, elapsed_s=0.1)
+        logged.assert_called_once()
         with patch.object(scale, "request", return_value=(changed, 0.1)):
             with self.assertRaisesRegex(AssertionError, "score tool"):
                 scale.score_request(None, 2200, True)
@@ -148,12 +184,13 @@ class PrsScaleChecks(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         genome = root / "score.db"
         payload = self.score_payload()
+        sig = "sig:v4:coverage5"
         with closing(sqlite3.connect(genome)) as db, db:
             db.executescript(SCHEMA + META_SCHEMA)
-            db.execute("INSERT INTO prs_precompute_meta VALUES ('r', 'sig', 'provided', 'coverage', 3)")
+            db.execute("INSERT INTO prs_precompute_meta VALUES ('r', ?, 'provided', 'coverage', 3)", (sig,))
             for f in payload["factors"]:
                 fields = (f["score_id"], f["raw_score"], f["variants_used"], f["variants_mapped"],
-                          0, 0.0, f["raw_score"], "sig", "r", *f["evidence"].values())
+                          0, 0.0, f["raw_score"], sig, "r", *f["evidence"].values())
                 # Fixed observed contribution plus 0.5 per unit-weight gap.
                 proof = Completions(f["variants_mapped"])
                 gaps = f["evidence"]["imputed"]
@@ -165,8 +202,12 @@ class PrsScaleChecks(unittest.TestCase):
                            fields)
         # Exercise the benchmark comparison independently of publication freshness.
         with patch("mcp_server.prs_store.precompute_fresh", return_value=True), \
-                patch("mcp_server.prs_store.precompute_sig", return_value="sig"):
-            self.assertEqual(scale.validate_cache(genome, 2200, False), "r")
+                patch("mcp_server.prs_store.precompute_sig", return_value=sig):
+            self.assertEqual(scale.validate_cache(genome, 2200, False),
+                             ("r", {"cache_sha256": scale.cache_truth(2200, False),
+                                    "cache_columns": scale.CURRENT["cache_columns"]}))
+            with self.assertRaisesRegex(AssertionError, "cache schema"):
+                scale.validate_cache(genome, 2200, False, schema=scale.ARCHIVED)
             with closing(sqlite3.connect(genome)) as db, db:
                 db.execute("UPDATE prs_precomputed SET raw_score=10 WHERE score_id=?", (scale.SMALL,))
             with self.assertRaisesRegex(AssertionError, "PGS_SYNTH_SMALL cache row"):

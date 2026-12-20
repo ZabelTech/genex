@@ -2,7 +2,8 @@
 
 import argparse
 import asyncio
-from contextlib import closing
+from contextlib import closing, contextmanager
+import gc
 import gzip
 import hashlib
 import io
@@ -66,6 +67,42 @@ def validate_projection(view, outcomes, layout, *, recovered=False):
     if recovered and (view["elapsed_total"] is not None or any(
             row["elapsed"] is not None or "progress" in row for row in view["phases"])):
         raise AssertionError("recovered phase timing")
+
+
+def trial_order(roles, repeat, start):
+    """Alternate starts without changing the meaning of either role."""
+    order = list(roles)
+    if len(order) == 2 and (repeat % 2 == 0) != (start == "candidate"):
+        order.reverse()
+    return order
+
+
+@contextmanager
+def observe_gc(enabled):
+    result = {}
+    if not enabled:
+        yield result
+        return
+    collections = 0
+    gc_s = 0.0
+    began = time.monotonic()
+
+    def record(phase, _info):
+        nonlocal collections, gc_s, began
+        if phase == "start":
+            began = time.monotonic()
+        else:
+            collections += 1
+            gc_s += time.monotonic() - began
+
+    started = time.monotonic()
+    gc.callbacks.append(record)
+    try:
+        yield result
+    finally:
+        gc.callbacks.remove(record)
+        wall = time.monotonic() - started
+        result.update(collections=collections, wall_s=wall, gc_s=gc_s, non_gc_s=wall - gc_s)
 
 
 def sites(n, chrom):
@@ -134,7 +171,7 @@ async def queries(n):
     return median(timings), len(timings)
 
 
-def measure(n, layout):
+def measure(n, layout, gc_diagnostics=False):
     # Import the snapshot under test, never modules or data from the caller's checkout.
     repo = Path.cwd()
     if repo == ROOT or not Path("scale.vcf.gz").is_file() or Path("uploads").exists():
@@ -146,7 +183,8 @@ def measure(n, layout):
 
     if Path(webapp.__file__).resolve().parent != repo or config.SCRIPT_DIR != repo:
         raise RuntimeError("worker imported code outside the trial archive")
-    with TestClient(webapp.app, follow_redirects=False) as client, open("scale.vcf.gz", "rb") as vcf:
+    with (observe_gc(gc_diagnostics) as timing,
+          TestClient(webapp.app, follow_redirects=False) as client, open("scale.vcf.gz", "rb") as vcf):
         client.cookies.set("genoscope_session", webapp.mcp_auth_server.make_session("benchmark"))
         start = time.perf_counter()
         reply = client.post("/upload", files={"file": ("scale.vcf.gz", vcf, "application/gzip")})
@@ -180,10 +218,11 @@ def measure(n, layout):
     Path("measure.json").write_text(json.dumps(dict(
         upload_s=elapsed, peak_kib=peak, query_s=latency, published=True,
         variant_rows=counts[0], rsid_rows=counts[1], phases=outcomes, phase_layout=layout, typed_queries=query_count,
+        **({"gc": timing} if gc_diagnostics else {}),
     )))
 
 
-def trial(work, revision, n, layout):
+def trial(work, revision, n, layout, gc_diagnostics=False):
     with tempfile.TemporaryDirectory(dir=work) as tmp:
         repo = Path(tmp)
         with tarfile.open(fileobj=io.BytesIO(subprocess.check_output(
@@ -194,13 +233,14 @@ def trial(work, revision, n, layout):
                    PYTHONHASHSEED="37", PYTHONNOUSERSITE="1", PYTHONPATH=str(HERE.parent / "isolated"),
                    GENOSCOPE_REQUIRE_AUTH="1", GENOSCOPE_AS_SIGNING_KEY=secrets.token_hex(32),
                    GENOSCOPE_ALLOWED_SUBJECTS="benchmark", GENOSCOPE_USAGE_LOG="off")
-        subprocess.run([sys.executable, HERE, "--worker", "--variants", str(n),
-                        "--phase-layout", layout], cwd=repo,
-                       env=env, check=True, timeout=1500)
+        command = [sys.executable, HERE, "--worker", "--variants", str(n), "--phase-layout", layout]
+        if gc_diagnostics:
+            command.append("--gc-diagnostics")
+        subprocess.run(command, cwd=repo, env=env, check=True, timeout=1500)
         return json.loads((repo / "measure.json").read_text())
 
 
-def benchmark(n, baseline, declared):
+def benchmark(n, baseline, declared, start="baseline", gc_diagnostics=False):
     try:
         baseline = subprocess.check_output(
             ["git", "rev-parse", "--verify", "--end-of-options", f"{baseline}^{{commit}}"],
@@ -214,8 +254,10 @@ def benchmark(n, baseline, declared):
     os.sched_setaffinity(0, cpus)
     candidate = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     print(f"python -m tests.check_scale --variants {n} --baseline {baseline} | {candidate=} seed=37 "
-          f"{platform.platform()} {cpus=} Python {platform.python_version()}", flush=True)
-    layouts = {"baseline": baseline_layout(baseline, declared), "candidate": CURRENT}
+          f"{platform.platform()} {cpus=} Python {platform.python_version()} "
+          f"{start=} {gc_diagnostics=} scope=unscored", flush=True)
+    layouts = {"baseline": baseline_layout(baseline, declared), "candidate": baseline_layout(candidate)}
+    roles = {"baseline": baseline, "candidate": candidate}
     results = {"baseline": [], "candidate": []}
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
@@ -225,14 +267,15 @@ def benchmark(n, baseline, declared):
         for path in sorted(source.rglob("*")):
             if path.is_file():
                 print(path.relative_to(source), hashlib.sha256(path.read_bytes()).hexdigest(), flush=True)
-        for index in range(RUNS):
-            for name, revision in (("baseline", baseline), ("candidate", candidate)):
+        for index in range(1, RUNS + 1):
+            for name in trial_order(roles, index, start):
+                revision = roles[name]
                 try:
-                    metrics = trial(work, revision, n, layouts[name])
+                    metrics = trial(work, revision, n, layouts[name], gc_diagnostics)
                 except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-                    raise RuntimeError(f"{name} trial {index + 1} ({revision}): {exc}") from exc
+                    raise RuntimeError(f"{name} trial {index} ({revision}): {exc}") from exc
                 results[name].append(metrics)
-                print(name, index + 1, metrics, flush=True)
+                print(name, index, metrics, flush=True)
     for key in ("upload_s", "peak_kib", "query_s"):
         base, current = [median(run[key] for run in runs) for runs in results.values()]
         warning = "::warning::" if current > 1.2 * base else ""
@@ -245,11 +288,14 @@ if __name__ == "__main__":
     parser.add_argument("--baseline", default=BASE, help="local comparison revision (default: %(default)s)")
     parser.add_argument("--baseline-layout", choices=LAYOUTS, help="override baseline phase layout")
     parser.add_argument("--phase-layout", choices=LAYOUTS, default=CURRENT, help=argparse.SUPPRESS)
+    parser.add_argument("--start", choices=("baseline", "candidate"), default="baseline",
+                        help="role run first in the first pair")
+    parser.add_argument("--gc-diagnostics", action="store_true", help="time in-process Python garbage collection")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not 66 <= args.variants <= VARIANTS:
         parser.error("expected 66 to 4000000 variants")
     if args.worker:
-        measure(args.variants, args.phase_layout)
+        measure(args.variants, args.phase_layout, args.gc_diagnostics)
     else:
-        benchmark(args.variants, args.baseline, args.baseline_layout)
+        benchmark(args.variants, args.baseline, args.baseline_layout, args.start, args.gc_diagnostics)
