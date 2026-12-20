@@ -39,7 +39,7 @@ from typing import IO, Literal, Unpack
 from fastapi import FastAPI, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.templating import Jinja2Templates
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 import ncbi_eutils as ncbi
@@ -395,12 +395,13 @@ def parse_to_sqlite(
 @contextmanager
 def _query_lines(vcf: Path, fmt: str) -> Iterator[IO[str]]:
     # Never spool attacker-controlled diagnostics on the system temp mount.
+    seconds = admission.timeout(vcf.parent, PIPELINE_TIMEOUT)
     proc = subprocess.Popen(
         ["bcftools", "query", "-f", fmt, str(vcf)],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
     )
     assert proc.stdout is not None
-    watchdog = threading.Timer(admission.timeout(vcf.parent, PIPELINE_TIMEOUT), lambda: proc.kill())
+    watchdog = threading.Timer(seconds, lambda: proc.kill())
     try:
         watchdog.start()
         yield proc.stdout
@@ -469,7 +470,11 @@ def _write_variants(
         with _query_lines(vcf, fmt) as lines:
             batch: list[_VariantRow] = []
             aliases: list[tuple[str, int]] = []
-            for line in lines:
+            batch_bytes = 0
+            for line in iter(lambda: lines.readline(16 * admission.MiB + 1), ""):
+                if len(line) > 16 * admission.MiB:
+                    raise admission.Full("query record")
+                batch_bytes += len(line)
                 line = line.rstrip("\n")
                 if not line:
                     continue
@@ -488,7 +493,9 @@ def _write_variants(
                               submitted, status, ref, alt, _float_or_none(qual), filt,
                               _none_if_dot(gt), dp, gq, info))
                 aliases.extend((alias, total) for alias in matches[1:])
-                if len(batch) >= INSERT_BATCH:
+                if len(batch) >= INSERT_BATCH or batch_bytes >= 16 * admission.MiB:
+                    batch_bytes = 0
+                    admission.timeout(db_path.parent.parent, PIPELINE_TIMEOUT)
                     _insert_variants(conn, batch, aliases)
                     if progress_cb:
                         progress_cb(total)
@@ -544,6 +551,8 @@ def _run_step(job_id: str, phase: Phase, log_path: Path, job_dir: Path,
                     raise admission.Full("full text")
     command = admission.prefix(job_dir, phase, articles=articles)
     with prs_lock.volume(job_dir.parent) as fd, open(log_path, "a") as logfh:
+        if logfh.tell() >= 4 * admission.MiB:
+            raise admission.Full("log")
         logfh.write(f"\n=== {phase}: {script} {' '.join(args)} ===\n")
         logfh.flush()
         status = subprocess.run(
@@ -856,6 +865,7 @@ class _Upload:
         # the post-normalization variant count live, while still teeing to run.log.
         self.log(f"Launching annotate_vcf.sh on {input_path.name} ...")
         output = self.directory / _ARTIFACTS["vcf"][0]
+        seconds = admission.timeout(self.directory, PIPELINE_TIMEOUT)
         proc = subprocess.Popen(
             [*admission.prefix(self.directory, "annotate"), "bash", str(ANNOTATE), str(input_path), str(output), str(bundle.fasta), str(bundle.dbsnp)],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=str(self.directory),
@@ -874,12 +884,12 @@ class _Upload:
             timed_out.set()
             _stop_pipeline()
 
-        watchdog = threading.Timer(admission.timeout(self.directory, PIPELINE_TIMEOUT), _kill_on_timeout)
+        watchdog = threading.Timer(seconds, _kill_on_timeout)
         try:
             assert proc.stdout is not None
-            with proc.stdout, open(self.log_path, "a") as logfh:
+            with proc.stdout as output_stream, open(self.log_path, "a") as logfh:
                 watchdog.start()
-                for line in proc.stdout:
+                for line in iter(lambda: output_stream.readline(CHUNK), ""):
                     if logfh.tell() + len(line.encode()) > 4 * admission.MiB:
                         raise admission.Full("log")
                     logfh.write(line)
@@ -1112,7 +1122,9 @@ def _read_log_tail(job_dir: Path) -> str:
     log_path = job_dir / "run.log"
     if not log_path.is_file():
         return ""
-    lines = log_path.read_text(errors="replace").splitlines()
+    with log_path.open("rb") as stream:
+        stream.seek(max(0, os.fstat(stream.fileno()).st_size - 65536))
+        lines = stream.read(65536).decode(errors="replace").splitlines()
     return "\n".join(lines[-LOG_TAIL_LINES:])
 
 
@@ -1281,7 +1293,8 @@ def _storage_response(exc: OSError) -> HTTPException:
     if isinstance(exc, BlockingIOError):
         return HTTPException(409, "Upload or cleanup in progress. Check current status before retrying.")
     if admission.storage_fault(exc):
-        return HTTPException(507, "Upload storage or retention limit reached. Check space and inodes, "
+        area = exc.area if isinstance(exc, admission.Full) else "storage"
+        return HTTPException(507, f"Upload {area} limit reached. Check space and inodes, "
                             "finish downloads and verify backups before removing any results.")
     return HTTPException(503, "Cannot verify upload storage. Check current status and storage before retrying.")
 
@@ -1290,7 +1303,7 @@ def _storage_response(exc: OSError) -> HTTPException:
 async def receive_upload(request: Request) -> dict[str, str]:
     try:
         prs_lock.service_owner(UPLOADS)
-        lease = admission.Lease(UPLOADS, "upload").reserve()
+        lease = await asyncio.to_thread(admission.Lease(UPLOADS, "upload").reserve)
         try:
             async with asyncio.timeout(admission.limits.intake):
                 with ExitStack() as stack:
@@ -1304,6 +1317,8 @@ async def receive_upload(request: Request) -> dict[str, str]:
         except BaseException:
             lease.release()
             raise
+    except ClientDisconnect as exc:
+        raise HTTPException(400, "Upload interrupted. Check current status before retrying.") from exc
     except TimeoutError as exc:
         raise HTTPException(408, "Upload timed out. Check current status and retry.") from exc
     except OSError as exc:

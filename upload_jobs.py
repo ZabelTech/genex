@@ -6,6 +6,7 @@ for jobs recovered from disk.
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import tempfile
 from contextlib import ExitStack
@@ -40,7 +41,11 @@ class Enrichment:
         record = {"job_id": directory.name, **asdict(self)}
         with (prs_lock.volume(directory.parent),
               (directory / "enrichment.json").open("x", encoding="utf-8") as out):
-            json.dump(record, out)
+            text = json.dumps(record)
+            if out.write(text) != len(text):
+                raise OSError("Short permission write")
+            out.flush()
+            os.fsync(out.fileno())
 
     @classmethod
     def load(cls, directory: Path) -> Enrichment:
@@ -242,6 +247,10 @@ class _Parts:
         if self.key in ("file", "coverage") and filename:
             stream = self.stack.enter_context(tempfile.TemporaryFile(dir=self.root))
             self.files[self.key] = UploadFile(stream, filename=filename)
+        elif self.key == "coverage" and filename == "":
+            # Browsers may submit an unselected optional file input. Count
+            # the part for duplicate detection and require an empty value.
+            self.scalar.clear()
         elif self.key in _PERMISSIONS | {"name", "sex", "age"} and filename is None:
             self.scalar.clear()
         else:
@@ -255,6 +264,8 @@ class _Parts:
             self.total_files += len(data)
             if self.files[self.key].file.write(data) != len(data):
                 raise OSError("Short spool write")
+        elif self.key == "coverage" and self.size:
+            raise HTTPException(400, "Missing upload filename.")
         elif self.size <= 4096:
             self.scalar.extend(data)
         else:
@@ -329,6 +340,8 @@ async def read_form(request: Request, stack: ExitStack, root: Path, limit: int) 
     maximum = 2 * limit + limits.framing
     if length is not None and length > maximum:
         raise HTTPException(413, "Request too large.")
+    if len(headers["content-type"]) > 4096 or headers.get("content-encoding", "identity") != "identity":
+        raise HTTPException(400, "Invalid upload encoding.")
     content = Message()
     content["Content-Type"] = headers["content-type"]
     boundary = content.get_boundary() or ""

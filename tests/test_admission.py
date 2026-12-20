@@ -310,3 +310,118 @@ threading.Event().wait()
         retry = self.post(body(("file", b"retry")))
         self.assertEqual(retry.status_code, 202)
         self.assertFalse(webapp.Enrichment.load(self.uploads / retry.json()["job_id"]).remote_dbsnp)
+
+    def test_idle_upload_times_out_and_never_queues(self):
+        async def stalled():
+            scope = {"type": "http", "method": "POST", "path": "/upload", "query_string": b"",
+                     "headers": [(b"content-type", TYPE.encode())]}
+            messages = []
+
+            async def receive():
+                await asyncio.Event().wait()
+
+            async def send(message):
+                messages.append(message)
+
+            await asyncio.wait_for(webapp.app(scope, receive, send), 5)
+            self.assertEqual(messages[0]["status"], 408)
+
+        with patch.object(admission, "limits", replace(admission.limits, idle=1)):
+            asyncio.run(stalled())
+        self.assertFalse(webapp._jobs)
+        self.assertEqual(self.post(body(("file", b"retry"))).status_code, 202)
+
+    def test_running_worker_keeps_slot_even_during_registry_reset(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        def run(job, path):
+            entered.set()
+            release.wait(10)
+            webapp._set(job, state="error")
+
+        data = body(("file", b"data"))
+        with ThreadPoolExecutor(max_workers=1) as pool, patch.object(webapp, "_executor", pool), \
+                patch.object(webapp, "_run_job_body", run):
+            try:
+                self.assertEqual(self.post(data).status_code, 202)
+                self.assertTrue(entered.wait(5))
+                with webapp._jobs_lock:
+                    webapp._jobs.clear()
+                self.assertEqual(asyncio.run(self.stream([data])), (409, 0))
+            finally:
+                release.set()
+        self.assertEqual(self.post(data).status_code, 202)
+
+    def test_storage_loss_inside_optional_work_aborts_pending_publication(self):
+        from tests.test_review_ingest import VCF, synthetic_annotation
+
+        job = self.uploads / "pending"
+        job.mkdir()
+        source = job / "input.vcf"
+        source.write_text(VCF)
+
+        def step(job_id, phase, *args):
+            if phase == "allele_freq":
+                raise OSError(errno.ENOSPC, "injected")
+            return 0
+
+        with admission.hold(self.uploads, "upload", directory=job), synthetic_annotation(job), \
+                patch.object(webapp, "_run_step", step):
+            webapp._run_job_body(job.name, source)
+        status = self.http.get("/status/pending").json()
+        self.assertEqual((status["state"], status["downloads"]), ("error", []))
+        self.assertIn("Storage", status["message"])
+        self.assertEqual(publication.resolve(self.uploads), self.old)
+
+    def test_refresh_accounts_for_growth_and_releases_after_failure(self):
+        from mcp_server import prs_refresh
+
+        with patch.object(admission, "limits", replace(admission.limits, retained=admission.limits.refresh)):
+            with self.assertRaises(admission.Full):
+                with publication.refresh_writer(self.path):
+                    self.fail("overcommitted permanent refresh growth")
+        with patch.object(admission, "probe", return_value=(0, 0, 4096)):
+            with self.assertRaises(admission.Full):
+                with publication.refresh_writer(self.root / "direct.db"):
+                    self.fail("overcommitted direct genome")
+        with self.assertRaisesRegex(RuntimeError, "injected"):
+            with publication.refresh_writer(self.path):
+                self.assertTrue(prs_refresh.command_prefix.get())
+                with self.assertRaises(BlockingIOError):
+                    with publication.refresh_writer(self.path):
+                        self.fail("overlapping refresh")
+                raise RuntimeError("injected")
+        self.assertFalse(prs_refresh.command_prefix.get())
+        with publication.refresh_writer(self.path):
+            self.assertTrue(prs_refresh.command_prefix.get())
+
+    def test_reject_changed_or_unknown_storage_without_following_links(self):
+        with self.assertRaises(ValueError):
+            replace(admission.limits, jobs=0)
+        data = body(("file", b"data"))
+        link = self.uploads / "old" / "link"
+        link.symlink_to(self.root)
+        self.assertEqual(asyncio.run(self.stream([data])), (503, 0))
+        link.unlink()
+        with admission.hold(self.uploads, "upload") as lease:
+            alias = self.root / "alias"
+            alias.symlink_to(self.uploads)
+            with self.assertRaises(BlockingIOError):
+                with admission.hold(alias, "upload"):
+                    self.fail("aliased uploads bypassed slot")
+            with patch.object(admission, "identity", return_value=(-1, -1)):
+                with self.assertRaises(OSError):
+                    lease.check()
+        self.assertEqual(self.post(data).status_code, 202)
+
+    def test_browser_empty_optional_file_does_not_authorize_payload(self):
+        def form(value):
+            return body(("file", b"sample"), ("coverage", value)).replace(b"coverage.vcf", b"")
+
+        self.assertEqual(self.post(form(b"unexpected")).status_code, 400)
+        response = self.post(form(b""))
+        self.assertEqual(response.status_code, 202)
+        self.assertIsNone(webapp._coverage_track(self.uploads / response.json()["job_id"]))

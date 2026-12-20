@@ -324,7 +324,9 @@ def refresh_writer(genome: Path) -> Iterator[tuple[int, ...]]:
     with (prs_lock.genome_writer(path), prs_lock.job_lock(path.parent, exclusive=False),
           admission.hold(root, "refresh", directory=path.parent, managed=managed)):
         command = admission.prefix(path.parent, "refresh")
-        if path.stat().st_size > int(command[5]):
+        log = path.parent / "prs_refresh.log"
+        if (path.stat().st_size > admission.refresh_limit(path.parent)
+                or log.is_symlink() or (log.exists() and log.stat().st_size > admission.MiB - 1024)):
             raise admission.Full("refresh")
         token = prs_refresh.command_prefix.set(command)
         try:
@@ -454,8 +456,15 @@ def _switch(uploads: Path, job: str, *, publishing: bool, adopt_legacy: bool = F
             _check(not any(p.is_dir() and p.name != job for p in uploads.iterdir()))
         _check(previous.state != "unavailable")
 
+    from . import admission
+
     inode = path.stat().st_ino
     with closing(_open(path, "ro" if live else "rw")) as db, db:
+        if publishing and admission.current(path.parent):
+            admission.recheck(path.parent)
+            pages = admission.limits.database // db.execute("PRAGMA page_size").fetchone()[0]
+            if not pages or db.execute(f"PRAGMA max_page_count={pages}").fetchone()[0] > pages:
+                raise admission.Full("result database")
         if not live:
             db.execute("PRAGMA synchronous=FULL")
             db.execute("BEGIN IMMEDIATE")
@@ -490,6 +499,8 @@ def _switch(uploads: Path, job: str, *, publishing: bool, adopt_legacy: bool = F
         _check(reader.execute("PRAGMA quick_check(1)").fetchone()[0] == "ok")
         _sync_directory(path.parent)
         selected._verify_file(path)
+        if publishing:
+            admission.recheck(path.parent)
         _advance(uploads, selected)
     return selected
 

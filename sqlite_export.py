@@ -125,6 +125,7 @@ class SQLiteDownload(Response):
 
     def _prepare(self, stop: Event) -> tuple[BinaryIO, str]:
         job = self.source.parent
+        prs_lock.service_owner(job.parent)
         with ExitStack() as stack:
             stack.enter_context(prs_lock.job_lock(job, exclusive=False))
             uri = self.source.resolve().as_uri() + "?mode=ro"
@@ -134,9 +135,11 @@ class SQLiteDownload(Response):
                 prs_store.require_exportable_scores(db)
                 pages = db.execute("PRAGMA page_count").fetchone()[0]
                 image = pages * db.execute("PRAGMA page_size").fetchone()[0]
-                stack.enter_context(admission.hold(job.parent, "export", image=image, directory=job))
+                lease = stack.enter_context(
+                    admission.hold(job.parent, "export", image=image, directory=job))
                 with tempfile.TemporaryDirectory(dir=job, prefix=_PREFIX) as scratch:
                     path = Path(scratch) / "snapshot.sqlite"
+                    lease.check()
                     _backup(db, path, stop)
                     db.rollback()
                     # Reopen only the main file. A sidecar must never be needed.
@@ -166,11 +169,14 @@ class SQLiteDownload(Response):
             try:
                 stream, etag = await anyio.to_thread.run_sync(self._prepare, stop)
             except (OSError, sqlite3.Error, GenoscopeError) as exc:
-                full = (getattr(exc, "errno", None) in (errno.ENOSPC, errno.EDQUOT)
-                        or getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL)
                 if not stop.is_set():
-                    error = JSONResponse({"detail": "Cannot prepare SQLite download. Please retry."},
-                                         status_code=409 if isinstance(exc, BlockingIOError) else 507 if full else 503)
+                    if isinstance(exc, BlockingIOError):
+                        status, detail = 409, "Download busy. Wait for the current download to finish."
+                    elif admission.storage_fault(exc):
+                        status, detail = 507, "Snapshot limit reached. Check database size, free space and inodes."
+                    else:
+                        status, detail = 503, "Cannot prepare SQLite download. Please retry."
+                    error = JSONResponse({"detail": detail}, status_code=status)
                     await error(scope, receive, send)
                 return
             with stream:

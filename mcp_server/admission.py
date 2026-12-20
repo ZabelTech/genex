@@ -61,12 +61,13 @@ _live: weakref.WeakValueDictionary[tuple[Key, Kind], Lease] = weakref.WeakValueD
 
 class Full(OSError):
     def __init__(self, area: str):
+        self.area = area
         super().__init__(errno.ENOSPC, f"Insufficient {area} capacity")
 
 
 def storage_fault(error: BaseException) -> bool:
     return (getattr(error, "errno", None) in (errno.ENOSPC, errno.EDQUOT, errno.EFBIG, errno.EIO)
-            or getattr(error, "sqlite_errorcode", 0) & 255 in
+            or (getattr(error, "sqlite_errorcode", 0) or 0) & 255 in
             (sqlite3.SQLITE_FULL, sqlite3.SQLITE_IOERR))
 
 
@@ -100,7 +101,8 @@ def inventory(directory: Path, device: int) -> tuple[int, int]:
 
 def probe(root: Path) -> tuple[int, int, int]:
     fs = os.statvfs(root)
-    if fs.f_files <= 0 or fs.f_frsize <= 0 or min(fs.f_bavail, fs.f_favail) < 0:
+    if (fs.f_files <= 0 or fs.f_frsize <= 0 or min(fs.f_bavail, fs.f_favail) < 0
+            or fs.f_favail > fs.f_files or fs.f_bavail > fs.f_blocks):
         raise OSError("Unknown storage limits")
     return fs.f_bavail * fs.f_frsize, fs.f_favail, fs.f_frsize
 
@@ -146,32 +148,38 @@ class Lease:
         return 0, 0
 
     def _retention(self, leases: list[Lease]) -> None:
-        size = count = jobs = 0
+        size = count = jobs = control_size = control_count = 0
         pending = None
         growth = None
         for other in leases:
             if other.key == self.key and other.managed:
                 if other.kind == "upload":
-                    pending = other.directory
+                    pending = other.directory.name if other.directory else None
                     size += limits.job
                     count += limits.files
                     jobs += 1
                 elif other.kind == "refresh":
-                    growth = other.directory
+                    growth = other.directory.name if other.directory else None
                     size += limits.refresh
                     count += 128
         with os.scandir(self.root) as entries:
             for entry in entries:
                 if entry.is_symlink():
                     raise OSError("Unexpected upload link")
-                if not entry.is_dir(follow_symlinks=False):
-                    continue
                 path = Path(entry.path)
-                if path == pending:
+                if not entry.is_dir(follow_symlinks=False):
+                    # Control files and abandoned temporary replacements.
+                    occupied, files = inventory(path, self.key[0])
+                    control_size += occupied
+                    control_count += files
+                    if control_size > 15 * MiB or control_count > 120:
+                        raise Full("owner control")
+                    continue
+                if path.name == pending:
                     continue
                 jobs += 1
                 used, files = inventory(path, self.key[0])
-                if path == growth and (used + limits.refresh > limits.job or files + 128 > limits.files):
+                if path.name == growth and (used + limits.refresh > limits.job or files + 128 > limits.files):
                     raise Full("refresh")
                 size += used
                 count += files
@@ -223,7 +231,14 @@ def current(directory: Path) -> Lease | None:
     key = identity(directory.parent)
     with _guard:
         lease = _live.get((key, "upload"))
-    return lease if lease and lease.directory == directory else None
+        # A mount swap during work must not turn a managed job into an
+        # unleased one. A resolved alias still identifies the same job.
+        if not lease and any(item.directory == directory for item in _live.values()
+                             if item.kind == "upload"):
+            raise Full("changed root")
+    if lease and lease.directory and lease.directory.name == directory.name:
+        return lease
+    return None
 
 
 def recheck(directory: Path) -> None:
@@ -261,6 +276,13 @@ def allowance(directory: Path, files: int) -> int:
 _STOP = 73
 
 
+def refresh_limit(directory: Path) -> int:
+    # DB, WAL and SHM (or rollback journal), plus a fixed-size service log
+    # allowance and empty lock sidecars. No upload log here.
+    _, _, unit = probe(directory)
+    return min(limits.database, (limits.refresh - MiB - 128 * unit) // 3)
+
+
 def prefix(directory: Path, role: str, *, articles: int = 0) -> tuple[str, ...]:
     """Serialize fixed fan-out stages. The isolated launcher enforces each cap.
 
@@ -272,10 +294,7 @@ def prefix(directory: Path, role: str, *, articles: int = 0) -> tuple[str, ...]:
     import sys
 
     if role == "refresh":
-        _, _, unit = probe(directory)
-        # One DB, WAL and SHM (or rollback journal), plus a fixed-size
-        # service event log and empty sidecar locks. No upload log here.
-        cap = min(limits.database, (limits.refresh - MiB - 128 * unit) // 3)
+        cap = refresh_limit(directory)
     elif role == "archive":
         cap = allowance(directory, 1)
     else:
