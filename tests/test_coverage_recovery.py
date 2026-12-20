@@ -165,6 +165,54 @@ class CoverageRecoveryTests(unittest.TestCase):
         self.assertEqual(build_prs_precomputed.main(self.args + ["--if-stale"]), 0)
         self.assertEqual(self.http.get(url).status_code, 200)
 
+    def test_orphaned_scores_cannot_erase_the_prior_track(self):
+        original = self.genome.read_bytes()
+        for change in (
+                "DELETE FROM prs_precomputed; UPDATE prs_precompute_meta SET coverage_source=NULL",
+                "DELETE FROM prs_precomputed; UPDATE prs_precompute_meta SET coverage_revision=NULL",
+                "UPDATE prs_precompute_meta SET coverage_source=NULL,coverage_revision=NULL",
+                "DROP TABLE prs_precompute_meta"):
+            with self.subTest(change=change):
+                self.genome.write_bytes(original)
+                with closing(sqlite3.connect(self.genome)) as db:
+                    self.assertGreater(db.execute(
+                        "SELECT sum(supplied_reference) FROM prs_precomputed").fetchone()[0], 0)
+                    db.executescript("DROP TABLE callable_regions; DROP TABLE callable_regions_meta;"
+                                     + change)
+                    for read in (coverage.verified_track, coverage.build_coverage_lookup,
+                                 lambda c: coverage.callable_status(c, [("1", 1)])):
+                        with self.assertRaises(GenoscopeError):
+                            read(db)
+                before = self.genome.read_bytes()
+                self.assertEqual(publication.resolve(self.uploads).state, "unavailable")
+                self.assertEqual(publication.direct(str(self.genome)).verified().state, "unavailable")
+                self.assertEqual(self.http.get("/download/Old/sqlite").status_code, 404)
+                self.assertEqual(inventory(self.root)["jobs"]["Old"]["decision"], "unknown")
+                self.assertEqual(build_prs_precomputed.main(self.args + ["--if-stale"]), 1)
+                self.assertEqual(before, self.genome.read_bytes())
+
+    def test_trackless_legacy_cache_refresh_and_current_cache_check(self):
+        clean = self.uploads / "Clean" / "result.sqlite"
+        with closing(sqlite3.connect(clean)) as db:
+            db.executescript("CREATE TABLE prs_precomputed(score_id,raw_score);"
+                             "INSERT INTO prs_precomputed VALUES ('legacy', 3)")
+            self.assertEqual(coverage.verified_track(db), (None, None))
+        publication.activate(self.uploads, "Clean")
+        args = ["--genome", str(clean), "--prs", str(self.prs), "--if-stale"]
+        self.assertEqual(build_prs_precomputed.main(args), 0)
+        self.assertTrue(prs_store.current_revision())
+        self.assertEqual(self.http.get("/download/Clean/sqlite").status_code, 200)
+        with closing(sqlite3.connect(clean)) as db:
+            plan = db.execute("EXPLAIN QUERY PLAN SELECT 1 FROM prs_precomputed WHERE "
+                              + coverage._TRACK_COUNTS + " LIMIT 1").fetchone()
+            self.assertIn("ix_track_counts", plan[-1])
+            self.assertEqual(coverage.verified_track(db), (None, None))
+            db.execute("DROP INDEX ix_track_counts")
+            self.assertEqual(coverage.verified_track(db), (None, None))
+            db.execute("UPDATE prs_precomputed SET estimated=1")
+            with self.assertRaises(GenoscopeError):
+                coverage.verified_track(db)
+
     def test_invalid_layout_legacy_scan_and_indexed_control(self):
         with closing(sqlite3.connect(self.genome)) as db:
             plan = db.execute("EXPLAIN QUERY PLAN SELECT 1 FROM callable_regions WHERE "

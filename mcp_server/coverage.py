@@ -90,11 +90,40 @@ def _unsafe() -> GenoscopeError:
                           suggestion="Isolate this result and reprocess verified original inputs.")
 
 
+# Trackless scores may contain assumed dosages and filtered calls, but
+# these three counts require a track. Keep the normal check index-only.
+_TRACK_COUNTS = "supplied_reference IS NOT 0 OR estimated IS NOT 0 OR no_coverage IS NOT 0"
+TRACK_COUNTS_INDEX = "CREATE INDEX ix_track_counts ON prs_precomputed(score_id) WHERE " + _TRACK_COUNTS
+
+
+def _check_trackless_cache(conn: sqlite3.Connection) -> None:
+    """A partial restore can lose both track tables and even the score stamps."""
+    layout = dict(conn.execute(
+        "SELECT name,type FROM sqlite_master WHERE name COLLATE NOCASE IN "
+        "('prs_precomputed','prs_precompute_meta')"))
+    if any(name not in ("prs_precomputed", "prs_precompute_meta") or kind != "table"
+           for name, kind in layout.items()):
+        raise _unsafe()
+    if "prs_precompute_meta" in layout and _intervals(
+            conn, "SELECT 1 FROM prs_precompute_meta WHERE coverage_source IS NOT NULL "
+                  "OR coverage_revision IS NOT NULL LIMIT 1").fetchone():
+        raise _unsafe()
+    if "prs_precomputed" in layout:
+        # Legacy scores predate both refresh revisions and evidence counts.
+        # They are stale but can still be rebuilt on a genuine trackless file.
+        columns = {r[1].lower() for r in conn.execute("PRAGMA table_info(prs_precomputed)")}
+        if columns.intersection({"refresh_revision", "supplied_reference", "estimated", "no_coverage"}):
+            if _intervals(conn, "SELECT 1 FROM prs_precomputed WHERE "
+                          + _TRACK_COUNTS + " LIMIT 1").fetchone():
+                raise _unsafe()
+
+
 def _track_present(conn: sqlite3.Connection) -> bool:
     layout = dict(conn.execute(
         "SELECT name,type FROM sqlite_master WHERE name COLLATE NOCASE IN "
         "('callable_regions','callable_regions_meta')"))
     if not layout:
+        _check_trackless_cache(conn)
         return False
     if layout != {"callable_regions": "table", "callable_regions_meta": "table"}:
         raise _unsafe()
@@ -113,13 +142,6 @@ def _intervals(conn: sqlite3.Connection, query: str, values: tuple[object, ...] 
 def verified_track(conn: sqlite3.Connection) -> tuple[_CoverageSource | None, str | None]:
     """Verify persisted evidence, even on a cache hit or an old standalone file."""
     if not _track_present(conn):
-        # A partial restore may have lost both track tables. A surviving
-        # cache that records a source rules out a genuinely trackless file.
-        if conn.execute("SELECT 1 FROM sqlite_master WHERE name='prs_precompute_meta' "
-                        "COLLATE NOCASE").fetchone() and _intervals(
-                conn, "SELECT 1 FROM prs_precompute_meta WHERE coverage_source IS NOT NULL "
-                      "LIMIT 1").fetchone():
-            raise _unsafe()
         return None, None
     if _intervals(conn, "SELECT 1 FROM callable_regions WHERE " + _INVALID + " LIMIT 1").fetchone():
         raise _unsafe()

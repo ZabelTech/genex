@@ -92,26 +92,37 @@ class PrsPrecomputeFreshnessTests(unittest.TestCase):
         self.assertTrue(revision)
         row_faults = ("refresh_revision='different'", "catalog_sig='old'", "variants_used=0",
                       "variants_mapped=2", "observed=-1", "unknown_filter=2",
-                      "observed=0,supplied_reference=1", "variants_used=0,observed=0,"
-                      "estimated=1,assumed=1", "variants_used=0,observed=0,imputed=1,no_coverage=1",
                       "abs_sum=1", "ref_frac=2", "palindromic=2", "raw_score=1e999")
         mutations = ["UPDATE prs_precomputed SET " + fault + " WHERE score_id='two'"
                      for fault in row_faults]
         mutations += ["UPDATE prs_precompute_meta SET score_count=1",
-                      "UPDATE prs_precompute_meta SET coverage_revision='unexpected'",
                       "INSERT INTO prs_precompute_meta SELECT 'also', catalog_sig, NULL, NULL, 2 "
                       "FROM prs_precompute_meta",
                       "DELETE FROM prs_precomputed WHERE score_id='two'",
                       "DROP TABLE prs_precompute_meta"]
-        for sql in mutations:
+        orphan_faults = ("observed=0,supplied_reference=1", "variants_used=0,observed=0,estimated=1,assumed=1",
+                         "variants_used=0,observed=0,imputed=1,no_coverage=1")
+        orphans = ["UPDATE prs_precomputed SET " + fault + " WHERE score_id='two'"
+                   for fault in orphan_faults]
+        orphans.append("UPDATE prs_precompute_meta SET coverage_revision='unexpected'")
+        for sql in mutations + orphans:
+            orphan = sql in orphans
             with self.subTest(sql=sql):
+                clean = Path(self.genome).read_bytes()
                 with closing(sqlite3.connect(self.genome)) as db, db:
                     db.execute(sql)
                 self.assertFalse(prs_store.precompute_fresh(self.genome, self.catalog))
                 self.assertIsNone(prs_store.current_revision())
+                error = "unverifiable coverage" if orphan else "not precomputed"
                 with patch("mcp_server.prs_refresh.refresh_prs_precompute", return_value=True), \
-                        self.assertRaisesRegex(GenoscopeError, "not precomputed"):
+                        self.assertRaisesRegex(GenoscopeError, error):
                     polygenic_scores.read_scores(None, "one", None, 0, "EUR", "coverage_desc", 1, 0)
+                if orphan:
+                    # Do not let an automatic refresh erase the only evidence
+                    # of a lost track. Restore the verified synthetic copy.
+                    self.assertEqual(builder.main(["--genome", self.genome, "--prs", self.catalog]), 1)
+                    Path(self.genome).write_bytes(clean)
+                    self.assertTrue(prs_store.precompute_fresh(self.genome, self.catalog))
                 self.refresh()
                 current = prs_store.current_revision()
                 self.assertTrue(current)

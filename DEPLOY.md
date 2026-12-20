@@ -519,6 +519,12 @@ cannot rule this out. Review each private `decision` before using any result.
 | `unknown` | The scan cannot clear the result or its embedded scores. Keep it isolated. Resolve incomplete copies, schema, missing stamps and invalid values. A stale cache alone can be rebuilt on a separate copy after independently verifying the genome, inputs and coverage. Repeat inventory before use. |
 | `clean` | This check found no contradictory evidence. Continue all identity, consent, originality, publication and catalog checks below. A status-only interval with NULL mean, a positive supplied mean or a genuinely trackless result can pass this check. |
 
+If both coverage tables are absent, a surviving coverage source, revision
+or score count for supplied reference, estimated depth or missing coverage
+signals an incomplete restore. Keep the result isolated. Do not delete the
+cache to allow a refresh. Losing every trace of a prior track can look like
+a trackless import, so reconcile the inventory with verified source records.
+
 Stop readers and writers. On each working and rollback copy move every held
 job, its logs, exports and sidecars outside **all** serving roots before
 startup. Remove any override that points at held material. A job that is

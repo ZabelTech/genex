@@ -30,7 +30,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from mcp_server import config
-from mcp_server.coverage import build_coverage_lookup, chrom_key
+from mcp_server.coverage import TRACK_COUNTS_INDEX, build_coverage_lookup, chrom_key
 from mcp_server.errors import GenoscopeError
 from mcp_server.prs_lock import prs_writer_lock, recover_upload_journals
 from mcp_server.prs_store import coverage_stamp, freq_expr, precompute_fresh, precompute_sig
@@ -190,6 +190,8 @@ def _precompute(genome_path: str, prs_path: str) -> int:
         out.execute("DROP TABLE IF EXISTS prs_precompute_meta")
         out.execute(SCHEMA)
         out.execute(META_SCHEMA)
+        if coverage == (None, None):
+            out.execute(TRACK_COUNTS_INDEX)
         fields = ",".join("?" * (9 + len(EvidenceCounts._fields)))
         out.executemany(f"INSERT INTO prs_precomputed VALUES ({fields})", rows)
         out.execute("INSERT INTO prs_precompute_meta VALUES (?,?,?,?,?)",
