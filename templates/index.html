@@ -374,7 +374,7 @@ function follow(jobId, expectedView) {
 const UPLOAD_UNAVAILABLE = new Set([
   'Upload worker configuration is invalid.',
   'Verify or migrate the active selection before uploading.',
-  'Unable to reserve the upload.',
+  'Cannot verify upload storage. Check current status and storage before retrying.',
   'Unable to save upload preferences.',
   'Unable to start the upload worker. Please retry.',
 ]);
@@ -411,7 +411,7 @@ form.addEventListener('submit', async (e) => {
     } else if (!response.ok) {
       const body = await response.json().catch(() => null);
       const detail = typeof body?.detail === 'string' ? body.detail : null;
-      if ([400, 413, 422].includes(response.status) ||
+      if ([400, 408, 409, 413, 422, 507].includes(response.status) ||
           (response.status === 503 && UPLOAD_UNAVAILABLE.has(detail))) {
         rejection = detail || String(response.status);
       }
@@ -443,7 +443,7 @@ form.addEventListener('submit', async (e) => {
 
 cleanBtn.addEventListener('click', async () => {
   if (cleanBtn.disabled ||
-      !window.confirm('Delete all upload jobs and their files, and clear the active upload selection?')) return;
+      !window.confirm('Permanently delete all upload jobs and files, and clear the active upload selection? Verify your backups first.')) return;
 
   const confirmedEditVersion = editVersion;
   cleaning = true;
@@ -465,7 +465,7 @@ cleanBtn.addEventListener('click', async () => {
     }
     operation('All upload jobs cleared.');
   } else if (result?.status === 409) {
-    operation('Cannot clear jobs while an upload is running. Wait for it to finish.', true);
+    operation('An upload, refresh or download is running. Wait for it to finish before clearing jobs.', true);
   } else if (result?.status === 503 && selection?.selection_state === 'cleared') {
     operation('Selection cleared. Some job files may remain. Retry clearing jobs.', true);
   } else {
