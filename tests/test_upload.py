@@ -84,7 +84,8 @@ def test_upload_captures_demographics():
     try:
         r = client.post(
             "/upload",
-            data={"name": "Ada Lovelace", "sex": "Female", "age": "36"},
+            data={"name": "Ada Lovelace", "sex": "Female", "age": "36",
+                  "remote_metadata": "on"},
             files={"file": ("s.vcf", VCF, "application/octet-stream")})
         assert r.status_code == 202, r.text
         job_id = r.json()["job_id"]; created.append(job_id)
@@ -92,6 +93,7 @@ def test_upload_captures_demographics():
         assert j["subject_name"] == "Ada Lovelace", j
         assert j["subject_sex"] == "female", j      # normalized to lowercase
         assert j["subject_age"] == "36", j
+        assert webapp.Enrichment.load(webapp.UPLOADS / job_id) == webapp.Enrichment(False, True, False)
 
         # invalid values are rejected (400), not silently dropped
         for bad in ({"sex": "dog"}, {"age": "200"}, {"age": "x"}):
@@ -104,7 +106,9 @@ def test_upload_captures_demographics():
                          files={"file": ("s.vcf", VCF, "application/octet-stream")})
         assert r2.status_code == 202
         jid2 = r2.json()["job_id"]; created.append(jid2)
-        assert "subject_name" not in webapp._get(jid2)
+        second = webapp._get(jid2)
+        assert not {"subject_name", "subject_sex", "subject_age"} & second.keys()
+        assert webapp.Enrichment.load(webapp.UPLOADS / jid2) == webapp.Enrichment(False, False, False)
     finally:
         webapp.run_job = orig_run
         for jid in created:
