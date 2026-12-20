@@ -26,11 +26,22 @@ from starlette.datastructures import Headers
 from starlette.responses import JSONResponse, Response
 from starlette.types import Receive, Scope, Send
 
-from mcp_server import publication
+from mcp_server import prs_store, publication
 from mcp_server.errors import GenoscopeError
 
 _PREFIX = ".sqlite-export-"
 _CHUNK = 1024 * 1024
+
+
+def scores_available(source: Path) -> bool:
+    """Only advertise a snapshot whose embedded scores have verifiable coverage."""
+    try:
+        with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.25)) as db:
+            db.execute("BEGIN")
+            prs_store.require_exportable_scores(db)
+        return True
+    except (OSError, sqlite3.Error, GenoscopeError):
+        return False
 
 
 def recover(uploads: Path) -> None:
@@ -109,10 +120,12 @@ class SQLiteDownload(Response):
                 with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as db:
                     db.execute("BEGIN")
                     self.identity.verify_copy(db)
+                    prs_store.require_exportable_scores(db)
                     _backup(db, path, stop)
                 # Reopen only the main file. A sidecar must never be needed.
                 with closing(sqlite3.connect(path.as_uri() + "?immutable=1", uri=True)) as copy:
                     self.identity.verify_copy(copy)
+                    prs_store.require_exportable_scores(copy)
                     copy.set_progress_handler(stop.is_set, 10000)
                     _check(copy.execute("PRAGMA integrity_check(1)").fetchall() == [("ok",)])
                 digest = hashlib.sha256()

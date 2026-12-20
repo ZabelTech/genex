@@ -85,7 +85,7 @@ class MigrationTests(unittest.TestCase):
                          ("active", active.name, selected.generation))
         self.assertEqual(report["reference"], {"ref/reference.fa": before["ref/reference.fa"]})
         self.assertEqual(report["jobs"][retained.name]["state"], "bound")
-        self.assertEqual(report["target_versions"], {"summary": 4, "scoring": 4, "coverage": 2})
+        self.assertEqual(report["target_versions"], {"summary": 4, "scoring": 4, "coverage": 3})
         for info in (report["jobs"][active.name], report["direct"]):
             self.assertEqual((info["variants"], info["matched_rows"]), (1, 0))
             self.assertIsNone(info["rsid_bundle"])

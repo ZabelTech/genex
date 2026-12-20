@@ -173,6 +173,17 @@ def exercise(mode, root, *, restarted=False):
                 current = Connection(send)
                 current.initialize()
                 check.assertEqual(current.tool("genome_summary")["subject"]["name"], "Alpha")
+            from tests.test_coverage_recovery import corrupt, seed
+
+            genome = seed(root, "callable\t30")
+            with connect() as send:
+                current = Connection(send)
+                current.initialize()
+                check.assertEqual(current.resource("variants/rs1")["region_mean_dp"], 30)
+                scores = current.tool("polygenic_scores", population="EUR")
+                check.assertEqual(scores["factors"][0]["variants_used"], 9)
+                corrupt(genome)
+                verify_reconnect(current.tool("genome_summary"))
             return
 
         alpha = stage(root, "Alpha", "0/1")
@@ -298,6 +309,29 @@ def exercise_direct_build(mode, root):
             check.assertEqual(client.tool("query_variant", rsid="rs1")["error_type"], "not_found")
 
 
+def exercise_held(mode, root):
+    """Cold start on the persisted contradiction, then recover a verified neighbor."""
+    check = unittest.TestCase()
+    with transport(mode, root) as connect, connect() as send:
+        client = Connection(send)
+        client.initialize()
+        for result in (client.tool("query_variant", chrom="1", pos=100),
+                       client.tool("query_variant", chrom="1", pos=1),
+                       client.resource("variants/rs1"), client.resource("region/1/1/1"),
+                       client.resource("region/GRCh37/1/100/100"),
+                       client.tool("genome_summary"), client.tool("polygenic_scores"),
+                       client.tool("pharmacogenomics", gene="TPMT"),
+                       client.tool("discover", lens="fun")):
+            check.assertEqual((result.get("error"), result.get("entity")), (True, "genome"))
+        if not os.getenv("GENOME_DB"):
+            publication.activate(root / "uploads", "Clean")
+            verify_reconnect(client.tool("genome_summary"))
+            with connect() as again:
+                fresh = Connection(again)
+                fresh.initialize()
+                check.assertEqual(fresh.tool("genome_summary")["subject"]["name"], "Clean")
+
+
 class SessionTransportTests(unittest.TestCase):
     def isolated(self, mode):
         # The SDK's HTTP session manager runs once per process. Isolate that
@@ -309,7 +343,7 @@ class SessionTransportTests(unittest.TestCase):
                        PYTHONPATH=os.pathsep.join([str(root / "tests/isolated"), str(root)]))
             if "COVERAGE_PROCESS_START" in os.environ:
                 env["COVERAGE_PROCESS_START"] = os.environ["COVERAGE_PROCESS_START"]
-            for step in ("start", "restart", "pages", "direct", "refresh"):
+            for step in ("start", "restart", "held", "held-direct", "pages", "direct", "refresh"):
                 result = subprocess.run(
                     [sys.executable, "-m", "tests.test_publication_sessions", mode, step],
                     env=env, cwd=root, text=True, capture_output=True, timeout=180)
@@ -543,7 +577,12 @@ class SessionScopeTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     logging.disable(logging.INFO)
-    if sys.argv[2] == "pages":
+    if sys.argv[2] in ("held", "held-direct"):
+        volume = Path(os.environ["TMPDIR"])
+        if sys.argv[2] == "held-direct":
+            os.environ["GENOME_DB"] = str(volume / "uploads/Old/result.sqlite")
+        exercise_held(sys.argv[1], volume)
+    elif sys.argv[2] == "pages":
         from tests.test_pagination import exercise_pages
 
         exercise_pages(sys.argv[1], Path(os.environ["TMPDIR"]) / "pages")

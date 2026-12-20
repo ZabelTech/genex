@@ -323,6 +323,8 @@ def _artifact_path(job_id: str, key: str,
         if not artifacts.available(stages, artifacts.STAGES[key]):
             return None
     p = job_dir / spec[0]
+    if key == "sqlite" and not sqlite_export.scores_available(p):
+        return None
     return p if p.is_file() else None
 
 
@@ -1252,6 +1254,11 @@ def status(job_id: str) -> JSONResponse:
         stages = artifacts.read(job_dir)
         downloads = [k for k in _ARTIFACTS if _artifact_path(job_id, k, stages) is not None]
 
+    # A recovered file can contain historical derived outputs in its log.
+    # Preserve diagnostics for a failed upload from this worker.
+    local = _get(job_id) if state == "error" else None
+    held = ((state == "error" and (local is None or local["state"] != "error"))
+            or (state == "done" and "sqlite" not in downloads))
     phases, elapsed_total = phase_view(j, time.time())
 
     return JSONResponse({
@@ -1261,7 +1268,7 @@ def status(job_id: str) -> JSONResponse:
         "message": j.get("message", ""),
         "phases": phases,
         "elapsed_total": elapsed_total,
-        "log_tail": _read_log_tail(job_dir),
+        "log_tail": "" if held else _read_log_tail(job_dir),
         "downloads": downloads,
         **({"literature": {key: value.public() for key, value in stages.items()}} if stages else {}),
     })

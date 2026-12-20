@@ -55,7 +55,7 @@ class CoverageDecisions(unittest.TestCase):
     def test_callable_lookup_distinguishes_absence_from_measured_noncallability(self):
         with closing(sqlite3.connect(self.db)) as db:
             self.assertIsNone(build_callable_lookup(db))
-            db.execute("CREATE TABLE callable_regions(chrom, start, end, status)")
+            db.execute("CREATE TABLE callable_regions(chrom, start, end, status, mean_dp REAL)")
             stamp_coverage(db)
             empty = build_callable_lookup(db)
             self.assertIsNotNone(empty)
@@ -64,7 +64,7 @@ class CoverageDecisions(unittest.TestCase):
             rows = [("1", 20, 22, "callable"), ("chr1", 10, 12, "callable"),
                     ("chr1", 14, 14, "filtered"), ("chr1", 15, 15, "low_coverage"),
                     ("chr1", 16, 16, "no_coverage"), ("chrUn_KI", 10, 12, "callable")]
-            db.executemany("INSERT INTO callable_regions VALUES (?,?,?,?)", rows)
+            db.executemany("INSERT INTO callable_regions VALUES (?,?,?,?,NULL)", rows)
             for row_factory in (None, sqlite3.Row):
                 with self.subTest(row_factory=row_factory):
                     db.row_factory = row_factory

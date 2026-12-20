@@ -1,18 +1,18 @@
 """Shared storage rules for PRS precomputes and reference distributions."""
 
 import math
+import re
 import sqlite3
 from contextlib import closing
 from pathlib import Path
 from typing import NamedTuple
 
 from . import config, scoring
-from .coverage import coverage_metadata
+from .coverage import verified_track as coverage_stamp
 from .errors import GenoscopeError
-from .sqlite_checks import has_table
 
 # Genome-only coverage changes must refresh raw scores without changing panel scoring.
-COVERAGE_VERSION: int = 2
+COVERAGE_VERSION: int = 3
 
 # An incomplete table cannot support reference sensitivity checks or floating-point ties.
 PRECOMPUTED_SQL: str = (
@@ -22,9 +22,13 @@ PRECOMPUTED_SQL: str = (
 )
 
 
+def _version_suffix() -> str:
+    return f":v{scoring.SCORING_VERSION}:coverage{COVERAGE_VERSION}"
+
+
 def precompute_sig(prs_path: str) -> str:
     """Signature for the catalog, shared scoring and genome coverage logic."""
-    return f"{config.catalog_sig(prs_path)}:v{scoring.SCORING_VERSION}:coverage{COVERAGE_VERSION}"
+    return config.catalog_sig(prs_path) + _version_suffix()
 
 
 def freq_expr(conn: sqlite3.Connection) -> str:
@@ -48,13 +52,6 @@ class ScoreSnapshot(NamedTuple):
     revision: str
     source: str | None
     scores: dict[str, scoring.GenomeScore]
-
-
-def coverage_stamp(conn: sqlite3.Connection) -> tuple[str | None, str | None]:
-    """The absent track has neither source nor revision."""
-    if not has_table(conn, "callable_regions"):
-        return None, None
-    return coverage_metadata(conn)
 
 
 def _valid_values(raw: object, scale: object, fraction: object, pal: object) -> bool:
@@ -154,3 +151,31 @@ def precompute_fresh(genome_path: str, prs_path: str) -> bool:
             return _current_snapshot(genome, prs, prs_path, sig) is not None
     except (OSError, sqlite3.Error, GenoscopeError):
         return False
+
+
+def require_exportable_scores(db: sqlite3.Connection) -> None:
+    """An SQLite backup includes even stale scores. Verify their coverage provenance.
+
+    A portable snapshot may outlive its catalog or use a custom path. Validate
+    internal completeness and the coverage epoch independently of that path.
+    """
+    layout = dict(db.execute(
+        "SELECT name,type FROM sqlite_master WHERE name COLLATE NOCASE IN "
+        "('prs_precomputed','prs_precompute_meta')"))
+    if not layout:
+        return
+    if layout != {"prs_precomputed": "table", "prs_precompute_meta": "table"}:
+        raise GenoscopeError("Incomplete score cache", entity="genome")
+    try:
+        row = db.execute("SELECT catalog_sig FROM prs_precompute_meta").fetchone()
+        # Match the five stat fields emitted by config.catalog_sig.
+        if (row and isinstance(row[0], str)
+                and re.fullmatch(r"\d+:\d+:\d+:-?\d+:-?\d+" + _version_suffix(), row[0])):
+            ids = {r[0] for r in db.execute("SELECT score_id FROM prs_precomputed")}
+            if read_snapshot(db, row[0], ids) is not None:
+                return
+    except sqlite3.OperationalError as exc:
+        if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_ERROR:
+            raise
+    raise GenoscopeError("Cannot verify coverage for exported scores", entity="genome",
+                         suggestion="Rebuild the scores on a verified genome before downloading.")

@@ -5,10 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Iterable
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
 from . import config, prs_store, trait_panel
+from .coverage import coverage_metadata
+from .errors import GenoscopeError, ReconnectRequired
+from .sqlite_checks import has_table
 
 
 def ordered_digest(keys: Iterable[object]) -> bytes:
@@ -56,6 +60,17 @@ def _catalogs(name: str, lens: str, scores: bool) -> tuple[object, ...]:
         stamps.extend((_database(config.clinvar_db_path()), _stamp(config.ACMG_PATH)))
     if name == "discover" and lens in ("highlights", "actionable", "fun"):
         stamps.append(_stamp(trait_panel.PANEL_PATH))
+        # Equal ranking and IDs can conceal a replacement of inferred evidence.
+        if inputs.selected.state in ("active", "direct"):
+            try:
+                with closing(config.connect_ro("genome")) as db:
+                    stamps.append(coverage_metadata(db) if has_table(db, "callable_regions") else None)
+            except GenoscopeError:
+                # The pinned inode can disappear between dispatch and the
+                # final page check. Preserve the session's reconnect contract.
+                if inputs.selected.generation != config.resolve_selection().generation:
+                    raise ReconnectRequired() from None
+                raise
     if name == "discover" and lens in ("highlights", "actionable"):
         stamps.append(_stamp(config.PGX_PANEL_PATH))
     if scores:

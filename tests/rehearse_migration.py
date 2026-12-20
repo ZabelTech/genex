@@ -99,7 +99,7 @@ def derived(db: sqlite3.Connection, catalog: tuple[str, set[str]] | None) -> dic
 
 def inspect_genome(path: Path, catalog: tuple[str, set[str]] | None = None,
                    *, direct: bool = False) -> dict[str, Any]:
-    from mcp_server import publication
+    from mcp_server import prs_store, publication
     from mcp_server.coverage import coverage_metadata
     from mcp_server.errors import GenoscopeError
     from mcp_server.sqlite_checks import has_table
@@ -109,6 +109,7 @@ def inspect_genome(path: Path, catalog: tuple[str, set[str]] | None = None,
         "vcf": [n for n in ("input.vcf", "input.vcf.gz") if (job / n).is_file()],
         "bed": [n for n in ("callable.bed", "callable.bed.gz") if (job / n).is_file()],
         "state": "no-result",
+        "decision": "unknown",
     }
     if not path.is_file():
         return info
@@ -117,6 +118,12 @@ def inspect_genome(path: Path, catalog: tuple[str, set[str]] | None = None,
         with closing(standalone(path)) as db:
             if db.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
                 return info
+            # A contradiction is identifiable even on an interrupted or
+            # unmarked job. Lack of metadata cannot turn it into a clean job.
+            if has_table(db, "callable_regions") and db.execute(
+                    "SELECT 1 FROM callable_regions WHERE status='callable' AND "
+                    "typeof(mean_dp) IN ('integer','real') AND mean_dp=0 LIMIT 1").fetchone():
+                info["decision"] = "affected"
             stamp, pid, bound = publication._identity(db)
             info.update(stamp=stamp, publication_id=pid, bound_job=bound,
                         build=dict(db.execute("SELECT key,value FROM meta WHERE key='build'")).get("build"),
@@ -140,7 +147,12 @@ def inspect_genome(path: Path, catalog: tuple[str, set[str]] | None = None,
                 info["state"] = "marked"
             elif bound == job.name and isinstance(pid, str) and re.fullmatch("[0-9a-f]{32}", pid):
                 info["state"] = "bound"
-    except (sqlite3.Error, GenoscopeError):
+            # Keep publication state distinct from the ability to export old
+            # cache bytes. Catalog freshness is reported separately.
+            prs_store.require_exportable_scores(db)
+            if info["state"] in ("marked", "bound", "direct"):
+                info["decision"] = "clean"
+    except (sqlite3.Error, GenoscopeError, OSError):
         pass
     return info
 
@@ -189,6 +201,9 @@ def inventory(root: Path, direct: Path | None = None) -> dict[str, Any]:
                 if db.execute("SELECT 1 FROM sqlite_master WHERE name='prs_meta'").fetchone():
                     versions.update(db.execute("SELECT key,value FROM prs_meta"))
                 report["catalogs"][name] = versions
+    entries = [*report["jobs"].values(), *([report["direct"]] if direct is not None else [])]
+    report["counts"] = {key: sum(item["decision"] == key for item in entries)
+                        for key in ("affected", "clean", "unknown")}
     return report
 
 
@@ -461,7 +476,7 @@ def isolate() -> dict[str, dict[str, tuple[str, str]]]:
 
     report = twice("prior")
     assert report["sha256"] == os.environ["SOURCE_SHA256"]
-    assert report["target_versions"] == {"scoring": 4, "coverage": 2, "summary": 4}
+    assert report["target_versions"] == {"scoring": 4, "coverage": 3, "summary": 4}
     assert report["reference"]["ref/GRCh37_chr.fa.gz"]
     assert report["reference"]["ref/dbsnp_GRCh37_chr.vcf.gz"]
     version = report["catalogs"]["data/prs.db"]["distributions_version"]
@@ -744,12 +759,45 @@ def rehearse(old: str, candidate: str, volume: str | None, expected: str | None,
     print("Read-only rollback probe seconds", time.monotonic() - start)
 
 
+def _private_inventory(args: argparse.Namespace) -> None:
+    """Only anonymous counts may be printed. Keep the report on protected storage."""
+    if args.private_report.resolve().is_relative_to(args.root.resolve()):
+        raise ValueError("Invalid report destination")
+    report = inventory(args.root, args.direct)
+    for job, coverage in args.reprocess:
+        if job not in report["jobs"] or coverage not in ("provided", "none"):
+            raise ValueError("Invalid source selection")
+        sources(args.root / "uploads" / job, report["jobs"][job], provided=coverage == "provided")
+    report["additional_bytes"] = check_capacity(
+        report, shutil.disk_usage(args.destination).free, args.scratch_bytes, args.transfers)
+    if manifest(args.root) != report["manifest"]:
+        raise ValueError("Source changed during inventory")
+    encoded = json.dumps(report, sort_keys=True, indent=2) + "\n"
+    fd = os.open(args.private_report, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            file.write(encoded)
+    except BaseException:
+        args.private_report.unlink(missing_ok=True)
+        raise
+    print(json.dumps(report["counts"], sort_keys=True))
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        # argparse normally repeats unrecognized arguments and invalid values.
+        if "inventory" in sys.argv:
+            self.exit(2, "Invalid inventory arguments. See inventory --help.\n")
+        super().error(message)
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = _Parser(description=__doc__)
     modes = parser.add_subparsers(required=True, dest="mode")
     scan = modes.add_parser("inventory")
     scan.add_argument("root", type=Path)
     scan.add_argument("--direct", type=Path)
+    scan.add_argument("--private-report", required=True, type=Path)
     scan.add_argument("--destination", type=Path, required=True)
     scan.add_argument("--scratch-bytes", type=int, required=True)
     scan.add_argument("--transfers", type=int, required=True)
@@ -765,15 +813,11 @@ def main() -> None:
     if args.mode == "rehearse":
         rehearse(args.old, args.candidate, args.volume, args.sha256, args.old_commit, args.candidate_commit)
     else:
-        report = inventory(args.root, args.direct)
-        free = shutil.disk_usage(args.destination).free
-        print(json.dumps(report, sort_keys=True, indent=2))
-        for job, coverage in args.reprocess:
-            if job not in report["jobs"] or coverage not in ("provided", "none"):
-                parser.error("Use --reprocess JOB provided|none for each source job")
-            sources(args.root / "uploads" / job, report["jobs"][job], provided=coverage == "provided")
-        required = check_capacity(report, free, args.scratch_bytes, args.transfers)
-        print(f"Additional bytes required {required}, available {free}", file=sys.stderr)
+        try:
+            _private_inventory(args)
+        except (OSError, sqlite3.Error, TypeError, ValueError, RuntimeError, OverflowError):
+            parser.exit(1, "Inventory incomplete. Hold all results and verify the stopped copy, "
+                           "sources, capacity and private report destination.\n")
 
 
 if __name__ == "__main__":

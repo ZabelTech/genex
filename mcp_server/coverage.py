@@ -9,7 +9,6 @@ from operator import itemgetter
 from typing import Literal, cast
 
 from .errors import GenoscopeError
-from .sqlite_checks import has_table
 
 _CoverageSource = Literal["estimated", "provided"]
 CoverageStatus = Literal["filtered", "no_coverage", "estimated_coverage", "homozygous_reference"]
@@ -74,6 +73,59 @@ def coverage_source(conn: sqlite3.Connection) -> _CoverageSource:
     return coverage_metadata(conn)[0]
 
 
+# Use this exact expression for the check and the optional partial index.
+# SQLite maintains it even when a writer changes rows without changing stamps.
+# Older files fall back to a scan. NULL is legal for a status-only BED.
+_INVALID = """typeof(chrom)!='text' OR trim(chrom)='' OR typeof(start)!='integer'
+ OR typeof(end)!='integer' OR start<0 OR end<start
+ OR status IS NULL OR status NOT IN ('callable','filtered','low_coverage','no_coverage')
+ OR (mean_dp IS NOT NULL AND (typeof(mean_dp) NOT IN ('integer','real')
+     OR mean_dp<0 OR mean_dp>1.7976931348623157e308
+     OR (status='callable' AND mean_dp=0)))"""
+COVERAGE_INDEX = "CREATE INDEX ix_invalid_coverage ON callable_regions(start) WHERE " + _INVALID
+
+
+def _unsafe() -> GenoscopeError:
+    return GenoscopeError("Invalid or unverifiable coverage evidence", entity="genome",
+                          suggestion="Isolate this result and reprocess verified original inputs.")
+
+
+def _track_present(conn: sqlite3.Connection) -> bool:
+    layout = dict(conn.execute(
+        "SELECT name,type FROM sqlite_master WHERE name COLLATE NOCASE IN "
+        "('callable_regions','callable_regions_meta')"))
+    if not layout:
+        return False
+    if layout != {"callable_regions": "table", "callable_regions_meta": "table"}:
+        raise _unsafe()
+    return True
+
+
+def _intervals(conn: sqlite3.Connection, query: str, values: tuple[object, ...] = ()) -> sqlite3.Cursor:
+    try:
+        return conn.execute(query, values)
+    except sqlite3.OperationalError as exc:
+        if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_ERROR:
+            raise
+        raise _unsafe() from exc
+
+
+def verified_track(conn: sqlite3.Connection) -> tuple[_CoverageSource | None, str | None]:
+    """Verify persisted evidence, even on a cache hit or an old standalone file."""
+    if not _track_present(conn):
+        # A partial restore may have lost both track tables. A surviving
+        # cache that records a source rules out a genuinely trackless file.
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name='prs_precompute_meta' "
+                        "COLLATE NOCASE").fetchone() and _intervals(
+                conn, "SELECT 1 FROM prs_precompute_meta WHERE coverage_source IS NOT NULL "
+                      "LIMIT 1").fetchone():
+            raise _unsafe()
+        return None, None
+    if _intervals(conn, "SELECT 1 FROM callable_regions WHERE " + _INVALID + " LIMIT 1").fetchone():
+        raise _unsafe()
+    return coverage_metadata(conn)
+
+
 def _interval_status(source: _CoverageSource, status: str) -> CoverageStatus:
     if status == "filtered":
         return "filtered"
@@ -92,14 +144,16 @@ def callable_status(
     for each spelling can cover a position.
     """
     locations = {(chrom_key(ch), int(pos)) for ch, pos in sites}
-    if len(locations) != 1 or not has_table(conn, "callable_regions"):
+    if len(locations) != 1 or not _track_present(conn):
         return None
     ch, p = locations.pop()
     source = coverage_source(conn)
     for name in chrom_aliases(ch):
-        row = conn.execute(
-            "SELECT status,mean_dp,end FROM callable_regions "
+        row = _intervals(
+            conn, f"SELECT status,mean_dp,end,({_INVALID}) FROM callable_regions "
             "WHERE chrom=? AND start<=? ORDER BY start DESC LIMIT 1", (name, p)).fetchone()
+        if row and row[3]:
+            raise _unsafe()
         if row and row[2] >= p:
             status = _interval_status(source, row[0])
             return status, None if status == "filtered" else row[1]
@@ -112,16 +166,20 @@ def build_coverage_lookup(conn: sqlite3.Connection) -> CoverageLookup | None:
     Only absent tracks return None. Inside a track, gaps and low depth, including
     entirely missing chromosomes, give no coverage. Coordinates are 1-based inclusive.
     """
-    if not has_table(conn, "callable_regions"):
+    if not _track_present(conn):
         return None
     source = coverage_source(conn)
     intervals: dict[str, list[tuple[int, int, CoverageStatus]]] = {}
-    for chrom, start, end, status in conn.execute(
-            "SELECT chrom,start,end,status FROM callable_regions "
-            "WHERE status IN ('callable','filtered') ORDER BY chrom,start"):
+    # Validate in the same scan that supplies the in-memory lookup.
+    for chrom, start, end, status, invalid in _intervals(
+            conn, f"SELECT chrom,start,end,status,({_INVALID}) FROM callable_regions"):
+        if invalid:
+            raise _unsafe()
+        if status not in ("callable", "filtered"):
+            continue
         intervals.setdefault(chrom_key(chrom), []).append(
             (int(start), int(end), _interval_status(source, status)))
-    # SQLite sorts '1' and 'chr1' separately. The importer rejects overlaps.
+    # Sort together after merging aliases. The importer rejects overlaps.
     for rows in intervals.values():
         rows.sort()
 
