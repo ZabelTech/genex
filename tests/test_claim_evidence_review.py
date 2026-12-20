@@ -221,6 +221,41 @@ class Cyp3a5InversionTests(PgxCase):
                          ("A", "prescribing"))
         self.assertNotIn(discovery._PGX_ASSUMED_CAVEAT, measured.caveats)
 
+    def test_both_decks_require_direct_support_for_a_prescribing_card(self):
+        paths = build_world(self.tmpdir())
+        for measured, supplied, assumed in ((0, 7, 0), (0, 0, 7), (0, 3, 4), (1, 6, 0), (7, 0, 0)):
+            g = pgene("CYP2C19", "Poor Metabolizer", [pdrug("synthetic", "A")])
+            g.sites_total, g.sites_measured, g.sites_assumed = 7, measured, assumed
+            # Deliberately pass this through validation like a serialized tool result.
+            g = pgx.PgxGene.model_validate(dict(g.model_dump(), sites_supplied_reference=supplied,
+                                                sites_supplied_explicit=supplied))
+            for lens in ("highlights", "actionable"):
+                with self.subTest(direct=measured, supplied=supplied, lens=lens), use(paths), pgx_genes(g):
+                    def card(bar):
+                        return self.by_id(run(discover(lens=lens, population="EUR",
+                                                       min_evidence=bar, limit=25)), g.gene)
+                    insight = card("D")
+                    if measured:
+                        self.assertEqual((insight.evidence.grade, insight.actionability),
+                                         ("A", "prescribing"))
+                        self.assertIsNotNone(card("A"))
+                    elif lens == "actionable":
+                        self.assertIsNone(insight)
+                    else:
+                        self.assertEqual((insight.evidence.grade, insight.actionability), ("B", "none"))
+                        self.assertIn("inferred", insight.why)
+                        self.assertIn("call_confidence:moderate", insight.caveats)
+                        self.assertIsNone(card("A"))
+                    if insight and supplied:
+                        self.assertIn("supplied", " ".join(insight.caveats))
+
+    def test_missing_and_inconsistent_evidence_cannot_authorize_discovery(self):
+        for total, measured, assumed in ((0, 0, 0), (7, 0, 0), (7, 1, 7), (7, -1, 8)):
+            g = pgene("CYP2C19", "Poor Metabolizer", [pdrug("synthetic", "A")])
+            g.sites_total, g.sites_measured, g.sites_assumed = total, measured, assumed
+            with self.subTest(total=total, measured=measured), pgx_genes(g):
+                self.assertEqual(self.deck("D").insights, [])
+
     def test_an_assumed_only_insight_cannot_reach_the_actionable_lens(self):
         """The consequence that matters: `actionable` keeps only the two action values, so
         an assumed-reference phenotype is structurally excluded from the lens whose whole

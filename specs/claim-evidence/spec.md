@@ -514,16 +514,10 @@ call (the existing worker; no new genome work) and builds at most one insight pe
    only gene whose behaviour changes; a test asserts both halves of that against the
    bundle, and the reviewer independently confirmed the agreement.
 
-   **Deviation from D23(a)'s literal wording, recorded.** D23(a) asks that the comparison
-   be made on "the bundle's own recommendation TEXT" for the two phenotypes. The bundle
-   carries no recommendation text: the only per-phenotype signal in `pgx_panel.json` is
-   CPIC's strength label (Strong / Moderate / Optional / No Recommendation), and
-   `pgx.CLASSIFICATION_NOTE` already warns that a "Strong" recommendation "may well be to
-   use the standard dose". Firing only when the strength label differs was measured and
-   rejected: it silences CYP2C9, TPMT, NUDT15, DPYD, UGT1A1 and ABCG2 Poor/Decreased
-   Function -- the clinically loudest results in the panel -- leaving only CYP2C19 and
-   SLCO1B1. The modal-allele-pair phenotype is the strongest comparator the bundle can
-   actually determine, and it fixes the defect D23 was raised for.
+   **Comparator (D35).** Use the modal allele pair from the bundle.
+   The comparator stays independent of drug recommendation wording and
+   strength labels. A change to defining-site provenance leaves this
+   comparison unchanged.
 
    DPYD (activity-score lookup, typical `2.0`: Normal Metabolizer) and ABCG2 (`Normal
    Function`) have comparators and can produce insights.
@@ -541,31 +535,28 @@ call (the existing worker; no new genome work) and builds at most one insight pe
 | `id` | gene symbol, e.g. `CYP2C19` |
 | `kind` / `source` | `pharmacogene` / `cpic` |
 | `title` | `"{gene}: {phenotype}"` |
-| `why` | `"{phenotype} for {gene}; CPIC has prescribing guidance at {levels}; raise it with a prescriber or pharmacist before or when one of them is prescribed"`. **`{levels}` states the level PER DRUG (D24)**: the qualifying levels best-first, each followed by its own drugs alphabetically -- `at A for clopidogrel, voriconazole; B for doxepin` -- with up to 5 drugs per level, then `and N more`. Flattening to the best level ("guidance (level A) for amitriptyline, brivaracetam, ... and 10 more") was false for every level-B drug in the list. D14 requires the insight's own sentence to carry the prescriber clause, so it is in `why`, not only in `caveats`: a client that shows only `title` and `why` still shows it. |
+| `why` | State the phenotype, gene and applicable CPIC levels per drug. List levels strongest first, each with up to five names in alphabetical order and the remaining count. Prefix a row-free result with “Phenotype inferred without a direct genotype call.” |
 | `gene` | the symbol |
-| `evidence.grade` | best qualifying level: `A` gives `A`; `A/B` or `B` gives `B`. **Capped at `B` when the phenotype rests entirely on assumed-reference sites** (`sites_measured == 0 and sites_assumed > 0`; D23(b)). |
-| `evidence.basis` | `"claim-level: CPIC guidance for {n} gene-drug pair(s) ({counts}); grades the guideline, not this genotype call"`, where `{counts}` names the count at each level best-first (`2 at level A, 1 at level B`) rather than repeating the best level (D24). |
-| `caveats` | `"call_confidence:{g.confidence}"`, plus the gene's own `g.caveats` verbatim (de-duplicated) |
+| `evidence.grade` | A qualifying level A gives A, A/B or B gives B. Without direct support the ceiling is B |
+| `evidence.basis` | Claim-level CPIC guidance with counts at each level under D24. Grade describes guidance strength |
+| `caveats` | Include call confidence, the inference limit where applicable, supplied origin counts, and the gene’s caveats without duplicates |
 | `call`, `rarity`, `direction`, `magnitude` | `null` |
-| `actionability` / `sensitivity` | `prescribing`, or **`none` when the phenotype rests entirely on assumed-reference sites** (D23(b)) / section 4.2 (gene in ACMG list gives `serious`, else `health`) |
-| `next` | `["pharmacogenomics(gene=\"{gene}\")"]` |
+| `actionability` / `sensitivity` | `prescribing` only with direct support, otherwise `none`. Keep sensitivity per section 4.2 |
+| `next` | Drill down with `pharmacogenomics(gene=...)` |
 
-**Phenotype from assumed reference only (D23(b)).** When `g.sites_measured == 0` and
-`g.sites_assumed > 0`, the phenotype is read from the ABSENCE of variant rows, not from a
-measurement. Such an insight is capped at grade `B`, carries `actionability='none'` (so it
-can never reach `lens='actionable'`, whose whole promise is that there is something to
-do), and carries the caveat
-`"phenotype_from_assumed_reference: no site of this gene was measured in this upload; the
-result is read from the absence of variant rows, so it is not graded A and names no
-action"`. With the current bundle this state is not reachable end to end -- an
-all-reference call yields each gene's reference phenotype, which for every shipped gene is
-also its typical one, so rule 2 returns first -- and it is pinned at unit level because
-the comparator is read from CPIC frequency data that a future bundle can move.
-
-**Wording (D14).** The prescriber clause is in `why` (table above). The insight also
-carries one fixed caveat string, `"this is not a prescribing instruction"`, kept (the
-clause is now in `why`, so the caveat no longer repeats it; it states the limit of the
-sentence for clients that list caveats).
+**D23(b), provisional software rule.** Validate the full partition in
+[the PGx spec](../pharmacogenomics/spec.md#pgxgene-diplotype-genes).
+No determined site, missing evidence or inconsistent counts means no card.
+A supplied reference, even with a regional mean, contributes zero direct
+measurements. The same applies to WGS assumptions including estimated
+depth. When `sites_measured == 0`, cap confidence at moderate, grade at B
+and actionability at `none` for any otherwise qualifying result. Show the
+inference in `why` and the `phenotype_from_inference` caveat in highlights.
+This card cannot enter actionable, even at minimum D. The bundled typical
+comparator can hide this branch, so tests force a non-typical synthetic
+gene with seven inferred sites, then add direct support. Both decks must
+agree on the change. Legacy tools that cannot distinguish the new counts
+must withhold promotion. Clinical interpretation remains held.
 
 **Forbidden-token rule, machine-checkable.** In `title` and `why`, none of these stems
 may occur, matched case-insensitively with the regex
@@ -576,9 +567,7 @@ data, not wording: `mcp_server/pgx_panel.json` has the phenotypes `Decreased Fun
 `Increased Function` and `Possible Decreased Function` (SLCO1B1, ABCG2), which contain
 the stems and must pass. Because the value is removed before matching, the rule is
 independent of whether a phenotype contains `Decreas`. "About a medicine" is not tested
-(it is not machine-checkable); the token list is. `caveats` are exempt: the gene's own
-`g.caveats` are copied verbatim and the shipped disclaimer says "Never start, stop or
-change a medicine on this basis".
+(it is not machine-checkable); the token list is. The test applies to the fixed title and explanation text.
 
 Tests: (a) the constant template strings of `title` and `why`, with the four placeholders
 replaced by the empty string, match none of the stems; (b) a rendered insight for a gene
@@ -586,9 +575,8 @@ with phenotype `Decreased Function` (SLCO1B1 or ABCG2 fixture) passes the same c
 after its exact phenotype, gene and drug-list strings are removed, and its `title` still
 contains `Decreased Function` (so the removal is not hiding anything, and a whole-text
 substring match on `decreas` would have failed it); (c) negative control: a template with
-"increase the dose" appended fails the check, so the test can fail; (d) `why` contains
-`prescriber or pharmacist` and `before or when one of them is prescribed`; (e) `caveats`
-contains `this is not a prescribing instruction`.
+"increase the dose" appended fails the check, so the test can fail; (d) O10 keeps the explanation factual and free of referral text,
+and (e) caveats describe evidence quality and ambiguity.
 
 Ranking within the source: grade (A first), then gene symbol ascending. `min_evidence`
 applies to the grade; insights below it are counted in `withheld_below_evidence`.

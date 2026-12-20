@@ -124,10 +124,13 @@ escalations that change what the owner gets; the orchestrator settles them here.
   (a) the insight fires when the bundle's own recommendation for that phenotype differs
   from the recommendation for the gene's population-typical phenotype; where that cannot
   be determined from the bundle, no insight is emitted and the gap is noted;
-  (b) a phenotype resting entirely on assumed-reference sites never carries grade A and
-  never carries `discuss_with_clinician`; it is reported at most as moderate confidence,
-  or not at all. Add a test per shipped gene that the insight fires for the phenotype
-  whose guidance differs, using the bundle as the oracle.
+  (b) [Evidence policy v1](../plans/evidence-policy.md) applies the
+  no-direct-support cap to every form of inference. Only resolved genotype
+  rows count as measured. With zero measured sites the result can reach at
+  most moderate confidence and grade B. Actionability is `none`. Reject
+  missing, empty or inconsistent evidence. Keep direct positive controls and
+  test the non-typical inferred case through both decks. See D35 for the
+  comparator. Product and qualified domain review remains open.
 - **D24. Per-drug CPIC levels are not flattened to the best one.** "CPIC has prescribing
   guidance (level A) for amitriptyline, brivaracetam, citalopram ... and 10 more" is
   false for the level-B drugs in that list, and the basis line repeats it. State the

@@ -2,6 +2,17 @@
 
 Every decision here is binding for all later agents.
 
+## 2026-12-20 — PGx provenance and continuations
+
+Apply [claim-evidence D23(b)](../claim-evidence/decisions.md) in the shared
+PGx source before ranking either deck. A qualifying result supported entirely
+by inferred sites has grade B, no action and an explicit inference label.
+Do not promote undetermined or inconsistent evidence. Bind highlights and
+actionable pages to PGx policy version 1 alongside the bundle and coverage
+generation. Reject earlier continuations even when order and IDs match and
+there is no PRS revision. Restart from the first page. Unrelated pages
+retain their existing bindings. Domain approval remains open.
+
 ## 2026-12-20 — provisional PRS selection rule
 
 [Evidence policy §2](../plans/evidence-policy.md#2-prs-rank-and-promotion)

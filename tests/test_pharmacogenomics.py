@@ -176,7 +176,7 @@ class ZeroDepthPgxTests(PgxCase):
             upload_track("callable\t0")
         self.assertEqual(result()[:2], (0, None))
         self.assertEqual(upload_track("callable\t30"), 45)
-        self.assertEqual(result(), (45, "Normal Metabolizer", "moderate"))
+        self.assertEqual(result(), (0, "Normal Metabolizer", "moderate"))
 
         # A previous importer could write this track with valid stamps and
         # zero at every defining site. A bare VCF has no replacement evidence.
@@ -236,6 +236,22 @@ class AllReferenceTests(PgxCase):
         self.assertEqual(g.phenotype, "Poor Metabolizer")
         s = self.site_of(g, "rs776746")
         self.assertEqual((s.call, s.genotype, s.inverted), ("assumed_reference", "C/C", True))
+
+    def test_inverted_reference_with_supplied_coverage_and_direct_control(self):
+        for rows, call in (([], "supplied_reference"),
+                           ([row("CYP3A5", "rs776746", "0/0")], "measured")):
+            with self.subTest(call=call):
+                genome = self.make_genome(rows, wgs=False)
+                bed = Path(genome).with_suffix(".bed")
+                bed.write_text("chr7\t99200000\t99300000\tcallable\n")
+                build_callable_regions.build(bed, genome)
+                gene, = self.call_mcp({"gene": "CYP3A5"})["genes"]
+                site, = [s for s in gene["sites"] if s["rsid"] == "rs776746"]
+                self.assertEqual((site["call"], site["genotype"], site["inverted"]),
+                                 (call, "C/C", True))
+                self.assertEqual(gene["sites_measured"], len(rows))
+                self.assertEqual([d["diplotype"] for d in gene["diplotypes"]], ["*3/*3"])
+                self.assertEqual(gene["phenotype"], "Poor Metabolizer")
 
     def test_inverted_sites_assumed_as_grch37_base_and_listed(self):
         """Why: each inverted site must show the assumed GRCh37 genotype and stay visible in
@@ -852,6 +868,28 @@ class SingleVariantTests(PgxCase):
         self.assertIsNone(warf.recommendation)
         self.assertTrue(warf.guideline_url)
 
+    def test_supplied_single_site_and_old_payloads(self):
+        from pydantic import ValidationError
+
+        site = bsite("ABCG2", "rs2231142")
+        pos = site["pos37"]
+        genome = self.make_genome(wgs=False)
+        bed = Path(genome).with_suffix(".bed")
+        bed.write_text(f"{site['chrom']}\t{pos-1}\t{pos}\t30\n")
+        build_callable_regions.build(bed, genome)
+        g, = self.call_mcp({"gene": "ABCG2"})["genes"]
+        self.assertEqual((g["site"]["origin"], g["site"]["call"]),
+                         ("supplied_depth", "supplied_reference"))
+        self.assertEqual((g["sites_measured"], g["sites_supplied_reference"], g["confidence"]),
+                         (0, 1, "moderate"))
+        self.assertIn("inferred", " ".join(g["caveats"]))
+        legacy = dict(g, sites_measured=1)
+        del legacy["sites_supplied_reference"]
+        with self.assertRaises(ValidationError):
+            pgx.PgxGene.model_validate(legacy)
+        with self.assertRaises(ValidationError):
+            pgx.PgxGene.model_validate(dict(g, sites_measured=True))
+
     def test_undetermined_single_site(self):
         """Why: with no row on a non-WGS genome nothing is known."""
         g = self.gene(gene="VKORC1", wgs=False)
@@ -906,16 +944,75 @@ class NonWgsTests(PgxCase):
                          "this genome could not be read, so a normal result cannot be "
                          "concluded; drug guidance is not listed")
 
-    def test_track_covering_every_site_measures_them(self):
-        """Why: a coverage track turns no-row sites into measured reference."""
+    def test_legacy_track_infers_reference_with_unknown_origin(self):
+        """A legacy mean cannot distinguish supplied status from derived callability."""
         sites = RAW["genes"]["TPMT"]["sites"]
         track = [(s["chrom"], s["pos37"], s["pos37"] + len(s["ref37"]) - 1, "callable")
                  for s in sites]
         out = self.call(gene="TPMT", wgs=False, track=track)
         g = out.genes[0]
-        self.assertEqual(g.sites_measured, g.sites_total)
+        self.assertEqual((g.sites_measured, g.sites_supplied_reference, g.sites_supplied_unknown),
+                         (0, 45, 45))
+        self.assertEqual({s.origin for s in g.sites}, {"supplied_unknown"})
+        self.assertIn("unknown", " ".join(g.caveats))
         self.assertEqual(g.phenotype, "Normal Metabolizer")
         self.assertEqual(out.genome.reference_assumption, "coverage_track")
+
+    def test_tpmt_evidence_partition_and_quality(self):
+        sites = RAW["genes"]["TPMT"]["sites"]
+        rows = [(s["chrom"], s["pos37"], s["ref37"], s["alts37"][0],
+                 "0/0", 30, 99, "PASS") for s in sites]
+        for n, weak, confidence in ((0, False, "moderate"), (1, False, "high"),
+                                    (1, True, "moderate"), (45, False, "high")):
+            with self.subTest(n=n, weak=weak):
+                records = rows[:n]
+                if weak:
+                    records[0] = (*records[0][:-3], 3, 99, "PASS")
+                genome = self.make_genome(records, wgs=False)
+                bed = Path(genome).with_suffix(".bed")
+                forms = ["callable", "30", "callable\t30", "callable\t1", "callable\t."]
+                bed.write_text("".join(
+                    f"{s['chrom']}\t{s['pos37']-1}\t{s['pos37']}\t{forms[i%5]}\n"
+                    for i, s in enumerate(sites)))
+                build_callable_regions.build(bed, genome)
+                g, = pgx._pharmacogenomics("TPMT").genes
+                compact = next(x for x in pgx._pharmacogenomics(None).genes if x.gene == "TPMT")
+                self.assertEqual(g.model_dump(exclude={"sites"}), compact.model_dump(exclude={"sites"}))
+                self.assertEqual(g.confidence, confidence)
+                self.assertEqual((g.sites_measured, g.sites_supplied_reference, g.sites_assumed,
+                                  g.sites_undetermined), (n, 45-n, 0, 0))
+                self.assertEqual((g.sites_supplied_explicit, g.sites_supplied_depth,
+                                  g.sites_supplied_unknown),
+                                 (36-n, 9, 0) if n < 45 else (0, 0, 0))
+                for i, site in enumerate(g.sites):
+                    if i < n:
+                        self.assertEqual((site.call, site.origin), ("measured", "row"))
+                        self.assertEqual(site.quality, "low_confidence" if weak else "ok")
+                    else:
+                        self.assertEqual((site.call, site.quality), ("supplied_reference", None))
+                        self.assertEqual(site.origin, "supplied_depth" if i%5 == 1
+                                         else "supplied_explicit")
+                if n < 45:
+                    self.assertIn("inferred", " ".join(compact.caveats))
+                    self.assertIn("supplied", " ".join(compact.caveats))
+                self.assertTrue(g.drugs)
+
+    def test_estimated_or_filtered_single_site_is_never_measured(self):
+        site = bsite("ABCG2", "rs2231142")
+        pos, chrom = site["pos37"], site["chrom"]
+        for wgs, status, call, origin in ((False, "callable", "not_covered", "estimated"),
+                                          (True, "callable", "assumed_reference", "estimated"),
+                                          (True, "filtered", "no_call", "filtered"),
+                                          (True, "no_coverage", "not_covered", "no_coverage")):
+            with self.subTest(wgs=wgs, status=status):
+                genome = self.make_genome(wgs=wgs, track=[(chrom, pos, pos, status)])
+                with contextlib.closing(sqlite3.connect(genome)) as db, db:
+                    stamp_coverage(db, source="estimated")
+                g, = pgx._pharmacogenomics("ABCG2").genes
+                self.assertEqual((g.site.call, g.site.origin, g.sites_measured), (call, origin, 0))
+                self.assertEqual(g.sites_estimated, int(call == "assumed_reference"))
+                self.assertEqual(g.sites_filtered, int(status == "filtered"))
+                self.assertEqual(g.confidence, "moderate" if g.sites_assumed else "not_determined")
 
     def test_lookup_gap_gives_null_phenotype_low_confidence(self):
         """Why: CPIC has no phenotype for some function pairs; never invent one. The real
@@ -1102,6 +1199,11 @@ class ResponseShapeTests(PgxCase):
         self.assertTrue(d.startswith("Use when"))
         self.assertLessEqual(len(d), 2000)
         self.assertIn("CYP2D6", d)
+        self.assertIn("up to 20", d)
+        self.assertIn("supplied_reference", d)
+        self.assertIn("unique", d)
+        self.assertNotIn("every CPIC diplotype", d)
+        self.assertNotIn("only when they all agree", pgx.__doc__)
 
 
 # ─── bundle integrity ────────────────────────────────────────────────────────

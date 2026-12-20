@@ -25,10 +25,11 @@ Taken by the orchestrator on the research's judgement calls.
 - **D6. Inverted sites** (GRCh37 reference base is the star-allele base: CYP3A5
   rs776746, CYP2C19 rs3758581, DPYD rs1801265, and any other the build finds) are
   flagged in the bundle by the build script from the data, not hard-coded in the
-  tool, and the calling code treats "no row" at such a site as homozygous for the
-  star-allele base. A test pins the three known ones.
-- **D7 (J6). All consistent diplotypes are returned**, never one arbitrary pick;
-  `phenotype` is set only when they all agree.
+  tool. If D5 permits reference inference, the genotype uses the GRCh37
+  reference base at such sites. A test pins the three known ones.
+- **D7 (J6). Evaluate all consistent diplotypes.** D18 governs selection.
+  Show up to 20 ordered pairs overall and 20 names per phenotype group,
+  including true totals and an omission note if the list is truncated.
 - **D8 (J7). DPYD and SLCO1B1 use their guideline-specific paths.**
 - **D9 (J8). v1 genes:** CYP2C19, CYP2C9, TPMT, NUDT15, SLCO1B1, DPYD, CYP3A5,
   UGT1A1 as diplotype genes; VKORC1, ABCG2, CYP4F2 as single-variant reports.
@@ -42,24 +43,11 @@ Taken by the orchestrator on the research's judgement calls.
 - **D11. Escalations.** The owner asked for this batch to run without check-ins.
   Reviewers should raise only escalations that change what the owner gets; the
   orchestrator settles them here.
-- **D12. Ambiguous diplotypes stay honest but useful** (settles the spec reviewer's
-  escalation on the common CYP2C19 `*2` heterozygote, which fits both `*1/*2` and
-  `*2/*35`; amends D7, which otherwise stands):
-  - `phenotype` remains `null` whenever the consistent diplotypes disagree.
-  - `candidates` are sorted by a PharmCAT-style match score (number of defining
-    positions explained), each with its score; when exactly one candidate has the
-    top score it is flagged `conventional_call: true`, described as "the call a
-    standard pharmacogenomic tool would report from unphased data", never as the
-    result.
-  - A new field `phenotype_range` lists the distinct candidate phenotypes in
-    severity order (for example "Intermediate or Poor Metabolizer"), so a reader
-    can say "at least intermediate".
-  - `drugs` is **not empty** in this case: it lists the gene–drug pairs relevant to
-    any candidate phenotype, each entry naming the candidate phenotype(s) it
-    applies to.
-  - The ambiguity text explains in one or two plain sentences why the data cannot
-    tell (the two variants may sit on the same or on different copies) and that a
-    clinical test can.
+- **D12. Preserve ambiguity.** Keep candidate groups including unknown
+  phenotypes, explain unresolved phase or missing calls and give a range
+  when several known phenotypes remain. D18 supersedes the original
+  unanimity rule. When disagreement is unresolved, associate each listed
+  drug with the possible phenotypes or activity scores to which it applies.
 - **D13. All-reference diplotypes** are pinned by tests from what the real bundle
   yields; the hand-back lists them per gene and the orchestrator checks them
   against CPIC before merging. The three inverted sites are pinned independently.
@@ -85,25 +73,28 @@ Taken by the orchestrator on the research's judgement calls.
   The first implementation's score ranked `*2/*35` above `*1/*2` for the ordinary
   CYP2C19 `*2` carrier, the opposite of PharmCAT. Tests pin PharmCAT's documented
   Disclaimers Table 1 and 2 rows for the v1 genes.
-- **D18. `conventional_call` ships, and it decides the phenotype** (replaces the last
-  part of D12). When exactly one candidate has the top score, it is flagged
-  `conventional_call: true` and `phenotype` is that candidate's phenotype: this is the
-  call a standard pharmacogenomic tool reports from unphased data, and it is what a
-  clinical laboratory working from the same genotypes would report. Confidence is then
-  at most `moderate`; `phenotype_range` and every other consistent candidate stay in
-  the output; a fixed sentence says that unphased data also fit the alternatives, and
-  drugs are listed for the reported phenotype with the alternatives' phenotypes named.
-  When the top score is tied, `phenotype` stays null as in D12. (Owner may veto: the
-  stricter option is to keep `phenotype` null whenever candidates disagree.)
+- **D18. Report a shared known phenotype or the unique best match.**
+  D17 scores every consistent pair before truncation. Mark a unique high
+  scorer `conventional_call`. If candidates disagree, only that winner can
+  supply a phenotype. A tie across phenotypes or an unknown winner leaves
+  the result unresolved. D5 still withholds an otherwise normal phenotype
+  when a defining site is unread. Multiple matches cap confidence at
+  moderate. Keep alternatives under D7 and D12. If a conventional call
+  resolves disagreement, list its applicable drugs and name the alternatives
+  in `drugs_note`. Frequency never breaks ties.
 - **D19. Candidates carry CPIC's allele frequencies** (replaces D15's "no frequency
   data" for display only; frequencies never change a call or a score). The bundle
-  stores CPIC's per-allele frequency by population group; each alternative candidate
-  gets one templated sentence naming its rarest allele's frequencies (for example
+  stores CPIC's per-allele frequency by population group. Up to eight listed alternatives
+  get a frequency note for the rarest allele in each pair (for example
   "`*35`: not observed in European or East Asian samples, 1.6-3.2% in
   African-ancestry samples (CPIC)"). The word "improbable" or "most likely" is never
   generated; the numbers speak.
-- **D20. No measured site, no `high`.** A gene result that rests only on assumed
-  reference sites (no determined site has a row in the genome) is at most `moderate`.
+- **D20. No measured site, no `high`.** Only a resolved genotype row
+  counts as measured. With supplied or assumed references alone, confidence
+  reaches at most `moderate`. Preserve stricter caps for unread, weak,
+  conflicting and quality-selected rows. See the [provisional evidence
+  policy](../plans/evidence-policy.md) and [claim evidence D23(b)](../claim-evidence/decisions.md).
+  Product and qualified domain review of regional evidence and labels is pending.
 - **D21. Never sum duplicate observations of a site allele.** Identical repeated
   non-reference dosages remain `conflicting`. Combine different split ALTs separately.
   A `0/0` or `0|0` placeholder (`.`, `<NON_REF>`, `<*>`) beside a concrete ALT is a

@@ -72,13 +72,14 @@ _STATUSES = {"callable", "low_coverage", "no_coverage"}
 Region = tuple[str, int, int, str, float | None]
 
 
-def parse_line(line: str, callable_min: float, low_min: float) -> Region | None:
-    """One BED-like line -> (chrom, start_1based, end, status, mean_dp), or None for
+def parse_line(line: str, callable_min: float, low_min: float) -> tuple[*Region, str] | None:
+    """One BED-like line -> (chrom, start_1based, end, status, mean_dp, origin), or None for
     blank/comment lines. Raises ValueError on a malformed row (fail loud)."""
     line = line.rstrip("\n")
     if not line or line.startswith(("#", "track", "browser")):
         return None
     parts = line.split("\t")
+    origin = "explicit"
     if len(parts) == 4 and parts[3] in _STATUSES:
         chrom, start, end, status = parts
         mean_dp = None
@@ -86,6 +87,7 @@ def parse_line(line: str, callable_min: float, low_min: float) -> Region | None:
         chrom, start, end, dp = parts
         mean_dp = float(dp)
         status = classify(mean_dp, callable_min, low_min)
+        origin = "depth"
     elif len(parts) == 5:
         chrom, start, end, status, dp = parts
         mean_dp = float(dp) if dp not in ("", ".") else None
@@ -101,7 +103,7 @@ def parse_line(line: str, callable_min: float, low_min: float) -> Region | None:
         raise ValueError("callable interval has zero depth")
     if chrom not in chrom_aliases(chrom):
         chrom = chrom_key(chrom)  # normalise uncommon case (CHR1, chrm)
-    return (chrom, int(start) + 1, int(end), status, mean_dp)  # BED -> 1-based inclusive
+    return (chrom, int(start) + 1, int(end), status, mean_dp, origin)  # BED -> 1-based inclusive
 
 
 def _open(path: str) -> IO[str]:
@@ -147,13 +149,20 @@ def _filtered_sites(vcf_path: str) -> Iterator[tuple[str, int]]:
         raise ValueError("raw VCF has no records for coverage verification")
 
 
-def _regions(conn: sqlite3.Connection) -> Iterator[Region]:
+def _regions(conn: sqlite3.Connection, estimated: bool) -> Iterator[Region]:
     """Merge a sorted BED and point exclusions in bounded memory, including gaps."""
+    def interval(chrom: str, start: int, end: int, status: str, dp: float | None, origin: str) -> Region:
+        # Keep the five-column track compatible with existing readers. Persist
+        # provenance on each surviving fragment, never on a masked site.
+        if status == "callable" and not estimated:
+            conn.execute("INSERT INTO coverage_origins VALUES (?,?,?)", (chrom, start, origin))
+        return chrom, start, end, status, dp
+
     excluded = iter(conn.execute("SELECT k,pos FROM excluded ORDER BY k,pos"))
     site = next(excluded, None)
     last = None
-    for key, chrom, start, end, status, dp in conn.execute(
-            "SELECT k,chrom,start,end,status,dp FROM incoming ORDER BY k,start"):
+    for key, chrom, start, end, status, dp, origin in conn.execute(
+            "SELECT k,chrom,start,end,status,dp,origin FROM incoming ORDER BY k,start"):
         if last and last[0] == key and start <= last[1]:
             raise ValueError(f"overlapping coverage intervals at {chrom}:{start}")
         last = key, end
@@ -163,12 +172,12 @@ def _regions(conn: sqlite3.Connection) -> Iterator[Region]:
         while site and site <= (key, end):
             pos = site[1]
             if start < pos:
-                yield chrom, start, pos - 1, status, dp
+                yield interval(chrom, start, pos - 1, status, dp, origin)
             yield chrom, pos, pos, "filtered", None
             start = pos + 1
             site = next(excluded, None)
         if start <= end:
-            yield chrom, start, end, status, dp
+            yield interval(chrom, start, end, status, dp, origin)
     while site:
         yield site[0], site[1], site[1], "filtered", None
         site = next(excluded, None)
@@ -186,10 +195,10 @@ def build(bed_path: str, db_path: str, callable_min: float = 10.0,
     with (genome_writer(Path(db_path), estimate=estimated and expected_genome is not None),
           closing(sqlite3.connect(target, timeout=120, uri=expected_genome is not None)) as conn, conn):
         original = expected_genome or os.stat(db_path)
-        conn.execute("CREATE TEMP TABLE incoming(k,chrom,start INTEGER,end INTEGER,status,dp)")
+        conn.execute("CREATE TEMP TABLE incoming(k,chrom,start INTEGER,end INTEGER,status,dp,origin)")
         conn.execute("CREATE TEMP TABLE excluded(k,pos INTEGER,PRIMARY KEY(k,pos)) WITHOUT ROWID")
         with _open(bed_path) as fh:
-            def rows() -> Iterator[tuple[str, *Region]]:
+            def rows() -> Iterator[tuple[str, *Region, str]]:
                 nonlocal estimated_header
                 for line in fh:
                     if line.rstrip() == ESTIMATED_HEADER:
@@ -197,7 +206,7 @@ def build(bed_path: str, db_path: str, callable_min: float = 10.0,
                     row = parse_line(line, callable_min, low_min)
                     if row is not None:
                         yield (chrom_key(row[0]), *row)
-            conn.executemany("INSERT INTO incoming VALUES (?,?,?,?,?,?)", rows())
+            conn.executemany("INSERT INTO incoming VALUES (?,?,?,?,?,?,?)", rows())
         if os.path.basename(bed_path) == "callable.estimated.bed" and not estimated_header:
             raise ValueError("estimated BED lacks its source header. Rebuild from the raw VCF.")
         estimated = estimated or estimated_header
@@ -228,16 +237,20 @@ def build(bed_path: str, db_path: str, callable_min: float = 10.0,
                 return 0
         # DDL participates in the transaction. executescript would commit implicitly.
         conn.execute("DROP TABLE IF EXISTS callable_regions")
+        conn.execute("DROP TABLE IF EXISTS coverage_origins")
         conn.execute("DROP TABLE IF EXISTS coverage_witness")
+        if not estimated:
+            conn.execute("CREATE TABLE coverage_origins (chrom TEXT, start INTEGER, "
+                         "origin TEXT NOT NULL, PRIMARY KEY(chrom, start)) WITHOUT ROWID")
         conn.execute("CREATE TABLE callable_regions (chrom TEXT, start INTEGER, end INTEGER,"
                      " status TEXT, mean_dp REAL, PRIMARY KEY(chrom, start))")
         n = conn.executemany("INSERT INTO callable_regions VALUES (?,?,?,?,?)",
-                             _regions(conn)).rowcount
+                             _regions(conn, estimated)).rowcount
         conn.execute("CREATE INDEX ix_callable ON callable_regions(chrom, start, end)")
         conn.execute(COVERAGE_INDEX)
         conn.execute("CREATE TABLE IF NOT EXISTS callable_regions_meta "
                      "(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        guard_track(conn, "estimated" if estimated else "provided")
+        guard_track(conn, "estimated" if estimated else "provided", origins=not estimated)
         conn.execute("DROP TABLE IF EXISTS prs_precomputed")
         conn.execute("DROP TABLE IF EXISTS prs_precompute_meta")
         return n

@@ -1,6 +1,11 @@
 # Spec: Pharmacogenomics star-allele (diplotype) calling
 
-Superseded by specs/pharmacogenomics/spec.md
+**Historical sketch.** The [current specification](../pharmacogenomics/spec.md)
+and [D18](../pharmacogenomics/decisions.md) supersede the design below.
+`pharmacogenomics` evaluates consistent pairs, shows up to 20 with totals
+and reports a shared known phenotype or a unique best match subject to
+withholding. It separates direct calls from supplied and assumed reference.
+Missing evidence cannot establish a default allele or a normal phenotype.
 
 Status: **proposed — v2 design sketch.** Source: `improvements.spec.md` B
 ("highest clinical value-per-effort"). New build step + a new tool. Relates to the

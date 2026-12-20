@@ -16,6 +16,7 @@ from .sqlite_checks import has_table
 
 
 PRS_POLICY_VERSION = 1
+PGX_POLICY_VERSION = 1
 
 
 def ordered_digest(keys: Iterable[object]) -> bytes:
@@ -75,6 +76,7 @@ def _catalogs(name: str, lens: str, scores: bool) -> tuple[object, ...]:
                     raise ReconnectRequired() from None
                 raise
     if name == "discover" and lens in ("highlights", "actionable"):
+        stamps.append(("pgx_policy", PGX_POLICY_VERSION))
         stamps.append(_stamp(config.PGX_PANEL_PATH))
     if scores:
         stamps.append(("prs_policy", PRS_POLICY_VERSION))
