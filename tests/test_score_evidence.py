@@ -35,6 +35,7 @@ def upload_cases():
     missing = header + chr1 + "\n"
     yield "absent", missing, None, {"assumed": 1}, 0, None, "no_support"
     yield "gap", missing, "no_coverage", {"imputed": 1, "no_coverage": 1}, 1.6, None, "no_coverage"
+    yield "zero", missing, "0", {"imputed": 1, "no_coverage": 1}, 1.6, None, "no_coverage"
     yield "reference", UPLOAD_VCF.replace(het, hom), None, {"observed": 1}, 0, 2, None
     yield "het", UPLOAD_VCF, None, {"observed": 1}, 1, 20, None
     yield "supplied", missing, "callable", {"supplied_reference": 1}, 0, 2, None

@@ -10,7 +10,7 @@ and close together, the stretch between them was almost certainly read too. So:
 
   * the stretch between consecutive DP-carrying records on a chromosome, at most
     --max-gap bp apart, is `callable` if both ends have DP >= --callable-min-dp,
-    `low_coverage` if both have DP >= --low-min-dp, else `no_coverage`;
+    `low_coverage` if both have positive DP >= --low-min-dp, else `no_coverage`;
   * a gap wider than --max-gap is left untracked (no row), which PRS scoring treats
     as no-data (mean-imputed) rather than asserting hom-ref.
 
@@ -100,6 +100,7 @@ def estimate(vcf_path: str, max_gap: int = 20000, callable_min: float = 10.0,
     between consecutive sites a, b (<= max_gap apart) covers 1-based a..b-1, i.e.
     BED [a-1, b-1); a run is closed through its last site. Adjacent segments of the
     same status merge; mean_dp is the length-weighted mean of endpoint depths."""
+    bcr.validate_thresholds(callable_min, low_min)
     run: _Run | None = None
 
     def flush() -> Iterator[_Estimate]:

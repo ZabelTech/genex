@@ -20,8 +20,9 @@ The explicit-status 4-col form is mosdepth's quantized output, labelled with
 BED coordinates are 0-based half-open; they are stored as 1-based inclusive
 (start+1 .. end) so a VCF POS p is covered iff start < p <= end. `status` is one of
 callable | low_coverage | no_coverage; derived form uses --callable-min-dp (default
-10) and --low-min-dp (default 1): dp >= callable-min -> callable, >= low-min ->
-low_coverage, else no_coverage.
+10, must be positive) and --low-min-dp (default 1): dp >= callable-min -> callable,
+positive dp >= low-min -> low_coverage, else no_coverage. Explicit callable may
+omit depth or supply positive depth. Numeric zero contradicts callable.
 
   build_callable_regions.py coverage.bed --genome uploads/<job>/result.sqlite --vcf raw.vcf.gz
 
@@ -47,8 +48,16 @@ from mcp_server.coverage import chrom_aliases, chrom_key, coverage_metadata
 ESTIMATED_HEADER = "#genoscope_coverage=estimated"
 
 
+def validate_thresholds(callable_min: float, low_min: float) -> None:
+    """Require a positive callable threshold so zero cannot meet it."""
+    if not (0 < callable_min < math.inf and 0 <= low_min <= callable_min):
+        raise ValueError("require finite thresholds with 0 < callable_min and 0 <= low_min <= callable_min")
+
+
 def classify(mean_dp: float, callable_min: float, low_min: float) -> str:
     """Map a mean depth to a callability status."""
+    if mean_dp == 0:
+        return "no_coverage"
     if mean_dp >= callable_min:
         return "callable"
     if mean_dp >= low_min:
@@ -87,6 +96,8 @@ def parse_line(line: str, callable_min: float, low_min: float) -> Region | None:
         raise ValueError(f"invalid BED interval {chrom}:{start}-{end}")
     if mean_dp is not None and (not math.isfinite(mean_dp) or mean_dp < 0):
         raise ValueError(f"invalid depth: {mean_dp}")
+    if status == "callable" and mean_dp == 0:
+        raise ValueError("callable interval has zero depth")
     if chrom not in chrom_aliases(chrom):
         chrom = chrom_key(chrom)  # normalise uncommon case (CHR1, chrm)
     return (chrom, int(start) + 1, int(end), status, mean_dp)  # BED -> 1-based inclusive
@@ -167,8 +178,7 @@ def build(bed_path: str, db_path: str, callable_min: float = 10.0,
           expected_genome: os.stat_result | None = None) -> int:
     """Validate before replacing coverage. A failed import keeps the old scoring inputs."""
     estimated_header = False
-    if not 0 <= low_min <= callable_min or not math.isfinite(callable_min):
-        raise ValueError("require finite thresholds 0 <= low_min <= callable_min")
+    validate_thresholds(callable_min, low_min)
     # The CLI operates on an existing upload. Standalone callers can also
     # create a new database from scratch.
     target = Path(db_path).resolve().as_uri() + "?mode=rw" if expected_genome else db_path

@@ -2,6 +2,7 @@
 
 from contextlib import closing
 from functools import partial
+import gzip
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -105,6 +106,83 @@ class CoverageDecisions(unittest.TestCase):
                                 ("1", 4, 4, "callable", 30),
                                 ("1", 5, 5, "filtered", None)])
 
+    def test_cli_rejects_late_explicit_zero_in_plain_and_gzip_inputs(self):
+        builder.build(self.bed, self.db)
+        old = self.track(self.db)
+        command = [sys.executable, "-m", "build_callable_regions", str(self.bed),
+                   "--genome", str(self.db)]
+        for compress in (False, True):
+            for zero in ("0", "-0", "+0.0", "0e10"):
+                with self.subTest(gzip=compress, zero=zero):
+                    body = f"1\t0\t3\t30\nCHR1\t3\t6\tcallable\t{zero}\n".encode()
+                    self.bed.write_bytes(gzip.compress(body) if compress else body)
+                    run = subprocess.run(command, capture_output=True, text=True, timeout=10)
+                    self.assertNotEqual(run.returncode, 0)
+                    self.assertIn("callable interval has zero depth", run.stderr)
+                    self.assertEqual(self.track(self.db), old)
+
+    def test_cli_preserves_status_only_low_positive_and_noncallable_zero(self):
+        track = ("# a gzip track without a gzip extension\n"
+                 "CHR1\t0\t1\tcallable\nchr1\t1\t2\tcallable\t\n"
+                 "1\t2\t3\tcallable\t.\n1\t3\t4\tcallable\t0.01\n"
+                 "1\t4\t5\t0.01\n1\t5\t6\t+0e3\n"
+                 "1\t6\t7\tlow_coverage\t0\n1\t7\t8\tno_coverage\t-0\n")
+        self.bed.write_bytes(gzip.compress(track.encode()))
+        command = [sys.executable, "-m", "build_callable_regions", str(self.bed),
+                   "--genome", str(self.db), "--low-min-dp", "0"]
+        subprocess.run(command, check=True, timeout=10)
+        meta, rows = self.track(self.db)
+        self.assertEqual(meta[0], "provided")
+        self.assertEqual([(status, dp) for _, _, _, status, dp in rows],
+                         [("callable", None)] * 3 + [("callable", 0.01),
+                          ("low_coverage", 0.01), ("no_coverage", 0),
+                          ("low_coverage", 0), ("no_coverage", 0)])
+        with closing(sqlite3.connect(self.db)) as db:
+            batch = build_coverage_lookup(db)
+            for pos in range(1, 9):
+                want = "homozygous_reference" if pos < 5 else "no_coverage"
+                self.assertEqual(callable_status(db, [("CHR1", pos)])[0], want)
+                self.assertEqual(batch("1", pos), want)
+            self.assertIsNone(callable_status(db, [("1", 9)]))
+            self.assertEqual(batch("1", 9), "no_coverage")
+
+    def test_estimator_preserves_zero_gaps_masks_and_inferred_provenance(self):
+        sites = ((1, 0), (3, 0), (5, 30), (7, 30), (9, 30), (15, 0), (17, 0))
+        line = "chr1\t{}\t.\tA\tG\t.\tPASS\t.\tGT:DP\t0/1:{}\n"
+        self.raw.write_text(HEADER + "".join(FAILED.format(pos) if pos == 9
+                            else line.format(pos, dp) for pos, dp in sites))
+        command = [sys.executable, "-m", "estimate_callable_regions", str(self.raw),
+                   "--genome", str(self.db), "--max-gap", "3"]
+        subprocess.run(command, check=True, timeout=10)
+        meta, rows = self.track(self.db)
+        self.assertEqual(meta[0], "estimated")
+        self.assertEqual(rows, [("chr1", 1, 4, "no_coverage", 7.5),
+                                ("chr1", 5, 8, "callable", 30),
+                                ("chr1", 9, 9, "filtered", None),
+                                ("chr1", 15, 17, "no_coverage", 0)])
+        old_bed = self.sidecar.read_text()
+        self.assertTrue(old_bed.startswith(builder.ESTIMATED_HEADER + "\n"))
+        with closing(sqlite3.connect(self.db)) as db:
+            batch = build_coverage_lookup(db)
+            for pos, status in ((1, "no_coverage"), (5, "estimated_coverage"),
+                                (9, "filtered"), (15, "no_coverage")):
+                self.assertEqual(batch("1", pos), status)
+                self.assertEqual(callable_status(db, [("chr1", pos)])[0], status)
+            self.assertEqual(batch("1", 10), "no_coverage")
+            self.assertIsNone(callable_status(db, [("1", 10)]))
+        run = subprocess.run(command + ["--callable-min-dp=-0", "--low-min-dp", "0"],
+                             capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("thresholds", run.stderr)
+        self.assertEqual(self.track(self.db), (meta, rows))
+        self.assertEqual(self.sidecar.read_text(), old_bed)
+
+    def test_estimating_with_low_threshold_zero_never_upgrades_zero_depth(self):
+        sample = "chr1\t{}\t.\tA\tG\t.\tPASS\t.\tGT:DP\t0/1:0\n"
+        self.raw.write_text(HEADER + sample.format(1) + sample.format(3))
+        self.assertEqual(list(estimator.estimate(str(self.raw), low_min=0)),
+                         [("chr1", 0, 3, "no_coverage", 0)])
+
     def test_bad_header_or_thresholds_preserve_the_existing_track(self):
         builder.build(self.bed, self.db)
         old = self.track(self.db)
@@ -113,10 +191,15 @@ class CoverageDecisions(unittest.TestCase):
             with self.subTest(header=header), self.assertRaisesRegex(ValueError, "one VCF sample"):
                 builder.build(self.bed, self.db, vcf_path=self.raw)
             self.assertEqual(self.track(self.db), old)
-        for low, high in ((-1, 10), (2, 1), (1, float("inf"))):
+        self.bed.write_text("1\t0\t5\t0\n")
+        for low, high in ((-1, 10), (2, 1), (1, float("inf")), (0, 0),
+                          (0, -0.0), (0, float("nan")), (float("nan"), 10)):
             with self.subTest(low=low, high=high), self.assertRaisesRegex(ValueError, "thresholds"):
                 builder.build(self.bed, self.db, low_min=low, callable_min=high)
             self.assertEqual(self.track(self.db), old)
+            with self.subTest(estimator=True, low=low, high=high), self.assertRaisesRegex(
+                    ValueError, "thresholds"):
+                list(estimator.estimate(str(self.raw), low_min=low, callable_min=high))
 
     def test_busy_database_remains_a_retryable_sqlite_error(self):
         builder.build(self.bed, self.db)

@@ -94,7 +94,9 @@ class CoverageReview(unittest.TestCase):
             db.execute("INSERT INTO prs_precomputed VALUES (42)")
         for bad in ("", "1\t0\t3\tNaN\n", "1\t0\t3\t-1\n", "1\t-1\t1\t3\n",
                     "1\t0\t0\t3\n", "1\t0\t8\t0\nchr1\t2\t3\t4\n",
-                    "MT\t0\t2\t30\nchrM\t0\t2\t30\n"):
+                    "MT\t0\t2\t30\nchrM\t0\t2\t30\n",
+                    "1\t0\t3\t30\nCHR1\t3\t4\tcallable\t-0e2\n",
+                    "1\t0\t3\tcallable\tinf\n", "1\t0\t3\tlow_coverage\tNaN\n"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.load(bad)
             self.assertEqual(db.execute(revision).fetchone(), old)

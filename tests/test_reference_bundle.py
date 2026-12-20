@@ -55,8 +55,11 @@ class ReferenceBundleTests(unittest.TestCase):
         self.client = TestClient(webapp.app)
         self.addCleanup(self.client.close)
 
-    def upload(self, vcf: str, **fields: str) -> str:
-        response = self.client.post("/upload", files={"file": ("synthetic.vcf", vcf)}, data=fields)
+    def upload(self, vcf: str, *, bed: tuple[str, str | bytes] | None = None, **fields: str) -> str:
+        files = {"file": ("synthetic.vcf", vcf)}
+        if bed is not None:
+            files["coverage"] = bed
+        response = self.client.post("/upload", files=files, data=fields)
         self.assertEqual(response.status_code, 202, response.text)
         self.pool.submit(lambda: None).result(timeout=30)
         return response.json()["job_id"]
@@ -139,6 +142,84 @@ print(json.dumps([webapp.current()["active_job_id"], selected.job_id, selected.g
                   [v.ref for v in result.variants], status["state"], status["downloads"]]))
 """, str(config.SCRIPT_DIR), faulty)
         self.assertEqual(json.loads(recovered), [active, active, generation, ["A"], "error", []])
+
+    def test_zero_depth_upload_preserves_selection_and_public_score(self):
+        import build_prs_models
+        import build_prs_precomputed
+        from mcp_server import prs_store
+        from mcp_server.coverage import build_coverage_lookup, callable_status
+        from tests.test_prs import _stamp_current
+
+        prs = self.root / "prs.sqlite"
+        self.enterContext(patch.dict(os.environ, PRS_DB=str(prs)))
+        with closing(sqlite3.connect(prs)) as db, db:
+            build_prs_models.create_schema(db)
+            _stamp_current(db)
+            db.execute("INSERT INTO prs_scores VALUES "
+                       "('PGS1','Synthetic','EFO_X','beta',10,'GRCh37',NULL)")
+            db.executemany("INSERT INTO prs_models VALUES ('PGS1','1',?,'C','T',1,0.25,'C')",
+                           [(pos,) for pos in (*range(1, 10), 11)])
+            db.execute("INSERT INTO prs_distributions VALUES "
+                       "('PGS1','EUR','[10,15,17,18,19]','synthetic',5)")
+
+        def verify_result(want_status, depth, supported, raw, percentile):
+            call = asyncio.run(tools.query_variant(chrom="1", pos=1))
+            self.assertEqual((call.status, call.region_mean_dp), (want_status, depth))
+            result = asyncio.run(tools.polygenic_scores(population="EUR", min_coverage=0))
+            factor, = result.factors
+            self.assertEqual((factor.variants_used, factor.raw_score, factor.percentile),
+                             (supported, raw, percentile))
+            self.assertEqual(factor.rank_withheld_reason,
+                             "insufficient_support" if percentile is None else None)
+
+        for tail, want_status, depth, supported, raw, rank in (
+                ("0", "no_coverage", 0, 8, 17, None),
+                ("callable", "homozygous_reference", None, 9, 18.5, 80),
+                ("callable\t0.01", "homozygous_reference", 0.01, 9, 18.5, 80),
+                ("callable\t30", "homozygous_reference", 30, 9, 18.5, 80)):
+            with self.subTest(tail=tail):
+                bed = f"chr1\t0\t1\t{tail}\n1\t1\t9\t30\n"
+                active = self.upload(UPLOAD_VCF, bed=("coverage.bed", bed))
+                status = self.client.get(f"/status/{active}").json()
+                self.assertEqual(status["state"], "done", status)
+                self.assertEqual(self.client.get("/current").json()["active_job_id"], active)
+                genome = self.uploads / active / "result.sqlite"
+                self.assertEqual(build_prs_precomputed.main(
+                    ["--genome", str(genome), "--prs", str(prs)]), 0)
+                verify_result(want_status, depth, supported, raw, rank)
+                with closing(sqlite3.connect(genome)) as db:
+                    self.assertEqual(callable_status(db, [("chr1", 1)]), (want_status, depth))
+                    self.assertEqual(build_coverage_lookup(db)("1", 1), want_status)
+
+        def snapshot():
+            with closing(sqlite3.connect(genome)) as db:
+                return tuple(db.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
+                             for table in ("callable_regions", "callable_regions_meta",
+                                           "prs_precomputed", "prs_precompute_meta"))
+
+        previous = snapshot()
+        selection = config.resolve_selection()
+        revision = prs_store.current_revision()
+        self.assertIsNotNone(revision)
+        self.enrich.reset_mock()
+        for filename, body in (
+                ("coverage.bed", "chr1\t0\t1\tcallable\t0\nchr1\t1\t9\t30\n"),
+                ("coverage.bed.gz", gzip.compress(
+                    b"chr1\t1\t9\t30\nCHR1\t0\t1\tcallable\t-0e7\n"))):
+            with self.subTest(filename=filename):
+                failed = self.upload(UPLOAD_VCF, bed=(filename, body))
+                status = self.client.get(f"/status/{failed}").json()
+                self.assertEqual((status["state"], status["phase"]), ("error", "callable"))
+                self.assertIn("supplied coverage track", status["message"])
+                self.assertEqual(status["downloads"], [])
+                for key in webapp._ARTIFACTS:
+                    self.assertEqual(self.client.get(f"/download/{failed}/{key}").status_code, 404)
+                self.assertEqual(self.client.get("/current").json()["active_job_id"], active)
+                self.assertEqual(config.resolve_selection(), selection)
+                self.assertEqual(prs_store.current_revision(), revision)
+                self.assertEqual(snapshot(), previous)
+                verify_result("homozygous_reference", 30, 9, 18.5, 80)
+        self.enrich.assert_not_called()
 
     def test_valid_zero_new_ids_remains_a_warning(self):
         # The synthetic FASTA pads chr1 with Ns after position 15. Use 101
