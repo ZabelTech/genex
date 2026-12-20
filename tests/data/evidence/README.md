@@ -14,7 +14,8 @@ samtools, bgzip and tabix installed, run
 export PYTHONPATH="$PWD/tests/isolated:$PWD" PYTHONHASHSEED=37 GENOSCOPE_USAGE_LOG=off
 export PYTHONDONTWRITEBYTECODE=1
 sha256sum tests/data/evidence/* tests/data/finer_ancestry_parity.json
-python -m unittest -v tests.test_independent_evidence tests.test_ancestry_parity \
+python -m tests.evaluate_evidence
+python -m unittest -v tests.test_evidence_evaluation tests.test_independent_evidence tests.test_ancestry_parity \
     tests.test_finer_ancestry.ScorerParityTests \
     tests.test_prs.PrsAlleleMatchingTests.test_panel_vector_path_matches_genome_scalar_path \
     tests.test_review_prs.PrsRegressionTests.test_conflict_is_imputed_even_with_coverage_on_scalar_panel_and_cache
@@ -24,7 +25,8 @@ python -m evals.semantic_retrieval_eval --frozen
 Use a disposable temporary directory for outputs and compare the hashes
 with the freeze record. Review the source worksheets below before reading
 the candidate results. The last command repeats the ranked retrieval gate.
-Both Python commands run offline.
+All Python commands run offline. The synthetic evaluation exits zero on
+software agreement and still reports independent validation as blocked.
 A missing tool, file or comparison fails the run. Review any change to
 sources, answers, sample counts, exclusions or tolerances before updating
 [manifest.json](manifest.json) and its SHA-256 in the test. The tests never

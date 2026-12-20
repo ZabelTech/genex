@@ -102,3 +102,31 @@ abstention performance and generalization. Independent denominators and
 rates are unavailable. All other strata are out of scope. The existing
 24-to-25 control remains a single-interval software check. Constructed
 controls cannot discharge these holds.
+
+## Offline software control
+
+Run `python -m tests.evaluate_evidence` under the
+[fixture guide](../../tests/data/evidence/README.md) setup. The only inputs
+are the three literal byte streams in the module, pinned by SHA-256. All are
+project-authored synthetic test material for local software checks. There is
+no separate redistribution grant or validation permission. Their source IDs
+simulate distinct histories for rejection tests. They have shared authorship.
+The program accepts no datasets and cannot issue a validation pass.
+
+The two fictional cohort rows per assay deliberately repeat the same
+worksheet. Check one chromosome prefix and one ID transfer. In separate
+interpretation probes distinguish direct evidence, a missing site with
+supplied coverage versus a gap, and conflicting annotation assertions.
+For promotion, vary the last dosage in 19 + 12 × dosage on P and Q from
+[§2](evidence-policy.md#2-prs-rank-and-promotion), then mirror the signs.
+The inspection rank survives an unstable comparison. A directly observed
+heterozygote is stably central and a fixed supplied reference remains
+inferred. These examples test the comparison harness using a small test
+double. The product still needs end-to-end verification at the frozen SHA.
+
+A zero exit requires exact synthetic agreement, including reasons. Each cell
+reports correct answers over answered cases and abstentions by reason over
+eligible cases as counts. No estimate or confidence interval can be inferred
+from repeated examples. Failure of any release, ancestry, digest, roster,
+cell or result check stops the run. Review changes independently before
+updating any fixture or pin.
