@@ -112,10 +112,21 @@ also works in the Gemini mobile app.</p>
   <li>Enter <code>{{ mcp_url }}</code> as the MCP server URL.</li>
   <li>Follow the on-screen steps. When the sign-in page opens, use the same
     username and password you used for this page.</li>
-  <li>In the connector's permissions, set every tool to
+  <li>In the connector's permissions, set every Genoscope tool to
     <strong>Allow always</strong>. One answer takes many lookups, and Gemini
     otherwise stops to ask before each one.</li>
 </ol>
+</div>
+
+<div class="banner warn">
+  <strong>Keep personal genome details out of assistant web search.</strong>
+  Disable web search for genome conversations if the client might send personal
+  details or conversation context with a query. An optional search should contain
+  only a general public topic. Genoscope receives requests for its own MCP tools.
+  The assistant controls its web search, and Genoscope cannot see the search
+  arguments. Search privacy remains unverified for Claude connectors and Claude
+  mobile, ChatGPT web, and Gemini web and mobile. No client version has a
+  recorded capture for these connection paths.
 </div>
 
 <h2>3. Watch how it's done</h2>

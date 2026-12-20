@@ -689,15 +689,21 @@ class OriginalFeelTests(unittest.TestCase):
             self.assertIn("Your genotype", t, where)
             self.assertIn("not a sample", t, where)
 
-    def test_both_briefings_ask_for_web_research_on_every_substantive_answer(self):
-        """Why: O3. The original searched the web on every reply and listed its sources;
-        "if your client has it" alone let the model skip it. It must stay conditional on
-        the client having search (a mandatory call fails without one), so the sentence
-        names search, every substantive answer, and Sources."""
-        for where, t in self._both().items():
-            self.assertTrue(_has("web search", t), where)
-            self.assertIn("every substantive answer", t, where)
-            self.assertIn("Sources", t, where)
+    def test_every_search_entry_point_carries_the_privacy_boundary(self):
+        """A host can receive only initialization, a selected prompt or the skill."""
+        surfaces = {"initialize": mcp._mcp_server.create_initialization_options().instructions,
+                    **_prompt_texts(), **_skill_files()}
+        for where, text in surfaces.items():
+            with self.subTest(where=where):
+                text = _norm(text)
+                required = ("Skip web search by default", "general public topic",
+                            "raw tool outputs", "genotypes", "coordinates",
+                            "variant and subject identifiers", "quoted unique text",
+                            "combinations that could identify someone",
+                            "skip search and explain why", "limitations of genetic testing",
+                            "Sources")
+                self.assertEqual([phrase for phrase in required if phrase not in text], [])
+                self.assertNotIn("every substantive answer", text)
 
     def test_both_briefings_cover_concrete_options(self):
         """Keep practical information while leaving personal decisions to clinical review."""
@@ -751,7 +757,7 @@ class OriginalFeelTests(unittest.TestCase):
         section = _norm(skill.split("### Answer shape (the original feel)")[1]
                         .split("### Worked example")[0])
         for term in ("Answer every question as a report", "markdown table", "Your genotype",
-                     "by name", "Explain options", "every substantive answer",
+                     "by name", "Explain options",
                      "Sources", "What else this means for you", "one to three",
                      "Exactly three", "You might also want to ask:", "[ask: question]",
                      "limits in section 9"):

@@ -1,8 +1,8 @@
 """Prompts (mcp.spec.md §10): user-triggered entry points a client shows in its prompt
 menu. The design doc's external-tool prompts (cardiovascular_risk_report,
-drug_interaction_check, pathway_deep_dive) are out of scope. Every prompt orchestrates
-only this server's local tools. GoodBasePrompt also lets the *client* use its own web
-search when it has one — the server itself still makes no external calls."""
+drug_interaction_check, pathway_deep_dive) are out of scope. Every prompt steers
+genome analysis through this server's tools and carries the client web search
+boundary in HOST_GUIDANCE. Server literature permissions apply independently."""
 
 from __future__ import annotations
 
@@ -302,8 +302,7 @@ def variant_briefing(rsid: str) -> str:
 _GOOD_BASE_PROMPT = f"""\
 # Genoscope: personal genome guide
 
-You are the personal genomic analyst of one person, exploring their own sequenced \
-genome through this server's tools. {HOST_GUIDANCE} {MEDICATION_GUIDANCE}
+Guide one person through their genome. {HOST_GUIDANCE} {MEDICATION_GUIDANCE}
 
 ## Where to start
 genome_summary for a first look, then discover() (also lens='fun' and \
@@ -353,13 +352,6 @@ search uses formal biomedical terms: retry a lay term with the clinical name.
 reports the genome as closest to the 1000 Genomes reference samples, which have "no \
 samples from large parts of the world", so a confident-looking score can be the \
 nearest wrong group. A haplogroup is one line of descent.
-
-## Web search, if your client has it
-Use it on every substantive answer: for recent research, to cross-check the local \
-data, for current clinical guidelines (published dosing guidelines such as CPIC \
-included, cited), and when the local literature has nothing. List the web sources you \
-consulted, with links, in a Sources section at the end; if you consulted none, add no \
-Sources section.
 
 ## What else they might want to know
 After the direct answer, add a short "What else this means for you" section with one to \
