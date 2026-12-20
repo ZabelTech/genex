@@ -653,6 +653,7 @@ class IngestReview(unittest.TestCase):
     def test_cleanup_never_claims_an_unremoved_genome_was_deleted(self):
         old = self._upload("old")
         webapp._set("old", state="done")
+        self.assertEqual(webapp.current()["active_job_id"], "old")
         # A concurrent writer may remove a temporary file before rmtree unlinks it.
         for failure in (PermissionError(), FileNotFoundError("missing journal")):
             with self.subTest(error=failure), \
@@ -662,6 +663,12 @@ class IngestReview(unittest.TestCase):
                 self.assertEqual(unavailable.exception.status_code, 503)
                 self.assertTrue(old.exists())
                 self.assertIsNotNone(webapp._get("old"))
+                self.assertEqual(webapp.current(), {"job_id": None, "active_job_id": None,
+                                                    "selection_state": "cleared"})
+                self.assertIsNone(config.genome_db_path())
+
+        self.assertEqual(webapp.clean(), {"ok": True, "removed": 1})
+        self.assertFalse(old.exists())
 
     def test_cleanup_distinguishes_unreadable_uploads_from_missing_uploads(self):
         self.assertEqual(webapp.clean(), {"ok": True, "removed": 0})

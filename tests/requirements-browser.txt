@@ -1,0 +1,2 @@
+# Optional dependency for python -m tests.browser_upload.
+websockets==17.4

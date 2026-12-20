@@ -33,8 +33,7 @@ Top to bottom:
    - **Download links** (§6).
    - **"Pipeline log"** — the tail of the run log, always shown (a labelled
      `<pre>`).
-   - **"Clear jobs & start new" button** — wipes all server-side jobs and resets
-     the form (§4.1).
+5. **Upload and cleanup notices**, and a **Clear all upload jobs** button (§4.1).
 
 ## 3. dbSNP readiness banner
 
@@ -61,29 +60,34 @@ without permission for any external request.
 | Fetch titles and abstracts | `remote_metadata` | PMIDs to NCBI PubMed |
 | Fetch open-access full text | `remote_fulltext` | PMIDs to NCBI for conversion when needed, PMCIDs to the PMC archive on Amazon S3 |
 
-Each choice applies only to this submission. After constructing the
-multipart body, the page clears all three boxes, including on an eventual
-submission failure. Recheck the intended permissions before retrying.
+Select the file before entering subject details or choosing permissions. A file
+change clears all three subject fields and all three permission choices. An
+accepted upload consumes those values. If an upload reply is missing or
+ambiguous, assume the submitted values may have been used and clear them.
+New edits and values entered for a new file while the request was pending are
+kept. After a definitive rejection, the unchanged file and its draft can be
+corrected and retried.
 
-1. User selects a file and submits. The submit button is **disabled
-   immediately** and stays disabled until the job reaches a terminal state
-   (prevents concurrent submissions).
+1. User selects a file and submits using the button or keyboard. Native form
+   validation blocks a missing file and invalid age. Once a submission starts,
+   the submit button stays disabled until the request is resolved and any job
+   being followed reaches a terminal state.
 2. The result area is shown; the UI displays a transient "uploading…"/"queued"
    state.
 3. The file is POSTed to `POST /upload` (multipart). On success the response is
    `202 { "job_id": "<hex>" }`.
-4. The UI begins **polling** `GET /status/{job_id}` every **2 seconds**, and runs
-   a separate **1-second tick** that re-renders to smooth the elapsed/ETA
-   counters between polls (§5.3).
-5. Polling and ticking stop when `state` is `done` or `error`, and the submit
-   button is re-enabled.
+4. The UI follows the job ID from the accepted response. It fetches the job
+   status and checks `GET /current` for the MCP selection before rendering. It
+   schedules each next poll after **2 seconds** and updates elapsed counters
+   every **1 second** between polls (§5.3).
+5. Polling and ticking stop at a terminal job state. If the upload outcome is
+   ambiguous, the page checks `/current` and follows the job it reports. The
+   browser does not automatically resubmit an upload.
 
-Upload rejections surface in the message line (no stepper):
-- `400` empty file / no file provided.
-- `413` upload exceeds the 500 MiB limit.
-- `422` missing or invalid form field.
-- `503` server cannot reserve the job, save permissions or start the worker.
-- Network/other non-OK → "upload rejected/ failed: <detail>".
+Upload outcomes appear in the notice below the job status. A `400`, `413` or
+`422` rejects the upload. A recognized application `503` also rejects the
+upload before the worker starts. Other failures can leave the outcome unknown.
+The selection and progress are checked after a rejection or an ambiguous reply.
 
 ### 4.1 Reattach on load, and clearing jobs
 
@@ -94,13 +98,17 @@ Upload rejections surface in the message line (no stepper):
   requiring migration or recovery. A failed check displays a warning.
   When `job_id` is present, fetch its status and resume polling if it is
   queued or running. A completed job can have downloads even when inactive.
-- **Clear jobs:** the "Clear jobs & start new" button `POST`s `/clean`, which
-  clears the active selection and removes all jobs. On success the UI hides
-  the result area, clears
-  the file input, and re-enables the form for a fresh upload. If a job is still
-  queued/running the server returns `409` and the UI shows "cannot clear: …" in
-  the (red) message line without resetting. A 503 can mean the selection has
-  cleared while some files remain. Refresh `/current` to check selection.
+- **Clear jobs.** The confirmation asks whether to delete every upload job
+  and its files and clear the active upload selection. Canceling leaves the
+  page alone. Confirmation sends `POST /clean`, retires older polls and hides
+  readiness while the server outcome is checked.
+- The page reads `/current` and follows the reported job after every cleanup
+  attempt. A `409` means an upload is still in progress. A `503` can mean
+  the selection was cleared and some files remain. A lost reply can also
+  leave cleanup incomplete. The button remains available to retry after
+  reload. A failed selection check shows an unverified state with the ready
+  link hidden. A successful cleanup clears the file and form values unless
+  they were edited after confirmation.
 
 ## 5. Progress display
 

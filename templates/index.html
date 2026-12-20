@@ -44,7 +44,7 @@
   #total-elapsed { color: #57606a; font-size: .9rem; margin: .3rem 0 1rem;
                    font-variant-numeric: tabular-nums; }
   #message { font-size: .9rem; }
-  #message.error { color: #b42318; font-weight: 600; }
+  #message.error, #operation-message.error { color: #b42318; font-weight: 600; }
   .downloads a { display: inline-block; margin-right: 1rem; }
   .muted { color: #57606a; font-size: .85rem; }
   .log-label { margin: 1rem 0 .3rem; }
@@ -63,9 +63,9 @@ compressed max.</p>
 <div id="dbsnp-banner" class="banner" hidden></div>
 <p id="selection" role="status">Checking which genome MCP serves…</p>
 
-<form id="upload-form">
+<form id="upload-form" autocomplete="off">
   <input type="file" id="file" accept=".vcf,.vcf.gz,.gz,application/gzip" required>
-  <fieldset id="subject-fields">
+  <fieldset id="subject-fields" disabled>
     <legend>About this genome (optional)</legend>
     <input type="text" id="name" maxlength="100" placeholder="Name">
     <select id="sex">
@@ -76,7 +76,7 @@ compressed max.</p>
     </select>
     <input type="number" id="age" min="0" max="120" placeholder="Age">
   </fieldset>
-  <fieldset id="enrichment">
+  <fieldset id="enrichment" disabled>
     <legend>Remote literature lookups (optional)</legend>
     Local indexes are used when available. Leave all boxes unchecked to keep
     enrichment on this server. These identifiers can reveal genetic information.
@@ -103,12 +103,22 @@ compressed max.</p>
   <div class="downloads" id="downloads"></div>
   <p class="muted log-label">Pipeline log</p>
   <pre id="log">(waiting for log…)</pre>
-  <p><button type="button" id="clean-btn">🗑 Clear jobs &amp; start new</button></p>
 </div>
+
+<p id="operation-message" role="status"></p>
+<p><button type="button" id="clean-btn">Clear all upload jobs</button></p>
 
 <script>
 const form = document.getElementById('upload-form');
 const submitBtn = document.getElementById('submit-btn');
+const cleanBtn = document.getElementById('clean-btn');
+const fileInput = document.getElementById('file');
+const selectionEl = document.getElementById('selection');
+const operationEl = document.getElementById('operation-message');
+const subjectInputs = Array.from(form.querySelectorAll('#subject-fields input, #subject-fields select'));
+const permissionInputs = Array.from(form.querySelectorAll('#enrichment input'));
+const draftInputs = [...subjectInputs, ...permissionInputs];
+const editVersions = new Map(draftInputs.map(input => [input, 0]));
 const resultBox = document.getElementById('result');
 const stepperEl = document.getElementById('stepper');
 const totalElapsedEl = document.getElementById('total-elapsed');
@@ -120,6 +130,12 @@ const logEl = document.getElementById('log');
 let pollTimer = null;   // fetches /status
 let tickTimer = null;   // smooths displayed timers between polls
 let activeJob = null;
+let followedJob = null;
+let view = 0;
+let editVersion = 0;
+let fileVersion = 0;
+let submitting = false;
+let cleaning = false;
 let current = null;     // last /status payload
 let polledAt = 0;       // ms timestamp of last successful poll
 
@@ -173,6 +189,7 @@ function renderDownloads(job_id, downloads) {
 // Re-render purely from `current`, adding a client-side time delta so the
 // active phase's elapsed / total / ETA tick smoothly between polls.
 function render() {
+  resultBox.hidden = !current;
   if (!current) return;
   const running = current.state === 'queued' || current.state === 'running';
   const delta = running ? (Date.now() - polledAt) / 1000 : 0;
@@ -247,144 +264,216 @@ function render() {
   renderDownloads(current.job_id, current.downloads);
 }
 
-async function poll(job_id) {
-  let r;
-  try {
-    r = await fetch(`/status/${job_id}`);
-  } catch (e) { return; }  // transient; try again next tick
-  if (!r.ok) {
-    current = { state: 'error', message: 'status request failed', phases: [] };
-    polledAt = Date.now(); render(); stopTimers();
-    submitBtn.disabled = false; return;
-  }
-  current = await r.json();
-  await refreshSelection();
-  polledAt = Date.now();
-  logEl.textContent = current.log_tail || '(no log yet)';
-  render();
-  if (current.state === 'done' || current.state === 'error') {
-    stopTimers();
-    submitBtn.disabled = false;
-  }
+function syncControls() {
+  submitBtn.disabled = submitting || cleaning || followedJob !== null;
+  cleanBtn.disabled = submitting || cleaning;
+  document.getElementById('subject-fields').disabled = !fileInput.files.length;
+  document.getElementById('enrichment').disabled = !fileInput.files.length;
 }
 
-function stopTimers() {
-  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
-  if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }
+for (const input of draftInputs) {
+  function markEdited() { editVersions.set(input, ++editVersion); }
+  input.addEventListener('input', markEdited);
+  input.addEventListener('change', markEdited);
 }
 
-form.addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const fileInput = document.getElementById('file');
-  if (!fileInput.files.length) return;
-  submitBtn.disabled = true;
-  resultBox.hidden = false;
-  stopTimers();
-  current = { state: 'queued', message: 'uploading…', phases: [] };
-  polledAt = Date.now();
-  downloadsEl.innerHTML = '';
-  logEl.textContent = '(uploading…)';
-  render();
+function clearDraftInput(input) {
+  if (input.type === 'checkbox') input.checked = false;
+  else input.value = '';
+}
 
-  // Permissions apply only to this upload.
-  const fd = new FormData(form);
-  for (const box of form.querySelectorAll('#enrichment input')) box.checked = false;
-  fd.append('file', fileInput.files[0]);
-  // Optional subject demographics — only sent when filled in.
-  for (const id of ['name', 'sex', 'age']) {
-    const v = (document.getElementById(id).value || '').trim();
-    if (v) fd.append(id, v);
-  }
-  let res;
-  try {
-    res = await fetch('/upload', { method: 'POST', body: fd });
-  } catch (err) {
-    current = { state: 'error', message: 'upload failed: ' + err, phases: [] };
-    render(); submitBtn.disabled = false; return;
-  }
-  if (!res.ok) {
-    const detail = await res.json().catch(() => ({}));
-    current = { state: 'error', phases: [],
-                message: 'upload rejected: ' + (detail.detail || res.status) };
-    render(); submitBtn.disabled = false; return;
-  }
-  const { job_id } = await res.json();
-  poll(job_id);
-  pollTimer = setInterval(() => poll(job_id), 2000);
-  tickTimer = setInterval(render, 1000);
+fileInput.addEventListener('change', () => {
+  fileVersion++;
+  editVersion++;
+  draftInputs.forEach(clearDraftInput);
+  syncControls();
 });
 
-async function refreshSelection() {
-  const selection = document.getElementById('selection');
+function operation(message, error = false) {
+  operationEl.textContent = message;
+  operationEl.className = error ? 'error' : '';
+}
+
+function newView() {
+  // Requests already in flight can finish, but cannot update this view.
+  view++;
+  clearTimeout(pollTimer);
+  clearInterval(tickTimer);
+  followedJob = null;
   activeJob = null;
-  try {
-    const response = await fetch('/current');
-    const data = await response.json();
-    if (!response.ok) {
-      selection.textContent = data.detail || 'MCP genome unavailable.';
-      return null;
-    }
-    activeJob = data.active_job_id;
-    const descriptions = {
-      active: 'MCP serves upload ' + activeJob + '. Reconnect after a switch.',
-      direct: 'MCP serves the configured direct database.',
-      empty: 'MCP has no genome yet.',
-      cleared: 'The MCP genome has been cleared.',
-      migration_required: 'MCP genome unavailable. Verify and migrate the uploads.',
-      unavailable: 'MCP genome unavailable. Verify the active selection.'
-    };
-    selection.textContent = descriptions[data.selection_state] || 'MCP genome unavailable.';
-    return data.job_id;
-  } catch (e) {
-    selection.textContent = 'Could not verify the MCP genome.';
-    return null;
-  }
-}
-
-// Reattach to the last submission or the active job.
-async function reattach() {
-  const job_id = await refreshSelection();
-  if (!job_id) return;
-  resultBox.hidden = false;
-  await poll(job_id);  // sets current, renders, downloads; stops timers if terminal
-  if (current && (current.state === 'queued' || current.state === 'running')) {
-    submitBtn.disabled = true;
-    stopTimers();
-    pollTimer = setInterval(() => poll(job_id), 2000);
-    tickTimer = setInterval(render, 1000);
-  }
-}
-
-// Clear all jobs (server-side delete) and reset to a fresh form.
-document.getElementById('clean-btn').addEventListener('click', async () => {
-  const btn = document.getElementById('clean-btn');
-  btn.disabled = true;
-  let r;
-  try {
-    r = await fetch('/clean', { method: 'POST' });
-  } catch (e) {
-    messageEl.textContent = 'clear failed: ' + e;
-    messageEl.className = 'error'; btn.disabled = false; return;
-  }
-  if (!r.ok) {
-    const detail = await r.json().catch(() => ({}));
-    messageEl.textContent = 'cannot clear: ' + (detail.detail || r.status);
-    messageEl.className = 'error'; btn.disabled = false; return;
-  }
-  stopTimers();
   current = null;
-  await refreshSelection();
-  resultBox.hidden = true;
   readyEl.hidden = true;
   downloadsEl.innerHTML = '';
   logEl.textContent = '(waiting for log…)';
-  form.reset();
-  submitBtn.disabled = false;
-  btn.disabled = false;
+  selectionEl.textContent = 'Checking which genome MCP serves…';
+  render();
+  return view;
+}
+
+async function refreshSelection(expectedView) {
+  let data = null;
+  try {
+    const response = await fetch('/current', { cache: 'no-store' });
+    if (response.ok) data = await response.json();
+  } catch (e) { /* selection remains unverified */ }
+  if (view !== expectedView) return null;
+  activeJob = data?.selection_state === 'active' ? data.active_job_id : null;
+  const descriptions = {
+    active: activeJob && 'MCP serves upload ' + activeJob + '. Reconnect after a switch.',
+    direct: 'MCP serves the configured direct database.',
+    empty: 'MCP has no genome yet.',
+    cleared: 'The MCP genome has been cleared.',
+    migration_required: 'MCP genome unavailable. Verify and migrate the uploads.',
+    unavailable: 'MCP genome unavailable. Verify the active selection.'
+  };
+  selectionEl.textContent = descriptions[data?.selection_state] || 'Could not verify the MCP genome.';
+  return data;
+}
+
+async function poll(jobId, expectedView) {
+  let status = null;
+  try {
+    const response = await fetch(`/status/${jobId}`, { cache: 'no-store' });
+    if (response.ok) status = await response.json();
+  } catch (e) { /* try again while following this job */ }
+  if (view !== expectedView) return;
+  await refreshSelection(expectedView);
+  if (view !== expectedView) return;
+  if (status?.job_id !== jobId) status = null;
+  current = status && status.state !== 'unknown' ? status : {
+    state: 'error',
+    message: status ? 'This upload is no longer available.' : 'Could not verify upload status. Retrying…',
+  };
+  polledAt = Date.now();
+  logEl.textContent = current.log_tail || '(no log yet)';
+  render();
+  // Schedule only after both requests finish. Slower responses cannot
+  // overtake a newer poll for the same job.
+  if (!status || ['queued', 'running'].includes(current.state)) {
+    pollTimer = setTimeout(() => poll(jobId, expectedView), 2000);
+  } else {
+    clearInterval(tickTimer);
+    followedJob = null;
+    syncControls();
+  }
+}
+
+function follow(jobId, expectedView) {
+  if (view !== expectedView || !jobId) return;
+  followedJob = jobId;
+  syncControls();
+  poll(jobId, expectedView);
+  tickTimer = setInterval(render, 1000);
+}
+
+// These application errors are returned before the worker is scheduled.
+const UPLOAD_UNAVAILABLE = new Set([
+  'Upload worker configuration is invalid.',
+  'Verify or migrate the active selection before uploading.',
+  'Unable to reserve the upload.',
+  'Unable to save upload preferences.',
+  'Unable to start the upload worker. Please retry.',
+]);
+
+form.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  if (submitBtn.disabled || !fileInput.files.length || !form.reportValidity()) return;
+
+  const submittedFileVersion = fileVersion;
+  const submittedEdits = new Map(editVersions);
+  const fd = new FormData(form);
+  fd.append('file', fileInput.files[0]);
+  for (const input of subjectInputs) {
+    const value = input.value.trim();
+    if (value) fd.append(input.id, value);
+  }
+
+  submitting = true;
+  const expectedView = newView();
+  syncControls();
+  operation('');
+  current = { state: 'queued', message: 'Uploading…' };
+  render();
+
+  let acceptedJob = null;
+  let rejection = null;
+  try {
+    const response = await fetch('/upload', { method: 'POST', body: fd });
+    if (response.status === 202) {
+      const payload = await response.json();
+      if (typeof payload?.job_id === 'string' && /^[a-f0-9]{32}$/.test(payload.job_id)) {
+        acceptedJob = payload.job_id;
+      }
+    } else if (!response.ok) {
+      const body = await response.json().catch(() => null);
+      const detail = typeof body?.detail === 'string' ? body.detail : null;
+      if ([400, 413, 422].includes(response.status) ||
+          (response.status === 503 && UPLOAD_UNAVAILABLE.has(detail))) {
+        rejection = detail || String(response.status);
+      }
+    }
+  } catch (e) { /* the server may have accepted the upload */ }
+
+  // An accepted or ambiguous upload consumes only its unchanged draft.
+  // Leave newer edits intact, including edits that restored the old value.
+  if (!rejection && submittedFileVersion === fileVersion) {
+    for (const input of draftInputs) {
+      if (submittedEdits.get(input) === editVersions.get(input)) clearDraftInput(input);
+    }
+  }
+
+  if (acceptedJob) {
+    current.message = 'Queued…';
+    follow(acceptedJob, expectedView);
+  } else {
+    operation(rejection ? 'Upload rejected: ' + rejection :
+      'Could not confirm upload. Check progress before submitting again.', true);
+    const selection = await refreshSelection(expectedView);
+    current = null;
+    render();
+    follow(selection?.job_id, expectedView);
+  }
+  submitting = false;
+  syncControls();
+});
+
+cleanBtn.addEventListener('click', async () => {
+  if (cleanBtn.disabled ||
+      !window.confirm('Delete all upload jobs and their files, and clear the active upload selection?')) return;
+
+  const confirmedEditVersion = editVersion;
+  cleaning = true;
+  const expectedView = newView();
+  syncControls();
+  operation('Clearing all upload jobs…');
+  let result = null;
+  try {
+    result = await fetch('/clean', { method: 'POST' });
+  } catch (e) { /* cleanup may have changed server state */ }
+
+  const selection = await refreshSelection(expectedView);
+  if (result?.ok) {
+    if (editVersion === confirmedEditVersion) {
+      form.reset();
+      draftInputs.forEach(clearDraftInput);
+    }
+    operation('All upload jobs cleared.');
+  } else if (result?.status === 409) {
+    operation('Cannot clear jobs while an upload is running. Wait for it to finish.', true);
+  } else if (result?.status === 503 && selection?.selection_state === 'cleared') {
+    operation('Selection cleared. Some job files may remain. Retry clearing jobs.', true);
+  } else {
+    operation('Could not confirm all jobs were removed. Check the selection and retry clearing jobs.', true);
+  }
+  cleaning = false;
+  follow(selection?.job_id, expectedView);
+  syncControls();
 });
 
 refreshHealth();
-reattach();
+syncControls();
+const initialView = view;
+refreshSelection(initialView).then(selection => follow(selection?.job_id, initialView));
 </script>
 </body>
 </html>
