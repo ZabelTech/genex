@@ -334,7 +334,11 @@ async function poll(jobId, expectedView) {
   let status = null;
   try {
     const response = await fetch(`/status/${jobId}`, { cache: 'no-store' });
-    if (response.ok) status = await response.json();
+    if (response.ok) {
+      status = await response.json();
+    } else if (response.status === 404 && (await response.json())?.detail === 'unknown job') {
+      status = { job_id: jobId, state: 'unknown' };
+    }
   } catch (e) { /* try again while following this job */ }
   if (view !== expectedView) return;
   await refreshSelection(expectedView);
@@ -447,12 +451,14 @@ cleanBtn.addEventListener('click', async () => {
   syncControls();
   operation('Clearing all upload jobs…');
   let result = null;
+  let receipt = null;
   try {
     result = await fetch('/clean', { method: 'POST' });
+    if (result.status === 200) receipt = await result.json();
   } catch (e) { /* cleanup may have changed server state */ }
 
   const selection = await refreshSelection(expectedView);
-  if (result?.ok) {
+  if (receipt?.ok === true && Number.isSafeInteger(receipt.removed) && receipt.removed >= 0) {
     if (editVersion === confirmedEditVersion) {
       form.reset();
       draftInputs.forEach(clearDraftInput);

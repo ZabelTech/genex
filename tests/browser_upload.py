@@ -472,8 +472,70 @@ def ambiguous_responses(browser, url, http, root):
     print("PASS malformed acceptance, opaque gateway error, definitive 503 and retry")
 
 
+def cleanup_without_receipt(browser, http, root):
+    fixture = root / "draft.vcf"
+    fixture.write_text(UPLOAD_VCF)
+    browser.file(fixture)
+    browser.fields("Synthetic Draft", "other", "24", "remote_metadata")
+    invalid_receipts = ["<html>Gateway page</html>", '{"ok": true, "removed": "0"}']
+    for count, body in enumerate(invalid_receipts, start=1):
+        browser.js("probe.replace['/clean'] = " + json.dumps({"status": 200, "body": body}))
+        browser.confirm_clean(True)
+        browser.request("/clean", 200, count=count)
+        browser.until("!document.querySelector('#clean-btn').disabled", "cleanup reconciliation")
+        assert current(http) == CLEARED
+        browser.assert_cleared()
+        assert browser.js("document.querySelector('#operation-message').textContent.includes('Could not confirm')"), \
+            "An HTTP 200 without a valid receipt must not claim cleanup success"
+        assert browser.js("document.querySelector('#file').files.length") == 1
+        assert browser.draft() == ["Synthetic Draft", "other", "24", 1]
+
+    browser.confirm_clean(True)
+    browser.request("/clean", 200, count=3)
+    browser.until("!document.querySelector('#clean-btn').disabled", "cleanup with valid receipt")
+    assert browser.js("document.querySelector('#operation-message').textContent.includes('jobs cleared')")
+    assert browser.js("document.querySelector('#file').files.length") == 0
+    assert browser.draft() == ["", "", "", 0]
+    print("PASS invalid cleanup receipts preserve the draft and a valid receipt clears it")
+
+
+def removed_job_stops_polling(browser, http, root):
+    fixture = root / "removed.vcf"
+    fixture.write_text(UPLOAD_VCF)
+    browser.file(fixture)
+    next_upload = browser.js("probe.requests.filter(r => r.path === '/upload' && r.status === 202).length") + 1
+    browser.js("probe.hold['/upload'] = 'releaseUpload'")
+    browser.enter("#submit-btn")
+    job = browser.request("/upload", 202, count=next_upload)["job"]
+    browser.until("!!probe.releaseUpload", "held accepted upload")
+    status_path = f"/status/{job}"
+    wait_for(lambda: http.get(status_path).raise_for_status().json()["state"] == "done",
+             "upload finished on server")
+    # Another operator clears the completed job before this tab starts polling.
+    assert http.post("/clean").raise_for_status().json() == {"ok": True, "removed": 1}
+    assert current(http) == CLEARED
+    assert http.get(status_path).status_code == 404
+    browser.js(f"probe.drop[{json.dumps(status_path)}] = true; probe.releaseUpload()")
+    browser.until("document.querySelector('#message').textContent.includes('Retrying')",
+                  "retry after lost status reply")
+    assert browser.js("document.querySelector('#submit-btn').disabled")
+    browser.request(status_path, 404, count=2)
+    browser.until("!document.querySelector('#submit-btn').disabled", "submission re-enabled after known 404",
+                  timeout=4)
+    browser.assert_cleared()
+    assert browser.js("document.querySelector('#message').textContent.includes('no longer available')")
+    assert browser.js("document.querySelector('#downloads').children.length") == 0
+    print("PASS transient status loss retries, confirmed disappearance stops polling")
+
+
 def run_case(browser, url, http, root, case):
     browser.navigate(url)
+    if case == "opaque-clean":
+        cleanup_without_receipt(browser, http, root)
+        return
+    if case == "removed-poll":
+        removed_job_stops_polling(browser, http, root)
+        return
     job = first_upload(browser, http, root, check_pending=case == "all")
     if case in {"identity", "all"}:
         job = second_upload(browser, http, root)
@@ -498,6 +560,8 @@ def run_case(browser, url, http, root, case):
         assert not any(path.is_dir() for path in (root / "uploads").iterdir())
         print("PASS cleanup retry after reload removed the retained files")
         cleanup_with_late_responses(browser, url, http, root)
+        cleanup_without_receipt(browser, http, root)
+        removed_job_stops_polling(browser, http, root)
         ambiguous_responses(browser, url, http, root)
 
 
@@ -508,7 +572,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--browser", required=True, help="Absolute path to the Chromium executable")
     parser.add_argument("--browser-version", required=True, help="Exact DevTools Browser version, e.g. Chrome/159.0.8154.113")
-    parser.add_argument("--case", choices=["all", "identity", "cancel", "partial"], default="all")
+    parser.add_argument("--case", default="all",
+                        choices=["all", "identity", "cancel", "partial", "opaque-clean", "removed-poll"])
     args = parser.parse_args()
     browser = str(Path(args.browser).absolute())
     if os.geteuid() == 0 or {name for _, name in socket.if_nameindex()} != {"lo"}:

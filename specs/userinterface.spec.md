@@ -80,9 +80,10 @@ corrected and retried.
    status and checks `GET /current` for the MCP selection before rendering. It
    schedules each next poll after **2 seconds** and updates elapsed counters
    every **1 second** between polls (§5.3).
-5. Polling and ticking stop at a terminal job state. If the upload outcome is
-   ambiguous, the page checks `/current` and follows the job it reports. The
-   browser does not automatically resubmit an upload.
+5. Polling and ticking stop at a terminal job state or when the status endpoint
+   confirms that the job is unknown. A transient status failure retries. If the
+   upload outcome is ambiguous, the page checks `/current` and follows the job
+   it reports. The browser does not automatically resubmit an upload.
 
 Upload outcomes appear in the notice below the job status. A `400`, `413` or
 `422` rejects the upload. A recognized application `503` also rejects the
@@ -107,8 +108,10 @@ The selection and progress are checked after a rejection or an ambiguous reply.
   the selection was cleared and some files remain. A lost reply can also
   leave cleanup incomplete. The button remains available to retry after
   reload. A failed selection check shows an unverified state with the ready
-  link hidden. A successful cleanup clears the file and form values unless
-  they were edited after confirmation.
+  link hidden. An HTTP `200` with `ok: true` and a nonnegative integer
+  `removed` count confirms cleanup and clears the file and form values unless
+  they were edited after confirmation. A missing or malformed receipt keeps
+  the draft intact while the page reconciles the selection.
 
 ## 5. Progress display
 
