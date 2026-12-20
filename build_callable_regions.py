@@ -43,7 +43,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import IO
 
-from mcp_server.coverage import chrom_aliases, chrom_key, coverage_metadata
+from mcp_server.coverage import COVERAGE_INDEX, chrom_aliases, chrom_key, coverage_metadata
 
 ESTIMATED_HEADER = "#genoscope_coverage=estimated"
 
@@ -229,6 +229,7 @@ def build(bed_path: str, db_path: str, callable_min: float = 10.0,
         n = conn.executemany("INSERT INTO callable_regions VALUES (?,?,?,?,?)",
                              _regions(conn)).rowcount
         conn.execute("CREATE INDEX ix_callable ON callable_regions(chrom, start, end)")
+        conn.execute(COVERAGE_INDEX)
         conn.execute("CREATE TABLE IF NOT EXISTS callable_regions_meta "
                      "(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         conn.execute("INSERT OR REPLACE INTO callable_regions_meta VALUES ('source', ?)",

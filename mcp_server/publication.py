@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Literal
 
 from . import variant_identity
-from .coverage import coverage_source
+from .coverage import verified_track
 from .errors import GenoscopeError, NotFound
 
 REGISTRY = ".active.json"
@@ -53,9 +53,7 @@ def require_genome_schema(conn: sqlite3.Connection) -> None:
             raise
         raise GenoscopeError("incompatible genome database", entity="genome",
                              suggestion="Reprocess the original VCF with the current uploader.") from exc
-    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
-                    "AND name='callable_regions'").fetchone():
-        coverage_source(conn)
+    verified_track(conn)
 
 
 def require_storage_build(db: sqlite3.Connection, *, direct: bool = False) -> None:

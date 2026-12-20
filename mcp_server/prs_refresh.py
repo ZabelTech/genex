@@ -18,17 +18,19 @@ from __future__ import annotations
 import logging
 import math
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
 import urllib.request
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from mcp_server import config, prs_lock
-from mcp_server.prs_store import precompute_fresh
+from mcp_server.errors import GenoscopeError
+from mcp_server.prs_store import coverage_stamp, precompute_fresh
 
 SCRIPT_DIR = Path(__file__).resolve().parent.parent
 PRS_TIMEOUT = 6 * 60 * 60  # seconds per precompute, including waiting for the writer lock
@@ -126,6 +128,15 @@ def refresh_prs_precompute(genome_path: str | None = None,
             return True
         if precompute_fresh(genome, prs):
             _logger.info("PRS refresh skipped (fresh)")
+            return False
+        # A direct override can resolve to an unverified path. Do not start
+        # background writers or keep-awake requests for quarantined evidence.
+        try:
+            uri = Path(genome).resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as db:
+                coverage_stamp(db)
+        except (GenoscopeError, sqlite3.Error, OSError):
+            _logger.info("PRS refresh skipped (coverage unavailable)")
             return False
         try:
             t = threading.Thread(target=_run_precompute, args=(genome, prs), daemon=True,

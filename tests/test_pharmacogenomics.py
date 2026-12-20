@@ -24,8 +24,10 @@ import subprocess
 import tempfile
 import unittest
 from decimal import Decimal
+from pathlib import Path
 from unittest import mock
 
+import build_callable_regions
 import build_pgx_data as bpd
 from mcp_server import genome_context
 from mcp_server import pgx
@@ -151,6 +153,38 @@ class PgxCase(unittest.TestCase):
     @staticmethod
     def site_of(g, rsid):
         return next(s for s in (g.sites or [g.site]) if s.rsid == rsid)
+
+
+class ZeroDepthPgxTests(PgxCase):
+    def test_zero_depth_import_cannot_turn_unmeasured_tpmt_into_reference(self):
+        genome = self.make_genome(wgs=False)
+        bed = Path(genome).with_suffix(".bed")
+        sites = RAW["genes"]["TPMT"]["sites"]
+
+        def upload_track(tail):
+            bed.write_text("".join(f"{s['chrom']}\t{s['pos37'] - 1}\t{s['pos37']}\t{tail}\n"
+                                   for s in sites))
+            return build_callable_regions.build(str(bed), genome)
+
+        def result():
+            gene, = self.call_mcp({"gene": "TPMT"})["genes"]
+            return gene["sites_measured"], gene.get("phenotype"), gene["confidence"]
+
+        self.assertEqual(upload_track("0"), 45)
+        self.assertEqual(result()[:2], (0, None))
+        with self.assertRaisesRegex(ValueError, "callable interval has zero depth"):
+            upload_track("callable\t0")
+        self.assertEqual(result()[:2], (0, None))
+        self.assertEqual(upload_track("callable\t30"), 45)
+        self.assertEqual(result(), (45, "Normal Metabolizer", "moderate"))
+
+        # A previous importer could write this track with valid stamps and
+        # zero at every defining site. A bare VCF has no replacement evidence.
+        with contextlib.closing(sqlite3.connect(genome)) as db, db:
+            db.execute("UPDATE callable_regions SET mean_dp=0")
+        held = self.call_mcp({"gene": "TPMT"})
+        self.assertEqual((held["error"], held["entity"]), (True, "genome"))
+        self.assertNotIn("genes", held)
 
 
 # ─── 1. all-reference WGS-like genome ────────────────────────────────────────

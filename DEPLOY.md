@@ -442,8 +442,10 @@ tree if their identity, ownership or release status is uncertain.
    preserve it and use SQLite recovery and checkpointing on a separate repair
    copy with the old software. Do not remove sidecars to pass the check.
 3. From a separate checkout with candidate dependencies, run the following
-   twice on a stopped, read-only mount of the standalone data. Write reports
-   **outside** that mount. Set the destination to the existing filesystem
+   twice on a stopped, read-only mount of the standalone data. Keep the two
+   new private reports inside operator-controlled storage **outside** that
+   mount. The command creates each file exclusively with mode 0600. Only
+   aggregate counts leave this boundary. Set the destination to the existing filesystem
    for copies. Supply scratch and concurrent download estimates as described
    below. For direct mode add `--direct path/under/root.sqlite`. For each
    intended rebuild add `--reprocess JOB_ID provided` or `--reprocess JOB_ID none`
@@ -456,10 +458,16 @@ tree if their identity, ownership or release status is uncertain.
    for n in 1 2; do
      python -B -m tests.rehearse_migration inventory "$SOURCE" \
        --destination "$DEST" --scratch-bytes "$SCRATCH" --transfers "$CONCURRENT" \
-       > "$REPORTS/inventory-$n.json"
+       --private-report "$REPORTS/inventory-$n.json"
    done
    cmp "$REPORTS/inventory-1.json" "$REPORTS/inventory-2.json"
    ```
+
+   If a command fails or the reports differ, keep service closed. Inspect the
+   stopped copy and capacity privately before retrying with new report names.
+   The report counts each job and the requested direct path separately. Inspect
+   retained standalone SQLite exports on controlled copies with `--direct` too.
+   Record external exports, client-held pages and prior answers separately.
 
    Review every job, input and coverage hash, row count, build, coverage
    source and revision, publication ID, registry generation and catalog versions.
@@ -497,6 +505,44 @@ restored job directories. The entrypoint only changes the owner of the
 top-level uploads directory. Unset `GENOME_DB`
 for upload mode. Run one path at a time, keeping the service isolated.
 Never infer selection from timestamps, directory order or `.last-upload`.
+
+**Contain historical coverage first.** Earlier releases accepted a supplied
+callable interval at zero depth and could also classify zero as callable
+under a zero threshold. Missing variants could acquire false reference
+support, changing summaries, traits, lineage, PRS ranks or PGx results.
+A passing cache signature, integrity check or successful prior download
+cannot rule this out. Review each private `decision` before using any result.
+
+| Decision | Required action |
+| --- | --- |
+| `affected` | At least one stored callable interval has numeric depth zero. Isolate the whole job and derived results, including exports. Request the verified original VCF and corrected coverage from the owner. Never guess whether to erase the depth or change its status. |
+| `unknown` | The scan cannot clear the result or its embedded scores. Keep it isolated. Resolve incomplete copies, schema, missing stamps and invalid values. A stale cache alone can be rebuilt on a separate copy after independently verifying the genome, inputs and coverage. Repeat inventory before use. |
+| `clean` | This check found no contradictory evidence. Continue all identity, consent, originality, publication and catalog checks below. A status-only interval with NULL mean, a positive supplied mean or a genuinely trackless result can pass this check. |
+
+If both coverage tables are absent, a surviving coverage source, revision
+or score count for supplied reference, estimated depth or missing coverage
+signals an incomplete restore. Keep the result isolated. Do not delete the
+cache to allow a refresh. Losing every trace of a prior track can look like
+a trackless import, so reconcile the inventory with verified source records.
+
+Stop readers and writers. On each working and rollback copy move every held
+job, its logs, exports and sidecars outside **all** serving roots before
+startup. Remove any override that points at held material. A job that is
+inactive or unselected can still be addressed by ID. If the selected subject
+is held, keep traffic closed. Explicitly activate a separately verified
+neighbor only when it is the intended subject. Preserve the private manifest,
+prior IDs and reasons. Downloads and responses already delivered cannot be
+revoked. Identify affected recipients through controlled records and arrange
+review and replacement through the operator. Never reuse an old session or
+continuation as evidence of recovery.
+
+Re-ingest verified inputs as a new job on the isolated installation, with new
+stage permissions. Require new publication and coverage revisions and a fresh
+score revision where applicable. Compare the missing and observed sites,
+trait and model evidence, PGx counts, raw scores and ranks, summary and
+standalone exports. After an interrupted rebuild retain the prior verified
+selection, isolate the incomplete copy and restart deliberately. Re-inventory
+and follow the switch checks below. Missing originals remain held.
 
 **Check provenance before publication state.** Apply these rules to active,
 retained and direct databases, including any job chosen for rollback.
@@ -567,7 +613,7 @@ In-place PRS refresh is supported for a verified database on the working copy.
   reference distributions on a catalog copy using the panel procedure
   below with `--force --fill-eaf` and the correct population. Never just
   edit the stamp. Old distributions withhold percentiles even after genome
-  refresh. Genome coverage version **2** requires a new precompute even
+  refresh. Genome coverage version **3** requires a new precompute even
   with an unchanged v4 catalog. After final catalog installation and
   frequency updates, run the following for each verified result, including
   retained and direct results. Replace the PRS path for an override.
@@ -579,7 +625,9 @@ In-place PRS refresh is supported for a verified database on the working copy.
 
   Require a complete `prs_precompute_meta` revision shared by every row,
   matching coverage revision, current catalog signature and all score IDs.
-  A stale row blocks the cache during refresh. Check for a fresh revision
+  A stale row blocks the cache during refresh. SQLite downloads containing
+  earlier coverage versions or unverifiable score rows stay unavailable
+  until their cache is rebuilt. Check for a fresh revision
   and current v4 summary in a second stopped inventory. The v3 summary
   counted unverified IDs. Regenerate summaries after any input change.
   A successful cache rebuild cannot validate the original upload.
@@ -668,7 +716,12 @@ difference. In particular, check the following.
 4. For a release rollback, keep releases paused, stop traffic and writers,
    preserve the failed candidate and reconcile any post-cutover submissions.
    Restore the **previous image and its own pre-upgrade volume**, catalogs
-   and settings together. Preserve credential retirements. Verify the saved
+   and settings together on an isolated copy. Older readers lack the coverage
+   guard. Before starting them, verify that held material is outside every
+   serving path, including legacy jobs and stale direct overrides. Prove a
+   clean neighbor is readable and held downloads are unavailable on the
+   rollback copy. A previous release that can rediscover a held result
+   must remain offline. Preserve credential retirements. Verify the saved
    commit, selected subject, calls, counts, coverage, scores and downloads
    before reopening. Record recovery time and peak disk consumption. Resolve
    queued deployment intent before resuming automation. A byte copy can
