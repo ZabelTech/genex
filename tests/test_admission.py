@@ -257,7 +257,14 @@ class AdmissionTests(unittest.TestCase):
         pending.symlink_to(self.path.parent)
         self.assertEqual(webapp.current()["job_id"], "interrupted")
         pending.unlink()
+        # An empty target isolates the link check from the completed-result check.
+        empty = self.root / "isolated-empty"
+        empty.mkdir()
+        pending.symlink_to(empty)
+        self.assertEqual(webapp.current()["job_id"], "interrupted")
+        pending.unlink()
         pending.mkdir()
+        self.assertEqual(webapp.current()["job_id"], pending.name)
         (pending / "result.sqlite").touch()
         self.assertEqual(webapp.current()["job_id"], "interrupted")
         (pending / "result.sqlite").unlink()
