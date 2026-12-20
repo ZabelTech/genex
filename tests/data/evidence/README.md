@@ -1,4 +1,11 @@
-# Independent comparisons
+# Offline comparisons and claim limits
+
+The [independent evaluation protocol](../../../specs/plans/evidence-evaluation.md)
+records the blocked claims. The input VCF, expected normalized rows and
+tiny ID cache below descend from the same HG002 calls. The cache exercises
+ID transfer during normalization. It cannot verify catalog identity.
+Neither the mask nor the constructed cases establish representative
+accuracy, sensitivity or abstention rates.
 
 From the repository root, with the project dependencies and bcftools,
 samtools, bgzip and tabix installed, run
@@ -103,7 +110,7 @@ reference inference. Include every query in the worksheet.
 
 ## Synthetic clinical and PGx controls
 
-These three separate VCFs contain no benchmark genotypes. The clinical
+These four separate VCFs contain no benchmark genotypes. The clinical
 catalog uses a minimal synthetic pathogenic record and inheritance row.
 The following published rules determine the expected answers independently
 of both the checked-in panel and the callers.
@@ -119,7 +126,11 @@ of both the checked-in panel and the callers.
   corresponds to `*3` and T to `*1` with all other panel sites reference.
   The [CPIC 2015 table](https://pmc.ncbi.nlm.nih.gov/articles/PMC4481158/)
   maps `*3/*3` to poor and `*1/*3` to intermediate metabolism.
-* In the third case, equally supported incompatible genotypes at each
+  Check the first pair with a direct `0/0` row and separately with only
+  supplied callable coverage at rs776746. Both accompany one HFE copy.
+  Only the direct row measures that genotype. The intermediate case has
+  a direct heterozygote and two HFE copies.
+* In the fourth case, equally supported incompatible genotypes at each
   site preclude resolution. The clinical response must say so. PGx must
   leave the site and phenotype undetermined.
 
