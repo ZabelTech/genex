@@ -83,6 +83,7 @@ class Word(NamedTuple):
     y: float
     text: str
     right: float
+    bottom: float | None
 
 
 def word_box(element):
@@ -90,13 +91,25 @@ def word_box(element):
                            for attr in ("xMin", "yMin", "xMax", "yMax"))
     require(0 <= x < right and 0 <= y < bottom and math.isfinite(right) and math.isfinite(bottom)
             and norm(element.text), "Invalid PDF word bounds")
-    # Round line and column anchors only. Keep the right edge for overlap checks.
-    return Word(round(x, 1), round(y, 1), element.text, right)
+    return Word(x, y, element.text, right, bottom)
+
+
+def page_words(page):
+    # Check unrounded boxes before assigning lines. A word can obscure text
+    # on a different baseline or in another region of the page.
+    boxes = [word_box(w) for w in page.findall(".//{*}word")]
+    active = []
+    for word in sorted(boxes, key=lambda w: w.y):
+        active = [a for a in active if a.bottom > word.y]
+        require(all(a.right <= word.x or word.right <= a.x for a in active),
+                "Overlapping PDF word boxes")
+        active.append(word)
+    return [w._replace(x=round(w.x, 1), y=round(w.y, 1)) for w in boxes]
 
 
 def words(data):
     tree = ET.fromstring(extract(data, "-bbox"))
-    return [[word_box(w) for w in p.findall(".//{*}word")] for p in tree.findall(".//{*}page")]
+    return [page_words(p) for p in tree.findall(".//{*}page")]
 
 
 def horizontal_lines(page):
@@ -169,20 +182,33 @@ def page_cells(body, starts):
     return columns
 
 
-def valid_footer(page):
-    # The supported footer is left-aligned prose. A gap across table columns
-    # can hide an extra result even on a line that starts at the left margin.
-    # Successive word starts in this prose are within 80 points of each other.
+def looks_like_row(line, starts, labels):
+    # Even tightly set text can place a label and its value in the same
+    # columns as the table. Also check for a label shifted to the left margin.
+    at_label = any(abs(w.x - starts[0]) <= .15 for w in line)
+    for i, word in enumerate(line):
+        if any(abs(word.x - start) <= .15 for start in starts[1:]):
+            if at_label or norm(" ".join(w.text for w in line[:i])) in labels:
+                return True
+    return False
+
+
+def valid_footer(page, starts, labels):
     ordered = []
     for line in horizontal_lines(page):
-        if line[0].x != 40.5 or any(b.x - a.x > 80 for a, b in pairwise(line)):
+        if line[0].x != 40.5 or looks_like_row(line, starts, labels):
             return False
+        # The footer is continuous prose. Allow up to eight points of blank
+        # space. Point-only controls can check only the distance between starts.
+        for a, b in pairwise(line):
+            if b.x - a.right > (80 if a.bottom is None else 8):
+                return False
         ordered.append([w.text for w in line])
     return (len(ordered) >= 3 and ordered[0] == ["Study", "limitations"]
             and ordered[-2][:2] == ["Issued", "by"] and ordered[-1][0] == "software")
 
 
-def table_body(page, number, final):
+def table_body(page, number, final, starts, labels):
     # Only the first page has identity text and headings above the table.
     require(all(0 <= w.y < 850 and (number > 1 or not 165 <= w.y < 168)
                 for w in page), "Unexpected table coordinates")
@@ -192,24 +218,24 @@ def table_body(page, number, final):
     if marker is None:
         return body
     footer = [word for word in body if word.y >= marker]
-    require(final and valid_footer(footer), "Unexpected table footer")
+    require(final and valid_footer(footer, starts, labels), "Unexpected table footer")
     if len(footer) == len(body):
         require(number > 1 and marker == 43.5 and max(w.y for w in footer) <= 160,
                 "Unexpected footer-only page")
     return [word for word in body if word.y < marker]
 
 
-def table(pages, pharma, expected_identity):
+def table(pages, pharma, expected_identity, labels):
     require(pages, "Missing PDF pages")
     for number, raw in enumerate(pages, 1):
         # Direct synthetic controls supply only point positions. Poppler words
         # always have validated extents and a first-page identity.
-        page = [w if isinstance(w, Word) else Word(*w, w[0]) for w in raw]
+        page = [w if isinstance(w, Word) else Word(*w, w[0], None) for w in raw]
         require(all(math.isfinite(w.x) and norm(w.text) for w in page), "Invalid PDF word")
         if number == 1:
             check_preamble(page, expected_identity)
             starts = column_starts(page, pharma)
-        body = table_body(page, number, number == len(pages))
+        body = table_body(page, number, number == len(pages), starts, labels)
         columns = page_cells(body, starts)
         for cells in zip(*columns, strict=True):
             centres = [(a + b) / 2 for a, b, _ in cells]
@@ -230,7 +256,7 @@ def pair_table(report, pages, web, *, expected_identity=None):
         visible[label] = (number, [norm(t) for t in row[1:]])
 
     rows = []
-    for page, row in table(pages, pharma, expected_identity):
+    for page, row in table(pages, pharma, expected_identity, frozenset(visible)):
         require(row[0] in visible, "No unique web match")
         number, expected = visible.pop(row[0])
         require(row[1:] == expected, "Web/PDF disagreement")
