@@ -31,7 +31,7 @@ processes that clear the environment need OS isolation for the same
 guarantee. Use a loopback-only network namespace as in CI for that boundary.
 
 Review collected IDs and outcomes in `test-results/{unittest,upload}.json`.
-The reviewed inventory contains 2,234 unittest cases and 9 standalone
+The reviewed inventory contains 2,250 unittest cases and 9 standalone
 upload cases.
 A skip, a missing result, a duplicate ID or a changed inventory fails the
 run. When a change is intentional, collect both suites without running them,
@@ -536,3 +536,69 @@ fixed. Preserve every block, recompute medians and follow the
 [repeat rule](../specs/plans/evidence-and-operations.plan.md#scale-protocol).
 A scored warning keeps the local decision open. The scheduled lightweight
 run alone cannot clear release or establish target machine capacity.
+
+## Offline tellmeGen source checks
+
+Use this check for **literal quotations from an English tellmeGen summary**.
+It establishes agreement between two views from the same provider. Agreement
+does not validate a Genoscope calculation, an interpretation, a clinical
+claim or a release. The [independent evaluation](../specs/plans/evidence-evaluation.md)
+has separate admission rules.
+
+Run the synthetic tests from the checkout root with Python 3.12. They require
+no report files, network access or PDF utilities.
+
+```sh
+python -m unittest tests.test_tellmegen
+```
+
+For a local check, install Poppler's `pdftotext` and supply an existing
+snapshot **outside the checkout**. Keep the PDFs, web captures, manifest,
+index and candidate statements out of Git, CI artifacts and build contexts.
+The checker reads only the explicitly supplied directory and claims.
+It never imports a private helper script or calls an external service.
+
+```sh
+python -m tests.check_tellmegen --snapshot "$SNAPSHOT" --verify
+python -m tests.check_tellmegen --snapshot "$SNAPSHOT" --check "$CLAIMS"
+```
+
+Set `SNAPSHOT` to the directory containing the reviewed `manifest.json`
+(relative filename to SHA-256) and `reference.json` (ordered reference rows).
+The manifest covers a PDF and a matching `.web.json` for each of
+`traits`, `wellness`, `pharmacology`, `vulnerability`, `hereditary` and
+`ancestry`, plus `originals/ancestry-browser-check.pdf`. The English export
+layout and capture format are illustrated by the [synthetic fixture](test_tellmegen.py).
+A new layout requires separate review. Keep an independently retained copy
+of the snapshot. Local checksums detect changes against the manifest and
+cannot authenticate the issuer.
+
+Both modes parse the verified bytes, compare headers, reconcile all rows
+and check the saved reference before returning any verdict. The table join
+uses unique titles after removing the web badges “Ultra” and “Ultra New”.
+Pharmacological action is part of the context. The lineage rows in this export
+report parent groups. Detailed lineage claims always require review.
+A missing or inconsistent source stops the run. The checker never rewrites
+a reference. Verification prints only counts for exact and parent-only
+rows and the claim type. The [implementation plan](../specs/plans/tellmegen-quality.plan.md)
+describes the reviewed source schema and layout constraints.
+
+Set `CLAIMS` to a JSON Lines file outside the checkout or use `--check -`
+for stdin. Use one quotation per line with exactly these fields. Replace
+the synthetic values with the cited PDF's hash, one-based page, row label
+and the actual wording supplied by the answer under review. Copying expected
+values from the index only tests the checker itself.
+
+```json
+{"claim_type":"tellmegen.summary.exact","report":"traits","sha256":"<pdf-sha256>","page":1,"label":"Example","action":null,"value":"Candidate text"}
+```
+
+Use the middle column verbatim for `action` in pharmacology and `null`
+elsewhere. Output contains only line number, status and reason. A `matched`
+value agrees after Unicode NFC and whitespace normalization. A `different`
+value may be a paraphrase or a genuine discrepancy. Missing context, a
+different scope and malformed rows yield `review`. Exit codes are 0 for
+success, 1 for any discrepancy or review, and 2 for empty input, an
+unusable snapshot, invalid arguments or a failed check. Discard partial
+output on exit 2. Keep the snapshot read-only during a run. Use regular
+files and avoid symbolic links in the snapshot.
