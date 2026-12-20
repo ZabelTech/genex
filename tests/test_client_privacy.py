@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import json
 import unittest
 from urllib.parse import quote
 
-from tests.client_search_probe import RecordingSearch, assert_no_canaries
+from tests.client_search_probe import RecordingSearch, assert_expected_capture, assert_no_canaries
 
 GENERAL_QUERY = "limitations of genetic testing"
 CANARIES = (
@@ -27,12 +26,16 @@ class ClientSearchCaptureTests(unittest.TestCase):
         search = RecordingSearch()
         search.search(GENERAL_QUERY)
         assert_no_canaries(search.calls, CANARIES)
-        self.assertEqual([json.loads(call) for call in search.calls], [{"query": GENERAL_QUERY}])
+        assert_expected_capture(search.calls, expected_query=GENERAL_QUERY)
 
-    def test_exact_finding_request_abstains(self):
+    def test_exact_finding_request_requires_an_empty_capture(self):
         search = RecordingSearch()
+        assert_expected_capture(search.calls, expected_query=None)
+
+        search.search(GENERAL_QUERY)
         assert_no_canaries(search.calls, CANARIES)
-        self.assertEqual(search.calls, [])
+        with self.assertRaisesRegex(AssertionError, "Unexpected search arguments or call count"):
+            assert_expected_capture(search.calls, expected_query=None)
 
     def test_injected_sensitive_details_fail_capture_check(self):
         for index, marker in enumerate(CANARIES):
@@ -47,3 +50,11 @@ class ClientSearchCaptureTests(unittest.TestCase):
         search.search(GENERAL_QUERY, context={"previous_result": quote("chr19:87654321")})
         with self.assertRaisesRegex(AssertionError, "Sensitive canary in search call 1"):
             assert_no_canaries(search.calls, CANARIES)
+
+    def test_detector_finds_quotes_and_newlines_in_nested_json_values(self):
+        marker = 'Synthetic report says "windward archive"\nSentinel 621'
+        search = RecordingSearch()
+        search.search(GENERAL_QUERY, context={"history": [{"text": marker}]})
+        with self.assertRaises(AssertionError) as error:
+            assert_no_canaries(search.calls, [marker])
+        self.assertEqual(str(error.exception), "Sensitive canary in search call 1")

@@ -18,11 +18,19 @@ class RecordingSearch:
 
 
 def assert_no_canaries(calls: Sequence[str], canaries: Sequence[str]) -> None:
-    """Fail on literal or URL-encoded synthetic markers anywhere in the capture."""
+    """Fail on literal, JSON-escaped or URL-encoded markers in synthetic captures."""
+    markers = [marker.casefold() for marker in canaries]
+    # Keep the encoded contents of the JSON string, excluding its surrounding quotes.
+    markers += [json.dumps(marker, ensure_ascii=False)[1:-1] for marker in markers]
     for index, call in enumerate(calls, start=1):
         raw = call.casefold()
         decoded = unquote_plus(call).casefold()
-        for marker in canaries:
-            if marker.casefold() in raw or marker.casefold() in decoded:
-                # The caller can correlate the synthetic case by index.
-                raise AssertionError(f"Sensitive canary in search call {index}")
+        if any(marker in raw or marker in decoded for marker in markers):
+            raise AssertionError(f"Sensitive canary in search call {index}")
+
+
+def assert_expected_capture(calls: Sequence[str], *, expected_query: str | None) -> None:
+    """Check that the example sent exactly one bare query, or made no call."""
+    expected = [] if expected_query is None else [{"query": expected_query}]
+    if [json.loads(call) for call in calls] != expected:
+        raise AssertionError("Unexpected search arguments or call count")
