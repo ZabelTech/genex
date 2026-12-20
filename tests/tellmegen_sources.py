@@ -99,14 +99,9 @@ def column_starts(page, pharma):
     return starts
 
 
-def page_cells(page, number, starts):
-    # The footer is left of the first column. Page one also has an identity and headings.
-    body = [(x, y, text) for x, y, text in page if number > 1 or y >= 168]
-    footer = min((y for x, y, _ in body if x == 40.5), default=850)
+def page_cells(body, starts):
     lines = defaultdict(list)
     for x, y, text in body:
-        if y >= footer:
-            continue
         require(x >= starts[0] - .15 and norm(text), "Unexpected table text")
         col = max(i for i, start in enumerate(starts) if x >= start - .15)
         lines[col, y].append((x, text))
@@ -128,13 +123,12 @@ def page_cells(page, number, starts):
     return columns
 
 
-def footer_only(page):
-    # A long footer can continue onto a final page. Check every line so the
-    # first footer marker cannot hide a table row further down the page.
+def valid_footer(page):
+    # Check every line so the first footer marker cannot hide a table row.
     lines = defaultdict(list)
     for x, y, text in page:
         lines[y].append((x, text))
-    if len(lines) < 2 or min(lines) != 43.5 or max(lines) > 160:
+    if len(lines) < 2:
         return False
     ordered = []
     for _, words in sorted(lines.items()):
@@ -145,14 +139,29 @@ def footer_only(page):
     return ordered[-2][:2] == ["Issued", "by"] and ordered[-1][0] == "software"
 
 
+def table_body(page, number, final):
+    # Only the first page has identity text and headings above the table.
+    require(all(0 <= y < 850 and (number > 1 or not 165 <= y < 168)
+                for _, y, _ in page), "Unexpected table coordinates")
+    body = [(x, y, text) for x, y, text in page if number > 1 or y >= 168]
+    require(body, "Empty table page")
+    marker = min((y for x, y, _ in body if x == 40.5), default=None)
+    if marker is None:
+        return body
+    footer = [word for word in body if word[1] >= marker]
+    require(final and valid_footer(footer), "Unexpected table footer")
+    if len(footer) == len(body):
+        require(number > 1 and marker == 43.5 and max(y for _, y, _ in footer) <= 160,
+                "Unexpected footer-only page")
+    return [word for word in body if word[1] < marker]
+
+
 def table(pages, pharma):
     require(pages, "Missing PDF pages")
     starts = column_starts(pages[0], pharma)
     for number, page in enumerate(pages, 1):
-        columns = page_cells(page, number, starts)
-        if not any(columns):
-            require(1 < number == len(pages) and footer_only(page), "Empty table page")
-            continue
+        body = table_body(page, number, number == len(pages))
+        columns = page_cells(body, starts)
         for cells in zip(*columns, strict=True):
             centres = [(a + b) / 2 for a, b, _ in cells]
             require(max(centres) - min(centres) <= 6, "Unclear PDF alignment")
