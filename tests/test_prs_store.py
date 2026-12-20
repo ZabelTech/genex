@@ -147,7 +147,7 @@ class PrsPrecomputeFreshnessTests(unittest.TestCase):
         _build_genome(self.genome)
         self.refresh()
         self.assertEqual(prs_store.precompute_sig(self.catalog),
-                         f"{config.catalog_sig(self.catalog)}:v4:coverage3")
+                         f"{config.catalog_sig(self.catalog)}:v4:coverage4")
         self.assertTrue(prs_store.precompute_fresh(self.genome, self.catalog))
         with patch.object(prs_store, "COVERAGE_VERSION", 1):
             self.assertFalse(prs_store.precompute_fresh(self.genome, self.catalog))

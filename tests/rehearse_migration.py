@@ -476,7 +476,7 @@ def isolate() -> dict[str, dict[str, tuple[str, str]]]:
 
     report = twice("prior")
     assert report["sha256"] == os.environ["SOURCE_SHA256"]
-    assert report["target_versions"] == {"scoring": 4, "coverage": 3, "summary": 4}
+    assert report["target_versions"] == {"scoring": 4, "coverage": 4, "summary": 4}
     assert report["reference"]["ref/GRCh37_chr.fa.gz"]
     assert report["reference"]["ref/dbsnp_GRCh37_chr.vcf.gz"]
     version = report["catalogs"]["data/prs.db"]["distributions_version"]

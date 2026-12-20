@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterable
 from itertools import product
 from operator import itemgetter
 from typing import Literal, cast
+from uuid import uuid4
 
 from .errors import GenoscopeError
 
@@ -50,6 +51,63 @@ def variant_chrom_aliases(chrom: object) -> tuple[str, ...]:
     return tuple(prefix + name for prefix in _VCF_PREFIXES for name in names)
 
 
+# The revision prefix distinguishes a missing witness from an older import.
+# Each trigger belongs to one generation of the table. Dropping/recreating
+# the table loses its triggers even if the metadata and scores survive.
+_GUARD_PREFIX = "guard1-"
+
+
+def guarded_revision(revision: str) -> bool:
+    return revision.startswith(_GUARD_PREFIX)
+
+
+def _triggers(token: str) -> dict[str, str]:
+    statements = {}
+    for operation in ("INSERT", "UPDATE", "DELETE"):
+        name = f"coverage_changed_{operation.lower()}_{token}"
+        statements[name] = (f"CREATE TRIGGER {name} AFTER {operation} ON callable_regions "
+                            "BEGIN DELETE FROM coverage_witness; END")
+    return statements
+
+
+def guard_track(conn: sqlite3.Connection, source: str) -> str:
+    """Bind the final intervals to their stamps in the import or upgrade transaction."""
+    token = uuid4().hex
+    revision = _GUARD_PREFIX + token
+    conn.execute("CREATE TABLE coverage_witness(source TEXT NOT NULL, revision TEXT NOT NULL)")
+    conn.execute("INSERT INTO coverage_witness VALUES (?,?)", (source, revision))
+    for sql in _triggers(token).values():
+        conn.execute(sql)
+    conn.execute("DELETE FROM callable_regions_meta WHERE key IN ('source','revision')")
+    conn.execute("INSERT INTO callable_regions_meta VALUES ('source',?),('revision',?)",
+                 (source, revision))
+    return revision
+
+
+def _check_witness(conn: sqlite3.Connection, source: str, revision: str) -> None:
+    triggers = dict(conn.execute(
+        "SELECT name,sql FROM sqlite_master WHERE type='trigger' AND name GLOB 'coverage_changed_*'"))
+    witness = conn.execute(
+        "SELECT type FROM sqlite_master WHERE name='coverage_witness' COLLATE NOCASE").fetchone()
+    if not guarded_revision(revision):
+        if triggers or witness:
+            raise _unsafe()
+        # A partial restore might replace the whole track with a legacy copy
+        # while leaving scores from a guarded generation.
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name='prs_precompute_meta' "
+                        "COLLATE NOCASE").fetchone() and _checked_query(
+                conn, "SELECT 1 FROM prs_precompute_meta WHERE coverage_revision GLOB ? LIMIT 1",
+                (_GUARD_PREFIX + "*",)).fetchone():
+            raise _unsafe()
+        return
+    if (not witness or witness[0] != "table"
+            or triggers != _triggers(revision.removeprefix(_GUARD_PREFIX))):
+        raise _unsafe()
+    rows = _checked_query(conn, "SELECT source,revision FROM coverage_witness LIMIT 2").fetchall()
+    if len(rows) != 1 or tuple(rows[0]) != (source, revision):
+        raise _unsafe()
+
+
 def coverage_metadata(conn: sqlite3.Connection) -> tuple[_CoverageSource, str]:
     """A present track needs both stamps written in the coverage transaction."""
     try:
@@ -66,6 +124,7 @@ def coverage_metadata(conn: sqlite3.Connection) -> tuple[_CoverageSource, str]:
             or not isinstance(revision, str) or not revision.strip()):
         raise GenoscopeError("Invalid coverage metadata. Reprocess the original upload.",
                              entity="genome")
+    _check_witness(conn, str(source), revision)
     return cast(_CoverageSource, source), revision
 
 
@@ -104,7 +163,7 @@ def _check_trackless_cache(conn: sqlite3.Connection) -> None:
     if any(name not in ("prs_precomputed", "prs_precompute_meta") or kind != "table"
            for name, kind in layout.items()):
         raise _unsafe()
-    if "prs_precompute_meta" in layout and _intervals(
+    if "prs_precompute_meta" in layout and _checked_query(
             conn, "SELECT 1 FROM prs_precompute_meta WHERE coverage_source IS NOT NULL "
                   "OR coverage_revision IS NOT NULL LIMIT 1").fetchone():
         raise _unsafe()
@@ -113,7 +172,7 @@ def _check_trackless_cache(conn: sqlite3.Connection) -> None:
         # They are stale but can still be rebuilt on a genuine trackless file.
         columns = {r[1].lower() for r in conn.execute("PRAGMA table_info(prs_precomputed)")}
         if columns.intersection({"refresh_revision", "supplied_reference", "estimated", "no_coverage"}):
-            if _intervals(conn, "SELECT 1 FROM prs_precomputed WHERE "
+            if _checked_query(conn, "SELECT 1 FROM prs_precomputed WHERE "
                           + _TRACK_COUNTS + " LIMIT 1").fetchone():
                 raise _unsafe()
 
@@ -123,6 +182,9 @@ def _track_present(conn: sqlite3.Connection) -> bool:
         "SELECT name,type FROM sqlite_master WHERE name COLLATE NOCASE IN "
         "('callable_regions','callable_regions_meta')"))
     if not layout:
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name='coverage_witness' "
+                        "COLLATE NOCASE OR name GLOB 'coverage_changed_*'").fetchone():
+            raise _unsafe()
         _check_trackless_cache(conn)
         return False
     if layout != {"callable_regions": "table", "callable_regions_meta": "table"}:
@@ -130,7 +192,7 @@ def _track_present(conn: sqlite3.Connection) -> bool:
     return True
 
 
-def _intervals(conn: sqlite3.Connection, query: str, values: tuple[object, ...] = ()) -> sqlite3.Cursor:
+def _checked_query(conn: sqlite3.Connection, query: str, values: tuple[object, ...] = ()) -> sqlite3.Cursor:
     try:
         return conn.execute(query, values)
     except sqlite3.OperationalError as exc:
@@ -143,7 +205,7 @@ def verified_track(conn: sqlite3.Connection) -> tuple[_CoverageSource | None, st
     """Verify persisted evidence, even on a cache hit or an old standalone file."""
     if not _track_present(conn):
         return None, None
-    if _intervals(conn, "SELECT 1 FROM callable_regions WHERE " + _INVALID + " LIMIT 1").fetchone():
+    if _checked_query(conn, "SELECT 1 FROM callable_regions WHERE " + _INVALID + " LIMIT 1").fetchone():
         raise _unsafe()
     return coverage_metadata(conn)
 
@@ -171,7 +233,7 @@ def callable_status(
     ch, p = locations.pop()
     source = coverage_source(conn)
     for name in chrom_aliases(ch):
-        row = _intervals(
+        row = _checked_query(
             conn, f"SELECT status,mean_dp,end,({_INVALID}) FROM callable_regions "
             "WHERE chrom=? AND start<=? ORDER BY start DESC LIMIT 1", (name, p)).fetchone()
         if row and row[3]:
@@ -193,7 +255,7 @@ def build_coverage_lookup(conn: sqlite3.Connection) -> CoverageLookup | None:
     source = coverage_source(conn)
     intervals: dict[str, list[tuple[int, int, CoverageStatus]]] = {}
     # Validate in the same scan that supplies the in-memory lookup.
-    for chrom, start, end, status, invalid in _intervals(
+    for chrom, start, end, status, invalid in _checked_query(
             conn, f"SELECT chrom,start,end,status,({_INVALID}) FROM callable_regions"):
         if invalid:
             raise _unsafe()

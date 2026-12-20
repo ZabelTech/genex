@@ -8,11 +8,11 @@ from pathlib import Path
 from typing import NamedTuple
 
 from . import config, scoring
-from .coverage import verified_track as coverage_stamp
+from .coverage import guarded_revision, verified_track as coverage_stamp
 from .errors import GenoscopeError
 
 # Genome-only coverage changes must refresh raw scores without changing panel scoring.
-COVERAGE_VERSION: int = 3
+COVERAGE_VERSION: int = 4
 
 # An incomplete table cannot support reference sensitivity checks or floating-point ties.
 PRECOMPUTED_SQL: str = (
@@ -84,6 +84,8 @@ def read_snapshot(genome: sqlite3.Connection, sig: str, catalog_ids: set[str]) -
     partial refresh when the missing or stale row belongs to another score.
     """
     source, track = coverage_stamp(genome)
+    if track is not None and not guarded_revision(track):
+        return None
     try:
         meta = genome.execute(
             "SELECT revision,catalog_sig,coverage_source,coverage_revision,score_count "

@@ -519,11 +519,25 @@ cannot rule this out. Review each private `decision` before using any result.
 | `unknown` | The scan cannot clear the result or its embedded scores. Keep it isolated. Resolve incomplete copies, schema, missing stamps and invalid values. A stale cache alone can be rebuilt on a separate copy after independently verifying the genome, inputs and coverage. Repeat inventory before use. |
 | `clean` | This check found no contradictory evidence. Continue all identity, consent, originality, publication and catalog checks below. A status-only interval with NULL mean, a positive supplied mean or a genuinely trackless result can pass this check. |
 
-If both coverage tables are absent, a surviving coverage source, revision
-or score count for supplied reference, estimated depth or missing coverage
-signals an incomplete restore. Keep the result isolated. Do not delete the
-cache to allow a refresh. Losing every trace of a prior track can look like
-a trackless import, so reconcile the inventory with verified source records.
+A new coverage import records its source and revision in a one-row
+`coverage_witness` table. Three SQLite triggers tied to that revision
+clear the row on any interval insert, update or deletion. A missing row,
+mismatched trigger or incomplete restore blocks the result even if the
+score cache looks current. Missing coverage tables alongside a surviving
+witness, coverage stamp or track-dependent score count also require
+isolation. Never drop the cache or recreate triggers to clear a hold.
+A BED alone cannot recover lost FILTER exclusions. Re-ingest the verified
+original VCF and the confirmed coverage input as a new job.
+
+This check detects ordinary SQLite mutations. A logical restore can insert
+an incomplete set of rows before restoring matching triggers and metadata.
+Older imports lack this protection and a total loss of evidence can look
+like a trackless import. Before opening or rescoring restored results,
+compare the standalone SQLite backup with its separately retained protected
+manifest and verify the input records. Keep unverifiable copies isolated.
+A successful first rescore of a verified legacy track installs a new
+coverage revision and triggers in the score transaction. This only records
+the rows present at that point.
 
 Stop readers and writers. On each working and rollback copy move every held
 job, its logs, exports and sidecars outside **all** serving roots before
@@ -613,7 +627,7 @@ In-place PRS refresh is supported for a verified database on the working copy.
   reference distributions on a catalog copy using the panel procedure
   below with `--force --fill-eaf` and the correct population. Never just
   edit the stamp. Old distributions withhold percentiles even after genome
-  refresh. Genome coverage version **3** requires a new precompute even
+  refresh. Genome coverage version **4** requires a new precompute even
   with an unchanged v4 catalog. After final catalog installation and
   frequency updates, run the following for each verified result, including
   retained and direct results. Replace the PRS path for an override.

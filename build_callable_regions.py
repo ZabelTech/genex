@@ -43,7 +43,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import IO
 
-from mcp_server.coverage import COVERAGE_INDEX, chrom_aliases, chrom_key, coverage_metadata
+from mcp_server.coverage import COVERAGE_INDEX, chrom_aliases, chrom_key, guard_track, verified_track
 
 ESTIMATED_HEADER = "#genoscope_coverage=estimated"
 
@@ -210,10 +210,9 @@ def build(bed_path: str, db_path: str, callable_min: float = 10.0,
         conn.execute("BEGIN IMMEDIATE")
         if not os.path.samestat(original, os.stat(db_path)):
             raise RuntimeError("genome changed while waiting to write coverage")
-        if not vcf_path and conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='callable_regions'").fetchone():
-            # A later coverage-only replacement must not erase known failed calls.
-            coverage_metadata(conn)
+        # Without the original VCF even a missing table can hide lost masks.
+        # Distinguish genuine trackless inputs before carrying exclusions over.
+        if not vcf_path and verified_track(conn)[0] is not None:
             old = conn.execute("SELECT chrom,start FROM callable_regions WHERE status='filtered'")
             conn.executemany("INSERT OR IGNORE INTO excluded VALUES (?,?)",
                              ((chrom_key(ch), pos) for ch, pos in old))
@@ -224,6 +223,7 @@ def build(bed_path: str, db_path: str, callable_min: float = 10.0,
                 return 0
         # DDL participates in the transaction. executescript would commit implicitly.
         conn.execute("DROP TABLE IF EXISTS callable_regions")
+        conn.execute("DROP TABLE IF EXISTS coverage_witness")
         conn.execute("CREATE TABLE callable_regions (chrom TEXT, start INTEGER, end INTEGER,"
                      " status TEXT, mean_dp REAL, PRIMARY KEY(chrom, start))")
         n = conn.executemany("INSERT INTO callable_regions VALUES (?,?,?,?,?)",
@@ -232,10 +232,7 @@ def build(bed_path: str, db_path: str, callable_min: float = 10.0,
         conn.execute(COVERAGE_INDEX)
         conn.execute("CREATE TABLE IF NOT EXISTS callable_regions_meta "
                      "(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        conn.execute("INSERT OR REPLACE INTO callable_regions_meta VALUES ('source', ?)",
-                     ("estimated" if estimated else "provided",))
-        conn.execute("INSERT OR REPLACE INTO callable_regions_meta "
-                     "VALUES ('revision', lower(hex(randomblob(16))))")
+        guard_track(conn, "estimated" if estimated else "provided")
         conn.execute("DROP TABLE IF EXISTS prs_precomputed")
         conn.execute("DROP TABLE IF EXISTS prs_precompute_meta")
         return n

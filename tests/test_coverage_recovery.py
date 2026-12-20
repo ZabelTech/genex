@@ -129,7 +129,9 @@ class CoverageRecoveryTests(unittest.TestCase):
             # can legitimately create a shared-memory file on a writable mount.
             db.execute("PRAGMA journal_mode=DELETE")
             db.execute("DELETE FROM meta WHERE key IN ('publication_job','publication_id')")
-            db.execute("DROP INDEX ix_invalid_coverage")
+            self.legacy_track(db)
+            db.execute("DROP TABLE prs_precomputed")
+            db.execute("DROP TABLE prs_precompute_meta")
         before = manifest(self.root)
         with self.assertRaises(GenoscopeError):
             publication.activate(self.uploads, "Old", adopt_legacy=True)
@@ -178,7 +180,7 @@ class CoverageRecoveryTests(unittest.TestCase):
                     self.assertGreater(db.execute(
                         "SELECT sum(supplied_reference) FROM prs_precomputed").fetchone()[0], 0)
                     db.executescript("DROP TABLE callable_regions; DROP TABLE callable_regions_meta;"
-                                     + change)
+                                     "DROP TABLE coverage_witness;" + change)
                     for read in (coverage.verified_track, coverage.build_coverage_lookup,
                                  lambda c: coverage.callable_status(c, [("1", 1)])):
                         with self.assertRaises(GenoscopeError):
@@ -213,12 +215,166 @@ class CoverageRecoveryTests(unittest.TestCase):
             with self.assertRaises(GenoscopeError):
                 coverage.verified_track(db)
 
+    def test_incomplete_or_changed_rows_cannot_keep_a_cached_result(self):
+        page = next_args(asyncio.run(tools.polygenic_scores(limit=1, population="EUR")))
+        saved = self.genome.read_bytes()
+        for change in (
+                "DELETE FROM callable_regions WHERE chrom='1' AND start=1",
+                "DELETE FROM callable_regions",
+                "UPDATE callable_regions SET status='low_coverage' WHERE chrom='1' AND start=1",
+                "UPDATE callable_regions SET chrom='2' WHERE chrom='1' AND start=1",
+                "INSERT INTO callable_regions VALUES ('1',11,11,'callable',18)",
+                "CREATE TABLE restored AS SELECT * FROM callable_regions WHERE start!=1;"
+                "DROP TABLE callable_regions; ALTER TABLE restored RENAME TO callable_regions"):
+            with self.subTest(change=change):
+                self.genome.write_bytes(saved)
+                with closing(sqlite3.connect(self.genome)) as db:
+                    stamps = "SELECT key,value FROM callable_regions_meta ORDER BY key"
+                    before = db.execute(stamps).fetchall()
+                    db.executescript(change)
+                    self.assertEqual(db.execute(stamps).fetchall(), before)
+                self.assertFalse(prs_store.precompute_fresh(str(self.genome), str(self.prs)))
+                self.assertIsNone(prs_store.current_revision())
+                self.assertEqual(inventory(self.root)["jobs"]["Old"]["decision"], "unknown")
+                self.assertEqual(self.http.get("/download/Old/sqlite").status_code, 404)
+                self.assertEqual(publication.direct(str(self.genome)).verified().state, "unavailable")
+                self.assertEqual(publication.resolve(self.uploads).state, "unavailable")
+                for call in (tools.polygenic_scores(population="EUR"), tools.polygenic_scores(**page),
+                             tools.query_variant(chrom="1", pos=1), tools.genome_summary()):
+                    self.assertIsNotNone(getattr(asyncio.run(call), "error_type", None))
+                damaged = self.genome.read_bytes()
+                self.assertEqual(build_prs_precomputed.main(self.args + ["--if-stale"]), 1)
+                self.assertEqual(self.genome.read_bytes(), damaged)
+        self.genome.write_bytes(saved)
+        factor = asyncio.run(tools.polygenic_scores(**page)).factors[0]
+        self.assertEqual((factor.variants_used, factor.raw_score, factor.percentile), (9, 18.5, 80))
+
+    @staticmethod
+    def legacy_track(db):
+        """Restore only the two pre-witness coverage tables on a disposable copy."""
+        db.executescript("""
+            CREATE TABLE legacy AS SELECT * FROM callable_regions;
+            DROP TABLE callable_regions;
+            ALTER TABLE legacy RENAME TO callable_regions;
+            DROP TABLE coverage_witness;
+            UPDATE callable_regions_meta SET value='legacy' WHERE key='revision';
+        """)
+
+    def test_backup_keeps_the_witness_and_missing_guards_are_not_legacy(self):
+        download = self.http.get("/download/Old/sqlite")
+        self.assertEqual(download.status_code, 200)
+        copy = self.root / "backup.sqlite"
+        copy.write_bytes(download.content)
+        with closing(sqlite3.connect(copy)) as db:
+            prs_store.require_exportable_scores(db)
+            name, = db.execute("SELECT name FROM sqlite_master WHERE type='trigger' "
+                               "AND name GLOB 'coverage_changed_delete_*'").fetchone()
+            for change in (
+                    "DELETE FROM coverage_witness",
+                    "DROP TABLE coverage_witness",
+                    "UPDATE coverage_witness SET revision='other'",
+                    "UPDATE callable_regions_meta SET value='estimated' WHERE key='source'",
+                    f"DROP TRIGGER {name}",
+                    f"DROP TRIGGER {name}; CREATE TRIGGER {name} AFTER DELETE ON callable_regions "
+                    "BEGIN SELECT 1; END",
+                    "INSERT OR REPLACE INTO callable_regions VALUES ('1',1,1,'no_coverage',0)"):
+                with self.subTest(change=change):
+                    db.executescript("BEGIN;" + change)
+                    for read in (coverage.verified_track, coverage.build_coverage_lookup,
+                                 lambda c: coverage.callable_status(c, [("1", 1)]),
+                                 prs_store.require_exportable_scores):
+                        with self.assertRaises(GenoscopeError):
+                            read(db)
+                    db.rollback()
+                    self.assertEqual(coverage.verified_track(db)[0], "provided")
+                    prs_store.require_exportable_scores(db)
+            self.legacy_track(db)
+            # Old track accompanied by a newer score generation from another copy.
+            with self.assertRaises(GenoscopeError):
+                coverage.verified_track(db)
+            with self.assertRaises(GenoscopeError):
+                prs_store.require_exportable_scores(db)
+        self.assertEqual(inventory(self.root, Path(copy.name))["direct"]["decision"], "unknown")
+        self.assertEqual(self.http.get("/download/Old/sqlite").status_code, 200)
+
+    def test_only_a_successful_unchanged_legacy_rescore_installs_the_guard(self):
+        with closing(sqlite3.connect(self.genome)) as db, db:
+            self.legacy_track(db)
+            # Simulate matching stamps on an unguarded cache. Even a current
+            # catalog signature cannot prove the rows still match the track.
+            db.execute("UPDATE prs_precompute_meta SET coverage_revision='legacy'")
+            self.assertEqual(coverage.verified_track(db), ("provided", "legacy"))
+            with self.assertRaises(GenoscopeError):
+                prs_store.require_exportable_scores(db)
+        original = self.genome.read_bytes()
+        self.assertFalse(prs_store.precompute_fresh(str(self.genome), str(self.prs)))
+        self.assertEqual(self.http.get("/download/Old/sqlite").status_code, 404)
+        score = build_prs_precomputed.score_evidence
+
+        def change_during_score(*args):
+            with closing(sqlite3.connect(self.genome)) as db, db:
+                db.execute("DELETE FROM callable_regions WHERE chrom='1' AND start=1")
+            return score(*args)
+
+        with patch.object(build_prs_precomputed, "score_evidence", side_effect=change_during_score):
+            self.assertEqual(build_prs_precomputed.main(self.args), 1)
+        with closing(sqlite3.connect(self.genome)) as db:
+            self.assertEqual(coverage.verified_track(db), ("provided", "legacy"))
+        self.genome.write_bytes(original)
+        self.assertEqual(build_prs_precomputed.main(self.args + ["--if-stale"]), 0)
+        self.assertTrue(prs_store.precompute_fresh(str(self.genome), str(self.prs)))
+        self.assertEqual(self.http.get("/download/Old/sqlite").status_code, 200)
+        with closing(sqlite3.connect(self.genome)) as db, db:
+            current = coverage.verified_track(db)
+            self.assertNotEqual(current, ("provided", "legacy"))
+            self.assertEqual(current, db.execute(
+                "SELECT coverage_source,coverage_revision FROM prs_precompute_meta").fetchone())
+            db.execute("DELETE FROM callable_regions")
+        self.assertFalse(prs_store.precompute_fresh(str(self.genome), str(self.prs)))
+        self.assertEqual(self.http.get("/download/Old/sqlite").status_code, 404)
+        self.assertEqual(build_prs_precomputed.main(self.args), 1)
+
+    def test_unverified_mask_cannot_be_reused_during_replacement(self):
+        bed = self.genome.parent / "callable.bed"
+        raw = self.root / "input.vcf"
+        raw.write_text("##fileformat=VCFv4.2\n"
+                       "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS\n"
+                       "1\t1\t.\tC\tT\t.\tLowQual\t.\tGT:DP:GQ\t0/1:3:4\n"
+                       "1\t100\trs2\tA\tT\t.\tPASS\t.\tGT:DP:GQ\t1/1:30:40\n")
+        builder.build(bed, self.genome, vcf_path=raw)
+        self.assertEqual(build_prs_precomputed.main(self.args), 0)
+        with closing(sqlite3.connect(self.genome)) as db:
+            self.assertEqual(coverage.callable_status(db, [("1", 1)]), ("filtered", None))
+        saved = self.genome.read_bytes()
+        for change in (
+                "DELETE FROM callable_regions WHERE status='filtered'",
+                "DROP TABLE callable_regions",
+                "DROP TABLE callable_regions; DROP TABLE callable_regions_meta",
+                "DROP TABLE callable_regions; DROP TABLE callable_regions_meta; DROP TABLE coverage_witness"):
+            with self.subTest(change=change):
+                self.genome.write_bytes(saved)
+                with closing(sqlite3.connect(self.genome)) as db:
+                    db.executescript(change)
+                damaged = self.genome.read_bytes()
+                with self.assertRaises(GenoscopeError):
+                    builder.build(bed, self.genome)
+                self.assertEqual(self.genome.read_bytes(), damaged)
+                self.assertEqual(self.http.get("/download/Old/sqlite").status_code, 404)
+        builder.build(bed, self.genome, vcf_path=raw)
+        self.assertIsNone(prs_store.current_revision())
+        self.assertEqual(build_prs_precomputed.main(self.args), 0)
+        f = asyncio.run(tools.polygenic_scores(population="EUR")).factors[0]
+        self.assertEqual((f.variants_used, f.raw_score, f.percentile), (8, 17, None))
+        self.assertEqual(self.http.get("/download/Old/sqlite").status_code, 200)
+
     def test_invalid_layout_legacy_scan_and_indexed_control(self):
         with closing(sqlite3.connect(self.genome)) as db:
             plan = db.execute("EXPLAIN QUERY PLAN SELECT 1 FROM callable_regions WHERE "
                               + coverage._INVALID + " LIMIT 1").fetchone()
             self.assertIn("ix_invalid_coverage", plan[-1])
-            db.execute("DROP INDEX ix_invalid_coverage")
+            self.legacy_track(db)
+            db.execute("DROP TABLE prs_precomputed")
+            db.execute("DROP TABLE prs_precompute_meta")
             self.assertEqual(coverage.verified_track(db)[0], "provided")
             for change in (
                     "UPDATE callable_regions SET mean_dp='unknown'",

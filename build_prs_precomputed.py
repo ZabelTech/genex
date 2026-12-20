@@ -30,7 +30,9 @@ from pathlib import Path
 from uuid import uuid4
 
 from mcp_server import config
-from mcp_server.coverage import TRACK_COUNTS_INDEX, build_coverage_lookup, chrom_key
+from mcp_server.coverage import (
+    TRACK_COUNTS_INDEX, build_coverage_lookup, chrom_key, guard_track, guarded_revision,
+)
 from mcp_server.errors import GenoscopeError
 from mcp_server.prs_lock import prs_writer_lock, recover_upload_journals
 from mcp_server.prs_store import coverage_stamp, freq_expr, precompute_fresh, precompute_sig
@@ -132,14 +134,23 @@ def _calls(gn: sqlite3.Connection) -> dict[tuple[str, int], list[GenomeCall] | N
 def _precompute(genome_path: str, prs_path: str) -> int:
     sig = precompute_sig(prs_path)
     genome_file = os.stat(genome_path)
+    # Keep one connection across both transactions. PRAGMA data_version is
+    # comparable only on that connection. mode=rw never creates a missing file.
     genome_uri = Path(genome_path).as_uri()
+    with closing(sqlite3.connect(genome_uri + "?mode=rw", uri=True, timeout=120)) as db:
+        return _score(db, genome_path, genome_file, prs_path, sig)
+
+
+def _score(gn: sqlite3.Connection, genome_path: str, genome_file: os.stat_result,
+           prs_path: str, sig: str) -> int:
     t0 = time.time()
     print(f"genome = {genome_path}\nprs    = {prs_path}\nsig    = {sig}", flush=True)
 
     # The variants, track revision and intervals must be one snapshot.
-    with closing(sqlite3.connect(genome_uri + "?mode=ro", uri=True)) as gn:
+    with gn:
         gn.row_factory = sqlite3.Row
         gn.execute("BEGIN")
+        version = gn.execute("PRAGMA data_version").fetchone()[0]
         config.require_genome_schema(gn)
         coverage = coverage_stamp(gn)
         by_pos = _calls(gn)
@@ -173,8 +184,7 @@ def _precompute(genome_path: str, prs_path: str) -> int:
 
     # 3) Serialize the revision check and publication with coverage replacement.
     # executescript would implicitly commit before doing the schema change.
-    # mode=rw prevents a concurrent removal from creating an empty genome.
-    with closing(sqlite3.connect(genome_uri + "?mode=rw", uri=True, timeout=120)) as out, out:
+    with gn as out:
         out.execute("BEGIN IMMEDIATE")
         if not os.path.samestat(genome_file, os.stat(genome_path)):
             print("Genome replaced during scoring. Discarding stale scores.", file=sys.stderr)
@@ -182,10 +192,15 @@ def _precompute(genome_path: str, prs_path: str) -> int:
         if precompute_sig(prs_path) != sig:
             print("Catalog changed during scoring. Discarding stale scores.", file=sys.stderr)
             return 1
-        if coverage_stamp(out) != coverage:
+        if coverage_stamp(out) != coverage or out.execute("PRAGMA data_version").fetchone()[0] != version:
             print("Coverage changed during scoring. Discarding stale scores, retry "
                   "with the updated track.", file=sys.stderr)
             return 1
+        source, track = coverage
+        if source and track and not guarded_revision(track):
+            # Legacy evidence has no mutation guard. Upgrade it only when
+            # publishing scores from a snapshot unchanged through this lock.
+            coverage = source, guard_track(out, source)
         out.execute("DROP TABLE IF EXISTS prs_precomputed")
         out.execute("DROP TABLE IF EXISTS prs_precompute_meta")
         out.execute(SCHEMA)
