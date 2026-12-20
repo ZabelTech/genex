@@ -37,11 +37,12 @@ def cells_for(pharma):
     return cells
 
 
-def bbox(cells):
+def bbox(cells, widths=None):
+    widths = widths or {}
     identity = [(40.5, 110.8, "Name:"), (80, 110.8, "private-sentinel"),
                 (40.5, 125.2, "Date:"), (80, 125.2, "example")]
     body = "".join(
-        f'<word xMin="{x}" yMin="{y}" xMax="{x + 4 * len(word)}" yMax="{y + 8}">{word}</word>'
+        f'<word xMin="{x}" yMin="{y}" xMax="{x + widths.get(word, 4 * len(word))}" yMax="{y + 8}">{word}</word>'
         for x, y, word in identity + cells
     )
     return ('<doc xmlns="urn:synthetic"><page>' + body + '</page></doc>').encode()
@@ -243,6 +244,11 @@ class ReportCheckTests(unittest.TestCase):
             with self.subTest(last=last), self.assertRaises(ValueError):
                 sources.pair_table("traits", [pages[0], last], web)
 
+    def pair_boxes(self, report, page, web, widths=None):
+        self.convert.side_effect = None
+        self.convert.return_value = bbox(page, widths)
+        return sources.pair_table(report, sources.words(report.encode()), web)
+
     def test_footer_only_page_cannot_hide_a_row(self):
         web = [["Name", "Results"], ["Example", "private-sentinel"]]
         page = cells_for(False)
@@ -257,7 +263,7 @@ class ReportCheckTests(unittest.TestCase):
     def test_table_page_cannot_hide_a_row_after_a_footer_marker(self):
         web = [["Name", "Results"], ["Probe", "traits"]]
         page = [(45.3, 154, "Name"), (400, 154, "Results"), (45.3, 180, "Probe"), (400, 180, "traits")]
-        heading = [(40.5, 214, "Study"), (70, 214, "limitations")]
+        heading = [(40.5, 214, "Study"), (65, 214, "limitations")]
         ending = [(40.5, 250, "Issued"), (65, 250, "by"), (40.5, 270, "software")]
         self.assertEqual(sources.pair_table("traits", [page + heading + ending], web),
                          [(1, "Probe", "traits", None, "exact", 1)])
@@ -273,6 +279,31 @@ class ReportCheckTests(unittest.TestCase):
         above = [(45.3, 124, "Probe"), (400, 124, "opposite")]
         with self.assertRaises(ValueError):
             sources.pair_table("traits", [above + page], web)
+
+        # A large blank gap in footer prose is suspect even away from the table columns.
+        gap = [(40.5, 233, "Example"), (117, 233, "text")]
+        with self.subTest(footer="gap"), self.assertRaises(ValueError):
+            self.pair_boxes("traits", page + heading + gap + ending, web)
+
+        # Consecutive word starts are close even when a hidden result aligns with the table.
+        long_label = [(45.3, "North"), (73.3, "West"), (97.3, "Special"),
+                      (133.3, "Project"), (169.3, "Sample")]
+        for label, result_x in [([(45.3, "Probe")], 124.3), (long_label, 235), (long_label, 210)]:
+            name = " ".join(word for _, word in label)
+            rows = [["Name", "Results"], [name, "traits"]]
+            body = [(45.3, 154, "Name"), (result_x, 154, "Results")]
+            body.extend((x, 180, word) for x, word in label)
+            body.append((result_x, 180, "traits"))
+            prose = [(40.5, 233, "Example"), (72.5, 233, "text")]
+            duplicate = [(40.5, 233, "."), *((x, 233, word) for x, word in label),
+                         (result_x, 233, "opposite")]
+            # The last word ends at 205.3, leaving only 4.7 points before the narrow result.
+            widths = {"Sample": 36}
+            with self.subTest(label=name, result_x=result_x):
+                self.assertEqual(self.pair_boxes("traits", body + heading + prose + ending, rows, widths),
+                                 [(1, name, "traits", None, "exact", 1)])
+                with self.assertRaises(ValueError):
+                    self.pair_boxes("traits", body + heading + duplicate + ending, rows, widths)
 
     def test_header_identity_order_and_action_agreement(self):
         web = json.loads((self.folder / "pharmacology.web.json").read_text())
@@ -290,20 +321,32 @@ class ReportCheckTests(unittest.TestCase):
             sources.pair_table("pharmacology", [cells], web)
 
         # Keep the web text consistent so only the printed geometry can disqualify a row.
-        def pair_boxes(page, label):
-            self.convert.side_effect = None
-            self.convert.return_value = bbox(page)
-            rows = [["Name", "Results"], [label, "traits"]]
-            return sources.pair_table("traits", sources.words(b"traits"), rows)
+        def pair_traits(page, label):
+            return self.pair_boxes("traits", page, [["Name", "Results"], [label, "traits"]])
 
         normal = [(45.3, 154, "Name"), (400, 154, "Results"), (45.3, 180, "Probe"), (400, 180, "traits")]
-        self.assertEqual(pair_boxes(normal + [(80, 180, "two")], "Probe two"),
+        self.assertEqual(pair_traits(normal + [(80, 180, "two")], "Probe two"),
                          [(1, "Probe two", "traits", None, "exact", 1)])
         overlapping = [(46 if x == 400 else x, y, word) for x, y, word in normal]
         with self.subTest(overlap="columns"), self.assertRaises(ValueError):
-            pair_boxes(overlapping, "Probe")
+            pair_traits(overlapping, "Probe")
         with self.subTest(overlap="body"), self.assertRaises(ValueError):
-            pair_boxes(normal + [(46, 180, "two")], "Probe two")
+            pair_traits(normal + [(46, 180, "two")], "Probe two")
+
+        def wrapped(top, bottom, second):
+            page = [(45.3, 154, "Name"), (210, top, "Pharmacological"), (210, bottom, "action"),
+                    (400, 154, "Results"), (45.3, 180, "Sample"), (210, 180, "Phase-"),
+                    (400, 180, "Blue"), (45.3, second, "One"), (210, second, "one"),
+                    (400, second, "metric")]
+            rows = [["Name", "Pharmacological action", "Results"],
+                    ["Sample One", "Phase-one", "Blue metric"]]
+            return self.pair_boxes("pharmacology", page, rows)
+
+        self.assertEqual(wrapped(149, 160, 191),
+                         [(1, "Sample One", "Blue metric", "Phase-one", "exact", 1)])
+        for top, bottom, second in [(153, 155, 191), (149, 160, 181)]:
+            with self.subTest(top=top, bottom=bottom, second=second), self.assertRaises(ValueError):
+                wrapped(top, bottom, second)
 
     def test_composition_values_require_valid_agreement(self):
         web = json.loads((self.folder / "ancestry.web.json").read_text())
