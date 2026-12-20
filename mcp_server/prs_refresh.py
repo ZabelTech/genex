@@ -26,12 +26,15 @@ import time
 import urllib.request
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 from mcp_server import config, prs_lock, publication
 from mcp_server.errors import GenoscopeError
 from mcp_server.prs_store import coverage_stamp, precompute_fresh
 
+# A managed publication can wrap its refresh child for resource supervision.
+command_prefix = ContextVar[tuple[str, ...]]("prs_refresh_command_prefix", default=())
 SCRIPT_DIR = Path(__file__).resolve().parent.parent
 PRS_TIMEOUT = 6 * 60 * 60  # seconds per precompute, including waiting for the writer lock
 _logger = logging.getLogger(__name__)
@@ -186,7 +189,7 @@ def _refresh(genome: str, prs: str, fds: tuple[int, ...]) -> None:
             # run kills and reaps on timeout. Child output and exceptions can
             # contain paths and subject data, so only record the outcome.
             rc = subprocess.run(
-                [sys.executable, str(SCRIPT_DIR / "build_prs_precomputed.py"),
+                [*command_prefix.get(), sys.executable, str(SCRIPT_DIR / "build_prs_precomputed.py"),
                  "--genome", genome, "--prs", prs, "--if-stale"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 timeout=PRS_TIMEOUT, check=False, pass_fds=fds, env=prs_lock.child_env(fds)).returncode

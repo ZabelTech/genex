@@ -1172,6 +1172,23 @@ class PrsAutoRefreshTests(unittest.TestCase):
         self.assertEqual(prs_refresh._awake_n, 0)
         self.assertIsNone(prs_refresh._awake_thread)
 
+    def test_managed_refresh_prefix_preserves_cli_and_descriptors(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
+            genome, prs = self._dbs(tmp)
+            token = prs_refresh.command_prefix.set(("supervisor", "--"))
+            try:
+                prs_refresh._refresh(genome, prs, (17,))
+            finally:
+                prs_refresh.command_prefix.reset(token)
+            self.assertEqual(prs_refresh.command_prefix.get(), ())
+            self.assertEqual(run.call_args.args[0], [
+                "supervisor", "--", prs_refresh.sys.executable,
+                str(prs_refresh.SCRIPT_DIR / "build_prs_precomputed.py"),
+                "--genome", genome, "--prs", prs, "--if-stale"])
+            self.assertEqual(run.call_args.kwargs["pass_fds"], (17,))
+            self.assertEqual(run.call_args.kwargs["env"]["GENOSCOPE_JOB_FD"], "17")
+
     def test_stale_genome_is_refreshed_in_background(self):
         self._watch_workers()
         with tempfile.TemporaryDirectory() as tmp:
