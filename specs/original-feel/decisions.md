@@ -18,14 +18,12 @@ Binding as amended by **O14 (19 December 2026)** below. These amend `specs/steer
   open-ended tour ("surprise me"). Supersedes the unconditional reading of "three to
   five" in steering-v2.
 
-- **O3. Web research on every substantive answer, when the client has it.** The
-  original made web search mandatory on every response and listed its sources.
-  steering-v2 kept web search optional and narrow ("if your client has it",
-  `GoodBasePrompt` only). It is now in `INSTRUCTIONS` too, and asked for on every
-  substantive answer, for recent studies, cross-checking the local data and current
-  clinical guidelines, ending in a Sources section of the links actually used (none if
-  none). It stays conditional on the client having search, because a mandatory call on
-  a client with no search tool fails.
+- **O3. Web research on substantive answers (historical, superseded by O15).**
+  The original searched on every response and listed its sources. Steering-v2
+  made search optional in `GoodBasePrompt`. O3 extended that guidance to
+  `INSTRUCTIONS` and called for search on substantive answers when available.
+  O15 retains the Sources section for links actually used and governs when
+  search can occur.
 
 - **O4. An unknown-unknowns section on every answer.** The original always closed the
   direct answer with "what else this means for you". steering-v2 had this only in
@@ -167,6 +165,19 @@ Binding as amended by **O14 (19 December 2026)** below. These amend `specs/steer
   Recommend confirmation with a qualified clinician and appropriate testing.
   O10's response schema and O12's CPIC text remain unchanged. Clients control
   generated answers, so evaluate host behavior separately from the supplied text.
+
+- **O15. Use client search for general public topics only.** Default to no web
+  search. Use it for current research, published guidelines or population context
+  only when the host can send the general topic on its own. Exclude raw tool
+  outputs, genotypes, coordinates, variant and subject identifiers, quoted unique
+  text and combinations that could identify someone from all search arguments.
+  If safe separation is impossible, skip search and explain why. Answer directly
+  under O14 and cite supporting evidence, including available PMIDs and any web
+  links actually used. This boundary governs searches for personal results even
+  where O3 once called for research or O10 once asked to remove cautionary text.
+  Server permissions and argument logging apply to the server's own activity.
+  Validate each assistant path and version separately under the
+  [capture protocol](spec.md#client-search-verification).
 
 ## Coverage status
 

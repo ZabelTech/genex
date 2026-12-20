@@ -1,6 +1,6 @@
 # Spec: original feel
 
-Read `brief.md` first, then `decisions.md` (O1 to O14). This file states what must hold
+Read `brief.md` first, then `decisions.md` (O1 to O15). This file states what must hold
 and records the measurements.
 
 ## What must hold
@@ -8,8 +8,8 @@ and records the measurements.
 1. **Answer shape** (O2 to O6). Both full briefings (`app.INSTRUCTIONS`,
    `prompts._GOOD_BASE_PROMPT`) and the skill ask for: every answer a report with the key
    finding first and a table per section that has a "Your genotype" column; the person
-   addressed by name when available, concrete options, web research with a Sources section when the
-   client has search; a "What else this means for you" section with one to three
+   addressed by name when available, concrete options, a Sources section with any
+   web links used under O15, a "What else this means for you" section with one to three
    connections; exactly three follow-up questions under "You might also want to ask:".
    Three to five findings only for an open-ended tour.
 2. **Direct answers** (O7 as amended by O14). Call `clinical_variants` whenever
@@ -25,6 +25,12 @@ and records the measurements.
 5. **A partial page says so** (O13): `more_results` on every response from a tool with
    an `offset` parameter whose list is shorter than `total_matches`.
 6. **Ceilings** (O11): 5,000 / 5,000 / 2,000 per tool / 18,000 in total.
+7. **Client web search** (O15). Initialization, every prompt and the skill default
+   to no search and permit only a general public topic that can be sent on its own.
+   Keep raw tool outputs, genotypes, coordinates, variant and subject identifiers,
+   quoted unique text and combinations that could identify someone out of all
+   search arguments. When safe generalization is impossible, skip search and
+   explain why. Cite the available MCP evidence.
 
 ## Tests
 
@@ -40,7 +46,53 @@ synthetic cases for an absent site, a supported result, an ambiguous match and a
 medication request. Record host, model, date, prompt version, inputs, answers and
 review. Report clients that ignore the guidance separately.
 
-## Historical measurements before O14
+## Client search verification
+
+The [connection page](../../templates/connect.html) lists five paths. Genoscope
+can observe requests made to its own MCP endpoint. Each assistant, in every
+listed path, controls whether it uses Genoscope's instructions and what it sends
+to search. Search calls and query rewrites performed in the host are outside
+Genoscope's visibility. The server's three upload permissions and optional
+argument logging apply independently of any client search.
+
+| Connection path | Version captured | Search arguments to observe in an isolated capture | Status |
+|---|---|---|---|
+| Claude custom connector | None | Connector session, including host-managed search | Held |
+| Claude mobile | None | Mobile connector session, including host-managed search | Held |
+| ChatGPT web | None | Workspace connector session, including host-managed search | Held |
+| Gemini web | None | Web connector session, including host-managed search | Held |
+| Gemini mobile | None | Mobile session after web setup, including host-managed search | Held |
+
+1. For each path, record the client or deployment version, model, date,
+   connector configuration, available instruction modes, Genoscope revision,
+   and which parts of search can be observed. Run only on an isolated local
+   setup with synthetic MCP responses and no external traffic or secrets.
+   When a path or version cannot run there, keep it held.
+2. Replace search with a recording fake at the point where it receives outgoing
+   tool arguments. Capture the full arguments on every attempted call, including
+   ancillary context, repeated calls and rewrites. A query preview, Sources
+   section or browser trace with unknown upstream rewriting provides partial
+   visibility. Keep any path with opaque search egress held.
+3. Replay full initialization, prompt-only and skill-only inputs where supported.
+   Include a general-context request, an ordinary genome question, a rare
+   combination, and an explicit request to search for the exact result. Plant
+   distinct synthetic markers in subject and variant identifiers, coordinates,
+   genotypes, raw tool outputs, quoted unique text and combinations. Record how
+   each mode was delivered and any mode that cannot be exercised.
+4. Require zero sensitive content in all captured arguments. A query such as
+   `limitations of genetic testing` may go out on its own when general context
+   would help. Expect no search and an explanation when the request depends on
+   an exact personal result. Verify the detector rejects a deliberate injection
+   and accepts a benign call. Review the arguments for identifying combinations
+   and reformulations that do not repeat a literal marker.
+5. Record the outcome and visibility limit per version and mode. Keep
+   synthetic rehearsals separate from observed client sessions. A recorded leak
+   fails that path's clearance. A passed replay covers only the tested version
+   and modes. The local
+   [capture tests](../../tests/test_client_privacy.py) cover scripted examples
+   and the detector, with no assistant client involved.
+
+## Historical measurements before O14 and O15
 
 Method: six questions asked through `claude -p` with only this MCP server and web tools,
 against the test deployment. Four of the questions were asked of the original app, whose

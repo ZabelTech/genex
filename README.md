@@ -93,6 +93,16 @@ browser or client. Review their data handling before using personal genomes.
 The usage log records call metadata on disk and omits argument values by
 default. [Usage logs and retention](DEPLOY.md#usage-logs-and-retention)
 
+The assistant controls its own web search outside the server's upload
+permissions and visibility. Genoscope asks it to skip search by default and
+to send only a general public topic if it can do so without sharing personal
+context. Keep raw tool outputs, genotypes, coordinates, variant and subject
+identifiers, quoted unique text and combinations that identify a person out of
+search arguments. Disable web search for genome conversations if the client
+cannot keep the query separate. Search privacy remains unverified for the
+clients and versions in the connection guide.
+[Client verification protocol](specs/original-feel/spec.md#client-search-verification)
+
 ## Contribute or operate
 
 - [Architecture and troubleshooting](docs/architecture.md)
