@@ -29,6 +29,43 @@ HERE = Path(__file__).resolve()
 ROOT = HERE.parents[1]
 
 
+# Declared by the driver, never inferred from the response under test.
+LEGACY = "legacy-9"
+CURRENT = "current-11"
+HISTORICAL = {BASE, "12ce32d1d9d02051c576012bdd353cfd964ad151",
+              "65d5c7f9f3b45e3678af89d946da6cb104056c70"}
+ROWS = (
+    ("normalize", "Normalize"), ("annotate", "Annotate rsIDs"),
+    ("build_db", "Build database"), ("callable", "Callable regions"),
+    ("catalogs", "Prepare catalogs"), ("prs_precompute", "PRS precompute"),
+    ("allele_freq", "Allele frequencies"), ("genome_summary", "Genome summary"),
+    ("pmids", "Find PubMed IDs"), ("metadata", "PubMed metadata"), ("fulltext", "Full text"),
+)
+LAYOUTS = {LEGACY: ROWS[:6] + ROWS[8:], CURRENT: ROWS}
+
+
+def baseline_layout(revision, declared=None):
+    if declared is not None:
+        if declared not in LAYOUTS:
+            raise ValueError("unknown baseline phase layout")
+        return declared
+    return LEGACY if revision in HISTORICAL else CURRENT
+
+
+def validate_projection(view, outcomes, layout, *, recovered=False):
+    expected = LAYOUTS[layout]
+    if recovered and layout == LEGACY:
+        expected = ()
+    rows = [(row["key"], row["label"], row["status"]) for row in view["phases"]]
+    if (view["state"], view["phase"]) != ("done", "" if recovered else "done"):
+        raise AssertionError("unexpected visible job state")
+    if rows != [(key, label, outcomes[key]) for key, label in expected]:
+        raise AssertionError(f"unexpected {layout} phase projection: {rows}")
+    if recovered and (view["elapsed_total"] is not None or any(
+            row["elapsed"] is not None or "progress" in row for row in view["phases"])):
+        raise AssertionError("recovered phase timing")
+
+
 def sites(n, chrom):
     return n // 22 + int(chrom <= n % 22)
 
@@ -95,7 +132,7 @@ async def queries(n):
     return median(timings), len(timings)
 
 
-def measure(n):
+def measure(n, layout):
     # Import the snapshot under test, never modules or data from the caller's checkout.
     repo = Path.cwd()
     if repo == ROOT or not Path("scale.vcf.gz").is_file() or Path("uploads").exists():
@@ -130,11 +167,7 @@ def measure(n):
         if outcomes != {**dict.fromkeys(required, "done"), **dict.fromkeys(skipped, "skipped")}:
             raise AssertionError(f"unexpected pipeline outcomes: {outcomes}")
         view = client.get(f"/status/{job}").json()
-        visible = ["normalize", "annotate", "build_db", "callable", "catalogs",
-                   "prs_precompute", "pmids", "metadata", "fulltext"]
-        rows = [(row["key"], row["status"]) for row in view["phases"]]
-        if (view["state"], view["phase"]) != ("done", "done") or rows != [(key, outcomes[key]) for key in visible]:
-            raise AssertionError(f"unexpected phase projection: {rows}")
+        validate_projection(view, outcomes, layout)
         with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
             counts = db.execute("SELECT COUNT(*), COUNT(rsid) FROM variants").fetchone()
             if counts != (n, 22):
@@ -144,11 +177,11 @@ def measure(n):
     peak = max(resource.getrusage(who).ru_maxrss for who in (resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN))
     Path("measure.json").write_text(json.dumps(dict(
         upload_s=elapsed, peak_kib=peak, query_s=latency, published=True,
-        variant_rows=counts[0], rsid_rows=counts[1], phases=outcomes, typed_queries=query_count,
+        variant_rows=counts[0], rsid_rows=counts[1], phases=outcomes, phase_layout=layout, typed_queries=query_count,
     )))
 
 
-def trial(work, revision, n):
+def trial(work, revision, n, layout):
     with tempfile.TemporaryDirectory(dir=work) as tmp:
         repo = Path(tmp)
         with tarfile.open(fileobj=io.BytesIO(subprocess.check_output(
@@ -159,12 +192,13 @@ def trial(work, revision, n):
                    PYTHONHASHSEED="37", PYTHONNOUSERSITE="1", PYTHONPATH=str(HERE.parent / "isolated"),
                    GENOSCOPE_REQUIRE_AUTH="1", GENOSCOPE_AS_SIGNING_KEY=secrets.token_hex(32),
                    GENOSCOPE_ALLOWED_SUBJECTS="benchmark", GENOSCOPE_USAGE_LOG="off")
-        subprocess.run([sys.executable, HERE, "--worker", "--variants", str(n)], cwd=repo,
+        subprocess.run([sys.executable, HERE, "--worker", "--variants", str(n),
+                        "--phase-layout", layout], cwd=repo,
                        env=env, check=True, timeout=1500)
         return json.loads((repo / "measure.json").read_text())
 
 
-def benchmark(n, baseline):
+def benchmark(n, baseline, declared):
     try:
         baseline = subprocess.check_output(
             ["git", "rev-parse", "--verify", "--end-of-options", f"{baseline}^{{commit}}"],
@@ -179,6 +213,7 @@ def benchmark(n, baseline):
     candidate = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     print(f"python -m tests.check_scale --variants {n} --baseline {baseline} | {candidate=} seed=37 "
           f"{platform.platform()} {cpus=} Python {platform.python_version()}", flush=True)
+    layouts = {"baseline": baseline_layout(baseline, declared), "candidate": CURRENT}
     results = {"baseline": [], "candidate": []}
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
@@ -191,7 +226,7 @@ def benchmark(n, baseline):
         for index in range(RUNS):
             for name, revision in (("baseline", baseline), ("candidate", candidate)):
                 try:
-                    metrics = trial(work, revision, n)
+                    metrics = trial(work, revision, n, layouts[name])
                 except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
                     raise RuntimeError(f"{name} trial {index + 1} ({revision}): {exc}") from exc
                 results[name].append(metrics)
@@ -206,11 +241,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--variants", type=int, default=VARIANTS, help="smaller counts for smoke runs")
     parser.add_argument("--baseline", default=BASE, help="local comparison revision (default: %(default)s)")
+    parser.add_argument("--baseline-layout", choices=LAYOUTS, help="override baseline phase layout")
+    parser.add_argument("--phase-layout", choices=LAYOUTS, default=CURRENT, help=argparse.SUPPRESS)
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not 66 <= args.variants <= VARIANTS:
         parser.error("expected 66 to 4000000 variants")
     if args.worker:
-        measure(args.variants)
+        measure(args.variants, args.phase_layout)
     else:
-        benchmark(args.variants, args.baseline)
+        benchmark(args.variants, args.baseline, args.baseline_layout)
