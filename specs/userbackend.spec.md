@@ -41,7 +41,9 @@ They provide no security boundary against arbitrary filesystem writes.
    mutations. The image entrypoint passes descriptor 9 through the same PID's
    exec into Uvicorn. Other commands drop it after setup. Uvicorn verifies
    the descriptor against the directory and checks the lock again. Direct
-   startup acquires its own descriptor. A competitor must fail startup.
+   startup acquires its own descriptor. A direct reservation under
+   `publication.writer` also starts process-lifetime ownership, even without
+   ASGI startup. A competitor must fail startup.
    Hold through ASGI teardown and executor shutdown until process exit.
 2. Serialize recovery, reservation, publication, switches and cleanup on
    `uploads/.publication.lock`. Under it the service can briefly take

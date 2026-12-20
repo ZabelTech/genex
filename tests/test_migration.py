@@ -31,6 +31,27 @@ class MigrationTests(unittest.TestCase):
                 db.execute("INSERT INTO meta VALUES ('published_ns',?)", (marker,))
         return job
 
+    def test_migration_cli_after_offline_staging_and_during_service(self) -> None:
+        from mcp_server import prs_lock
+        from tests import rehearse_migration
+
+        publication.publish(self.stage("A", "pending"))
+        publication.publish(self.stage("B", "pending"))
+        publication.activate(self.uploads, "A")
+        with patch.object(rehearse_migration, "UPLOADS", self.uploads):
+            # Neither offline staging nor explicit repair may keep a lease
+            # that prevents the next process from activating the copy.
+            rehearse_migration.activate("B")
+            self.assertEqual(publication.resolve(self.uploads).job_id, "B")
+            prs_lock.service_owner(self.uploads)
+            rehearse_migration.activate("A", live=True)
+            selected = publication.resolve(self.uploads)
+            self.assertEqual(selected.job_id, "A")
+            rehearse_migration.activate("B", rollback=True, live=True)
+            rolled_back = publication.resolve(self.uploads)
+            self.assertEqual(rolled_back.job_id, "B")
+            self.assertNotEqual(selected.generation, rolled_back.generation)
+
     def test_inventory_and_space_requirements(self) -> None:
         self.assertEqual(inventory(self.root)["registry"], "empty")
         raw = self.stage("raw")

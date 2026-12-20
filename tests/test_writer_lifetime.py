@@ -396,3 +396,26 @@ with prs_lock.genome_writer(Path(sys.argv[1])):
             self.assertEqual(busy.exception.status_code, 409)
             self.assertEqual(publication.resolve(self.uploads), old)
             self.assertEqual(webapp.clean()["removed"], 1)
+
+    def test_direct_reservation_fences_synthetic_running_job_without_startup(self):
+        # Original incident recipe. The process has not entered ASGI lifespan.
+        import webapp
+
+        with patch.object(webapp, "UPLOADS", self.uploads), patch.object(webapp, "_jobs", {}):
+            with publication.writer(self.uploads):
+                publication.reserve(self.uploads, "synthetic")
+                job = self.uploads / "synthetic"
+                job.mkdir()
+                marker = job / "marker"
+                marker.touch()
+                webapp._set("synthetic", state="running")
+            self.assertEqual(self.probe("""
+try:
+    webapp.clean()
+except webapp.HTTPException as exc:
+    print(exc.status_code)
+else:
+    print("deleted")
+"""), "409")
+            self.assertTrue(marker.exists())
+            self.assertEqual(webapp._get("synthetic")["state"], "running")

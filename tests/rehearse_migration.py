@@ -406,7 +406,8 @@ def verify_result() -> None:
 
 def activate(job: str, *, rollback: bool = False, live: bool = False) -> None:
     subprocess.run([sys.executable, "-m", "mcp_server.publication",
-                    "rollback" if rollback else "activate", job, *(["--live"] if live else [])],
+                    "rollback" if rollback else "activate", job, "--uploads", str(UPLOADS),
+                    *(["--live"] if live else [])],
                    check=True, timeout=35)
 
 

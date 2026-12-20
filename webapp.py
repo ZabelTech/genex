@@ -1202,7 +1202,6 @@ async def upload(
 
     def reserve() -> None:
         try:
-            prs_lock.service_owner(UPLOADS)
             with publication.writer(UPLOADS):
                 if cancelled.is_set():
                     return
@@ -1316,7 +1315,6 @@ def current() -> dict[str, str | None]:
 def clean() -> dict[str, bool | int]:
     """Durably clear the selection before removing any job, even on partial failure."""
     try:
-        prs_lock.service_owner(UPLOADS)
         with publication.writer(UPLOADS), ExitStack() as locks:
             with _jobs_lock:
                 if any(j["state"] in ("queued", "running") for j in _jobs.values()):

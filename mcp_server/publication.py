@@ -327,7 +327,17 @@ _writing = threading.local()
 
 
 @contextmanager
-def writer(uploads: Path, *, live: bool = False) -> Iterator[None]:
+def writer(uploads: Path) -> Iterator[None]:
+    """A direct reservation starts service ownership even without ASGI."""
+    from . import prs_lock
+
+    prs_lock.service_owner(uploads)
+    with _registry_lock(uploads):
+        yield
+
+
+@contextmanager
+def _registry_lock(uploads: Path, *, live: bool = False) -> Iterator[None]:
     """Take service or offline authority before serializing registry changes.
 
     The live operator may only switch a verified active pointer. Reserve,
@@ -475,12 +485,12 @@ def _switch(uploads: Path, job: str, *, publishing: bool, adopt_legacy: bool = F
 
 
 def publish(job_dir: Path) -> Selection:
-    with writer(job_dir.parent):
+    with _registry_lock(job_dir.parent):
         return _switch(job_dir.parent, job_dir.name, publishing=True)
 
 
 def activate(uploads: Path, job: str, *, adopt_legacy: bool = False, live: bool = False) -> Selection:
-    with writer(uploads, live=live):
+    with _registry_lock(uploads, live=live):
         return _switch(uploads, job, publishing=False, adopt_legacy=adopt_legacy, live=live)
 
 
