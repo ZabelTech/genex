@@ -35,6 +35,31 @@ jobs:
           tests/offline.sh python -m ruff check
           tests/offline.sh python -m mypy
 
+  browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-tests
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "26.15.0"
+      - name: Install the upload exercise and pinned Chrome for Testing
+        run: |
+          python -m pip install -c constraints.txt -r tests/requirements-browser.txt
+          python -m pip check
+          npm install --prefix "$RUNNER_TEMP/browser" --ignore-scripts --no-audit --no-fund playwright-core@1.59.1
+          core="$RUNNER_TEMP/browser/node_modules/playwright-core"
+          node "$core/cli.js" install --with-deps --no-shell chromium
+          browser=$(node -p 'require(process.argv[1]).chromium.executablePath()' "$core")
+          test -x "$browser"
+          echo "BROWSER_PATH=$browser" >> "$GITHUB_ENV"
+      - name: Check upload and cleanup in one tab with loopback only
+        run: |
+          tests/offline.sh env PYTHONPATH="$PWD/tests/isolated:$PWD" PYTHONHASHSEED=37 \
+            python -m tests.test_upload_browser --handlers
+          tests/offline.sh env PYTHONPATH="$PWD/tests/isolated:$PWD" PYTHONHASHSEED=37 \
+            python -m tests.browser_upload --browser "$BROWSER_PATH" --browser-version Chrome/147.0.7727.15
+
   # Gate PR merge revisions and every main push with the image probe.
   # Main also runs the full candidate verification.
   candidate:

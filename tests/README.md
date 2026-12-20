@@ -31,7 +31,7 @@ processes that clear the environment need OS isolation for the same
 guarantee. Use a loopback-only network namespace as in CI for that boundary.
 
 Review collected IDs and outcomes in `test-results/{unittest,upload}.json`.
-The reviewed inventory contains 2,109 unittest cases and 9 standalone
+The reviewed inventory contains 2,127 unittest cases and 9 standalone
 upload cases.
 A skip, a missing result, a duplicate ID or a changed inventory fails the
 run. When a change is intentional, collect both suites without running them,
@@ -49,6 +49,39 @@ and the SIGKILL journal test may not flush coverage. Inspect
 a reason for any unreachable outcome. The focused command
 `python -m unittest tests.test_run_suite` exercises the gate on disposable
 fixtures, including an outcome only the Python child covers.
+
+## Single-tab upload and cleanup
+
+The separate [browser job](../.github/workflows/tests.yml) runs on pushes
+and pull requests. It uses Node 26.15.0 to install the full Chrome for
+Testing build and to check the page handlers. On a disposable Linux test
+runner with the prerequisites above, install the browser before isolating
+the tests. Use an unprivileged account and a clean checkout of the test
+revision, without local data or service settings.
+
+```sh
+python -m pip install -c constraints.txt -r tests/requirements-browser.txt
+python -m pip check
+prefix=$(mktemp -d)
+npm install --prefix "$prefix" --ignore-scripts --no-audit --no-fund playwright-core@1.59.1
+core="$prefix/node_modules/playwright-core"
+node "$core/cli.js" install --with-deps --no-shell chromium
+browser=$(node -p 'require(process.argv[1]).chromium.executablePath()' "$core")
+test -x "$browser"
+tests/offline.sh env PYTHONPATH="$PWD/tests/isolated:$PWD" PYTHONHASHSEED=37 \
+  python -m tests.test_upload_browser --handlers
+tests/offline.sh env PYTHONPATH="$PWD/tests/isolated:$PWD" PYTHONHASHSEED=37 \
+  python -m tests.browser_upload --browser "$browser" --browser-version Chrome/147.0.7727.15
+```
+
+The exercise checks the exact DevTools version before submitting two
+synthetic subjects to a loopback backend. It verifies both summaries,
+permissions, pending edits, retries, confirmation and the displayed
+selection after cleanup failures and late replies. It disables the browser
+sandbox inside this isolated runner and creates a temporary profile. Use
+only disposable fixtures. A missing browser or a version mismatch fails
+the job. The ordinary Python suites collect the page contract tests without
+needing Node or a browser.
 
 ## Lint and type checks
 
@@ -84,6 +117,7 @@ export PYTHONPATH="$PWD/tests/isolated:$PWD" GENOSCOPE_USAGE_LOG=off PYTHONHASHS
 | Area | Regression exercised | Cases |
 | --- | --- | ---: |
 | [Assembly](#assembly) | Reject a marked wrong-build database and a PASS REF mismatch without changing selection. | 2 |
+| [Coverage recovery](#coverage-recovery) | Refuse historical contradictions and partial restores, invalidate stale results and preserve a clean neighbor. | 10 |
 | [IDs](#ids) | Keep legacy and wrong-site submitted IDs out of verified lookup, summaries and outbound enrichment. | 10 |
 | [Score eligibility](#score-eligibility) | Compare 89, 90 and 91 supported sites out of 100 published, check the cutoff in client descriptions, exercise both transports and reject stale or partial caches. | 9 |
 | [Paging](#paging) | Reject replay after a new score revision with identical scores, check mid-request source changes, and exercise both transports. | 10 |
@@ -98,6 +132,30 @@ and explains the expected migration and cache changes.
 python -m unittest -v \
   tests.test_active_publication.ActivePublicationTests.test_bad_build_rejected_before_publication_or_legacy_adoption \
   tests.test_reference_bundle.ReferenceBundleTests.test_pass_reference_mismatch_keeps_prior_publication
+```
+
+### Coverage recovery
+
+```sh
+python -m unittest -v tests.test_coverage_recovery
+```
+
+To create an independent pre-upgrade input, run the current generator
+with the **old** imports in a disposable, loopback-only checkout. The
+destination must be new. This creates a synthetic bad job with cached
+scores and a healthy trackless neighbor. Preserve the original and make
+copies for [recovery and rollback](../DEPLOY.md#1-freeze-and-inventory).
+
+```sh
+candidate=$PWD
+scratch=$(mktemp -d)
+mkdir "$scratch/old"
+git archive a55072c1d66e4bfdfee66df83fff086ae36ceb49 | tar -xf - -C "$scratch/old"
+(
+  cd "$scratch/old"
+  PYTHONPATH="$PWD/tests/isolated:$PWD" GENOSCOPE_REQUIRE_AUTH=0 \
+    python -B "$candidate/tests/test_coverage_recovery.py" "$scratch/volume"
+)
 ```
 
 ### IDs
@@ -156,10 +214,10 @@ python -m unittest -v tests.test_decisions tests.test_review_clinical
 | Change | Starting points | Modules and classes to run | Cases |
 |---|---|---|---:|
 | Resolving contradictory observations | `mcp_server/genotypes.py`, `mcp_server/lineage.py`, `mcp_server/call_quality.py`, `mcp_server/clinical.py`, `mcp_server/pgx.py` | `tests.test_decisions` `tests.test_review_clinical` `tests.test_review_loci` `tests.test_lineage` | 201 |
-| Loci and coverage provenance | `mcp_server/variant_lookup.py`, `mcp_server/genome_context.py`, `mcp_server/trait_panel.py`, `mcp_server/ancestry.py`, `mcp_server/ancestry_inference.py`, `mcp_server/genotype_calls.py`, `mcp_server/coordinates.py`, `mcp_server/genotypes.py`, `mcp_server/loci.py`, `mcp_server/coverage.py`, `mcp_server/finer_ancestry.py`, `build_callable_regions.py`, `estimate_callable_regions.py` | `tests.test_coordinates` `tests.test_ancestry_parity` `tests.test_genotype_calls` `tests.test_call_validation` `tests.test_locus_decisions` `tests.test_coverage_decisions` `tests.test_review_coverage` | 50 |
+| Loci and coverage provenance | `mcp_server/variant_lookup.py`, `mcp_server/genome_context.py`, `mcp_server/trait_panel.py`, `mcp_server/ancestry.py`, `mcp_server/ancestry_inference.py`, `mcp_server/genotype_calls.py`, `mcp_server/coordinates.py`, `mcp_server/genotypes.py`, `mcp_server/loci.py`, `mcp_server/coverage.py`, `mcp_server/finer_ancestry.py`, `build_callable_regions.py`, `estimate_callable_regions.py` | `tests.test_coordinates` `tests.test_ancestry_parity` `tests.test_genotype_calls` `tests.test_call_validation` `tests.test_locus_decisions` `tests.test_coverage_decisions` `tests.test_review_coverage` | 54 |
 | PRS scoring or cache validity | `mcp_server/trait_rules.py`, `mcp_server/scoring.py`, `mcp_server/prs_store.py`, `build_prs_precomputed.py`, `mcp_server/prs_lock.py`, `build_prs_distributions.py`, `mcp_server/prs_refresh.py`, `mcp_server/polygenic_scores.py` | `tests.test_decisions.ScoreTests` `tests.test_decisions.SplitTests` `tests.test_prs_store` `tests.test_review_prs` `tests.test_independent_evidence` `tests.test_prs_lock` `tests.test_prs.PrsAutoRefreshTests` | 86 |
 | Summary reads or pagination | `mcp_server/findings.py`, `mcp_server/finding_evidence.py`, `mcp_server/rarity.py`, `mcp_server/summary_checks.py`, `mcp_server/availability.py`, `mcp_server/variant_stats.py`, `mcp_server/sqlite_checks.py`, `build_genome_summary.py`, `mcp_server/genome_summary.py`, `mcp_server/tool_guard.py`, `mcp_server/pagination.py`, `mcp_server/resources.py` | `tests.test_review_ingest.IngestReview.test_summary_cannot_mix_genomes_during_publication` `tests.test_review_evidence` `tests.test_tool_guard` `tests.test_pagination` `tests.test_variant_stats` `tests.test_summary_hooks` `tests.test_api_upgrades` `tests.test_sqlite_checks` | 208 |
-| Upload state or startup | `webapp.py`, `upload_jobs.py`, `mcp_server/publication.py`, `mcp_server/config.py`, `mcp_server/artifacts.py`, `sqlite_export.py` | `tests.test_active_publication` `tests.test_review_ingest` `tests.test_publication_decisions` `tests.test_prepare_catalogs` `tests.test_allele_frequencies.WiringTests` `tests.test_reference_bundle` `tests.test_optional_outputs` `tests.test_sqlite_download` `tests.test_enrichment_policy` `tests.test_migration` | 128 |
+| Upload state or startup | `webapp.py`, `upload_jobs.py`, `mcp_server/publication.py`, `mcp_server/config.py`, `mcp_server/artifacts.py`, `sqlite_export.py` | `tests.test_active_publication` `tests.test_review_ingest` `tests.test_publication_decisions` `tests.test_prepare_catalogs` `tests.test_allele_frequencies.WiringTests` `tests.test_reference_bundle` `tests.test_optional_outputs` `tests.test_sqlite_download` `tests.test_enrichment_policy` `tests.test_migration` | 129 |
 | Public MCP surface | `mcp_server/discovery.py`, `mcp_server/discovery_ranking.py`, `mcp_server/literature.py`, `mcp_server/retrieval.py`, `mcp_server/server.py`, `mcp_server/app.py` and registrations in `mcp_server/resources.py` and `mcp_server/tools.py` | `tests.test_discover` `tests.test_retrieval` `tests.test_service_auth` `tests.test_publication_sessions` `tests.test_steering_text` `tests.test_import_boundaries` `tests.test_interface_contract` | 189 |
 
 Counts refer to the reviewed IDs in [inventory.txt](inventory.txt).
