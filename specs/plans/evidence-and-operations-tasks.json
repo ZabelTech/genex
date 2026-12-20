@@ -1,0 +1,798 @@
+{
+  "title": "Genoscope evidence and operations",
+  "branch": "codex/genoscope-review-fixes",
+  "reference": "a55072c1d66e4bfdfee66df83fff086ae36ceb49",
+  "source": "specs/plans/evidence-and-operations.plan.md",
+  "run_directory": "test-results/evidence-and-operations",
+  "tasks": [
+    {
+      "id": "BASE",
+      "title": "Pin inputs and reproduce the public failures",
+      "owner": "Lead",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "after": [],
+      "files": [],
+      "brief": "#base",
+      "accept": "Record the exact base, isolated environment, hold list and failing and passing controls for each reproduced path."
+    },
+    {
+      "id": "TRACK",
+      "title": "Reject impossible callability before replacement",
+      "owner": "Coverage",
+      "model": "gpt-6.2-sol",
+      "effort": "high",
+      "context": {
+        "strategy": "fresh"
+      },
+      "after": [
+        "BASE"
+      ],
+      "files": [
+        "build_callable_regions.py",
+        "estimate_callable_regions.py",
+        "tests/test_review_coverage.py",
+        "tests/test_coverage_decisions.py",
+        "tests/test_reference_bundle.py",
+        "tests/test_score_evidence.py",
+        "tests/test_zero_depth.py"
+      ],
+      "brief": "#track",
+      "accept": "Contradiction and zero-threshold bypass fail before replacement. Legal controls retain their original semantics. Failed import leaves the old revision, cache and selection intact."
+    },
+    {
+      "id": "MAP",
+      "title": "Trace persisted and exported evidence",
+      "owner": "Recovery",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "context": {
+        "strategy": "fresh"
+      },
+      "after": [
+        "BASE"
+      ],
+      "files": [],
+      "brief": "#map",
+      "accept": "Return a reproduction of historical exposure or proof of isolation for each entry point and a compatible containment and rebuild decision."
+    },
+    {
+      "id": "TAB",
+      "title": "Bind subject fields to one submission and reconcile cleanup",
+      "owner": "Interface",
+      "model": "gpt-6.2-sol",
+      "effort": "high",
+      "context": {
+        "strategy": "fresh"
+      },
+      "after": [
+        "BASE"
+      ],
+      "files": [
+        "templates/index.html",
+        "specs/userinterface.spec.md",
+        "tests/test_upload.py",
+        "tests/test_review_ingest.py",
+        "tests/test_upload_browser.py",
+        "tests/browser_upload.py",
+        "tests/requirements-browser.txt"
+      ],
+      "brief": "#tab",
+      "accept": "Two uploads have independent identity and permission values. An ambiguous cleanup never displays unverified readiness. Destructive scope is confirmed before any request."
+    },
+    {
+      "id": "GUARD",
+      "title": "Contain pre-fix evidence and prove recovery",
+      "owner": "Recovery",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "context": {
+        "strategy": "continue",
+        "from": "MAP",
+        "fallback": "handoff"
+      },
+      "after": [
+        "TRACK",
+        "MAP"
+      ],
+      "files": [
+        "mcp_server/coverage.py",
+        "mcp_server/variant_lookup.py",
+        "mcp_server/prs_store.py",
+        "mcp_server/scoring.py",
+        "mcp_server/pgx.py",
+        "mcp_server/config.py",
+        "mcp_server/publication.py",
+        "mcp_server/artifacts.py",
+        "mcp_server/genome_summary.py",
+        "mcp_server/prs_refresh.py",
+        "mcp_server/availability.py",
+        "mcp_server/pagination.py",
+        "mcp_server/tool_guard.py",
+        "mcp_server/genome_context.py",
+        "webapp.py",
+        "sqlite_export.py",
+        "build_prs_precomputed.py",
+        "tests/test_zero_depth.py",
+        "tests/test_review_evidence.py",
+        "tests/test_prs_store.py",
+        "tests/test_sqlite_download.py",
+        "tests/test_publication_sessions.py",
+        "tests/test_pharmacogenomics.py",
+        "tests/test_coverage_recovery.py",
+        "tests/rehearse_migration.py",
+        "DEPLOY.md",
+        "tests/__init__.py",
+        "build_callable_regions.py",
+        "tests/test_coverage_decisions.py",
+        "tests/test_score_evidence.py",
+        "tests/test_review_coverage.py",
+        "mcp_server/page_sources.py",
+        "tests/test_pagination.py",
+        "mcp_server/resources.py",
+        "tests/test_tools.py",
+        "tests/test_fun_traits.py",
+        "tests/test_traits_v2.py",
+        "tests/test_migration.py"
+      ],
+      "brief": "#guard",
+      "accept": "Old contradictory and unverifiable evidence cannot produce affected results or fresh exports. Clean controls survive and a corrected rebuild invalidates old caches and pages."
+    },
+    {
+      "id": "SAFE",
+      "title": "Integrate the containment candidate",
+      "owner": "Lead",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "after": [
+        "GUARD",
+        "TAB"
+      ],
+      "files": [
+        "tests/inventory.txt",
+        "tests/README.md",
+        "tests/test_import_boundaries.py",
+        "tests/check_candidate.py",
+        "tests/test_check_candidate.py",
+        "tests/check_mutations.py",
+        "tests/data/interface/mutations.tsv",
+        "tests/data/interface/registrations.json",
+        "tests/interface_contract.py",
+        "tests/test_interface_contract.py",
+        "tests/check_static_scope.py",
+        "tests/test_static_scope.py",
+        "pyproject.toml",
+        "docs/architecture.md",
+        ".github/workflows/tests.yml"
+      ],
+      "brief": "#safe",
+      "accept": "Reconciled inventories, combined tests and browser setup all correspond to one recorded containment SHA."
+    },
+    {
+      "id": "PROBE",
+      "title": "Verify the input boundary and old volumes",
+      "owner": "Evidence audit",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "context": {
+        "strategy": "fresh",
+        "independent": true
+      },
+      "after": [
+        "SAFE"
+      ],
+      "files": [],
+      "brief": "#probe",
+      "accept": "Independent old and new fixtures show the required public results, failure atomicity and safe rollback on C.",
+      "batch": "containment"
+    },
+    {
+      "id": "BROWSER",
+      "title": "Verify identity and cleanup in one real tab",
+      "owner": "Browser audit",
+      "model": "gpt-6.2-sol",
+      "effort": "high",
+      "context": {
+        "strategy": "fresh",
+        "independent": true
+      },
+      "after": [
+        "SAFE"
+      ],
+      "files": [],
+      "brief": "#browser",
+      "accept": "A clean browser session and real loopback backend demonstrate correct summaries, confirmation, refusal and ambiguous cleanup state on C.",
+      "batch": "containment"
+    },
+    {
+      "id": "EXIT",
+      "title": "Decide containment and carry forward holds",
+      "owner": "Lead",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "after": [
+        "PROBE",
+        "BROWSER"
+      ],
+      "files": [],
+      "brief": "#exit",
+      "accept": "Both reports and combined checks match C. Record containment scope, residual holds and the accepted integration base."
+    },
+    {
+      "id": "RULES",
+      "title": "Set evidence categories and a promotion test",
+      "owner": "Interpretation",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "context": {
+        "strategy": "fresh"
+      },
+      "after": [
+        "EXIT"
+      ],
+      "files": [
+        "specs/plans/evidence-policy.md"
+      ],
+      "brief": "#rules",
+      "accept": "A versioned decision table predicts direct and inferred calls, supported scores, promotion, withholding and migration for every named control."
+    },
+    {
+      "id": "TAIL",
+      "title": "Check whether unresolved weights can change promotion",
+      "owner": "Scoring",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "context": {
+        "strategy": "handoff",
+        "from": "RULES"
+      },
+      "after": [
+        "RULES",
+        "LOCK"
+      ],
+      "files": [
+        "mcp_server/scoring.py",
+        "mcp_server/polygenic_scores.py",
+        "mcp_server/prs_store.py",
+        "mcp_server/prs_refresh.py",
+        "mcp_server/discovery.py",
+        "mcp_server/discovery_ranking.py",
+        "mcp_server/genome_summary.py",
+        "mcp_server/schemas.py",
+        "mcp_server/score_stability.py",
+        "build_prs_precomputed.py",
+        "tests/test_prs.py",
+        "tests/test_decisions.py",
+        "tests/test_score_evidence.py",
+        "tests/test_prs_store.py",
+        "tests/test_review_prs.py",
+        "tests/test_discover.py",
+        "tests/test_summary_hooks.py",
+        "tests/test_score_stability.py",
+        "specs/implemented/prs-scoring.spec.md",
+        "specs/insight-discover/decisions.md",
+        "specs/insight-discover/spec.md",
+        "mcp_server/trait_rules.py",
+        "mcp_server/finding_evidence.py",
+        "mcp_server/pagination.py",
+        "tests/test_pagination.py",
+        "tests/test_traits_v2.py",
+        "tests/test_claim_evidence.py",
+        "tests/test_claim_evidence_review.py",
+        "specs/claim-evidence/spec.md",
+        "specs/claim-evidence/decisions.md",
+        "tests/test_api_upgrades.py",
+        "mcp_server/page_sources.py",
+        "tests/test_migration.py",
+        "tests/rehearse_migration.py"
+      ],
+      "brief": "#tail",
+      "accept": "The 43 versus 31 fixture loses its unstable headline. Stable tails remain eligible. Direct, cached, summary, discovery and paged results agree."
+    },
+    {
+      "id": "PGX",
+      "title": "Separate site provenance and correct phenotype documentation",
+      "owner": "Interpretation",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "context": {
+        "strategy": "continue",
+        "from": "RULES",
+        "fallback": "handoff"
+      },
+      "after": [
+        "TAIL"
+      ],
+      "files": [
+        "mcp_server/pgx.py",
+        "mcp_server/pgx_bundle.py",
+        "mcp_server/pgx_evidence.py",
+        "mcp_server/discovery.py",
+        "mcp_server/genome_summary.py",
+        "mcp_server/schemas.py",
+        "tests/test_pharmacogenomics.py",
+        "tests/test_pgx_boundaries.py",
+        "tests/test_discover.py",
+        "tests/test_summary_hooks.py",
+        "tests/test_decisions.py",
+        "specs/pharmacogenomics/decisions.md",
+        "specs/pharmacogenomics/spec.md",
+        "specs/implemented/pgx-star-alleles.spec.md",
+        "specs/insight-discover/decisions.md",
+        "build_callable_regions.py",
+        "mcp_server/coverage.py",
+        "tests/__init__.py",
+        "tests/test_coverage_decisions.py",
+        "tests/test_review_coverage.py",
+        "specs/claim-evidence/spec.md",
+        "specs/claim-evidence/decisions.md",
+        "tests/test_claim_evidence.py",
+        "tests/test_claim_evidence_review.py",
+        "mcp_server/page_sources.py",
+        "mcp_server/pagination.py",
+        "tests/test_pagination.py",
+        "tests/test_migration.py",
+        "tests/rehearse_migration.py"
+      ],
+      "brief": "#pgx",
+      "accept": "Direct, supplied-reference and unsupported counts and messages reconcile across tools. The preamble, D18 and tie, cap and abstention tests agree."
+    },
+    {
+      "id": "CASES",
+      "title": "Define independent evaluation sets and a claim boundary",
+      "owner": "Evaluation",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "context": {
+        "strategy": "handoff",
+        "from": "RULES"
+      },
+      "after": [
+        "RULES"
+      ],
+      "files": [
+        "tests/data/evidence/README.md",
+        "tests/test_independent_evidence.py",
+        "tests/evaluate_evidence.py",
+        "tests/test_evidence_evaluation.py",
+        "specs/plans/evidence-evaluation.md"
+      ],
+      "brief": "#cases",
+      "accept": "The protocol separates truth, inputs and catalog ancestry. A known mismatch and reused truth fail. Each unavailable stratum has an explicit claim hold."
+    },
+    {
+      "id": "SEARCH",
+      "title": "Limit client search contents across all entry points",
+      "owner": "Privacy",
+      "model": "gpt-6.2-sol",
+      "effort": "high",
+      "context": {
+        "strategy": "fresh"
+      },
+      "after": [
+        "EXIT"
+      ],
+      "files": [
+        "mcp_server/app.py",
+        "mcp_server/prompts.py",
+        "skills/genoscope/SKILL.md",
+        "skills/genoscope/recipes.md",
+        "README.md",
+        "specs/original-feel/decisions.md",
+        "specs/original-feel/spec.md",
+        "tests/test_steering_text.py",
+        "tests/test_client_privacy.py",
+        "tests/client_search_probe.py",
+        "templates/connect.html"
+      ],
+      "brief": "#search",
+      "accept": "Prompt-only, full and skill-only examples omit sensitive query details or abstain. A synthetic identifier leak fails the capture check. Server consent tests stay intact."
+    },
+    {
+      "id": "LOCK",
+      "title": "Fence the service writer before recovery",
+      "owner": "Runtime",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "context": {
+        "strategy": "fresh"
+      },
+      "after": [
+        "EXIT"
+      ],
+      "files": [
+        "webapp.py",
+        "mcp_server/publication.py",
+        "mcp_server/prs_lock.py",
+        "upload_jobs.py",
+        "entrypoint.sh",
+        "tests/test_active_publication.py",
+        "tests/test_review_ingest.py",
+        "tests/test_publication_sessions.py",
+        "tests/test_prs_lock.py",
+        "tests/test_writer_lifetime.py",
+        "specs/userbackend.spec.md",
+        "tests/rehearse_migration.py",
+        "tests/test_migration.py",
+        "tests/test_publication_decisions.py",
+        "mcp_server/prs_refresh.py",
+        "build_callable_regions.py",
+        "build_prs_precomputed.py"
+      ],
+      "brief": "#lock",
+      "accept": "Only the service owner can recover or remove shared jobs. Explicitly coordinated CLI and child writes remain safe. A second process cannot remove a job. Clean exit and real owner death allow exactly one safe restart."
+    },
+    {
+      "id": "LIMIT",
+      "title": "Derive admission limits and restart behavior",
+      "owner": "Capacity",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "context": {
+        "strategy": "fresh"
+      },
+      "after": [
+        "EXIT"
+      ],
+      "files": [
+        "specs/plans/upload-capacity.md"
+      ],
+      "brief": "#limit",
+      "accept": "Specify finite limits, accounting equations, per-filesystem headroom, failure responses and an operator retry procedure with a worst-case worksheet."
+    },
+    {
+      "id": "BOUND",
+      "title": "Enforce work, space and retention budgets",
+      "owner": "Runtime",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "context": {
+        "strategy": "continue",
+        "from": "LOCK",
+        "fallback": "handoff"
+      },
+      "after": [
+        "LOCK",
+        "LIMIT"
+      ],
+      "files": [
+        "webapp.py",
+        "upload_jobs.py",
+        "mcp_server/admission.py",
+        "mcp_server/publication.py",
+        "sqlite_export.py",
+        "entrypoint.sh",
+        "templates/index.html",
+        "specs/userbackend.spec.md",
+        "specs/userinterface.spec.md",
+        "tests/test_review_ingest.py",
+        "tests/test_upload.py",
+        "tests/test_sqlite_download.py",
+        "tests/test_admission.py",
+        "tests/browser_upload.py",
+        "tests/test_upload_browser.py"
+      ],
+      "brief": "#bound",
+      "accept": "Concurrent intake, retained outputs, expansion and interruption stay inside configured bounds or fail safely with a retry path and prior selection intact."
+    },
+    {
+      "id": "PHASE",
+      "title": "Expose frequency and summary outcomes after completion",
+      "owner": "Runtime",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "context": {
+        "strategy": "continue",
+        "from": "BOUND",
+        "fallback": "handoff"
+      },
+      "after": [
+        "BOUND"
+      ],
+      "files": [
+        "webapp.py",
+        "upload_jobs.py",
+        "templates/index.html",
+        "mcp_server/artifacts.py",
+        "specs/userbackend.spec.md",
+        "specs/userinterface.spec.md",
+        "tests/test_optional_outputs.py",
+        "tests/test_review_ingest.py",
+        "tests/test_upload.py",
+        "tests/test_upload_browser.py",
+        "tests/browser_upload.py",
+        "tests/check_scale.py",
+        "tests/check_prs_scale.py",
+        "tests/test_prs_scale.py",
+        "tests/test_publication_decisions.py",
+        "tests/image_service.py"
+      ],
+      "brief": "#phase",
+      "accept": "Both steps are individually visible on success, skip, timeout and failure, including restart or explicit unknown. Core success and unavailable products remain distinguishable."
+    },
+    {
+      "id": "ROUTE",
+      "title": "Prove release handoff feasibility without publishing",
+      "owner": "Delivery",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "context": {
+        "strategy": "fresh"
+      },
+      "after": [
+        "EXIT"
+      ],
+      "files": [
+        "specs/plans/release-proof.md"
+      ],
+      "brief": "#route",
+      "accept": "Map one trusted artifact to the tested SHA, registry digest, machine identity, score report and rollback snapshot, or document the specific blocker and a fail-closed fallback."
+    },
+    {
+      "id": "BENCH",
+      "title": "Make scored and fragmented workload evidence enforceable",
+      "owner": "Benchmarks",
+      "model": "gpt-6.2-sol",
+      "effort": "high",
+      "context": {
+        "strategy": "handoff",
+        "from": "PHASE"
+      },
+      "after": [
+        "PHASE",
+        "TAIL",
+        "PGX"
+      ],
+      "files": [
+        "tests/check_prs_scale.py",
+        "tests/test_prs_scale.py",
+        "tests/check_scale.py",
+        "tests/test_scale_gate.py",
+        "tests/check_scale_gate.py"
+      ],
+      "brief": "#bench",
+      "accept": "The checker detects missing, unscored, wrong-revision and over-budget runs. Historical and candidate oracles each reject a faulty phase or score."
+    },
+    {
+      "id": "SHIP",
+      "title": "Guard promotion by digest and private readiness",
+      "owner": "Delivery",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "context": {
+        "strategy": "continue",
+        "from": "ROUTE",
+        "fallback": "handoff"
+      },
+      "after": [
+        "ROUTE",
+        "BENCH"
+      ],
+      "files": [
+        ".github/workflows/tests.yml",
+        ".github/workflows/candidate.yml",
+        ".github/workflows/deploy.yml",
+        "tests/test_release.py",
+        "tests/check_image.py",
+        "tests/test_check_image.py",
+        "tests/image_service.py",
+        "tests/check_release.py",
+        "tests/test_release_smoke.py",
+        "tests/test_health.py",
+        "tests/rehearse_migration.py",
+        "tests/test_migration.py",
+        "Dockerfile",
+        "fly.toml",
+        "entrypoint.sh",
+        "webapp.py",
+        "DEPLOY.md"
+      ],
+      "brief": "#ship",
+      "accept": "A release rehearsal either proves the same artifact and required evidence through rollback or stops before promotion. Healthy reads alone never authorize release."
+    },
+    {
+      "id": "GUIDE",
+      "title": "Align public guidance and maintenance checks",
+      "owner": "Contracts",
+      "model": "gpt-6.2-sol",
+      "effort": "high",
+      "context": {
+        "strategy": "continue",
+        "from": "SEARCH",
+        "fallback": "handoff"
+      },
+      "after": [
+        "PGX",
+        "SEARCH",
+        "CASES"
+      ],
+      "files": [
+        "README.md",
+        "mcp_server/app.py",
+        "mcp_server/prompts.py",
+        "skills/genoscope/SKILL.md",
+        "skills/genoscope/recipes.md",
+        "specs/mcp.spec.md",
+        "tests/test_steering_text.py",
+        "tests/test_tool_guard.py",
+        "tests/test_summary_hooks.py",
+        "tests/test_client_privacy.py",
+        "mcp_server/tools.py"
+      ],
+      "brief": "#guide",
+      "accept": "Public evidence labels, threshold, caution and privacy wording agree across both transports, prompts, recipes and examples, with no change to unrelated contracts."
+    },
+    {
+      "id": "PIN",
+      "title": "Integrate and freeze one delivery candidate",
+      "owner": "Lead",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "after": [
+        "GUIDE",
+        "SHIP"
+      ],
+      "files": [
+        "tests/inventory.txt",
+        "tests/README.md",
+        "tests/test_import_boundaries.py",
+        "tests/check_candidate.py",
+        "tests/test_check_candidate.py",
+        "tests/check_mutations.py",
+        "tests/data/interface/mutations.tsv",
+        "tests/data/interface/registrations.json",
+        "tests/interface_contract.py",
+        "tests/test_interface_contract.py",
+        "tests/check_static_scope.py",
+        "tests/test_static_scope.py",
+        "pyproject.toml",
+        "docs/architecture.md"
+      ],
+      "brief": "#pin",
+      "accept": "One clean SHA includes all accepted changes, versioned reference inputs, reviewed registry and inventory deltas, no check waivers and complete integrated evidence."
+    },
+    {
+      "id": "VERIFY",
+      "title": "Re-run contracts, failure controls and regressions",
+      "owner": "Quality audit",
+      "model": "gpt-6.2-sol",
+      "effort": "high",
+      "context": {
+        "strategy": "fresh",
+        "independent": true
+      },
+      "after": [
+        "PIN"
+      ],
+      "files": [],
+      "brief": "#verify",
+      "accept": "Both suite orders, lint, types, fault checks, frozen retrieval and permitted interface differences are independently accounted for on F.",
+      "batch": "candidate"
+    },
+    {
+      "id": "RESULT",
+      "title": "Audit evidence and interpretation end to end",
+      "owner": "Evidence audit",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "context": {
+        "strategy": "fresh",
+        "independent": true
+      },
+      "after": [
+        "PIN"
+      ],
+      "files": [],
+      "brief": "#result",
+      "accept": "Independently derived public outcomes match the locked evidence criteria and supported validation scope on F. Unmeasured claims are held.",
+      "batch": "candidate"
+    },
+    {
+      "id": "OPERATE",
+      "title": "Challenge writer ownership, pressure and browser behavior",
+      "owner": "Operations audit",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "context": {
+        "strategy": "fresh",
+        "independent": true
+      },
+      "after": [
+        "PIN"
+      ],
+      "files": [],
+      "brief": "#operate",
+      "accept": "Real subprocesses and a browser demonstrate isolation, bounded use, retry and truthful status at F without losing an earlier result.",
+      "batch": "candidate"
+    },
+    {
+      "id": "HOST",
+      "title": "Check outbound boundaries and client support",
+      "owner": "Privacy audit",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "context": {
+        "strategy": "fresh",
+        "independent": true
+      },
+      "after": [
+        "PIN"
+      ],
+      "files": [],
+      "brief": "#host",
+      "accept": "Synthetic captures pass for each claimed client mode and the server permission matrix. Unsupported or opaque hosts remain explicitly unverified.",
+      "batch": "candidate"
+    },
+    {
+      "id": "CHANGE",
+      "title": "Test a small change from the contributor’s perspective",
+      "owner": "Contributor",
+      "model": "gpt-6.3-astra",
+      "effort": "medium",
+      "context": {
+        "strategy": "fresh",
+        "independent": true
+      },
+      "after": [
+        "PIN"
+      ],
+      "files": [],
+      "brief": "#change",
+      "accept": "Two small experiments on throwaway copies locate the correct policy, fail a focused assertion, pass after a local change and leave unrelated public results intact.",
+      "batch": "candidate"
+    },
+    {
+      "id": "DRILL",
+      "title": "Rehearse image identity, upgrade and rollback",
+      "owner": "Release audit",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "context": {
+        "strategy": "fresh",
+        "independent": true
+      },
+      "after": [
+        "VERIFY",
+        "RESULT",
+        "OPERATE",
+        "HOST",
+        "CHANGE"
+      ],
+      "files": [],
+      "brief": "#drill",
+      "accept": "Two isolated migration paths, image and volume binding, negative release gates and private smoke outcomes are verified on F.",
+      "batch": "candidate"
+    },
+    {
+      "id": "LOAD",
+      "title": "Measure latency, scored capacity and recovery costs",
+      "owner": "Performance audit",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "context": {
+        "strategy": "fresh",
+        "independent": true
+      },
+      "after": [
+        "DRILL"
+      ],
+      "files": [],
+      "brief": "#load",
+      "accept": "Paired measurements and correctness assertions for all required synthetic profiles are reproducible at F. Every threshold breach has a decision and representative capacity gaps stay held.",
+      "batch": "candidate"
+    },
+    {
+      "id": "DECIDE",
+      "title": "Close engineering scope and assign remaining holds",
+      "owner": "Lead",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "after": [
+        "LOAD"
+      ],
+      "files": [],
+      "brief": "#decide",
+      "accept": "The final decision lists each finding, exact revision and proof or hold, owner and next evidence. Any failed mandatory check keeps engineering acceptance open."
+    }
+  ]
+}

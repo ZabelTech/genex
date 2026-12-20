@@ -1,6 +1,10 @@
 # Engineering roadmap
 
-**Current proposal** — The [correctness and maintainability roadmap](maintainability-roadmap.plan.md)
+**Current proposal** — The [evidence and operations roadmap](evidence-and-operations.plan.md)
+addresses the review of `a55072c`. Its [task list](evidence-and-operations-tasks.json)
+covers containment, interpretation, upload limits and release verification.
+
+The [correctness and maintainability roadmap](maintainability-roadmap.plan.md)
 addresses the review of `9d60ca7`. It includes a corrective release, a
 [task list](maintainability-tasks.json) and ten checks for reassessment.
 
