@@ -88,3 +88,7 @@ For each step record the changed rule, its negative control, the result
 and the revision. Reopen the step if that control stops detecting the
 failure. Keep the full external ancestry study conditional on a model or
 panel change as specified in the test plan.
+
+## Offline source checks
+
+The [tellmeGen plan](tellmegen-quality.plan.md) covers exact quotations from external reports and their privacy controls.

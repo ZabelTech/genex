@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1180" height="420" viewBox="0 0 1180 420" role="img" aria-labelledby="title detail">
+<title id="title">Offline tellmeGen verification</title>
+<desc id="detail">In isolation, BASE precedes SOURCE, CLI and CASES. PIN integrates their work. FIDELITY, PRIVACY and REPLAY verify the frozen revision before CLOSE.</desc>
+<style>text{font-family:system-ui,sans-serif;fill:#143933}.k{font-size:13px;font-weight:650;letter-spacing:1.6px}.h{font-weight:700;font-size:17px}.s{font-size:14px}.line{fill:none;stroke:#56766e;stroke-width:2}.box{fill:#fff;stroke:#91aaa2}.lead{fill:#d7eee3;stroke:#408669}.verify{fill:#e2edfa;stroke:#688ab6}</style>
+<rect width="1180" height="420" rx="14" fill="#f6f8f6"/><text x="34" y="46" font-size="26" font-weight="650">Check the source of a quotation</text>
+<text x="34" y="75" class="s">Work in isolation. Transfer follows the evidence and operations decision. Only the lead uses private inputs.</text>
+<g class="k"><text x="35" y="119">BASELINE</text><text x="238" y="119">PARALLEL WORK</text><text x="518" y="119">INTEGRATE</text><text x="727" y="119">VERIFY ONE REVISION</text><text x="996" y="119">DECIDE</text></g>
+<path class="line" d="M183 258 H238 M211 172 V344 M211 172 H238 M211 344 H238 M461 172 H489 V344 H461 M461 258 H518 M666 258 H727 M696 172 V344 M696 172 H727 M696 344 H727 M950 172 H973 V344 H950 M950 258 H996"/>
+<g transform="translate(35 225)"><rect class="lead" width="148" height="66" rx="8"/><text class="h" x="13" y="25">BASE</text><text class="s" x="13" y="47">Reconcile inputs</text></g>
+<g transform="translate(238 139)"><rect class="box" width="223" height="66" rx="8"/><text class="h" x="13" y="25">SOURCE</text><text class="s" x="13" y="47">Rebuild and compare</text></g>
+<g transform="translate(238 225)"><rect class="box" width="223" height="66" rx="8"/><text class="h" x="13" y="25">CLI</text><text class="s" x="13" y="47">Check quotations</text></g>
+<g transform="translate(238 311)"><rect class="box" width="223" height="66" rx="8"/><text class="h" x="13" y="25">CASES</text><text class="s" x="13" y="47">Synthetic test controls</text></g>
+<g transform="translate(518 225)"><rect class="lead" width="148" height="66" rx="8"/><text class="h" x="13" y="25">PIN</text><text class="s" x="13" y="47">Freeze candidate</text></g>
+<g transform="translate(727 139)"><rect class="verify" width="223" height="66" rx="8"/><text class="h" x="13" y="25">FIDELITY</text><text class="s" x="13" y="47">Independent extraction</text></g>
+<g transform="translate(727 225)"><rect class="verify" width="223" height="66" rx="8"/><text class="h" x="13" y="25">PRIVACY</text><text class="s" x="13" y="47">Independent audit</text></g>
+<g transform="translate(727 311)"><rect class="lead" width="223" height="66" rx="8"/><text class="h" x="13" y="25">REPLAY</text><text class="s" x="13" y="47">Private local check</text></g>
+<g transform="translate(996 225)"><rect class="lead" width="150" height="66" rx="8"/><text class="h" x="13" y="25">CLOSE</text><text class="s" x="13" y="47">Review evidence</text></g>
+</svg>

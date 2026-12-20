@@ -1,0 +1,157 @@
+{
+  "title": "Genoscope offline tellmeGen source checks",
+  "branch": "codex/tellmegen-isolated",
+  "reference": "2dab9cd88dd6a7cf7e9acd26b7e219aa04634ebb",
+  "source": "specs/plans/tellmegen-quality.plan.md",
+  "run_directory": "test-results/tellmegen-quality",
+  "tasks": [
+    {
+      "id": "BASE",
+      "title": "Confirm isolation and freeze the comparison contract",
+      "owner": "Lead",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "after": [],
+      "files": [],
+      "brief": "#base",
+      "accept": "Record the transfer gate, clean integration paths, current suite counts, reviewed inputs and a baseline negative control."
+    },
+    {
+      "id": "SOURCE",
+      "title": "Reconstruct a snapshot from verified bytes",
+      "owner": "Sources",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "context": {
+        "strategy": "fresh"
+      },
+      "after": [
+        "BASE"
+      ],
+      "files": [
+        "tests/tellmegen_sources.py"
+      ],
+      "brief": "#source",
+      "accept": "Check every source, pair the reports, require reference equality, preserve parent-only scope and reject inconsistent inputs."
+    },
+    {
+      "id": "CLI",
+      "title": "Check exact quotations without disclosing inputs",
+      "owner": "Interface",
+      "model": "gpt-6.3-astra",
+      "effort": "medium",
+      "context": {
+        "strategy": "fresh"
+      },
+      "after": [
+        "BASE"
+      ],
+      "files": [
+        "tests/check_tellmegen.py"
+      ],
+      "brief": "#cli",
+      "accept": "Both CLI modes use the verified snapshot. Correct verdicts and exit codes, strict JSONL and no private diagnostics."
+    },
+    {
+      "id": "CASES",
+      "title": "Exercise the contract with synthetic exports",
+      "owner": "Controls",
+      "model": "gpt-6.3-astra",
+      "effort": "medium",
+      "context": {
+        "strategy": "fresh"
+      },
+      "after": [
+        "BASE"
+      ],
+      "files": [
+        "tests/test_tellmegen.py"
+      ],
+      "brief": "#cases",
+      "accept": "Deterministic tests cover parsing, contradictory sources, review boundaries, input defects and privacy without local files."
+    },
+    {
+      "id": "PIN",
+      "title": "Register the tests and freeze a combined revision",
+      "owner": "Lead",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "after": [
+        "SOURCE",
+        "CLI",
+        "CASES"
+      ],
+      "files": [
+        "tests/README.md",
+        "tests/inventory.txt"
+      ],
+      "brief": "#pin",
+      "accept": "Only the new reviewed test IDs are added. Document offline use and limits, pass the combined checks and freeze F."
+    },
+    {
+      "id": "FIDELITY",
+      "title": "Challenge extraction and source equivalence",
+      "owner": "Fidelity",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "context": {
+        "strategy": "fresh",
+        "independent": true
+      },
+      "after": [
+        "PIN"
+      ],
+      "files": [],
+      "batch": "source-check",
+      "brief": "#fidelity",
+      "accept": "Independent synthetic probes at F establish row, page, column and scope fidelity and catch corrupted evidence."
+    },
+    {
+      "id": "PRIVACY",
+      "title": "Challenge claim admission and data isolation",
+      "owner": "Privacy",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "context": {
+        "strategy": "fresh",
+        "independent": true
+      },
+      "after": [
+        "PIN"
+      ],
+      "files": [],
+      "batch": "source-check",
+      "brief": "#privacy",
+      "accept": "Independent black-box and diff review at F checks malformed and overstated claims, output minimization and isolation."
+    },
+    {
+      "id": "REPLAY",
+      "title": "Check the private snapshot locally",
+      "owner": "Lead",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "after": [
+        "PIN"
+      ],
+      "files": [],
+      "batch": "source-check",
+      "brief": "#replay",
+      "accept": "At F verify the external snapshot, compare with the retained private baseline and run real CLI controls without logging records."
+    },
+    {
+      "id": "CLOSE",
+      "title": "Decide whether the source check is ready",
+      "owner": "Lead",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "after": [
+        "FIDELITY",
+        "PRIVACY",
+        "REPLAY"
+      ],
+      "files": [],
+      "brief": "#close",
+      "accept": "Check all proofs name F, tests are inventoried, sensitive data is absent and all independent evaluation holds remain intact."
+    }
+  ]
+}
