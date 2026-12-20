@@ -92,7 +92,7 @@ class ActivePublicationTests(unittest.TestCase):
         with self.assertRaisesRegex(GenoscopeError, "meta.build"):
             publication.publish(job)
         self.assertEqual(path.read_bytes(), before)
-        self.assertEqual(list(self.uploads.iterdir()), [job])
+        self.assertCountEqual(self.uploads.iterdir(), [job, self.uploads / publication.PUBLICATION_LOCK])
 
     def test_bad_build_rejected_before_publication_or_legacy_adoption(self):
         # A marked GRCh38 job previously exposed 1:100 as GRCh37 after adoption,
@@ -447,4 +447,4 @@ publication.publish(Path(sys.argv[1]))
         with patch.object(webapp.publication, "reserve", side_effect=pause):
             asyncio.run(run())
         self.assertFalse(webapp._jobs)
-        self.assertEqual(list(self.uploads.iterdir()), [])
+        self.assertEqual(list(self.uploads.iterdir()), [self.uploads / publication.PUBLICATION_LOCK])

@@ -22,22 +22,24 @@ WAIT = 30
 def _worker(args, channel, first):
     """Run the real builder. Pause the first publisher just before commit."""
     connect, flock = sqlite3.connect, fcntl.flock
+    contended = False
 
     def wait_for_parent():
         if not channel.poll(WAIT) or channel.recv() != "continue":
             raise RuntimeError("parent did not release barrier")
 
     def acquire(lock, operation):
-        if not first:
-            # Prove actual contention before allowing the parent to release writer one.
-            try:
-                flock(lock, operation | fcntl.LOCK_NB)
-            except BlockingIOError:
+        nonlocal contended
+        try:
+            flock(lock, operation)
+        except BlockingIOError:
+            if not first and not contended:
                 channel.send("contended")
-            else:
-                raise AssertionError("first process did not hold the lock")
-        flock(lock, operation)
+                contended = True
+            raise
         if not first:
+            if not contended:
+                raise AssertionError("first process did not hold the lock")
             channel.send("acquired")
             wait_for_parent()  # parent probes the journal before recovery
 
@@ -130,7 +132,7 @@ class PrsLockTests(unittest.TestCase):
         self.assertEqual(result, expected)
         self.assertIn(message, err.getvalue())
         if failure == "flock":
-            lock.assert_called_once_with(opened[0], fcntl.LOCK_EX)
+            lock.assert_called_once_with(opened[0], fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.assertTrue(all(handle.closed for handle in opened))
         self.assertEqual(self.rows(), self.fresh if writes else rows)
         if not writes:
