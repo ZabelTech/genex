@@ -12,6 +12,7 @@ from fastapi import HTTPException
 
 import webapp
 from mcp_server import config
+from upload_jobs import DISPLAY, Phase, save_outcomes
 
 
 class PublicationDecisionTests(unittest.TestCase):
@@ -66,7 +67,7 @@ class PublicationDecisionTests(unittest.TestCase):
             status = json.loads(webapp.status("job").body)
             self.assertEqual(status["elapsed_total"], 5)
             rows = status["phases"]
-            self.assertEqual([r["status"] for r in rows], ["done", "done", "active"] + ["pending"] * 6)
+            self.assertEqual([r["status"] for r in rows], ["done", "done", "active"] + ["pending"] * 8)
             self.assertEqual(rows[2]["progress"], {"total": 20, "parsed": 5, "eta": 6})
             webapp._set("job", state="error", ended_at=0)
             failed = json.loads(webapp.status("job").body)["phases"][2]
@@ -89,10 +90,52 @@ class PublicationDecisionTests(unittest.TestCase):
             status = json.loads(webapp.status("job").body)
             self.assertEqual(status, {
                 "job_id": "job", "state": state, "message": recovered["message"],
-                "log_tail": "", "phase": "", "phases": [], "elapsed_total": None,
+                "log_tail": "", "phase": "", "elapsed_total": None,
+                "phases": [dict(key=key, label=label, status="unknown", elapsed=None)
+                           for key, label in DISPLAY],
                 "downloads": ["sqlite"] if state == "done" else [],
             })
             self.assertIsNone(webapp._get("job"))
+
+    def test_unverified_phase_record_never_supplies_a_success_or_leaks_diagnostics(self):
+        job = self.pending("job")
+        outcomes = dict.fromkeys(Phase, ("done", 0.0))
+        outcomes[Phase.ALLELE_FREQ] = ("timeout", 0.0)
+        save_outcomes(job, {"state": "running", "phase_outcomes": outcomes})
+        (job / "run.log").write_text("private-worker-CANARY")
+        fields = json.loads(webapp.status("job").body)
+        self.assertEqual(fields["downloads"], [])
+        self.assertTrue(all(row["status"] == "unknown" for row in fields["phases"]))
+        webapp._publish_result(job)
+        fresh = json.loads(webapp.status("job").body)
+        self.assertEqual([row["key"] for row in fresh["phases"]], [p.value for p in Phase])
+        self.assertEqual([row["status"] for row in fresh["phases"]],
+                         [outcomes[p][0] for p in Phase])
+        self.assertNotIn("CANARY", json.dumps(fresh))
+        self.assertTrue(all(row["elapsed"] is None for row in fresh["phases"]))
+        self.assertEqual(fresh["downloads"], ["sqlite"])
+        with closing(sqlite3.connect(job / "result.sqlite")) as db:
+            raw = db.execute("SELECT value FROM meta WHERE key='upload_phases_v1'").fetchone()[0]
+            other = self.pending("other")
+            with closing(sqlite3.connect(other / "result.sqlite")) as second, second:
+                second.execute("INSERT INTO meta VALUES ('upload_phases_v1',?)", (raw,))
+            webapp._publish_result(other)
+            copied = json.loads(webapp.status("other").body)
+            self.assertTrue(all(row["status"] == "unknown" for row in copied["phases"]))
+            partial = json.loads(raw)
+            del partial["outcomes"]["genome_summary"]
+            for broken in ("{", "null", json.dumps(partial), raw.replace("timeout", "CANARY"),
+                           raw.replace('"binding":', '"binding":"CANARY","binding":'),
+                           raw.replace('"normalize": "done"', '"normalize": "skipped"'),
+                           raw + " " * 2048):
+                with self.subTest(broken=broken[:30]):
+                    self.assertNotEqual(broken, raw)
+                    with db:
+                        db.execute("UPDATE meta SET value=? WHERE key='upload_phases_v1'", (broken,))
+                    view = json.loads(webapp.status("job").body)
+                    self.assertTrue(all(r["status"] == "unknown" for r in view["phases"]))
+                    self.assertEqual(view["downloads"], ["sqlite"])
+                    self.assertNotIn("CANARY", json.dumps(view))
 
     def test_current_ignores_stray_files_and_jobs_without_submission_time(self):
         (self.root / "stray").write_text("unrelated")

@@ -928,12 +928,80 @@ class IngestReview(unittest.TestCase):
                 self.assertEqual((status["state"], status["phase"]), ("done", "done"))
                 self.assertIn("sqlite", status["downloads"])
                 self.assertEqual(config.genome_db_path(), str(directory / "result.sqlite"))
-                visible = [(k, v) for k, v in expected.items() if k not in ("allele_freq", "genome_summary")]
+                visible = list(expected.items())
                 self.assertEqual([(r["key"], r["status"]) for r in status["phases"]], visible)
                 self.assertEqual([r["key"] for r in during["phases"]], [k for k, _ in visible])
                 summary = asyncio.run(tools.genome_summary())
                 self.assertEqual(summary.variants.total, 1)
                 self.assertIsNone(summary.frequency)
+
+    def test_optional_builder_outcomes_survive_restart_independently(self):
+        import build_allele_freq
+        import build_genome_summary
+
+        sites = self.root / "sites.gz"
+        panel = ("##fileformat=VCFv4.2\n##genoscope_freq_source=synthetic\n"
+                 "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+                 "chr1\t100\t.\tA\tG\t.\tPASS\tAC=2;AN=10;AF=0.2\n")
+        sites.write_bytes(subprocess.check_output(["bgzip", "-c"], input=panel.encode()))
+        for target in ("allele_freq", "genome_summary"):
+            for fault, expected in (("exit", "failed"), ("exception", "failed"),
+                                    ("timeout", "timeout"), ("skip", "skipped"), ("ok", "done")):
+                with self.subTest(target=target, fault=fault):
+                    job = f"{target}-{fault}"
+                    directory = webapp._job_dir(job)
+                    directory.mkdir(parents=True)
+                    genome = directory / "result.sqlite"
+                    (directory / "run.log").write_text("private-path-CANARY")
+                    active = []
+
+                    def run(command, **kwargs):
+                        phase = command[4]
+                        if phase == target:
+                            active.append(json.loads(webapp.status(job).body))
+                            if fault == "timeout":
+                                raise subprocess.TimeoutExpired(["private-path-CANARY"], 1)
+                            if fault == "exception":
+                                raise RuntimeError("private-path-CANARY")
+                            if fault in ("exit", "skip"):
+                                return SimpleNamespace(returncode=1 if fault == "exit" else 2)
+                        if phase == "allele_freq":
+                            rc = build_allele_freq.main(["--genome", str(genome), "--sites", str(sites)])
+                        elif phase == "genome_summary":
+                            rc = build_genome_summary.main(["--genome", str(genome)])
+                        else:
+                            rc = 2
+                        return SimpleNamespace(returncode=rc)
+
+                    with synthetic_annotation(directory), patch.object(subprocess, "run", side_effect=run):
+                        webapp._run_job_body(job, self.raw)
+                    self.assertEqual(len(active), 1)
+                    self.assertEqual(active[0]["downloads"], [])
+                    self.assertNotIn("CANARY", json.dumps(active))
+                    self.assertEqual(dict((r["key"], r["status"]) for r in active[0]["phases"])[target],
+                                     "active")
+                    for restart in (False, True):
+                        if restart:
+                            webapp._jobs.clear()
+                        view = json.loads(webapp.status(job).body)
+                        self.assertEqual(view["state"], "done")
+                        self.assertEqual(view["downloads"], ["sqlite", "vcf"])
+                        self.assertNotIn("CANARY", json.dumps(view))
+                        self.assertEqual(view["log_tail"], "")
+                        rows = {r["key"]: r for r in view["phases"]}
+                        self.assertEqual(len(rows), 11)
+                        for phase in ("allele_freq", "genome_summary"):
+                            self.assertEqual(rows[phase]["status"], expected if phase == target else "done")
+                        if restart:
+                            self.assertTrue(all(r["elapsed"] is None for r in rows.values()))
+                            self.assertIsNone(view["elapsed_total"])
+                        self.assertEqual(config.genome_db_path(), str(genome))
+                        summary = asyncio.run(tools.genome_summary())
+                        self.assertEqual(summary.variants.total, 1)
+                        self.assertEqual(summary.frequency is None, target == "allele_freq" and fault != "ok")
+                    with closing(sqlite3.connect(genome)) as db:
+                        stored = db.execute("SELECT value FROM meta WHERE key='genome_summary_stats'").fetchone()
+                        self.assertEqual(stored is None, target == "genome_summary" and fault != "ok")
 
     def test_r14_zero_annotated_ids_still_harvests_by_position(self):
         genome = self._upload("unannotated")  # chr 1, pos 100, G>T, NULL rsid

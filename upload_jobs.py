@@ -9,7 +9,8 @@ import asyncio
 import os
 import re
 import tempfile
-from contextlib import ExitStack
+import sqlite3
+from contextlib import ExitStack, closing
 from fastapi import HTTPException, UploadFile
 from starlette.requests import Request
 from mcp_server.admission import Lease
@@ -17,13 +18,13 @@ from dataclasses import asdict, dataclass
 from enum import StrEnum, auto
 import json
 from pathlib import Path
-from typing import Literal, NotRequired, TypedDict
+from typing import Literal, NotRequired, TypedDict, cast
 
 
 def _unique_record(pairs: list[tuple[str, object]]) -> dict[str, object]:
     record = dict(pairs)
     if len(record) != len(pairs):
-        raise ValueError("Duplicate enrichment field")
+        raise ValueError("Duplicate record field")
     return record
 
 
@@ -79,7 +80,6 @@ class Phase(StrEnum):
     FULLTEXT = auto()
 
 
-# Frequency and summary have live phase names and outcomes, but no stepper row.
 DISPLAY = (
     (Phase.NORMALIZE, "Normalize"),
     (Phase.ANNOTATE, "Annotate rsIDs"),
@@ -87,12 +87,15 @@ DISPLAY = (
     (Phase.CALLABLE, "Callable regions"),
     (Phase.CATALOGS, "Prepare catalogs"),
     (Phase.PRS_PRECOMPUTE, "PRS precompute"),
+    (Phase.ALLELE_FREQ, "Allele frequencies"),
+    (Phase.GENOME_SUMMARY, "Genome summary"),
     (Phase.PMIDS, "Find PubMed IDs"),
     (Phase.METADATA, "PubMed metadata"),
     (Phase.FULLTEXT, "Full text"),
 )
 
-Outcome = Literal["done", "failed", "skipped"]
+TIMED_BUILDERS = (Phase.ALLELE_FREQ, Phase.GENOME_SUMMARY)
+Outcome = Literal["done", "failed", "skipped", "timeout"]
 JobState = Literal["queued", "running", "done", "error"]
 
 
@@ -106,6 +109,7 @@ class JobFields(Demographics, total=False):
     _lease: Lease
     source_filename: str
     message: str
+    public_message: str
     phase: Phase | Literal["preparing", "done"]
     started: float
     ended_at: float
@@ -150,18 +154,85 @@ class Progress(TypedDict):
 class PhaseRow(TypedDict):
     key: Phase
     label: str
-    status: Outcome | Literal["pending", "active"]
-    elapsed: float
+    status: Outcome | Literal["pending", "active", "unknown"]
+    elapsed: float | None
     progress: NotRequired[Progress]
 
 
-def phase_view(job: Job, now: float) -> tuple[list[PhaseRow], float | None]:
-    """Project a locked snapshot onto the nine visible rows."""
-    started = job.get("started")
-    if started is None:
-        return [], None
+def _binding(directory: Path) -> str:
+    info = (directory / "result.sqlite").stat()
+    return f"{directory.name}:{info.st_dev}:{info.st_ino}"
 
+
+def _complete(outcomes: dict[str, object]) -> bool:
+    if set(outcomes) != set(Phase):
+        return False
+    for phase in Phase:
+        value = outcomes[phase]
+        if value == "done":
+            continue
+        if phase in (Phase.NORMALIZE, Phase.ANNOTATE, Phase.BUILD_DB):
+            return False
+        if value == "skipped":
+            continue
+        if phase == Phase.CALLABLE:
+            return False
+        if value != "failed" and not (value == "timeout" and phase in TIMED_BUILDERS):
+            return False
+    return True
+
+
+def save_outcomes(directory: Path, job: Job) -> None:
+    """Bind the allowlisted phase outcomes to this still-pending result."""
+    outcomes: dict[str, object] = {key: status for key, (status, _) in job.get("phase_outcomes", {}).items()}
+    if not _complete(outcomes):
+        return
+    record = json.dumps({"binding": _binding(directory), "outcomes": outcomes})
+    uri = (directory / "result.sqlite").resolve().as_uri() + "?mode=rw"
+    with closing(sqlite3.connect(uri, uri=True)) as db, db:
+        cursor = db.execute("INSERT INTO meta(key,value) SELECT 'upload_phases_v1',? "
+                            "WHERE EXISTS (SELECT 1 FROM meta WHERE key='published_ns' AND value='pending')",
+                            (record,))
+        if cursor.rowcount != 1:
+            raise RuntimeError("Cannot record stages outside pending publication")
+
+
+def read_outcomes(directory: Path) -> dict[Phase, Outcome]:
+    """Only a complete record for the published job can attest to outcomes."""
+    try:
+        uri = (directory / "result.sqlite").resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as db:
+            rows = db.execute("SELECT key,value FROM meta WHERE key IN "
+                              "('publication_job','published_ns','publication_id','upload_phases_v1') "
+                              "AND length(CAST(value AS BLOB)) <= 2048 LIMIT 5").fetchall()
+        meta = _unique_record(rows)
+        if (meta["publication_job"] != directory.name or int(str(meta["published_ns"])) <= 0 or
+                not re.fullmatch("[a-f0-9]{32}", str(meta["publication_id"]))):
+            return {}
+        record = json.loads(str(meta["upload_phases_v1"]), object_pairs_hook=_unique_record)
+        if (not isinstance(record, dict) or set(record) != {"binding", "outcomes"} or
+                record["binding"] != _binding(directory)):
+            return {}
+        outcomes = record["outcomes"]
+        if not isinstance(outcomes, dict) or not _complete(outcomes):
+            return {}
+        return {phase: cast(Outcome, outcomes[phase]) for phase in Phase}
+    except (OSError, sqlite3.Error, KeyError, TypeError, ValueError, RecursionError):
+        return {}
+
+
+def phase_view(job: Job, now: float, recovered: dict[Phase, Outcome] | None = None,
+               ) -> tuple[list[PhaseRow], float | None]:
+    """An outcome is evidence of a past step, independent of present file availability."""
+    started = job.get("started")
     state = job["state"]
+    if started is None:
+        if state in ("queued", "running"):
+            return [], None
+        known = recovered or {}
+        return [PhaseRow(key=key, label=label, status=known.get(key, "unknown"), elapsed=None)
+                for key, label in DISPLAY], None
+
     ended = job.get("ended_at")
     stop = ended if state in ("done", "error") and ended else now
     starts = dict(job.get("phase_log", []))
@@ -173,6 +244,9 @@ def phase_view(job: Job, now: float) -> tuple[list[PhaseRow], float | None]:
             # Explicit outcomes win, including failures within a successful job.
             status, end = outcomes[key]
             start = starts.get(key, end)
+        elif state == "done":
+            rows.append({"key": key, "label": label, "status": "unknown", "elapsed": None})
+            continue
         elif key not in starts:
             rows.append({"key": key, "label": label, "status": "pending", "elapsed": 0.0})
             continue
@@ -180,7 +254,7 @@ def phase_view(job: Job, now: float) -> tuple[list[PhaseRow], float | None]:
             start = starts[key]
             following = next((starts[k] for k, _ in DISPLAY[idx + 1:] if k in starts), None)
             end = following if following is not None else stop
-            if following is not None or state == "done":
+            if following is not None:
                 status = "done"
             elif state == "error":
                 status = "failed"
