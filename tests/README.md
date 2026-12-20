@@ -31,7 +31,7 @@ processes that clear the environment need OS isolation for the same
 guarantee. Use a loopback-only network namespace as in CI for that boundary.
 
 Review collected IDs and outcomes in `test-results/{unittest,upload}.json`.
-The reviewed inventory contains 2,234 unittest cases and 9 standalone
+The reviewed inventory contains 2,242 unittest cases and 9 standalone
 upload cases.
 A skip, a missing result, a duplicate ID or a changed inventory fails the
 run. When a change is intentional, collect both suites without running them,
@@ -196,7 +196,9 @@ python -m unittest -v tests.test_score_evidence tests.test_prs_store.PrsPrecompu
 For tail decisions, change [`TAIL_PERCENT`](../mcp_server/score_stability.py#L8)
 and check [both boundaries](test_check_candidate.py#L37) and the independent
 [completion oracle](test_score_stability.py). A raw rank can remain visible
-when selection is unsafe. For PGx provenance wording start with
+when selection is unsafe. In the [equal-display case](test_score_stability.py#L130),
+107/108 beats 106/107 even though both display as 0.9907.
+For PGx provenance wording start with
 [`SiteCounts.supplied_note`](../mcp_server/pgx_evidence.py#L44).
 Check the [decision record](../specs/plans/evidence-policy.md) before
 changing either rule. Keep independent labels and synthetic controls
