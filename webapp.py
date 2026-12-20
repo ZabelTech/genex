@@ -13,6 +13,7 @@ bundle is an offline operator task.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import zlib
 import json
 import logging
@@ -1169,6 +1170,53 @@ def health() -> dict[str, bool | str]:
     # Report readiness for the build the prepared reference targets (GRCh37/chr).
     return {"ok": True, "commit": os.environ.get("GIT_COMMIT_SHA", "unknown"),
             "dbsnp_ready": dbsnp_ready()}
+
+
+def _upload_ready() -> bool:
+    # Take the same bounded, transient admission as intake, without reserving
+    # a job, saving input or changing the publication registry.
+    try:
+        prs_refresh.keep_awake_settings()
+        with admission.hold(UPLOADS, "upload"):
+            return (bool(prs_lock.child_fds(UPLOADS)) and os.access(UPLOADS, os.W_OK | os.X_OK)
+                    and publication.resolve(UPLOADS).state in ("empty", "cleared", "active")
+                    and dbsnp_ready())
+    except (OSError, ValueError):
+        return False
+
+
+@app.get("/release-readiness", include_in_schema=False)
+def release_readiness(request: Request) -> JSONResponse:
+    """Authenticated local observation for a stopped-traffic release check."""
+    # WebappSessionMiddleware already verifies credentials. For this probe
+    # reject browser cookies, proxy traffic and the local auth bypass too.
+    if (not config.require_auth() or not request.client
+            or request.client.host not in ("127.0.0.1", "::1")
+            or any(h in request.headers for h in ("cookie", "forwarded", "x-forwarded-for"))
+            or not request.headers.get("authorization", "").startswith("Bearer ")):
+        raise HTTPException(403)
+    path = os.getenv("GENOME_DB")
+    selected = publication.direct(path).verified() if path else publication.resolve(UPLOADS)
+    identity = None
+    if selected.state == "active":
+        value = [selected.job_id, selected.publication_id, selected.generation]
+        identity = hashlib.sha256(json.dumps(value).encode()).hexdigest()
+    elif selected.state == "direct" and path:
+        try:
+            info = os.stat(path)
+        except OSError as error:
+            raise HTTPException(503) from error
+        if (info.st_dev, info.st_ino) != (selected.device, selected.inode):
+            raise HTTPException(503)
+        stamp = [path, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+        identity = hashlib.sha256(json.dumps(stamp).encode()).hexdigest()
+    elif selected.state != "empty":
+        raise HTTPException(503)
+    return JSONResponse({
+        "commit": os.getenv("GIT_COMMIT_SHA"),
+        "state": selected.state, "identity": identity, "generation": selected.generation,
+        "upload_ready": _upload_ready(),
+    }, headers={"Cache-Control": "no-store"})
 
 
 def _clean_demographics(name: str | None, sex: str | None,

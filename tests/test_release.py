@@ -20,10 +20,11 @@ def matches(condition, context):
     for group in condition.split(" || "):
         terms = []
         for term in group.removeprefix("(").removesuffix(")").split(" && "):
-            match = re.fullmatch(r"(github[.\w]+) (==|!=) '([^']+)'", term)
+            match = re.fullmatch(r"(github[.\w]+) (==|!=) ('[^']+'|github.repository)", term)
             if not match:
                 raise AssertionError(f"review changed release condition: {term}")
             key, operator, value = match.groups()
+            value = value.strip("'") if value.startswith("'") else context[value]
             terms.append((context[key] == value) == (operator == "=="))
         groups.append(all(terms))
     return any(groups)
@@ -33,11 +34,15 @@ TESTED_SHA = "${{ github.event.workflow_run.head_sha }}"
 
 
 def rehearse_deploy(sha, tip, *, lookup_status=0, name="tests", branch="main",
-                    event="push", conclusion="success"):
+                    event="push", conclusion="success", repository="org/repo",
+                    path=".github/workflows/tests.yml", attempt="1"):
     deploy = workflow("deploy")
     trigger = deploy["on"]["workflow_run"]
     job = deploy["jobs"]["deploy"]
-    context = {"github.event.workflow_run.event": event,
+    context = {"github.repository": "org/repo",
+               "github.event.workflow_run.head_repository.full_name": repository,
+               "github.event.workflow_run.path": path,
+               "github.event.workflow_run.event": event,
                "github.event.workflow_run.conclusion": conclusion}
     if (name not in trigger["workflows"] or branch not in trigger["branches"]
             or not matches(job["if"], context)):
@@ -57,7 +62,7 @@ def rehearse_deploy(sha, tip, *, lookup_status=0, name="tests", branch="main",
     return subprocess.run(
         ["/bin/bash", "--noprofile", "--norc", "-eo", "pipefail", "-c",
          stub + step["run"]],
-        env={"PATH": "", "TESTED_SHA": sha, "TIP": tip, "LOOKUP_STATUS": str(lookup_status)},
+        env={"PATH": "", "TESTED_SHA": sha, "ATTEMPT": attempt, "TIP": tip, "LOOKUP_STATUS": str(lookup_status)},
         capture_output=True, text=True, check=False,
     )
 
@@ -133,12 +138,13 @@ class ReleaseTest(unittest.TestCase):
                                    "branches": ["main"], "types": ["completed"]})
         self.assertEqual(deploy["permissions"], {"contents": "read"})
         self.assertEqual(list(deploy["jobs"]), ["deploy"])
-        checkout, setup, release = deploy["jobs"]["deploy"]["steps"]
+        checkout, release = deploy["jobs"]["deploy"]["steps"]
         self.assertTrue(checkout["uses"].startswith("actions/checkout@"))
         self.assertEqual(checkout["with"]["ref"], TESTED_SHA)
-        self.assertRegex(setup["uses"], r"\Asuperfly/flyctl-actions/setup-flyctl@[0-9a-f]{40}\Z")
-        self.assertRegex(setup["with"]["version"], r"\A[0-9]+\.[0-9]+\.[0-9]+\Z")
-        self.assertEqual(release["env"]["TESTED_SHA"], TESTED_SHA)
+        self.assertEqual(release["env"], {"TESTED_SHA": TESTED_SHA,
+                                         "ATTEMPT": "${{ github.event.workflow_run.run_attempt }}"})
+        for forbidden in ("secrets.", "flyctl", "docker ", "download-artifact", "id-token"):
+            self.assertNotIn(forbidden, str(deploy))
         self.assertEqual(release["shell"], "bash")
 
     def test_a_rerun_cannot_cancel_running_or_displace_pending_releases(self):
@@ -152,6 +158,8 @@ class ReleaseTest(unittest.TestCase):
         for change in (
             {"name": workflow("candidate")["name"]},
             {"event": "schedule"},
+            {"repository": "fork/repo"},
+            {"path": ".github/workflows/namesake.yml"},
             {"event": "pull_request"},
             {"event": "workflow_dispatch"},
             {"branch": "fix"},
@@ -162,17 +170,23 @@ class ReleaseTest(unittest.TestCase):
             with self.subTest(**change):
                 self.assertIsNone(rehearse_deploy(sha, sha, **change))
 
-    def test_out_of_order_successes_deploy_only_the_tip(self):
+    def test_no_promotion_even_for_current_success(self):
         old, current = "a" * 40, "b" * 40
-        # The older tests can finish last on rerun, or wait behind a running
-        # deployment while main advances. Both orders must ship only current.
         for order in ((current, old), (old, current)):
-            with self.subTest(order=order):
-                releases = [rehearse_deploy(sha, current) for sha in order]
-                for result in releases:
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual("".join(result.stdout for result in releases),
-                                 f"deploy --remote-only --build-arg GIT_COMMIT_SHA={current}\n")
+            for sha in order:
+                result = rehearse_deploy(sha, current)
+                self.assertEqual(result.stdout, "")
+                if sha == current:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("Promotion held", result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0)
+                    self.assertIn("Skipping superseded", result.stderr)
+        for sha, attempt in ((current, "2"), (current, ""), (current[:12], "1")):
+            result = rehearse_deploy(sha, current, attempt=attempt)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+            self.assertIn("Release held", result.stderr)
 
     def test_unverified_tip_blocks_deployment(self):
         sha = "a" * 40

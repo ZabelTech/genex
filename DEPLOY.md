@@ -868,33 +868,60 @@ run. Never use an incremental precompute that reuses old rows (the old off-repo
 Add `https://<app>.fly.dev/mcp` as a connector — Claude Code first, then
 claude.ai web, ChatGPT (Developer Mode), Gemini CLI.
 
-## Auto-deploy (CI → Fly)
+## Promotion is held
 
-On each push to `main`, [tests](.github/workflows/tests.yml) runs both test
-suites and calls [Candidate checks](.github/workflows/candidate.yml) on the same
-commit. The candidate job runs publication checks and verifies that the tests
-detect deliberate faults in a disposable copy. To reproduce it locally, check
-out the logged SHA and run `python -m tests.check_candidate` with the logged
-`PYTHONHASHSEED`.
+[Deploy](.github/workflows/deploy.yml) now has no provider step or deploy
+secret. Keep automatic and manual releases closed, including the original
+bootstrap commands above. Revoke obsolete deploy credentials through the
+operator's approved process. Follow the
+[release evidence decision](specs/plans/release-proof.md) before considering
+a separately authorized change to this hold.
 
-[Deploy](.github/workflows/deploy.yml) admits successful tests from pushes
-to `main` only. It queues releases without canceling a running deploy and
-checks the current tip immediately before `flyctl deploy --remote-only`.
-A stale run skips deployment and a failed lookup blocks it. The tip can
-still change after the check. A remote build is a separate image from the
-local rehearsal. Verify the deployed digest and commit. PRs, nightly runs
-and manual candidate checks cannot trigger this deployment.
+[Tests](.github/workflows/tests.yml) still calls read-only
+[candidate checks](.github/workflows/candidate.yml) for PRs and pushes to
+main. Only a completed successful main push from the same repository and
+tests workflow enters the serialized release check. Reruns and failed tip
+lookups fail closed. Superseded commits skip. A current tip produces an
+**intentional failure** pending protected handoff, provider and operator
+evidence. The workflow never rebuilds or promotes. Any future promotion
+must repeat the tip check after waiting and verification, immediately before
+use. Require protected origin and authorization, exact digest transfer and
+per-machine readback with traffic closed. A matching local drill, public
+health or a scheduled lightweight benchmark cannot clear the hold.
 
-For one-time setup, add a deploy-scoped
-Fly token as the `FLY_API_TOKEN` repo secret:
+### Private smoke
 
-```sh
-fly tokens create deploy -x 999999h --app genoscope-rz | \
-  gh secret set FLY_API_TOKEN --repo ZabelTech/genex
-```
+Keep traffic closed and verify the volume and running machine independently.
+The existing public `/health` fields remain liveness hints. On the exact
+instance use the reviewed `tests.image_service.private_smoke` client with
+a fresh, redirect-free `tests.service_client.client` to loopback and an
+approved short-lived bearer supplied privately in memory. Keep proxy
+forwarding, browser cookies, usage argument logging and public ingress
+off. Never print the token, subject, expected calls, report bodies or
+exceptions containing them. Do not copy signing keys to a probe. Disposable
+signing keys in the image tests are exclusively for synthetic use.
 
-The manual `fly deploy` steps above still work for the one-time volume seeding the
-auto-deploy assumes already exists.
+The verifier first requires anonymous denial for `/current`, MCP and
+`/release-readiness`. The latter accepts authenticated loopback bearer
+requests only. It samples reference and upload capacity by briefly taking
+an intake lease, without submitting a job. Pass the approved full commit,
+`uploads=True` wherever intake is enabled and one independently prepared
+expectation. In Python compute each identity as
+`hashlib.sha256(json.dumps(fields).encode()).hexdigest()`.
+
+| mode | job and identity fields | known |
+|---|---|---|
+| `active` | Selected job ID and `[job, publication_id, generation]` from the approved activation record | `(verified_rsid, ref, alt, gt)` |
+| `direct` | Job `None` and `[GENOME_DB, st_dev, st_ino, st_size, st_mtime_ns]` for the verified override inside the mount | Same call tuple |
+| `empty` | Job and identity both `None` | `None` requires a structured no-genome result |
+
+The verifier compares both snapshots around a fresh read-only MCP session.
+The metadata identity is supplemental to the protected volume inventory.
+Stop on any drift, authentication failure, held selection or unexpected
+result. Reconnect and repeat all checks on any replacement or rollback.
+For old images without this endpoint use their authenticated selection,
+known read and saved inventory on an isolated clone. Leave admission
+closed on software without the required safety checks.
 
 ## Notes
 

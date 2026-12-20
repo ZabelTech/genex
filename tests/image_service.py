@@ -190,6 +190,53 @@ def health(http, commit):
     http.headers.update(bearer(BASE, os.environ["GENOSCOPE_AS_SIGNING_KEY"], kid=key["kid"]))
 
 
+def private_smoke(http, *, commit, mode, job, identity, known, uploads):
+    """Compare protected expectations on one loopback instance. Never emit private values."""
+    def require(condition, label):
+        if not condition:
+            raise ValueError(f"Private release check failed: {label}")
+
+    require(http.base_url.host in ("127.0.0.1", "::1") and not http.follow_redirects
+            and http.headers.get("Authorization", "").startswith("Bearer "), "private client")
+    require(re.fullmatch("[0-9a-f]{40}", commit) and type(uploads) is bool, "policy")
+    require(mode in ("active", "direct", "empty"), "mode")
+    require((isinstance(job, str) and job) if mode == "active" else job is None, "job")
+    if mode == "empty":
+        require(known is None and identity is None, "empty expectation")
+    else:
+        require(isinstance(identity, str) and re.fullmatch("[0-9a-f]{64}", identity), "identity")
+        require(isinstance(known, (tuple, list)) and len(known) == 4
+                and all(isinstance(item, str) and item for item in known)
+                and re.fullmatch("rs[0-9]+", known[0]), "known result")
+
+    with client(http.base_url) as anonymous:
+        require(anonymous.get("/release-readiness").status_code == 401, "readiness authentication")
+        require(anonymous.get("/current").status_code == 401, "selection authentication")
+        require(initialize(anonymous, "/mcp").status_code == 401, "MCP authentication")
+        require(get(anonymous, "/health")["ok"] is True, "liveness")
+
+    def snapshot():
+        info = get(http, "/release-readiness")
+        current = get(http, "/current")
+        require(info["commit"] == commit, "version")
+        require(info["state"] == current["selection_state"] == mode, "selection")
+        require(current["active_job_id"] == job and info["identity"] == identity, "identity")
+        require(not uploads or info["upload_ready"] is True, "upload readiness")
+        return info
+
+    before = snapshot()
+    session = Session(http)
+    if mode == "empty":
+        error = session.call("query_variant", ErrorOut, rsid="rs1")
+        require(error.error and error.entity == "genome" and error.error_type == "not_found", "empty result")
+    else:
+        result = session.call("query_variant", VariantsOut, rsid=known[0])
+        require(result.total_matches == len(result.variants) == 1, "result count")
+        row = result.variants[0]
+        require((row.rsid, row.ref, row.alt, row.gt) == tuple(known), "known result")
+    require(snapshot() == before, "selection changed")
+
+
 def upload(http, name):
     vcf = A if name == "A" else B
     result = expect(http.post("/upload", data={"name": name}, files={
@@ -337,9 +384,16 @@ def run(step, commit):
         if step in ("publish-a", "interrupt-b", "resume-b"):
             check_catalog_ownership(restarted=step != "publish-a")
         if step in ("publish-a", "broken-schema"):
+            private_smoke(http, commit=commit, mode="empty", job=None, identity=None, known=None, uploads=True)
             job = upload(http, "A")
             published(http, job, "A")
             check_variant(http, "A")
+            from mcp_server import publication
+
+            selected = publication.resolve(UPLOADS)
+            identity = hashlib.sha256(json.dumps([job, meta(job)["publication_id"], selected.generation]).encode())
+            private_smoke(http, commit=commit, mode="active", job=job, identity=identity.hexdigest(),
+                          known=("rs53576", "A", "G", "0/1"), uploads=True)
             (DATA / "previous").write_text(job)
         if step == "broken-schema":
             job = upload(http, "B")
