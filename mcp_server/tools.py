@@ -207,7 +207,7 @@ async def genome_summary() -> GenomeSummaryOut | ErrorOut:
     discover(lens='good_news'); discover(lens='polygenic_extremes', min_evidence='C').
     `lens` (default 'highlights'): highlights (all five sources), actionable
     (source-backed actions), surprising, good_news, risks, polygenic_extremes, fun
-    (curated traits with self_check). `min_evidence` (default 'D') keeps A-D at or
+    (curated checkable traits with self_check). `min_evidence` (default 'D') keeps A-D at or
     above it. `population` EUR/EAS/AFR/SAS/AMR is inferred if omitted. Genotypes
     outside the LD map stay ungrouped with a note. `limit` (8 for highlights, else
     5, max 25) and `offset` 0 page. Copy `continuation` from `more_results`.
