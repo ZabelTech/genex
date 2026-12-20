@@ -14,8 +14,8 @@ upgrading old uploads, verifying backups and rolling back.
   The service has no per-user genome separation. Local tests explicitly
   disable authentication or supply isolated keys.
 - Annotation runs in the background on a **single worker thread**
-  (`ThreadPoolExecutor(max_workers=1)`). At most one job runs at a time; further
-  uploads queue. HTTP request handlers are served independently of that worker
+  (`ThreadPoolExecutor(max_workers=1)`). One reservation covers intake,
+  submission and execution. Another upload gets 409 before a body read. HTTP request handlers are served independently of that worker
   (the sync handlers `/status`, `/download`, `/health`, `/` run in Starlette's
   threadpool; `/upload` is `async`), so they never block on the running pipeline.
 - `webapp.py` guards the **in-memory registry** with `_jobs_lock`. The
@@ -124,15 +124,16 @@ isolated test environment to exercise these boundaries.
 | `GET /` | Serve the single-page UI | 200 HTML | — |
 | `GET /connect` | Show the MCP address and client steps | 200 HTML | — |
 | `GET /health` | Check the GRCh37 reference bundle | 200 `{ok, commit, dbsnp_ready}` | — |
-| `POST /upload` | Reserve a job and save the inputs | 202 `{job_id}` | 400 invalid input, 409 volume busy, 413 over cap, 422 invalid form, 503 unavailable |
+| `POST /upload` | Reserve a job and save the inputs | 202 `{job_id}` | 400 invalid input, 408 timeout, 409 busy, 413 over cap, 422 invalid flag, 503 unavailable, 507 capacity |
 | `GET /status/{job_id}` | Poll progress | 200 job JSON (§7) | 404 unknown job, 503 busy |
-| `GET /download/{job_id}/{artifact}` | Retrieve an eligible file | 200 or 206 | 404 unavailable, 416 unsatisfiable range, 503 temporary failure, 507 insufficient space |
+| `GET /download/{job_id}/{artifact}` | Retrieve an eligible file | 200 or 206 | 404 unavailable, 409 busy, 416 unsatisfiable range, 503 temporary failure, 507 insufficient space |
 | `GET /current` | Distinguish progress from active selection | 200 `{job_id, active_job_id, selection_state}` | 503 busy |
 | `POST /clean` | Clear selection and remove uploads | 200 `{ok, removed}` | 409 live job or volume busy, 503 cleanup failure |
 
 ## 3. Upload handling (`POST /upload`)
 
-1. Accept a single-sample VCF in `file`, optional BED in `coverage` and
+1. Authenticate and acquire the upload reservation before reading multipart
+   data. Accept a single-sample VCF in `file`, optional BED in `coverage` and
    optional `name`, `sex` and `age`. Validate demographics and keep-awake
    settings before reserving a job. When enabled the keep-awake interval
    must be finite and positive. Startup checks it too.
@@ -150,6 +151,83 @@ isolated test environment to exercise these boundaries.
    A failed or cancelled worker reaches a terminal state while the process
    survives. Failure during keep-awake teardown cannot undo a publication
    that already succeeded.
+
+### Capacity and recovery
+
+The authenticated request handler parses the body directly in blocks of
+at most 64 KiB. It accepts each named field once, with up to 4 KiB per
+text field, 16 KiB per part header and a 70-byte boundary. Allow 1 MiB
+total overhead and 1,001 MiB total wire bytes, counting actual chunks
+even without a length. Reject inconsistent framing. Use a 60-second
+idle read and one hour for intake. Spools use unnamed files in uploads.
+Before acceptance, read each saved input through EOF, including every
+gzip or BGZF member. Require valid checksums, at most 4 GiB decoded,
+262,144 decoder iterations, 1 MiB per line, 8 MiB of headers and
+256 declared contigs per file. A file under the wire cap can still fail.
+
+[Admission](../mcp_server/admission.py) installs a promise under a process
+mutex, then probes the filesystem outside the mutex. Concurrent probes
+count each other's full promises. No admission mutex spans I/O or another
+lock acquisition. Group charges by device, include allocation rounding,
+and compare unprivileged free bytes and inodes independently. Recheck
+before saving, child launches, database commits, publication and backup.
+A lost reservation, unknown storage, nested mount or unexpected link
+blocks work. Keep one slot each for upload, refresh and export. Cleanup
+conflicts with all three. Hold shared job locks through artifact streaming.
+
+| Reservation | Bytes | Inodes |
+|---|---:|---:|
+| Upload including result database up to 2 GiB | 8 GiB | 8,192 |
+| Multipart spill | 1 GiB | 8 |
+| Transient work per upload or refresh | 4 GiB | 1,024 |
+| Managed or direct score refresh | 3 GiB | 128 |
+| Export of pinned image up to 2 GiB | Twice the image plus 16 MiB | 32 |
+| Control files | 16 MiB | 128 |
+| Untouched headroom per device | 1 GiB | 2,048 |
+
+Count all jobs including legacy, failed, interrupted and promised uploads.
+Keep at most **32** within **16 GiB and 16,384 inodes**. This adjusts the
+[worksheet](plans/upload-capacity.md) count to retain a full set of small
+permission and index combinations. The byte and inode ceilings still apply
+independently. Count both logical and allocated sizes conservatively. A
+pending job uses its full reservation exactly once. Reserve permanent
+refresh growth as well. Recount from disk on each admission, including
+residue after cancellation, death or partial cleanup. Never evict a job.
+
+The supported service uses the shipped scripts and local Linux filesystems.
+The launcher sets a hard inherited file-size limit before each writer
+starts. It divides remaining job bytes among the maximum possible files
+and reserves inodes first. Keep 16 MiB and 32 entries for control writes,
+logs, directories, locks and publication. Use up to eight growing files
+per step including the log, database, journal, staging files, reports and
+renames. Charge a separate XML for each input row and enforce that count.
+Limit full-text fetching to four workers. Run annotation on one CPU in
+single-pass mode to bound its intermediate files to the normalized data,
+two data/index pairs including final output and shell scratch. Archive
+creation has one destination. The refresh ceiling accounts separately for
+database, journal or WAL and shared memory. Large databases can exceed a
+stage limit even when below the result ceiling. Python children keep
+SQLite temporary tables in memory. All child temp paths point at the job
+or refresh directory. An optional write or storage-limit failure stops
+activation. The worker has a 24-hour overall deadline in addition to
+individual step timeouts.
+
+Verify actual quotas, free blocks and inodes, shared backing stores,
+temporary mounts, elapsed time, memory and maximum concurrent use on an
+approved disposable equivalent before deployment. Bound any buffering
+proxy independently. Keep other writers isolated. An additional quota
+or outside allocation can cause an earlier failure. Changing scripts,
+fan-out, SQLite settings, temp locations or deployment topology requires
+reviewing these write counts and limits. A different layout needs equivalent
+containment. These defaults provide no production sizing approval.
+
+On 409 wait for the in-flight work. On 507 inspect the indicated limit,
+both free counters and quotas. Finish downloads and verify backups and
+retention obligations before deliberately clearing anything. On 503
+verify ownership, selection and storage. Check current status after a
+disconnect. Startup takes the volume lock before journal and snapshot
+recovery. Reprocess interrupted jobs from verified originals with fresh
+subject details and permissions. Never replay a bookmark automatically.
 
 ## 4. Job lifecycle (`run_job`, on the worker thread)
 
@@ -226,8 +304,9 @@ permission enables another stage. `pmid_metadata.py` and `pmc_fulltext.py`
 require verified PMIDs and can run independently. Full text can reuse
 verified metadata. An explicit no-hit remains distinct from a failed lookup.
 
-The worker passes `--skip-sites` to `prepare_catalogs.py`. Operators prepare
-frequency sites separately. A configured keep-awake health request is
+The worker passes `--skip-sites` to `prepare_catalogs.py` and prevents
+SNPedia copy, removal and replacement. Operators prepare frequency sites
+and genosets offline. A required derivation fails the optional catalog step. A configured keep-awake health request is
 independent of literature processing. Standalone operator scripts have
 their own command-line behavior.
 
@@ -292,10 +371,10 @@ Operators still need the installation checksums and release versions.
   `bcftools query` format string that always emits the core columns + `GT`, and
   conditionally `DP` / `GQ` only if those tags exist (absent → `NULL`).
 - Spawns `bcftools query` and consumes stdout line-by-line, inserting in batches
-  of `INSERT_BATCH`. **stderr is redirected to a temp file** (not a pipe), read
-  only on non-zero exit, so a chatty VCF cannot fill a pipe buffer and deadlock
-  the worker.
-- Uses `PRAGMA journal_mode=MEMORY` + `synchronous=OFF` inside a temporary
+  of at most `INSERT_BATCH`. Reject query records above 16 Mi characters.
+  Discard query stderr and check the exit code to avoid a diagnostic spool.
+- Uses `PRAGMA journal_mode=MEMORY`, `temp_store=MEMORY`,
+  `synchronous=FULL` and a database page limit inside a temporary
   subdirectory. A successful parse atomically replaces the target after
   `bcftools query` exits successfully and the database is closed. An error
   leaves the previous file intact.
@@ -433,8 +512,8 @@ publication IDs. This download never activates the job.
 Each request builds a fresh snapshot with a strong SHA-256 ETag. Resume using
 one byte range and the exact quoted tag in `If-Range`. A matching unsatisfiable
 range returns 416. A missing, weak or stale validator yields a complete 200
-response. Replace any partial file when receiving 200. Budget one logical
-database copy per concurrent transfer plus room for writes and journals.
+response. Replace any partial file when receiving 200. Reserve the export allowance from
+the pinned page count and size, including committed WAL pages.
 An unlinked copy occupies space until the stream closes. Startup removes
 abandoned scratch directories while leaving active builds alone.
 
@@ -492,8 +571,8 @@ uploads/<job_id>/
 ```
 
 The literature files are present only when those steps ran and produced output.
-`annotate_vcf.sh` keeps its PASS+norm intermediate in its own tmpdir, so no
-intermediate is ever left in the job dir to clean up.
+`annotate_vcf.sh` uses private scratch inside the job directory. A killed
+worker can leave charged intermediate files there.
 
 Repo-level data the app reads at fixed paths (both gitignored, regenerable):
 

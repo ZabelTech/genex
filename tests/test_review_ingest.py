@@ -839,6 +839,7 @@ class IngestReview(unittest.TestCase):
         source.write_text(VCF.replace(":30", ":.").replace("\tLowQual\t", "\tPASS\t"))
 
         def run(command, **kwargs):
+            command = command[7:]
             if Path(command[1]).name == "estimate_callable_regions.py":
                 rc = estimate_callable_regions.main(
                     [str(directory / command[2]), command[3], str(directory / command[4])])
@@ -898,6 +899,7 @@ class IngestReview(unittest.TestCase):
 
             def run(command, **kwargs):
                 from tests.test_optional_outputs import successful_step
+                command = command[7:]
                 if command[0] == "tar":
                     import gzip
                     Path(command[command.index("-cf") + 1]).write_bytes(gzip.compress(b"synthetic"))

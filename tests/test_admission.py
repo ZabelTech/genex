@@ -1,0 +1,427 @@
+"""Finite, synthetic fault probes for request and disk limits."""
+import asyncio
+import errno
+import gzip
+import signal
+import subprocess
+import sys
+from dataclasses import replace
+import os
+import sqlite3
+import tempfile
+import threading
+import unittest
+from concurrent.futures import Future
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+
+import webapp
+from mcp_server import admission, publication
+
+BOUNDARY = "synthetic"
+TYPE = f"multipart/form-data; boundary={BOUNDARY}"
+
+
+def body(*parts):
+    result = []
+    for field, value in parts:
+        name = f'; filename="{field}.vcf"' if field in ("file", "coverage") else ""
+        result.append(f'--{BOUNDARY}\r\nContent-Disposition: form-data; name="{field}"{name}\r\n\r\n'.encode()
+                      + value + b"\r\n")
+    return b"".join(result) + f"--{BOUNDARY}--\r\n".encode()
+
+
+class AdmissionTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.uploads = self.root / "uploads"
+        self.enterContext(patch.object(webapp, "UPLOADS", self.uploads))
+        self.enterContext(patch.object(webapp, "_jobs", {}))
+        self.enterContext(patch.dict(os.environ, GENOSCOPE_REQUIRE_AUTH="0", GENOME_DB=""))
+        self.future = Future()
+        self.enterContext(patch.object(webapp._executor, "submit", return_value=self.future))
+        self.addCleanup(lambda: self.future.cancel())
+        self.http = TestClient(webapp.app)
+        self.addCleanup(self.http.close)
+        job = self.uploads / "old"
+        job.mkdir(parents=True)
+        self.path = job / "result.sqlite"
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.executescript(webapp.DDL)
+            db.execute("INSERT INTO meta VALUES ('build','GRCh37'),('published_ns','pending')")
+        self.old = publication.publish(job)
+
+    def post(self, payload):
+        return self.http.post("/upload", content=payload, headers={"content-type": TYPE})
+
+    async def stream(self, data, headers=()):
+        received, sent = [], []
+        scope = {"type": "http", "method": "POST", "path": "/upload", "query_string": b"",
+                 "scheme": "http", "server": ("testserver", 80),
+                 "headers": [(b"content-type", TYPE.encode()), *headers]}
+
+        async def receive():
+            received.append(True)
+            index = len(received) - 1
+            if index >= len(data):
+                return {"type": "http.disconnect"}
+            return {"type": "http.request", "body": data[index], "more_body": index + 1 < len(data)}
+
+        async def send(message):
+            sent.append(message)
+
+        await webapp.app(scope, receive, send)
+        return sent[0]["status"], len(received)
+
+    def test_one_upload_before_parser_even_chunked(self):
+        data = body(("file", b"first"))
+        self.assertEqual(self.post(data).status_code, 202)
+        self.assertEqual(asyncio.run(self.stream([data])), (409, 0))
+        self.assertEqual(publication.resolve(self.uploads), self.old)
+
+    def test_one_unlinked_snapshot_through_last_close(self):
+        response = webapp.download("old", "sqlite")
+        stream, _ = response._prepare(threading.Event())
+        with stream:
+            self.assertEqual(os.fstat(stream.fileno()).st_nlink, 0)
+            self.assertEqual(self.http.get("/download/old/sqlite").status_code, 409)
+            self.assertEqual(self.http.post("/clean").status_code, 409)
+        self.assertEqual(self.http.get("/download/old/sqlite").status_code, 200)
+        self.assertEqual(publication.resolve(self.uploads), self.old)
+
+    def test_unknown_and_duplicate_parts_are_not_spooled(self):
+        for field in ("file", "unknown"):
+            with self.subTest(field=field):
+                self.assertEqual(self.post(body(("file", b"one"), (field, b"two"))).status_code, 400)
+        self.assertFalse(webapp._jobs)
+
+    def test_auth_then_busy_then_cancel_cleans_unnamed_spool(self):
+        partial = body(("file", b"x" * 77777))[:-18]
+        data = body(("file", b"sample"))
+        with patch.dict(os.environ, GENOSCOPE_REQUIRE_AUTH="1"):
+            self.assertEqual(asyncio.run(self.stream([data])), (401, 0))
+
+        async def race():
+            started = asyncio.Event()
+            blocked = asyncio.Event()
+            scope = {"type": "http", "method": "POST", "path": "/upload", "query_string": b"",
+                     "headers": [(b"content-type", TYPE.encode()), (b"transfer-encoding", b"chunked")]}
+
+            async def receive():
+                if not started.is_set():
+                    started.set()
+                    return {"type": "http.request", "body": partial, "more_body": True}
+                await blocked.wait()
+
+            async def send(message):
+                self.fail(message)
+
+            winner = asyncio.create_task(webapp.app(scope, receive, send))
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+                self.assertEqual(await self.stream([data]), (409, 0))
+                with self.assertRaises(webapp.HTTPException) as busy:
+                    webapp.clean()
+                self.assertEqual(busy.exception.status_code, 409)
+            finally:
+                winner.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await winner
+
+        handles = []
+        create = tempfile.TemporaryFile
+
+        def spool(**kwargs):
+            self.assertEqual(kwargs["dir"], self.uploads)
+            handles.append(create(**kwargs))
+            return handles[-1]
+
+        with patch.object(tempfile, "TemporaryFile", side_effect=spool):
+            asyncio.run(race())
+        self.assertEqual(len(handles), 1)
+        self.assertTrue(handles[0].closed)
+        self.assertFalse(webapp._jobs)
+        self.assertEqual(self.post(data).status_code, 202)
+
+    def test_wire_limits_and_chunk_boundaries(self):
+        data = body(("file", b"1234"), ("coverage", b"1234"))
+        cap = len(data) - 8
+        with patch.object(admission, "limits", replace(admission.limits, file=4, framing=cap)):
+            self.assertEqual(self.post(body(("file", b"12345"))).status_code, 413)
+            for size, expected in ((len(data) + 1, 413), (1, 400), (-1, 400)):
+                headers = [(b"content-length", str(size).encode())]
+                self.assertEqual(asyncio.run(self.stream([data], headers))[0], expected)
+            headers = [(b"content-length", b"1"), (b"transfer-encoding", b"chunked")]
+            self.assertEqual(asyncio.run(self.stream([data], headers)), (400, 0))
+            short = body(("file", b"x"))
+            wrong = [(b"content-length", str(len(short) + 1).encode())]
+            self.assertEqual(asyncio.run(self.stream([short], wrong))[0], 400)
+            self.assertEqual(asyncio.run(self.stream([data + b"x"]))[0], 413)
+            self.assertEqual(asyncio.run(self.stream([data[:-3]]))[0], 400)
+            self.assertFalse(webapp._jobs)
+            self.assertEqual(asyncio.run(self.stream([bytes([b]) for b in data]))[0], 202)
+
+    def test_expanding_inputs_and_fields(self):
+        member = gzip.compress(b"x\n" * 4)
+        for key in ("file", "coverage"):
+            for payload, expected in [(member + member[:-1], 400), (member + b"bad", 400),
+                                      (member + gzip.compress(b"z" * 9), 413),
+                                      (member + member + member, 413)]:
+                with self.subTest(key=key, expected=expected):
+                    parts = [("file", b"ok")] if key == "coverage" else []
+                    with patch.object(admission, "limits", replace(admission.limits, decoded=16, line=8)):
+                        self.assertEqual(self.post(body(*parts, (key, payload))).status_code, expected)
+        self.assertFalse(webapp._jobs)
+        self.assertEqual(self.post(body(("file", b"x"), ("age", b"2" * 4097))).status_code, 413)
+        self.assertEqual(self.post(body(("file", b"x"), ("remote_dbsnp", b"on"),
+                                        ("remote_dbsnp", b"no"))).status_code, 400)
+        self.assertEqual(self.post(body(("file", b"x")).replace(b"file.vcf", b"x" * 20000)).status_code, 413)
+        with patch.object(admission, "limits", replace(admission.limits, decoded=16)):
+            self.assertEqual(self.post(body(("file", member + member))).status_code, 202)
+
+    def test_disk_inode_retention_and_stale_release(self):
+        payload = body(("file", b"ok"))
+        limits = admission.limits
+        cost, count = admission.Lease(self.uploads, "upload")._cost()
+        size = limits.headroom + 16 * admission.MiB + cost + count * 4096
+        inodes = limits.spare + 128 + count
+        for space, files in ((size - 1, inodes), (size, inodes - 1)):
+            with patch.object(admission, "probe", return_value=(space, files, 4096)):
+                self.assertEqual(asyncio.run(self.stream([payload])), (507, 0))
+        with patch.object(admission, "probe", side_effect=OSError):
+            self.assertEqual(asyncio.run(self.stream([payload])), (503, 0))
+        for limits in (replace(limits, jobs=1), replace(limits, retained=limits.job),
+                       replace(limits, inodes=limits.files)):
+            with patch.object(admission, "limits", limits):
+                self.assertEqual(asyncio.run(self.stream([payload])), (507, 0))
+        self.assertEqual(publication.resolve(self.uploads), self.old)
+        with patch.object(admission, "probe", return_value=(size, inodes, 4096)):
+            with admission.hold(self.uploads, "upload") as first:
+                with self.assertRaises(admission.Full):
+                    with admission.hold(self.uploads, "export", image=4096):
+                        self.fail("overcommitted shared device")
+            with admission.hold(self.uploads, "upload"):
+                first.release()
+                self.assertEqual(asyncio.run(self.stream([payload])), (409, 0))
+            self.assertEqual(self.post(payload).status_code, 202)
+
+    def test_pressure_drop_or_quota_error_before_submit(self):
+        data = body(("file", b"ok"))
+        enough = (64 * admission.GiB, 100000, 4096)
+        with patch.object(admission, "probe", side_effect=[enough, enough, (0, 0, 4096)]):
+            self.assertEqual(self.post(data).status_code, 507)
+        with patch.object(webapp.Enrichment, "save", side_effect=OSError(errno.EDQUOT, "quota")):
+            self.assertEqual(self.post(data).status_code, 507)
+        self.assertFalse(webapp._jobs)
+        self.assertEqual([p for p in self.uploads.iterdir() if p.is_dir()], [self.path.parent])
+        self.assertEqual(publication.resolve(self.uploads), self.old)
+        self.assertEqual(self.post(data).status_code, 202)
+
+    def test_snapshot_limit_and_readers(self):
+        with patch.object(admission, "limits", replace(admission.limits, database=4096)):
+            self.assertEqual(self.http.get("/download/old/sqlite").status_code, 507)
+        path = self.path.parent / "input.rsid.vcf.gz"
+        path.write_bytes(b"synthetic")
+        download = webapp.download("old", "vcf")
+        messages = []
+
+        async def send(message):
+            with self.assertRaises(webapp.HTTPException) as busy:
+                webapp.clean()
+            self.assertEqual(busy.exception.status_code, 409)
+            messages.append(message)
+
+        asyncio.run(download({"type": "http", "method": "GET", "headers": []}, None, send))
+        self.assertEqual(messages[-1]["body"], b"synthetic")
+        self.assertEqual(publication.resolve(self.uploads), self.old)
+
+    def test_child_enforced_file_size_count_and_no_catalog_derivation(self):
+        directory = self.uploads / "work"
+        directory.mkdir()
+        script = self.root / "writer.py"
+        script.write_text("import tempfile, pathlib\n"
+                          "assert pathlib.Path(tempfile.gettempdir()) == pathlib.Path.cwd()\n"
+                          "try: pathlib.Path('large').write_bytes(b'x' * 8193)\n"
+                          "except OSError: pass\n")
+        with patch.object(admission, "limits", replace(admission.limits, database=8192)):
+            with self.assertRaises(admission.Full):
+                webapp._safe_step("work", "metadata", directory / "run.log", directory,
+                                  lambda *_: None, str(script))
+        self.assertLessEqual((directory / "large").stat().st_size, 8192)
+        script.write_text("from pathlib import Path\n"
+                          "for n in range(2): Path(str(n)+'.xml').write_text('x')\n")
+        result = subprocess.run([*admission.prefix(directory, "fulltext", articles=1),
+                                 sys.executable, script], cwd=directory, timeout=10)
+        with self.assertRaises(admission.Full):
+            admission.check_exit(result.returncode)
+        self.assertEqual(len(list(directory.glob("*.xml"))), 1)
+        command = admission.prefix(directory, "annotate")
+        result = subprocess.run([*command, "bash", "-c", 'echo "$(nproc):$TMPDIR"'],
+                                capture_output=True, text=True, timeout=10, check=True)
+        self.assertEqual(result.stdout.strip(), f"1:{directory}")
+        catalog = self.root / "catalog.db"
+        with closing(sqlite3.connect(catalog)) as db, db:
+            db.execute("CREATE TABLE snpedia_pages(k TEXT)")
+        before = catalog.read_bytes()
+        with patch.dict(os.environ, SNPEDIA_DB=str(catalog)):
+            status = webapp._run_step("work", "catalogs", directory / "run.log", directory,
+                                      "prepare_catalogs.py", "--skip-sites")
+        self.assertEqual(status, 1)
+        self.assertEqual(catalog.read_bytes(), before)
+        self.assertFalse((self.root / "catalog.db.genosets.tmp").exists())
+
+    def test_killed_worker_recounts_retained_permissions_without_replay(self):
+        script = """
+import asyncio, io, os, signal, sys, threading
+from pathlib import Path
+import webapp
+webapp.UPLOADS = Path(sys.argv[1])
+def halt(job, source):
+    print(job, flush=True)
+    signal.pause()
+webapp._run_job_body = halt
+asyncio.run(webapp.upload(webapp.UploadFile(io.BytesIO(b'sample'), filename='test.vcf'), remote_dbsnp=True))
+threading.Event().wait()
+"""
+        child = subprocess.Popen([sys.executable, "-c", script, str(self.uploads)], stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, text=True)
+        try:
+            import select
+            self.assertTrue(select.select([child.stdout], [], [], 20)[0])
+            job = child.stdout.readline().strip()
+            self.assertRegex(job, r"^[0-9a-f]{32}$")
+        finally:
+            child.kill()
+            child.wait(10)
+            child.stdout.close()
+        self.assertEqual(child.returncode, -signal.SIGKILL)
+        for _ in range(2):
+            webapp.sqlite_export.recover(self.uploads)
+            self.assertEqual(publication.resolve(self.uploads), self.old)
+            self.assertEqual(webapp.current()["job_id"], job)
+            status = self.http.get("/status/" + job).json()
+            self.assertEqual((status["state"], status["downloads"]), ("error", []))
+            self.assertTrue(webapp.Enrichment.load(self.uploads / job).remote_dbsnp)
+        with patch.object(admission, "limits", replace(admission.limits, jobs=2)):
+            self.assertEqual(self.post(body(("file", b"retry"))).status_code, 507)
+        retry = self.post(body(("file", b"retry")))
+        self.assertEqual(retry.status_code, 202)
+        self.assertFalse(webapp.Enrichment.load(self.uploads / retry.json()["job_id"]).remote_dbsnp)
+
+    def test_idle_upload_times_out_and_never_queues(self):
+        async def stalled():
+            scope = {"type": "http", "method": "POST", "path": "/upload", "query_string": b"",
+                     "headers": [(b"content-type", TYPE.encode())]}
+            messages = []
+
+            async def receive():
+                await asyncio.Event().wait()
+
+            async def send(message):
+                messages.append(message)
+
+            await asyncio.wait_for(webapp.app(scope, receive, send), 5)
+            self.assertEqual(messages[0]["status"], 408)
+
+        with patch.object(admission, "limits", replace(admission.limits, idle=1)):
+            asyncio.run(stalled())
+        self.assertFalse(webapp._jobs)
+        self.assertEqual(self.post(body(("file", b"retry"))).status_code, 202)
+
+    def test_running_worker_keeps_slot_even_during_registry_reset(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        def run(job, path):
+            entered.set()
+            release.wait(10)
+            webapp._set(job, state="error")
+
+        data = body(("file", b"data"))
+        with ThreadPoolExecutor(max_workers=1) as pool, patch.object(webapp, "_executor", pool), \
+                patch.object(webapp, "_run_job_body", run):
+            try:
+                self.assertEqual(self.post(data).status_code, 202)
+                self.assertTrue(entered.wait(5))
+                with webapp._jobs_lock:
+                    webapp._jobs.clear()
+                self.assertEqual(asyncio.run(self.stream([data])), (409, 0))
+            finally:
+                release.set()
+        self.assertEqual(self.post(data).status_code, 202)
+
+    def test_storage_loss_inside_optional_work_aborts_pending_publication(self):
+        from tests.test_review_ingest import VCF, synthetic_annotation
+
+        job = self.uploads / "pending"
+        job.mkdir()
+        source = job / "input.vcf"
+        source.write_text(VCF)
+
+        def step(job_id, phase, *args):
+            if phase == "allele_freq":
+                raise OSError(errno.ENOSPC, "injected")
+            return 0
+
+        with admission.hold(self.uploads, "upload", directory=job), synthetic_annotation(job), \
+                patch.object(webapp, "_run_step", step):
+            webapp._run_job_body(job.name, source)
+        status = self.http.get("/status/pending").json()
+        self.assertEqual((status["state"], status["downloads"]), ("error", []))
+        self.assertIn("Storage", status["message"])
+        self.assertEqual(publication.resolve(self.uploads), self.old)
+
+    def test_refresh_accounts_for_growth_and_releases_after_failure(self):
+        from mcp_server import prs_refresh
+
+        with patch.object(admission, "limits", replace(admission.limits, retained=admission.limits.refresh)):
+            with self.assertRaises(admission.Full):
+                with publication.refresh_writer(self.path):
+                    self.fail("overcommitted permanent refresh growth")
+        with patch.object(admission, "probe", return_value=(0, 0, 4096)):
+            with self.assertRaises(admission.Full):
+                with publication.refresh_writer(self.root / "direct.db"):
+                    self.fail("overcommitted direct genome")
+        with self.assertRaisesRegex(RuntimeError, "injected"):
+            with publication.refresh_writer(self.path):
+                self.assertTrue(prs_refresh.command_prefix.get())
+                with self.assertRaises(BlockingIOError):
+                    with publication.refresh_writer(self.path):
+                        self.fail("overlapping refresh")
+                raise RuntimeError("injected")
+        self.assertFalse(prs_refresh.command_prefix.get())
+        with publication.refresh_writer(self.path):
+            self.assertTrue(prs_refresh.command_prefix.get())
+
+    def test_reject_changed_or_unknown_storage_without_following_links(self):
+        with self.assertRaises(ValueError):
+            replace(admission.limits, jobs=0)
+        data = body(("file", b"data"))
+        link = self.uploads / "old" / "link"
+        link.symlink_to(self.root)
+        self.assertEqual(asyncio.run(self.stream([data])), (503, 0))
+        link.unlink()
+        with admission.hold(self.uploads, "upload") as lease:
+            alias = self.root / "alias"
+            alias.symlink_to(self.uploads)
+            with self.assertRaises(BlockingIOError):
+                with admission.hold(alias, "upload"):
+                    self.fail("aliased uploads bypassed slot")
+            with patch.object(admission, "identity", return_value=(-1, -1)):
+                with self.assertRaises(OSError):
+                    lease.check()
+        self.assertEqual(self.post(data).status_code, 202)
+
+    def test_browser_empty_optional_file_does_not_authorize_payload(self):
+        def form(value):
+            return body(("file", b"sample"), ("coverage", value)).replace(b"coverage.vcf", b"")
+
+        self.assertEqual(self.post(form(b"unexpected")).status_code, 400)
+        response = self.post(form(b""))
+        self.assertEqual(response.status_code, 202)
+        self.assertIsNone(webapp._coverage_track(self.uploads / response.json()["job_id"]))

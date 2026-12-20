@@ -13,6 +13,7 @@ bundle is an offline operator task.
 from __future__ import annotations
 
 import asyncio
+import zlib
 import json
 import logging
 import os
@@ -33,19 +34,20 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
-from typing import IO, Annotated, Literal, Unpack
+from typing import IO, Literal, Unpack
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.templating import Jinja2Templates
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 import ncbi_eutils as ncbi
 import sqlite_export
-from mcp_server import artifacts, config, prs_lock, prs_refresh, publication, variant_identity
+from mcp_server import admission, artifacts, config, prs_lock, prs_refresh, publication, variant_identity
 from mcp_server.errors import GenoscopeError
 from upload_jobs import (
+    read_form,
     Demographics, Enrichment, Job, JobFields, JobState, Outcome, Phase, SubmittedJob, TerminalJob,
     job_record, phase_view,
 )
@@ -82,7 +84,7 @@ def _header_lines(vcf: Path) -> list[str]:
     """Return the VCF header lines, or raise if bcftools can't read it."""
     out = subprocess.run(
         ["bcftools", "view", "-h", str(vcf)],
-        capture_output=True, text=True, check=True,
+        capture_output=True, text=True, check=True, timeout=PIPELINE_TIMEOUT,
     )
     return out.stdout.splitlines()
 
@@ -288,7 +290,8 @@ def _job_status(job_id: str) -> Job:
     else:
         if isinstance(stamp, int):
             return j or {"state": "done", "message": "(recovered from disk)"}
-        message = "Incomplete or unavailable result. Reprocess the original VCF."
+        message = ("Incomplete or unavailable result. Check the active selection and storage. "
+                   "Reprocess the original VCF with explicit permissions.")
     if j is None:
         return {"state": "error", "message": message}
     j["message"] = message
@@ -384,33 +387,33 @@ def parse_to_sqlite(
         staged = Path(tmp) / db_path.name
         bundle = variant_identity.annotation_bundle(header) if annotated else None
         counts = _write_variants(vcf, staged, meta, header, progress_cb, bundle)
+        admission.recheck(db_path.parent)
         staged.replace(db_path)
         return counts
 
 
 @contextmanager
 def _query_lines(vcf: Path, fmt: str) -> Iterator[IO[str]]:
-    # A stderr pipe could fill up while we stream stdout. Collect it separately
-    # and read it only after waiting for the exit status.
-    with tempfile.TemporaryFile() as errors:
-        proc = subprocess.Popen(
-            ["bcftools", "query", "-f", fmt, str(vcf)],
-            stdout=subprocess.PIPE, stderr=errors, text=True,
-        )
-        assert proc.stdout is not None
-        try:
-            yield proc.stdout
-        except BaseException:
-            # A malformed row or SQLite error can end iteration before EOF.
-            proc.kill()
-            raise
-        finally:
-            proc.stdout.close()
-            rc = proc.wait()
-        if rc != 0:
-            errors.seek(0)
-            err = errors.read().decode(errors="replace").strip()
-            raise RuntimeError(f"bcftools query failed (rc={rc}): {err}")
+    # Never spool attacker-controlled diagnostics on the system temp mount.
+    seconds = admission.timeout(vcf.parent, PIPELINE_TIMEOUT)
+    proc = subprocess.Popen(
+        ["bcftools", "query", "-f", fmt, str(vcf)],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+    )
+    assert proc.stdout is not None
+    watchdog = threading.Timer(seconds, lambda: proc.kill())
+    try:
+        watchdog.start()
+        yield proc.stdout
+    except BaseException:
+        proc.kill()
+        raise
+    finally:
+        proc.stdout.close()
+        rc = proc.wait()
+        watchdog.cancel()
+    if rc != 0:
+        raise RuntimeError(f"bcftools query failed (rc={rc})")
 
 
 def _require_declared_contigs(vcf: Path, contigs: dict[str, int | None]) -> None:
@@ -453,15 +456,25 @@ def _write_variants(
 
     conn = sqlite3.connect(str(db_path))
     try:
+        limit = admission.allowance(db_path.parent.parent, 1)
+        pages = limit // conn.execute("PRAGMA page_size").fetchone()[0]
+        if pages < 1:
+            raise admission.Full("result database")
+        conn.execute(f"PRAGMA max_page_count={pages}")
+        conn.execute("PRAGMA temp_store=MEMORY")
         conn.execute("PRAGMA journal_mode=MEMORY")
-        conn.execute("PRAGMA synchronous=OFF")
+        conn.execute("PRAGMA synchronous=FULL")
         conn.executescript(DDL)
 
         total = with_rsid = 0
         with _query_lines(vcf, fmt) as lines:
             batch: list[_VariantRow] = []
             aliases: list[tuple[str, int]] = []
-            for line in lines:
+            batch_bytes = 0
+            for line in iter(lambda: lines.readline(16 * admission.MiB + 1), ""):
+                if len(line) > 16 * admission.MiB:
+                    raise admission.Full("query record")
+                batch_bytes += len(line)
                 line = line.rstrip("\n")
                 if not line:
                     continue
@@ -480,7 +493,9 @@ def _write_variants(
                               submitted, status, ref, alt, _float_or_none(qual), filt,
                               _none_if_dot(gt), dp, gq, info))
                 aliases.extend((alias, total) for alias in matches[1:])
-                if len(batch) >= INSERT_BATCH:
+                if len(batch) >= INSERT_BATCH or batch_bytes >= 16 * admission.MiB:
+                    batch_bytes = 0
+                    admission.timeout(db_path.parent.parent, PIPELINE_TIMEOUT)
                     _insert_variants(conn, batch, aliases)
                     if progress_cb:
                         progress_cb(total)
@@ -499,6 +514,7 @@ def _write_variants(
         }
         conn.executemany("INSERT INTO meta(key,value) VALUES (?,?)",
                          list(meta_rows.items()))
+        admission.recheck(db_path.parent.parent)
         conn.commit()
         return total, with_rsid
     finally:
@@ -526,13 +542,27 @@ def _run_step(job_id: str, phase: Phase, log_path: Path, job_dir: Path,
     run log. Inherits the environment (NCBI_EMAIL/NCBI_API_KEY). Returns the rc."""
     _enter_phase(job_id, phase)
     timeout = prs_refresh.PRS_TIMEOUT if phase == Phase.PRS_PRECOMPUTE else LIT_TIMEOUT
+    articles = 0
+    if phase == Phase.FULLTEXT:
+        with (job_dir / "pmids.tsv").open("rb") as rows:
+            for _ in rows:
+                articles += 1
+                if articles > admission.limits.files:
+                    raise admission.Full("full text")
+    command = admission.prefix(job_dir, phase, articles=articles)
     with prs_lock.volume(job_dir.parent) as fd, open(log_path, "a") as logfh:
+        if logfh.tell() >= 4 * admission.MiB:
+            raise admission.Full("log")
         logfh.write(f"\n=== {phase}: {script} {' '.join(args)} ===\n")
         logfh.flush()
-        return subprocess.run(
-            [sys.executable, str(SCRIPT_DIR / script), *args],
+        status = subprocess.run(
+            [*command, sys.executable, str(SCRIPT_DIR / script), *args],
             stdout=logfh, stderr=subprocess.STDOUT, cwd=str(job_dir),
-            text=True, timeout=timeout, pass_fds=(fd,), env=prs_lock.child_env((fd,))).returncode
+            text=True, timeout=admission.timeout(job_dir, timeout),
+            pass_fds=(fd,), env=prs_lock.child_env((fd,))).returncode
+    admission.check_exit(status)
+    admission.recheck(job_dir)
+    return status
 
 
 def _safe_step(
@@ -540,12 +570,15 @@ def _safe_step(
     log: Callable[[str], None], script: str, *args: str,
 ) -> Outcome:
     """Run a step and record its outcome. rc 0 -> done, 2 -> skipped (nothing to
-    do), anything else (or an exception/timeout) -> failed. Never raises."""
+    do), other errors -> failed. Storage faults abort publication."""
     try:
         rc = _run_step(job_id, phase, log_path, job_dir, script, *args)
+        admission.check_exit(rc)
         outcome: Outcome = "done" if rc == 0 else ("skipped" if rc == 2 else "failed")
         log(f"{phase}: exit {rc}" if phase in LIT_SCRIPTS else f"{phase}: exit {rc} -> {outcome}")
     except Exception as e:  # noqa: BLE001 — best-effort; degrade this step
+        if admission.storage_fault(e):
+            raise
         outcome = "failed"
         if phase == Phase.PRS_PRECOMPUTE:
             # TimeoutExpired includes the command and filesystem paths.
@@ -572,11 +605,16 @@ def _make_tgz(src_dir: Path, dest: Path) -> None:
     `gzip -1` in a subprocess runs off the GIL at ~15 MB/s (~200x). `tar -C parent
     name` preserves the same `<dir>/...` layout the previous tarfile call produced.
     Both source and destination are private to this attempt."""
-    subprocess.run(
-        ["tar", "-C", str(src_dir.parent), "--use-compress-program", "gzip -1",
+    directory = dest.parent.parent
+    command = admission.prefix(directory, "archive")
+    result = subprocess.run(
+        [*command, "tar", "-C", str(src_dir.parent), "--use-compress-program", "gzip -1",
          "-cf", str(dest), src_dir.name],
-        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-        pass_fds=prs_lock.child_fds(UPLOADS), timeout=LIT_TIMEOUT)
+        check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True,
+        pass_fds=prs_lock.child_fds(UPLOADS), timeout=admission.timeout(directory, LIT_TIMEOUT))
+    if result.returncode:
+        # gzip or tar may translate SIGXFSZ or ENOSPC to an ordinary rc.
+        raise admission.Full("archive")
     with dest.open("rb") as archive:
         if archive.read(3) != b"\x1f\x8b\x08":
             raise ValueError("Missing gzip archive")
@@ -675,6 +713,8 @@ def _run_literature(
             stages[phase] = artifacts.Stage.verified(job_dir, phase, counts)
             return True
         except Exception as exc:
+            if admission.storage_fault(exc):
+                raise
             # Without a final report, no attempted item is confirmed.
             if counts is None and phase != Phase.PMIDS:
                 counts = artifacts.Counts(len(pmids), 0, 0, len(pmids))
@@ -708,10 +748,11 @@ def _run_literature(
         if policy.remote_fulltext:
             # Only a verified metadata DB can be authoritative for PMCID lookup.
             reuse = ["--from-sqlite", "pubmed.sqlite"] if metadata else []
-            run(Phase.FULLTEXT, "pmids.tsv", "--outdir", str(work / "fulltext"), *reuse)
+            run(Phase.FULLTEXT, "pmids.tsv", "--outdir", str(work / "fulltext"), "--workers", "4", *reuse)
     for ph in LIT_SCRIPTS:
         if stages[ph].status == "skipped":
             _finish_phase(job_id, ph, "skipped")
+    admission.recheck(job_dir)
     artifacts.save(job_dir, stages)
     return "Literature: " + ", ".join(f"{ph} {s.status}" for ph, s in stages.items()) + "."
 
@@ -722,7 +763,8 @@ def run_job(job_id: str, input_path: Path) -> None:
         # submit() can enqueue work before failing to start an executor thread.
         # Wait for submission or rollback before touching the job's files.
         job = _get(job_id)
-        if job is None or job["state"] != "queued":
+        if (job is None or job["state"] != "queued" or not job.get("_lease")
+                or job["_lease"] is not admission.current(input_path.parent)):
             return
     try:
         _run_job_body(job_id, input_path)
@@ -743,6 +785,10 @@ def _worker_failed(job_id: str, detail: str | None) -> None:
 
 
 def _upload_finished(job_id: str, future: Future[None]) -> None:
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+        if job and (lease := job.pop("_lease", None)):
+            lease.release()
     if future.cancelled():
         _worker_failed(job_id, "cancelled")
     else:
@@ -766,6 +812,8 @@ class _Upload:
 
     def log(self, msg: str) -> None:
         with prs_lock.volume(self.directory.parent), open(self.log_path, "a") as fh:
+            if fh.tell() + len(msg.encode()) > 4 * admission.MiB:
+                raise admission.Full("log")
             fh.write(msg + "\n")
 
     def step(self, phase: Phase, script: str, *args: str) -> Outcome:
@@ -776,7 +824,7 @@ class _Upload:
         # clear error instead of a generic bcftools "not a readable VCF".
         if self.input_path.name.endswith(".gz"):
             chk = subprocess.run(["gzip", "-t", str(self.input_path)],
-                                 capture_output=True, text=True)
+                                 capture_output=True, text=True, timeout=PIPELINE_TIMEOUT)
             if chk.returncode != 0:
                 msg = ("upload is gzip but corrupt or truncated — re-create it "
                        f"and re-upload ({chk.stderr.strip()})")
@@ -817,8 +865,9 @@ class _Upload:
         # the post-normalization variant count live, while still teeing to run.log.
         self.log(f"Launching annotate_vcf.sh on {input_path.name} ...")
         output = self.directory / _ARTIFACTS["vcf"][0]
+        seconds = admission.timeout(self.directory, PIPELINE_TIMEOUT)
         proc = subprocess.Popen(
-            ["bash", str(ANNOTATE), str(input_path), str(output), str(bundle.fasta), str(bundle.dbsnp)],
+            [*admission.prefix(self.directory, "annotate"), "bash", str(ANNOTATE), str(input_path), str(output), str(bundle.fasta), str(bundle.dbsnp)],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=str(self.directory),
             text=True, bufsize=1, start_new_session=True,
             pass_fds=(prs_lock.service_owner(self.directory.parent),),
@@ -835,12 +884,14 @@ class _Upload:
             timed_out.set()
             _stop_pipeline()
 
-        watchdog = threading.Timer(PIPELINE_TIMEOUT, _kill_on_timeout)
+        watchdog = threading.Timer(seconds, _kill_on_timeout)
         try:
             assert proc.stdout is not None
-            with proc.stdout, open(self.log_path, "a") as logfh:
+            with proc.stdout as output_stream, open(self.log_path, "a") as logfh:
                 watchdog.start()
-                for line in proc.stdout:
+                for line in iter(lambda: output_stream.readline(CHUNK), ""):
+                    if logfh.tell() + len(line.encode()) > 4 * admission.MiB:
+                        raise admission.Full("log")
                     logfh.write(line)
                     logfh.flush()
                     if "=== Stage 1" in line:
@@ -864,6 +915,8 @@ class _Upload:
                 f"pipeline exceeded the {PIPELINE_TIMEOUT // 3600} h timeout "
                 "and was killed; see run.log")
 
+        admission.check_exit(rc)
+        admission.recheck(self.directory)
         warning = self._check_pipeline_exit(rc)
         final = _artifact_path(job_id, "vcf")
         if final is None:
@@ -937,11 +990,14 @@ class _Upload:
         try:
             return _run_literature(self.job_id, self.directory, self.log_path, self.log, with_rsid)
         except Exception as e:  # noqa: BLE001 — never fail the job for lit errors
+            if admission.storage_fault(e):
+                raise
             self.log(f"literature pipeline error: {e}")
             return "Literature: error (see log)."
 
     def process(self) -> str:
         prs_lock.service_owner(self.directory.parent)
+        admission.recheck(self.directory)
         bundle = self.validate()
         final, rc, warning = self.annotate(bundle)
         total, with_rsid = self.build_database(final, _UPLOAD_BUILD, _UPLOAD_STYLE, rc)
@@ -953,6 +1009,7 @@ class _Upload:
         if literature:
             message += " " + literature
         try:
+            admission.recheck(self.directory)
             _publish_result(self.directory)
         except Exception:
             # A failure returning from activation cannot undo a visible switch.
@@ -974,7 +1031,9 @@ def _run_job_body(job_id: str, input_path: Path) -> None:
             try:
                 terminal = {"state": "done", "phase": "done", "message": worker.process()}
             except Exception as exc:
-                terminal = {"state": "error", "message": str(exc)}
+                message = ("Storage limit reached or write failed. Check space and inodes before "
+                           "resubmitting with fresh permissions." if admission.storage_fault(exc) else str(exc))
+                terminal = {"state": "error", "message": message}
                 if not isinstance(exc, _InputRejected):
                     with suppress(OSError):  # even a full volume must release the worker
                         worker.log(f"ERROR: {exc}")
@@ -1063,7 +1122,9 @@ def _read_log_tail(job_dir: Path) -> str:
     log_path = job_dir / "run.log"
     if not log_path.is_file():
         return ""
-    lines = log_path.read_text(errors="replace").splitlines()
+    with log_path.open("rb") as stream:
+        stream.seek(max(0, os.fstat(stream.fileno()).st_size - 65536))
+        lines = stream.read(65536).decode(errors="replace").splitlines()
     return "\n".join(lines[-LOG_TAIL_LINES:])
 
 
@@ -1136,6 +1197,63 @@ def _clean_demographics(name: str | None, sex: str | None,
     return demo
 
 
+def _file_limit() -> int:
+    return min(MAX_UPLOAD_BYTES, admission.limits.file)
+
+
+def _blocks(path: Path, compressed: bool) -> Iterator[bytes]:
+    # zlib checks every member's CRC and size. Bound both compressed work
+    # and inflated output per iteration, even for empty members or long
+    # gzip headers, so cancellation can be observed before the next block.
+    decoder = None
+    with path.open("rb") as stream:
+        while chunk := stream.read(65536):
+            if not compressed:
+                yield chunk
+                continue
+            while chunk:
+                if decoder is None:
+                    decoder = zlib.decompressobj(31)
+                yield decoder.decompress(chunk, 65536)
+                if decoder.eof:
+                    chunk = decoder.unused_data
+                    decoder = None
+                else:
+                    chunk = decoder.unconsumed_tail
+    if decoder is not None:
+        raise HTTPException(400, "Uploaded gzip is corrupt or truncated.")
+
+
+async def _decoded(path: Path, compressed: bool) -> None:
+    limits = admission.limits
+    size = headers = contigs = members = 0
+    partial = b""
+    try:
+        for block in _blocks(path, compressed):
+            await asyncio.sleep(0)
+            size += len(block)
+            members += 1
+            if size > limits.decoded or members > 262144:
+                raise HTTPException(413, "Decoded file or compression work limit exceeded.")
+            rows = (partial + block).split(b"\n")
+            partial = rows.pop()
+            if len(partial) > limits.line:
+                raise HTTPException(413, "Decoded line too long.")
+            for line in rows:
+                if line.startswith(b"#"):
+                    headers += len(line) + 1
+                    contigs += int(line.startswith(b"##contig="))
+                if (len(line) + 1 > limits.line or headers > limits.header or contigs > limits.contigs):
+                    raise HTTPException(413, "Decoded header, contig or line limit exceeded.")
+        if partial.startswith(b"#") and (headers + len(partial) > limits.header or
+                                        contigs + int(partial.startswith(b"##contig=")) > limits.contigs):
+            raise HTTPException(413, "Decoded header or contig limit exceeded.")
+    except zlib.error as exc:
+        raise HTTPException(400, "Uploaded gzip is corrupt or truncated.") from exc
+    if not size:
+        raise HTTPException(400, "Uploaded file is empty.")
+
+
 async def _save_upload(file: UploadFile, job_dir: Path, stem: str, what: str) -> Path:
     """Stream an upload to job_dir/<stem>[.gz], enforcing the size limit. Routed by
     content, not filename: a gzip magic-byte prefix means gzip whatever the
@@ -1151,10 +1269,14 @@ async def _save_upload(file: UploadFile, job_dir: Path, stem: str, what: str) ->
         chunk = first
         while chunk:
             size += len(chunk)
-            if size > MAX_UPLOAD_BYTES:
+            if size > _file_limit():
                 raise HTTPException(413, f"{what} upload exceeds 500 MB limit")
-            out.write(chunk)
+            if out.write(chunk) != len(chunk):
+                raise OSError("Short upload write")
             chunk = await file.read(CHUNK)
+        out.flush()
+        os.fsync(out.fileno())
+    await _decoded(path, is_gz)
     return path
 
 
@@ -1167,22 +1289,52 @@ def _discard_upload(job_id: str, job_dir: Path, cancelled: threading.Event) -> N
         shutil.rmtree(job_dir, ignore_errors=True)
 
 
-_COVERAGE_FILE = File(None)
+def _storage_response(exc: OSError) -> HTTPException:
+    if isinstance(exc, BlockingIOError):
+        return HTTPException(409, "Upload or cleanup in progress. Check current status before retrying.")
+    if admission.storage_fault(exc):
+        area = exc.area if isinstance(exc, admission.Full) else "storage"
+        return HTTPException(507, f"Upload {area} limit reached. Check space and inodes, "
+                            "finish downloads and verify backups before removing any results.")
+    return HTTPException(503, "Cannot verify upload storage. Check current status and storage before retrying.")
 
 
 @app.post("/upload", status_code=202, response_model=None)
+async def receive_upload(request: Request) -> dict[str, str]:
+    try:
+        prs_lock.service_owner(UPLOADS)
+        lease = await asyncio.to_thread(admission.Lease(UPLOADS, "upload").reserve)
+        try:
+            async with asyncio.timeout(admission.limits.intake):
+                with ExitStack() as stack:
+                    form = await read_form(request, stack, UPLOADS, _file_limit())
+                    return await upload(
+                        form.files["file"], form.files.get("coverage"), form.values.get("name"),
+                        form.values.get("sex"), form.values.get("age"),
+                        form.permitted("remote_dbsnp"), form.permitted("remote_metadata"),
+                        form.permitted("remote_fulltext"), lease=lease, spools=stack,
+                    )
+        except BaseException:
+            lease.release()
+            raise
+    except ClientDisconnect as exc:
+        raise HTTPException(400, "Upload interrupted. Check current status before retrying.") from exc
+    except TimeoutError as exc:
+        raise HTTPException(408, "Upload timed out. Check current status and retry.") from exc
+    except OSError as exc:
+        raise _storage_response(exc) from exc
+
+
 async def upload(
     file: UploadFile,
-    coverage: UploadFile | None = _COVERAGE_FILE,
-    name: str | None = Form(None),
-    sex: str | None = Form(None),
-    age: str | None = Form(None),
-    remote_dbsnp: Annotated[bool, Form(
-        description="Send rsIDs to NCBI dbSNP if no local index exists")] = False,
-    remote_metadata: Annotated[bool, Form(
-        description="Send PMIDs to NCBI PubMed")] = False,
-    remote_fulltext: Annotated[bool, Form(
-        description="Send PMIDs to NCBI as needed and PMCIDs to Amazon S3")] = False,
+    coverage: UploadFile | None = None,
+    name: str | None = None,
+    sex: str | None = None,
+    age: str | None = None,
+    remote_dbsnp: bool = False,
+    remote_metadata: bool = False,
+    remote_fulltext: bool = False,
+    *, lease: admission.Lease | None = None, spools: ExitStack | None = None,
 ) -> dict[str, str]:
     if not file or not file.filename:
         raise HTTPException(400, "no file provided")
@@ -1201,49 +1353,68 @@ async def upload(
     cancelled = threading.Event()
 
     def reserve() -> None:
+        nonlocal lease
         try:
             with publication.writer(UPLOADS):
                 if cancelled.is_set():
                     return
+                if lease is None:
+                    lease = admission.Lease(UPLOADS, "upload").reserve()
+                if cancelled.is_set():
+                    lease.release()
+                    return
+                lease.directory = job_dir
+                lease.check()
                 publication.reserve(UPLOADS, job_id)
                 with _jobs_lock:
                     if cancelled.is_set():
                         return
                     job_dir.mkdir()
-                    _jobs[job_id] = SubmittedJob(state="queued", message="queued",
+                    _jobs[job_id] = SubmittedJob(state="queued", message="queued", _lease=lease,
                                                  source_filename=source_filename, **demographics)
         except BlockingIOError as exc:
             raise HTTPException(409, "Upload volume busy. Please retry.") from exc
         except GenoscopeError as exc:
             raise HTTPException(503, "Verify or migrate the active selection before uploading.") from exc
         except OSError as exc:
-            raise HTTPException(503, "Unable to reserve the upload.") from exc
+            raise _storage_response(exc) from exc
 
     # bcftools is the final VCF validator either way (so a VCF named sample.gz /
     # sample.txt / no extension is still accepted); the filename is kept only for
     # display + download naming.
     try:
         await asyncio.to_thread(reserve)
+        assert lease is not None
+        lease.check()
         try:
             Enrichment(remote_dbsnp, remote_metadata, remote_fulltext).save(job_dir)
         except OSError as exc:
-            raise HTTPException(503, "Unable to save upload preferences.") from exc
+            raise _storage_response(exc) from exc
         input_path = await _save_upload(file, job_dir, "input.vcf", "file")
         # Optional coverage/callability BED (e.g. mosdepth --quantize output): saved
         # as callable.bed[.gz] so the pipeline's `callable` phase ingests it before
         # PRS precompute (see _coverage_track, build_callable_regions.py).
         if coverage is not None and coverage.filename:
             await _save_upload(coverage, job_dir, "callable.bed", "coverage file")
-    except BaseException:
+        if spools is not None:
+            spools.close()
+        lease.check()
+    except BaseException as exc:
         # Also release the reservation if the client disconnects mid-stream.
         _discard_upload(job_id, job_dir, cancelled)
+        if lease is not None and spools is None:
+            lease.release()
+        if isinstance(exc, OSError):
+            raise _storage_response(exc) from exc
         raise
 
     with _submission_lock:
         try:
+            lease.started = time.monotonic()
             future = _executor.submit(run_job, job_id, input_path)
         except BaseException as exc:
             _discard_upload(job_id, job_dir, cancelled)
+            lease.release()
             if isinstance(exc, (OSError, RuntimeError)):
                 raise HTTPException(503, "Unable to start the upload worker. Please retry.") from exc
             raise
@@ -1315,7 +1486,7 @@ def current() -> dict[str, str | None]:
 def clean() -> dict[str, bool | int]:
     """Durably clear the selection before removing any job, even on partial failure."""
     try:
-        with publication.writer(UPLOADS), ExitStack() as locks:
+        with publication.writer(UPLOADS), admission.hold(UPLOADS, "clean"), ExitStack() as locks:
             with _jobs_lock:
                 if any(j["state"] in ("queued", "running") for j in _jobs.values()):
                     raise HTTPException(409, "a job is still running — wait for it to finish")
@@ -1345,6 +1516,21 @@ def clean() -> dict[str, bool | int]:
     return {"ok": True, "removed": removed}
 
 
+class _ArtifactDownload(FileResponse):
+    """Keep cleanup out until the last byte is consumed, including ranges."""
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(prs_lock.job_lock(Path(self.path).parent, exclusive=False))
+            except OSError:
+                await JSONResponse({"detail": "Download unavailable. Retry after cleanup."},
+                                   status_code=409)(scope, receive, send)
+                return
+            # pathsend would let the server open it after releasing the lock.
+            await super().__call__({**scope, "extensions": {}}, receive, send)
+
+
 @app.get("/download/{job_id}/{artifact}")
 def download(job_id: str, artifact: str) -> Response:
     """Serve any registered artifact (sqlite, vcf, pmids, pubmed, fulltext).
@@ -1363,4 +1549,4 @@ def download(job_id: str, artifact: str) -> Response:
             return sqlite_export.SQLiteDownload(path, media_type, filename)
         except (OSError, sqlite3.Error, GenoscopeError) as exc:
             raise HTTPException(503, "Result temporarily unavailable. Please retry.") from exc
-    return FileResponse(str(path), media_type=media_type, filename=filename)
+    return _ArtifactDownload(str(path), media_type=media_type, filename=filename)

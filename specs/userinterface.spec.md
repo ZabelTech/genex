@@ -85,9 +85,14 @@ corrected and retried.
    upload outcome is ambiguous, the page checks `/current` and follows the job
    it reports. The browser does not automatically resubmit an upload.
 
-Upload outcomes appear in the notice below the job status. A `400`, `413` or
-`422` rejects the upload. A recognized application `503` also rejects the
-upload before the worker starts. Other failures can leave the outcome unknown.
+Upload outcomes appear in the notice below the job status. A `400`, `408`, `409`,
+`413`, `422`, `507` or recognized application `503` rejects the upload before
+work starts. Preserve the file, subject and independent permission choices
+for deliberate retry. On `409` wait for the current operation. On `507`
+check storage, inodes and retention limits, let downloads finish and verify
+backups before considering removal. Clearing jobs also deletes the selected
+upload. Check the selection and resubmit interrupted work from verified
+original files with explicit permissions. Other failures can leave the outcome unknown.
 The selection and progress are checked after a rejection or an ambiguous reply.
 
 ### 4.1 Reattach on load, and clearing jobs
@@ -104,7 +109,7 @@ The selection and progress are checked after a rejection or an ambiguous reply.
   page alone. Confirmation sends `POST /clean`, retires older polls and hides
   readiness while the server outcome is checked.
 - The page reads `/current` and follows the reported job after every cleanup
-  attempt. A `409` means an upload is still in progress. A `503` can mean
+  attempt. A `409` means an upload, refresh or download is still in progress. A `503` can mean
   the selection was cleared and some files remain. A lost reply can also
   leave cleanup incomplete. The button remains available to retry after
   reload. A failed selection check shows an unverified state with the ready

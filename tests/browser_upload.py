@@ -459,6 +459,18 @@ def ambiguous_responses(browser, url, http, root):
     browser.done(previous)
     browser.file(fixture)
     browser.fields("Synthetic Refusal", "male", "21", "remote_dbsnp")
+    with webapp.admission.hold(webapp.UPLOADS, "upload"):
+        browser.enter("#name")
+        browser.request("/upload", 409)
+        browser.until("!document.querySelector('#submit-btn').disabled", "busy refusal")
+        assert browser.draft() == ["Synthetic Refusal", "male", "21", 1]
+    with patch.object(webapp.admission, "probe", return_value=(0, 0, 4096)):
+        browser.enter("#name")
+        browser.request("/upload", 507)
+        browser.until("!document.querySelector('#submit-btn').disabled", "retention refusal")
+        assert browser.draft() == ["Synthetic Refusal", "male", "21", 1]
+        assert browser.js("document.querySelector('#operation-message').textContent.includes('backups')")
+        assert current(http)["active_job_id"] == previous
     with patch.object(webapp.Enrichment, "save", side_effect=PermissionError):
         browser.enter("#name")
         browser.request("/upload", 503)
