@@ -31,7 +31,7 @@ processes that clear the environment need OS isolation for the same
 guarantee. Use a loopback-only network namespace as in CI for that boundary.
 
 Review collected IDs and outcomes in `test-results/{unittest,upload}.json`.
-The reviewed inventory contains 2,127 unittest cases and 9 standalone
+The reviewed inventory contains 2,131 unittest cases and 9 standalone
 upload cases.
 A skip, a missing result, a duplicate ID or a changed inventory fails the
 run. When a change is intentional, collect both suites without running them,
@@ -117,7 +117,7 @@ export PYTHONPATH="$PWD/tests/isolated:$PWD" GENOSCOPE_USAGE_LOG=off PYTHONHASHS
 | Area | Regression exercised | Cases |
 | --- | --- | ---: |
 | [Assembly](#assembly) | Reject a marked wrong-build database and a PASS REF mismatch without changing selection. | 2 |
-| [Coverage recovery](#coverage-recovery) | Refuse historical contradictions and partial restores, invalidate stale results and preserve a clean neighbor. | 10 |
+| [Coverage recovery](#coverage-recovery) | Refuse historical contradictions, lost intervals and incomplete restores. Check legacy upgrades, backups and rollback. | 14 |
 | [IDs](#ids) | Keep legacy and wrong-site submitted IDs out of verified lookup, summaries and outbound enrichment. | 10 |
 | [Score eligibility](#score-eligibility) | Compare 89, 90 and 91 supported sites out of 100 published, check the cutoff in client descriptions, exercise both transports and reject stale or partial caches. | 9 |
 | [Paging](#paging) | Reject replay after a new score revision with identical scores, check mid-request source changes, and exercise both transports. | 10 |
