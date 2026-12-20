@@ -585,6 +585,24 @@ class CollapseHelperTests(unittest.TestCase):
         fs = [rf("PGS3"), rf("PGS1"), rf("PGS2")]
         self.assertEqual(self.collapse(fs), {"EFO_1": ("PGS1", 2)})
 
+        # Exact equality at different denominators still reaches the ID
+        # tie-break. Two distinct fractions can even share one binary64 value.
+        def supported(sid, used, total, caveats=()):
+            f = rf(sid, cov=round(used / total, 4), caveats=caveats)
+            f.variants_used = f.evidence.observed = used
+            f.variants_mapped = f.variants_total = total
+            f.evidence.assumed = total - used
+            return f
+
+        self.assertEqual(self.collapse([supported("B", 38, 40), supported("A", 19, 20)]),
+                         {"EFO_1": ("A", 1)})
+        n = 10**9
+        self.assertEqual((n-1)/n, n/(n+1))
+        self.assertEqual(self.collapse([supported("A", n-1, n), supported("B", n, n+1)]),
+                         {"EFO_1": ("B", 1)})
+        self.assertEqual(self.collapse([supported("A", 1, 1, ["no_published_evaluation"]),
+                                        supported("B", 19, 20)]), {"EFO_1": ("B", 1)})
+
     def test_excluded_scores_never_count_as_other_or_win_on_coverage(self):
         for caveats in ([], ["low_coverage"]):
             fs = [rf("PGS5", cov=0.92, caveats=caveats),

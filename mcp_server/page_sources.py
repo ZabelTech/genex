@@ -15,7 +15,7 @@ from .errors import GenoscopeError, ReconnectRequired
 from .sqlite_checks import has_table
 
 
-PRS_POLICY_VERSION = 1
+PRS_POLICY_VERSION = 2  # Trait winners use exact supported fractions.
 PGX_POLICY_VERSION = 1
 
 

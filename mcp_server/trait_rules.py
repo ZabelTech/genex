@@ -1,6 +1,7 @@
 """Trait identity, evidence grades and score selection for PRS and discovery."""
 
 from collections.abc import Callable, Iterable
+from fractions import Fraction
 
 from .schemas import RiskFactor
 
@@ -82,12 +83,17 @@ def collapse_best_per_trait(
     single implementation behind both `discover(lens='polygenic_extremes')` and
     `polygenic_scores(best_per_trait=True)`, so the two cannot disagree. `grade_of` maps a
     RiskFactor to its grade letter."""
+    def winner_key(f: RiskFactor) -> tuple[int, Fraction, str]:
+        # Eligibility guarantees a positive published count. Display coverage
+        # can tie even when the underlying support fractions differ.
+        assert f.variants_total is not None and f.variants_total > 0
+        return GRADE_ORDER[grade_of(f)], Fraction(-f.variants_used, f.variants_total), f.score_id
+
     groups: dict[str, list[RiskFactor]] = {}
     for f in factors:
         if not f.selection_eligible:
             continue
         groups.setdefault(trait_key(f.trait_efo, f.trait_reported, f.score_id),
                           []).append(f)
-    return [(min(members, key=lambda f: (GRADE_ORDER[grade_of(f)], -(f.coverage or 0.0),
-                                         f.score_id)), len(members) - 1)
+    return [(min(members, key=winner_key), len(members) - 1)
             for members in groups.values()]

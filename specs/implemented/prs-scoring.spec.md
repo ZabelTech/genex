@@ -382,8 +382,11 @@ topic, first read `genome://prs/topics` and pass only those values.*
     authorize selection. Inspect the uncollapsed factors for range warnings,
     counts and withholding details.
   - With `best_per_trait=True`, discovery and the score tool use the same
-    eligible group. Keep the highest grade, then highest coverage, then
-    lowest score ID. Count only eligible siblings in `other_scores_for_trait`.
+    eligible group. Keep the highest grade, then the greatest exact fraction
+    `variants_used / variants_total`, then the lowest score ID. This comparison
+    uses integer counts. The displayed `coverage` stays rounded to four decimal
+    places and the uncollapsed ordering stays unchanged. Count only eligible
+    siblings in `other_scores_for_trait`.
     A group with no eligible score disappears. The summary preserves raw
     percentile and withholding counts and reports
     `polygenic_scores_ranked_excluded` for the default panel separately.
@@ -530,8 +533,10 @@ set of per-score results without another scan of the model sites.
   inputs before use or export. Existing v4 reference distributions remain
   usable because panel genotype resolution, weight transformations and
   arithmetic are unchanged. Stored variant summary statistics remain v4.
-  A separate PRS policy revision invalidates continuations for scores,
+  PRS page policy revision 2 invalidates older continuations for scores,
   extremes and highlights even when score IDs and order stay the same.
+  Choosing winners by exact support uses existing counts at query time.
+  It leaves raw scores and distribution and cache versions unchanged.
 - **Query-time policy.** When catalog scores match, read the completion
   record and every cached row in a single snapshot. Validate the entire
   catalog ID set, signature, revision, track stamps and evidence counts,

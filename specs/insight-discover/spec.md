@@ -480,9 +480,10 @@ not present them as independent. Genosets and PRS are not clumped.
    sorted id set); if that is empty, the lower-cased, stripped `trait_reported`. Two scores
    sharing one EFO id but not the whole set are **different traits** (conservative: never
    merges distinct traits; costs a slightly higher `traits_evaluated`). Scores with neither
-   field are each their own trait. Within a trait keep the score ordered by grade (B before
-   C), `coverage` desc, `score_id`; so the §4 PRS grade is computed for **every**
-   eligible score before collapse. The kept score carries caveat
+   field are each their own trait. Grade every eligible score before collapse.
+   Within a trait rank B ahead of C, then compare the exact supported fraction
+   `variants_used / variants_total` in descending order. Use the lowest
+   `score_id` only for an exact tie. The kept score carries caveat
    `n_other_scores_for_this_trait=K` when K > 0 and `next` also lists a
    `polygenic_scores(trait='…')` entry. **Value of `trait=`:** `_prs_candidates`
    (tools.py:1500-1507) matches `trait` as ONE exact comma-delimited token of the raw

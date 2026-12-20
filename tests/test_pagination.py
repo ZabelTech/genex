@@ -159,18 +159,20 @@ class PageRefreshTests(unittest.IsolatedAsyncioTestCase):
 
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(use(build_world(root, prs=_PRS_MINI)))
-        for tool, args in ((tools.polygenic_scores, {}), (tools.discover, {"lens": "highlights"}),
+        for tool, args in ((tools.polygenic_scores, {}), (tools.polygenic_scores, {"best_per_trait": True}),
+                           (tools.discover, {"lens": "highlights"}),
                            (tools.discover, {"lens": "polygenic_extremes"}),
                            (tools.discover, {"lens": "good_news"})):
             with self.subTest(args=args):
-                first = await tool(limit=1, **args)
-                replay = next_args(first)
-                with patch.object(page_sources, "PRS_POLICY_VERSION", 2):
-                    result = await tool(**replay)
+                # The rounded-coverage policy can produce an identical order
+                # on this fixture. Its continuations still need a restart.
+                with patch.object(page_sources, "PRS_POLICY_VERSION", 1):
+                    replay = next_args(await tool(limit=1, **args))
+                result = await tool(**replay)
                 if args.get("lens") == "good_news":
                     self.assertTrue(result.insights)
                 else:
-                    self.assertEqual(result.error_type, "invalid_continuation")
+                    self.assertEqual(getattr(result, "error_type", None), "invalid_continuation")
 
     async def test_pgx_policy_changes_only_decks_even_without_prs(self):
         from mcp_server import page_sources, tools

@@ -13,6 +13,15 @@ generation. Reject earlier continuations even when order and IDs match and
 there is no PRS revision. Restart from the first page. Unrelated pages
 retain their existing bindings. Domain approval remains open.
 
+## 2026-12-20 — exact support for tied grades
+
+Two eligible scores with the same grade can both display coverage 0.9907.
+The score with 107 of 108 supported sites beats the one with 106 of 107
+because 107 × 107 exceeds 106 × 108 by one. This remains true when the
+winner is central and its sibling is extreme. Both raw ranks remain
+inspectable. Select the lower ID only when the exact fractions agree.
+Discard PRS policy version 1 pages and restart with version 2.
+
 ## 2026-12-20 — provisional PRS selection rule
 
 [Evidence policy §2](../plans/evidence-policy.md#2-prs-rank-and-promotion)

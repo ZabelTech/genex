@@ -127,6 +127,49 @@ class StabilityTests(unittest.TestCase):
         self.assertEqual((observed.raw_score, observed.percentile, observed.selection_eligible),
                          (31, 50, True))
 
+    def test_exact_support_breaks_display_tie_before_collapse(self):
+        # Both grade B and stable. 107/108 exceeds 106/107 by 1/(107*108).
+        # A is an upper tail, B central. C forces a second collapsed page.
+        from mcp_server import trait_rules
+
+        with closing(sqlite3.connect(self.genome)) as db, db:
+            db.executemany("INSERT INTO variants(chrom,pos,ref,alt,filter,gt,dp,gq) "
+                           "VALUES ('1',?,'A','G','PASS','0/1',30,99)", [(i,) for i in range(20, 108)])
+            db.execute("UPDATE meta SET value='107' WHERE key='total_variants'")
+        self.add("A", [1, 2, 3], [1]*107, trait="same", published=107,
+                 positions=[*range(1, 107), 108], reverse_last=False)
+        self.add("B", [1, 107, 110], [1]*108, trait="same", published=108, reverse_last=False)
+        self.add("C", [-1, 0, 1], [-1]*19, published=19, reverse_last=False)
+        self.refresh()
+        revision = prs_store.current_revision()
+        self.assertTrue(revision)
+        for phase in ("fresh", "cached", "rebuilt"):
+            with self.subTest(phase=phase):
+                if phase == "rebuilt":
+                    self.refresh()
+                    self.assertNotEqual(prs_store.current_revision(), revision)
+                else:
+                    self.assertEqual(prs_store.current_revision(), revision)
+                raw = asyncio.run(tools.polygenic_scores(population="EUR"))
+                self.assertEqual([f.score_id for f in raw.factors], ["A", "B", "C"])
+                self.assertEqual(raw.ranked_excluded, 0)
+                for f, n, pct in zip(raw.factors[:2], (106, 107), (100, 50), strict=True):
+                    self.assertEqual((f.variants_used, f.variants_total, f.coverage), (n, n+1, .9907))
+                    self.assertEqual((f.raw_score, f.percentile, trait_rules.prs_grade(f)), (n, pct, "B"))
+                    self.assertTrue(f.selection_eligible)
+                    direct, = asyncio.run(tools.polygenic_scores(score_id=f.score_id, population="EUR")).factors
+                    self.assertEqual(direct, f)
+                first = asyncio.run(tools.polygenic_scores(population="EUR", best_per_trait=True, limit=1))
+                second = asyncio.run(tools.polygenic_scores(**next_args(first)))
+                self.assertEqual(first.total_matches, 2)
+                self.assertEqual([(f.score_id, f.other_scores_for_trait)
+                                  for f in first.factors + second.factors], [("B", 1), ("C", 0)])
+                for lens in ("polygenic_extremes", "highlights"):
+                    deck = asyncio.run(tools.discover(lens=lens, population="EUR", limit=25))
+                    self.assertEqual([i.id for i in deck.insights if i.kind == "polygenic_score"], ["C"])
+                    self.assertEqual((deck.base_rate.traits_evaluated, deck.base_rate.traits_in_tails,
+                                      deck.base_rate.expected_in_tails), (2, 1, .2))
+
     def test_panels_weights_and_missing_bounds(self):
         for sign in (-1, 1):
             for kind in ("beta", "OR", "HR", "log(OR)", "ln(OR)", "log(HR)"):
@@ -397,16 +440,23 @@ class StabilityTests(unittest.TestCase):
         from mcp_server import score_stability
 
         self.add("boundary", [0]*8 + [19, 19], [1]*20)
+        # Fully observed, rank 10 at either setting. Only the discovery
+        # cutoff changes membership for this score.
+        self.add("tenth", [0, *range(20, 29)], [1]*19, published=19, reverse_last=False)
         self.refresh()
-        raw, = asyncio.run(tools.polygenic_scores()).factors
+        raw, tenth = asyncio.run(tools.polygenic_scores()).factors
         self.assertEqual(raw.selection_excluded_reason, "unstable_class")
+        self.assertEqual((tenth.percentile, tenth.selection_eligible), (10, True))
+        query = dict(lens="polygenic_extremes", population="EUR")
+        self.assertEqual(asyncio.run(tools.discover(**query)).insights, [])
         with patch.object(score_stability, "TAIL_PERCENT", 10):
-            best, = asyncio.run(tools.polygenic_scores(best_per_trait=True)).factors
-            deck = asyncio.run(tools.discover(lens="polygenic_extremes", population="EUR"))
-            self.assertEqual(best.score_id, deck.insights[0].id)
-            self.assertEqual((deck.base_rate.tail_percent, deck.base_rate.expected_in_tails), (10, .2))
+            best = asyncio.run(tools.polygenic_scores(best_per_trait=True)).factors
+            deck = asyncio.run(tools.discover(**query))
+            self.assertEqual([f.score_id for f in best], ["boundary", "tenth"])
+            self.assertEqual([i.id for i in deck.insights], ["boundary", "tenth"])
+            self.assertEqual((deck.base_rate.tail_percent, deck.base_rate.expected_in_tails), (10, .4))
         with patch.object(scoring, "MIN_SUPPORTED_PERCENT", 96):
-            raw, = asyncio.run(tools.polygenic_scores()).factors
+            raw, = asyncio.run(tools.polygenic_scores(score_id="boundary")).factors
             self.assertEqual(raw.rank_withheld_reason, "insufficient_support")
 
     def test_overflowing_raw_score_cannot_publish_an_unreadable_generation(self):
