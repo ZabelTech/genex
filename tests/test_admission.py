@@ -1,7 +1,9 @@
 """Finite, synthetic fault probes for request and disk limits."""
 import asyncio
 import errno
+import fcntl
 import gzip
+import io
 import signal
 import subprocess
 import sys
@@ -139,6 +141,163 @@ class AdmissionTests(unittest.TestCase):
                 self.assertEqual(asyncio.run(self.stream(chunks, chunked)), (expected, len(chunks)))
         webapp._executor.submit.assert_not_called()
         self.assertFalse(webapp._jobs)
+        self.assertEqual(publication.resolve(self.uploads), self.old)
+
+    def test_block_rounded_pair_and_fixed_files_must_fit_before_job_creation(self):
+        unit = os.statvfs(self.uploads).f_frsize
+        # Directory, consent record, two input blocks and one coverage block.
+        payload = body(("file", b"x" * unit + b"\n"), ("coverage", b"y"))
+        exact = 16 * admission.MiB + (32 + 5) * unit
+        for job, files in ((unit, 36), (exact - 1, 36), (exact, 35)):
+            with self.subTest(job=job, files=files), \
+                    patch.object(admission, "limits", replace(admission.limits, job=job, files=files)), \
+                    patch.object(publication, "reserve", wraps=publication.reserve) as reserve, \
+                    patch.object(webapp.Enrichment, "save") as save:
+                response = self.post(payload)
+                reserve.assert_not_called()
+                save.assert_not_called()
+                self.assertEqual(response.status_code, 507)
+                self.assertEqual(publication.resolve(self.uploads), self.old)
+                self.assertEqual([x for x in self.uploads.iterdir() if x.is_dir()], [self.path.parent])
+        webapp._executor.submit.assert_not_called()
+        with patch.object(admission, "limits", replace(admission.limits, job=exact, files=36)):
+            self.assertEqual(self.post(payload).status_code, 202)
+
+    def test_rejected_replay_preserves_interrupted_bookmark_even_with_residue(self):
+        with publication.writer(self.uploads):
+            publication.reserve(self.uploads, "interrupted")
+        interrupted = self.uploads / "interrupted"
+        interrupted.mkdir()
+        policy = webapp.Enrichment(False, False, True)
+        policy.save(interrupted)
+        expected = {"job_id": "interrupted", "active_job_id": "old", "selection_state": "active"}
+        self.assertEqual(webapp.current(), expected)
+        for payload in (b"", b"\x1f\x8b", b""):
+            self.assertEqual(self.post(body(("file", payload))).status_code, 400)
+            self.assertEqual(webapp.current(), expected)
+        with patch.object(webapp, "_save_upload", side_effect=asyncio.CancelledError), \
+                self.assertRaises(asyncio.CancelledError):
+            asyncio.run(webapp.upload(webapp.UploadFile(io.BytesIO(b"data"), filename="retry.vcf")))
+        self.assertEqual(webapp.current(), expected)
+        valid = body(("file", b"accepted"))
+        with patch.object(webapp._executor, "submit", side_effect=RuntimeError), \
+                patch.object(webapp.shutil, "rmtree", return_value=None):
+            self.assertEqual(self.post(valid).status_code, 503)
+        self.assertEqual(webapp.current(), expected)
+        self.assertEqual(webapp.Enrichment.load(interrupted), policy)
+        reply = self.post(valid)
+        self.assertEqual(reply.status_code, 202)
+        self.assertEqual(webapp.current(), dict(expected, job_id=reply.json()["job_id"]))
+        self.assertEqual(publication.resolve(self.uploads), self.old)
+
+    def test_shared_job_flock_alone_blocks_cleanup_before_clear(self):
+        fd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            with admission.hold(self.uploads, "clean"):
+                pass  # No other reservation could explain the following conflict.
+            self.assertEqual(self.http.post("/clean").status_code, 409)
+            self.assertEqual(publication.resolve(self.uploads), self.old)
+            self.assertTrue(self.path.is_file())
+        finally:
+            os.close(fd)
+        self.assertEqual(self.http.post("/clean").json(), {"ok": True, "removed": 1})
+        self.assertEqual(publication.resolve(self.uploads).state, "cleared")
+
+    def test_unknown_direct_stream_cannot_write_past_remaining_blocks(self):
+        unit = os.statvfs(self.uploads).f_frsize
+        cap = 16 * admission.MiB + (32 + 3) * unit
+        upload = webapp.UploadFile(io.BytesIO(b"x" * (unit + 1)), filename="unknown.vcf")
+        with patch.object(admission, "limits", replace(admission.limits, job=cap)), \
+                patch.object(webapp.shutil, "rmtree", return_value=None), \
+                self.assertRaises(webapp.HTTPException) as error:
+            asyncio.run(webapp.upload(upload))
+        self.assertEqual(error.exception.status_code, 507)
+        saved, = self.uploads.glob("*/input.vcf")
+        self.assertEqual(saved.stat().st_size, 0)
+        self.assertEqual(webapp.current()["job_id"], "old")
+        webapp._executor.submit.assert_not_called()
+        self.assertEqual(self.post(body(("file", b"sample"))).status_code, 202)
+
+    def test_marker_failure_cannot_release_an_enqueued_worker(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        with publication.writer(self.uploads):
+            publication.reserve(self.uploads, "interrupted")
+        (self.uploads / "interrupted").mkdir()
+        replace_file = os.replace
+
+        def no_promotion(source, destination):
+            if destination == self.uploads / publication.LAST_UPLOAD:
+                raise OSError(errno.ENOSPC, "injected marker failure")
+            return replace_file(source, destination)
+
+        payload = body(("file", b"sample"))
+        with ThreadPoolExecutor(max_workers=1) as pool, patch.object(webapp, "_executor", pool), \
+                patch.object(os, "replace", side_effect=no_promotion), \
+                patch.object(webapp, "_run_job_body") as worker:
+            self.assertEqual(self.post(payload).status_code, 507)
+            pool.submit(lambda: None).result(timeout=5)
+            worker.assert_not_called()
+        self.assertEqual(webapp.current()["job_id"], "interrupted")
+        self.assertEqual(publication.resolve(self.uploads), self.old)
+        self.assertFalse(webapp._jobs)
+        self.assertEqual(self.post(payload).status_code, 202)
+
+    def test_invalid_or_stale_receiving_marker_cannot_replace_progress(self):
+        with publication.writer(self.uploads):
+            publication.reserve(self.uploads, "interrupted")
+        (self.uploads / "interrupted").mkdir()
+        marker = self.uploads / ".receiving-upload"
+        pending = self.uploads / ("a" * 32)
+        for data in (b"\x00", b"../old", b"a" * 32, b"a" * 129):
+            marker.write_bytes(data)
+            self.assertEqual(webapp.current()["job_id"], "interrupted")
+        marker.write_text(pending.name)
+        pending.symlink_to(self.path.parent)
+        self.assertEqual(webapp.current()["job_id"], "interrupted")
+        pending.unlink()
+        pending.mkdir()
+        (pending / "result.sqlite").touch()
+        self.assertEqual(webapp.current()["job_id"], "interrupted")
+        (pending / "result.sqlite").unlink()
+        marker.unlink()
+        target = self.root / "elsewhere"
+        target.write_text(pending.name)
+        marker.symlink_to(target)
+        self.assertEqual(webapp.current()["job_id"], "interrupted")
+        self.assertEqual(self.post(body(("file", b"sample"))).status_code, 503)
+        self.assertEqual(publication.resolve(self.uploads), self.old)
+        webapp._executor.submit.assert_not_called()
+
+    def test_interrupted_intake_survives_two_restarts_and_rejected_replay(self):
+        script = """
+import asyncio, io, os, signal, sys
+from pathlib import Path
+import webapp
+webapp.UPLOADS = Path(sys.argv[1])
+async def interrupt(path, compressed):
+    if path.name == "callable.bed":
+        os.kill(os.getpid(), signal.SIGKILL)
+webapp._decoded = interrupt
+def source():
+    return webapp.UploadFile(io.BytesIO(b'sample'), filename='test.vcf')
+asyncio.run(webapp.upload(source(), source(), remote_metadata=True))
+"""
+        killed = subprocess.run([sys.executable, "-c", script, str(self.uploads)], timeout=20)
+        self.assertEqual(killed.returncode, -signal.SIGKILL)
+        interrupted = publication.last_upload(self.uploads)
+        self.assertRegex(interrupted, r"^[0-9a-f]{32}$")
+        expected = {"job_id": interrupted, "active_job_id": "old", "selection_state": "active"}
+        for _ in range(2):
+            webapp.sqlite_export.recover(self.uploads)
+            self.assertEqual(webapp.current(), expected)
+            self.assertEqual(self.http.get("/status/" + interrupted).json()["state"], "error")
+            self.assertEqual(self.http.get("/download/" + interrupted + "/sqlite").status_code, 404)
+            self.assertEqual(self.post(body(("file", b""))).status_code, 400)
+            self.assertEqual(webapp.current(), expected)
+        self.assertTrue(webapp.Enrichment.load(self.uploads / interrupted).remote_metadata)
+        self.assertEqual(self.post(body(("file", b"accepted"))).status_code, 202)
         self.assertEqual(publication.resolve(self.uploads), self.old)
 
     def test_auth_then_busy_then_cancel_cleans_unnamed_spool(self):

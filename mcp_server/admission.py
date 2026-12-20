@@ -23,6 +23,10 @@ from typing import Literal
 MiB = 1 << 20
 GiB = 1 << 30
 
+# Per-job space reserved for reports, logs, locks and publication rollback.
+_CONTROL_BYTES = 16 * MiB
+_CONTROL_FILES = 32
+
 
 @dataclass(frozen=True)
 class Limits:
@@ -188,6 +192,22 @@ class Lease:
         if jobs > limits.jobs or size > limits.retained or count > limits.inodes:
             raise Full("retention")
 
+    def input_room(self, *sizes: int) -> int:
+        """Check all proposed new entries, returning a hard cap for a single stream."""
+        self.check()
+        if self.kind != "upload" or self.directory is None:
+            raise OSError("Missing upload reservation")
+        used, count = (inventory(self.directory, self.key[0]) if self.directory.exists()
+                       else (0, 0))
+        # The job promise already counts toward retention. Preserve the same
+        # work reserve as allowance(), charging every entry at block granularity.
+        unit = self.unit
+        available = limits.job - used - _CONTROL_BYTES - _CONTROL_FILES * unit
+        blocks = sum((max(1, size) + unit - 1) // unit for size in sizes)
+        if count + len(sizes) + _CONTROL_FILES > limits.files or blocks * unit > available:
+            raise Full("job inputs")
+        return available // unit * unit
+
     def check(self) -> None:
         with _guard:
             leases = list(_live.values())
@@ -267,8 +287,8 @@ def allowance(directory: Path, files: int) -> int:
     _, _, unit = probe(directory)
     # Reserve 32 inodes and 16 MiB for control writes, reports, lock files,
     # mkdir, parent diagnostics, stamp and rollback during final publication.
-    remaining = limits.job - used - 16 * MiB - unit * (files + 32)
-    if files + count + 32 > limits.files or remaining < files * unit:
+    remaining = limits.job - used - _CONTROL_BYTES - unit * (files + _CONTROL_FILES)
+    if files + count + _CONTROL_FILES > limits.files or remaining < files * unit:
         raise Full("job work")
     return min(limits.database, remaining // files)
 

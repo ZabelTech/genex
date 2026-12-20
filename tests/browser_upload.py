@@ -52,10 +52,11 @@ window.fetch = async (path, options) => {
   delete probe.replace[path];
   if (drop) delete probe.drop[path];
   const response = await realFetch(path, options);
-  request.status = response.status;
   if (path === '/upload' && response.ok) {
     request.job = (await response.clone().json()).job_id;
   }
+  // Browser.request waits on status and reads the job ID immediately.
+  request.status = response.status;
   if (hold === 'releaseStatus' && (await response.clone().json()).state !== 'done') {
     hold = null;
   }

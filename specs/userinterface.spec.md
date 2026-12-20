@@ -93,6 +93,8 @@ backups before considering removal. Clearing jobs also deletes the selected
 upload. Check the selection and resubmit interrupted work from verified
 original files with explicit permissions. Other failures can leave the outcome unknown.
 The selection and progress are checked after a rejection or an ambiguous reply.
+A rejected attempt preserves the earlier interrupted job for reattachment.
+A successful retry uses a new job ID and only its own permission choices.
 
 ### 4.1 Reattach on load, and clearing jobs
 
