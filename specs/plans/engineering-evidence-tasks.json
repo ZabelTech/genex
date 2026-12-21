@@ -1,0 +1,876 @@
+{
+  "title": "Engineering evidence and scoped performance recovery",
+  "branch": "codex/genoscope-review-fixes",
+  "reference": "f5965a158ba26d79456e8c2bd7b02ff368899c2b",
+  "source": "specs/plans/engineering-evidence.plan.md",
+  "run_directory": "test-results/engineering-evidence",
+  "tasks": [
+    {
+      "id": "BASE",
+      "title": "Reconcile the execution tree and earlier work",
+      "owner": "Lead",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "after": [],
+      "files": [],
+      "brief": "#base",
+      "accept": "Clean B descends from the measured revision. Record handoff, tools, historical controls and status for all 19 finding IDs without changing the prior run."
+    },
+    {
+      "id": "NREF",
+      "title": "Specify the rank oracle and reproduce failures",
+      "owner": "Numerics",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "after": [
+        "BASE"
+      ],
+      "files": [
+        "tests/prs_oracle.py",
+        "tests/test_rank_contract.py"
+      ],
+      "brief": "#nref",
+      "accept": "Independent expected values, baseline counterexamples, membership faults and stable controls accounted for.",
+      "context": {
+        "strategy": "fresh"
+      }
+    },
+    {
+      "id": "PMAP",
+      "title": "Trace evidence reads by lens and row",
+      "owner": "Traversal",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "after": [
+        "BASE"
+      ],
+      "files": [
+        "tests/test_page_contract.py"
+      ],
+      "brief": "#pmap",
+      "accept": "Source matrix, stale-page and duplicate-row controls have explicit outcomes.",
+      "context": {
+        "strategy": "fresh"
+      }
+    },
+    {
+      "id": "RMAP",
+      "title": "Define removal histories and failure boundaries",
+      "owner": "Recovery",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "after": [
+        "BASE"
+      ],
+      "files": [
+        "tests/test_removal_contract.py"
+      ],
+      "brief": "#rmap",
+      "accept": "Stale and unchanged scopes, indistinguishable histories and full access inventory recorded.",
+      "context": {
+        "strategy": "fresh"
+      }
+    },
+    {
+      "id": "PROFILE",
+      "title": "Reproduce the slow paths and isolate their costs",
+      "owner": "Performance",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "after": [
+        "BASE"
+      ],
+      "files": [],
+      "brief": "#profile",
+      "accept": "Prove isolation before running B. Primary and reversed pairs and traces distinguish confirmed work, variance and unresolved causes for L1–L9. L10 has a negative control.",
+      "context": {
+        "strategy": "fresh"
+      }
+    },
+    {
+      "id": "SEAL",
+      "title": "Predeclare the evaluation and private cases",
+      "owner": "Examiner",
+      "model": "gpt-6.2-sol",
+      "effort": "high",
+      "after": [
+        "BASE"
+      ],
+      "files": [],
+      "brief": "#seal",
+      "accept": "Dated fixture, scoring, budget and holdout commitments precede drafting.",
+      "context": {
+        "strategy": "fresh"
+      }
+    },
+    {
+      "id": "DRAFT",
+      "title": "Propose test improvements from neutral inputs",
+      "owner": "Proposer",
+      "model": "gpt-6.2-sol",
+      "effort": "medium",
+      "after": [
+        "SEAL"
+      ],
+      "files": [],
+      "brief": "#draft",
+      "accept": "Unedited proposals and provenance sealed before any unseen case is revealed.",
+      "context": {
+        "strategy": "fresh"
+      }
+    },
+    {
+      "id": "GATE",
+      "title": "Freeze the contracts and experiment budgets",
+      "owner": "Lead",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "after": [
+        "NREF",
+        "PMAP",
+        "RMAP",
+        "DRAFT",
+        "PROFILE"
+      ],
+      "files": [],
+      "brief": "#gate",
+      "accept": "Per-finding red controls, performance hypotheses, comparable fixtures, stop rules, compatibility decisions and unblinding order are recorded."
+    },
+    {
+      "id": "BUILD",
+      "title": "Validate identities and compare accumulation methods",
+      "owner": "Numerics",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "after": [
+        "GATE"
+      ],
+      "files": [
+        "build_prs_models.py",
+        "build_prs_distributions.py",
+        "mcp_server/scoring.py",
+        "tests/test_rank_contract.py",
+        "tests/test_review_prs.py",
+        "tests/prs_oracle.py",
+        "tests/bench_rank.py",
+        "specs/implemented/prs-scoring.spec.md",
+        "mcp_server/prs_store.py",
+        "prs_catalog_build.py",
+        "tests/test_catalog_resume.py"
+      ],
+      "brief": "#build",
+      "accept": "Native partitions agree with the oracle on valid inputs and invalid inputs preserve the last valid build within the pilot budget.",
+      "context": {
+        "strategy": "continue",
+        "from": "NREF",
+        "fallback": "handoff"
+      }
+    },
+    {
+      "id": "READ",
+      "title": "Pin evidence for each logical traversal",
+      "owner": "Traversal",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "after": [
+        "GATE"
+      ],
+      "files": [
+        "mcp_server/page_sources.py",
+        "mcp_server/pagination.py",
+        "mcp_server/config.py",
+        "mcp_server/discovery.py",
+        "mcp_server/findings.py",
+        "mcp_server/finding_evidence.py",
+        "mcp_server/literature.py",
+        "mcp_server/variant_lookup.py",
+        "tests/test_page_contract.py",
+        "tests/test_pagination.py",
+        "mcp_server/clinical.py",
+        "mcp_server/trait_panel.py",
+        "mcp_server/pgx.py",
+        "mcp_server/pgx_bundle.py",
+        "mcp_server/tool_guard.py"
+      ],
+      "brief": "#read",
+      "accept": "Affected stale continuations restart. Consistent views and unrelated pages continue, including skipped lookups.",
+      "context": {
+        "strategy": "continue",
+        "from": "PMAP",
+        "fallback": "handoff"
+      }
+    },
+    {
+      "id": "CLEAN",
+      "title": "Bind confirmation and persist removal intent",
+      "owner": "Recovery",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "after": [
+        "GATE"
+      ],
+      "files": [
+        "webapp.py",
+        "templates/index.html",
+        "upload_jobs.py",
+        "mcp_server/publication.py",
+        "mcp_server/removals.py",
+        "sqlite_export.py",
+        "tests/test_removal_contract.py",
+        "tests/test_active_publication.py",
+        "tests/test_sqlite_download.py",
+        "tests/browser_upload.py",
+        "tests/test_upload_browser.py",
+        "specs/userinterface.spec.md",
+        "tests/test_review_ingest.py",
+        "tests/test_upload.py",
+        "tests/test_service_auth.py",
+        "tests/test_enrichment_policy.py",
+        "tests/test_reference_bundle.py",
+        "tests/test_writer_lifetime.py",
+        "tests/test_admission.py"
+      ],
+      "brief": "#clean",
+      "accept": "Genuine confirmations exercise positive and busy paths including orphan writers and open exports. Unscoped, stale, retry and crash controls leave exactly the permitted state. Acknowledgment follows durable verification.",
+      "context": {
+        "strategy": "continue",
+        "from": "RMAP",
+        "fallback": "handoff"
+      }
+    },
+    {
+      "id": "TRIAL",
+      "title": "Score proposals and retain only demonstrated value",
+      "owner": "Examiner",
+      "model": "gpt-6.2-sol",
+      "effort": "high",
+      "after": [
+        "GATE"
+      ],
+      "files": [
+        "tests/engineering_changes.py",
+        "tests/data/engineering_cases.json",
+        "tests/test_engineering_changes.py",
+        "tests/test_decisions.py",
+        "tests/test_refresh_destination.py",
+        "docs/engineering-changes.md"
+      ],
+      "brief": "#trial",
+      "accept": "Fresh proposals, alternatives, single and merged faults and equivalent edits have reproducible decisions with denominators.",
+      "context": {
+        "strategy": "continue",
+        "from": "SEAL",
+        "fallback": "handoff"
+      }
+    },
+    {
+      "id": "CACHE",
+      "title": "Fence incompatible scores and refreshes",
+      "owner": "Numerics",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "after": [
+        "BUILD"
+      ],
+      "files": [
+        "mcp_server/scoring.py",
+        "mcp_server/prs_store.py",
+        "mcp_server/prs_refresh.py",
+        "build_prs_precomputed.py",
+        "build_prs_distributions.py",
+        "prs_catalog_build.py",
+        "tests/test_prs_store.py",
+        "tests/test_score_evidence.py",
+        "tests/test_rank_contract.py",
+        "specs/implemented/prs-scoring.spec.md",
+        "tests/test_prs.py"
+      ],
+      "brief": "#cache",
+      "accept": "Version, corruption and interrupted rebuild matrix prevents every stale rank and preserves valid controls.",
+      "context": {
+        "strategy": "continue",
+        "from": "BUILD",
+        "fallback": "handoff"
+      }
+    },
+    {
+      "id": "ROWS",
+      "title": "Preserve row identity, evidence and order",
+      "owner": "Traversal",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "after": [
+        "READ"
+      ],
+      "files": [
+        "mcp_server/findings.py",
+        "mcp_server/discovery.py",
+        "mcp_server/discovery_ranking.py",
+        "mcp_server/finding_evidence.py",
+        "mcp_server/pagination.py",
+        "mcp_server/page_sources.py",
+        "tests/test_page_contract.py",
+        "tests/test_claim_evidence.py",
+        "tests/test_pagination.py",
+        "specs/mcp.spec.md"
+      ],
+      "brief": "#rows",
+      "accept": "All splits and order perturbations match the fixture row multiset, sequence and annotations.",
+      "context": {
+        "strategy": "continue",
+        "from": "READ",
+        "fallback": "handoff"
+      }
+    },
+    {
+      "id": "GUARD",
+      "title": "Enforce the removal record across entry points",
+      "owner": "Recovery",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "after": [
+        "CLEAN",
+        "READ",
+        "CACHE"
+      ],
+      "files": [
+        "mcp_server/removals.py",
+        "mcp_server/publication.py",
+        "mcp_server/config.py",
+        "mcp_server/prs_refresh.py",
+        "mcp_server/prs_lock.py",
+        "mcp_server/tool_guard.py",
+        "mcp_server/app.py",
+        "webapp.py",
+        "sqlite_export.py",
+        "entrypoint.sh",
+        "upload_jobs.py",
+        "build_prs_precomputed.py",
+        "build_callable_regions.py",
+        "tests/test_removal_contract.py",
+        "tests/test_coverage_recovery.py",
+        "tests/test_publication_decisions.py",
+        "tests/test_prs_lock.py",
+        "specs/userbackend.spec.md",
+        "build_allele_freq.py",
+        "build_genome_summary.py",
+        "tests/test_allele_frequencies.py",
+        "tests/test_summary_hooks.py",
+        "tests/test_writer_lifetime.py"
+      ],
+      "brief": "#guard",
+      "accept": "Missing or stale proof closes every affected path before use, including startup, maintenance, frequency and summary CLI access and explicit downloads. Authorized child writes still work.",
+      "context": {
+        "strategy": "continue",
+        "from": "CLEAN",
+        "fallback": "handoff"
+      }
+    },
+    {
+      "id": "PROMOTE",
+      "title": "Prove whole-trait headline stability",
+      "owner": "Numerics",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "after": [
+        "CACHE",
+        "ROWS"
+      ],
+      "files": [
+        "mcp_server/scoring.py",
+        "mcp_server/score_stability.py",
+        "mcp_server/prs_store.py",
+        "mcp_server/polygenic_scores.py",
+        "mcp_server/genome_summary.py",
+        "mcp_server/trait_rules.py",
+        "mcp_server/discovery.py",
+        "mcp_server/discovery_ranking.py",
+        "mcp_server/schemas.py",
+        "mcp_server/page_sources.py",
+        "mcp_server/pagination.py",
+        "mcp_server/finding_evidence.py",
+        "tests/test_score_stability.py",
+        "tests/test_prs.py",
+        "tests/test_discover.py",
+        "tests/test_score_evidence.py",
+        "tests/test_traits_v2.py",
+        "specs/implemented/prs-scoring.spec.md",
+        "specs/insight-discover/spec.md",
+        "specs/claim-evidence/spec.md",
+        "tests/test_claim_evidence.py"
+      ],
+      "brief": "#promote",
+      "accept": "Joint enumeration and ID swaps find no unsafe promoted result. Stable cases survive and extra holds are counted.",
+      "context": {
+        "strategy": "continue",
+        "from": "CACHE",
+        "fallback": "handoff"
+      }
+    },
+    {
+      "id": "METER",
+      "title": "Match scale contracts before changing hot paths",
+      "owner": "Performance",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "after": [
+        "PROMOTE",
+        "GUARD"
+      ],
+      "files": [
+        "tests/check_prs_scale.py",
+        "tests/check_scale.py",
+        "tests/check_scale_gate.py",
+        "tests/test_prs_scale.py",
+        "tests/test_scale_gate.py",
+        "tests/check_release.py",
+        "tests/test_release.py",
+        "tests/bench_read_cost.py",
+        "tests/test_read_cost.py"
+      ],
+      "brief": "#meter",
+      "accept": "U passes matched smoke for historical and B controls. Reject stale, substituted, incomplete-work and missing first-ready evidence in qualifying trials. Freeze pilot cases and equivalence checks.",
+      "context": {
+        "strategy": "continue",
+        "from": "PROFILE",
+        "fallback": "handoff"
+      }
+    },
+    {
+      "id": "SNAP",
+      "title": "Reduce repeated score validation and fragmented restart work",
+      "owner": "Numerics",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "after": [
+        "METER"
+      ],
+      "files": [
+        "mcp_server/prs_store.py",
+        "mcp_server/polygenic_scores.py",
+        "mcp_server/pagination.py",
+        "mcp_server/page_sources.py",
+        "mcp_server/score_stability.py",
+        "mcp_server/prs_refresh.py",
+        "mcp_server/coverage.py",
+        "tests/test_prs_store.py",
+        "tests/test_score_stability.py",
+        "tests/test_score_evidence.py",
+        "tests/test_coverage_recovery.py",
+        "tests/test_pagination.py",
+        "tests/test_snapshot_cost.py"
+      ],
+      "brief": "#snap",
+      "accept": "L1–L5 show measured changes or explicit holds with complete cache, origin, freshness and page proofs under corruption, refresh and restart.",
+      "context": {
+        "strategy": "continue",
+        "from": "PROMOTE",
+        "fallback": "handoff"
+      }
+    },
+    {
+      "id": "LOOKUP",
+      "title": "Reduce repeated selection work on direct reads",
+      "owner": "Traversal",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "after": [
+        "METER"
+      ],
+      "files": [
+        "mcp_server/publication.py",
+        "mcp_server/config.py",
+        "mcp_server/variant_lookup.py",
+        "mcp_server/variant_identity.py",
+        "mcp_server/tool_guard.py",
+        "tests/test_publication_decisions.py",
+        "tests/test_active_publication.py",
+        "tests/test_tool_guard.py",
+        "tests/test_variant_identity.py",
+        "tests/test_lookup_cost.py"
+      ],
+      "brief": "#lookup",
+      "accept": "L8 and L9 preserve file and registry identity, selected and direct paths, errors, revocation and reconnection across races. Record paired cost or hold.",
+      "context": {
+        "strategy": "continue",
+        "from": "ROWS",
+        "fallback": "handoff"
+      }
+    },
+    {
+      "id": "BANDS",
+      "title": "Bound summary aggregation memory",
+      "owner": "Statistics",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "after": [
+        "METER"
+      ],
+      "files": [
+        "mcp_server/genome_summary.py",
+        "mcp_server/frequencies.py",
+        "mcp_server/variant_stats.py",
+        "build_genome_summary.py",
+        "tests/test_allele_frequencies.py",
+        "tests/test_variant_stats.py",
+        "tests/test_summary_hooks.py",
+        "tests/test_summary_cost.py"
+      ],
+      "brief": "#bands",
+      "accept": "L7 has a measured process memory result or explicit hold. Independent, stored and live counts agree with the source stamp in one snapshot under WAL changes and no unchecked spill.",
+      "context": {
+        "strategy": "fresh"
+      }
+    },
+    {
+      "id": "INGEST",
+      "title": "Reduce measured normalization and import costs",
+      "owner": "Recovery",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "after": [
+        "LOOKUP"
+      ],
+      "files": [
+        "annotate_vcf.sh",
+        "webapp.py",
+        "mcp_server/variant_identity.py",
+        "mcp_server/admission.py",
+        "tests/test_admission.py",
+        "tests/test_review_ingest.py",
+        "tests/test_variant_identity.py",
+        "tests/test_e2e_ingest.py",
+        "tests/test_ingest_cost.py"
+      ],
+      "brief": "#ingest",
+      "accept": "L6 has paired phase costs or an explicit hold. Identity, normalization, storage limits, failure, durability and retry checks remain intact.",
+      "context": {
+        "strategy": "continue",
+        "from": "GUARD",
+        "fallback": "handoff"
+      }
+    },
+    {
+      "id": "WIRE",
+      "title": "Exercise both transports against integrated behavior",
+      "owner": "Protocol",
+      "model": "gpt-6.2-sol",
+      "effort": "high",
+      "after": [
+        "SNAP",
+        "INGEST",
+        "BANDS"
+      ],
+      "files": [
+        "tests/test_publication_sessions.py",
+        "tests/test_page_contract.py",
+        "tests/test_api_upgrades.py",
+        "tests/test_claim_evidence_review.py",
+        "tests/test_pagination.py",
+        "mcp_server/tools.py",
+        "mcp_server/server.py",
+        "mcp_server/schemas.py",
+        "specs/mcp.spec.md",
+        "specs/claim-evidence/spec.md",
+        "tests/test_score_evidence.py"
+      ],
+      "brief": "#wire",
+      "accept": "HTTP and stdio cover the required branches and agree on complete typed content, stale errors and reconnects.",
+      "context": {
+        "strategy": "handoff",
+        "from": "LOOKUP"
+      }
+    },
+    {
+      "id": "DRILL",
+      "title": "Build an isolated restore and second rollback exercise",
+      "owner": "Recovery",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "after": [
+        "SNAP",
+        "INGEST",
+        "BANDS"
+      ],
+      "files": [
+        "tests/rehearse_migration.py",
+        "tests/test_migration.py",
+        "tests/test_removal_contract.py",
+        "tests/test_check_image.py",
+        "tests/check_image.py",
+        "DEPLOY.md",
+        "specs/userbackend.spec.md",
+        "tests/image_service.py"
+      ],
+      "brief": "#drill",
+      "accept": "Three predecessor contracts and second restores protect removal and rank safety. Smoke and all receipt controls work with the integrated runner.",
+      "context": {
+        "strategy": "continue",
+        "from": "INGEST",
+        "fallback": "handoff"
+      }
+    },
+    {
+      "id": "SCREEN",
+      "title": "Test the combined optimizations against the untuned build",
+      "owner": "Performance",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "after": [
+        "WIRE",
+        "DRILL"
+      ],
+      "files": [],
+      "brief": "#screen",
+      "accept": "Controlled before and after trials on the same logical inputs distinguish real savings from incomplete work. Every edit earns retention or returns for removal.",
+      "context": {
+        "strategy": "continue",
+        "from": "METER",
+        "fallback": "handoff"
+      }
+    },
+    {
+      "id": "GUIDE",
+      "title": "Package the five reproducible decisions",
+      "owner": "Editor",
+      "model": "gpt-6.2-sol",
+      "effort": "medium",
+      "after": [
+        "TRIAL",
+        "SCREEN"
+      ],
+      "files": [
+        "docs/engineering-evidence.md",
+        "README.md"
+      ],
+      "brief": "#guide",
+      "accept": "All five projects have offline examples, costs, alternatives and stop rules. Include a short reproducible performance control.",
+      "context": {
+        "strategy": "fresh"
+      }
+    },
+    {
+      "id": "JOIN",
+      "title": "Integrate the shared test and architecture contracts",
+      "owner": "Lead",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "after": [
+        "GUIDE"
+      ],
+      "files": [
+        "tests/inventory.txt",
+        "tests/README.md",
+        "tests/test_import_boundaries.py",
+        "tests/check_candidate.py",
+        "tests/test_check_candidate.py",
+        "tests/check_mutations.py",
+        "tests/data/interface/mutations.tsv",
+        "tests/data/interface/registrations.json",
+        "tests/interface_contract.py",
+        "tests/test_interface_contract.py",
+        "tests/check_static_scope.py",
+        "tests/test_static_scope.py",
+        "pyproject.toml",
+        "docs/architecture.md",
+        ".github/workflows/tests.yml"
+      ],
+      "brief": "#join",
+      "accept": "No unexplained inventory, fault anchor, packaging, strict scope or interface change survives integration."
+    },
+    {
+      "id": "PIN",
+      "title": "Freeze one clean candidate",
+      "owner": "Lead",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "after": [
+        "JOIN"
+      ],
+      "files": [],
+      "brief": "#pin",
+      "accept": "Combined checks pass and a clean source revision, baseline and fixture hashes are fixed."
+    },
+    {
+      "id": "VNUM",
+      "title": "Challenge numerical stability independently",
+      "owner": "RankAudit",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "after": [
+        "PIN"
+      ],
+      "files": [],
+      "brief": "#vnum",
+      "accept": "Independent enumeration, native builds, winner, migration, cache corruption, PGx and origin checks agree on F with validation limits explicit.",
+      "context": {
+        "strategy": "fresh",
+        "independent": true
+      },
+      "batch": "candidate"
+    },
+    {
+      "id": "VPAGE",
+      "title": "Challenge page consistency independently",
+      "owner": "PageAudit",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "after": [
+        "PIN"
+      ],
+      "files": [],
+      "brief": "#vpage",
+      "accept": "An independent catalog and row perturbation exercise covers both transports and detects seeded defects.",
+      "context": {
+        "strategy": "fresh",
+        "independent": true
+      },
+      "batch": "candidate"
+    },
+    {
+      "id": "VREG",
+      "title": "Repeat the full regression and protocol audit",
+      "owner": "RegressionAudit",
+      "model": "gpt-6.2-sol",
+      "effort": "high",
+      "after": [
+        "PIN"
+      ],
+      "files": [],
+      "brief": "#vreg",
+      "accept": "Both suite orders, faults, mutations, coverage, retrieval and independent protocol controls match the frozen inventory and approved differences.",
+      "context": {
+        "strategy": "fresh",
+        "independent": true
+      },
+      "batch": "candidate"
+    },
+    {
+      "id": "VFLOW",
+      "title": "Challenge operating limits and summary equivalence",
+      "owner": "FlowAudit",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "after": [
+        "PIN"
+      ],
+      "files": [],
+      "brief": "#vflow",
+      "accept": "Independent real browser, writer, bounded ingest, summary, pressure, retry and phase controls hold across restart.",
+      "context": {
+        "strategy": "fresh",
+        "independent": true
+      },
+      "batch": "candidate"
+    },
+    {
+      "id": "VHOST",
+      "title": "Challenge permission and identifier boundaries",
+      "owner": "PrivacyAudit",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "after": [
+        "PIN"
+      ],
+      "files": [],
+      "brief": "#vhost",
+      "accept": "All 32 synthetic permission and index cases, identifier provenance and outbound controls pass. Unobserved clients stay unverified.",
+      "context": {
+        "strategy": "fresh",
+        "independent": true
+      },
+      "batch": "candidate"
+    },
+    {
+      "id": "VAI",
+      "title": "Re-evaluate generated work independently",
+      "owner": "TrialAudit",
+      "model": "gpt-6.2-sol",
+      "effort": "high",
+      "after": [
+        "PIN"
+      ],
+      "files": [],
+      "brief": "#vai",
+      "accept": "Blind regrading and an unseen behavior challenge uphold each retained or rejected decision within scope.",
+      "context": {
+        "strategy": "fresh",
+        "independent": true
+      },
+      "batch": "candidate"
+    },
+    {
+      "id": "VUSE",
+      "title": "Replay as a first-time contributor",
+      "owner": "Contributor",
+      "model": "gpt-6.3-astra",
+      "effort": "medium",
+      "after": [
+        "PIN"
+      ],
+      "files": [],
+      "brief": "#vuse",
+      "accept": "A first-time contributor reproduces five decisions, adds a challenge and proves the two narrow policy changes in scratch.",
+      "context": {
+        "strategy": "fresh",
+        "independent": true
+      },
+      "batch": "candidate"
+    },
+    {
+      "id": "VOPS",
+      "title": "Challenge recovery on isolated images",
+      "owner": "OpsAudit",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "after": [
+        "VNUM",
+        "VPAGE",
+        "VREG",
+        "VFLOW",
+        "VHOST",
+        "VAI",
+        "VUSE"
+      ],
+      "files": [],
+      "brief": "#vops",
+      "accept": "Three predecessor paths and repeated restores keep removed and uncertain results inaccessible with working controls. Five fresh primary receipts and separate supplemental evidence are pinned.",
+      "context": {
+        "strategy": "fresh",
+        "independent": true
+      },
+      "batch": "candidate"
+    },
+    {
+      "id": "COST",
+      "title": "Measure resource and availability tradeoffs",
+      "owner": "Capacity",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "after": [
+        "VOPS"
+      ],
+      "files": [],
+      "brief": "#cost",
+      "accept": "Independently recount the full historical and B comparisons on F. Match six protected primary files, all supplemental trials and all 19 sustained and four mixed outcomes. Record every new warning and hold.",
+      "context": {
+        "strategy": "fresh",
+        "independent": true
+      },
+      "batch": "candidate"
+    },
+    {
+      "id": "EXIT",
+      "title": "Decide each claim and the combined outcome",
+      "owner": "Lead",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "after": [
+        "COST"
+      ],
+      "files": [],
+      "brief": "#exit",
+      "accept": "All nine independent reports and fresh offline binding match F. Record all 19 finding verdicts, including explicit performance dispositions. Unresolved costs prevent combined acceptance and promotion stays held."
+    }
+  ]
+}
