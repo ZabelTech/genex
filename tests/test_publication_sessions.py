@@ -111,6 +111,20 @@ def configure(root):
         polygenic_scores.read_scores = pause_scores
 
 
+def checked_tool_result(result):
+    if result.get("isError"):
+        raise AssertionError(result)
+    blocks = result["content"]
+    if len(blocks) != 1 or blocks[0].get("type") != "text":
+        raise AssertionError("expected exactly one text result")
+    value = result["structuredContent"]["result"]
+    text = json.loads(blocks[0]["text"])
+    # Python equality equates true with 1. Compare their JSON representations.
+    if json.dumps(text, sort_keys=True, allow_nan=False) != json.dumps(value, sort_keys=True, allow_nan=False):
+        raise AssertionError("text and structured result disagree")
+    return value
+
+
 class Connection:
     def __init__(self, send):
         self.send = send
@@ -132,13 +146,15 @@ class Connection:
 
     def tool(self, name, **kwargs):
         result = self.request("tools/call", name=name, arguments=kwargs)
-        if result.get("isError"):
-            raise AssertionError(result)
-        return result["structuredContent"]["result"]
+        value = checked_tool_result(result)
+        _observations.append(("tool", value.get("error_type", "success")))
+        return value
 
     def resource(self, uri):
         result = self.request("resources/read", uri="genome://" + uri)
-        return json.loads(result["contents"][0]["text"])
+        value = json.loads(result["contents"][0]["text"])
+        _observations.append(("resource", value.get("error_type", "success")))
+        return value
 
 
 @contextmanager
@@ -184,7 +200,7 @@ def exercise(mode, root, *, restarted=False):
                 check.assertEqual(scores["factors"][0]["variants_used"], 9)
                 corrupt(genome)
                 verify_reconnect(current.tool("genome_summary"))
-            return
+            return "restart"
 
         alpha = stage(root, "Alpha", "0/1")
         beta = stage(root, "Beta", "1/1")
@@ -257,6 +273,8 @@ def exercise(mode, root, *, restarted=False):
             with check.assertRaises(httpx.HTTPStatusError) as gone:
                 first.resource("variants/rs2")
             check.assertEqual(gone.exception.response.status_code, 404)
+
+    return "start"
 
 
 def exercise_direct_build(mode, root):
@@ -334,6 +352,53 @@ def exercise_held(mode, root):
                 check.assertEqual(fresh.tool("genome_summary")["subject"]["name"], "Clean")
 
 
+_observations: list[tuple[str, str]] = []
+_COMPLETION = "GENOSCOPE_SCENARIO "
+
+
+def exercise_gwas(mode, root):
+    from tests.test_claim_evidence import _CARCINOMA, _HEIGHT
+    from tests.test_discover import build_gwas_mirror, build_world, use
+
+    check = unittest.TestCase()
+    paths = build_world(root, gwas=[_HEIGHT])
+    (root / "page-budget").write_text("100000")
+    args = dict(lens="good_news", min_evidence="D", limit=3)
+    with use(paths), transport(mode, root) as connect, connect() as send:
+        client = Connection(send)
+        client.initialize()
+        news = interface_contract.next_args(client.tool("discover", **args))
+        fun = interface_contract.next_args(client.tool("discover", lens="fun", limit=3))
+        old_fun = client.tool("discover", **fun)
+        previous = client.tool("discover", **news)["insights"][0]
+        check.assertEqual((previous["id"], previous["sensitivity"]), ("rs107", "health"))
+        replacement = root / "updated.db"
+        build_gwas_mirror(replacement, [_CARCINOMA])
+        replacement.replace(paths["gwas"])
+        check.assertEqual(client.tool("discover", **news)["error_type"], "invalid_continuation")
+        check.assertEqual(client.tool("discover", **fun), old_fun)
+        fresh = interface_contract.next_args(client.tool("discover", **args))
+        changed = client.tool("discover", **fresh)["insights"][0]
+        check.assertEqual((changed["id"], changed["sensitivity"]), ("rs107", "serious"))
+        check.assertEqual(changed["evidence"]["associations"][0]["trait"], _CARCINOMA[2])
+
+
+def checked_completion(stdout, mode, step):
+    records = [json.loads(line[len(_COMPLETION):]) for line in stdout.splitlines()
+               if line.startswith(_COMPLETION)]
+    if len(records) != 1:
+        raise AssertionError("missing or duplicate transport completion")
+    record, = records
+    if (record["transport"], record["scenario"]) != (mode, step):
+        raise AssertionError("incorrect transport or scenario")
+    if type(record["tools"]) is not int or record["tools"] < 1:
+        raise AssertionError("scenario had no checked tool results")
+    if step in ("start", "restart", "direct", "held", "held-direct") and record["resources"] < 1:
+        raise AssertionError("scenario had no checked resource results")
+    if step in ("start", "restart", "held") and not record["reconnects"]:
+        raise AssertionError("scenario did not observe a reconnect")
+
+
 class SessionTransportTests(unittest.TestCase):
     def isolated(self, mode):
         # The SDK's HTTP session manager runs once per process. Isolate that
@@ -345,11 +410,30 @@ class SessionTransportTests(unittest.TestCase):
                        PYTHONPATH=os.pathsep.join([str(root / "tests/isolated"), str(root)]))
             if "COVERAGE_PROCESS_START" in os.environ:
                 env["COVERAGE_PROCESS_START"] = os.environ["COVERAGE_PROCESS_START"]
-            for step in ("start", "restart", "held", "held-direct", "pages", "direct", "refresh"):
+            for step in ("start", "restart", "held", "held-direct", "pages", "direct", "refresh", "gwas"):
                 result = subprocess.run(
                     [sys.executable, "-m", "tests.test_publication_sessions", mode, step],
                     env=env, cwd=root, text=True, capture_output=True, timeout=180)
                 self.assertEqual(result.returncode, 0, result.stderr[-3000:])
+                checked_completion(result.stdout, mode, step)
+
+    def test_rejects_missing_mislabeled_or_duplicate_completions(self):
+        record = {"transport": "http", "scenario": "start", "tools": 1, "resources": 1, "reconnects": 1}
+        line = _COMPLETION + json.dumps(record)
+        checked_completion(line, "http", "start")
+        for invalid in ("", line + "\n" + line, line.replace("http", "stdio"),
+                        line.replace("start", "restart"), _COMPLETION + json.dumps(dict(record, tools=0))):
+            with self.assertRaises(AssertionError):
+                checked_completion(invalid, "http", "start")
+
+    def test_rejects_extra_text_and_boolean_integer_substitution(self):
+        value = {"error": True, "entity": "genome"}
+        text = {"type": "text", "text": json.dumps(value)}
+        envelope = {"structuredContent": {"result": value}, "content": [text]}
+        self.assertEqual(checked_tool_result(envelope), value)
+        for blocks in ([], [text, text], [dict(text, text=json.dumps(dict(value, error=1)))]):
+            with self.assertRaises(AssertionError):
+                checked_tool_result(dict(envelope, content=blocks))
 
     def test_http_sessions(self):
         self.isolated("http")
@@ -577,22 +661,43 @@ class SessionScopeTests(unittest.IsolatedAsyncioTestCase):
             self.stale(await tools.query_variant(rsid="rs2"))
 
 
-if __name__ == "__main__":
+def run_scenario(mode, step):
     logging.disable(logging.INFO)
-    if sys.argv[2] in ("held", "held-direct"):
-        volume = Path(os.environ["TMPDIR"])
-        if sys.argv[2] == "held-direct":
+    volume = Path(os.environ["TMPDIR"])
+    _observations.clear()
+    if step in ("held", "held-direct"):
+        if step == "held-direct":
             os.environ["GENOME_DB"] = str(volume / "uploads/Old/result.sqlite")
-        exercise_held(sys.argv[1], volume)
-    elif sys.argv[2] == "pages":
+        exercise_held(mode, volume)
+        observed = "held-direct" if os.environ.get("GENOME_DB") else "held"
+    elif step == "pages":
         from tests.test_pagination import exercise_pages
 
-        exercise_pages(sys.argv[1], Path(os.environ["TMPDIR"]) / "pages")
-    elif sys.argv[2] == "refresh":
+        exercise_pages(mode, volume / "pages")
+        observed = "pages"
+    elif step == "refresh":
         from tests.test_pagination import exercise_refresh
 
-        exercise_refresh(sys.argv[1], Path(os.environ["TMPDIR"]) / "refresh")
-    elif sys.argv[2] == "direct":
-        exercise_direct_build(sys.argv[1], Path(os.environ["TMPDIR"]))
+        exercise_refresh(mode, volume / "refresh")
+        observed = "refresh"
+    elif step == "gwas":
+        exercise_gwas(mode, volume / "gwas")
+        observed = "gwas"
+    elif step == "direct":
+        exercise_direct_build(mode, volume)
+        observed = "direct"
+    elif step in ("start", "restart"):
+        observed = exercise(mode, volume, restarted=step == "restart")
     else:
-        exercise(sys.argv[1], Path(os.environ["TMPDIR"]), restarted=sys.argv[2] == "restart")
+        raise ValueError(f"unknown transport scenario {step}")
+    print(_COMPLETION + json.dumps(dict(
+        transport=mode, scenario=observed, tools=sum(kind == "tool" for kind, _ in _observations),
+        resources=sum(kind == "resource" for kind, _ in _observations),
+        reconnects=sum(outcome == "reconnect_required" for _, outcome in _observations))))
+
+
+if __name__ == "__main__":
+    # Use one module instance for Connection, including calls from test_pagination.
+    from tests.test_publication_sessions import run_scenario as run
+
+    run(*sys.argv[1:])
