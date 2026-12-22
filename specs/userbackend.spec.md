@@ -192,21 +192,18 @@ conflicts with all three. Hold shared job locks through artifact streaming.
 
 | Reservation | Bytes | Inodes |
 |---|---:|---:|
-| Upload including result database up to 2 GiB | 20 GiB | 8,192 |
+| Upload including result database up to 2 GiB | 8 GiB | 8,192 |
 | Multipart spill | 1 GiB | 8 |
 | Transient work per upload or refresh | 4 GiB | 1,024 |
-| Managed or direct score refresh | 7 GiB | 128 |
+| Managed or direct score refresh | 3 GiB | 128 |
 | Export of pinned image up to 2 GiB | Twice the image plus 16 MiB | 32 |
 | Control files | 16 MiB | 128 |
 | Untouched headroom per device | 1 GiB | 2,048 |
 
 Count all jobs including legacy, failed, interrupted and promised uploads.
-Keep at most **32** within **28 GiB and 16,384 inodes**. This adjusts the
+Keep at most **32** within **16 GiB and 16,384 inodes**. This adjusts the
 [worksheet](plans/upload-capacity.md) count to retain a full set of small
-permission and index combinations. The byte ceilings for uploads, refreshes
-and retention are also higher than there. A whole genome with common
-annotations stores more than 1 GiB, and every step must be able to grow it.
-The byte and inode ceilings still apply
+permission and index combinations. The byte and inode ceilings still apply
 independently. Count both logical and allocated sizes conservatively. A
 pending job uses its full reservation exactly once. Reserve permanent
 refresh growth as well. Recount from disk on each admission, including
@@ -223,16 +220,20 @@ Limit full-text fetching to four workers. Run annotation on one CPU in
 single-pass mode to bound its intermediate files to the normalized data,
 two data/index pairs including final output and shell scratch. Archive
 creation has one destination. The refresh ceiling accounts separately for
-database, journal or WAL and shared memory. The byte ceilings leave every
-step that writes a result room up to the 2 GiB result ceiling. Python children keep
-SQLite temporary tables in memory. All child temp paths point at the job
-or refresh directory. An optional write or storage-limit failure stops
-activation. A limit reached by a literature child fails only its stage,
+database, journal or WAL and shared memory. A file limit counts from the
+start of the file, and the result of a whole genome with common annotations
+already exceeds such a share. Add the present size of the result to the limit
+of every step and refresh that extends it, up to the 2 GiB result ceiling. A
+new file in such a step could therefore exceed its share. The shipped scripts
+write no such file, and the check after each step counts all of them. Python
+children keep SQLite temporary tables in memory. All child temp paths point
+at the job or refresh directory. An optional write or storage-limit failure
+stops activation. A limit reached by a literature child fails only its stage,
 because its files are all in a private directory. Remove them and keep the
 genome. A whole genome can cite more articles than one job may hold as full
 text. The recheck before publication still stops an upload when the volume is
-short. The worker has a 24-hour overall deadline in addition to
-individual step timeouts.
+short. The worker has a 24-hour overall deadline in addition to individual
+step timeouts.
 
 Verify actual quotas, free blocks and inodes, shared backing stores,
 temporary mounts, elapsed time, memory and maximum concurrent use on an

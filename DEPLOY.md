@@ -1095,8 +1095,7 @@ closed on software without the required safety checks.
   `.registry-created` marker. Keep both in backups. A new successful upload
   changes the selection atomically. Legacy jobs require deliberate migration.
 - **Retention:** `uploads/` (per-job genomes + full-text bundles) can reach tens
-  of GB; the 80 GB volume has headroom but isn't unbounded. An upload starts only
-  with about 26 GiB free. Prune old job dirs
+  of GB; the 80 GB volume has headroom but isn't unbounded — prune old job dirs
   under `/data/uploads/` only after verifying active selection, backup and retention obligations.
 - **Reference auto-download is preflighted off:** `webapp.py` fails a job fast if
   the dbSNP cache is missing rather than triggering the multi-hour download, so a

@@ -505,6 +505,7 @@ asyncio.run(webapp.upload(source(), source(), remote_metadata=True))
     def test_child_enforced_file_size_count_and_no_catalog_derivation(self):
         directory = self.uploads / "work"
         directory.mkdir()
+        (directory / "result.sqlite").touch()
         script = self.root / "writer.py"
         script.write_text("import tempfile, pathlib\n"
                           "assert pathlib.Path(tempfile.gettempdir()) == pathlib.Path.cwd()\n"
@@ -538,8 +539,10 @@ asyncio.run(webapp.upload(source(), source(), remote_metadata=True))
         self.assertFalse((self.root / "catalog.db.genosets.tmp").exists())
 
     def test_steps_can_extend_a_result_of_the_promised_size(self):
-        """The file limit counts from the start of a file. A limit below the size of the finished
-        database stops every upload of a whole genome after hours of work."""
+        """A file limit counts from the start of the file. A limit below the size of the finished
+        database stops every upload of a whole genome after hours of work, and every later refresh."""
+        from mcp_server import prs_refresh
+
         limits = admission.limits
         directory = self.uploads / "work"
         directory.mkdir()
@@ -554,7 +557,10 @@ asyncio.run(webapp.upload(source(), source(), remote_metadata=True))
         for phase in ("callable", "prs_precompute", "allele_freq", "genome_summary"):
             with self.subTest(phase=phase):
                 self.assertEqual(webapp._run_step("work", phase, directory / "run.log", directory, str(script)), 0)
-        self.assertEqual(admission.refresh_limit(directory), limits.database)
+        with self.path.open("r+b") as db:
+            db.truncate(limits.database)
+        with publication.refresh_writer(self.path):
+            self.assertEqual(int(prs_refresh.command_prefix.get()[5]), limits.database)
 
     def test_killed_worker_recounts_retained_permissions_without_replay(self):
         script = """

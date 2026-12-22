@@ -563,7 +563,9 @@ def _run_step(job_id: str, phase: Phase, log_path: Path, job_dir: Path,
                 articles += 1
                 if articles > admission.limits.files:
                     raise admission.Full("full text")
-    command = admission.prefix(job_dir, phase, articles=articles)
+    # Literature only reads the result. Every other step may extend it.
+    grown = 0 if phase in LIT_SCRIPTS else _result_db(job_dir).stat().st_size
+    command = admission.prefix(job_dir, phase, articles=articles, grown=grown)
     with prs_lock.volume(job_dir.parent) as fd, open(log_path, "a") as logfh:
         if logfh.tell() >= 4 * admission.MiB:
             raise admission.Full("log")

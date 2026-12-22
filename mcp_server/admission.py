@@ -39,14 +39,13 @@ class Limits:
     idle: int = 60
     intake: int = 3600
     worker: int = 86400
-    # A step can grow eight files, each up to `database`. Add 4 GiB for inputs and results.
-    job: int = 20 * GiB
+    job: int = 8 * GiB
     files: int = 8192
     database: int = 2 * GiB
     scratch: int = 4 * GiB
-    refresh: int = 7 * GiB  # database, journal or WAL and shared memory, each up to `database`
+    refresh: int = 3 * GiB
     jobs: int = 32
-    retained: int = 28 * GiB
+    retained: int = 16 * GiB
     inodes: int = 16384
     headroom: int = GiB
     spare: int = 2048
@@ -280,8 +279,12 @@ def timeout(directory: Path, maximum: float) -> float:
     return maximum
 
 
-def allowance(directory: Path, files: int) -> int:
-    """Bound each possible new or growing file, never crediting overwrites."""
+def allowance(directory: Path, files: int, grown: int = 0) -> int:
+    """Bound each possible new or growing file, never crediting overwrites.
+
+    A file limit counts from the start of the file. Without `grown`, the size of
+    the database that the step extends, a finished whole genome is over the limit.
+    """
     recheck(directory)
     dev = identity(directory)[0]
     used, count = inventory(directory, dev)
@@ -291,20 +294,20 @@ def allowance(directory: Path, files: int) -> int:
     remaining = limits.job - used - _CONTROL_BYTES - unit * (files + _CONTROL_FILES)
     if files + count + _CONTROL_FILES > limits.files or remaining < files * unit:
         raise Full("job work")
-    return min(limits.database, remaining // files)
+    return min(limits.database, grown + remaining // files)
 
 
 _STOP = 73
 
 
-def refresh_limit(directory: Path) -> int:
+def refresh_limit(directory: Path, grown: int) -> int:
     # DB, WAL and SHM (or rollback journal), plus a fixed-size service log
     # allowance and empty lock sidecars. No upload log here.
     _, _, unit = probe(directory)
-    return min(limits.database, (limits.refresh - MiB - 128 * unit) // 3)
+    return min(limits.database, grown + (limits.refresh - MiB - 128 * unit) // 3)
 
 
-def prefix(directory: Path, role: str, *, articles: int = 0) -> tuple[str, ...]:
+def prefix(directory: Path, role: str, *, articles: int = 0, grown: int = 0) -> tuple[str, ...]:
     """Serialize fixed fan-out stages. The isolated launcher enforces each cap.
 
     All Python steps write to the log, one DB and a rollback journal at
@@ -315,11 +318,11 @@ def prefix(directory: Path, role: str, *, articles: int = 0) -> tuple[str, ...]:
     import sys
 
     if role == "refresh":
-        cap = refresh_limit(directory)
+        cap = refresh_limit(directory, grown)
     elif role == "archive":
         cap = allowance(directory, 1)
     else:
-        cap = allowance(directory, 8 + articles)
+        cap = allowance(directory, 8 + articles, grown)
         if role == "annotate":
             cap = min(cap, limits.scratch // 6)
     if cap < 4096:

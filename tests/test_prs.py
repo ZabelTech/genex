@@ -1524,6 +1524,7 @@ time.sleep(60)
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(webapp, "_enter_phase"), \
                 mock.patch.object(prs_refresh, "PRS_TIMEOUT", 0.25), \
                 mock.patch.object(subprocess, "run") as child:
+            Path(tmp, "result.sqlite").touch()
             for phase, limit in (("prs_precompute", 0.25), ("pmids", webapp.LIT_TIMEOUT)):
                 webapp._run_step("test", phase, Path(tmp, "log"), Path(tmp), "script.py")
                 self.assertEqual(child.call_args.kwargs["timeout"], limit)

@@ -332,9 +332,10 @@ def refresh_writer(genome: Path) -> Iterator[tuple[int, ...]]:
     root = path.parent.parent if managed else path.parent
     with (prs_lock.genome_writer(path), prs_lock.job_lock(path.parent, exclusive=False),
           admission.hold(root, "refresh", directory=path.parent, managed=managed)):
-        command = admission.prefix(path.parent, "refresh")
+        size = path.stat().st_size
+        command = admission.prefix(path.parent, "refresh", grown=size)
         log = path.parent / "prs_refresh.log"
-        if (path.stat().st_size > admission.refresh_limit(path.parent)
+        if (size > admission.refresh_limit(path.parent, size)
                 or log.is_symlink() or (log.exists() and log.stat().st_size > admission.MiB - 1024)):
             raise admission.Full("refresh")
         token = prs_refresh.command_prefix.set(command)
