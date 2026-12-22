@@ -238,12 +238,12 @@ def private_smoke(http, *, commit, mode, job, identity, known, uploads):
     require(snapshot() == before, "selection changed")
 
 
-def upload(http, name):
-    vcf = A if name == "A" else B
+def upload(http, name, files=None):
+    files = files or {"file": (name + ".vcf", A if name == "A" else B),
+                      "coverage": ("coverage.bed", "chr3\t0\t12\t30\n")}
     # A bearer only reads. Uploading takes the owner's browser session.
     session = {"Cookie": "genoscope_session=" + make_session("tester")}
-    result = expect(http.post("/upload", headers=session, data={"name": name}, files={
-        "file": (name + ".vcf", vcf), "coverage": ("coverage.bed", "chr3\t0\t12\t30\n")}), 202)
+    result = expect(http.post("/upload", headers=session, data={"name": name}, files=files), 202)
     job = result.json()["job_id"]
     assert re.fullmatch("[a-f0-9]{32}", job)
     return job

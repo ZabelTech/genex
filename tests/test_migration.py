@@ -10,7 +10,7 @@ from unittest.mock import patch
 import webapp
 from mcp_server import artifacts, publication
 from mcp_server.errors import GenoscopeError
-from tests.rehearse_migration import RESULT, check_capacity, inventory, manifest, sources
+from tests.rehearse_migration import RESULT, TARGET, check_capacity, inventory, manifest, sources
 
 
 class MigrationTests(unittest.TestCase):
@@ -30,6 +30,10 @@ class MigrationTests(unittest.TestCase):
             if marker is not None:
                 db.execute("INSERT INTO meta VALUES ('published_ns',?)", (marker,))
         return job
+
+    def test_exercise_knows_the_versions_it_migrates_to(self) -> None:
+        # The exercise needs Docker. Without this check a new version outdates it unnoticed.
+        self.assertEqual(inventory(self.root)["target_versions"], TARGET)
 
     def test_migration_cli_after_offline_staging_and_during_service(self) -> None:
         from mcp_server import prs_lock

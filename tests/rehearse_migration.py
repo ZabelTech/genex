@@ -32,6 +32,8 @@ PREDECESSORS = {
     "9d60ca798baefa5eb9594aa99b7dbb53e2ee6ed5": (4, 1, 3, True),
     BASELINE_COMMIT: (4, 5, 4, True),
 }
+# Review the exercise below when one of these versions changes.
+TARGET = {"scoring": 6, "coverage": 6, "summary": 4}
 
 
 def manifest(root: Path) -> dict[str, str]:
@@ -300,10 +302,8 @@ def originals(name: str) -> dict[str, tuple[str, str]]:
 
 def submit(http: Any, name: str, files: dict[str, tuple[str, str]], *, wait: bool = True) -> str:
     from tests import image_service as probe
-    from tests.service_client import expect
 
-    response = http.post("/upload", data={"name": name}, files=files)
-    job = expect(response, 202).json()["job_id"]
+    job = probe.upload(http, name, files)
     if wait:
         def finished() -> bool:
             status = probe.get(http, "/status/" + job)
@@ -500,7 +500,7 @@ def isolate() -> dict[str, dict[str, tuple[str, str]]]:
 
     report = twice("prior")
     assert report["sha256"] == os.environ["SOURCE_SHA256"]
-    assert report["target_versions"] == {"scoring": 5, "coverage": 5, "summary": 4}
+    assert report["target_versions"] == TARGET
     source_sha = os.environ["REHEARSAL_SOURCE_SHA"]
     scoring, coverage, summary, registry = PREDECESSORS[source_sha]
     assert report["reference"]["ref/GRCh37_chr.fa.gz"]

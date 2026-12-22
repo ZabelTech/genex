@@ -433,6 +433,29 @@ The registry controls which upload MCP serves. Completed jobs can still be
 downloaded by ID independently of selection. Keep jobs outside the serving
 tree if their identity, ownership or release status is uncertain.
 
+### Short path for one owner
+
+This is enough if the app only holds your own uploads and you still have the original
+VCF, with its coverage BED if you supplied one. It was rehearsed from `main` at `a1e56ba`
+and back, in containers with synthetic data. Otherwise start with step 1 below.
+
+1. Run `fly volumes snapshots create <volume id>` and note the image that is running.
+2. Set the [list of admitted apps](#upgrading-clients-and-retiring-credentials) and
+   [release](#releasing). The new version does not serve the old uploads and accepts no
+   new ones. `/current` reports `migration_required`.
+3. Set the old folder aside. The restart creates a new one.
+
+   ```sh
+   fly ssh console -C 'mv /data/uploads /data/uploads-before-upgrade'
+   fly machine restart <id>
+   ```
+4. [Prepare the catalogs](#3-prepare-catalogs-and-control-outbound-access). PRS
+   percentiles stay withheld until the reference distributions are rebuilt.
+5. Sign in and upload the original VCF again. Check the result before you delete the
+   old folder.
+
+To go back, swap the two folders again and release the previous image.
+
 ### 1. Freeze and inventory
 
 1. Unset `DEPLOY_ON_MERGE` and wait for queued and running releases. Stop
@@ -902,8 +925,8 @@ runs at a time. The workflow needs the repository secret `FLY_API_TOKEN` from
 1. Check `/status/<job_id>` and `prs_refresh.log` of the last upload. A release restarts
    the server and interrupts a running annotation or score refresh.
 2. If the release changes the upload format or the catalogs, follow the
-   [upgrade procedure](#deploying-the-current-upload-format) first. The first release of
-   this format needs it, and the
+   [upgrade procedure](#deploying-the-current-upload-format). The first release of this
+   format needs it, or its [short path](#short-path-for-one-owner), and the
    [list of admitted apps](#upgrading-clients-and-retiring-credentials) as well.
 3. Open Actions, Deploy and Run workflow on GitHub, or run `gh workflow run deploy.yml`.
 4. Compare `commit` from `https://<app>.fly.dev/health` with the tip of `main` and run
