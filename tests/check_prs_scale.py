@@ -518,12 +518,15 @@ def refresh(client, genome, profile, old_revision, schema):
     require(prs_store.precompute_fresh(str(genome), str(catalog)), False, "swapped catalog is stale")
     lookup_session, score_session = Session(client), Session(client)
     samples, score_times = [], {"stale": [], "scored": [], "page_restart": []}
+    ready_request_ids = []
     score_proof = []
     with ThreadPoolExecutor(max_workers=2) as pool:
         def read_pair():
             probe = pool.submit(lookup, lookup_session, 1, 5)
             state, duration = pool.submit(score_request, score_session, n, True, refreshing=True,
                                           schema=schema, proof=score_proof).result()
+            if state == "scored":
+                ready_request_ids.append(score_session.request_id)
             score_times[state].append(duration)
             samples.append(probe.result())
 
@@ -547,6 +550,8 @@ def refresh(client, genome, profile, old_revision, schema):
         require(log.read_text().count("PRS refresh started"), 1, "refresh attempts")
         require(log.read_text().count("PRS refresh succeeded"), 1, "refresh success")
         require(bool(samples), True, "lookup requests overlapped the rebuild")
+        if profile.startswith("4m"):
+            require(bool(ready_request_ids), True, "observed ready score during refresh polling")
         _, warm_s = score_request(score_session, n, updated=True, schema=schema, proof=score_proof)
         first_score_s = score_times["scored"][0] if score_times["scored"] else warm_s
         fresh_lookup_s = lookup(lookup_session, 1, 5)
@@ -563,6 +568,7 @@ def refresh(client, genome, profile, old_revision, schema):
          ready_score_s=distribution(score_times["scored"]),
          page_restart_score_s=distribution(score_times["page_restart"]), post_refresh_lookup_s=fresh_lookup_s,
          post_refresh_score_s=first_score_s, first_score_during_poll=bool(score_times["scored"]),
+         ready_request_ids=ready_request_ids, warm_request_id=score_session.request_id,
          warm_score_s=warm_s, scores=score_proof[0], **cache_proof,
          continuation_error=obsolete, page_order=[LARGE, SMALL, SMALL, LARGE])
     return revision

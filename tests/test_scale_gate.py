@@ -20,6 +20,25 @@ class ScaleGateTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             check_scale_gate.validate_report(b"", {}, "0" * 64)
 
+    def test_full_size_needs_separate_observed_ready_and_warm_requests(self):
+        for ready, warm in (([], 3), ([3, 3], 4), ([4, 3], 5), ([4], 4), ([5], 4)):
+            with self.subTest(ready=ready, warm=warm), self.assertRaises(ValueError):
+                check_scale_gate.check_ready_requests(
+                    {"ready_request_ids": ready, "warm_request_id": warm}, len(ready), "4m-fragmented")
+        check_scale_gate.check_ready_requests(
+            {"ready_request_ids": [3, 5], "warm_request_id": 6}, 2, "4m-fragmented")
+
+    def test_lightweight_median_requires_every_correct_query_row(self):
+        samples = [{"row": row, "elapsed_s": i + 1}
+                   for i, row in enumerate(check_scale.expected_query_rows(2200))]
+        self.assertEqual(len(samples), 66)
+        self.assertEqual(check_scale.query_median(samples, 2200), 33.5)
+        for changed in (samples[:-1], samples[:-1] + samples[:1],
+                        [dict(samples[0], elapsed_s=float("nan")), *samples[1:]]):
+            with self.assertRaises(ValueError):
+                check_scale.query_median(changed, 2200)
+
+
 
 def example():
     baseline = scored.PLANNING
@@ -70,6 +89,7 @@ def example():
                              stale_score_s=scored.distribution([0.2]), ready_score_s=None,
                              page_restart_score_s=None, post_refresh_lookup_s=0.1,
                              post_refresh_score_s=0.2, warm_score_s=0.2, first_score_during_poll=False,
+                             ready_request_ids=[], warm_request_id=4,
                              continuation_error=scored.PAGE_RESTART,
                              page_order=[scored.LARGE, scored.SMALL, scored.SMALL, scored.LARGE], **fresh),
                 gc_serve=gc,

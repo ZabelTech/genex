@@ -101,6 +101,18 @@ def check_gc(event, limit):
             "GC/non-GC time sum")
 
 
+def check_ready_requests(refresh, count, case):
+    ids = refresh["ready_request_ids"]
+    warm = refresh["warm_request_id"]
+    integer(warm, "warm request id", 2)
+    require(isinstance(ids, list) and len(ids) == count, "ready request count")
+    for value in ids:
+        integer(value, "ready request id", 2)
+    require(sorted(set(ids)) == ids and all(value < warm for value in ids),
+            "ready and warm request order")
+    require(bool(count) or not case.startswith("4m"), "missing ready score during polling")
+
+
 def check_trial(trial, fixture, case, conf, role):
     n = scored.CASES[case]
     contract = conf["contracts"][role]
@@ -133,6 +145,7 @@ def check_trial(trial, fixture, case, conf, role):
         check_distribution(refresh[name], name, elapsed)
         for name in ("stale_score_s", "ready_score_s", "page_restart_score_s"))
     require(concurrent > 0 and concurrent == stale + ready + page_restarts, "concurrent refresh probes")
+    check_ready_requests(refresh, ready, case)
     equal(refresh["first_score_during_poll"], bool(ready), "first score source")
     first = refresh["ready_score_s"]["samples"][0] if ready else refresh["warm_score_s"]
     equal(refresh["post_refresh_score_s"], first, "first score timing")

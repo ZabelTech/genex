@@ -8,6 +8,7 @@ import gzip
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -148,27 +149,48 @@ def fixture(root, n):
                 out.write(f"chr{c}\t{i*5}\t.\tA\tG\t60\tPASS\t.\tGT:DP:GQ\t{1-i%2}/1:30:99\n".encode())
 
 
+def expected_query_rows(n):
+    for chrom in CHROMS:
+        for index in (1, 2, sites(n, chrom)):
+            yield [1, "variant", "GRCh37", f"chr{chrom}", 5 * index, "A", "G",
+                   "0/1" if index % 2 else "1/1", 30, 99, 60.0, "PASS",
+                   f"rs{1000000+chrom}" if index == 1 else None]
+
+
+def query_median(samples, n):
+    expected = list(expected_query_rows(n))
+    if len(samples) != len(expected):
+        raise ValueError("incomplete typed query series")
+    durations = []
+    for sample, row in zip(samples, expected, strict=True):
+        if sample["row"] != row:
+            raise ValueError("incorrect typed query row or coordinate")
+        elapsed = sample["elapsed_s"]
+        if type(elapsed) not in (int, float) or not math.isfinite(elapsed) or elapsed <= 0:
+            raise ValueError("invalid typed query duration")
+        durations.append(elapsed)
+    return median(durations)
+
+
 async def queries(n):
     from mcp_server.schemas import VariantsOut
     from mcp_server.tools import query_variant
-    timings = []
-    for c in CHROMS:
-        for i in (1, 2, sites(n, c)):
-            start = time.perf_counter()
-            result = await query_variant(chrom=str(c), pos=5 * i)
-            timings.append(time.perf_counter() - start)
-            if not isinstance(result, VariantsOut):
-                raise AssertionError(f"unexpected lookup result for chr{c}:{5 * i}: {result}")
-            row, = result.variants
-            actual = (result.total_matches, result.status, result.query_build,
-                      row.chrom, row.pos, row.ref, row.alt, row.gt, row.dp,
-                      row.gq, row.qual, row.filter, row.rsid)
-            expected = (1, "variant", "GRCh37", f"chr{c}", 5 * i, "A", "G",
-                        "0/1" if i % 2 else "1/1", 30, 99, 60.0, "PASS",
-                        f"rs{1000000+c}" if i == 1 else None)
-            if actual != expected:
-                raise AssertionError((c, actual, expected))
-    return median(timings), len(timings)
+    samples = []
+    for expected in expected_query_rows(n):
+        chrom, pos = expected[3:5]
+        start = time.perf_counter()
+        result = await query_variant(chrom=chrom.removeprefix("chr"), pos=pos)
+        elapsed = time.perf_counter() - start
+        if not isinstance(result, VariantsOut):
+            raise AssertionError(f"unexpected lookup result for {chrom}:{pos}: {result}")
+        row, = result.variants
+        observed = [result.total_matches, result.status, result.query_build,
+                    row.chrom, row.pos, row.ref, row.alt, row.gt, row.dp,
+                    row.gq, row.qual, row.filter, row.rsid]
+        if observed != expected:
+            raise AssertionError((observed, expected))
+        samples.append({"elapsed_s": elapsed, "row": observed})
+    return samples
 
 
 def measure(n, layout, gc_diagnostics=False):
@@ -212,12 +234,13 @@ def measure(n, layout, gc_diagnostics=False):
             counts = db.execute("SELECT COUNT(*), COUNT(rsid) FROM variants").fetchone()
             if counts != (n, 22):
                 raise AssertionError(f"unexpected variant counts: {counts}")
-        latency, query_count = asyncio.run(queries(n))
+        samples = asyncio.run(queries(n))
     # Linux ru_maxrss reports the largest process, including reaped children.
     peak = max(resource.getrusage(who).ru_maxrss for who in (resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN))
     Path("measure.json").write_text(json.dumps(dict(
-        upload_s=elapsed, peak_kib=peak, query_s=latency, published=True,
-        variant_rows=counts[0], rsid_rows=counts[1], phases=outcomes, phase_layout=layout, typed_queries=query_count,
+        upload_s=elapsed, peak_kib=peak, query_s=query_median(samples, n), published=True,
+        variant_rows=counts[0], rsid_rows=counts[1], phases=outcomes, phase_layout=layout, typed_queries=len(samples),
+        query_samples=samples,
         **({"gc": timing} if gc_diagnostics else {}),
     )))
 
@@ -274,6 +297,9 @@ def benchmark(n, baseline, declared, start="baseline", gc_diagnostics=False):
                     metrics = trial(work, revision, n, layouts[name], gc_diagnostics)
                 except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
                     raise RuntimeError(f"{name} trial {index} ({revision}): {exc}") from exc
+                if (metrics["typed_queries"] != len(metrics["query_samples"])
+                        or metrics["query_s"] != query_median(metrics["query_samples"], n)):
+                    raise ValueError(f"{name} trial {index}: typed query measurements disagree")
                 results[name].append(metrics)
                 print(name, index, metrics, flush=True)
     for key in ("upload_s", "peak_kib", "query_s"):

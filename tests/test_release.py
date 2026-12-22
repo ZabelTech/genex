@@ -269,6 +269,10 @@ def synthetic_profile(candidate, case, baseline):
         trial = {row["event"]: row for row in events[start+1:start+10] if not row["event"].startswith("gc_")}
         trial["initial"].update(variant_rows=n, model_mix_panels=panels,
                                 lookup_s=scored.distribution([0.05] * (70 if shape["fragmented"] else 68)))
+        trial["refresh"].update(concurrent_lookup_s=scored.distribution([0.1, 0.1]),
+                                ready_score_s=scored.distribution([0.18]),
+                                first_score_during_poll=True, post_refresh_score_s=0.18,
+                                ready_request_ids=[4], warm_request_id=5)
         for event in ("initial", "refresh", "restart"):
             schema = conf["contracts"][label]
             updated = event != "initial"
