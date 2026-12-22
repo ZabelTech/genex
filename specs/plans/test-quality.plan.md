@@ -28,7 +28,7 @@ assurance for a single-user research tool and makes no claim of clinical validit
   |---|---|---|
   | Absent, invalid signature, or expired | 401 | 401 with a Bearer challenge |
   | Valid bearer for a subject outside the allowlist | 401 | 403 |
-  | Valid bearer for an allowed subject | 202 and one job ID | Successful initialization |
+  | Valid bearer for an allowed subject | 401 (a token only reads) | Successful initialization |
   | Valid web session cookie only | 202 and one job ID | 401 with a Bearer challenge |
 
   Isolate cookies and MCP sessions between cases. A rejected upload must

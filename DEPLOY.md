@@ -91,7 +91,7 @@ fly secrets set GENOSCOPE_AS_ENABLED=1
 fly secrets set GENOSCOPE_AS_SIGNING_KEY="$(python -m mcp_server.auth_server genkey)"
 fly secrets set GENOSCOPE_AS_USERNAME=<you>
 fly secrets set GENOSCOPE_AS_PASSWORD_HASH="$(python -m mcp_server.auth_server hash '<password>')"
-fly secrets set GENOSCOPE_AS_CLIENT_ID_ALLOWLIST=<connector client-id hosts, comma-sep>
+fly secrets set GENOSCOPE_AS_CLIENT_ID_ALLOWLIST=claude.ai   # hosts of the apps that may connect, comma-sep
 
 # Resource-server side — point at our own URL
 fly secrets set GENOSCOPE_OAUTH_ISSUER="$APP"
@@ -102,6 +102,10 @@ fly secrets set GENOSCOPE_ALLOWED_SUBJECTS=<you>     # = GENOSCOPE_AS_USERNAME
 # Optional literature pipeline credentials. Upload permissions are separate.
 fly secrets set NCBI_EMAIL=<email> NCBI_API_KEY=<key>
 ```
+
+Only apps on `GENOSCOPE_AS_CLIENT_ID_ALLOWLIST` can ask for access, and an empty
+list admits none. To admit another assistant, start its connection once. The address
+bar of the refused sign-in shows its `client_id`. Add that host if you trust it.
 
 ### Credential lifetimes
 
@@ -132,10 +136,16 @@ Setting `31536000` restores the old year-long exposure for new tokens.
 - With refresh off, or for clients without a usable refresh token, repeat
   interactive authorization when access expires. Check **each** Claude,
   ChatGPT or other connector after upgrading. Reconnect if it cached the
-  previous grant configuration. Update scripts using fixed bearers for
-  MCP or uploads to obtain fresh credentials. An expired bearer yields
-  HTTP 401. A browser cookie can authorize web uploads independently.
-  MCP session IDs and continuations cannot authenticate a request. When
+  previous grant configuration. Update scripts using fixed bearers to
+  obtain fresh credentials. An expired bearer yields HTTP 401.
+- A bearer only reads: MCP, status and downloads. `/upload` and `/clean`
+  answer it with HTTP 401. Scripts that upload must sign in at `/login` and
+  send the session cookie, like the browser.
+- **Upgrading from a release that accepted every app** (2026-12-13 until the
+  allowlist returned): set the allowlist first, deploy, then replace
+  `GENOSCOPE_AS_SIGNING_KEY` as described below. Tokens that other apps may
+  have obtained in the meantime stay valid until the key changes.
+- MCP session IDs and continuations cannot authenticate a request. When
   starting a new MCP session, repeat the query from page one.
 - Browser session lifetime, external issuer policy and local stdio are
   unchanged. Existing signed tokens retain their own expiry, including

@@ -56,10 +56,29 @@ would be.
   (already served), RFC 8707 resource binding, RFC 9207 `iss`, and an **interactive
   login** (client-credentials / non-interactive is not allowed for these clients).
 
-**Existing gap.** The CIMD host restriction described below is a design
-requirement. Genoscope's current `as_client_id_allowlist()` accepts every
-host, so the restriction is unenforced. The lifetime change leaves this
-behavior unchanged.
+## Protections in the adapter
+
+The package is pinned and shared, so `mcp_server/auth_server.py` adds what the
+public deployment needs around its handlers. Move these into the package when it
+is next released.
+
+- **Who asks.** The sign-in form names the host of the requesting app and the host
+  the browser returns to, and tells the owner to continue only with a connection
+  they have just started. The form alone would show nothing but our own name.
+- **No waiting on the event loop.** Client metadata is fetched and passwords are
+  hashed on separate threads. A slow app cannot hold up other requests.
+- **Guessing is slow, but nobody is locked out.** One thread tries passwords one
+  after another and pauses for a second after each wrong one. At most 16 requests
+  wait. Further ones get 429 and can be repeated. Signed-in browsers and connected
+  apps are unaffected.
+- **Small forms.** `/authorize`, `/token` and `/login` read at most 64 KiB before
+  any credential is checked, otherwise 413.
+- **Any username.** Characters outside ASCII count as a wrong username (401).
+- **Secure cookie.** The session cookie is `Secure` whenever the public address
+  (`GENOSCOPE_OAUTH_ISSUER`) is https, although the app itself sees http behind
+  the proxy.
+- **Tokens only read.** On the web routes a bearer is accepted for GET and HEAD.
+  Uploading and clearing need the browser session ([[public-mcp-deploy]] §1).
 
 ## Design
 
@@ -97,8 +116,10 @@ Advertise `client_id_metadata_document_supported:true` + `"none"` in
 `token_endpoint_auth_methods_supported`. When `client_id` is an HTTPS URL, fetch it,
 parse the client metadata, and enforce its `redirect_uris`. **SSRF guard:** only fetch
 `client_id` URLs whose host is on an allowlist of known connector identities
-(`GENOSCOPE_AS_CLIENT_ID_ALLOWLIST`, e.g. the Anthropic / OpenAI `client_id` hosts);
-reject others. **CIMD-only — no DCR fallback** (decision below): a client lacking CIMD
+(`GENOSCOPE_AS_CLIENT_ID_ALLOWLIST`, e.g. `claude.ai`);
+reject others. An empty list admits nobody and is logged at startup. The host check was
+switched off between 2026-12-13 and 2026-12-22. With a sign-in form that named nobody and
+long-lived tokens, a prepared link was then enough to give a foreign app the genome. **CIMD-only — no DCR fallback** (decision below): a client lacking CIMD
 is unsupported; a `/register` endpoint is an explicit non-goal here.
 
 ### Auth codes & tokens
@@ -155,7 +176,8 @@ these are the parts a bug turns into a genome-exposing vuln:
 
 ## Files in play
 
-- `mcp_server/auth_server.py` binds configuration and re-exports the shared AS routes.
+- `mcp_server/auth_server.py` binds configuration and adds the protections above to the
+  shared AS routes.
 - `mcp_server/config.py` — the `GENOSCOPE_AS_*` accessors.
 - `webapp.py` — mount the AS routes when `GENOSCOPE_AS_ENABLED`; point the
   resource-server verifier at our own endpoints.
@@ -179,7 +201,8 @@ Numbered, each independently checkable.
    rejected; `/token` with a `code_verifier` whose `S256` hash ≠ the challenge →
    `400 invalid_grant`.
 5. **Redirect strictness.** A `redirect_uri` not in the client's registered set is
-   rejected at `/authorize` (exact match only — no open redirect).
+   rejected at `/authorize` (exact match only — no open redirect). The sign-in form
+   names the requesting app and the redirect host.
 6. **CIMD + SSRF guard.** A URL `client_id` on the allowlisted host is fetched and its
    `redirect_uris` enforced; a `client_id` URL on a non-allowlisted host is rejected
    without a fetch. Metadata advertises `client_id_metadata_document_supported:true`.
@@ -201,6 +224,11 @@ Numbered, each independently checkable.
     Reauthorization works, renewal respects the current override, and static
     refresh eventually expires. A year-long token survives the policy change
     and fails after signing-key replacement.
+14. While the metadata request for one sign-in is pending, other requests are
+    answered. Wrong passwords are tried one at a time with a pause, excess requests
+    get 429, and the owner can still sign in afterwards.
+15. A bearer gets 401 at `/upload` and `/clean` and creates no job. A browser session
+    is accepted there.
 
 ## Caveats / non-goals
 

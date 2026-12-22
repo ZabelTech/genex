@@ -23,6 +23,7 @@ def auth_environment(base, key):
         "GENOSCOPE_OAUTH_RESOURCE": base + "/mcp",
         "GENOSCOPE_OAUTH_JWKS_URL": base + "/.well-known/jwks.json",
         "GENOSCOPE_AS_ENABLED": "1",
+        "GENOSCOPE_AS_CLIENT_ID_ALLOWLIST": "client.example",
         "GENOSCOPE_AS_SIGNING_KEY": key.private_bytes(
             serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
             serialization.NoEncryption()).decode(),

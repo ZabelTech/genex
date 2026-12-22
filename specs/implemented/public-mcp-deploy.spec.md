@@ -48,9 +48,10 @@ surfaces, because the clients differ:
 - **The browser upload UI** can't put an `Authorization: Bearer` header on a normal
   navigation, so bearer-only verification doesn't secure it. **Built** (`auth_server.py`
   `WebappSessionMiddleware` + `/login`/`/logout`, wired in `webapp.py`): a first-party
-  **session login** against the same fixed credential sets a signed cookie, and the gate
-  admits a request with **either a valid session cookie or a bearer token** — so the
-  browser UI and MCP/CLI clients are both covered by one gate.
+  **session login** against the same fixed credential sets a signed cookie. The gate
+  admits **every request with a valid session cookie, and GET/HEAD with a bearer token**.
+  Each connected AI app holds a bearer and is promised read access, so uploading and
+  clearing take the owner's session.
 
 This gate wraps the whole app: every path except `/health`, the login pages, and the
 auth bootstrap (`/.well-known/*`, `/authorize`, `/token`, and `/mcp` which keeps its own
@@ -127,7 +128,8 @@ unchanged. (`tests/test_webapp_auth.py`.)
   litvar/snpedia maps (no NCBI); `metadata`/`fulltext` hit NCBI.
 - Run uvicorn **non-root** with reference and corpus mounted **read-only**
   and `uploads/` writable. Keep [[usage-logging]] at its metadata-only default.
-  Apply rate limits through Fly or Cloudflare. Per-call payload is bounded by
+  Password guessing is throttled in the app ([[self-hosted-oauth-as]]).
+  Apply other rate limits through Fly or Cloudflare. Per-call payload is bounded by
   [[response-size-limit]].
 - Re-check that `query_findings` content and `genome://literature/{pmid}` expose only
   what a remote connector should see.
@@ -148,7 +150,7 @@ unchanged. (`tests/test_webapp_auth.py`.)
 ## 6. Open decisions
 
 - ~~Browser session vs CLI-only upload~~ — *resolved & built* (§1): a session-cookie
-  login plus bearer, one gate admitting either.
+  login for everything, a bearer for reading.
 - **`uploads/` retention / volume size** — how many genomes + full-text bundles to keep.
 - **Seed reference data vs first-run auto-download** (~25 GB either way).
 - **Single-genome semantics:** `genome_db_path()` serves the *newest* upload, so a new

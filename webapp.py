@@ -1123,9 +1123,10 @@ class _McpSlashNormalizer:
         await self.app(scope, receive, send)
 
 
-# Gate the webapp UI (/, /upload, /download, ...) behind a session cookie or bearer
-# token, redirecting unauthenticated browsers to /login. Self-bypasses locally
-# (GENOSCOPE_REQUIRE_AUTH=0). Outermost: public/bootstrap paths and /mcp pass through.
+# Gate the webapp UI (/, /upload, /download, ...) behind a session cookie, redirecting
+# unauthenticated browsers to /login. A bearer token can read but not upload or clear.
+# Self-bypasses locally (GENOSCOPE_REQUIRE_AUTH=0). Outermost: public/bootstrap paths and
+# /mcp pass through.
 app.add_middleware(mcp_auth_server.WebappSessionMiddleware)
 # Outermost: normalize bare /mcp -> /mcp/ before routing so the mount serves both.
 app.add_middleware(_McpSlashNormalizer)

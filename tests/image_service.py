@@ -19,6 +19,7 @@ from pathlib import Path
 import httpx
 
 from mcp_server import prs_store
+from mcp_server.auth_server import make_session
 from mcp_server.schemas import ErrorOut, GenomeSummaryOut, VariantsOut
 from tests import test_e2e_ingest as fixture
 from tests.service_client import Session, bearer, client, expect, initialize
@@ -239,7 +240,9 @@ def private_smoke(http, *, commit, mode, job, identity, known, uploads):
 
 def upload(http, name):
     vcf = A if name == "A" else B
-    result = expect(http.post("/upload", data={"name": name}, files={
+    # A bearer only reads. Uploading takes the owner's browser session.
+    session = {"Cookie": "genoscope_session=" + make_session("tester")}
+    result = expect(http.post("/upload", headers=session, data={"name": name}, files={
         "file": (name + ".vcf", vcf), "coverage": ("coverage.bed", "chr3\t0\t12\t30\n")}), 202)
     job = result.json()["job_id"]
     assert re.fullmatch("[a-f0-9]{32}", job)

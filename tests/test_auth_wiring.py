@@ -9,12 +9,14 @@ config.require_auth() stays fail-closed.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import os
 import secrets
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from contextlib import contextmanager
@@ -23,6 +25,7 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
+import httpx
 import jwt
 import mcp_oauth
 from mcp_oauth import auth_server
@@ -125,6 +128,15 @@ class WiringTests(unittest.TestCase):
         with env(GENOSCOPE_AS_ENABLED=None):
             self.assertEqual(mcp_auth_server.auth_server_routes(), [])
 
+    def test_enabled_without_allowed_apps_says_that_nobody_can_connect(self):
+        # An empty list fails closed. Without a word, the operator sees only failed logins.
+        for hosts, expected in ((None, 1), (" , ", 1), ("claude.ai", 0)):
+            with (self.subTest(hosts=hosts),
+                  env(GENOSCOPE_AS_ENABLED="1", GENOSCOPE_AS_CLIENT_ID_ALLOWLIST=hosts),
+                  patch.object(mcp_auth_server.log, "warning") as warning):
+                mcp_auth_server.auth_server_routes()
+                self.assertEqual(warning.call_count, expected)
+
     def test_protected_resource_routes_read_genoscope_env(self):
         with env(GENOSCOPE_OAUTH_ISSUER="https://idp.example",
                  GENOSCOPE_OAUTH_RESOURCE="https://rs.example/mcp"):
@@ -202,32 +214,36 @@ class CredentialLifecycleTests(unittest.TestCase):
 
         self.enterContext(patch("jwt.api_jwt.datetime", Clock))
         self.enterContext(patch.object(auth_server, "time")).time.side_effect = lambda: self.now
-        routes = mcp_auth_server.auth_server_routes() + [
-            Route("/mcp", mcp_auth.RequireAuthMiddleware(Response(status_code=204)))]
+        routes = (mcp_auth_server.auth_server_routes() + mcp_auth_server.webapp_login_routes()
+                  + [Route("/mcp", mcp_auth.RequireAuthMiddleware(Response(status_code=204)))])
         self.http = self.enterContext(TestClient(Starlette(routes=routes), base_url=self.base,
                                                  follow_redirects=False))
         # Stub external I/O only. JWKS comes from the current signing key each time.
-        self.enterContext(patch.object(auth_server, "_fetch_json",
-                                       return_value={"redirect_uris": [self.redirect]}))
+        self.fetch = self.enterContext(patch.object(auth_server, "_fetch_json",
+                                                    return_value={"redirect_uris": [self.redirect]}))
 
         def fetch_jwks():
             return self.http.get("/.well-known/jwks.json").json()
 
         self.enterContext(patch.object(jwt.PyJWKClient, "fetch_data", side_effect=fetch_jwks))
 
+    def request(self, verifier="v" * 48, **changes):
+        digest = hashlib.sha256(verifier.encode()).digest()
+        return {"redirect_uri": self.redirect, "resource": self.base + "/mcp",
+                "client_id": "https://client.example/metadata", "response_type": "code",
+                "code_challenge_method": "S256",
+                "code_challenge": base64.urlsafe_b64encode(digest).decode().rstrip("="), **changes}
+
     def login(self):
         verifier = secrets.token_urlsafe(48)
-        digest = hashlib.sha256(verifier.encode()).digest()
-        params = {"redirect_uri": self.redirect, "resource": self.base + "/mcp",
-                  "client_id": "https://client.example/metadata"}
+        params = self.request(verifier)
         reply = self.http.post("/authorize", data={
-            **params, "response_type": "code", "username": "tester", "password": self.password,
-            "code_challenge_method": "S256",
-            "code_challenge": base64.urlsafe_b64encode(digest).decode().rstrip("=")})
+            **params, "username": "tester", "password": self.password})
         self.assertEqual(reply.status_code, 302)
         code, = parse_qs(urlsplit(reply.headers["location"]).query)["code"]
         reply = self.http.post("/token", data={
-            **params, "grant_type": "authorization_code", "code": code, "code_verifier": verifier})
+            **{key: params[key] for key in ("redirect_uri", "resource", "client_id")},
+            "grant_type": "authorization_code", "code": code, "code_verifier": verifier})
         self.assertEqual(reply.status_code, 200)
         return reply.json()
 
@@ -285,6 +301,120 @@ class CredentialLifecycleTests(unittest.TestCase):
             self.assertEqual(self.refresh(grant).json()["error"], "invalid_grant")
             self.assertIsNone(mcp_auth_server.verify_session(cookie))
             self.assert_access(self.login(), 204)
+
+    def test_foreign_app_is_refused_before_any_request_to_its_address(self):
+        """The owner signs in on the real domain, so the app list is what keeps a prepared
+        link from handing the genome to somebody else. The address is not fetched either:
+        that would let anybody use this server to reach hosts of their choice."""
+        foreign = ("https://evil.example/metadata", "https://client.example.evil.example/metadata",
+                   "https://client.example:8443/metadata", "https://client.example@evil.example/metadata",
+                   "https://127.0.0.1/metadata", "http://client.example/metadata")
+        for client_id in foreign:
+            params = self.request(client_id=client_id)
+            with self.subTest(client_id=client_id):
+                self.assertEqual(self.http.get("/authorize", params=params).status_code, 400)
+                reply = self.http.post("/authorize", data={
+                    **params, "username": "tester", "password": self.password})
+                self.assertEqual(reply.status_code, 400)
+        with env(GENOSCOPE_AS_CLIENT_ID_ALLOWLIST=None):  # nobody by default
+            self.assertEqual(self.http.get("/authorize", params=self.request()).status_code, 400)
+        self.fetch.assert_not_called()
+
+    def test_sign_in_page_names_the_app_and_where_the_browser_goes(self):
+        """Without the names, a link prepared by somebody else looks like a normal login."""
+        target = "https://callback.example/<b>?x=1"
+        self.fetch.return_value = {"redirect_uris": [target]}
+        params = self.request(redirect_uri=target)
+        wrong = {**params, "username": "tester", "password": "wrong"}
+        with patch.object(mcp_auth_server, "_FAILURE_PAUSE", 0):
+            for status, reply in ((200, self.http.get("/authorize", params=params)),
+                                  (401, self.http.post("/authorize", data=wrong))):
+                with self.subTest(status=status):
+                    self.assertEqual(reply.status_code, status)
+                    self.assertIn("<b>client.example</b> wants to read your genome", reply.text)
+                    self.assertIn("browser goes to <b>callback.example</b>", reply.text)
+
+    def test_waiting_for_an_app_does_not_stop_other_requests(self):
+        """The metadata request can take seconds and needs no login. It used to hold up
+        everything else the server does, including the health check."""
+        started, release = threading.Event(), threading.Event()
+
+        def slow(url):
+            started.set()
+            release.wait(10)
+            return {"redirect_uris": [self.redirect]}
+
+        self.fetch.side_effect = slow
+
+        async def exercise():
+            transport = httpx.ASGITransport(self.http.app)
+            async with httpx.AsyncClient(transport=transport, base_url=self.base) as http:
+                page = asyncio.create_task(http.get("/authorize", params=self.request()))
+                try:
+                    await asyncio.to_thread(started.wait, 10)
+                    self.assertTrue(started.is_set())
+                    other = await asyncio.wait_for(http.get("/mcp"), 5)
+                    self.assertFalse(page.done())
+                finally:
+                    release.set()
+                return other.status_code, (await page).status_code
+
+        self.assertEqual(asyncio.run(exercise()), (401, 200))
+
+    def test_passwords_are_tried_one_at_a_time_and_the_owner_is_never_locked_out(self):
+        wrong = {"username": "tester", "password": "wrong"}
+        right = {"username": "tester", "password": self.password}
+        active, most, guard = 0, 0, threading.Lock()
+        check = mcp_auth_server._package_check
+
+        def counted(*args):
+            nonlocal active, most
+            with guard:
+                active += 1
+                most = max(most, active)
+            time.sleep(0.01)
+            try:
+                return check(*args)
+            finally:
+                with guard:
+                    active -= 1
+
+        async def exercise(count):
+            transport = httpx.ASGITransport(self.http.app)
+            async with httpx.AsyncClient(transport=transport, base_url=self.base) as http:
+                replies = await asyncio.gather(*(http.post("/login", data=wrong) for _ in range(count)))
+                return [r.status_code for r in replies], (await http.post("/login", data=right)).status_code
+
+        limit = mcp_auth_server._MAX_WAITING
+        with (patch.object(mcp_auth_server, "_package_check", counted),
+              patch.object(mcp_auth_server, "_FAILURE_PAUSE", 0.02)):
+            begin = time.monotonic()
+            refused, owner = asyncio.run(exercise(limit + 5))
+            elapsed = time.monotonic() - begin
+        self.assertEqual((refused.count(401), refused.count(429)), (limit, 5))
+        self.assertEqual(owner, 302)
+        self.assertEqual(most, 1)
+        self.assertGreaterEqual(elapsed, limit * 0.02)
+
+    def test_unusual_and_oversized_forms_are_refused_cleanly(self):
+        with patch.object(mcp_auth_server, "_FAILURE_PAUSE", 0):
+            reply = self.http.post("/login", data={"username": "Jürgen", "password": self.password})
+            self.assertEqual(reply.status_code, 401)
+        big = {"password": "x" * mcp_auth_server._MAX_FORM_BYTES}
+        with patch.object(mcp_auth_server, "_package_check") as check:
+            for path in ("/login", "/authorize", "/token"):
+                self.assertEqual(self.http.post(path, data=big).status_code, 413, path)
+            check.assert_not_called()
+
+    def test_session_cookie_is_secure_when_the_public_address_is_https(self):
+        """TLS ends at the proxy, so the app itself always sees http."""
+        owner = {"username": "tester", "password": self.password}
+        for issuer, secure in ((self.base, True), ("http://127.0.0.1:8080", False), (None, False)):
+            with (self.subTest(issuer=issuer), env(GENOSCOPE_OAUTH_ISSUER=issuer),
+                  TestClient(self.http.app, base_url="http://internal", follow_redirects=False) as inside):
+                reply = inside.post("/login", data=owner)
+                self.assertEqual(reply.status_code, 302)
+                self.assertIs("secure" in reply.headers["set-cookie"].lower().split("; "), secure)
 
 
 if __name__ == "__main__":

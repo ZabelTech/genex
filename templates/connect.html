@@ -56,6 +56,9 @@ findings, polygenic scores, pharmacogenomics and lineage.</p>
 </div>
 
 <h2>2. Add it to your assistant</h2>
+<p class="muted">This server only admits assistants on its allowlist. If sign-in stops with
+<code>client_id host is not allowlisted</code>, add the assistant to
+<code>GENOSCOPE_AS_CLIENT_ID_ALLOWLIST</code> on the server first.</p>
 <div role="tablist" aria-label="Assistant">
   <button type="button" role="tab" id="tab-claude" aria-controls="panel-claude"
           aria-selected="true">Claude</button>
@@ -90,8 +93,7 @@ one.</p>
     server URL.</li>
   <li>For authentication choose <strong>OAuth</strong> and leave the client ID and
     secret empty. ChatGPT then identifies itself with its published client
-    document, which this server accepts; a client ID typed in by hand is
-    refused.</li>
+    document. A client ID typed in by hand is refused.</li>
   <li>Review the risk warning, tick <strong>I understand and want to
     continue</strong>, then <strong>Create as a plugin</strong>.</li>
   <li>When the sign-in page opens, use the same username and password you used
@@ -137,8 +139,9 @@ also works in the Gemini mobile app.</p>
 </div>
 
 <footer>
-  <p class="muted">Signing in grants an assistant read access to your genome. It
-  can be withdrawn by changing the server's credentials.</p>
+  <p class="muted">Signing in lets an assistant read your genome. It cannot upload or
+  delete anything. To withdraw access, replace the server's signing key. Changing the
+  password does not end existing connections.</p>
   <p><a class="back" href="/">&larr; back to upload</a></p>
 </footer>
 

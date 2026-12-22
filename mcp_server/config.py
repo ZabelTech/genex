@@ -537,33 +537,15 @@ def mcp_allowed_origins() -> list[str]:
     return origins
 
 
-class _AnyHost(set):
-    """A host set that reports every host as a member.
-
-    `mcp_oauth`'s CIMD path gates its `client_id` fetch on
-    `u.netloc not in provider().as_client_id_allowlist()`, so a membership test that
-    always succeeds removes that gate. Implemented as a `set` subclass rather than a
-    sentinel string so every other use of the return value (iteration, `len`, `repr`,
-    the type annotation) keeps working and still shows the configured hosts.
-    """
-
-    def __contains__(self, item: object) -> bool:
-        return True
-
-
 def as_client_id_allowlist() -> set[str]:
-    """Hosts whose CIMD `client_id` URLs the AS will fetch.
+    """Hosts of the apps that may ask for access, from their CIMD `client_id` URLs.
 
-    The host check is disabled by owner decision (2026-12-13): this returns an allow-all
-    set, so the AS accepts any `client_id` host and will fetch that caller-supplied URL.
-    That removes the SSRF guard the host check provided — an unauthenticated caller can
-    now make the server issue an HTTPS request to a host of their choosing, including
-    private addresses reachable from the deployment. $GENOSCOPE_AS_CLIENT_ID_ALLOWLIST is
-    still parsed, so the configured hosts remain visible to an operator, but it no longer
-    restricts registration.
+    Comma-separated $GENOSCOPE_AS_CLIENT_ID_ALLOWLIST, e.g. `claude.ai`. The AS neither
+    fetches nor accepts any other `client_id`, so a prepared link cannot send the owner's
+    sign-in to a foreign app. Empty -> no app can connect.
     """
     raw = os.environ.get("GENOSCOPE_AS_CLIENT_ID_ALLOWLIST", "")
-    return _AnyHost(h.strip() for h in raw.split(",") if h.strip())
+    return {h.strip() for h in raw.split(",") if h.strip()}
 
 
 def max_response_chars() -> int:

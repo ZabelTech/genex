@@ -79,12 +79,15 @@ class ServiceTests(unittest.TestCase):
         yield "bad signature", bearer(self.base, signing_key()), 401, 401
         yield "expired", bearer(self.base, self.key, ttl=-120), 401, 401
         yield "outside allowlist", bearer(self.base, self.key, sub="other"), 401, 403
-        yield "allowed", bearer(self.base, self.key), 202, 200
-        cookie = webapp.mcp_auth_server.make_session("tester")
-        yield "web session", {"Cookie": "genoscope_session=" + cookie}, 202, 401
+        yield "allowed", bearer(self.base, self.key), 401, 200
+        yield "web session", self.session(), 202, 401
+
+    @staticmethod
+    def session():
+        return {"Cookie": "genoscope_session=" + webapp.mcp_auth_server.make_session("tester")}
 
     def test_upload_requires_primary_file_even_with_coverage(self):
-        with (client(self.base, bearer(self.base, self.key)) as http,
+        with (client(self.base, self.session()) as http,
               patch.object(webapp._executor, "submit") as submit):
             reply = http.post("/upload", files={"coverage": ("track.bed", b"chr1\t0\t1")})
             self.assertEqual(reply.status_code, 422)
@@ -112,6 +115,16 @@ class ServiceTests(unittest.TestCase):
                     path = Path(dest) / job_id / "input.vcf"
                     self.assertEqual(path.read_bytes(), body)
                     submit.assert_called_once_with(webapp.run_job, job_id, path)
+
+    def test_access_token_reads_but_cannot_clear_the_genome(self):
+        """Every connected AI app holds such a token and is promised read access only."""
+        with patch.object(webapp.publication, "writer") as writer:
+            with client(self.base, bearer(self.base, self.key)) as http:
+                self.assertEqual(http.get("/current").status_code, 200)
+                self.assertEqual(http.post("/clean").status_code, 401)
+                # A browser session wins on its own merits, whatever else is sent.
+                self.assertEqual(http.post("/clean", headers={"Cookie": "genoscope_session=x"}).status_code, 401)
+            writer.assert_not_called()
 
     def test_mcp_gate(self):
         manager = webapp.genoscope_mcp.session_manager
