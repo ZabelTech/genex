@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterable
 from fractions import Fraction
 
 from .schemas import RiskFactor
+from .score_stability import rank_class
 
 GRADE_ORDER = {"A": 0, "B": 1, "C": 2, "D": 3}   # ascending = best first; null -> 4
 # Every caveat token `polygenic_scores.read_scores` can put on a `RiskFactor`, mapped to the grade
@@ -72,12 +73,12 @@ def trait_key(trait_efo: str | None, trait_reported: str | None, score_id: str) 
 
 def prs_grade(f: RiskFactor) -> str:
     """The evidence grade of one RiskFactor (shared by discover and best_per_trait)."""
-    return grade_prs(f.caveats, f.ancestry_flag) if f.selection_eligible else "D"
+    return (f._assured_grade or grade_prs(f.caveats, f.ancestry_flag)) if f.selection_eligible else "D"
 
 
-def collapse_best_per_trait(
+def select_traits(
     factors: Iterable[RiskFactor], grade_of: Callable[[RiskFactor], str],
-) -> list[tuple[RiskFactor, int]]:
+) -> tuple[list[tuple[RiskFactor, int]], int]:
     """One score per trait key: -> [(kept, K)] in first-seen trait order, K = number of
     other members sharing the key. Winner = min over (grade, -coverage, score_id). The
     single implementation behind both `discover(lens='polygenic_extremes')` and
@@ -91,9 +92,36 @@ def collapse_best_per_trait(
 
     groups: dict[str, list[RiskFactor]] = {}
     for f in factors:
-        if not f.selection_eligible:
+        if not f.selection_eligible and f._possible_grade is None:
             continue
         groups.setdefault(trait_key(f.trait_efo, f.trait_reported, f.score_id),
                           []).append(f)
-    return [(min(members, key=winner_key), len(members) - 1)
-            for members in groups.values()]
+    kept = []
+    disputed = 0
+    for members in groups.values():
+        eligible = [f for f in members if f.selection_eligible]
+        if not eligible:
+            continue
+        winner = min(eligible, key=winner_key)
+        assured = winner_key(winner)[:2]
+        directions = set()
+        for f in members:
+            grade, coverage, _ = winner_key(f)
+            possible = GRADE_ORDER[f._possible_grade] if f._possible_grade else grade
+            if (possible, coverage) <= assured and f.percentile is not None:
+                directions.add(rank_class(f.percentile))
+        if {"upper", "lower"} <= directions or any(f._direction_disputed for f in eligible):
+            # Discovery receives the eligible subset; retain the joint result
+            # even if a challenger is only eligible under another completion.
+            for f in eligible:
+                f._direction_disputed = True
+            disputed += 1
+        else:
+            kept.append((winner, len(eligible) - 1))
+    return kept, disputed
+
+
+def collapse_best_per_trait(
+    factors: Iterable[RiskFactor], grade_of: Callable[[RiskFactor], str],
+) -> list[tuple[RiskFactor, int]]:
+    return select_traits(factors, grade_of)[0]

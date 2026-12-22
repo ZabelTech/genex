@@ -52,7 +52,7 @@ def _coverage(gn: sqlite3.Connection) -> CoverageSummary:
 
 def _annotation(notes: list[str]) -> AnnotationSummary:
     """Live annotation counts; each part degrades on GenoscopeError only (spec 1.5)."""
-    snp = pgs = withheld = excluded = arts = anc = None
+    snp = pgs = withheld = excluded = disputed = arts = anc = None
     try:
         with closing(config.connect_ro("snpedia")) as sn:
             has_gt = has_table(sn, "genotype_attrs")
@@ -81,6 +81,7 @@ def _annotation(notes: list[str]) -> AnnotationSummary:
             None, None, None, 0.0, None, "coverage_desc", 10 ** 9, 0)
         pgs = sum(f.percentile is not None for f in scores.factors)
         withheld = scores.total_matches - pgs
+        disputed = scores.disputed_traits
         excluded = scores.ranked_excluded
         if excluded:
             notes.append("With the default reference panel, " + prs_feature.exclusion_note(excluded))
@@ -112,6 +113,7 @@ def _annotation(notes: list[str]) -> AnnotationSummary:
     return AnnotationSummary(snpedia=snp, polygenic_scores_evaluated=pgs,
                              polygenic_scores_withheld=withheld,
                              polygenic_scores_ranked_excluded=excluded,
+                             polygenic_scores_disputed_traits=disputed,
                              literature_articles=arts, ancestry=anc)
 
 

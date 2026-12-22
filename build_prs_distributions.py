@@ -13,9 +13,8 @@ Uses the shared dosage and imputation rules from mcp_server.scoring and prs_stor
 Panel scoring is vectorised with numpy: each biallelic site is stored once as an int8
 effect-allele-dosage vector over samples, and a score's raw vector is accumulated as
 `Σ wᵢ·dosageᵢ` across the whole panel at once (the per-sample Python loop was the ~10h
-bottleneck). Results are identical to the scalar path (each biallelic site's three
-genotypes are scored with the shared `effect_dosage`; multi-allelic/indel panel sites are
-scored per sample). Resumable (skip present (score, pop) rows unless --force).
+bottleneck). Biallelic genotypes use the shared `effect_dosage`; multi-allelic and
+indel panel sites are scored per sample. Partition-dependent binary64 sums can differ. Resumable (skip present (score, pop) rows unless --force).
 
 --fill-eaf (with --population EUR --force): where the catalog gives no effect-allele
 frequency (effect_allele_freq NULL — most rows), impute at the panel's own effect-allele
@@ -53,15 +52,16 @@ from mcp_server import scoring
 from mcp_server.config import catalog_sig
 from mcp_server.coverage import chrom_aliases, chrom_key
 from mcp_server.genotypes import gt_alleles
-from mcp_server.prs_store import freq_expr
+from mcp_server.prs_store import catalog_version, freq_expr
 from mcp_server.scoring import effect_dosage, split_dosage
+from mcp_server.score_stability import lattice_indices, MAX_LATTICE
 
 if TYPE_CHECKING:
     from multiprocessing.synchronize import Lock
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 PRS_DB = str(SCRIPT_DIR / "data" / "prs.db")
-_MAX_LATTICE = 1001  # downsample big panels to this many sorted breakpoints
+_MAX_LATTICE = MAX_LATTICE
 
 _Position = tuple[str, int]
 _AlleleKey = tuple[str, int, str, str | None]
@@ -94,6 +94,7 @@ class _Model(TypedDict):
 class _Worker(TypedDict):
     arr: NDArray[np.float64]
     lock: Lock
+    samples: list[str]
     sid_row: dict[str, int]
 
 
@@ -119,6 +120,8 @@ def load_samples(path: str) -> dict[str, str]:
         for line in fh:
             f = line.rstrip("\n").split("\t")
             if len(f) > max(si, pi) and f[si]:
+                if f[si] in out and out[f[si]] != f[pi]:
+                    raise ValueError(f"conflicting populations for panel sample {f[si]}")
                 out[f[si]] = f[pi]
     return out
 
@@ -140,7 +143,7 @@ def load_models(prs_db: str, fill_eaf: bool = False) -> dict[str, _Model]:
             out[r["score_id"]] = {"weight_type": r["weight_type"], "variants": []}
         for r in conn.execute("SELECT score_id,chrom,pos,effect_allele,other_allele,"
                               f"weight,{_freq_sql(conn, fill_eaf)} AS effect_allele_freq "
-                              "FROM prs_models ORDER BY score_id,chrom,pos"):
+                              "FROM prs_models ORDER BY score_id,chrom,pos,rowid"):
             s = out.get(r["score_id"])
             if s is not None:
                 s["variants"].append(_Term(*r[1:]))
@@ -222,8 +225,12 @@ def read_panel(vcf: str, positions: set[_Position]) -> tuple[list[str], _Sites]:
                 continue
             f = line.rstrip("\n").split("\t")
             if line.startswith("#CHROM"):
+                if samples:
+                    raise ValueError("repeated panel sample header")
                 samples = f[9:]
                 continue
+            if not samples:
+                raise ValueError("missing panel sample header")
             parsed = _parse_site(f, positions, len(samples))
             if parsed:
                 _add_site(sites, parsed)
@@ -268,12 +275,14 @@ def _model_ref(site: _Site, ea: str, oa: str | None) -> str | None:
 
 def _accumulate(variant_iter: Iterable[_Term], weight_type: str | None,
                 raw: NDArray[np.float64], sites: _Sites, eaf: _Frequencies | None = None,
-                refs: _References | None = None) -> NDArray[np.float64]:
+                refs: _References | None = None,
+                bounds: tuple[NDArray[np.float64], NDArray[np.float64]] | None = None,
+                ) -> NDArray[np.float64]:
     """Add Σ wᵢ·dosageᵢ into `raw` for `variant_iter` (yields (chrom,pos,ea,oa,w,freq)).
     A model site absent from the panel is mean-imputed for every sample (a uniform
     shift). Matches the scalar/query-time semantics exactly. Because scoring is additive
-    over sites, partitioning the variants across workers and summing the partial `raw`
-    vectors gives the same result (the basis for the parallel build).
+    over sites, partitioning is algebraically equivalent. Binary64 partial sums can
+    differ across partitions. The exact pilot is separate from this native kernel.
 
     `eaf` (a dict; --fill-eaf): a row whose effect_allele_freq is NULL and whose site is in
     the panel is imputed at the PANEL's effect-allele frequency (mean matched dosage / 2)
@@ -290,6 +299,10 @@ def _accumulate(variant_iter: Iterable[_Term], weight_type: str | None,
         site = sites.get((chrom_key(chrom), pos))
         if site is None:                  # not in panel -> impute all samples
             raw += w * 2.0 * (freq or 0.0)
+            if bounds is not None:
+                low, high = bounds
+                low += min(0.0, 2*w)
+                high += max(0.0, 2*w)
             continue
         key = (chrom, pos, ea, oa)
         if refs is not None and key not in refs:
@@ -308,8 +321,20 @@ def _accumulate(variant_iter: Iterable[_Term], weight_type: str | None,
             freq = float(eff[~miss].mean()) / 2.0
             eaf[key] = freq
         eff[miss] = 2.0 * (freq or 0.0)
-        raw += w * eff
+        term = w * eff
+        raw += term
+        if bounds is not None:
+            low, high = bounds
+            low += np.where(miss, min(0.0, 2*w), term)
+            high += np.where(miss, max(0.0, 2*w), term)
     return raw
+
+
+def _panel_scores(terms: Iterable[_Term], kind: str | None, n: int, sites: _Sites,
+                  eaf: _Frequencies | None, refs: _References) -> NDArray[np.float64]:
+    scores = np.zeros((3, n), dtype=np.float64)
+    _accumulate(terms, kind, scores[0], sites, eaf, refs, (scores[1], scores[2]))
+    return scores
 
 
 _REF_UPDATE = ("UPDATE prs_models SET ref_allele=? WHERE chrom=? AND pos=? AND "
@@ -318,37 +343,62 @@ _EAF_UPDATE = ("UPDATE prs_models SET panel_eaf=? WHERE chrom=? AND pos=? AND "
                "effect_allele=? AND other_allele IS ? AND effect_allele_freq IS NULL")
 
 
+# Track edits to model inputs after a completed native fill. Keep the prior
+# complete reference bytes for inspection and withhold the affected rank.
+_MODEL_EDITS = {
+    "prs_models": {"insert": ("NEW",), "update": ("OLD", "NEW"), "delete": ("OLD",)},
+    "prs_scores": {"update of weight_type,score_id": ("OLD", "NEW"), "delete": ("OLD",)},
+}
+
+
+def _model_guards(conn: sqlite3.Connection, install: bool) -> None:
+    for table, events in _MODEL_EDITS.items():
+        for event, rows in events.items():
+            name = f"panel_{table}_{event.split()[0]}"
+            if install:
+                marks = " ".join(
+                    "INSERT OR IGNORE INTO prs_changed_models SELECT "
+                    f"{row}.score_id WHERE EXISTS (SELECT 1 FROM prs_distributions "
+                    f"WHERE score_id={row}.score_id);" for row in rows)
+                conn.execute(f"CREATE TRIGGER {name} AFTER {event} ON {table} BEGIN {marks} END")
+            else:
+                conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+
+
 def _prepare_fill(conn: sqlite3.Connection) -> None:
     """Start of a --fill-eaf run: ensure prs_meta + the panel_eaf column, drop the
-    version stamp (an interrupted run must not leave prs.db marked current), clear old
+    version stamp inside the publication transaction, clear old
     panel_eaf values (a site no longer in the panel must not keep a stale frequency the
     genome side would impute with), and drop every distribution (all are rebuilt with
     the new frequencies; stale other-population rows would otherwise survive)."""
+    if any(row[5] for row in conn.execute("PRAGMA table_info(prs_models)")):
+        raise ValueError("reimport the legacy position-keyed score catalog from verified originals")
     conn.execute("CREATE TABLE IF NOT EXISTS prs_meta (key TEXT PRIMARY KEY, value TEXT)")
     conn.execute("DELETE FROM prs_meta WHERE key='distributions_version'")
+    _model_guards(conn, False)
+    conn.execute("CREATE TABLE IF NOT EXISTS prs_changed_models(score_id TEXT PRIMARY KEY)")
+    conn.execute("DELETE FROM prs_changed_models")
     cols = {r[1] for r in conn.execute("PRAGMA table_info(prs_models)")}
     if "panel_eaf" not in cols:
         conn.execute("ALTER TABLE prs_models ADD COLUMN panel_eaf REAL")  # all NULL
     # An absent site in the new panel has neither a reference allele nor a
     # frequency. Clear both, including when migrating an old catalog.
-    # Batches keep the rollback journal bounded on full catalogs.
+    # Keep every change inside the caller’s publication transaction.
     hi = conn.execute("SELECT MAX(rowid) FROM prs_models").fetchone()[0] or 0
     for lo in range(0, hi + 1, 1_000_000):
         conn.execute("UPDATE prs_models SET panel_eaf=NULL, ref_allele=NULL "
                      "WHERE rowid>=? AND rowid<? AND "
                      "(panel_eaf IS NOT NULL OR ref_allele IS NOT NULL)",
                      (lo, lo + 1_000_000))
-        conn.commit()
     conn.execute("DELETE FROM prs_distributions")
-    conn.commit()
 
 
 def _stamp_current(conn: sqlite3.Connection, panel_name: str) -> None:
     """End of a successful --fill-eaf run: distributions + panel_eaf match this code."""
+    _model_guards(conn, True)
     conn.executemany("INSERT OR REPLACE INTO prs_meta VALUES (?,?)",
                      [("distributions_version", str(scoring.SCORING_VERSION)),
                       ("distributions_panel", panel_name)])
-    conn.commit()
 
 
 def _reference_row(line: str) -> _ReferenceRow:
@@ -370,26 +420,23 @@ def _persist_eaf(conn: sqlite3.Connection, rows: Iterable[_FrequencyRow]) -> int
     """Write panel effect-allele frequencies (rows of (eaf, chrom, pos, ea, oa)) into
     prs_models.panel_eaf for rows without a catalog frequency (catalog values untouched).
     Keyed on (chrom,pos) (idx_prs_models_pos) + the allele pair, so every score sharing
-    the site and alleles gets the same number. Commits per batch, like the ref_allele
-    backfill, so the rollback journal stays one batch big on a ~800M-row table."""
+    the site and alleles gets the same number. Batch sizes bound the parameter buffers."""
     return _persist_panel_values(conn, _EAF_UPDATE, rows)
 
 
 def _persist_panel_values(conn: sqlite3.Connection, sql: str,
                           rows: Iterable[_FrequencyRow | _ReferenceRow]) -> int:
-    """Bound the rollback journal during both panel-derived backfills."""
+    """Bound the input buffers during both panel-derived backfills."""
     n, batch = 0, []
     for r in rows:
         batch.append(r)
         if len(batch) >= 50_000:
             conn.executemany(sql, batch)
-            conn.commit()
             n += len(batch)
             batch.clear()
     if batch:
         conn.executemany(sql, batch)
         n += len(batch)
-    conn.commit()
     return n
 
 
@@ -398,8 +445,7 @@ def _lattice(raws: NDArray[np.float64]) -> list[float]:
     n = len(raws)
     if n <= _MAX_LATTICE:
         return [float(x) for x in raws]
-    step = (n - 1) / (_MAX_LATTICE - 1)
-    return [float(raws[round(i * step)]) for i in range(_MAX_LATTICE)]
+    return [float(raws[i]) for i in lattice_indices(n)]
 
 
 def _population_indices(
@@ -435,24 +481,35 @@ def _write_distributions(
         existing = set(conn.execute(
             "SELECT score_id,reference_population FROM prs_distributions"))
     written = skipped = 0
-    for sid, raw in vectors:
+    for sid, values in vectors:
+        raw, low, high = values
         for pop, idx in pop_idx.items():
             if len(idx) < min_n or (sid, pop) in existing:
                 skipped += 1
                 continue
+            lattice = _lattice(raw[idx])
+            payload: list[float] | dict[str, list[float]] = lattice
+            if len(idx) > _MAX_LATTICE or not np.array_equal(low[idx], high[idx]):
+                payload = {"lattice": lattice, "lower": np.sort(low[idx]).tolist(),
+                           "upper": np.sort(high[idx]).tolist()}
             conn.execute(
                 "INSERT OR REPLACE INTO prs_distributions VALUES (?,?,?,?,?)",
-                (sid, pop, json.dumps(_lattice(raw[idx])), panel_name, len(idx)))
+                (sid, pop, json.dumps(payload, allow_nan=False), panel_name, len(idx)))
             written += 1
     if written and not fill_eaf:
         _invalidate_plain_build(conn)
-    conn.commit()
     return written, skipped
+
+
+def _input_versions(vcf: str, samples_path: str) -> tuple[str | None, ...]:
+    return (catalog_sig(vcf), catalog_sig(samples_path),
+            *(catalog_sig(p) if os.path.exists(p) else None for p in (vcf + ".tbi", vcf + ".csi")))
 
 
 def build(prs_db: str, vcf: str, samples_path: str, panel_name: str,
           min_n: int, force: bool, fill_eaf: bool = False) -> dict[str, int]:
-    original = catalog_sig(prs_db)
+    original = catalog_version(prs_db)
+    versions = _input_versions(vcf, samples_path)
     models = load_models(prs_db, fill_eaf)
     sample_pop = load_samples(samples_path)
     positions = {(chrom_key(row.chrom), row.pos)
@@ -461,19 +518,21 @@ def build(prs_db: str, vcf: str, samples_path: str, panel_name: str,
     n = len(panel_samples)
 
     pop_idx = _population_indices(panel_samples, sample_pop, min_n, fill_eaf)
-    if catalog_sig(prs_db) != original:
+    if catalog_version(prs_db) != original:
         raise RuntimeError("score catalog changed while reading the panel")
-    if fill_eaf:
-        if not models:
-            raise ValueError("score catalog is empty")
-        with closing(sqlite3.connect(prs_db)) as c:
-            _prepare_fill(c)
+    if fill_eaf and not models:
+        raise ValueError("score catalog is empty")
 
     refs: _References = {}
     eaf: _Frequencies | None = {} if fill_eaf else None
-    with closing(sqlite3.connect(prs_db)) as conn:
-        vectors = ((sid, _accumulate(m["variants"], m["weight_type"], np.zeros(n),
-                                     sites, eaf, refs)) for sid, m in models.items())
+    with closing(sqlite3.connect(prs_db)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if catalog_version(prs_db) != original:
+            raise RuntimeError("score catalog changed while reading the panel")
+        if fill_eaf:
+            _prepare_fill(conn)
+        vectors = ((sid, _panel_scores(m["variants"], m["weight_type"], n, sites, eaf, refs))
+                   for sid, m in models.items())
         written, skipped = _write_distributions(
             conn, vectors, pop_idx, panel_name, min_n, force, fill_eaf)
         if written:
@@ -482,6 +541,8 @@ def build(prs_db: str, vcf: str, samples_path: str, panel_name: str,
             _persist_eaf(conn, ((v, *key) for key, v in eaf.items()))
         if fill_eaf:
             _stamp_current(conn, panel_name)
+        if versions != _input_versions(vcf, samples_path):
+            raise RuntimeError("panel inputs changed during distribution build")
     return {"written": written, "skipped": skipped,
             "samples": len(panel_samples), "scores": len(models),
             "eaf_filled": len(eaf or ())}
@@ -517,7 +578,7 @@ def _subset_panel(vcf: str, samples_path: str, population: str) -> str:
     bgzipped+indexed panel next to `vcf`, reused while both inputs are unchanged, and
     returns its path. The subset carries ONLY that population, so the unchanged pipeline
     naturally produces just that one distribution. Requires bcftools."""
-    inputs = (catalog_sig(vcf), catalog_sig(samples_path))
+    inputs = _input_versions(vcf, samples_path)
     pop_of = load_samples(samples_path)
     keep = sorted(s for s, p in pop_of.items() if p == population)
     if not keep:
@@ -527,7 +588,7 @@ def _subset_panel(vcf: str, samples_path: str, population: str) -> str:
     out = f"{base}.{population}.prs.vcf.gz"
     stamp = Path(out + ".sources")
     if (stamp.is_file() and os.path.isfile(out) and os.path.isfile(out + ".tbi")
-            and stamp.read_text() == json.dumps(inputs)):
+            and stamp.read_text() == json.dumps((inputs, catalog_sig(out), catalog_sig(out + ".tbi")))):
         print(f"reusing existing {population} panel subset: {out}", file=sys.stderr)
         return out
     print(f"subsetting panel to {len(keep)} {population} samples -> {out}", file=sys.stderr)
@@ -540,12 +601,12 @@ def _subset_panel(vcf: str, samples_path: str, population: str) -> str:
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(["bcftools", "index", "-t", staged], check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if inputs != (catalog_sig(vcf), catalog_sig(samples_path)):
+        if inputs != _input_versions(vcf, samples_path):
             raise ValueError("panel inputs changed during subsetting")
         stamp.unlink(missing_ok=True)
         os.replace(staged, out)
         os.replace(staged + ".tbi", out + ".tbi")
-        stamp.write_text(json.dumps(inputs))
+        stamp.write_text(json.dumps((inputs, catalog_sig(out), catalog_sig(out + ".tbi"))))
     return out
 
 
@@ -608,7 +669,7 @@ def _score_chunk(task: _ChunkTask) -> tuple[list[_ReferenceRow], list[_Frequency
         for r in conn.execute(
                 "SELECT score_id,chrom,pos,effect_allele,other_allele,weight,"
                 f"{_freq_sql(conn, fill_eaf)} AS effect_allele_freq FROM prs_models "
-                "WHERE chrom=? AND pos BETWEEN ? AND ? ORDER BY pos", (chrom, lo, hi)):
+                "WHERE chrom=? AND pos BETWEEN ? AND ? ORDER BY pos,rowid", (chrom, lo, hi)):
             byscore.setdefault(r["score_id"], []).append(_Term(*r[1:]))
             positions.add((chrom_key(r["chrom"]), r["pos"]))
     finally:
@@ -628,13 +689,25 @@ def _score_chunk(task: _ChunkTask) -> tuple[list[_ReferenceRow], list[_Frequency
                     tf.write(f"{name}\t{p}\n")
             tf.close()
             with subprocess.Popen(
-                    ["bcftools", "view", "-H", "-r", regions, "-T", tf.name, vcf],
+                    ["bcftools", "view", "-r", regions, "-T", tf.name, vcf],
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as proc:
                 assert proc.stdout is not None  # stdout=PIPE above
+                verified = False
                 for line in proc.stdout:
+                    if line.startswith("##"):
+                        continue
+                    if line.startswith("#CHROM"):
+                        if verified or _W is None or line.rstrip("\r\n").split("\t")[9:] != _W["samples"]:
+                            raise ValueError("regional panel sample identity mismatch")
+                        verified = True
+                        continue
+                    if not verified:
+                        raise ValueError("missing regional panel header")
                     parsed = _parse_site(line.rstrip("\r\n").split("\t"), positions, n)
                     if parsed:
                         _add_site(sites, parsed)
+            if not verified:
+                raise ValueError("missing regional panel header")
             if proc.returncode:
                 raise subprocess.CalledProcessError(proc.returncode, "bcftools view")
         finally:
@@ -644,7 +717,7 @@ def _score_chunk(task: _ChunkTask) -> tuple[list[_ReferenceRow], list[_Frequency
     # (held only for the fast vector-adds, not the parse/score above). Concurrent regions
     # contribute to the same score row, so the add must be serialised.
     eaf: _Frequencies | None = {} if fill_eaf else None
-    local = {sid: _accumulate(vs, wtype.get(sid), np.zeros(n), sites, eaf, refs)
+    local = {sid: _panel_scores(vs, wtype.get(sid), n, sites, eaf, refs)
              for sid, vs in byscore.items()}
     if _W is None:
         raise RuntimeError("missing panel worker state")
@@ -659,7 +732,7 @@ def _score_chunk(task: _ChunkTask) -> tuple[list[_ReferenceRow], list[_Frequency
 def build_parallel(prs_db: str, vcf: str, samples_path: str, panel_name: str,
                    min_n: int, force: bool, jobs: int, worker_mb: int = 256,
                    fill_eaf: bool = False) -> dict[str, int]:
-    """Same result as build(), fanned out across `jobs` worker processes by genomic
+    """Distribute the panel scoring work across `jobs` worker processes by genomic
     region. Each worker parses+scores its region (the parse was the bottleneck) and adds
     its partials straight into a shared-memory raw-score matrix (scoring is additive over
     sites), so no per-score vectors cross the process boundary. The ref_allele backfill is
@@ -673,7 +746,8 @@ def build_parallel(prs_db: str, vcf: str, samples_path: str, panel_name: str,
 def _parallel_build(prs_db: str, vcf: str, samples_path: str, panel_name: str,
                     min_n: int, force: bool, jobs: int, worker_mb: int,
                     fill_eaf: bool, workdir: str) -> dict[str, int]:
-    original = catalog_sig(prs_db)
+    original = catalog_version(prs_db)
+    versions = _input_versions(vcf, samples_path)
     samples = _panel_samples(vcf)
     n = len(samples)
     sample_pop = load_samples(samples_path)
@@ -701,22 +775,21 @@ def _parallel_build(prs_db: str, vcf: str, samples_path: str, panel_name: str,
     sid_row = {sid: i for i, sid in enumerate(all_ids)}
 
     # Workers accumulate every score's partial raw vector in place into ONE shared-memory
-    # matrix (n_scores x n) instead of returning {sid: vector} dicts the parent sums.
+    # matrix (n_scores x 3 x n) instead of returning {sid: vector} dicts the parent sums.
     # Region sharding still reads each panel site once. fork: workers inherit `_W` (set
-    # below) and the mmap, so nothing is pickled. raw_total stays bounded at n_scores*n*8
-    # (~100MB at 5000 scores), independent of region count.
+    # below) and the mmap, so nothing is pickled. the three vectors occupy 24 bytes per score and sample, independent of region count.
     global _W
     ctx = mp.get_context("fork")
-    shm = shared_memory.SharedMemory(create=True, size=n_scores * n * 8)
+    shm = shared_memory.SharedMemory(create=True, size=n_scores * 3 * n * 8)
     refmap_path = os.path.join(workdir, "reference.jsonl")
     eafmap_path = os.path.join(workdir, "frequency.jsonl")
     try:
-        arr = np.ndarray((n_scores, n), dtype=np.float64, buffer=shm.buf)
+        arr = np.ndarray((n_scores, 3, n), dtype=np.float64, buffer=shm.buf)
         arr[:] = 0.0
-        _W = {"arr": arr, "lock": ctx.Lock(), "sid_row": sid_row}
+        _W = {"samples": samples, "arr": arr, "lock": ctx.Lock(), "sid_row": sid_row}
         tasks = [(prs_db, vcf, c, lo, hi, n, fill_eaf) for (c, lo, hi) in chunks]
         # imap_unordered: results stream as workers finish (no in-order buffering), and
-        # accumulation order doesn't matter — the parent only collects each region's
+        # the parent collects each region's
         # refmap, which it streams to disk (~40M sites at full catalog would be ~4GB if
         # held in RAM as the old refmap_all list did).
         with open(refmap_path, "w") as rf, open(eafmap_path, "w") as ef, \
@@ -735,9 +808,12 @@ def _parallel_build(prs_db: str, vcf: str, samples_path: str, panel_name: str,
         shm.close()
         shm.unlink()
 
-    if catalog_sig(prs_db) != original:
+    if catalog_version(prs_db) != original:
         raise RuntimeError("score catalog changed while reading the panel")
-    with closing(sqlite3.connect(prs_db)) as conn:
+    with closing(sqlite3.connect(prs_db)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if catalog_version(prs_db) != original:
+            raise RuntimeError("score catalog changed while reading the panel")
         if fill_eaf:
             _prepare_fill(conn)
         vectors = ((sid, raw_total[sid_row[sid]]) for sid in all_ids)
@@ -751,6 +827,8 @@ def _parallel_build(prs_db: str, vcf: str, samples_path: str, panel_name: str,
             with open(eafmap_path) as ef:
                 n_eaf = _persist_eaf(conn, (_frequency_row(line) for line in ef))
             _stamp_current(conn, panel_name)
+        if versions != _input_versions(vcf, samples_path):
+            raise RuntimeError("panel inputs changed during distribution build")
     return {"written": written, "skipped": skipped, "samples": n, "scores": n_scores,
             "eaf_filled": n_eaf}
 

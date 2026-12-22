@@ -91,8 +91,9 @@ through and are summed as-is. Stored, not inferred. Scores whose `weight_type` i
      score_id TEXT, chrom TEXT, pos INTEGER,   -- GRCh37 (hm_chr / hm_pos)
      effect_allele TEXT, other_allele TEXT, weight REAL,
      effect_allele_freq REAL,                  -- allelefrequency_effect; mean-imputation
-     PRIMARY KEY (score_id, chrom, pos)
+     ref_allele TEXT
    );
+   CREATE INDEX idx_prs_models_score ON prs_models(score_id,chrom,pos);
    -- populated in-scope by build_prs_distributions.py (step 5), per superpopulation:
    CREATE TABLE prs_distributions (
      score_id TEXT, reference_population TEXT,  -- EUR/AFR/EAS/SAS/AMR (1000G superpops)
@@ -192,8 +193,9 @@ through and are summed as-is. Stored, not inferred. Scores whose `weight_type` i
    Rows not in the panel stay NULL (imputed 0 on both sides, a uniform shift).
 
    **Version gate.** A successful `--fill-eaf` run rebuilds every distribution and stamps
-   `prs_meta.distributions_version = scoring.SCORING_VERSION` (the stamp is dropped at the
-   start of the run, so an interrupted run leaves prs.db unstamped). The tool serves
+   `prs_meta.distributions_version = scoring.SCORING_VERSION` (version 5). A single SQLite transaction publishes
+   the distributions, reference alleles, panel frequencies and stamp together. A failed
+   rebuild preserves the prior complete artifact. An initial failed fill remains unstamped. The tool serves
    percentiles only from stamped distributions; otherwise it returns `percentile=null`
    with a `reference_distribution_outdated` caveat. Measured on a real genome, new
    scoring code against unrebuilt distributions was far worse calibrated (26.5% of
@@ -378,7 +380,7 @@ topic, first read `genome://prs/topics` and pass only those values.*
     `ranked_excluded` counts them across the query before paging. See
     `selection_excluded_reason` for `rank_withheld`, `unmapped_weights`,
     `unknown_bounds`, `unstable_class`, `stability_unproved`,
-    `homref_sensitive` or `unknown_caveat`. A missing decision cannot
+    `homref_sensitive`, `panel_tail_unproved`, `ambiguous_population` or `unknown_caveat`. A missing decision cannot
     authorize selection. Inspect the uncollapsed factors for range warnings,
     counts and withholding details.
   - With `best_per_trait=True`, discovery and the score tool use the same
@@ -386,7 +388,11 @@ topic, first read `genome://prs/topics` and pass only those values.*
     `variants_used / variants_total`, then the lowest score ID. This comparison
     uses integer counts. The displayed `coverage` stays rounded to four decimal
     places and the uncollapsed ordering stays unchanged. Count only eligible
-    siblings in `other_scores_for_trait`.
+    siblings in `other_scores_for_trait`. Equal best grade and coverage across
+    opposite tails suppress the directional headline. `disputed_traits` counts
+    these groups before pagination. Raw details include all contenders. When
+    artifact flags can change across completions, compare each contender’s
+    possible grade to the best assured grade and coverage before breaking ties.
     A group with no eligible score disappears. The summary preserves raw
     percentile and withholding counts and reports
     `polygenic_scores_ranked_excluded` for the default panel separately.
@@ -449,6 +455,11 @@ Rule 6.)
   **Skip whole scores** whose
   `weight_type ∉ {beta, OR, HR, log(OR), ln(OR), log(HR)}` (logged). `variants_number` is
   stored as published (the coverage denominator).
+- **Model identity.** Preserve additive terms at the same coordinate, including contig
+  aliases. Each imported score stores a SHA-256 digest of its decompressed UTF-8 input.
+  A matching ID can resume only with the same digest. Streaming completion markers
+  carry this digest. A legacy position-keyed catalog requires reimport from the
+  original sources before a version 5 reference fill.
 - **Safe resume.** Both importers commit metadata, topic links and weights in
   one transaction per score. They name the model columns so imports also work
   after `--fill-eaf` adds `panel_eaf`. A score with no weights is incomplete even
@@ -470,6 +481,22 @@ Rule 6.)
 
 ### `build_prs_distributions.py` → `prs_distributions`
 
+- **Version 5 panel evidence.** A complete, fully observed panel can store the entire
+  sorted array directly. A sampled panel or one with unresolved calls stores a JSON
+  object with the displayed `lattice` and full sorted `lower` and `upper` arrays. Each
+  person contributes an attainable interval from their own missing sites, before sorting.
+  Selection requires the displayed direction throughout both the complete panel and
+  the sampled panel, across supported target completions. A tied-largest fallback
+  population uses lexical population order for display. Disagreement across the tied
+  populations blocks directional selection unless the caller requests a valid population.
+  Each native fill installs SQLite triggers that mark changed models. A genome refresh
+  keeps their raw details visible and withholds the previous reference until a panel rebuild.
+  Dropping the native publication guards invalidates the version check.
+- **Numerical pilot.** The binary64 scoring and partition merge are still in service.
+  The development-only integer accumulator in `tests/bench_rank.py` preserves exact
+  products of the imported binary numbers, merges totals in any order, and rounds once.
+  Native partition-dependent discrepancies on long sums remain a release blocker pending
+  the measured pilot and the ensuing numerical migration.
 - **Inputs (local):** the built `data/prs.db` (`--prs-db`), a 1000 Genomes **GRCh37**
   genotype panel (`--panel`, VCF/plink) and its sample→superpopulation map (`--samples`)
   — all downloaded out-of-band.
@@ -527,16 +554,12 @@ set of per-score results without another scan of the model sites.
   transaction. Every completed refresh receives a fresh UUID even when the
   catalog stays the same. A fresh `--if-stale` skip preserves the revision.
   Replacing the coverage track drops both tables in the track transaction.
-- **Versions.** `prs_store.precompute_sig(prs.db)` is
-  `device:inode:size:mtime_ns:ctime_ns:vN:coverageK`. Genome evidence
-  requires `COVERAGE_VERSION=5`. Rebuild previous caches from verified
-  inputs before use or export. Existing v4 reference distributions remain
-  usable because panel genotype resolution, weight transformations and
-  arithmetic are unchanged. Stored variant summary statistics remain v4.
-  PRS page policy revision 2 invalidates older continuations for scores,
-  extremes and highlights even when score IDs and order stay the same.
-  Choosing winners by exact support uses existing counts at query time.
-  It leaves raw scores and distribution and cache versions unchanged.
+- **Versions.** The signature includes device, inode, size, mtime and ctime,
+  the same fields for a nonempty SQLite WAL, and `:v5:coverage5`.
+  Rebuild v4 reference catalogs from verified models and panel inputs, then
+  regenerate genome caches. Stored variant summary statistics remain v4.
+  PRS page policy revision 3 invalidates prior score, extremes and highlights
+  continuations even when their score IDs and order are identical.
 - **Query-time policy.** When catalog scores match, read the completion
   record and every cached row in a single snapshot. Validate the entire
   catalog ID set, signature, revision, track stamps and evidence counts,

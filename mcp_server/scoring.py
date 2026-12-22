@@ -13,7 +13,9 @@ from .genotypes import COMPLEMENT as _COMP, PLACEHOLDER_ALTS, gt_alleles, resolv
 # Bump this when raw scores change. Genome coverage has a separate version.
 # Version 4 reconciles mixed-case observations and withholds split genotypes
 # selecting a symbolic placeholder. Rebuild panel distributions with --fill-eaf.
-SCORING_VERSION = 4
+# Version 5 couples the distribution and cache to the panel uncertainty policy.
+# Version 4 readers must withhold ranks produced under this publication format.
+SCORING_VERSION = 5
 
 
 # Rows can be named database rows or dictionaries.

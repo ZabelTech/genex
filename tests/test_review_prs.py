@@ -808,6 +808,20 @@ class PrsRegressionTests(unittest.TestCase):
             self.assertIsNone(scoring.effect_dosage(alleles, "A", None, ("A", alt))[0])
         self.assertEqual(scoring.effect_dosage(["A", "A"], "A", None, ("A", "."))[0], 2)
 
+    def test_changed_model_holds_reference_after_genome_refresh_until_panel_rebuild(self):
+        self.build_catalog()
+        self.score_genome()
+        with closing(sqlite3.connect(self.prs)) as db, db:
+            db.execute("UPDATE prs_models SET weight=2")
+        self.assertEqual(self.refresh(), 0)
+        factor = self.factor()
+        self.assertIsNone(factor.percentile)
+        self.assertIn("reference_distribution_outdated", factor.caveats)
+        panel.build(self.prs, str(self.root / "panel.vcf"), str(self.root / "samples.panel"),
+                    "synthetic", 100, True, fill_eaf=True)
+        self.assertEqual(self.refresh(), 0)
+        self.assertIsNotNone(self.factor().percentile)
+
     def test_same_size_catalog_replacement_invalidates_scores(self):
         self.build_catalog()
         self.score_genome()

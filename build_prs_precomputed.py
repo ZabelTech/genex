@@ -162,7 +162,7 @@ def _score(gn: sqlite3.Connection, genome_path: str, genome_file: os.stat_result
     print(f"loaded {len(by_pos):,} positions in {time.time() - t0:.0f}s "
           f"(callable_regions track: {coverage[0] or 'absent'})", flush=True)
 
-    # 2) stream prs_models per score (PK-ordered index range scan) and score it.
+    # 2) stream prs_models per score in coordinate and source-row order and score it.
     revision = uuid4().hex
     # Fixed SQL prefix followed by EvidenceCounts in its declared column order.
     rows: list[tuple[object, ...]] = []
@@ -176,7 +176,7 @@ def _score(gn: sqlite3.Connection, genome_path: str, genome_file: os.stat_result
             mv: list[sqlite3.Row] = prs.execute(
                 "SELECT chrom, pos, effect_allele, other_allele, weight, "
                 f"{freq} AS effect_allele_freq, ref_allele FROM prs_models "
-                "WHERE score_id=? ORDER BY chrom,pos", (s["score_id"],)).fetchall()
+                "WHERE score_id=? ORDER BY chrom,pos,rowid", (s["score_id"],)).fetchall()
             result = score_evidence(mv, by_pos, s["weight_type"], coverage_at)
             del mv  # Release this model before fetching the next one.
             if not math.isfinite(result.abs_sum):

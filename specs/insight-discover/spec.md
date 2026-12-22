@@ -483,7 +483,9 @@ not present them as independent. Genosets and PRS are not clumped.
    field are each their own trait. Grade every eligible score before collapse.
    Within a trait rank B ahead of C, then compare the exact supported fraction
    `variants_used / variants_total` in descending order. Use the lowest
-   `score_id` only for an exact tie. The kept score carries caveat
+   `score_id` only when equally supported contenders agree on tail direction.
+   Opposite tails among possible leaders count as one disputed trait. Both
+   score details remain available and no directional insight appears. The kept score carries caveat
    `n_other_scores_for_this_trait=K` when K > 0 and `next` also lists a
    `polygenic_scores(trait='…')` entry. **Value of `trait=`:** `_prs_candidates`
    (tools.py:1500-1507) matches `trait` as ONE exact comma-delimited token of the raw

@@ -18,12 +18,16 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
 import json
 import math
 import os
+import re
 import sqlite3
 import sys
 import zlib
+from contextlib import contextmanager
+from collections.abc import Iterator
 from pathlib import Path
 from typing import IO, TypedDict
 
@@ -54,9 +58,9 @@ CREATE TABLE prs_models (
     other_allele TEXT,
     weight REAL,
     effect_allele_freq REAL,
-    ref_allele TEXT,            -- reference allele at this site (filled by
-    PRIMARY KEY (score_id, chrom, pos)  -- build_prs_distributions from the 1000G panel;
-);                                       -- lets query-time treat an uncalled site as hom-ref
+    ref_allele TEXT             -- filled from the reference panel
+);
+CREATE INDEX idx_prs_models_score ON prs_models(score_id,chrom,pos);
 CREATE TABLE prs_distributions (
     score_id TEXT,
     reference_population TEXT,
@@ -91,12 +95,22 @@ _WEIGHT_CANON = {"beta": "beta", "or": "OR", "hr": "HR",
                  "log(or)": "log(OR)", "ln(or)": "ln(OR)", "log(hr)": "log(HR)"}
 
 
+def _execute_ddl(conn: sqlite3.Connection, script: str) -> None:
+    # executescript implicitly commits an outer transaction.
+    statement = ""
+    for line in script.splitlines(keepends=True):
+        statement += line
+        if sqlite3.complete_statement(statement):
+            conn.execute(statement)
+            statement = ""
+
+
 def create_schema(conn: sqlite3.Connection) -> None:
     """Drop + (re)create the tables from the shared DDL. Idempotent."""
-    for tbl in ("prs_meta", "prs_distributions", "prs_models", "prs_score_topics",
+    for tbl in ("prs_changed_models", "prs_meta", "prs_distributions", "prs_models", "prs_score_topics",
                 "prs_scores"):
         conn.execute(f"DROP TABLE IF EXISTS {tbl}")
-    conn.executescript(SCHEMA)
+    _execute_ddl(conn, SCHEMA)
 
 
 class Variant(TypedDict):
@@ -109,7 +123,13 @@ class Variant(TypedDict):
 
 
 def _open(path: str) -> IO[str]:
-    return gzip.open(path, "rt") if path.endswith(".gz") else open(path)
+    return (gzip.open(path, "rt", encoding="utf-8", newline="") if path.endswith(".gz")
+            else open(path, encoding="utf-8", newline=""))
+
+
+def source_version(path: str) -> tuple[int, int, int, int, int]:
+    st = os.stat(path)
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
 def _variant(row: dict[str, str], coord: tuple[str, str]) -> Variant | None:
@@ -150,19 +170,24 @@ def parse_scorefile(
     meta: dict[str, str] = {}
     cols: list[str] | None = None
     variants: list[Variant] = []
+    digest = hashlib.sha256()
     seen = 0
     check_tail = incremental and not path.endswith(".gz")
     with _open(path) as fh:
         for line in fh:
+            digest.update(line.encode("utf-8"))
             if check_tail and not line.endswith("\n"):
                 raise EOFError(f"{path}: incomplete final line during incremental ingest")
-            line = line.rstrip("\n")
+            line = line.rstrip("\r\n")
             if not line:
                 continue
             if line.startswith("#"):
                 if "=" in line:
                     k, v = line[1:].split("=", 1)
-                    meta[k.strip()] = v.strip()
+                    if k.strip() == "pgs_id" and "pgs_id" in meta and meta["pgs_id"] != v.strip():
+                        raise ValueError(f"conflicting header identifiers in {path}")
+                    if k.strip() != "_source_sha256":
+                        meta[k.strip()] = v.strip()
                 continue
             if cols is None:
                 cols = line.split("\t")
@@ -204,6 +229,7 @@ def parse_scorefile(
         # A missing published total must not make mapping loss disappear.
         if not meta.get("variants_number"):
             meta["variants_number"] = str(seen)
+    meta["_source_sha256"] = digest.hexdigest()
     return meta, variants
 
 
@@ -222,8 +248,66 @@ def complete_scores(conn: sqlite3.Connection) -> set[str]:
         "(SELECT 1 FROM prs_models m WHERE m.score_id=s.score_id)")}
 
 
+def score_identity(fname: str, meta: dict[str, str]) -> str:
+    prefix = fname.split("_")[0].split(".")[0]
+    sid = meta.get("pgs_id") or prefix
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", sid) or sid in (".", ".."):
+        raise ValueError(f"invalid score identity in {fname}")
+    if re.fullmatch(r"PGS[0-9]+", prefix) and sid != prefix:
+        raise ValueError(f"score identity {sid} disagrees with {fname}")
+    return sid
+
+
+def verify_retry(conn: sqlite3.Connection, sid: str, meta: dict[str, str]) -> None:
+    row = conn.execute("SELECT value FROM prs_meta WHERE key=?", ("source_sha256:" + sid,)).fetchone()
+    if not row or row[0] != meta.get("_source_sha256"):
+        raise ValueError(f"conflicting or unverified source for {sid}")
+
+
+def check_duplicate_sources(directory: str, files: list[str]) -> None:
+    """Reject conflicting sources already present together, before committing either."""
+    groups: dict[str, list[str]] = {}
+    for fname in files:
+        path = os.path.join(directory, fname)
+        try:
+            with _open(path) as source:
+                header = {}
+                for line in source:
+                    if not line.startswith("#"):
+                        break
+                    key, _, value = line[1:].partition("=")
+                    header[key.strip()] = value.strip()
+        except (OSError, EOFError, UnicodeError, zlib.error):
+            continue  # The per-file parser reports and defers incomplete downloads.
+        groups.setdefault(score_identity(fname, header), []).append(path)
+    for sid, paths in groups.items():
+        if len(paths) < 2:
+            continue
+        digests = set()
+        for path in paths:
+            with _open(path) as source:
+                digest = hashlib.sha256()
+                for line in source:
+                    digest.update(line.encode("utf-8"))
+                digests.add(digest.digest())
+        if len(digests) != 1:
+            raise ValueError(f"conflicting sources for {sid}")
+
+
+@contextmanager
+def _score_transaction(conn: sqlite3.Connection) -> Iterator[None]:
+    conn.execute("SAVEPOINT import_score")
+    try:
+        yield
+    except BaseException:
+        conn.execute("ROLLBACK TO import_score")
+        raise
+    finally:
+        conn.execute("RELEASE import_score")
+
+
 def insert_score(conn: sqlite3.Connection, score_id: str, meta: dict[str, str],
-                 variants: list[Variant], categories: dict[str, list[str]], wtype: str) -> int:
+                 variants: list[Variant], categories: dict[str, list[str]], wtype: str) -> int | None:
     """Commit a score and all dependent rows together, including orphan repairs."""
     if not variants:
         raise ValueError(f"{score_id} has no model rows")
@@ -233,7 +317,15 @@ def insert_score(conn: sqlite3.Connection, score_id: str, meta: dict[str, str],
         vnum = len(variants)
     efos = _efos(meta)
     topics = sorted({t for e in efos for t in categories.get(e, [])})
-    with conn:
+    with _score_transaction(conn):
+        # Serialize the authoritative existence check with the model insert,
+        # even if another importer finished after our directory scan.
+        conn.execute("UPDATE prs_meta SET value=value WHERE 0")
+        if conn.execute("SELECT 1 FROM prs_models WHERE score_id=? LIMIT 1", (score_id,)).fetchone():
+            verify_retry(conn, score_id, meta)
+            return None
+        conn.execute("INSERT OR REPLACE INTO prs_meta VALUES (?,?)",
+                     ("source_sha256:" + score_id, meta["_source_sha256"]))
         conn.execute(
             "INSERT OR REPLACE INTO prs_scores VALUES (?,?,?,?,?,?,?)",
             (score_id, meta.get("trait_reported"), ",".join(efos), wtype, vnum,
@@ -246,7 +338,7 @@ def insert_score(conn: sqlite3.Connection, score_id: str, meta: dict[str, str],
                          ((score_id, t) for t in topics))
         # panel_eaf is added by --fill-eaf. New weights have no panel data yet.
         conn.executemany(
-            "INSERT OR REPLACE INTO prs_models "
+            "INSERT INTO prs_models "
             "(score_id,chrom,pos,effect_allele,other_allele,weight,effect_allele_freq,"
             "ref_allele) VALUES (?,?,?,?,?,?,?,NULL)",
             ((score_id, v["chrom"], v["pos"], v["effect_allele"], v["other_allele"],
@@ -267,27 +359,27 @@ def ingest(scores_dir: str, categories: dict[str, list[str]], out: str,
     conn = sqlite3.connect(out)
     have = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
                         "AND name='prs_scores'").fetchone()
-    if incremental:
-        if not have:
-            create_schema(conn)                     # first pass: empty schema, durable
-        existing = complete_scores(conn)
-    else:
-        create_schema(conn)                          # drops any partial tables
-        existing = set()
     n_scores = n_variants = n_topics = n_skipped = n_deferred = 0
     try:
+        if not have:
+            create_schema(conn)
         files = sorted(f for f in os.listdir(scores_dir)
                        if f.endswith((".txt", ".txt.gz", ".tsv", ".tsv.gz")))
+        check_duplicate_sources(scores_dir, files)
+        if not incremental:
+            conn.execute("BEGIN IMMEDIATE")
+            if have:
+                create_schema(conn)
+        existing = complete_scores(conn)
         for fname in files:
-            # Cheap skip of already-ingested scores (the PGS id is the filename prefix),
-            # so repeated incremental passes don't re-read files already in the DB.
-            if incremental and fname.split("_")[0].split(".")[0] in existing:
-                continue
             # A large previous model must not stay alive during the next parse.
             variants: list[Variant] = []
             try:
-                meta, variants = parse_scorefile(os.path.join(scores_dir, fname),
-                                                 incremental=incremental)
+                path = os.path.join(scores_dir, fname)
+                version = source_version(path)
+                meta, variants = parse_scorefile(path, incremental=incremental)
+                if source_version(path) != version:
+                    raise EOFError(f"source changed while reading {fname}")
             except (OSError, EOFError, UnicodeError, zlib.error) as e:
                 # A file still downloading (bad magic / truncated / corrupt deflate) lands
                 # here -> defer, don't die; a later pass ingests it once complete.
@@ -295,8 +387,9 @@ def ingest(scores_dir: str, categories: dict[str, list[str]], out: str,
                       file=sys.stderr)
                 n_deferred += 1
                 continue
-            score_id = meta.get("pgs_id") or os.path.splitext(fname.split(".")[0])[0]
-            if incremental and score_id in existing:
+            score_id = score_identity(fname, meta)
+            if score_id in existing:
+                verify_retry(conn, score_id, meta)
                 continue
             raw_wtype = (meta.get("weight_type") or "").strip()
             # OR/HR are summed in log space; an unrecognised scale is unsafe to guess.
@@ -311,11 +404,16 @@ def ingest(scores_dir: str, categories: dict[str, list[str]], out: str,
                 print(f"  skip {score_id}: no mappable variants", file=sys.stderr)
                 n_skipped += 1
                 continue
-            n_topics += insert_score(conn, score_id, meta, variants, categories, wtype)
+            added_topics = insert_score(conn, score_id, meta, variants, categories, wtype)
             existing.add(score_id)
+            if added_topics is None:
+                continue
+            n_topics += added_topics
             n_scores += 1
             n_variants += len(variants)
-        conn.executescript(_INDEXES)
+        if have and not incremental and n_deferred:
+            raise ValueError("incomplete replacement catalog")
+        _execute_ddl(conn, _INDEXES)
         conn.commit()
     finally:
         conn.close()

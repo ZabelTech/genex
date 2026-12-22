@@ -365,6 +365,9 @@ class RiskFactor(BaseModel):
     model. Supplied reference dosages are provisionally fixed. Inspect
     selection_excluded_reason separately from rank_withheld_reason.
     """
+    _possible_grade: str | None = PrivateAttr(default=None)
+    _assured_grade: str | None = PrivateAttr(default=None)
+    _direction_disputed: bool = PrivateAttr(default=False)
     score_id: str
     trait_reported: str | None = None
     trait_efo: str | None = None
@@ -409,6 +412,7 @@ class PrsOut(Capped):
     _revision: str | None = PrivateAttr(default=None)
     LIST_FIELD: ClassVar[str | None] = "factors"  # response-size-limit spec
     total_matches: int
+    disputed_traits: int = 0
     ranked_excluded: int = 0  # full matching set, before collapse or paging
     factors: list[RiskFactor]
     next: list[str] = []
@@ -489,6 +493,7 @@ class AnnotationSummary(BaseModel):
     polygenic_scores_evaluated: int | None
     polygenic_scores_withheld: int | None
     polygenic_scores_ranked_excluded: int | None = None
+    polygenic_scores_disputed_traits: int | None = None
     literature_articles: int | None
     ancestry: AncestrySummary | None
 

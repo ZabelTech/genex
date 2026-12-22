@@ -2,6 +2,7 @@
 
 import math
 from collections.abc import Callable, Sequence
+from fractions import Fraction
 from itertools import product
 from typing import Literal, NamedTuple
 
@@ -12,8 +13,17 @@ _REPLAY_TERMS = 5
 
 type SelectionBlock = Literal[
     "rank_withheld", "homref_sensitive", "unmapped_weights", "unknown_bounds",
-    "unstable_class", "stability_unproved", "unknown_caveat",
+    "unstable_class", "stability_unproved", "unknown_caveat", "panel_tail_unproved", "ambiguous_population",
 ]
+
+
+MAX_LATTICE = 1001
+
+
+def lattice_indices(n: int) -> range | list[int]:
+    if n <= MAX_LATTICE:
+        return range(n)
+    return [round(Fraction(i * (n - 1), MAX_LATTICE - 1)) for i in range(MAX_LATTICE)]
 
 
 def tie_tolerance(scale: float) -> float:

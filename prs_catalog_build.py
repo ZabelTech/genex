@@ -11,6 +11,7 @@ positions); this phase only builds prs.db. Reuses build_prs_models's tested pars
 import csv, os, re, shutil, threading, time, urllib.request
 import sqlite3
 from contextlib import closing
+from pathlib import Path
 import build_prs_models as bm
 
 # All paths/limits are env-configurable so a second instance can target the internal disk
@@ -113,19 +114,22 @@ def downloader(pid: str) -> None:
 def _completed_markers() -> set[str]:
     """Requeue legacy metadata-only scores even if a retry wrote a done marker."""
     done = {entry.name for entry in os.scandir(DONE)
-            if re.fullmatch(r"PGS[0-9]+", entry.name) and entry.is_file(follow_symlinks=False)
-            and entry.stat().st_size == 0}
-    complete = set()
+            if re.fullmatch(r"PGS[0-9]+", entry.name) and entry.is_file(follow_symlinks=False)}
+    verified = set()
     if done and os.path.exists(DB):
         with closing(sqlite3.connect(DB, timeout=60)) as conn:
-            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
-                            "AND name='prs_scores'").fetchone():
-                complete = bm.complete_scores(conn)
-    # A backup restore may have lost the catalog or a whole score, including
-    # its metadata. Only a committed model makes a done marker authoritative.
-    for sid in done - complete:
-        os.unlink(os.path.join(DONE, sid))
-    return done & complete
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if {"prs_scores", "prs_models", "prs_meta"} <= tables:
+                for sid in done & bm.complete_scores(conn):
+                    row = conn.execute("SELECT value FROM prs_meta WHERE key=?",
+                                       ("source_sha256:" + sid,)).fetchone()
+                    marker = Path(DONE, sid)
+                    if (row and isinstance(row[0], str) and re.fullmatch(r"[a-f0-9]{64}", row[0])
+                            and marker.stat().st_size == 64 and marker.read_bytes() == row[0].encode()):
+                        verified.add(sid)
+    for sid in done - verified:
+        Path(DONE, sid).unlink()
+    return verified
 
 
 def ingester() -> None:
@@ -159,12 +163,16 @@ def _ingest_ready(conn: sqlite3.Connection) -> None:
             if finished:
                 break
             time.sleep(1); continue
+        bm.check_duplicate_sources(SCORES, ready)
         for fname in ready:
             if stop.is_set():
                 break
             path = os.path.join(SCORES, fname)
             try:
+                version = bm.source_version(path)
                 meta, variants = bm.parse_scorefile(path)
+                if bm.source_version(path) != version:
+                    raise EOFError(f"source changed while reading {fname}")
             except Exception as e:                 # partial/corrupt -> leave for a retry
                 log(f"  defer {fname}: {type(e).__name__}. Replace the incomplete "
                     "file before retrying or remove it to download again.")
@@ -173,7 +181,7 @@ def _ingest_ready(conn: sqlite3.Connection) -> None:
                 deferred.add(fname)
                 pending.release()
                 continue
-            sid = meta.get("pgs_id") or fname.split("_")[0]
+            sid = bm.score_identity(fname, meta)
             try:
                 complete = _insert(conn, sid, meta, variants, cats, existing)
                 del variants  # Free this model before parsing the next file.
@@ -183,7 +191,12 @@ def _ingest_ready(conn: sqlite3.Connection) -> None:
                     stat["deferred"] += 1
                 stop.set(); break
             if complete:
-                open(os.path.join(DONE, sid), "w").close()
+                if bm.source_version(path) != version:
+                    raise ValueError(f"source changed before retiring {fname}")
+                marker = Path(DONE, sid)
+                staged = marker.with_suffix(".pending")
+                staged.write_text(meta["_source_sha256"])
+                staged.replace(marker)
                 os.unlink(path)                    # stream-and-delete
             else:
                 deferred.add(fname)
@@ -197,14 +210,17 @@ def _ingest_ready(conn: sqlite3.Connection) -> None:
 def _insert(conn: sqlite3.Connection, sid: str, meta: dict[str, str],
             variants: list[bm.Variant], cats: dict[str, list[str]], existing: set[str]) -> bool:
     if sid in existing:
+        bm.verify_retry(conn, sid, meta)
         return True
     wtype = bm._WEIGHT_CANON.get((meta.get("weight_type") or "").strip().lower())
     if wtype is None or not variants:
         with _lock:
             stat["skipped"] += 1
         return False
-    bm.insert_score(conn, sid, meta, variants, cats, wtype)
+    added_topics = bm.insert_score(conn, sid, meta, variants, cats, wtype)
     existing.add(sid)
+    if added_topics is None:
+        return True
     with _lock:
         stat["ingested"] += 1
         stat["variants"] += len(variants)

@@ -67,7 +67,7 @@ class StabilityTests(unittest.TestCase):
                            "VALUES ('1',?,'A','G','PASS','0/1',30,99)", [(i,) for i in range(1, 20)])
         self.catalog = self.enterContext(closing(sqlite3.connect(self.prs)))
         build_prs_models.create_schema(self.catalog)
-        self.catalog.execute("INSERT INTO prs_meta VALUES ('distributions_version','4')")
+        self.catalog.execute("INSERT INTO prs_meta VALUES ('distributions_version','5')")
 
     def add(self, sid, panel, weights=None, trait=None, kind="beta", published=20,
             positions=None, reverse_last=True):

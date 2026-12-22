@@ -67,6 +67,11 @@ def _build_genome(path):
     c.commit(); c.close()
 
 
+def _nominal_panel(encoded):
+    panel = json.loads(encoded)
+    return panel["lattice"] if isinstance(panel, dict) else panel
+
+
 def _stamp_current(c):
     """Mark a fixture prs.db's distributions as built by the current scoring code
     (what build_prs_distributions --fill-eaf writes); unstamped ones are withheld."""
@@ -737,7 +742,7 @@ class PrsBuildTests(unittest.TestCase):
                 build_prs_distributions.main(["--prs-db", db, "--panel", vcf,
                                               "--samples", samples, "--jobs", str(jobs)])
                 c = sqlite3.connect(db)
-                out = {(r[0], r[1]): json.loads(r[2]) for r in c.execute(
+                out = {(r[0], r[1]): _nominal_panel(r[2]) for r in c.execute(
                     "SELECT score_id,reference_population,stats_json FROM prs_distributions")}
                 refs = dict(c.execute("SELECT pos, ref_allele FROM prs_models "
                                       "WHERE score_id='PGS_TEST'"))
@@ -808,7 +813,7 @@ def _eaf_state(db):
     has = "panel_eaf" in {r[1] for r in c.execute("PRAGMA table_info(prs_models)")}
     f = {(r[0], r[1]): r[2] for r in c.execute(
         "SELECT score_id,pos," + ("panel_eaf" if has else "NULL") + " FROM prs_models")}
-    d = {(r[0], r[1]): json.loads(r[2]) for r in c.execute(
+    d = {(r[0], r[1]): _nominal_panel(r[2]) for r in c.execute(
         "SELECT score_id,reference_population,stats_json FROM prs_distributions")}
     c.close()
     return f, d
@@ -1034,8 +1039,8 @@ class PrsAlleleMatchingTests(unittest.TestCase):
     def test_only_a_fill_eaf_build_stamps_distributions_current(self):
         """Percentiles are served only from distributions stamped with the current
         scoring version: a plain build (imputing NULL frequencies at 0, unlike the genome
-        side) must not stamp; a --fill-eaf build must; and an interrupted fill run must
-        not leave an old stamp behind."""
+        side) must not stamp; a --fill-eaf build must; and a failed rebuild preserves the last
+        complete distribution. A failed initial fill stays unversioned."""
         with tempfile.TemporaryDirectory() as tmp:
             vcf_path, samples = _eaf_panel(tmp)
             db = _eaf_db(os.path.join(tmp, "p.db"))
@@ -1054,8 +1059,16 @@ class PrsAlleleMatchingTests(unittest.TestCase):
                     build_prs_distributions.build(db, vcf_path, samples, "1000G", 1,
                                                   True, fill_eaf=True)
             c = sqlite3.connect(db)
-            self.assertFalse(prs_store.distributions_current(c))   # stamp dropped up front
+            self.assertTrue(prs_store.distributions_current(c))
             c.close()
+            scratch = _eaf_db(os.path.join(tmp, "scratch.db"))
+            with mock.patch.object(build_prs_distributions, "_persist_eaf",
+                                   side_effect=RuntimeError("disk full")):
+                with self.assertRaises(RuntimeError):
+                    build_prs_distributions.build(scratch, vcf_path, samples, "1000G", 1,
+                                                  True, fill_eaf=True)
+            with sqlite3.connect(scratch) as db:
+                self.assertFalse(prs_store.distributions_current(db))
 
     def test_a_catalog_built_before_prs_meta_existed_is_not_current(self):
         """The fail-safe that actually fires on a rollout: every deployed prs.db predates

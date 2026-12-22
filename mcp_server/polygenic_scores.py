@@ -6,6 +6,7 @@ import asyncio
 import json
 import math
 import sqlite3
+import sys
 from collections.abc import Callable, Iterator
 from contextlib import closing
 from dataclasses import dataclass, field
@@ -51,6 +52,9 @@ _PRS_PLATFORM_REF_FRAC = 0.95
 class _Distribution(NamedTuple):
     lattice: list[float]
     n: int | None
+    lower: list[float] | None = None
+    upper: list[float] | None = None
+    incomplete: bool = False
 
 
 @dataclass(slots=True)
@@ -62,6 +66,7 @@ class _Candidate:
     published: int | None
     topics: list[str] = field(default_factory=list)
     panels: dict[str, _Distribution] = field(default_factory=dict)
+    changed_model: bool = False
 
 
 class _ScoreInputs(NamedTuple):
@@ -201,24 +206,42 @@ def _prs_validation(
         return {}, PERF_UNREADABLE_NOTE   # file present but its values are malformed
 
 
-def _decode_lattice(encoded: object) -> list[float] | None:
-    """Binary search requires a nonempty ordered numeric panel. Keep ties intact."""
-    if not isinstance(encoded, (str, bytes)):
-        return None
-    try:
-        values: object = json.loads(encoded)
-    except (ValueError, RecursionError):
-        return None
+def _ordered(values: object) -> list[float] | None:
     if not isinstance(values, list) or not values:
         return None
     previous = -math.inf
     for value in values:
-        if type(value) is not int and (type(value) is not float or not math.isfinite(value)):
+        if type(value) not in (int, float) or not -sys.float_info.max <= value <= sys.float_info.max:
             return None
         if value < previous:
             return None
         previous = value
     return values
+
+
+def _decode_distribution(encoded: object, n: int | None) -> _Distribution | None:
+    if not isinstance(encoded, (str, bytes)):
+        return None
+    try:
+        values = json.loads(encoded)
+    except (ValueError, RecursionError):
+        return None
+    if type(n) is not int or n <= 0:
+        n = None
+    if isinstance(values, dict):
+        lattice = _ordered(values.get("lattice"))
+        if not lattice:
+            return None
+        lower = _ordered(values.get("lower"))
+        upper = _ordered(values.get("upper"))
+        valid = (lower is not None and upper is not None and len(lower) == len(upper) == n
+                 and type(n) is int and len(lattice) == min(n, score_stability.MAX_LATTICE)
+                 and all(lo <= hi for lo, hi in zip(lower, upper, strict=True))
+                 and all(lower[i] <= v <= upper[i] for i, v in
+                         zip(score_stability.lattice_indices(n), lattice, strict=True)))
+        return _Distribution(lattice, n, lower, upper, not valid)
+    lattice = _ordered(values)
+    return _Distribution(lattice, n, incomplete=len(lattice) != n) if lattice else None
 
 
 class _Rank(NamedTuple):
@@ -228,6 +251,7 @@ class _Rank(NamedTuple):
     ancestry_flag: str | None
     reason: RankWithheldReason | None
     caveats: tuple[str, ...]
+    ambiguous: bool = False
 
 
 def _rank(
@@ -241,24 +265,29 @@ def _rank(
     panels = candidate.panels
     caveats: list[str] = []
     pct = ref_pop = ancestry_flag = None
+    ambiguous = False
     reason: RankWithheldReason | None = decision.reason
     if reason:
         caveats.append("unsupported_rank")
     if not panels:
         caveats.append("no_reference_distribution")
         reason = reason or "no_reference_distribution"
-    elif not current:
+    elif not current or candidate.changed_model:
         caveats.append("reference_distribution_outdated")
         reason = reason or "reference_distribution_outdated"
     elif not reason:
         if population and population in panels:
             ref_pop = population
         else:
-            ref_pop = max(panels, key=lambda q: panels[q].n or 0)
+            ref_pop = min(panels, key=lambda q: (-(panels[q].n or 0), q))
             if population:
                 ancestry_flag = "reference_population_mismatch"
         pct = decision.percentile(score.raw, panels[ref_pop].lattice, score.abs_sum)
-    return _Rank(decision.coverage, pct, ref_pop, ancestry_flag, reason, tuple(caveats))
+        if population not in panels and pct is not None:
+            ambiguous = any(_panel_exclusion(pct, panel, score, candidate.published, ()) is not None
+                            for name, panel in panels.items()
+                            if name != ref_pop and panel.n == panels[ref_pop].n)
+    return _Rank(decision.coverage, pct, ref_pop, ancestry_flag, reason, tuple(caveats), ambiguous)
 
 
 def _factor(
@@ -289,6 +318,7 @@ def _factor(
         coverage=round(coverage, 4) if coverage is not None else None,
         evidence=PrsEvidence(**score.counts._asdict()), rank_withheld_reason=rank.reason,
         percentile=pct, reference_population=rank.reference, ancestry_flag=rank.ancestry_flag,
+        selection_excluded_reason="ambiguous_population" if rank.ambiguous else None,
         caveats=caveats)
 
 
@@ -350,10 +380,13 @@ def _load_scores(
         for r in _by_score(prs, sids,
                            "SELECT score_id,reference_population,stats_json,n "
                            "FROM prs_distributions WHERE score_id IN ({ph})"):
-            lat = _decode_lattice(r["stats_json"])
-            if lat is not None:
-                panels = candidates[r["score_id"]].panels
-                panels[r["reference_population"]] = _Distribution(lat, r["n"])
+            panel = _decode_distribution(r["stats_json"], r["n"])
+            if panel:
+                candidates[r["score_id"]].panels[r["reference_population"]] = panel
+        if has_table(prs, "prs_changed_models"):
+            for (sid,) in _by_score(prs, sids, "SELECT score_id FROM prs_changed_models "
+                                              "WHERE score_id IN ({ph})"):
+                candidates[sid].changed_model = True
         current = prs_store.distributions_current(prs)
         catalog_ids = prs_store.catalog_score_ids(prs)
 
@@ -397,6 +430,68 @@ def exclusion_note(count: int) -> str:
             "polygenic_scores(best_per_trait=False).")
 
 
+def _panel_exclusion(
+    percentile: float | None, panel: _Distribution | None, score: scoring.GenomeScore,
+    published: int | None, caveats: tuple[str, ...] | list[str],
+) -> score_stability.SelectionBlock | None:
+    def excluded(values: list[float]) -> score_stability.SelectionBlock | None:
+        return score_stability.exclusion(
+            percentile, caveats, trait_rules.PRS_KNOWN_CAVEATS, score.mapped,
+            published, score.bounds, partial(scoring.window_rank, values))
+
+    reason = excluded(panel.lattice if panel else [])
+    if reason or not panel or percentile is None or score_stability.rank_class(percentile) == "central":
+        return reason
+    if panel.incomplete:
+        return "panel_tail_unproved"
+    for values in (panel.lower, panel.upper):
+        if values is None:
+            continue
+        if excluded(values):
+            return "panel_tail_unproved"
+        if len(values) > len(panel.lattice):
+            sampled = [values[i] for i in score_stability.lattice_indices(len(values))]
+            if excluded(sampled):
+                return "panel_tail_unproved"
+    return None
+
+
+def _bound_grade(f: RiskFactor, panel: _Distribution, score: scoring.GenomeScore,
+                 supplied: bool) -> None:
+    """Bound the artifact flags used by selection over possible displayed ranks."""
+    b = score.bounds
+    if (b is None or f.percentile is None or score.ref_frac < _PRS_HOMREF_FRAC
+            or (supplied and score.ref_frac < _PRS_PLATFORM_REF_FRAC)
+            or (b.low == b.high and panel.lower is None)):
+        return
+    if f.selection_excluded_reason not in (None, "homref_sensitive"):
+        return
+    def sampled(values: list[float] | None) -> list[float]:
+        if values is None:
+            return panel.lattice
+        if len(values) == len(panel.lattice):
+            return values
+        return [values[i] for i in score_stability.lattice_indices(len(values))]
+
+    if panel.incomplete:
+        low, high = 0., 100.
+    else:
+        widest = score_stability.tie_tolerance(b.max_scale)
+        smallest = score_stability.tie_tolerance(b.min_scale)
+        low = scoring.window_rank(sampled(panel.upper), b.low - widest, b.low + smallest)
+        high = scoring.window_rank(sampled(panel.lower), b.high - smallest, b.high + widest)
+    if low >= 99 or high <= 1 or (1 < low <= high < 99):
+        return
+    # Some completions remove the artifact cap and others impose it. Compare
+    # the best possible challenger against the assured grade of each rival.
+    clean = [c for c in f.caveats if c not in ("platform_sensitive", "homref_sensitive")]
+    f._possible_grade = trait_rules.grade_prs(clean, f.ancestry_flag)
+    if not supplied:
+        f.selection_excluded_reason = f.selection_excluded_reason or "stability_unproved"
+    else:
+        f._assured_grade = trait_rules.grade_prs([*clean, "platform_sensitive"], f.ancestry_flag)
+
+
 def _page(
     inputs: _ScoreInputs, factors: list[RiskFactor], vals: dict[str, PrsValidation],
     perf_note: str | None, order_by: str, limit: int, offset: int, best_per_trait: bool,
@@ -410,11 +505,11 @@ def _page(
         elif v and v.matches_population is False:
             f.caveats.append("not_evaluated_in_population")
         panels = inputs.candidates[f.score_id].panels
-        lattice = panels[f.reference_population].lattice if f.reference_population else []
-        f.selection_excluded_reason = score_stability.exclusion(
-            f.percentile, f.caveats, trait_rules.PRS_KNOWN_CAVEATS,
-            f.variants_mapped, f.variants_total, inputs.snapshot.scores[f.score_id].bounds,
-            partial(scoring.window_rank, lattice))
+        panel = panels.get(f.reference_population) if f.reference_population else None
+        f.selection_excluded_reason = f.selection_excluded_reason or _panel_exclusion(
+            f.percentile, panel, inputs.snapshot.scores[f.score_id], f.variants_total, f.caveats)
+        if panel:
+            _bound_grade(f, panel, inputs.snapshot.scores[f.score_id], inputs.snapshot.source == "provided")
         f.selection_eligible = f.selection_excluded_reason is None
     notes = [perf_note] if perf_note else []
     ranked_excluded = sum(f.percentile is not None and not f.selection_eligible for f in factors)
@@ -425,12 +520,15 @@ def _page(
     if any(f.evidence.supplied_reference for f in factors):
         notes.append("Reference dosages inferred from supplied callable intervals are held "
                      "fixed for selection.")
+    kept, disputed = trait_rules.select_traits(factors, trait_rules.prs_grade)
+    if disputed:
+        notes.append(f"{disputed} disputed trait(s) have equally supported scores in opposite "
+                     "tails. Inspect both scores with best_per_trait=False.")
     if best_per_trait:
         withheld = sum(f.percentile is None for f in factors)
         if withheld:
             notes.append(f"{withheld} score(s) without percentiles excluded before selection. "
                          "Inspect polygenic_scores(best_per_trait=False) for withholding reasons.")
-        kept = trait_rules.collapse_best_per_trait(factors, trait_rules.prs_grade)
         for f, k in kept:
             f.other_scores_for_trait = k
         factors = [f for f, _ in kept]
@@ -439,7 +537,7 @@ def _page(
                          "highest coverage); call without best_per_trait for every score "
                          "of a trait (see other_scores_for_trait)")
     factors.sort(key=_PRS_ORDER[order_by])
-    out = PrsOut(total_matches=len(factors), ranked_excluded=ranked_excluded,
+    out = PrsOut(total_matches=len(factors), ranked_excluded=ranked_excluded, disputed_traits=disputed,
                  factors=factors[offset:offset + limit], notes=notes)
     out._revision = inputs.snapshot.revision
     out._page_order = ordered_digest(f.score_id for f in factors)

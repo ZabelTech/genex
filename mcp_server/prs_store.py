@@ -29,9 +29,19 @@ def _version_suffix() -> str:
     return f":v{scoring.SCORING_VERSION}:coverage{COVERAGE_VERSION}"
 
 
+def catalog_version(path: str) -> str:
+    main = config.catalog_sig(path)
+    try:
+        wal = config.catalog_sig(f"{path}-wal")
+    except FileNotFoundError:
+        return main
+    # SQLite can create an empty WAL during a read. Only frames can change the catalog.
+    return main + ":wal:" + wal if int(wal.split(":")[2]) else main
+
+
 def precompute_sig(prs_path: str) -> str:
     """Signature for the catalog, shared scoring and genome coverage logic."""
-    return config.catalog_sig(prs_path) + _version_suffix()
+    return catalog_version(prs_path) + _version_suffix()
 
 
 def freq_expr(conn: sqlite3.Connection) -> str:
@@ -48,7 +58,17 @@ def distributions_current(conn: sqlite3.Connection) -> bool:
             "SELECT value FROM prs_meta WHERE key='distributions_version'").fetchone()
     except sqlite3.OperationalError:  # Older catalogs can lack this metadata.
         return False
-    return row is not None and row[0] == str(scoring.SCORING_VERSION)
+    if row is None or row[0] != str(scoring.SCORING_VERSION):
+        return False
+    if any(row[5] for row in conn.execute("PRAGMA table_info(prs_models)")):
+        return False  # A newer label cannot repair weights lost by the legacy primary key.
+    if conn.execute("SELECT 1 FROM prs_meta WHERE key='distributions_panel'").fetchone():
+        guards = {"prs_changed_models", "panel_prs_models_insert", "panel_prs_models_update",
+                  "panel_prs_models_delete", "panel_prs_scores_update", "panel_prs_scores_delete"}
+        present = {r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type IN ('trigger','table')")}
+        return guards <= present
+    return True
 
 
 class ScoreSnapshot(NamedTuple):
@@ -216,8 +236,9 @@ def require_exportable_scores(db: sqlite3.Connection) -> None:
     try:
         row = db.execute("SELECT catalog_sig FROM prs_precompute_meta").fetchone()
         # Match the five stat fields emitted by config.catalog_sig.
+        stat = r"\d+:\d+:\d+:-?\d+:-?\d+"
         if (row and isinstance(row[0], str)
-                and re.fullmatch(r"\d+:\d+:\d+:-?\d+:-?\d+" + _version_suffix(), row[0])):
+                and re.fullmatch(stat + "(?::wal:" + stat + ")?" + _version_suffix(), row[0])):
             ids = {r[0] for r in db.execute("SELECT score_id FROM prs_precomputed")}
             if read_snapshot(db, row[0], ids) is not None:
                 return

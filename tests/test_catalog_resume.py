@@ -32,6 +32,61 @@ class CatalogResumeTests(unittest.TestCase):
     def ingest(self):
         return models.ingest(str(self.scores), {}, str(self.db), incremental=True)
 
+    def test_fresh_and_retry_refuse_conflicts_and_retain_additive_terms(self):
+        original = HEADER + FIRST + FIRST.replace("1.0", "0.5")
+        changed = original.replace("0.5", "0.75")
+        for a, b in ((original, changed), (changed, original)):
+            self.file.write_text(a)
+            other = self.scores / "PGS1_other.txt"
+            other.write_text(b)
+            with self.assertRaisesRegex(ValueError, "conflicting sources"):
+                models.ingest(str(self.scores), {}, str(self.db))
+            with closing(sqlite3.connect(self.db)) as db:
+                self.assertFalse(models.complete_scores(db))
+            other.unlink()
+        self.file.write_text(original)
+        self.assertEqual(self.ingest()["variants"], 2)
+        self.assertEqual(self.ingest()["scores"], 0)
+        self.file.write_text(changed)
+        with self.assertRaisesRegex(ValueError, "conflicting or unverified"):
+            self.ingest()
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(list(db.execute("SELECT pos,weight FROM prs_models ORDER BY weight")),
+                             [(10, .5), (10, 1.)])
+
+    def test_failed_force_build_preserves_committed_catalog(self):
+        self.file.write_text(HEADER + FIRST + SECOND)
+        self.ingest()
+        self.file.write_text(HEADER + FIRST)
+        with self.assertRaisesRegex(ValueError, "incomplete replacement"):
+            models.ingest(str(self.scores), {}, str(self.db))
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(list(db.execute("SELECT pos FROM prs_models ORDER BY pos")), [(10,), (20,)])
+
+    def test_stream_retry_checks_header_and_digest_before_retiring(self):
+        source = self.scores / "PGS1_hmPOS_GRCh37.txt.gz"
+        original = HEADER + FIRST + SECOND
+        with patch.multiple(stream, SCORES=str(self.scores), DONE=str(self.done), DB=str(self.db),
+                            CATS=None, stop=threading.Event(), LOG=str(self.root / "log"),
+                            ROOT=str(self.root), VAR_BUDGET=0, MIN_FREE_GB=0, stat=stream.stat.copy()), \
+                patch.object(stream.done_downloading, "is_set", return_value=True):
+            source.write_bytes(gzip.compress(original.encode()))
+            stream.ingester()
+            self.assertEqual(stream._completed_markers(), {"PGS1"})
+            for changed in (original.replace("PGS1", "PGS2"), original.replace("1.0", "0.25")):
+                stream.stop.clear()
+                source.write_bytes(gzip.compress(changed.encode()))
+                with self.assertRaisesRegex(ValueError, "identity|conflicting"):
+                    stream.ingester()
+                self.assertTrue(source.exists())
+                self.assertFalse((self.done / "PGS2").exists())
+            stream.stop.clear()
+            source.write_bytes(gzip.compress(original.encode()))
+            stream.ingester()
+            self.assertFalse(source.exists())
+            (self.done / "PGS1").write_text("0" * 64)
+            self.assertEqual(stream._completed_markers(), set())
+
     def test_partial_text_download_is_retried_even_if_one_row_parses(self):
         manifest = self.root / "manifest"
         manifest.write_text("PGS1\n")
