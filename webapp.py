@@ -1148,7 +1148,7 @@ def _public_base_url(request: Request) -> str:
 
 @app.get("/", response_class=HTMLResponse)
 def index(request: Request) -> HTMLResponse:
-    return TEMPLATES.TemplateResponse("index.html", {"request": request})
+    return TEMPLATES.TemplateResponse(request, "index.html")
 
 
 @app.get("/connect", response_class=HTMLResponse)
@@ -1162,8 +1162,7 @@ def connect(request: Request) -> HTMLResponse:
     the resource to request a token for.
     """
     return TEMPLATES.TemplateResponse(
-        "connect.html",
-        {"request": request, "mcp_url": f"{_public_base_url(request)}/mcp"})
+        request, "connect.html", {"mcp_url": f"{_public_base_url(request)}/mcp"})
 
 
 @app.get("/health", response_model=None)

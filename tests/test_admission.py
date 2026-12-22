@@ -443,7 +443,10 @@ asyncio.run(webapp.upload(source(), source(), remote_metadata=True))
             self.assertEqual(busy.exception.status_code, 409)
             messages.append(message)
 
-        asyncio.run(download({"type": "http", "method": "GET", "headers": []}, None, send))
+        async def connected():
+            await asyncio.Event().wait()  # the reader stays until the last byte
+
+        asyncio.run(download({"type": "http", "method": "GET", "headers": []}, connected, send))
         self.assertEqual(messages[-1]["body"], b"synthetic")
         self.assertEqual(publication.resolve(self.uploads), self.old)
 

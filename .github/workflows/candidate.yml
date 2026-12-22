@@ -38,6 +38,19 @@ jobs:
           path: test-results/*.json
           if-no-files-found: error
 
+  # New advisories appear without any change here, so this also runs daily.
+  advisories:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Compare pinned versions with published advisories
+        run: python -m tests.check_advisories
+
   image:
     runs-on: ubuntu-latest
     steps:

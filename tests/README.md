@@ -326,7 +326,9 @@ diff -u constraints.txt "$work/constraints.txt" || test "$?" -eq 1
 ```
 
 Review the changed versions and upstream releases, then copy the proposed
-file to `constraints.txt`. From the same shell, check the solution in two
+file to `constraints.txt`. `python -m tests.check_advisories` compares every
+pinned version with the security advisories on PyPI. It needs the network and
+also runs daily and for PRs. From the same shell, check the solution in two
 fresh environments and compare all installed runtime package versions.
 
 ```bash

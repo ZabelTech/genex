@@ -1,11 +1,12 @@
-fastapi==0.115.*
+fastapi==0.141.*
+# 1.3.1 is the first release without known advisories (CVE-2026-54283 and earlier: a
+# request could stall the server). FastAPI itself still accepts older versions.
+starlette>=1.3.1,<2
 uvicorn[standard]==0.40.*
 jinja2>=3.1
 python-multipart>=0.0.7
 
-# genoscope-mcp, mounted into the webapp (mcp_server/). The fastapi==0.115.* pin
-# above transitively holds starlette <0.47, so installing mcp here will NOT
-# upgrade starlette out from under FastAPI (a bare `pip install mcp` would).
+# genoscope-mcp, mounted into the webapp (mcp_server/).
 # Upper bound <2: 2.x removes mcp.server.fastmcp (renamed MCPServer); a bare `pip install mcp` now resolves to 2.x.
 mcp>=1.30,<2
 

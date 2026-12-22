@@ -82,11 +82,11 @@ class ReleaseTest(unittest.TestCase):
         for trigger in ("workflow_call", "workflow_dispatch", "schedule"):
             self.assertIn(trigger, candidate["on"])
         for event, ref, expected in (
-            ("push", "refs/heads/main", {"verify", "image"}),
+            ("push", "refs/heads/main", {"verify", "advisories", "image"}),
             ("push", "refs/heads/fix", set()),
-            ("pull_request", "refs/pull/42/merge", {"image"}),
-            ("schedule", "refs/heads/main", {"verify", "image", "performance"}),
-            ("workflow_dispatch", "refs/heads/main", {"verify", "image", "performance"}),
+            ("pull_request", "refs/pull/42/merge", {"advisories", "image"}),
+            ("schedule", "refs/heads/main", {"verify", "advisories", "image", "performance"}),
+            ("workflow_dispatch", "refs/heads/main", {"verify", "advisories", "image", "performance"}),
         ):
             with self.subTest(event=event, ref=ref):
                 context = {"github.event_name": event, "github.ref": ref}
@@ -196,6 +196,36 @@ class ReleaseTest(unittest.TestCase):
                 result = rehearse_deploy(sha, tip, lookup_status=status)
                 self.assertEqual(result.stdout, "")
                 self.assertNotEqual(result.returncode, 0)
+
+
+class AdvisoryTests(unittest.TestCase):
+    """The web framework once stayed on a release with seven published advisories,
+    because nothing compared the pins with them."""
+
+    def problems(self, replies):
+        from urllib.error import HTTPError
+        from tests.check_advisories import problems
+
+        def fetch(name, version):
+            reply = replies[name, version]
+            if isinstance(reply, int):
+                raise HTTPError("https://pypi.example", reply, "", {}, None)
+            return reply
+
+        return problems("# comment\nold==1.0\nown==0.1.0\n",
+                        "old>=1\nown @ git+https://git.example/own@abc\n", fetch)
+
+    def test_an_advisory_for_a_pinned_version_fails_with_the_repaired_release(self):
+        advisory = {"id": "GHSA-1", "fixed_in": ["1.1"], "withdrawn": None}
+        self.assertEqual(self.problems({("old", "1.0"): [advisory]}), ["old==1.0: GHSA-1, fixed in 1.1"])
+        self.assertEqual(self.problems({("old", "1.0"): [advisory | {"withdrawn": "2026-01-01"}]}), [])
+        # A version PyPI does not know was not checked and must not pass silently.
+        self.assertEqual(self.problems({("old", "1.0"): 404}), ["old==1.0: PyPI answers 404"])
+
+    def test_advisories_are_checked_daily_and_before_a_merge(self):
+        job = workflow("candidate")["jobs"]["advisories"]
+        self.assertNotIn("if", job)
+        self.assertEqual(job["steps"][-1]["run"], "python -m tests.check_advisories")
 
 
 def drill_fixture(candidate, git):
