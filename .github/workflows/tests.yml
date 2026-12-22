@@ -36,7 +36,6 @@ jobs:
           tests/offline.sh python -m mypy
 
   browser:
-    # Playwright 1.59.1 supplies Chromium for Ubuntu 24.04.
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -48,10 +47,12 @@ jobs:
         run: |
           python -m pip install -c constraints.txt -r tests/requirements-browser.txt
           python -m pip check
-          npm install --prefix "$RUNNER_TEMP/browser" --ignore-scripts --no-audit --no-fund playwright-core@1.59.1
-          core="$RUNNER_TEMP/browser/node_modules/playwright-core"
-          node "$core/cli.js" install --with-deps --no-shell chromium
-          browser=$(node -p 'require(process.argv[1]).chromium.executablePath()' "$core")
+          archive="$RUNNER_TEMP/chrome-linux64.zip"
+          curl --fail --location --silent --show-error --retry 2 --max-time 180 \
+            https://storage.googleapis.com/chrome-for-testing-public/147.0.7727.15/linux64/chrome-linux64.zip -o "$archive"
+          echo "04883e331b31448d6255fa058f0e1c7e8657c004da1f8a1c04eb28855a37ec6c  $archive" | sha256sum --check
+          unzip -q "$archive" -d "$RUNNER_TEMP/browser"
+          browser="$RUNNER_TEMP/browser/chrome-linux64/chrome"
           test -x "$browser"
           echo "BROWSER_PATH=$browser" >> "$GITHUB_ENV"
       - name: Check upload and cleanup in one tab with loopback only

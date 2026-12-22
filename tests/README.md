@@ -54,8 +54,10 @@ fixtures, including an outcome only the Python child covers.
 ## Single-tab upload and cleanup
 
 The separate [browser job](../.github/workflows/tests.yml) runs on pushes
-and pull requests. It uses Node 26.15.0 to install the full Chrome for
-Testing build and to check the page handlers. On a disposable Linux test
+and pull requests. It verifies the SHA-256 of Google's Chrome for Testing
+147.0.7727.15 archive and uses Node 26.15.0 to check the page handlers.
+The following local recipe uses Node 24.21.0 and Playwright 1.59.1 to install
+the same browser and its system dependencies. On a disposable Linux test
 runner with the prerequisites above, install the browser before isolating
 the tests. Use an unprivileged account and a clean checkout of the test
 revision, without local data or service settings.
