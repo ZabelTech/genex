@@ -4,13 +4,15 @@
 addresses the review of `a55072c`. Its [task list](evidence-and-operations-tasks.json)
 covers containment, interpretation, upload limits and release verification.
 
-**Planned follow-on** — The [five-project roadmap](engineering-evidence.plan.md)
+**Five-project follow-on** — The [five-project roadmap](engineering-evidence.plan.md)
 and [task manifest](engineering-evidence-tasks.json) cover reproducible scores,
 consistent pagination, recoverable removal, evaluation of generated changes
 and [scoped performance optimization](engineering-evidence.plan.md#performance-findings).
 The active run at `f5965a1` is held at LOAD. The follow-on traces 19 persistent
 regressions and four mixed results, then repeats the complete verification
-batch on a new candidate. It has not started. No timing exception is assumed.
+batch on a new candidate. PROFILE reached a refresh-time lookup failure on
+`381e361`. The operator prioritized the read-availability repair before further
+timing comparisons. The earlier LOAD hold remains open.
 
 The [correctness and maintainability roadmap](maintainability-roadmap.plan.md)
 addresses the review of `9d60ca7`. It includes a corrective release, a

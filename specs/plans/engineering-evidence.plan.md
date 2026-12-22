@@ -2,6 +2,15 @@
 
 **Revised proposal · 21 December 2026 · [Executable task manifest](engineering-evidence-tasks.json)**
 
+**Execution change · 22 December 2026.** On baseline `381e361`, the first
+fragmented PROFILE block completed five predecessor trials and four baseline
+trials. A lookup on the baseline returned a busy error during score refresh.
+Keep that block incomplete. The operator moved the read-availability repair
+and its contention and full-size functional checks ahead of additional timing
+blocks. Record the repair in `test-results/engineering-availability/`.
+Give subsequent measurements fresh run IDs and identify the repaired commit.
+The previously completed blocks describe their original revisions.
+
 One human operator, assisted by local agent sessions, should be able to rebuild a rank, finish a query, remove an upload, judge a proposed patch and measure the cost of the same work before and after optimization using only a clean checkout and synthetic inputs. Show the failing old behavior, a decision between alternatives, the outcome and the cost. The first experiment is small enough to abandon an expensive design before migrating any data.
 
 | Project | Question that decides it | Evidence for a reviewer |
@@ -14,13 +23,13 @@ One human operator, assisted by local agent sessions, should be able to rebuild 
 
 Use the [milestones and decisions](#delivery-and-decisions) to plan the work, the [assignment graph](#assignments) to dispatch it and the [proposed scorecard](#scorecard) to review all five. Local results cannot establish adoption, mentorship, people management, commercial delivery, clinical accuracy or operational performance elsewhere.
 
-> **Performance remains on hold.** The earlier LOAD found 19 persistent regressions. This proposal adds diagnosis, conditional changes and fresh verification to the unstarted follow-on. It grants no timing waiver or execution authority. The earlier TAIL work landed. Recheck the signed middle-dose example at NREF against the current implementation.
+> **Performance remains on hold.** The earlier LOAD found 19 persistent regressions. This proposal adds diagnosis, conditional changes and fresh verification to the follow-on. It grants no timing waiver or execution authority. The earlier TAIL work landed. Recheck the signed middle-dose example at NREF against the current implementation.
 
 ## Scope and baseline
 
 The 20 December competency study used `35bc79b12f76a8afcc9922e5e433088c01605eaf` with selected replays at `ccfb157f432917bec4ceba31a40b9c120af2ae8d`. Its local summary `test-results/competencies-35bc79b/findings.md` picked these four projects from 16 competencies. The proposals overlap. This plan consolidates them by decision and leaves the other prototypes out. The recipes below replace any dependency on ignored study files.
 
-The original draft used `aec8933bfbc32237dc37853d1e246c6fa5e23c1d`, subsequently rejected for stale exports. The [evidence and operations plan](evidence-and-operations.plan.md) addressed `a55072c` and accepted containment at `36875fb2d0d59f0f250d34695a31302723fee1f2`. On 21 December its integrated candidate **R** was **`f5965a158ba26d79456e8c2bd7b02ff368899c2b`** on `codex/genoscope-review-fixes`. R is this revision's planning baseline. The three pending planning files here are the index, plan and manifest. There is no engineering-evidence run. The prior ledger has 29/31 done with LOAD awaiting an owner decision and DECIDE pending. The prior run's F is R here. All task IDs, acceptance decisions and future receipts are local to their own run.
+The original draft used `aec8933bfbc32237dc37853d1e246c6fa5e23c1d`, subsequently rejected for stale exports. The [evidence and operations plan](evidence-and-operations.plan.md) addressed `a55072c` and accepted containment at `36875fb2d0d59f0f250d34695a31302723fee1f2`. On 21 December its integrated candidate **R** was **`f5965a158ba26d79456e8c2bd7b02ff368899c2b`** on `codex/genoscope-review-fixes`. R is this revision's planning baseline. The three pending planning files here are the index, plan and manifest. At proposal time the engineering-evidence run had not started. The prior ledger recorded 29/31 done with LOAD awaiting an owner decision and DECIDE pending. The prior run's F is R here. All task IDs, acceptance decisions and future receipts are local to their own run.
 
 - `ccfb157` addressed zero depth. `1ba2a5e`, `bfd0c0c` and `ee39a55` added coverage safeguards across reads and exports. `1f6b4b4`, `6e90c1b`, `cda6ee9` and `aec8933` improved single-tab behavior and its tests. Retain these as regression controls. None proves the remaining cross-request cases.
 - This is a separate follow-on. Obtain a clean, exclusive branch and runner handoff with the earlier run parked or finished. Previous performance acceptance is not a prerequisite for planning or measuring the correction. Keep R's hold visible. Never run two writers on this branch. Leave the prior manifest, ledger and evidence untouched. Reserve `test-results/engineering-evidence/` for a separately requested execution. BASE records the actual clean descendant **B**. Use B for before and after controls. Require B to match R on executable inputs, harness, dependencies and public contracts, allowing reviewed plan-only changes. Performance also retains the [fixed historical comparisons](#resource-protocol). A divergent branch or materially changed inputs require a revised and rechecked proposal before execution.
