@@ -30,7 +30,7 @@ jobs:
           tests/offline.sh env PYTHONHASHSEED="$seed" python -m tests.check_mutations
 
       - name: Shuffle the full suite including independent reference comparisons
-        run: tests/offline.sh python -m tests.run_suite --shuffle "$SEED"
+        run: tests/offline.sh env TMPDIR="$RUNNER_TEMP" python -m tests.run_suite --shuffle "$SEED"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
