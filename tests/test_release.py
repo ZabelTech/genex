@@ -245,6 +245,7 @@ def drill_fixture(candidate, git):
 def synthetic_profile(candidate, case, baseline):
     """Expand BENCH's small synthetic event templates, without doing any performance measurement."""
     from copy import deepcopy
+    import hashlib
     from tests import check_prs_scale as scored, check_scale
     from tests.test_scale_gate import example, report_bytes
 
@@ -255,6 +256,9 @@ def synthetic_profile(candidate, case, baseline):
     fixture = expected["fixtures"].pop("smoke")
     shape = fixture["shape"] = scored.workload(case)
     expected["fixtures"][case] = fixture
+    for role, revision in conf["revisions"].items():
+        fixture["artifacts"][role].update(revision=revision,
+            work=scored.oracle.expected(shape["variants"], revision, "e"*64))
     count, n = shape["coverage_intervals"], shape["variants"]
     panels = []
     if case.endswith("-model-mix"):
@@ -287,6 +291,10 @@ def synthetic_profile(candidate, case, baseline):
             identity = dict(case=case, repeat=repeat, revision=conf["revisions"][label], label=label)
             rows.append(dict(event="trial_start", **identity))
             trial = deepcopy(templates[label])
+            run_id = hashlib.sha256(f"{case}-{repeat}-{label}".encode()).hexdigest()[:32]
+            trial["trial_inputs"].update(run_id=run_id, repeat=repeat, revision=conf["revisions"][label])
+            trial["resources"].update(run_id=run_id)
+            trial["resources"]["verifier"]["work"] = fixture["artifacts"][label]["work"]
             rows.extend(trial.values())
             samples[label].append(trial)
             rows.append(dict(event="trial_end", **identity, exit_code=0))
@@ -302,7 +310,7 @@ class LocalEvidenceTests(unittest.TestCase):
 
         self.release = check_release
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.candidate = "f"*40
+        self.candidate = check_release.scored.oracle.B
 
         def git(*args):
             if args[0] == "status":
@@ -427,3 +435,70 @@ class LocalEvidenceTests(unittest.TestCase):
         for changes in (dict(runner_id="other"), dict(run="trial-0"), dict(candidate="a"*40)):
             with self.assertRaises(ValueError):
                 self.validate(pins, **changes)
+
+    def test_supplemental_followup_requires_independent_complete_trials(self):
+        import json
+        from unittest.mock import patch
+
+        release = self.release
+        self.assertEqual(len(release.FILES), 11)
+        matrix = release.supplemental_matrix(self.candidate)
+        self.assertEqual(len(matrix), 27)
+        self.assertEqual(matrix["old-light-gc"], ("light", release.scored.projections.BASE,
+                                                  self.candidate, "gc"))
+        name = "historical-4m-followup"
+        for profile, (case, baseline) in release.PROFILES.items():
+            expected, report = synthetic_profile(self.candidate, case, baseline)
+            self.data[profile+".expected.json"] = expected
+            self.data[profile+".jsonl"] = report
+        self.assertEqual(self.validate(self.collect()), {})
+        # Keep a single supplement in this unit test, retaining the full report checker.
+        self.enterContext(patch.object(release, "supplemental_matrix", return_value={name: matrix[name]}))
+        folder = self.root / "supplements"
+        folder.mkdir()
+        expected = json.dumps(self.data["historical-4m.expected.json"]).encode()
+        (folder / (name+".expected.json")).write_bytes(expected)
+        original = self.data["historical-4m.jsonl"]
+        fresh = original
+        for trial in release.trial_ids(original):
+            fresh = fresh.replace(trial.encode(), release.sha(trial.encode())[:32].encode())
+        first, *_, last = release.trial_ids(fresh)
+        argv = ["-m", "tests.check_prs_scale", "--scratch", "/disk", "--cpus", "2,4",
+                "--runner-id", "test-runner", "--baseline", release.scored.SAFE,
+                "--candidate", self.candidate, "--case", "4m", "--pairs", "5"]
+        item = dict(case="4m", baseline=release.scored.SAFE, candidate=self.candidate, phase="followup",
+                    argv=argv, prepare_argv=[*argv, "--prepare"], prepare_exit=0, scratch="/disk",
+                    runner_id="test-runner", run="trial-1", exit_code=0, gate_status=0,
+                    block_id="block-A", attempt_id="attempt-A", pid=42, started_ns=1, finished_ns=2,
+                    first_trial=first, last_trial=last, expected_sha256=release.sha(expected),
+                    report_sha256=release.sha(fresh))
+        path = folder / (name+".jsonl")
+        path.write_bytes(fresh)
+
+        def validate(records):
+            pins = json.dumps(records).encode()
+            return release.validate_supplements(folder, pins, release.sha(pins), self.data, **self.policy)
+
+        self.assertEqual(validate({name: item}), {})
+        for bad in ({}, {name: item, "extra": item}):
+            with self.assertRaisesRegex(ValueError, "matrix"):
+                validate(bad)
+        for key, value in (("candidate", release.scored.oracle.R), ("baseline", self.candidate),
+                           ("exit_code", 1), ("gate_status", 1), ("runner_id", "other"),
+                           ("first_trial", last), ("phase", "gc"), ("run", "trial-2"),
+                           ("finished_ns", 1), ("expected_sha256", "0"*64),
+                           ("prepare_exit", 1), ("argv", [*argv, "--gc-diagnostics"])):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                validate({name: item | {key: value}})
+        path.unlink()
+        with self.assertRaisesRegex(ValueError, "files mismatch"):
+            validate({name: item})
+        for raw in (original, original.replace(b": ", b":  "), fresh[:-1], fresh.replace(
+                b'"prs_precompute": "done"', b'"prs_precompute": "skipped"', 1)):
+            path.write_bytes(raw)
+            with self.assertRaises(ValueError):
+                validate({name: item})
+            with self.assertRaises(ValueError):
+                validate({name: dict(item, report_sha256=release.sha(raw))})
+        path.write_bytes(fresh)
+        self.assertEqual(validate({name: item}), {})

@@ -33,20 +33,35 @@ class ScaleGateTests(unittest.TestCase):
                    for i, row in enumerate(check_scale.expected_query_rows(2200))]
         self.assertEqual(len(samples), 66)
         self.assertEqual(check_scale.query_median(samples, 2200), 33.5)
-        for changed in (samples[:-1], samples[:-1] + samples[:1],
+        forged = dict(samples[0], row=[True, *samples[0]["row"][1:]])
+        for changed in (samples[:-1], samples[:-1] + samples[:1], [forged, *samples[1:]],
                         [dict(samples[0], elapsed_s=float("nan")), *samples[1:]]):
             with self.assertRaises(ValueError):
                 check_scale.query_median(changed, 2200)
 
+    def test_typed_queries_reject_boolean_match_count_at_collection(self):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from mcp_server.schemas import VariantsOut
+
+        # Bypass coercion to exercise the collector's own contract on a malformed result.
+        row = SimpleNamespace(chrom="chr1", pos=5, ref="A", alt="G", gt="0/1", dp=30, gq=99,
+                              qual=60.0, filter="PASS", rsid="rs1000001")
+        payload = VariantsOut.model_construct(total_matches=True, status="variant",
+                                              query_build="GRCh37", variants=[row])
+        with (patch("mcp_server.tools.query_variant", AsyncMock(return_value=payload)),
+              self.assertRaises(AssertionError)):
+            asyncio.run(check_scale.queries(132))
 
 
 def example():
     baseline = scored.PLANNING
-    candidate = "1" * 40
+    candidate = scored.oracle.B
     fixture_files = {name: {"bytes": i, "sha256": f"{i:064x}"}
                      for i, name in enumerate(sorted(check_scale_gate.FIXTURE_FILES), 1)}
     conf = {
-        "format": "genoscope-scored-scale-v1", "fixture_revision": scored.SAFE, "hash_seed": 37,
+        "format": scored.REPORT_FORMAT, "fixture_revision": scored.SAFE, "hash_seed": 37,
         "cases": ["smoke"], "pairs": 2, "start": "candidate", "gc_diagnostics": True, "timeout_s": 90,
         "revisions": {"baseline": baseline, "candidate": candidate},
         "contracts": {"baseline": scored.ARCHIVED, "candidate": scored.CURRENT},
@@ -57,7 +72,13 @@ def example():
                    "tools": dict.fromkeys(scored.RUNNER_TOOLS, "tool-v1"),
                    "dependencies": dict.fromkeys(scored.RUNNER_PACKAGES, "package-v1")},
     }
-    fixture = {"shape": scored.workload("smoke"), "files": fixture_files}
+    catalogs = {name: fixture_files[name] for name in ("data/prs.db", "refresh.db")}
+    logical = {"panel": "a"*64, "generations": ["b"*64, "c"*64]}
+    work = scored.oracle.expected(2200, candidate, "e"*64)
+    fixture = {"shape": scored.workload("smoke"),
+               "files": {k: v for k, v in fixture_files.items() if k not in catalogs},
+               "artifacts": {role: dict(revision=rev, files=catalogs, logical=logical, work=work)
+                             for role, rev in conf["revisions"].items()}}
     expected = {"configuration": conf, "fixtures": {"smoke": fixture}}
     events = [dict(event="configuration", **conf), dict(event="fixture", case="smoke", **fixture)]
     outcomes = dict.fromkeys(("normalize", "annotate", "build_db", "callable", "prs_precompute",
@@ -74,8 +95,10 @@ def example():
                      "explicit_origins": 22 if schema["origins"] else 0}
             fresh = {"scores": scored.score_truth(2200, True, schema),
                      "cache_sha256": scored.cache_truth(2200, True), **cache}
+            run_id = f"{len(events):032x}"
             trial = dict(
-                trial_inputs={"files": fixture_files},
+                trial_inputs=dict(files=fixture_files, label=label, repeat=repeat, revision=conf["revisions"][label],
+                                  run_id=run_id),
                 runtime={"scoring_version": 4, "coverage_version": 2 if label == "baseline" else 5,
                          "distribution_version": 4},
                 initial={"upload_s": 2.0, "precompute_s": 1.0, "score_s": 0.1, "variant_rows": 2200,
@@ -96,7 +119,8 @@ def example():
                 restart=dict(startup_s=0.2, restart_s=1.0, score_s=0.2, lookup_s=0.1, rebuilds=0,
                              projection=rows if label == "candidate" else [], **fresh),
                 gc_restart=gc,
-                resources={"elapsed_s": 20.0, "memory_limit_bytes": 8 * 2**30, "memory_peak_bytes": 123,
+                resources={"elapsed_s": 20.0, "verifier": dict(work=work, peak_kib=100, elapsed_s=0.01),
+                           "including_verifier_peak_bytes": 1000, "run_id": run_id, "memory_limit_bytes": 8 * 2**30, "memory_peak_bytes": 123,
                            "memory_events": dict.fromkeys(("low", "high", "max", "oom", "oom_kill"), 0),
                            "swap_current_bytes": 0, "swap_limit_bytes": 0, "cpu_set": [2, 4],
                            "allocated_disk_start_bytes": 100, "allocated_disk_final_bytes": 200,
@@ -201,3 +225,104 @@ class ReportTests(unittest.TestCase):
             samples[chunk[0]["label"]].append({row["event"]: row for row in chunk[1:-1]})
         events[-1].update(scored.summarize(samples))
         self.assertEqual(self.validate(events, expected), {"smoke": ["upload_s"]})
+
+    def test_modern_role_requires_both_native_catalogs(self):
+        from unittest.mock import patch
+
+        events, expected = example()
+        conf = expected["configuration"]
+        artifact = expected["fixtures"]["smoke"]["artifacts"]["candidate"]
+        revision = "5"*40
+        artifact["revision"] = conf["revisions"]["candidate"] = revision
+        conf["contracts"]["candidate"] = scored.MODERN
+        events[0].update(conf)
+        events[1]["artifacts"]["candidate"] = artifact
+        for index, row in enumerate(events):
+            if row.get("label") == "candidate":
+                row["revision"] = revision
+                if row["event"] == "trial_inputs":
+                    row["files"].update(artifact["files"])
+                    events[index+1].update(scoring_version=5, distribution_version=5)
+        with patch.object(scored.oracle, "current_version", return_value=5):
+            for filename in ("data/prs.db", "refresh.db"):
+                with self.assertRaisesRegex(ValueError, "relabelled catalog"):
+                    self.validate(events, expected)
+                artifact["files"][filename]["sha256"] = hashlib.sha256(filename.encode()).hexdigest()
+            self.assertEqual(self.validate(events, expected), {"smoke": []})
+            artifact["logical"]["panel"] = "0"*64
+            with self.assertRaisesRegex(ValueError, "logical model or panel mismatch"):
+                self.validate(events, expected)
+
+    def test_work_proof_required_and_bound_per_trial(self):
+        for field in ("verifier", "run_id", "including_verifier_peak_bytes"):
+            events, expected = example()
+            resources = next(row for row in events if row["event"] == "resources")
+            del resources[field]
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.validate(events, expected)
+        events, expected = example()
+        trials = [row for row in events if row["event"] == "resources"]
+        trials[1]["run_id"] = trials[0]["run_id"]
+        with self.assertRaisesRegex(ValueError, "binding"):
+            self.validate(events, expected)
+        events, expected = example()
+        fixture = expected["fixtures"]["smoke"]
+        for role in fixture["artifacts"].values():
+            role["files"]["refresh.db"] = role["files"]["data/prs.db"]
+        events[1].update(fixture)
+        with self.assertRaisesRegex(ValueError, "stale refresh"):
+            self.validate(events, expected)
+
+    def test_light_paired_control_rejects_fast_incomplete_results(self):
+        # Invent fixed costs. No upload, query, timing or runner invocation.
+        n = 132
+        _, template = example()
+        runner = template["configuration"]["runner"]
+        roles = dict(baseline=check_scale.BASE, candidate=scored.oracle.B)
+        layouts = {role: check_scale.baseline_layout(revision) for role, revision in roles.items()}
+        conf = dict(format=check_scale.LIGHT_FORMAT, variants=n, revisions=roles, layouts=layouts,
+                    pairs=5, start="candidate", gc_diagnostics=False, runner=runner, hash_seed=37,
+                    harness=scored.harness_fingerprints())
+        files = template["fixtures"]["smoke"]["files"]
+        files.pop("coverage.bed")
+        work = {role: scored.oracle.expected(n, rev) for role, rev in roles.items()}
+        fixture = dict(files=files, work=work)
+        expected = dict(configuration=conf, fixture=fixture)
+        events = [dict(event="configuration", **conf), dict(event="fixture", **fixture)]
+        results = {role: [] for role in roles}
+        outcomes = dict.fromkeys(scored.REQUIRED, "done") | dict.fromkeys(scored.SKIPPED, "skipped")
+        outcomes["prs_precompute"] = "skipped"
+        for repeat in range(1, 6):
+            for role in check_scale.trial_order(roles, repeat, conf["start"]):
+                queries = [dict(row=row, elapsed_s=i/1000)
+                           for i, row in enumerate(check_scale.expected_query_rows(n), 1)]
+                row = dict(event="trial", role=role, revision=roles[role], repeat=repeat,
+                           run_id=f"{len(events):032x}", variant_rows=n, rsid_rows=22,
+                           published=True, phases=outcomes, phase_layout=layouts[role], files=files,
+                           projection=[[k, label, outcomes[k]] for k, label in check_scale.LAYOUTS[layouts[role]]],
+                           query_samples=queries, typed_queries=66, query_s=0.0335, peak_kib=100,
+                           upload_s=1 if role == "candidate" else 2,
+                           verifier=dict(work=work[role], elapsed_s=0.02, peak_kib=80))
+                results[role].append(row)
+                events.append(row)
+        events.append(dict(event="medians", **check_scale.summarize(results)))
+
+        def validate(rows):
+            raw = report_bytes(rows)
+            return check_scale_gate.validate_light_report(raw, expected, hashlib.sha256(raw).hexdigest())
+
+        self.assertEqual(validate(events), {"light": []})
+        for fault in (
+            lambda rows: rows.pop(4), lambda rows: rows.append(rows[2]),
+            lambda rows: rows[2].update(run_id=rows[3]["run_id"]),
+            lambda rows: rows[2]["verifier"]["work"].update(variants_sha256="1"*64),
+            lambda rows: rows[2]["projection"].pop(), lambda rows: rows[2]["files"].pop("scale.vcf.gz"),
+            lambda rows: rows[2].pop("verifier"), lambda rows: rows[2].update(typed_queries=65),
+            lambda rows: rows[2]["query_samples"][0]["row"].__setitem__(0, True),
+            lambda rows: rows[2]["query_samples"].pop(), lambda rows: rows[2].update(query_s=1),
+            lambda rows: rows[2].update(role="baseline"), lambda rows: rows[2].update(phase_layout="legacy-9"),
+        ):
+            with self.subTest(fault=fault), self.assertRaises(ValueError):
+                rows = json.loads(json.dumps(events))
+                fault(rows)
+                validate(rows)

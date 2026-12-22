@@ -116,13 +116,18 @@ def check_ready_requests(refresh, count, case):
 def check_trial(trial, fixture, case, conf, role):
     n = scored.CASES[case]
     contract = conf["contracts"][role]
-    equal(trial["trial_inputs"]["files"], fixture["files"], "copied trial inputs")
+    artifact = fixture["artifacts"][role]
+    equal(trial["trial_inputs"]["files"], fixture["files"] | artifact["files"], "copied trial inputs")
     runtime = trial["runtime"]
     equal({k: v for k, v in runtime.items() if k != "event"},
           {key: contract[key] for key in ("scoring_version", "coverage_version", "distribution_version")},
           "runtime scoring, cache and distribution versions")
     resources = trial["resources"]
     check_resources(resources, conf)
+    scored.oracle.check_observation(resources["verifier"], artifact["work"])
+    peak = resources["including_verifier_peak_bytes"]
+    integer(peak, "combined memory peak", 1)
+    require(resources["memory_peak_bytes"] <= peak <= scored.BUDGET, "combined verifier budget")
     elapsed = resources["elapsed_s"]
     initial, held, refresh, restart = (trial[event] for event in
                                        ("initial", "refresh_started", "refresh", "restart"))
@@ -188,6 +193,23 @@ FIXTURE_FILES = {"scale.vcf.gz", "coverage.bed", "data/prs.db", "refresh.db",
                  "ref/1000G_phase3_sites_GRCh37_chr.vcf.gz", "ref/1000G_phase3_sites_GRCh37_chr.vcf.gz.tbi"}
 
 
+def check_runner(runner):
+    require(all(isinstance(runner[key], str) and bool(runner[key])
+                for key in ("id", "cpu_model", "platform", "python", "sqlite", "scratch_filesystem")),
+            "runner identity")
+    require(runner["scratch_filesystem"] not in ("tmpfs", "ramfs", "devtmpfs"), "on-disk scratch")
+    integer(runner["scratch_capacity_bytes"], "scratch filesystem capacity", scored.DISK_HEADROOM)
+    cpus = runner["cpu_set"]
+    require(isinstance(cpus, list) and len(cpus) == 2 and cpus[0] != cpus[1], "runner CPUs")
+    for cpu in cpus:
+        integer(cpu, "runner CPU")
+    require(digest(runner["python_sha256"]), "runner Python digest")
+    for key, names in (("tools", scored.RUNNER_TOOLS), ("dependencies", scored.RUNNER_PACKAGES)):
+        require(runner[key].keys() == set(names)
+                and all(isinstance(value, str) and bool(value) for value in runner[key].values()),
+                f"runner {key} versions")
+
+
 def check_expected(conf, fixtures):
     equal(conf["format"], scored.REPORT_FORMAT, "scored report version")
     equal(conf["fixture_revision"], scored.SAFE, "fixture source commit")
@@ -206,31 +228,109 @@ def check_expected(conf, fixtures):
     require(all(digest(revision, commit=True) for revision in revisions.values()), "exact revision")
     if "candidate" in revisions:
         require(revisions["baseline"] != revisions["candidate"]
-                and scored.contract(revisions["candidate"]) == scored.CURRENT, "candidate revision contract")
+                and scored.contract(revisions["candidate"]) in (scored.CURRENT, scored.MODERN), "candidate revision contract")
     else:
         require(conf["start"] == "baseline", "unpaired starting role")
     equal(conf["contracts"], {role: scored.contract(sha) for role, sha in revisions.items()}, "revision contracts")
-    runner = conf["runner"]
-    require(all(isinstance(runner[key], str) and bool(runner[key])
-                for key in ("id", "cpu_model", "platform", "python", "sqlite", "scratch_filesystem")),
-            "runner identity")
-    require(runner["scratch_filesystem"] not in ("tmpfs", "ramfs", "devtmpfs"), "on-disk scratch")
-    integer(runner["scratch_capacity_bytes"], "scratch filesystem capacity", scored.DISK_HEADROOM)
-    cpus = runner["cpu_set"]
-    require(isinstance(cpus, list) and len(cpus) == 2 and cpus[0] != cpus[1], "runner CPUs")
-    for cpu in cpus:
-        integer(cpu, "runner CPU")
-    require(digest(runner["python_sha256"]), "runner Python digest")
-    for key, names in (("tools", scored.RUNNER_TOOLS), ("dependencies", scored.RUNNER_PACKAGES)):
-        require(runner[key].keys() == set(names)
-                and all(isinstance(value, str) and bool(value) for value in runner[key].values()),
-                f"runner {key} versions")
+    check_runner(conf["runner"])
     for case, fixture in fixtures.items():
         equal(fixture["shape"], scored.workload(case), "predeclared workload shape")
-        require(fixture["files"].keys() == FIXTURE_FILES, "fixture file set")
-        for fingerprint in fixture["files"].values():
+        catalogs = {"data/prs.db", "refresh.db"}
+        require(fixture["files"].keys() == FIXTURE_FILES - catalogs, "fixture file set")
+        artifacts = fixture["artifacts"]
+        equal(sorted(artifacts), sorted(revisions), "role artifact set")
+        fingerprints = list(fixture["files"].values())
+        for role, artifact in artifacts.items():
+            equal(artifact["revision"], revisions[role], "artifact producer")
+            require(artifact["files"].keys() == catalogs, "catalog set")
+            fingerprints.extend(artifact["files"].values())
+            require(artifact["files"]["refresh.db"]["sha256"] != artifact["files"]["data/prs.db"]["sha256"],
+                    "stale refresh catalog")
+            logical = artifact["logical"]
+            equal(logical, artifacts["baseline"]["logical"], "logical model or panel mismatch")
+            require(digest(logical["panel"]) and isinstance(logical["generations"], list)
+                    and len(logical["generations"]) == len(set(logical["generations"])) == 2
+                    and all(map(digest, logical["generations"])), "model generations")
+            work = artifact["work"]
+            equal(work, artifacts["baseline"]["work"], "output truth mismatch")
+            require(digest(work["variants_sha256"]), "normalized records digest")
+            equal(work, scored.oracle.expected(scored.CASES[case], revisions[role], work["variants_sha256"]),
+                  "independent summary truth")
+        if len(artifacts) == 2 and len({c["scoring_version"] for c in conf["contracts"].values()}) > 1:
+            for name in catalogs:
+                require(artifacts["baseline"]["files"][name]["sha256"] !=
+                        artifacts["candidate"]["files"][name]["sha256"], "relabelled catalog")
+        for fingerprint in fingerprints:
             integer(fingerprint["bytes"], "fixture file size", 1)
             require(digest(fingerprint["sha256"]), "fixture file digest")
+
+
+def validate_light_report(raw, expected, sha256):
+    """Validate a complete paired lightweight block including its unsampled output."""
+    require(digest(sha256) and hashlib.sha256(raw).hexdigest() == sha256, "light report byte digest")
+    require(raw.endswith(b"\n"), "truncated light report")
+    try:
+        records = iter(raw.splitlines())
+        conf, fixture = expected["configuration"], expected["fixture"]
+        equal(parse_json(next(records)), dict(event="configuration", **conf), "light configuration")
+        equal(parse_json(next(records)), dict(event="fixture", **fixture), "light fixture")
+        check_runner(conf["runner"])
+        equal(conf["format"], projections.LIGHT_FORMAT, "light format")
+        equal(conf["pairs"], 5, "light pairs")
+        equal(conf["hash_seed"], 37, "light seed")
+        equal(conf["harness"], scored.harness_fingerprints(), "light harness")
+        require(conf["start"] in ("baseline", "candidate") and type(conf["gc_diagnostics"]) is bool,
+                "light trial order or diagnostic mode")
+        n = conf["variants"]
+        require(type(n) is int and 66 <= n <= projections.VARIANTS, "light variant count")
+        roles = ["baseline", "candidate"]
+        revisions = conf["revisions"]
+        require(set(revisions) == set(roles) and len(set(revisions.values())) == 2, "light revisions")
+        equal(conf["layouts"], {role: projections.baseline_layout(revisions[role]) for role in roles},
+              "light projection layouts")
+        equal(conf["layouts"]["candidate"], projections.CURRENT, "light candidate layout")
+        equal(sorted(fixture["work"]), roles, "light work roles")
+        equal(sorted(fixture["files"]), sorted(FIXTURE_FILES - {"data/prs.db", "refresh.db", "coverage.bed"}),
+              "light fixture files")
+        for value in fixture["files"].values():
+            integer(value["bytes"], "light input size", 1)
+            require(digest(value["sha256"]), "light fixture digest")
+        results = {role: [] for role in roles}
+        outcomes = dict.fromkeys(scored.REQUIRED - {"prs_precompute"}, "done")
+        outcomes.update(dict.fromkeys(scored.SKIPPED | {"prs_precompute"}, "skipped"))
+        seen = set()
+        for repeat in range(1, 6):
+            for role in projections.trial_order(roles, repeat, conf["start"]):
+                trial = parse_json(next(records))
+                equal([trial[k] for k in ("event", "role", "repeat", "revision", "phase_layout")],
+                      ["trial", role, repeat, revisions[role], conf["layouts"][role]], "light trial identity")
+                run = trial["run_id"]
+                require(isinstance(run, str) and re.fullmatch("[a-f0-9]{32}", run) and run not in seen,
+                        "light trial replay")
+                seen.add(run)
+                equal([trial[k] for k in ("variant_rows", "rsid_rows", "published", "phases", "typed_queries")],
+                      [n, 22, True, outcomes, 66], "light work or publication")
+                equal(trial["files"], fixture["files"], "copied light input files")
+                projection = projections.LAYOUTS[conf["layouts"][role]]
+                equal(trial["projection"], [[key, title, outcomes[key]] for key, title in projection],
+                      "light phase projection")
+                equal(trial["query_s"], projections.query_median(trial["query_samples"], n), "query median")
+                seconds(trial["upload_s"], "light upload", 1500)
+                integer(trial["peak_kib"], "light peak", 1)
+                equal("gc" in trial, conf["gc_diagnostics"], "light GC mode")
+                if conf["gc_diagnostics"]:
+                    check_gc(trial["gc"], 1500)
+                work = fixture["work"][role]
+                require(digest(work["variants_sha256"]), "light normalized record digest")
+                equal(work, scored.oracle.expected(n, revisions[role], work["variants_sha256"]), "light work truth")
+                scored.oracle.check_observation(trial["verifier"], work)
+                results[role].append(trial)
+        summary = projections.summarize(results)
+        equal(parse_json(next(records)), dict(event="medians", **summary), "light medians and warnings")
+        require(next(records, None) is None, "trailing light trial")
+        return {"light": summary["warnings"]}
+    except (AttributeError, IndexError, KeyError, OverflowError, TypeError, StopIteration) as error:
+        raise ValueError("incomplete or malformed light report") from error
 
 
 def validate_report(report_bytes, expected, sha256):
@@ -255,6 +355,7 @@ def validate_report(report_bytes, expected, sha256):
         revisions = conf["revisions"]
         roles = [role for role in ("baseline", "candidate") if role in revisions]
         warnings = {}
+        seen = set()
         for case in conf["cases"]:
             fixture = fixtures[case]
             equal(take("fixture"), dict(case=case, **fixture), "fixture differs from independent inputs")
@@ -265,6 +366,13 @@ def validate_report(report_bytes, expected, sha256):
                     equal(take("trial_start"), identity, "trial order or revision")
                     trial = {event: take(event) for event in scored.event_order(conf["gc_diagnostics"])}
                     equal(take("trial_end"), dict(**identity, exit_code=0), "trial completion")
+                    inputs = trial["trial_inputs"]
+                    run_id = inputs["run_id"]
+                    require(isinstance(run_id, str) and re.fullmatch("[0-9a-f]{32}", run_id)
+                            and run_id not in seen, "missing or repeated trial ID")
+                    seen.add(run_id)
+                    equal([inputs["label"], inputs["repeat"], inputs["revision"], trial["resources"]["run_id"]],
+                          [role, repeat, revisions[role], run_id], "trial workload binding")
                     check_trial(trial, fixture, case, conf, role)
                     samples[role].append(trial)
             summary = scored.summarize(samples)
@@ -283,7 +391,10 @@ def main():
     parser.add_argument("--sha256", required=True, help="trusted SHA-256 of exact report bytes")
     args = parser.parse_args()
     try:
-        warnings = validate_report(args.report.read_bytes(), parse_json(args.expect.read_bytes()), args.sha256)
+        expected = parse_json(args.expect.read_bytes())
+        validator = validate_light_report if (isinstance(expected, dict) and
+                                              "fixture" in expected) else validate_report
+        warnings = validator(args.report.read_bytes(), expected, args.sha256)
         if any(warnings.values()):
             raise ValueError(f"performance decision required for {warnings}")
     except (ValueError, OSError) as exc:

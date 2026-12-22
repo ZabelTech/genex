@@ -5,13 +5,11 @@ import asyncio
 from contextlib import closing, contextmanager
 import gc
 import gzip
-import hashlib
 import io
 import json
 import math
 import os
 from pathlib import Path
-import platform
 import resource
 import secrets
 import shutil
@@ -22,6 +20,11 @@ import sys
 import tarfile
 import tempfile
 import time
+
+if __package__:
+    from . import bench_read_cost as oracle
+else:
+    import bench_read_cost as oracle
 
 BASE = "7dda8acef33527ac997a03a8239eba7dea2f1887"
 VARIANTS = 4_000_000
@@ -47,13 +50,12 @@ LAYOUTS = {LEGACY: ROWS[:6] + ROWS[8:], CURRENT: ROWS}
 
 
 def baseline_layout(revision, declared=None):
-    if declared is not None:
-        if declared not in LAYOUTS:
-            raise ValueError("unknown baseline phase layout")
-        if revision in HISTORICAL and declared != LEGACY:
-            raise ValueError("contradictory baseline phase layout")
-        return declared
-    return LEGACY if revision in HISTORICAL else CURRENT
+    if revision not in HISTORICAL:
+        oracle.current_version(revision, ROOT)
+    expected = LEGACY if revision in HISTORICAL else CURRENT
+    if declared is not None and declared != expected:
+        raise ValueError("contradictory baseline phase layout")
+    return expected
 
 
 def validate_projection(view, outcomes, layout, *, recovered=False):
@@ -163,7 +165,7 @@ def query_median(samples, n):
         raise ValueError("incomplete typed query series")
     durations = []
     for sample, row in zip(samples, expected, strict=True):
-        if sample["row"] != row:
+        if oracle.canonical(sample["row"]) != oracle.canonical(row):
             raise ValueError("incorrect typed query row or coordinate")
         elapsed = sample["elapsed_s"]
         if type(elapsed) not in (int, float) or not math.isfinite(elapsed) or elapsed <= 0:
@@ -187,7 +189,7 @@ async def queries(n):
         observed = [result.total_matches, result.status, result.query_build,
                     row.chrom, row.pos, row.ref, row.alt, row.gt, row.dp,
                     row.gq, row.qual, row.filter, row.rsid]
-        if observed != expected:
+        if oracle.canonical(observed) != oracle.canonical(expected):
             raise AssertionError((observed, expected))
         samples.append({"elapsed_s": elapsed, "row": observed})
     return samples
@@ -240,12 +242,14 @@ def measure(n, layout, gc_diagnostics=False):
     Path("measure.json").write_text(json.dumps(dict(
         upload_s=elapsed, peak_kib=peak, query_s=query_median(samples, n), published=True,
         variant_rows=counts[0], rsid_rows=counts[1], phases=outcomes, phase_layout=layout, typed_queries=len(samples),
-        query_samples=samples,
+        projection=[[row["key"], row["label"], row["status"]] for row in view["phases"]],
+        query_samples=samples, genome=str(db_path.relative_to(repo)),
         **({"gc": timing} if gc_diagnostics else {}),
     )))
 
 
-def trial(work, revision, n, layout, gc_diagnostics=False):
+def trial(work, revision, n, layout, files, gc_diagnostics=False):
+    from tests.check_prs_scale import file_hash
     with tempfile.TemporaryDirectory(dir=work) as tmp:
         repo = Path(tmp)
         with tarfile.open(fileobj=io.BytesIO(subprocess.check_output(
@@ -260,10 +264,28 @@ def trial(work, revision, n, layout, gc_diagnostics=False):
         if gc_diagnostics:
             command.append("--gc-diagnostics")
         subprocess.run(command, cwd=repo, env=env, check=True, timeout=1500)
-        return json.loads((repo / "measure.json").read_text())
+        metrics = json.loads((repo / "measure.json").read_text())
+        metrics["files"] = {name: dict(bytes=(repo/name).stat().st_size, sha256=file_hash(repo/name))
+                            for name in files}
+        oracle.exact(metrics["files"], files, "copied light input files")
+        metrics["verifier"] = oracle.verify_child(repo, repo/metrics.pop("genome"), n, revision)
+        return metrics
 
 
-def benchmark(n, baseline, declared, start="baseline", gc_diagnostics=False):
+LIGHT_FORMAT = "genoscope-light-scale-v2"
+
+
+def summarize(results):
+    medians = {role: {key: median(run[key] for run in runs)
+                      for key in ("upload_s", "peak_kib", "query_s")}
+               for role, runs in results.items()}
+    warnings = sorted(key for key, base in medians["baseline"].items()
+                      if medians["candidate"][key] / base - 1 > 0.20)
+    return dict(values=medians, warnings=warnings)
+
+
+def benchmark(n, baseline, declared, start="baseline", gc_diagnostics=False, runner_id="local", prepare=False):
+    from tests import check_prs_scale as scored
     try:
         baseline = subprocess.check_output(
             ["git", "rev-parse", "--verify", "--end-of-options", f"{baseline}^{{commit}}"],
@@ -271,41 +293,50 @@ def benchmark(n, baseline, declared, start="baseline", gc_diagnostics=False):
         ).strip()
     except subprocess.CalledProcessError as exc:
         raise SystemExit(f"invalid local baseline revision: {baseline!r}") from exc
+    oracle.require_isolation()
     cpus = sorted(os.sched_getaffinity(0))[:2]
     if len(cpus) != 2:
         raise RuntimeError("two CPUs required")
     os.sched_setaffinity(0, cpus)
     candidate = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-    print(f"python -m tests.check_scale --variants {n} --baseline {baseline} | {candidate=} seed=37 "
-          f"{platform.platform()} {cpus=} Python {platform.python_version()} "
-          f"{start=} {gc_diagnostics=} scope=unscored", flush=True)
     layouts = {"baseline": baseline_layout(baseline, declared), "candidate": baseline_layout(candidate)}
     roles = {"baseline": baseline, "candidate": candidate}
+    if baseline == candidate:
+        raise ValueError("paired revisions must be distinct")
     results = {"baseline": [], "candidate": []}
+    truth = {role: oracle.expected(n, revision) for role, revision in roles.items()}
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         source = work / "fixture"
         source.mkdir()
         fixture(source, n)
-        for path in sorted(source.rglob("*")):
-            if path.is_file():
-                print(path.relative_to(source), hashlib.sha256(path.read_bytes()).hexdigest(), flush=True)
+        conf = dict(format=LIGHT_FORMAT, variants=n, revisions=roles, pairs=RUNS, start=start,
+                    hash_seed=37, gc_diagnostics=gc_diagnostics, layouts=layouts,
+                    runner=scored.versions(cpus, runner_id, source), harness=scored.harness_fingerprints())
+        inputs = dict(files=scored.fingerprints(source), work=truth)
+        if prepare:
+            print(json.dumps(dict(configuration=conf, fixture=inputs), sort_keys=True))
+            return
+        scored.emit("configuration", **conf)
+        scored.emit("fixture", **inputs)
         for index in range(1, RUNS + 1):
             for name in trial_order(roles, index, start):
                 revision = roles[name]
                 try:
-                    metrics = trial(work, revision, n, layouts[name], gc_diagnostics)
+                    metrics = trial(work, revision, n, layouts[name], inputs["files"], gc_diagnostics)
                 except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
                     raise RuntimeError(f"{name} trial {index} ({revision}): {exc}") from exc
                 if (metrics["typed_queries"] != len(metrics["query_samples"])
                         or metrics["query_s"] != query_median(metrics["query_samples"], n)):
                     raise ValueError(f"{name} trial {index}: typed query measurements disagree")
+                oracle.check_observation(metrics["verifier"], truth[name])
+                metrics.update(role=name, repeat=index, revision=revision, run_id=secrets.token_hex(16))
                 results[name].append(metrics)
-                print(name, index, metrics, flush=True)
-    for key in ("upload_s", "peak_kib", "query_s"):
-        base, current = [median(run[key] for run in runs) for runs in results.values()]
-        warning = "::warning::" if current > 1.2 * base else ""
-        print(f"{warning}{key} median {base:.7g} -> {current:.7g} ({current / base - 1:+.1%})")
+                scored.emit("trial", **metrics)
+    summary = summarize(results)
+    scored.emit("medians", **summary)
+    for key in summary["warnings"]:
+        print(f"::warning::{key} exceeds 20%", file=sys.stderr)
 
 
 if __name__ == "__main__":
@@ -317,6 +348,8 @@ if __name__ == "__main__":
     parser.add_argument("--start", choices=("baseline", "candidate"), default="baseline",
                         help="role run first in the first pair")
     parser.add_argument("--gc-diagnostics", action="store_true", help="time in-process Python garbage collection")
+    parser.add_argument("--prepare", action="store_true", help="write the independent fixture expectation")
+    parser.add_argument("--runner-id", default="local")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not 66 <= args.variants <= VARIANTS:
@@ -324,4 +357,5 @@ if __name__ == "__main__":
     if args.worker:
         measure(args.variants, args.phase_layout, args.gc_diagnostics)
     else:
-        benchmark(args.variants, args.baseline, args.baseline_layout, args.start, args.gc_diagnostics)
+        benchmark(args.variants, args.baseline, args.baseline_layout, args.start, args.gc_diagnostics,
+                  args.runner_id, args.prepare)

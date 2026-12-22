@@ -35,7 +35,7 @@ class PrsScaleChecks(unittest.TestCase):
     def test_archive_and_head_have_distinct_exact_runtime_contracts(self):
         for revision in (scale.SAFE, "a55072c1d66e4bfdfee66df83fff086ae36ceb49"):
             self.assertEqual(scale.contract(revision), scale.ARCHIVED)
-        self.assertEqual(scale.contract("b" * 40), scale.CURRENT)
+        self.assertEqual(scale.contract(scale.oracle.B), scale.CURRENT)
         self.assertEqual(scale.ARCHIVED["distribution_version"], scale.CURRENT["distribution_version"])
         self.assertNotEqual(scale.ARCHIVED["cache_columns"], scale.CURRENT["cache_columns"])
         archived = self.score_payload()
@@ -46,6 +46,52 @@ class PrsScaleChecks(unittest.TestCase):
         archived["factors"][0]["selection_eligible"] = True
         with self.assertRaisesRegex(AssertionError, "selection"):
             scale.validate_scores(archived, 2200, False, schema=scale.ARCHIVED)
+
+    def test_native_reference_generations_and_layout(self):
+        from mcp_server.scoring import SCORING_VERSION
+
+        version = SCORING_VERSION
+        with (tempfile.TemporaryDirectory() as tmp, patch.dict(scale.CASES, unit=132),
+              patch.object(scale, "model_widths", return_value={})):
+            source = Path(tmp)
+            (source / "data").mkdir()
+            logical = scale.build_references(source, "unit", version)
+            self.assertEqual(logical, dict(
+                panel="ececac4cc0b7bc2b884f2d8bcfaa045ad55fa8bc4448ab35227511674caae7db",
+                generations=["49ac2964e3695134d3caaf8c220c1d8428c208ae1fb7959781bb4e30f5a8c918",
+                             "9924d7a130324299228a1695641d5310baa3c5bbc2c94c9012b948f995fa33b4"]))
+            truth = scale.reference_truth("unit", True)
+            with self.assertRaises(AssertionError):
+                scale.validate_reference(source/"data/prs.db", "unit", True, version, *truth)
+            other = 4 if version == 5 else 5
+            with self.assertRaises(AssertionError):
+                scale.build_references(source, "unit", other)
+            with closing(sqlite3.connect(source/"refresh.db")) as db, db:
+                db.execute("UPDATE prs_meta SET value=? WHERE key='distributions_version'", (str(other),))
+            with self.assertRaisesRegex(AssertionError, "layout"):
+                scale.validate_reference(source/"refresh.db", "unit", True, other, *truth)
+
+    def test_signed_native_model_mix(self):
+        from mcp_server.scoring import SCORING_VERSION
+
+        profile = "unit-model-mix"
+        with (tempfile.TemporaryDirectory() as tmp, patch.dict(scale.CASES, {profile: 880}),
+              patch.object(scale, "model_widths", return_value={16: 2, 32: 3})):
+            source = Path(tmp)
+            (source/"data").mkdir()
+            scale.build_references(source, profile, SCORING_VERSION)
+            with closing(sqlite3.connect(source/"refresh.db")) as db, db:
+                db.execute("DELETE FROM prs_distributions WHERE reference_population='AFR'")
+            with self.assertRaisesRegex(AssertionError, "missing panels"):
+                scale.validate_reference(source/"refresh.db", profile, True, SCORING_VERSION,
+                                         *scale.reference_truth(profile, True))
+
+    def test_unknown_or_contradictory_layout(self):
+        for rev in ("v5", "f"*40, check_scale.BASE):
+            with self.assertRaises(ValueError):
+                scale.contract(rev)
+        with self.assertRaises(ValueError):
+            check_scale.baseline_layout(scale.oracle.B, check_scale.LEGACY)
 
     def test_fragmentation_changes_intervals_and_preserves_site_truth(self):
         plain = scale.workload("smoke")
@@ -148,8 +194,9 @@ class PrsScaleChecks(unittest.TestCase):
             self.assertEqual(check_scale.baseline_layout(baseline), "legacy-9")
             with self.assertRaisesRegex(ValueError, "contradictory"):
                 check_scale.baseline_layout(baseline, "current-11")
-        self.assertEqual(check_scale.baseline_layout("HEAD"), "current-11")
-        self.assertEqual(check_scale.baseline_layout("other", "legacy-9"), "legacy-9")
+        self.assertEqual(check_scale.baseline_layout(scale.oracle.B), "current-11")
+        with self.assertRaises(ValueError):
+            check_scale.baseline_layout("other", "legacy-9")
         with self.assertRaises(ValueError):
             check_scale.baseline_layout("other", "permissive")
         keys = "normalize annotate build_db callable catalogs prs_precompute allele_freq genome_summary pmids metadata fulltext".split()

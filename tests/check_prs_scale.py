@@ -4,6 +4,10 @@ Example: python -m tests.check_prs_scale --scratch /path/on/disk --case smoke
 Add --candidate REF --pairs 5 --case 4m to compare commits on identical inputs.
 JSON Lines on stdout contains per-trial results and comparison warnings.
 Use --prepare before timing with the same options to record expected inputs.
+Each transient unit runs tests/offline.sh. The runner needs its sudo/unshare support.
+The v1 control used five hand-written values per panel and retained stale values on refresh.
+Version 2 prepares ten complete samples per population and rebuilds both generations
+natively. Timings across these fixture versions require separate comparisons.
 Pair order alternates from --start without changing roles or revision contracts.
 """
 
@@ -14,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 import hashlib
 from importlib.metadata import version
+from itertools import groupby
 import json
 import logging
 import os
@@ -34,8 +39,10 @@ import time
 # Bind the validator from the driver's checkout before sys.path is pointed
 # at a historical service archive. Fixture generation still uses that archive.
 if __package__:
+    from . import bench_read_cost as oracle
     from . import check_scale as projections
 else:
+    import bench_read_cost as oracle
     import check_scale as projections
 
 SAFE = "65d5c7f9f3b45e3678af89d946da6cb104056c70"
@@ -59,6 +66,7 @@ ARCHIVED = dict(phase_layout=projections.LEGACY, scoring_version=4, distribution
                 coverage_version=2, cache_columns=list(CACHE_BASE), origins=False)
 CURRENT = dict(phase_layout=projections.CURRENT, scoring_version=4, distribution_version=4,
                coverage_version=5, cache_columns=[*CACHE_BASE, "stability"], origins=True)
+MODERN = dict(CURRENT, scoring_version=5, distribution_version=5)
 REQUIRED = {"normalize", "annotate", "build_db", "callable", "prs_precompute",
             "allele_freq", "genome_summary", "pmids"}
 SKIPPED = {"catalogs", "metadata", "fulltext"}
@@ -85,7 +93,9 @@ def sites(n, chrom):
 
 
 def contract(revision):
-    return ARCHIVED if revision in (SAFE, PLANNING) else CURRENT
+    if revision in (SAFE, PLANNING):
+        return ARCHIVED
+    return MODERN if oracle.current_version(revision, ROOT) == 5 else CURRENT
 
 
 def model_widths(n, profile=None):
@@ -151,7 +161,188 @@ def raw_dense(n):
     return n + sum(sites(n, chrom) // 2 for chrom in CHROMS) + len(CHROMS) / 2
 
 
-def build_inputs(source, profile):
+# The synthetic population is complete, including the two uncalled sites per contig.
+# Four samples have score 4 regardless of the changed weight. The query moves
+# from 3 to 5, so its independent midrank moves from 30 to 70.
+PANEL = "complete-synthetic-v2"
+
+
+def dosages(chrom, pos, mixed_width):
+    if chrom == 1 and pos in (5, 6, 10):
+        return (0,)*7 + (2,)*3 if pos == 5 else (0,)*3 + (2,)*7
+    index = pos // 5
+    high = 2
+    if pos % 5 == 0 and index <= mixed_width and index % 2:
+        high = 0 if index <= 5 else 1
+    return (0,)*5 + (high,)*5
+
+
+def write_panel(directory, profile):
+    n = CASES[profile]
+    pops = workload(profile)["panels"]
+    width = max(model_widths(n, profile)) if len(pops) == 2 else 0
+    samples = [(f"{pop}{i}", pop) for pop in pops for i in range(10)]
+    mapping = directory / "samples.tsv"
+    mapping.write_text("sample\tsuper_pop\n" + "".join(f"{sid}\t{pop}\n" for sid, pop in samples))
+    vcf = directory / "panel.vcf"
+    with vcf.open("w") as out:
+        out.write("##fileformat=VCFv4.2\n")
+        for c in CHROMS:
+            out.write(f"##contig=<ID={c},length={5*sites(n,c)}>\n")
+        out.write('##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n')
+        out.write("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t"
+                  + "\t".join(sid for sid, _ in samples) + "\n")
+        for c in CHROMS:
+            for index in range(1, sites(n, c)+1):
+                for pos in ((5, 6, 7) if index == 1 else (index*5,)):
+                    calls = dosages(c, pos, width) * len(pops)
+                    out.write(f"{c}\t{pos}\t.\tA\tG\t60\tPASS\t.\tGT\t"
+                              + "\t".join(("0/0", "0/1", "1/1")[g] for g in calls) + "\n")
+    logical = digest_json([file_hash(vcf), file_hash(mapping)])
+    if n > 2200:
+        subprocess.run(["bgzip", str(vcf)], check=True)
+        vcf = vcf.with_suffix(".vcf.gz")
+        subprocess.run(["tabix", "-p", "vcf", str(vcf)], check=True)
+    return vcf, mapping, logical
+
+
+def source_terms(profile, updated):
+    for sid, chrom, pos, ea, oa, weight, eaf, _ in model_rows(CASES[profile], profile):
+        if updated and sid == SMALL and pos == 5:
+            weight = 3
+        yield sid, chrom, pos, ea, oa, float(weight), eaf, "A"
+
+
+def score_header(sid, mapped):
+    trait = TRAIT if sid in (LARGE, SMALL, GAP) else "Synthetic catalog"
+    return (f"#pgs_id={sid}\n#trait_reported={trait}\n#weight_type=beta\n"
+            f"#variants_number={mapped}\n#genome_build=GRCh37\n"
+            "hm_chr\thm_pos\teffect_allele\tother_allele\teffect_weight\tallelefrequency_effect\n").encode()
+
+
+def score_line(row):
+    _, chrom, pos, ea, oa, weight, eaf, _ = row
+    return f"{chrom}\t{pos}\t{ea}\t{oa}\t{weight}\t{eaf}\n".encode()
+
+
+def import_sources(db, directory, profile, updated, sources, version):
+    """Feed each archive's native importer the original UTF-8 bytes, one score at a time."""
+    import build_prs_models as importer
+
+    truth = expected_rows(CASES[profile], updated, profile=profile)
+    for sid, terms in groupby(source_terms(profile, updated), key=lambda row: row[0]):
+        path = directory / (sid + ".txt")
+        with path.open("wb") as stream:
+            stream.write(score_header(sid, truth[sid][2]))
+            stream.writelines(map(score_line, terms))
+        require(file_hash(path), sources[sid], "score source bytes")
+        meta, variants = importer.parse_scorefile(str(path))
+        require(len(variants), truth[sid][2], "mapped source rows")
+        if version == 5:
+            require(meta["_source_sha256"], sources[sid], "imported source identity")
+        importer.insert_score(db, sid, meta, variants, {}, "beta")
+        del variants
+        path.unlink()
+
+
+def reference_truth(profile, updated):
+    """Integer half-units, independent of production dosage, reduction and ranking."""
+    n = CASES[profile]
+    mixed = profile.endswith("-model-mix")
+    width = max(model_widths(n, profile)) if mixed else 0
+    total = {}
+    hashes = {}
+    scores = expected_rows(n, updated, profile=profile)
+    for row in source_terms(profile, updated):
+        sid, chrom, pos, _, _, weight, _, _ = row
+        if sid not in total:
+            total[sid] = [0]*10
+            hashes[sid] = hashlib.sha256(score_header(sid, scores[sid][2]))
+        hashes[sid].update(score_line(row))
+        counts = total[sid]
+        signed = int(2*weight)
+        for i, count in enumerate(dosages(int(chrom), pos, width)):
+            counts[i] += count*signed
+    values = {sid: sorted(v/2 for v in vector) for sid, vector in total.items()}
+    for sid, (raw, *_) in expected_rows(n, updated, profile=profile).items():
+        if sid != GAP:
+            pct = sum(10 if v < raw else 5 if v == raw else 0 for v in values[sid])
+            require(pct, (70 if updated else 30) if sid == SMALL else 50, "reference rank")
+    return values, {sid: h.hexdigest() for sid, h in hashes.items()}
+
+
+def reference_payload(version, values):
+    """Native encoding of ten fully observed samples in each supported panel version."""
+    if version not in (4, 5):
+        raise ValueError("unsupported reference version")
+    require(len(values), 10, "full reference sample")
+    return values
+
+
+def validate_reference(path, profile, updated, version, values, sources):
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        meta = dict(db.execute("SELECT key,value FROM prs_meta"))
+        require(meta.get("distributions_version"), str(version), "native distribution version")
+        require(meta.get("distributions_panel"), PANEL, "native distribution panel")
+        modern = db.execute("SELECT COUNT(*) FROM pragma_table_info('prs_models') WHERE pk").fetchone()[0] == 0
+        require(modern, version == 5, "native model layout")
+        if modern:
+            guards = {"panel_prs_models_insert", "panel_prs_models_update", "panel_prs_models_delete",
+                      "panel_prs_scores_update", "panel_prs_scores_delete"}
+            present = {t for t, in db.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
+            require(guards <= present, True, "reference mutation guards")
+            require(db.execute("SELECT COUNT(*) FROM prs_changed_models").fetchone(), (0,), "changed models")
+            require({key.removeprefix("source_sha256:"): value for key, value in meta.items()
+                     if key.startswith("source_sha256:")}, sources, "model source identities")
+        observed = db.execute("SELECT score_id,chrom,pos,effect_allele,other_allele,weight,"
+                              "effect_allele_freq,ref_allele FROM prs_models ORDER BY rowid")
+        for row, expected in zip(observed, source_terms(profile, updated), strict=True):
+            require(row, expected, "native model term")
+        require(db.execute("SELECT score_id,trait_reported,weight_type,variants_number,genome_build "
+                           "FROM prs_scores ORDER BY rowid").fetchall(),
+                [(sid, TRAIT if sid in (LARGE, SMALL, GAP) else "Synthetic catalog", "beta", mapped, "GRCh37")
+                 for sid, (_, _, mapped, _) in expected_rows(CASES[profile], updated, profile=profile).items()],
+                "model metadata")
+        keys = {(sid, pop) for sid in values for pop in workload(profile)["panels"]}
+        for sid, pop, stats, panel, n in db.execute("SELECT * FROM prs_distributions"):
+            require((sid, pop) in keys, True, "panel key")
+            keys.remove((sid, pop))
+            observed_panel = json.loads(stats, object_pairs_hook=oracle.unique)
+            oracle.exact([panel, n, observed_panel], [PANEL, 10, reference_payload(version, values[sid])],
+                         "complete reference")
+        require(keys, set(), "missing panels")
+
+
+def build_references(source, profile, version):
+    """Run each role's actual producer twice. Never change a version label or reuse old ranks."""
+    import build_prs_distributions as producer
+    import build_prs_models
+    from mcp_server.scoring import SCORING_VERSION
+
+    require(SCORING_VERSION, version, "declared producer version")
+    n = CASES[profile]
+    with tempfile.TemporaryDirectory(dir=source.parent) as tmp:
+        vcf, mapping, panel = write_panel(Path(tmp), profile)
+        generations = []
+        for updated, path in enumerate((source/"data/prs.db", source/"refresh.db")):
+            values, sources = reference_truth(profile, bool(updated))
+            with closing(sqlite3.connect(path)) as db, db:
+                build_prs_models.create_schema(db)
+                import_sources(db, Path(tmp), profile, bool(updated), sources, version)
+                db.executescript(build_prs_models._INDEXES)
+            # One region worker bounds memory and fixes insertion order during preparation.
+            args = (str(path), str(vcf), str(mapping), PANEL, 10, True)
+            if n > 2200:
+                producer.build_parallel(*args, jobs=1, worker_mb=32, fill_eaf=True)
+            else:
+                producer.build(*args, fill_eaf=True)
+            validate_reference(path, profile, bool(updated), version, values, sources)
+            generations.append(digest_json([sources, values]))
+    return dict(panel=panel, generations=generations)
+
+
+def build_legacy_inputs(source, profile):
+    """Frozen v4 control only. Never used to supply a new comparison."""
     # This runs against the fixed fixture-source archive, including its catalog DDL.
     import build_prs_models
     from mcp_server.scoring import SCORING_VERSION
@@ -339,6 +530,7 @@ def score_truth(n, updated, schema):
 
 def validate_scores(payload, n, updated, *, schema=CURRENT):
     expected = score_truth(n, updated, schema)
+    require(type(payload["total_matches"]), int, "score count type")
     require(payload["total_matches"], len(expected), "public score count")
     require([f["score_id"] for f in payload["factors"]], [f["score_id"] for f in expected],
             "public score order")
@@ -352,6 +544,8 @@ def validate_scores(payload, n, updated, *, schema=CURRENT):
                      if key in factor}
         require(selection, {key: truth[key] for key in truth.keys() - set(SCORE_FIELDS)},
                 f"{sid} selection")
+        require(oracle.canonical(selection),
+                oracle.canonical({key: truth[key] for key in selection}), f"{sid} selection types")
         observed.update(selection)
         checked.append(observed)
     return checked
@@ -383,6 +577,7 @@ def lookup(session, chrom, pos, *, missing=None):
         return elapsed
     require(out.get("error", False), False, f"lookup chr{chrom}:{pos}, response {out}")
     require(out["query_build"], "GRCh37", "lookup build")
+    require(type(out["total_matches"]), int, "lookup count type")
     if missing:
         require((out["status"], out["total_matches"], out["variants"]), (missing, 0, []),
                 f"lookup chr{chrom}:{pos}")
@@ -583,6 +778,7 @@ def gc_observer(enabled, stage):
 
 
 def boot(repo, profile, stage, state, revision, gc_diagnostics):
+    schema = contract(revision)
     started = time.monotonic()
     sys.path.insert(0, str(repo))
     from fastapi.testclient import TestClient
@@ -594,7 +790,6 @@ def boot(repo, profile, stage, state, revision, gc_diagnostics):
         logging.getLogger(name).setLevel(logging.WARNING)
     require(Path(webapp.__file__).resolve().parent, repo, "webapp archive")
     require(config.SCRIPT_DIR, repo, "config archive")
-    schema = contract(revision)
     n = CASES[profile]
     with gc_observer(gc_diagnostics, stage), TestClient(
             webapp.app, base_url="http://127.0.0.1:8000", follow_redirects=False) as client:
@@ -711,15 +906,16 @@ def observe_trial(work):
     previous = signal.signal(signal.SIGTERM, terminated)
     watcher = threading.Thread(target=sample, daemon=True)
     watcher.start()
+    result = {}
     try:
-        yield
+        yield result
     finally:
         signal.signal(signal.SIGTERM, previous)
         stop.set()
         watcher.join()
         after = memory_events(group)
         end = disk_bytes(work, group)
-        emit("resources", elapsed_s=time.monotonic() - start, memory_limit_bytes=CAP,
+        result.update(elapsed_s=time.monotonic() - start, memory_limit_bytes=CAP,
              memory_peak_bytes=int((group / "memory.peak").read_text()), swap_limit_bytes=swap_limit,
              swap_current_bytes=int((group / "memory.swap.current").read_text()),
              memory_events={key: value - before[key] for key, value in after.items()},
@@ -728,6 +924,8 @@ def observe_trial(work):
              disk_available_start_bytes=disk_available,
              disk_available_min_sampled_bytes=min(disk_min_available, shutil.disk_usage(work).free),
              cpu_set=sorted(os.sched_getaffinity(0)))
+        if sys.exc_info()[0] is not None:
+            emit("resources", **result)
 
 
 def child(*args, cwd, tmp):
@@ -735,10 +933,10 @@ def child(*args, cwd, tmp):
     subprocess.run([sys.executable, DRIVER, *map(str, args)], cwd=cwd, env=env, check=True)
 
 
-def trial_in_unit(repo, source, profile, revision, gc_diagnostics):
+def trial_in_unit(repo, source, profile, revision, gc_diagnostics, role, repeat):
     tmp = repo.parent / "tmp"
     tmp.mkdir()
-    with observe_trial(repo.parent):
+    with observe_trial(repo.parent) as resources:
         # Copy under the same memory cap as the service. This includes setup
         # and page cache in the conservative whole-trial peak.
         shutil.copytree(source, repo, dirs_exist_ok=True)
@@ -746,10 +944,24 @@ def trial_in_unit(repo, source, profile, revision, gc_diagnostics):
         copied = {name: {"bytes": (repo / name).stat().st_size, "sha256": file_hash(repo / name)}
                   for name in expected}
         require(copied, expected, "trial fixture identity")
-        emit("trial_inputs", files=copied)
+        run_id = secrets.token_hex(16)
+        emit("trial_inputs", files=copied, run_id=run_id, label=role, repeat=repeat, revision=revision)
         state = repo.parent / "warm.json"
         child("_serve", profile, state, revision, gc_diagnostics, cwd=repo, tmp=tmp)
         child("_restart", profile, state, revision, gc_diagnostics, cwd=repo, tmp=tmp)
+    # The verifier cannot inflate or mask the observed service peak. Record its resources separately.
+    genome = Path(json.loads(state.read_text())["genome"])
+    group = cgroup()
+    before = memory_events(group)
+    verifier = None
+    try:
+        verifier = oracle.verify_child(repo, genome, CASES[profile], revision)
+        require(memory_events(group), before, "verifier memory pressure")
+    finally:
+        combined_peak = int((group / "memory.peak").read_text())
+        emit("resources", **resources, verifier=verifier, run_id=run_id,
+             including_verifier_peak_bytes=combined_peak)
+    require(combined_peak <= BUDGET, True, "including verifier peak")
 
 
 def archive(revision, repo):
@@ -770,7 +982,7 @@ def unit(action, *args, cpus, repo, timeout):
     cmd = ["systemd-run", "--user", "--pipe", "--collect", "--wait", "-p", "MemoryAccounting=yes",
            "-p", f"MemoryMax={CAP}", "-p", "MemorySwapMax=0", "-p", "OOMPolicy=continue",
            "-p", f"RuntimeMaxSec={timeout}", "-p", "TimeoutStopSec=5",
-           "/usr/bin/env", "-i", f"PATH={os.environ['PATH']}", "LC_ALL=C.UTF-8",
+           ROOT / "tests" / "offline.sh", "/usr/bin/env", "-i", f"PATH={os.environ['PATH']}", "LC_ALL=C.UTF-8",
            f"PYTHONPATH={repo / 'tests' / 'isolated'}", "PYTHONDONTWRITEBYTECODE=1",
            "PYTHONNOUSERSITE=1", "PYTHONHASHSEED=37", "GENOSCOPE_USAGE_LOG=off",
            "GENOSCOPE_REQUIRE_AUTH=0", "GENOSCOPE_AS_SIGNING_KEY=" + secrets.token_hex(32),
@@ -848,7 +1060,7 @@ def versions(cpus, runner_id, scratch):
 
 MEMORY_PRESSURE = ("low", "high", "max", "oom", "oom_kill", "oom_group_kill")
 DISK_HEADROOM = 2**30
-REPORT_FORMAT = "genoscope-scored-scale-v1"
+REPORT_FORMAT = "genoscope-scored-scale-v2"
 
 
 def safe_resources(resources):
@@ -868,7 +1080,51 @@ def event_order(gc_diagnostics):
 def harness_fingerprints():
     return {path.name: file_hash(path)
             for path in (DRIVER, Path(projections.__file__), DRIVER.with_name("check_scale_gate.py"),
+                         Path(oracle.__file__), ROOT / "tests" / "offline.sh",
                          ROOT / "tests" / "isolated" / "sitecustomize.py")}
+
+
+def generate(source, profile, revision):
+    if revision == "shared":
+        from tests.check_scale import fixture
+
+        source.mkdir()
+        n = CASES[profile]
+        fixture(source, n)
+        (source / "coverage.bed").write_text("".join(
+            f"chr{chrom}\t{start}\t{end}\tcallable\t30\n"
+            for chrom, start, end in coverage_rows(n, fragmented=profile.endswith("-fragmented"))))
+        return
+    shutil.copytree(source.parent/"shared", source)
+    logical = build_references(source, profile, contract(revision)["distribution_version"])
+    work = oracle.expected(CASES[profile], revision)
+    source.with_suffix(".json").write_text(json.dumps(dict(logical=logical, work=work)))
+
+
+def prepare_case(root, profile, refs, cpus, timeout):
+    root.mkdir()
+    artifacts = {}
+    common = {}
+    for role, revision in {"shared": SAFE, **refs}.items():
+        repo = root/("archive-"+role)
+        archive(revision, repo)
+        path = root/role
+        rc, _ = unit("_generate", repo, path, profile, "shared" if role == "shared" else revision,
+                     cpus=cpus, repo=repo, timeout=timeout)
+        if rc:
+            raise RuntimeError(f"{role} fixture generation failed (exit {rc})")
+        files = fingerprints(path)
+        if role == "shared":
+            common = files
+            continue
+        require({name: files.pop(name) for name in common}, common, "shared fixture inputs")
+        result = json.loads(path.with_suffix(".json").read_text())
+        artifacts[role] = dict(revision=revision, files=files, **result)
+    baseline = artifacts["baseline"]
+    for entry in artifacts.values():
+        require(entry["logical"], baseline["logical"], "logical panel and model generations")
+        require(entry["work"], baseline["work"], "comparable genome truth")
+    return dict(shape=workload(profile), files=common, artifacts=artifacts)
 
 
 def benchmark(args):
@@ -881,7 +1137,7 @@ def benchmark(args):
         refs["candidate"] = resolve(args.candidate)
         if refs["candidate"] == refs["baseline"]:
             raise ValueError("paired revisions must be distinct")
-        if contract(refs["candidate"]) != CURRENT:
+        if contract(refs["candidate"]) not in (CURRENT, MODERN):
             raise ValueError("candidate must use the current runtime contract")
     cases = args.case or DEFAULT_CASES
     schemas = {role: contract(revision) for role, revision in refs.items()}
@@ -900,17 +1156,9 @@ def benchmark(args):
     prepared = {}
     with tempfile.TemporaryDirectory(prefix="prs-scale-", dir=args.scratch) as root:
         work = Path(root)
-        fixture_repo = work / "generator"
-        archive(SAFE, fixture_repo)
         for case in cases:
             source = work / case
-            rc, _ = unit("_generate", fixture_repo, source, case, cpus=cpus, repo=fixture_repo,
-                         timeout=args.timeout)
-            if rc:
-                emit("fixture_failed", case=case, exit_code=rc)
-                all_passed = False
-                continue
-            fixture = dict(files=fingerprints(source), shape=workload(case))
+            fixture = prepare_case(source, case, refs, cpus, args.timeout)
             if args.prepare:
                 prepared[case] = fixture
                 shutil.rmtree(source)
@@ -925,7 +1173,7 @@ def benchmark(args):
                         repo = Path(trial) / "repo"
                         archive(revision, repo)
                         emit("trial_start", **identity)
-                        rc, events = unit("_trial", repo, source, case, revision, int(args.gc_diagnostics),
+                        rc, events = unit("_trial", repo, source/label, case, revision, int(args.gc_diagnostics), label, repeat,
                                           cpus=cpus, repo=repo, timeout=args.timeout)
                         complete = not rc and list(events) == event_order(args.gc_diagnostics)
                         emit("trial_end", **identity, exit_code=rc)
@@ -944,13 +1192,15 @@ def benchmark(args):
 
 def main():
     args = sys.argv[1:]
+    if args and args[0] in ("_generate", "_trial"):
+        oracle.require_isolation()
     if args and args[0] == "_generate":
-        repo, source, profile = args[1:]
+        repo, source, profile, revision = args[1:]
         sys.path.insert(0, repo)
-        build_inputs(Path(source), profile)
+        generate(Path(source), profile, revision)
     elif args and args[0] == "_trial":
-        repo, source, profile, revision, gc_diagnostics = args[1:]
-        trial_in_unit(Path(repo), Path(source), profile, revision, gc_diagnostics)
+        repo, source, profile, revision, gc_diagnostics, role, repeat = args[1:]
+        trial_in_unit(Path(repo), Path(source), profile, revision, gc_diagnostics, role, int(repeat))
     elif args and args[0] in ("_serve", "_restart"):
         stage, profile, state, revision, gc_diagnostics = args
         boot(Path.cwd(), profile, stage[1:], Path(state), revision, gc_diagnostics == "1")
