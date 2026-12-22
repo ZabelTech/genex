@@ -64,10 +64,13 @@ class InterfaceContractTests(unittest.TestCase):
                 self.assertCountEqual(prs["SelectionBlock"]["enum"], [
                     "rank_withheld", "homref_sensitive", "unmapped_weights", "unknown_bounds",
                     "unstable_class", "stability_unproved", "unknown_caveat",
+                    "panel_tail_unproved", "ambiguous_population",
                 ])
                 self.assertEqual(prs["PrsOut"]["properties"]["ranked_excluded"]["default"], 0)
+                self.assertEqual(prs["PrsOut"]["properties"]["disputed_traits"]["default"], 0)
                 summary = schemas["genome_summary"]["AnnotationSummary"]["properties"]
                 self.assertIsNone(summary["polygenic_scores_ranked_excluded"]["default"])
+                self.assertIsNone(summary["polygenic_scores_disputed_traits"]["default"])
                 pgx = schemas["pharmacogenomics"]
                 self.assertIn("origin", pgx["PgxSite"]["required"])
                 options = pgx["PgxSite"]["properties"]["origin"]["anyOf"]
