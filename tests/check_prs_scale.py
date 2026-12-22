@@ -276,7 +276,7 @@ def reference_payload(version, values):
     if version not in (4, 5):
         raise ValueError("unsupported reference version")
     require(len(values), 10, "full reference sample")
-    return values
+    return {"lattice": values, "complete": True} if version == 5 else values
 
 
 def validate_reference(path, profile, updated, version, values, sources):
