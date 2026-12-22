@@ -18,16 +18,13 @@ jobs:
         with:
           ref: ${{ github.sha }}
       - uses: ./.github/actions/setup-tests
-      - name: Check publication and run fault and mutation experiments
-        timeout-minutes: 15
+      - name: Record the candidate and its seed
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           seed=$((GITHUB_RUN_ID % 4294967296))
           echo "Candidate $GITHUB_SHA with seed $seed"
           echo "SEED=$seed" >> "$GITHUB_ENV"
           git ls-files -z tests/data 'mcp_server/*.json' | xargs -0 -r sha256sum
-          tests/offline.sh env PYTHONHASHSEED="$seed" python -m tests.check_candidate
-          tests/offline.sh env PYTHONHASHSEED="$seed" python -m tests.check_mutations
 
       - name: Shuffle the full suite including independent reference comparisons
         run: tests/offline.sh env TMPDIR="$RUNNER_TEMP" python -m tests.run_suite --shuffle "$SEED"

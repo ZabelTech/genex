@@ -1,53 +1,53 @@
 name: Deploy
 
-# Observe eligible releases and fail closed pending protected provider proof.
-# No registry, deploy credential, candidate script or artifact is consumed.
+# Release the tip of main once its tests have passed. Start this by hand, because a
+# release that changes the upload format needs the steps in DEPLOY.md first. With the
+# repository variable DEPLOY_ON_MERGE set to true every tested merge is released.
 on:
+  workflow_dispatch:
   workflow_run:
     workflows: ["tests"]
     types: [completed]
     branches: [main]
 
 permissions:
+  actions: read
   contents: read
 
 jobs:
   deploy:
     if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (vars.DEPLOY_ON_MERGE == 'true' &&
       github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.head_repository.full_name == github.repository &&
-      github.event.workflow_run.path == '.github/workflows/tests.yml'
+      github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
     concurrency:
-      # Serialize release checks. A late rerun must neither interrupt a running
-      # deployment nor replace a pending one before we can check the tip.
+      # One release at a time. A later one waits and never replaces another.
       group: deploy-fly
       queue: max
     steps:
+      # Read main after the wait, so that a late or repeated run cannot bring back
+      # an older commit.
       - uses: actions/checkout@v5
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: main
+          persist-credentials: false
 
-      - name: Confirm main and hold promotion
+      - uses: ./.github/actions/setup-flyctl
+
+      - name: Deploy main if its tests passed
         shell: bash
         env:
-          TESTED_SHA: ${{ github.event.workflow_run.head_sha }}
-          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          GH_TOKEN: ${{ github.token }}
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
         run: |
           set -euo pipefail
-          if [[ ! $TESTED_SHA =~ ^[0-9a-f]{40}$ || $ATTEMPT != 1 ]]; then
-            echo "::error::Release held. Invalid revision or rerun." >&2
+          sha=$(git rev-parse HEAD)
+          passed=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/tests.yml/runs" \
+            -f head_sha="$sha" -f branch=main -f event=push -f status=success --jq .total_count)
+          if [[ ! $passed =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Nothing was deployed. The tests of $sha, the tip of main, have not passed." >&2
             exit 1
           fi
-          tip=$(git ls-remote --exit-code origin refs/heads/main)
-          if [[ ! $tip =~ ^([0-9a-f]{40})$'\t'refs/heads/main$ ]]; then
-            echo "::error::Could not verify the main branch tip" >&2
-            exit 1
-          fi
-          if [[ ${BASH_REMATCH[1]} != "$TESTED_SHA" ]]; then
-            echo "Skipping superseded commit $TESTED_SHA" >&2
-            exit 0
-          fi
-          echo "::error::Promotion held. Protected image, scored evidence, snapshot and provider proof required. See DEPLOY.md." >&2
-          exit 1
+          flyctl deploy --remote-only --build-arg "GIT_COMMIT_SHA=$sha"

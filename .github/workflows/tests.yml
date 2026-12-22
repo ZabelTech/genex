@@ -35,6 +35,16 @@ jobs:
           tests/offline.sh python -m ruff check
           tests/offline.sh python -m mypy
 
+      - name: Check that the tests catch deliberate faults with loopback only
+        run: |
+          tests/offline.sh python -m tests.check_candidate
+          tests/offline.sh python -m tests.check_mutations
+
+      # A release should not be the first to find out that its pinned client is gone.
+      - uses: ./.github/actions/setup-flyctl
+      - name: Start the release client
+        run: flyctl version
+
   browser:
     runs-on: ubuntu-24.04
     steps:

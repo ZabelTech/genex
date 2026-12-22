@@ -1,0 +1,9 @@
+name: Prepare the release client
+description: Install one reviewed version of flyctl
+runs:
+  using: composite
+  steps:
+    # Pin the commit. A branch or tag could move to code that reads the deploy token.
+    - uses: superfly/flyctl-actions/setup-flyctl@bbcd1a56a152a17ba6a0f72011ea586b7364cbaa
+      with:
+        version: "0.5.38"

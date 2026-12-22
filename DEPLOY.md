@@ -1,6 +1,6 @@
 # Deploying genoscope to Fly.io
 
-**[Promotion is held](#promotion-is-held).** Keep live changes paused, including bootstrap and manual deployment.
+[Releasing](#releasing) describes how a change on `main` goes live.
 
 Hosts the full app (annotation webapp + `/upload` pipeline + `/mcp`) behind
 auth on one Fly machine per app, with the reference/corpus data on a volume.
@@ -327,8 +327,9 @@ local runs only.
 **Resumability — `sftp put` is not resumable.** If the connection drops mid-file
 (most painful on the 26 GB dbSNP), `put` restarts that file from zero. Mitigate:
 
-- Don't let your machine sleep mid-transfer; the Fly machine stays up
-  (`min_machines_running = 1`).
+- Don't let your machine sleep mid-transfer. The Fly machine stops when it sees no web
+  requests, even during a transfer. Keep it awake from a second terminal with
+  `while curl -fsS -o /dev/null https://<app>.fly.dev/health; do sleep 60; done`.
 - For a resumable transfer of the big file, use `rsync --partial --append-verify`
   over `fly proxy 10022:22` + ssh (requires adding `rsync` to the Dockerfile's
   apt list — it isn't installed by default).
@@ -434,7 +435,7 @@ tree if their identity, ownership or release status is uncertain.
 
 ### 1. Freeze and inventory
 
-1. Pause automatic deployment and drain queued and running releases. Stop
+1. Unset `DEPLOY_ON_MERGE` and wait for queued and running releases. Stop
    admission, drain workers, refreshes and exports, then stop all writers.
    Record the running image ID or immutable registry digest, commit, settings,
    secrets **references**, volume identity, selected subject and known calls
@@ -890,28 +891,42 @@ run. Never use an incremental precompute that reuses old rows (the old off-repo
 Add `https://<app>.fly.dev/mcp` as a connector — Claude Code first, then
 claude.ai web, ChatGPT (Developer Mode), Gemini CLI.
 
-## Promotion is held
+## Releasing
 
-[Deploy](.github/workflows/deploy.yml) now has no provider step or deploy
-secret. Keep automatic and manual releases closed, including the original
-bootstrap commands above. Revoke obsolete deploy credentials through the
-operator's approved process. Follow the
-[release evidence decision](specs/plans/release-proof.md) before considering
-a separately authorized change to this hold.
+[Deploy](.github/workflows/deploy.yml) builds and releases the tip of `main`, once the
+[tests](.github/workflows/tests.yml) of exactly this commit have passed. On `main` they
+include the image check, the shuffled suite and the security advisories. One release
+runs at a time. The workflow needs the repository secret `FLY_API_TOKEN` from
+`fly tokens create deploy`.
 
-[Tests](.github/workflows/tests.yml) still calls read-only
-[candidate checks](.github/workflows/candidate.yml) for PRs and pushes to
-main. Only a completed successful main push from the same repository and
-tests workflow enters the serialized release check. Reruns and failed tip
-lookups fail closed. Superseded commits skip. A current tip produces an
-**intentional failure** pending protected handoff, provider and operator
-evidence. The workflow never rebuilds or promotes. Any future promotion
-must repeat the tip check after waiting and verification, immediately before
-use. Require protected origin and authorization, exact digest transfer and
-per-machine readback with traffic closed. A matching local drill, public
-health or a scheduled lightweight benchmark cannot clear the hold.
+1. Check `/status/<job_id>` and `prs_refresh.log` of the last upload. A release restarts
+   the server and interrupts a running annotation or score refresh.
+2. If the release changes the upload format or the catalogs, follow the
+   [upgrade procedure](#deploying-the-current-upload-format) first. The first release of
+   this format needs it, and the
+   [list of admitted apps](#upgrading-clients-and-retiring-credentials) as well.
+3. Open Actions, Deploy and Run workflow on GitHub, or run `gh workflow run deploy.yml`.
+4. Compare `commit` from `https://<app>.fly.dev/health` with the tip of `main` and run
+   the [end-to-end check](#4-end-to-end-verify-spec-53).
+
+A merge alone releases nothing. After the migration you can set the repository variable
+`DEPLOY_ON_MERGE` to `true`. Every merge is then released as soon as its tests pass.
+Unset it before you merge a change that needs a migration.
+
+The workflow releases the app in `fly.toml`. Release `fly.rz2.toml` from a clean checkout
+of the same commit:
+
+```sh
+fly deploy -c fly.rz2.toml --build-arg GIT_COMMIT_SHA="$(git rev-parse HEAD)"
+```
+
+To go back, restore the previous image together with its own volume
+([step 4](#4-verify-switch-and-roll-back)). Reverting the code alone does not undo a
+migration.
 
 ### Collect offline drill and measurement receipts
+
+This stricter rehearsal of one frozen commit is optional. A release does not wait for it.
 
 Use a clean checkout of the frozen commit F and separate, protected
 collection storage outside the checkout. The release reviewer records the
@@ -1018,9 +1033,9 @@ primary observations, repeat flagged blocks in reverse order, collect GC
 diagnostics and record the workload, absolute latency, variance or owner
 decision separately. Exit 0 means these local records match without
 scored warnings. Independently check the lightweight runs, ancestry,
-host capacity and any unresolved warnings. **Promotion remains held for
-all outcomes.** This command cannot verify origin, custody, provider
-state or approval on its own.
+host capacity and any unresolved warnings. The command releases nothing, so
+it reports `promotion: held` for all outcomes. It cannot verify origin,
+custody, provider state or approval on its own.
 
 ### Private smoke
 

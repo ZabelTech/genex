@@ -85,7 +85,7 @@ The [`polygenic_scores`](../mcp_server/tools.py#L145) and
 the [`RiskFactor` schema description](../mcp_server/schemas.py#L359) use
 `MIN_SUPPORTED_PERCENT` when the server builds its tool registration.
 
-[Release checks](../DEPLOY.md#promotion-is-held) keep promotion closed.
+[Releases](../DEPLOY.md#releasing) start by hand once the tests of `main` have passed.
 Public health reports liveness. [Private readiness](../webapp.py#L1189)
 requires an authenticated local request. The operator must compare the
 intended selection and a known result on the isolated instance.

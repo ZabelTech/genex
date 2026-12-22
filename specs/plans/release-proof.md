@@ -1,5 +1,11 @@
 # Release evidence and promotion hold
 
+**Superseded on 22 December 2026.** A review found that no fix could reach the server while
+the hold was in place, and the owner asked for its findings to be fixed.
+[Deploy](../../.github/workflows/deploy.yml) now releases the tip of `main` by hand once
+its tests have passed. See [Releasing](../../DEPLOY.md#releasing). The process below is
+optional and no longer holds a release.
+
 **Decision for [SHIP](evidence-and-operations.plan.md#ship) — hold promotion.**
 Keep the serialized successful-main-push check. Replace its provider step
 with an explicit failed hold, with no deploy credentials, build, artifact

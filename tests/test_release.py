@@ -1,5 +1,7 @@
 """Rehearse release events with the checked-in workflows and a shell stub."""
 
+import contextlib
+import io
 from pathlib import Path
 import re
 import subprocess
@@ -20,49 +22,47 @@ def matches(condition, context):
     for group in condition.split(" || "):
         terms = []
         for term in group.removeprefix("(").removesuffix(")").split(" && "):
-            match = re.fullmatch(r"(github[.\w]+) (==|!=) ('[^']+'|github.repository)", term)
+            match = re.fullmatch(r"((?:github|vars)[.\w]+) (==|!=) '([^']+)'", term)
             if not match:
                 raise AssertionError(f"review changed release condition: {term}")
             key, operator, value = match.groups()
-            value = value.strip("'") if value.startswith("'") else context[value]
             terms.append((context[key] == value) == (operator == "=="))
         groups.append(all(terms))
     return any(groups)
 
 
-TESTED_SHA = "${{ github.event.workflow_run.head_sha }}"
+TIP = "0123456789" * 4
 
 
-def rehearse_deploy(sha, tip, *, lookup_status=0, name="tests", branch="main",
-                    event="push", conclusion="success", repository="org/repo",
-                    path=".github/workflows/tests.yml", attempt="1"):
-    deploy = workflow("deploy")
-    trigger = deploy["on"]["workflow_run"]
-    job = deploy["jobs"]["deploy"]
-    context = {"github.repository": "org/repo",
-               "github.event.workflow_run.head_repository.full_name": repository,
-               "github.event.workflow_run.path": path,
-               "github.event.workflow_run.event": event,
-               "github.event.workflow_run.conclusion": conclusion}
-    if (name not in trigger["workflows"] or branch not in trigger["branches"]
-            or not matches(job["if"], context)):
+def rehearse_deploy(*, event="workflow_dispatch", on_merge="", tested="push",
+                    conclusion="success", passed="1", lookup_status=0):
+    """Run the last step for main at TIP. None means that the job does not start."""
+    job = workflow("deploy")["jobs"]["deploy"]
+    if not matches(job["if"], {
+            "github.event_name": event, "vars.DEPLOY_ON_MERGE": on_merge,
+            "github.event.workflow_run.event": tested,
+            "github.event.workflow_run.conclusion": conclusion}):
         return None
 
     # Execute the final step without inherited credentials or external commands.
-    # Only flyctl writes to stdout outside the lookup's command substitution.
-    step = job["steps"][-1]
+    # Only flyctl writes to stdout outside the command substitutions.
     stub = r'''
     git() {
-        [[ "$*" == "ls-remote --exit-code origin refs/heads/main" ]] || return 96
-        printf '%s\trefs/heads/main\n' "$TIP"
+        [[ "$*" == "rev-parse HEAD" ]] || return 96
+        printf '%s\n' "$TIP"
+    }
+    gh() {
+        [[ "$*" == "api --method GET repos/org/repo/actions/workflows/tests.yml/runs -f head_sha=$TIP -f branch=main -f event=push -f status=success --jq .total_count" ]] || return 96
+        printf '%s\n' "$PASSED"
         return "$LOOKUP_STATUS"
     }
     flyctl() { printf '%s\n' "$*"; }
     '''
     return subprocess.run(
         ["/bin/bash", "--noprofile", "--norc", "-eo", "pipefail", "-c",
-         stub + step["run"]],
-        env={"PATH": "", "TESTED_SHA": sha, "ATTEMPT": attempt, "TIP": tip, "LOOKUP_STATUS": str(lookup_status)},
+         stub + job["steps"][-1]["run"]],
+        env={"PATH": "", "GITHUB_REPOSITORY": "org/repo", "TIP": TIP, "PASSED": passed,
+             "LOOKUP_STATUS": str(lookup_status)},
         capture_output=True, text=True, check=False,
     )
 
@@ -130,22 +130,31 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(result.returncode, 37, result.stderr)
         self.assertEqual(result.stderr, "synthetic publication failed")
 
-    def test_deploy_trigger_and_checkout(self):
+    def test_a_release_reads_main_and_shows_its_token_only_to_the_last_step(self):
         deploy = workflow("deploy")
-        self.assertEqual(list(deploy["on"]), ["workflow_run"])
-        trigger = deploy["on"]["workflow_run"]
-        self.assertEqual(trigger, {"workflows": [workflow("tests")["name"]],
-                                   "branches": ["main"], "types": ["completed"]})
-        self.assertEqual(deploy["permissions"], {"contents": "read"})
+        self.assertEqual(deploy["on"], {"workflow_dispatch": "", "workflow_run": {
+            "workflows": [workflow("tests")["name"]], "types": ["completed"], "branches": ["main"]}})
+        self.assertEqual(deploy["permissions"], {"actions": "read", "contents": "read"})
         self.assertEqual(list(deploy["jobs"]), ["deploy"])
-        checkout, release = deploy["jobs"]["deploy"]["steps"]
+        checkout, client, release = deploy["jobs"]["deploy"]["steps"]
         self.assertTrue(checkout["uses"].startswith("actions/checkout@"))
-        self.assertEqual(checkout["with"]["ref"], TESTED_SHA)
-        self.assertEqual(release["env"], {"TESTED_SHA": TESTED_SHA,
-                                         "ATTEMPT": "${{ github.event.workflow_run.run_attempt }}"})
-        for forbidden in ("secrets.", "flyctl", "docker ", "download-artifact", "id-token"):
-            self.assertNotIn(forbidden, str(deploy))
-        self.assertEqual(release["shell"], "bash")
+        self.assertEqual(checkout["with"], {"ref": "main", "persist-credentials": "false"})
+        # The same pinned client starts in every test run, so a dead pin shows up there first.
+        self.assertEqual(client, {"uses": "./.github/actions/setup-flyctl"})
+        self.assertIn(client, workflow("tests")["jobs"]["test"]["steps"])
+        self.assertEqual(release["env"]["FLY_API_TOKEN"], "${{ secrets.FLY_API_TOKEN }}")
+        self.assertEqual(str(deploy).count("secrets."), 1)
+
+    def test_foreign_actions_are_pinned_to_a_commit(self):
+        """A tag or branch can move. Its owner could then run any code next to our token."""
+        root = Path(__file__).resolve().parents[1] / ".github"
+        used = {name for path in root.rglob("*.y*ml")
+                for name in re.findall(r"uses: *(\S+)", path.read_text())}
+        self.assertTrue(any(name.startswith("superfly/") for name in used))
+        for name in used:
+            with self.subTest(name):
+                self.assertRegex(name, r"^(\./\.github/\S+|actions/[\w-]+@v\d+|[\w./-]+@[0-9a-f]{40})$")
+        self.assertRegex((root / "actions/setup-flyctl/action.yml").read_text(), r'version: "\d+\.\d+\.\d+"')
 
     def test_a_rerun_cannot_cancel_running_or_displace_pending_releases(self):
         deploy = workflow("deploy")
@@ -153,49 +162,38 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(deploy["jobs"]["deploy"]["concurrency"],
                          {"group": "deploy-fly", "queue": "max"})
 
-    def test_only_successful_main_pushes_enter_the_deploy_step(self):
-        sha = "0123456789" * 4
-        for change in (
-            {"name": workflow("candidate")["name"]},
-            {"event": "schedule"},
-            {"repository": "fork/repo"},
-            {"path": ".github/workflows/namesake.yml"},
-            {"event": "pull_request"},
-            {"event": "workflow_dispatch"},
-            {"branch": "fix"},
-            {"conclusion": "failure"},
-            {"conclusion": "cancelled"},
-            {"conclusion": "skipped"},
-        ):
+    def test_a_person_or_an_enabled_merge_releases_the_tip_of_main(self):
+        for start in ({}, {"event": "workflow_run", "on_merge": "true"}):
+            with self.subTest(**start):
+                result = rehearse_deploy(**start)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout,
+                                 f"deploy --remote-only --build-arg GIT_COMMIT_SHA={TIP}\n")
+
+    def test_a_merge_releases_nothing_unless_enabled_and_tested(self):
+        """Existing uploads can need a migration first. A merge must not release by itself."""
+        for change in ({"on_merge": ""}, {"on_merge": "false"}, {"tested": "pull_request"},
+                       {"tested": "schedule"}, {"conclusion": "failure"},
+                       {"conclusion": "cancelled"}, {"conclusion": "skipped"}):
             with self.subTest(**change):
-                self.assertIsNone(rehearse_deploy(sha, sha, **change))
+                self.assertIsNone(rehearse_deploy(**{"event": "workflow_run", "on_merge": "true"} | change))
 
-    def test_no_promotion_even_for_current_success(self):
-        old, current = "a" * 40, "b" * 40
-        for order in ((current, old), (old, current)):
-            for sha in order:
-                result = rehearse_deploy(sha, current)
-                self.assertEqual(result.stdout, "")
-                if sha == current:
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertIn("Promotion held", result.stderr)
-                else:
-                    self.assertEqual(result.returncode, 0)
-                    self.assertIn("Skipping superseded", result.stderr)
-        for sha, attempt in ((current, "2"), (current, ""), (current[:12], "1")):
-            result = rehearse_deploy(sha, current, attempt=attempt)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertEqual(result.stdout, "")
-            self.assertIn("Release held", result.stderr)
-
-    def test_unverified_tip_blocks_deployment(self):
-        sha = "a" * 40
-        # Even a matching SHA cannot be trusted if the lookup exits nonzero.
-        for tip, status in ((sha, 37), ("", 0), (sha[:7], 0), (sha + "\n" + sha, 0)):
-            with self.subTest(tip=tip, status=status):
-                result = rehearse_deploy(sha, tip, lookup_status=status)
+    def test_nothing_is_released_before_the_tests_of_this_commit_passed(self):
+        for passed, status in (("0", 0), ("", 0), ("null", 0), ("1", 37)):
+            with self.subTest(passed=passed, status=status):
+                result = rehearse_deploy(passed=passed, lookup_status=status)
                 self.assertEqual(result.stdout, "")
                 self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Nothing was deployed", rehearse_deploy(passed="0").stderr)
+
+    def test_faults_and_mutations_are_checked_on_every_push(self):
+        """They waited for a push to main and had never run on GitHub."""
+        job = workflow("tests")["jobs"]["test"]
+        self.assertNotIn("if", job)
+        commands = [line.split()[-1] for step in job["steps"] if "if" not in step
+                    for line in step.get("run", "").splitlines()]
+        for name in ("tests.check_candidate", "tests.check_mutations"):
+            self.assertIn(name, commands)
 
 
 class AdvisoryTests(unittest.TestCase):
@@ -221,6 +219,21 @@ class AdvisoryTests(unittest.TestCase):
         self.assertEqual(self.problems({("old", "1.0"): [advisory | {"withdrawn": "2026-01-01"}]}), [])
         # A version PyPI does not know was not checked and must not pass silently.
         self.assertEqual(self.problems({("old", "1.0"): 404}), ["old==1.0: PyPI answers 404"])
+
+    def test_only_an_advisory_nobody_can_clear_lets_a_release_pass(self):
+        """A deployment waits for this check. Without a repaired release it would wait for ever."""
+        from tests.check_advisories import report
+
+        open_ = {"id": "GHSA-1", "fixed_in": [], "withdrawn": None}
+        repaired = open_ | {"id": "GHSA-2", "fixed_in": ["1.1"]}
+        for reply, passes in (([], True), ([open_], True), ([open_, repaired], False), (404, False)):
+            with self.subTest(reply=reply), contextlib.redirect_stdout(io.StringIO()) as shown:
+                lines = self.problems({("old", "1.0"): reply})
+                if passes:
+                    report(lines)
+                else:
+                    self.assertRaises(SystemExit, report, lines)
+                self.assertEqual(shown.getvalue().count("::warning::old==1.0: "), len(lines))
 
     def test_advisories_are_checked_daily_and_before_a_merge(self):
         job = workflow("candidate")["jobs"]["advisories"]

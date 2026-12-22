@@ -327,8 +327,9 @@ diff -u constraints.txt "$work/constraints.txt" || test "$?" -eq 1
 
 Review the changed versions and upstream releases, then copy the proposed
 file to `constraints.txt`. `python -m tests.check_advisories` compares every
-pinned version with the security advisories on PyPI. It needs the network and
-also runs daily and for PRs. From the same shell, check the solution in two
+pinned version with the security advisories on PyPI. It fails when a newer
+release repairs one and warns otherwise. It needs the network and also runs
+daily, for `main` and for PRs. From the same shell, check the solution in two
 fresh environments and compare all installed runtime package versions.
 
 ```bash
@@ -362,10 +363,11 @@ The Python package inventory is saved to `test-results/image-runtime.json` befor
 publication and restart probes. Keep the prior dependency inputs in Git so
 the previous commit can be rebuilt or the dependency change reverted.
 
-[Deploy](../.github/workflows/deploy.yml) stops even a successful current
-main push before any provider action. Run `tests.test_release` and
-`tests.test_release_smoke` after changing the hold or private readiness.
-The [offline drill](../DEPLOY.md#collect-offline-drill-and-measurement-receipts)
+[Deploy](../.github/workflows/deploy.yml) refuses a commit whose tests have
+not passed on `main` and [releases](../DEPLOY.md#releasing) it otherwise.
+Run `tests.test_release` and `tests.test_release_smoke` after changing a
+workflow or private readiness.
+The optional [offline drill](../DEPLOY.md#collect-offline-drill-and-measurement-receipts)
 requires a retained image and protected receipts. A successful local
 comparison leaves provider verification and operator approval open.
 
@@ -385,8 +387,10 @@ python -m tests.run_suite --shuffle 37
 python -m tests.check_image
 ```
 
-Substitute the candidate job's seed for 37. The first command requires
-the named assertion to fail for each of the 18 deliberate faults, including
+GitHub runs the first two commands on every push, the third for `main` and the
+image check for `main` and pull requests. Substitute the seed logged by the
+candidate job for 37 in the third. The first command requires the named
+assertion to fail for each of the 18 deliberate faults, including
 the retraction filter in `finding_evidence.pmid_findings` and the clump lead
 in `discovery_ranking.rank_genotypes`. The second runs
 the in-repository mutation tool v1 on CPython 3.12. It negates equality
