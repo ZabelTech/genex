@@ -362,11 +362,28 @@ def exercise_gwas(mode, root):
 
     check = unittest.TestCase()
     paths = build_world(root, gwas=[_HEIGHT])
+    with closing(sqlite3.connect(paths["snpedia"])) as db, db:
+        db.execute("UPDATE genotype_attrs SET summary='needle umber', magnitude=6 WHERE rsid='rs102'")
+        db.executemany("INSERT INTO genotype_attrs VALUES ('rs102',?,?,?,'Bad',?,'plus')",
+                       [("C", "T", 5, "teal sibling"), ("T", "T", 4, "ivory non-carried")])
     (root / "page-budget").write_text("100000")
     args = dict(lens="good_news", min_evidence="D", limit=3)
     with use(paths), transport(mode, root) as connect, connect() as send:
         client = Connection(send)
         client.initialize()
+        full = client.tool("query_findings", rsid="rs102")["findings"]
+        check.assertEqual([f["summary"] for f in full], ["needle umber", "teal sibling"])
+        for keyword, expected in (("needle", full[:1]), ("ivory", []), ("page of rs102", full)):
+            page = client.tool("query_findings", rsid="rs102", keyword=keyword, limit=1)
+            check.assertEqual(page["total_matches"], len(expected))
+            rows = page["findings"]
+            if len(expected) == 2:
+                resume = interface_contract.next_args(page)
+                check.assertEqual(resume["offset"], 1)
+                page = client.tool("query_findings", **resume)
+                rows = rows + page["findings"]
+            check.assertFalse(page["more_results"])
+            check.assertEqual(rows, expected)
         news = interface_contract.next_args(client.tool("discover", **args))
         fun = interface_contract.next_args(client.tool("discover", lens="fun", limit=3))
         old_fun = client.tool("discover", **fun)

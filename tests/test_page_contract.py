@@ -634,6 +634,39 @@ class FindingRows(World):
             page = asyncio.run(tools.query_findings(chrom="1", order_by="chrom_pos"))
         self.check_rows([row.model_dump() for row in page.findings], "abcd")
 
+    def test_keyword_selects_own_summary_or_shared_page(self):
+        from build_search_index import build_snpedia_fts
+
+        path = self.paths["snpedia"]
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("UPDATE genotype_attrs SET summary='Needle amber' "
+                       "WHERE rsid='rs1' AND allele1='A'")
+            db.execute("INSERT INTO genotype_attrs VALUES "
+                       "('rs1','A','A',1,'Good','ivory non-carried','plus')")
+        truth = [_TRUTH["a"] | {"summary": "Needle amber"}, _TRUTH["b"]]
+        for indexed in (False, True):
+            if indexed:
+                with closing(sqlite3.connect(path)) as db, db:
+                    build_snpedia_fts(db)
+            for keyword, expected in (("nEeDle", truth[:1]), ("N_ed%e", truth[:1]),
+                                      ("ivory", []), ("first", truth),
+                                      (["needle", "first"], truth)):
+                with self.subTest(indexed=indexed, keyword=keyword):
+                    args = dict(rsid="rs1", keyword=keyword, limit=1)
+                    actual = []
+                    while True:
+                        page = asyncio.run(tools.query_findings(**args))
+                        self.assertIsInstance(page, FindingsOut)
+                        self.assertEqual(page.total_matches, len(expected))
+                        actual.extend(f.model_dump() for f in page.findings)
+                        if not page.more_results:
+                            break
+                        self.assertLess(len(actual), len(expected))
+                        args = next_args(page)
+                        self.assertEqual(args["offset"], len(actual))
+                    self.assertEqual(json.dumps(actual, sort_keys=True),
+                                     json.dumps(expected, sort_keys=True))
+
     def test_single_row_pages_without_perturbation(self):
         for sort in _ORDERS:
             with self.subTest(sort=sort):

@@ -53,26 +53,18 @@ def findings_pmids(sn: sqlite3.Connection, rsids: Iterable[str]) -> dict[str, li
     return {k: sorted(v) for k, v in out.items()}
 
 
-def snpedia_keyword_rsids(sn: sqlite3.Connection, keyword: Keyword) -> set[str]:
-    """rsIDs whose SNPedia annotation matches `keyword` — its genotype `summary`
-    OR its page (matched over the EXTRACTED wikitext via `snpedia_fts`, not
-    raw_json; relevance-ranking spec §5). Membership only — order is irrelevant
-    here (query_findings keeps its own order_by). Routing the page leg through
-    the FTS index matches real prose (porter-stemmed) instead of raw_json keys/
-    markup: better recall, fewer false positives. Falls back to the raw_json LIKE
-    scan when `snpedia_fts` is absent. The abstract layer is handled separately
-    (a cited paper whose abstract matches becomes its own type='pmid' finding).
-    `keyword` is str | list[str]: list items are OR'd, whitespace within an item is
-    AND (the page leg) / a substring (the summary leg) — see `retrieval.fts_query`/`retrieval.like_or`."""
+def snpedia_keyword_findings(
+    sn: sqlite3.Connection, carried: Sequence[Finding], keyword: Keyword,
+) -> list[Finding]:
+    """A summary belongs to one annotation. A prose hit belongs to the whole rsID."""
     terms = retrieval.terms(keyword)
-    if not terms:
-        return set()
-    rsids: set[str] = set()
+    if not terms or not carried:
+        return []
     sclause, sparams = retrieval.like_or(terms, "summary")
-    for (r,) in sn.execute(
-            f"SELECT DISTINCT rsid FROM genotype_attrs WHERE {sclause}", sparams):
-        if r:
-            rsids.add(r)
+    summaries = {f.summary for f in carried if f.summary is not None}
+    matches = sn.execute(f"SELECT summary FROM genotype_attrs WHERE {sclause}", sparams)
+    matching_summaries = summaries.intersection(summary for (summary,) in matches)
+    rsids: set[str] = set()
     if has_table(sn, "snpedia_fts"):
         match = retrieval.fts_query(keyword)
         if match:
@@ -92,7 +84,7 @@ def snpedia_keyword_rsids(sn: sqlite3.Connection, keyword: Keyword) -> set[str]:
             rr = coordinates.exact_rsid(title)
             if rr:
                 rsids.add(rr)
-    return rsids
+    return [f for f in carried if f.summary in matching_summaries or f.id in rsids]
 
 
 def _mesh_match_pmids(pm: sqlite3.Connection, keyword: Keyword) -> set[str] | None:

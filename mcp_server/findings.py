@@ -627,8 +627,7 @@ def _query_findings(
     retracted_excluded = 0
     if kw_terms:
         with closing(config.connect_ro("snpedia")) as sn:
-            kw_snpedia = finding_evidence.snpedia_keyword_rsids(sn, keyword)
-        results = [f for f in carried if f.id in kw_snpedia]
+            results = finding_evidence.snpedia_keyword_findings(sn, carried, keyword)
         pmid_findings, retracted_excluded = finding_evidence.pmid_findings(
             carried, keyword, include_retracted)
         results += pmid_findings
