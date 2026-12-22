@@ -393,6 +393,9 @@
     ]
   },
   "dosage": {
+    "tuple_allele_cases": [
+      "h22"
+    ],
     "existing": [
       [
         "e01",

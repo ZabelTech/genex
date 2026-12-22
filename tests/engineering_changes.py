@@ -189,8 +189,10 @@ def startup_expected(case):
     }
 
 
-def dose_args(args):
+def dose_args(case, args):
     alleles, effect, other, *site = args
+    if case in DATA["dosage"]["tuple_allele_cases"]:
+        alleles = tuple(alleles)
     return (alleles, effect, other, tuple(site[0])) if site else (alleles, effect, other)
 
 
@@ -301,7 +303,7 @@ def probe(tree, case):
     if case == "dosage":
         from mcp_server.scoring import effect_dosage
 
-        return {tag: effect_dosage(*dose_args(args)) for tag, args, _ in dosage_cases()}
+        return {tag: effect_dosage(*dose_args(tag, args)) for tag, args, _ in dosage_cases()}
     fixture = next(row for row in DATA["startup"]["cases"] if row[0] == case)
     with tempfile.TemporaryDirectory(prefix="engineering-startup-") as directory:
         return startup(Path(directory), fixture)
@@ -403,7 +405,7 @@ def install_proposal(tree):
         subprocess.run(["git", "apply", *options, "-"], cwd=tree, input=proposed, check=True)
 
 
-def run_variant(archive, exercise, name, pass_index, full_baseline):
+def run_variant(archive, exercise, name, pass_index, startup_cases, full_baseline):
     dossier = DATA[exercise]
     role, edits = dossier["variants"][name]
     bounds = DATA["config"]["timeouts"]
@@ -411,10 +413,8 @@ def run_variant(archive, exercise, name, pass_index, full_baseline):
         tree = Path(directory)
         apply_variant(tree, archive, edits)
         if exercise == "startup":
-            cases = list(dossier["cases"])
-            random.Random(DATA["config"]["order_seeds"][pass_index]).shuffle(cases)
             observations = {}
-            for case in cases:
+            for case in startup_cases:
                 outcome = run_probe(tree, case[0], bounds["startup_operation"])
                 if outcome["status"] == "observed":
                     data, expected = outcome["data"], startup_expected(case)
@@ -521,9 +521,12 @@ def main():
         trials = []
         for pass_index in range(args.passes):
             order = requested.copy()
-            random.Random(DATA["config"]["order_seeds"][pass_index]).shuffle(order)
+            randomizer = random.Random(DATA["config"]["order_seeds"][pass_index])
+            randomizer.shuffle(order)
+            startup_cases = list(DATA["startup"]["cases"]) if exercise == "startup" else []
+            randomizer.shuffle(startup_cases)
             for name in order:
-                row = run_variant(archive, exercise, name, pass_index, args.full_baseline)
+                row = run_variant(archive, exercise, name, pass_index, startup_cases, args.full_baseline)
                 trials.append(row)
                 print(json.dumps(row, sort_keys=True), flush=True)
         if not args.variant:

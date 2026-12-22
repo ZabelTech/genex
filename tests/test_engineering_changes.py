@@ -4,7 +4,7 @@ import hashlib
 import unittest
 from itertools import combinations
 
-from tests.engineering_changes import (DATA, arm_verdict, dosage_comparators,
+from tests.engineering_changes import (DATA, arm_verdict, dosage_comparators, dose_args,
                                        dosage_cases, startup_comparators, startup_expected)
 
 
@@ -22,6 +22,9 @@ class EngineeringChangesTests(unittest.TestCase):
         self.assertEqual((len(dosage_cases()), len(dosage["targets"]), len(dosage["equivalents"])),
                          (46, 15, 2))
         self.assertEqual(len(set(combinations(existing_ids, 8))), 45)
+        for case, args, _ in dosage_cases():
+            alleles, *_ = dose_args(case, args)
+            self.assertIsInstance(alleles, tuple if case == "h22" else list)
 
     def test_incomplete_execution_stays_unscored(self):
         self.assertEqual(arm_verdict([True, True]), "missed")
