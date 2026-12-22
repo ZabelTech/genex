@@ -367,6 +367,55 @@ print(json.dumps([webapp.current()["active_job_id"], selected.job_id, selected.g
                     self.assertFalse(self.client.get("/health").json()["dbsnp_ready"])
         self.rejected(UPLOAD_VCF, "dbSNP")
 
+    def test_cache_built_by_setup_is_accepted(self):
+        """NCBI declares no contigs, so the real cache names them without a length. Every
+        upload failed on that while the other fixtures here declared one."""
+        repo = self.root / "repo"
+        repo.mkdir()
+        shutil.copy(webapp.SCRIPT_DIR / "setup.sh", repo)
+        (repo / "ref").symlink_to(self.ref, target_is_directory=True)
+        for name in ("dbsnp_GRCh37_chr.vcf.gz", "dbsnp_GRCh37_chr.vcf.gz.tbi"):
+            (self.ref / name).unlink()
+        for name in ("1000G_phase3_sites_GRCh37_chr.vcf.gz", "1000G_phase3_sites_GRCh37_chr.vcf.gz.tbi"):
+            (self.ref / name).touch()
+        raw = self.ref / "dbsnp_GRCh37_chr.raw.vcf"
+        raw.write_text("##fileformat=VCFv4.2\n##source=dbSNP\n##reference=GRCh37.p13\n"
+                       "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+                       "NC_000001.10\t10\trs1801133\tG\tA\t.\t.\t.\n"
+                       "NC_000003.11\t5\trs53576\tA\tG\t.\t.\t.\n"
+                       "NW_003871055.3\t7\trs99\tC\tT\t.\t.\t.\n")
+        subprocess.run(["bgzip", str(raw)], check=True)
+        subprocess.run(["tabix", "-p", "vcf", f"{raw}.gz"], check=True)
+        # The raw file is complete, so nothing may reach the network.
+        curl = self.root / "bin" / "curl"
+        curl.parent.mkdir()
+        curl.write_text("#!/bin/sh\nexit 1\n")
+        curl.chmod(0o755)
+        subprocess.run(["bash", str(repo / "setup.sh")], check=True, capture_output=True, timeout=60,
+                       env=os.environ | {"PATH": f"{curl.parent}:{os.environ['PATH']}"})
+        header = subprocess.run(["bcftools", "view", "-h", str(self.ref / "dbsnp_GRCh37_chr.vcf.gz")],
+                                check=True, capture_output=True, text=True).stdout
+        self.assertIn("##contig=<ID=chr1>\n", header)
+
+        self.assertTrue(self.client.get("/health").json()["dbsnp_ready"])
+        job = self.upload(UPLOAD_VCF)
+        status = self.client.get(f"/status/{job}").json()
+        self.assertEqual(status["state"], "done", status)
+        with closing(sqlite3.connect(self.uploads / job / "result.sqlite")) as db:
+            self.assertEqual(db.execute("SELECT chrom, rsid FROM variants ORDER BY chrom").fetchall(),
+                             [("chr1", "rs1801133"), ("chr3", "rs53576")])
+
+    def test_cache_without_lengths_must_name_its_build(self):
+        """A GRCh38 catalog under this name would give positions the wrong rsIDs."""
+        records = CATALOG_VCF.replace(f",length={GRCH37_CHR1_LENGTH}", "")
+        for reference, ready in (("", False), ("##reference=GRCh38.p14\n", False),
+                                 ("##reference=GRCh37.p13\n", True)):
+            with self.subTest(reference):
+                (self.ref / "dbsnp_GRCh37_chr.vcf.gz.tbi").unlink()
+                _build_dbsnp(self.ref / "dbsnp_GRCh37_chr.vcf",
+                             records.replace("##contig", reference + "##contig", 1))
+                self.assertIs(self.client.get("/health").json()["dbsnp_ready"], ready)
+
     def test_upload_rejects_unsupported_and_mixed_chromosome_names_before_annotation(self):
         grch37_length = str(GRCH37_CHR1_LENGTH)
         _build_dbsnp(self.ref / "dbsnp_GRCh38_chr.vcf", CATALOG_VCF.replace(grch37_length, "248956422"))

@@ -349,8 +349,10 @@ coordinate query against a stored GRCh37 genome uses a separate liftover path.
 
 `GET /health` checks the same bundle as the worker. The FASTA needs both
 `.fai` and `.gzi`. The normalized dbSNP VCF needs `.tbi` or `.csi`.
-The FASTA index and dbSNP header must agree on the GRCh37 `chr1` length
-and declared lengths for shared contigs. Prepare missing files offline.
+The FASTA index must have the GRCh37 `chr1` length. The dbSNP header must
+declare the same length, or declare none and name GRCh37 in `##reference`, as
+the cache from `setup.sh` does. Declared lengths for shared contigs must agree.
+Prepare missing files offline.
 Anyone may call `/health`, so it reads both headers itself and starts no
 process.
 Header and index checks cannot establish the provenance of the underlying

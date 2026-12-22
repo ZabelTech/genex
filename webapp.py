@@ -169,11 +169,16 @@ def _reference_bundle() -> _ReferenceBundle:
     try:
         # Anyone may ask /health, so read the header here instead of starting bcftools.
         with gzip.open(dbsnp, "rt") as lines:
-            contigs = _vcf_contigs([line.rstrip("\n") for line in
-                                    takewhile(lambda line: line.startswith("#"), lines)])
+            header = [line.rstrip("\n") for line in
+                      takewhile(lambda line: line.startswith("#"), lines)]
     except (OSError, EOFError, ValueError, zlib.error) as exc:
         raise ValueError(f"Cannot read dbSNP header from {dbsnp.name}.") from exc
-    if contigs.get("chr1") != _GRCH37_CHR1_LENGTH or _chr_style(contigs) != _UPLOAD_STYLE:
+    contigs = _vcf_contigs(header)
+    chr1 = contigs.get("chr1", 0)
+    # NCBI declares no lengths, so the cache that setup.sh builds has none. It names the build.
+    if chr1 is None and any(line.startswith("##reference=GRCh37") for line in header):
+        chr1 = _GRCH37_CHR1_LENGTH
+    if chr1 != _GRCH37_CHR1_LENGTH or _chr_style(contigs) != _UPLOAD_STYLE:
         raise ValueError(f"dbSNP {dbsnp.name} is not a GRCh37 chr-prefixed cache.")
     # Cache headers can retain scaffolds whose records were excluded during setup.
     for name, size_in_cache in contigs.items():
