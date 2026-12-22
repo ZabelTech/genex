@@ -706,10 +706,10 @@ def _run_literature(
 
     def run(phase: Phase, *args: str) -> bool:
         report = work / f"{phase}.json"
-        outcome = _safe_step(job_id, phase, log_path, job_dir, log, LIT_SCRIPTS[phase],
-                             *args, "--report", str(report))
         counts = None
         try:
+            outcome = _safe_step(job_id, phase, log_path, job_dir, log, LIT_SCRIPTS[phase],
+                                 *args, "--report", str(report))
             counts = artifacts.Counts(**json.loads(report.read_text()))
             if outcome == "skipped" and not counts.requested:
                 stages[phase] = artifacts.Stage("skipped", counts)
@@ -731,12 +731,17 @@ def _run_literature(
             stages[phase] = artifacts.Stage.verified(job_dir, phase, counts)
             return True
         except Exception as exc:
-            if admission.storage_fault(exc):
-                raise
             # Without a final report, no attempted item is confirmed.
             if counts is None and phase != Phase.PMIDS:
                 counts = artifacts.Counts(len(pmids), 0, 0, len(pmids))
             stages[phase] = artifacts.Stage("failed", counts)
+            if isinstance(exc, admission.Full):
+                # The genome is complete. Only this private directory holds partial files.
+                # The final recheck still stops the upload if the volume itself is short.
+                for path in work.iterdir():
+                    shutil.rmtree(path) if path.is_dir() else path.unlink()
+            elif admission.storage_fault(exc):
+                raise
             log(f"{phase}: incomplete output withheld ({exc})")
             return False
         finally:
@@ -1002,7 +1007,7 @@ class _Upload:
         return total, with_rsid
 
     def enrich(self, with_rsid: int) -> str:
-        # Build genosets locally. Site downloads are an operator task.
+        # Genosets and frequency sites are operator tasks. This step only checks for genosets.
         self.step(Phase.CATALOGS, "prepare_catalogs.py", "--skip-sites")
         self.step(Phase.PRS_PRECOMPUTE, "build_prs_precomputed.py", "--genome", "result.sqlite")
         self.step(Phase.ALLELE_FREQ, "build_allele_freq.py", "--genome", "result.sqlite")

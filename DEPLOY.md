@@ -43,7 +43,7 @@ files already, so they need no build.
 | 3 | `build_gwas.py --download` | `data/gwas.db` | compare `pairs`, `rsids` and `rows_no_pmid` against the previous build: the count should **fall**, because the UK Biobank cohort check now recognises six more spellings |
 | 4 | `build_finer_ancestry.py all --work <dir outside the repo> --ld-regions none` | `data/finer_ancestry.db` | 14.4 GiB download and ~20 GB free for the work dir; **the database itself is 4.3 MB** (20,000 markers, 26 populations, 13 groups). 6 h 17 m measured end to end on rz1 2026-12-13, the `clustered_dropout` measure stage being 7,461 s of it. **Needs a machine named by the owner.** Until it runs, `lineage()`'s finer-ancestry section reports itself not installed |
 | 5 | `build_gene_lookup.py --dbsnp ref/dbsnp_GRCh37_chr.vcf.gz --snpedia data/snpedia.db` | updates `snpedia.db` | 15–20 min dbSNP scan. **Until this runs**, `gene_lookup` keeps one symbol per variant, so a finding whose *second* gene is on the ACMG list can still be shown as light |
-| 5b | **Automatic since 2026-12-14** — `prepare_catalogs.py`, run as the `catalogs` phase of every genome job. Manually: `python3 prepare_catalogs.py --skip-sites` | adds `genoset_attrs` to `snpedia.db` | seconds; reads `snpedia_pages` in the same file, no network. **Check `genoset_attrs` exists before shipping**: one seeded `snpedia.db` had every other table but this one, so `query_findings(genoset=…)` errored with "genoset table not built" and `query_findings()` silently returned no genoset findings at all. Deriving it on a copy and `mv`-ing the result in avoids writing the live file, which `derive_genosets` does with `journal_mode=OFF`. 284 genosets parsed, 262 with criteria |
+| 5b | **Operator step before upload** — `python3 prepare_catalogs.py --skip-sites`. The `catalogs` phase of an upload only checks for the table. It cannot write `snpedia.db` | adds `genoset_attrs` to `snpedia.db` | seconds; reads `snpedia_pages` in the same file, no network. **Check `genoset_attrs` exists before shipping**: one seeded `snpedia.db` had every other table but this one, so `query_findings(genoset=…)` errored with "genoset table not built" and `query_findings()` silently returned no genoset findings at all. Deriving it on a copy and `mv`-ing the result in avoids writing the live file, which `derive_genosets` does with `journal_mode=OFF`. 284 genosets parsed, 262 with criteria |
 
 **On the box, after the volume is seeded.**
 
@@ -1095,7 +1095,8 @@ closed on software without the required safety checks.
   `.registry-created` marker. Keep both in backups. A new successful upload
   changes the selection atomically. Legacy jobs require deliberate migration.
 - **Retention:** `uploads/` (per-job genomes + full-text bundles) can reach tens
-  of GB; the 80 GB volume has headroom but isn't unbounded — prune old job dirs
+  of GB; the 80 GB volume has headroom but isn't unbounded. An upload starts only
+  with about 26 GiB free. Prune old job dirs
   under `/data/uploads/` only after verifying active selection, backup and retention obligations.
 - **Reference auto-download is preflighted off:** `webapp.py` fails a job fast if
   the dbSNP cache is missing rather than triggering the multi-hour download, so a

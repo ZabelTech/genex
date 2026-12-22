@@ -17,7 +17,7 @@ import pmc_fulltext
 import pmid_metadata
 import rsid_to_pmid
 import webapp
-from mcp_server import artifacts, config, publication, tools
+from mcp_server import admission, artifacts, config, publication, tools
 from tests.test_variant_identity import CATALOG_META
 from tests.test_publication_sessions import corpus, stage
 
@@ -132,6 +132,8 @@ class OptionalOutputs(unittest.TestCase):
                             db.execute("INSERT INTO articles(pmid) VALUES ('125')")
                         raise subprocess.TimeoutExpired(script, 1)
                     rc = pmid_metadata.main(list(args))
+                    if fault == "limit":
+                        raise admission.Full("child work")
                 else:
                     rc = pmc_fulltext.main(list(args))
             self.codes[phase] = rc
@@ -222,6 +224,15 @@ class OptionalOutputs(unittest.TestCase):
         self.assertEqual(stages["metadata"]["status"], "failed")
         self.assertEqual(stages["fulltext"]["counts"]["failed"], 2)
         self.assertIsNone(asyncio.run(tools.genome_summary()).annotation.literature_articles)
+
+    def test_limit_reached_by_literature_keeps_the_genome(self):
+        """A whole genome cites more articles than one upload may hold. That must cost the
+        literature, not the finished result, and leave none of the partial files behind."""
+        job = self.process("limit")
+        stages = self.verify_downloads(job, ["sqlite", "pmids", "fulltext"])
+        self.assertEqual(stages["metadata"], dict(status="failed", counts=dict(
+            requested=2, completed=0, unavailable=0, failed=2)))
+        self.assertFalse((self.work / "pubmed.sqlite").exists())
 
     def test_partial_archive_withholds_manifest_too(self):
         job = self.process("archive")

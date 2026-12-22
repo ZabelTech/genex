@@ -537,6 +537,25 @@ asyncio.run(webapp.upload(source(), source(), remote_metadata=True))
         self.assertEqual(catalog.read_bytes(), before)
         self.assertFalse((self.root / "catalog.db.genosets.tmp").exists())
 
+    def test_steps_can_extend_a_result_of_the_promised_size(self):
+        """The file limit counts from the start of a file. A limit below the size of the finished
+        database stops every upload of a whole genome after hours of work."""
+        limits = admission.limits
+        directory = self.uploads / "work"
+        directory.mkdir()
+        for name, size in (("input.vcf.gz", limits.file), ("coverage.bed.gz", limits.file),
+                           ("input.rsid.vcf.gz", limits.scratch // 6), ("result.sqlite", limits.database)):
+            with (directory / name).open("wb") as file:
+                file.truncate(size)  # sparse, but charged in full
+        script = self.root / "writer.py"
+        script.write_text("with open('result.sqlite', 'r+b') as db:\n"
+                          "    db.seek(-1, 2)\n"
+                          "    db.write(b'x')\n")
+        for phase in ("callable", "prs_precompute", "allele_freq", "genome_summary"):
+            with self.subTest(phase=phase):
+                self.assertEqual(webapp._run_step("work", phase, directory / "run.log", directory, str(script)), 0)
+        self.assertEqual(admission.refresh_limit(directory), limits.database)
+
     def test_killed_worker_recounts_retained_permissions_without_replay(self):
         script = """
 import asyncio, io, os, signal, sys, threading

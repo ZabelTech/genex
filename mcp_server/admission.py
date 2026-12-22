@@ -39,13 +39,14 @@ class Limits:
     idle: int = 60
     intake: int = 3600
     worker: int = 86400
-    job: int = 8 * GiB
+    # A step can grow eight files, each up to `database`. Add 4 GiB for inputs and results.
+    job: int = 20 * GiB
     files: int = 8192
     database: int = 2 * GiB
     scratch: int = 4 * GiB
-    refresh: int = 3 * GiB
+    refresh: int = 7 * GiB  # database, journal or WAL and shared memory, each up to `database`
     jobs: int = 32
-    retained: int = 16 * GiB
+    retained: int = 28 * GiB
     inodes: int = 16384
     headroom: int = GiB
     spare: int = 2048
