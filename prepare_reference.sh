@@ -14,7 +14,7 @@ THREADS=$(nproc 2>/dev/null || echo 4)
 
 # Source: 1000 Genomes EBI mirror. b37 with rCRS MT (16569 bp) + GL000* decoys.
 # This is the same reference DeepVariant pipelines typically run against.
-URL="http://ftp.1000genomes.ebi.ac.uk/vol1/ftp/technical/reference/human_g1k_v37.fasta.gz"
+URL="https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/technical/reference/human_g1k_v37.fasta.gz"
 
 for cmd in curl gunzip bgzip samtools awk; do
     command -v "$cmd" >/dev/null || { echo "ERROR: $cmd not installed" >&2; exit 1; }

@@ -95,14 +95,17 @@ def wikitext(raw_json: str | bytes | bytearray | None) -> str | None:
 
 def load_dump(dump: str, out: str) -> None:
     """Load the .sql.gz mirror into `out` via `zcat | sqlite3` (robust, handles
-    the dump's quoting natively)."""
-    if os.path.exists(out):
-        os.remove(out)
+    the dump's quoting natively). Only a complete load replaces `out`."""
+    part = f"{out}.part"
+    if os.path.exists(part):
+        os.remove(part)
     print(f"Loading {dump} -> {out} (full mirror) ...", file=sys.stderr)
-    rc = subprocess.run(
-        f"zcat {dump!r} | sqlite3 {out!r}", shell=True).returncode
+    # sqlite3 cannot tell a truncated dump from a short one, so zcat must succeed too.
+    rc = subprocess.run(["bash", "-o", "pipefail", "-c", 'zcat "$1" | sqlite3 "$2"',
+                         "load", dump, part]).returncode
     if rc != 0:
         raise SystemExit(f"ERROR: loading dump failed (rc={rc})")
+    os.replace(part, out)
 
 
 def derive(out: str) -> tuple[int, int]:

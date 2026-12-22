@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import io
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -37,6 +38,27 @@ class WikiRevisionTests(unittest.TestCase):
         for revisions in ({"*": "text"}, [None], [{"slots": {"main": []}}], [{"*": 42}]):
             with self.subTest(revisions=revisions), self.assertRaises(TypeError):
                 build_snpedia_db.wikitext(json.dumps({"revisions": revisions}))
+
+
+class SnpediaDumpTests(unittest.TestCase):
+    def test_a_truncated_dump_never_replaces_the_catalog(self):
+        """A dump cut off by an aborted download loaded without an error. Its last pages were
+        missing, and the previous catalog was already gone."""
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        out, dump, shell = root / "snpedia.db", root / "dump.sql.gz", root / "sqlite3"
+        out.write_text("previous")
+        shell.write_text('#!/bin/sh\ncat > "$1"\n')  # no sqlite3 shell needed here
+        shell.chmod(0o755)
+        self.enterContext(patch.dict(os.environ, PATH=f"{root}:{os.environ['PATH']}"))
+        self.enterContext(redirect_stderr(io.StringIO()))
+        whole = gzip.compress(b"INSERT;\n" * 1000)
+        dump.write_bytes(whole[:-12])
+        with self.assertRaises(SystemExit):
+            build_snpedia_db.load_dump(str(dump), str(out))
+        self.assertEqual(out.read_text(), "previous")
+        dump.write_bytes(whole)
+        build_snpedia_db.load_dump(str(dump), str(out))
+        self.assertEqual(out.read_bytes(), b"INSERT;\n" * 1000)
 
 
 class GeneLookupBuildTests(unittest.TestCase):
