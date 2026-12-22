@@ -128,6 +128,26 @@ class StabilityTests(unittest.TestCase):
         self.assertEqual((observed.raw_score, observed.percentile, observed.selection_eligible),
                          (31, 50, True))
 
+    def test_direct_catalog_stamp_cannot_authorize_an_unproven_panel(self):
+        for sid, weight in (("plus", 1.), ("minus", -1.)):
+            self.add(sid, [0.]*503, [weight], published=1, reverse_last=False)
+        for version, payload, expected_ranks, reason in (
+            (5, observed_panel([0.]*503), {"minus": 0., "plus": 100.}, None),
+            (5, json.dumps([0.]*503), {"minus": 0., "plus": 100.}, "panel_tail_unproved"),
+            (4, json.dumps([0.]*503), {"minus": None, "plus": None}, "rank_withheld"),
+        ):
+            with self.subTest(version=version, exclusion=reason):
+                self.catalog.execute("UPDATE prs_meta SET value=? WHERE key='distributions_version'",
+                                     (str(version),))
+                self.catalog.execute("UPDATE prs_distributions SET stats_json=?", (payload,))
+                self.refresh()
+                details = asyncio.run(tools.polygenic_scores(population="EUR"))
+                self.assertEqual({f.score_id: f.percentile for f in details.factors}, expected_ranks)
+                self.assertEqual({f.selection_excluded_reason for f in details.factors}, {reason})
+                self.assertEqual({f.selection_eligible for f in details.factors}, {reason is None})
+                deck = asyncio.run(tools.discover(lens="polygenic_extremes", population="EUR"))
+                self.assertEqual({i.id for i in deck.insights}, {"minus", "plus"} if reason is None else set())
+
     def test_exact_support_breaks_display_tie_before_collapse(self):
         # Both grade B and stable. 107/108 exceeds 106/107 by 1/(107*108).
         # A is an upper tail, B central. C forces a second collapsed page.
