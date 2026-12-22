@@ -60,7 +60,6 @@
       "files": [
         "DEPLOY.md",
         "fly.toml",
-        "fly.rz2.toml",
         "specs/implemented/public-mcp-deploy.spec.md",
         "mcp_server/config.py"
       ],

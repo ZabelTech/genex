@@ -15,7 +15,7 @@ previous year-long lifetime. Empty, invalid and nonpositive values use one
 hour. The shorter default reduces the exposure of a bearer that grants
 access to the genome and has no individual revocation mechanism.
 
-The application defaults to refresh off. Both Fly configurations enable
+The application defaults to refresh off. `fly.toml` enables
 `GENOSCOPE_AS_REFRESH_ENABLED=1`. A successful authorization code exchange
 then also returns a static refresh token valid for 30 days by default
 (`GENOSCOPE_AS_REFRESH_TTL=2592000`). Renewing access returns the same

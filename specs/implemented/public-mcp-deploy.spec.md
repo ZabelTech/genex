@@ -86,8 +86,8 @@ domain name in `Host`. Localhost and IP addresses work. (`tests/test_auth_wiring
   `uvicorn webapp:app --host 0.0.0.0 --port 8080`.
 - **Machine size**: annotation is CPU/RAM-heavy and **multi-hour**; size for a real
   `bcftools` pass + the literature fetch — not the "one small machine" of the slim plan.
-- **One machine per app.** The checked-in Fly files supersede this spec's
-  original always-on guidance. They set `auto_stop_machines = "stop"`,
+- **One machine per app.** The checked-in `fly.toml` supersedes this spec's
+  original always-on guidance. It sets `auto_stop_machines = "stop"`,
   `auto_start_machines = true` and `min_machines_running = 0`. During annotation
   or PRS refresh, the app sends best-effort public `/health` requests through
   the Fly proxy every minute by default.
@@ -107,7 +107,7 @@ domain name in `Host`. Localhost and IP addresses work. (`tests/test_auth_wiring
   resource-server side (`GENOSCOPE_OAUTH_ISSUER`/`_JWKS_URL`/`_RESOURCE` pointed at our
   own URL, `GENOSCOPE_ALLOWED_SUBJECTS`); and `NCBI_EMAIL`/`NCBI_API_KEY` for the
   literature pipeline. **Never** set the `GENOSCOPE_REQUIRE_AUTH` bypass.
-- **Credential lifetimes.** Both Fly files enable the refresh grant. Genoscope's
+- **Credential lifetimes.** `fly.toml` enables the refresh grant. Genoscope's
   source default is off. The browser session cookie defaults to eight hours,
   the OAuth access token to one hour in either refresh mode, and the static
   refresh token to 30 days when issued. See the

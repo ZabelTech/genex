@@ -118,8 +118,8 @@ against the same commit.
   all three overrides. Limit claims to the repository settings.
 - [ ] Reconcile the always-on description in the
   [original deployment spec](../implemented/public-mcp-deploy.spec.md)
-  with the idle-stop configuration in both Fly files, including
-  [fly.rz2.toml](../../fly.rz2.toml). Record which guidance is superseded.
+  with the idle-stop configuration in
+  [fly.toml](../../fly.toml). Record which guidance is superseded.
   Describe interrupted work and the difference between selecting a
   published genome and showing an incomplete job.
 - [ ] Link the current [candidate commands](../../tests/README.md#candidate-checks)

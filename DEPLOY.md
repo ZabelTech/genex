@@ -7,7 +7,7 @@ auth on one Fly machine per app, with the reference/corpus data on a volume.
 The checked-in configuration allows the machine to stop when idle and start on
 an incoming request. See the [deployment spec](specs/implemented/public-mcp-deploy.spec.md).
 
-Artifacts: `Dockerfile`, `.dockerignore`, `entrypoint.sh`, `fly.toml`, `fly.rz2.toml`.
+Artifacts: `Dockerfile`, `.dockerignore`, `entrypoint.sh`, `fly.toml`.
 
 ## Layout
 
@@ -51,7 +51,7 @@ files already, so they need no build.
 |---|---|---|
 | 6 | **Operator step before upload** — stage sites and index as described in §3, or run `FREQ_ONLY=1 bash setup.sh` | the prepared 1000 Genomes sites file | ~1.4 GB download, 881 MB + 2.2 MB index. Uploads skip missing default sites and have no population frequencies. |
 | 7 | `build_allele_freq.py --genome uploads/<id>/result.sqlite`, per genome | 4 to 5 minutes. The genome file grows by about 275 MB |
-| 8 | `build_genome_summary.py --genome uploads/<id>/result.sqlite`, per genome | **not optional in practice**: without it `genome_summary` takes 20.7 s on a real genome, and `lineage` pays a bounded probe instead of the stored statistics. 29 s to run on rz2. The "well under a second" this used to claim did **not** hold there: with a valid cache (`meta.genome_summary_stats`, row_count matching `variants` exactly) the tool still answers in **2.8 s warm**, so the remaining cost is in the other sections, not the variant scan |
+| 8 | `build_genome_summary.py --genome uploads/<id>/result.sqlite`, per genome | **not optional in practice**: without it `genome_summary` takes 20.7 s on a real genome, and `lineage` pays a bounded probe instead of the stored statistics. 29 s to run. The "well under a second" this used to claim did **not** hold on a deployed genome: with a valid cache (`meta.genome_summary_stats`, row_count matching `variants` exactly) the tool still answers in **2.8 s warm**, so the remaining cost is in the other sections, not the variant scan |
 
 **Checks only real data can make.** Each of these found a defect during this
 release, which is why they are listed rather than assumed.
@@ -124,7 +124,7 @@ override before upgrading. A positive integer in seconds wins in either
 refresh mode. Unset, empty, malformed or nonpositive values use one hour.
 Setting `31536000` restores the old year-long exposure for new tokens.
 
-- Both Fly files enable `GENOSCOPE_AS_REFRESH_ENABLED=1`. The application
+- `fly.toml` enables `GENOSCOPE_AS_REFRESH_ENABLED=1`. The application
   defaults to off. Refresh-capable connectors should use `expires_in` to
   renew at `/token` before expiry and store the refresh credential securely.
   The pinned package returns the same static token even with
@@ -401,7 +401,7 @@ available. Check `/current` for `selection_state` and `active_job_id`. The
 `job_id` field can point to an unfinished upload while MCP continues to serve
 the previous activation. Direct mode overrides the registry.
 
-The single-machine idle-stop settings in both Fly files supersede the
+The single-machine idle-stop settings in `fly.toml` supersede the
 deployment spec's original always-on guidance. The app makes best-effort public
 `/health` requests through the Fly proxy while annotation or a PRS refresh runs.
 A stop or restart interrupts in-memory work. On restart, completed jobs recover
@@ -842,7 +842,7 @@ Web startup checks the served genome against the installed catalog. A
 has a usable cached result. The `prs_precomputed` error reports whether
 a refresh started or was already running. In either case, check progress
 before retrying. If no refresh started, retry the query and investigate a persistent
-error using the steps below. One refresh on rz2 took 112 minutes for about 2,700
+error using the steps below. One refresh took 112 minutes for about 2,700
 scores. Duration varies with the inputs and any wait for another writer.
 
 1. Check `uploads/<id>/prs_refresh.log` for `started`, `succeeded`,
@@ -936,12 +936,7 @@ A merge alone releases nothing. After the migration you can set the repository v
 `DEPLOY_ON_MERGE` to `true`. Every merge is then released as soon as its tests pass.
 Unset it before you merge a change that needs a migration.
 
-The workflow releases the app in `fly.toml`. Release `fly.rz2.toml` from a clean checkout
-of the same commit:
-
-```sh
-fly deploy -c fly.rz2.toml --build-arg GIT_COMMIT_SHA="$(git rev-parse HEAD)"
-```
+The workflow releases the app in `fly.toml`.
 
 To go back, restore the previous image together with its own volume
 ([step 4](#4-verify-switch-and-roll-back)). Reverting the code alone does not undo a
