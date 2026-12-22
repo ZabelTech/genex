@@ -17,7 +17,7 @@ from .errors import GenoscopeError, NotFound, ReconnectRequired
 from .sqlite_checks import has_table
 
 
-PRS_POLICY_VERSION = 2  # Trait winners use exact supported fractions.
+PRS_POLICY_VERSION = 3  # Full-panel support and disputed trait winners.
 PGX_POLICY_VERSION = 1
 
 
@@ -92,6 +92,10 @@ class CatalogReads:
         # A session-local corpus must still pass its permission/identity checks
         # on each lookup, even when it was available at bind.
         if label == "pubmed" and not configured_path:
+            path = ""
+        # Absence is a bound view too. Never open a file that appears in
+        # the gap between this check and SQLite's open.
+        if version.stamp[0] is None:
             path = ""
         try:
             db = config.open_catalog(label, path)

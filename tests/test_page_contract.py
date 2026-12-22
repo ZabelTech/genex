@@ -106,6 +106,18 @@ class DiscoverySources(World):
                 self.assertEqual([i.id for i in page.insights if i.evidence.associations],
                                  ["rs101"] if lens in ("surprising", "good_news", "highlights") else [])
 
+    def test_disputed_trait_note_is_preserved_once_in_both_score_lenses(self):
+        self.world(prs=_PRS_MINI)
+        scores = asyncio.run(tools.polygenic_scores()).model_copy(update={"disputed_traits": 2})
+        with patch.object(discovery.prs_feature, "read_scores", return_value=scores):
+            for lens in ("polygenic_extremes", "highlights"):
+                with self.subTest(lens=lens):
+                    page = _discover(lens=lens)
+                    disputed = [n for n in page.notes if "disputed trait" in n]
+                    self.assertEqual(len(disputed), 1)
+                    self.assertIn("2 disputed trait(s)", disputed[0])
+                    self.assertIn("polygenic_scores(best_per_trait=False)", disputed[0])
+
     def test_replacement_does_not_change_fun(self):
         self.world(gwas=[_HEIGHT])
         first = _discover(lens="fun", limit=3)
@@ -367,10 +379,11 @@ class MirrorSchedules(World):
         def guarded(*args, **kwargs):
             gate.wait()
             gate.wait()
-            result = read(*args, **kwargs)
-            gate.wait()
-            gate.wait()
-            return result
+            try:
+                return read(*args, **kwargs)
+            finally:
+                gate.wait()
+                gate.wait()
 
         with (ThreadPoolExecutor(max_workers=1) as pool,
               patch.object(config, "connect_ro", side_effect=observe),

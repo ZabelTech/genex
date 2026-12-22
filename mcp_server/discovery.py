@@ -682,6 +682,10 @@ def _discover_genotype_lenses(
 def _prs_notes(out: PrsOut) -> tuple[list[str], bool]:
     """These exclusions and warnings also survive shortfall filtering in highlights."""
     notes = []
+    if out.disputed_traits:
+        notes.append(f"{out.disputed_traits} disputed trait(s) have equally competitive scores "
+                     "in opposite tails across the supported completions. Inspect both scores "
+                     "with polygenic_scores(best_per_trait=False).")
     unsupported = sum("unsupported_rank" in f.caveats for f in out.factors)
     if unsupported:
         notes.append(f"Percentiles withheld for {unsupported} score(s) with insufficient "
