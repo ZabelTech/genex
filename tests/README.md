@@ -22,6 +22,7 @@ methods while keeping shared fixtures together. For a CI reproduction,
 check out the recorded commit, match the logged versions and use the exact
 rerun command from `test-results/versions.json`.
 
+Each suite worker has 40 minutes to complete under coverage.
 Each runner gets a new directory containing only tracked working files.
 Stage new tests, sources and fixtures before running. The runner excludes
 `.env`, root data, references and uploads, resets the environment and

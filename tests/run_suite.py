@@ -174,7 +174,7 @@ def run(args, tmp):
         shutil.copytree(tmp / "source", repo)
         env = environment(repo, seed, name)
         cmd = [sys.executable, "-m", "tests.run_suite", "--worker", name, *sys.argv[1:]]
-        status = subprocess.run(cmd, cwd=repo, env=env, timeout=1200)
+        status = subprocess.run(cmd, cwd=repo, env=env, timeout=40 * 60)
         report = repo / f"{name}.json"
         if not report.is_file():
             continue
