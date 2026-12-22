@@ -731,7 +731,7 @@ def _discover_prs(
     notes, outdated = _prs_notes(out)
     scored = [f for f in out.factors if f.selection_eligible]
     grade = {f.score_id: trait_rules.prs_grade(f) for f in scored}
-    traits = trait_rules.collapse_best_per_trait(scored, lambda f: grade[f.score_id])  # (kept, K)
+    traits = trait_rules.collapse_best_per_trait(out.factors, trait_rules.prs_grade)
     tails = [(f, k) for f, k in traits
              if f.percentile is not None and score_stability.rank_class(f.percentile) != "central"]
     n = len(traits)
