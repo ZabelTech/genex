@@ -117,6 +117,9 @@ class SiteTests(unittest.TestCase):
 
 
 class DosageTests(unittest.TestCase):
+    def test_comma_separated_other_alleles_preserve_dosage_and_palindromic_flag(self):
+        self.assertEqual(scoring.effect_dosage(["T", "C"], "T", "C,A"), (1, True))
+
     def test_strand_kind_and_palindromes(self):
         dose = scoring.effect_dosage
         self.assertEqual(dose(["G", "A"], "G", "A", ("A", "G")), (1, False))
