@@ -629,7 +629,7 @@ In-place PRS refresh is supported for a verified database on the working copy.
   reference distributions on a catalog copy using the panel procedure
   below with `--force --fill-eaf` and the correct population. Never just
   edit the stamp. Old distributions withhold percentiles even after genome
-  refresh. Genome coverage version **4** requires a new precompute even
+  refresh. Genome coverage version **5** requires a new precompute even
   with an unchanged v4 catalog. After final catalog installation and
   frequency updates, run the following for each verified result, including
   retained and direct results. Replace the PRS path for an override.

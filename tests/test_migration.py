@@ -52,6 +52,37 @@ class MigrationTests(unittest.TestCase):
             self.assertEqual(rolled_back.job_id, "B")
             self.assertNotEqual(selected.generation, rolled_back.generation)
 
+    def test_cleanup_retry_after_busy_job_preserves_and_then_clears_selection(self):
+        import os
+
+        from fastapi.testclient import TestClient
+
+        self.enterContext(patch.object(webapp, "UPLOADS", self.uploads))
+        self.enterContext(patch.object(webapp, "_jobs", {}))
+        self.enterContext(patch.dict(os.environ, GENOME_DB="", GENOSCOPE_REQUIRE_AUTH="0"))
+        selected = publication.publish(self.stage("Active", "pending"))
+        inactive = self.stage("Queued")
+        webapp._set("Queued", state="queued")
+        client = TestClient(webapp.app)
+        self.addCleanup(client.close)
+
+        before = manifest(self.uploads)
+        response = client.post("/clean")
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("still running", response.json()["detail"])
+        self.assertEqual(manifest(self.uploads), before)
+        self.assertEqual(publication.resolve(self.uploads), selected)
+        self.assertEqual(client.get("/current").json()["active_job_id"], "Active")
+
+        webapp._set("Queued", state="done")
+        response = client.post("/clean")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"ok": True, "removed": 2})
+        self.assertFalse(inactive.exists())
+        self.assertFalse((self.uploads / "Active").exists())
+        self.assertEqual(client.get("/current").json()["selection_state"], "cleared")
+        self.assertEqual(client.post("/clean").json(), {"ok": True, "removed": 0})
+
     def test_coverage_origins_bind_publication_refresh_and_export(self):
         import os
         from fastapi.testclient import TestClient
