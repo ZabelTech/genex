@@ -138,13 +138,11 @@ The spec's "Genotype determination" case 3, the undetermined-note token order, t
 order and the test list were amended by the orchestrator after the plan was approved, so
 the plan needs the matching step and tests.
 
-Measured read-only on the production genome (EUR): 5 panel traits have a het row, 3 a
-hom-alt row (ACTN3, ADH1B, SLC45A2) and 11 no row. For the 11, EUR `(ref;ref)`
-frequencies are 0.13 to 1.0 where `pop_freq` has rows (9 of 11; rs671 and rs61729907 have
-none), so none is blocked, and the raw DeepVariant VCF (6,233,226 records, 1,517,891
-RefCall) holds no record at any of the 11 positions. `pop_freq.genotype` is written
-`A;G` (alleles sorted, no brackets). ACTN3's genome row carries rsID `rs1857733425`, not
-the panel's `rs1815739`: the join must be by position, as the spec says.
+Measured read-only on one production genome: the guard blocks none of its assumed
+references, and the raw DeepVariant VCF holds no record at any of these positions. Two
+panel sites (rs671 and rs61729907) have no `pop_freq` rows. `pop_freq.genotype` is written
+`A;G` (alleles sorted, no brackets). A genome row at rs1815739 can carry rsID
+`rs1857733425`: the join must be by position, as the spec says.
 
 ## D11. Delivered panel (orchestrator, 2026-12-10)
 

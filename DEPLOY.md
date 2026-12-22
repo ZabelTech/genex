@@ -43,14 +43,14 @@ files already, so they need no build.
 | 3 | `build_gwas.py --download` | `data/gwas.db` | compare `pairs`, `rsids` and `rows_no_pmid` against the previous build: the count should **fall**, because the UK Biobank cohort check now recognises six more spellings |
 | 4 | `build_finer_ancestry.py all --work <dir outside the repo> --ld-regions none` | `data/finer_ancestry.db` | 14.4 GiB download and ~20 GB free for the work dir; **the database itself is 4.3 MB** (20,000 markers, 26 populations, 13 groups). 6 h 17 m measured end to end on rz1 2026-12-13, the `clustered_dropout` measure stage being 7,461 s of it. **Needs a machine named by the owner.** Until it runs, `lineage()`'s finer-ancestry section reports itself not installed |
 | 5 | `build_gene_lookup.py --dbsnp ref/dbsnp_GRCh37_chr.vcf.gz --snpedia data/snpedia.db` | updates `snpedia.db` | 15–20 min dbSNP scan. **Until this runs**, `gene_lookup` keeps one symbol per variant, so a finding whose *second* gene is on the ACMG list can still be shown as light |
-| 5b | **Automatic since 2026-12-14** — `prepare_catalogs.py`, run as the `catalogs` phase of every genome job. Manually: `python3 prepare_catalogs.py --skip-sites` | adds `genoset_attrs` to `snpedia.db` | seconds; reads `snpedia_pages` in the same file, no network. **Check `genoset_attrs` exists before shipping**: rz2's seeded `snpedia.db` had every other table but this one, so `query_findings(genoset=…)` errored with "genoset table not built" and `query_findings()` silently returned no genoset findings at all — on the rz2 genome that hid three real ones (gs144, gs191 impaired NSAID drug metabolism, gs325). Deriving it on a copy and `mv`-ing the result in avoids writing the live file, which `derive_genosets` does with `journal_mode=OFF`. 284 genosets parsed, 262 with criteria |
+| 5b | **Automatic since 2026-12-14** — `prepare_catalogs.py`, run as the `catalogs` phase of every genome job. Manually: `python3 prepare_catalogs.py --skip-sites` | adds `genoset_attrs` to `snpedia.db` | seconds; reads `snpedia_pages` in the same file, no network. **Check `genoset_attrs` exists before shipping**: one seeded `snpedia.db` had every other table but this one, so `query_findings(genoset=…)` errored with "genoset table not built" and `query_findings()` silently returned no genoset findings at all. Deriving it on a copy and `mv`-ing the result in avoids writing the live file, which `derive_genosets` does with `journal_mode=OFF`. 284 genosets parsed, 262 with criteria |
 
 **On the box, after the volume is seeded.**
 
 | # | Step | Cost |
 |---|---|---|
 | 6 | **Operator step before upload** — stage sites and index as described in §3, or run `FREQ_ONLY=1 bash setup.sh` | the prepared 1000 Genomes sites file | ~1.4 GB download, 881 MB + 2.2 MB index. Uploads skip missing default sites and have no population frequencies. |
-| 7 | `build_allele_freq.py --genome uploads/<id>/result.sqlite`, per genome | 4 m 38 s measured; 3 m 47 s on rz2 (4,870,614 rows, 4,072,980 with a frequency, 797,622 not in the sites file). The genome file grows 486 MB → 761 MB (504 → 779 MB on rz2) |
+| 7 | `build_allele_freq.py --genome uploads/<id>/result.sqlite`, per genome | 4 to 5 minutes. The genome file grows by about 275 MB |
 | 8 | `build_genome_summary.py --genome uploads/<id>/result.sqlite`, per genome | **not optional in practice**: without it `genome_summary` takes 20.7 s on a real genome, and `lineage` pays a bounded probe instead of the stored statistics. 29 s to run on rz2. The "well under a second" this used to claim did **not** hold there: with a valid cache (`meta.genome_summary_stats`, row_count matching `variants` exactly) the tool still answers in **2.8 s warm**, so the remaining cost is in the other sections, not the variant scan |
 
 **Checks only real data can make.** Each of these found a defect during this
@@ -63,16 +63,13 @@ release, which is why they are listed rather than assumed.
 3. **A clinician's eye on the CYP3A5 line.** Its comparator is the modal allele
    paired with itself, not the population-typical phenotype; it is the one gene
    whose behaviour the fix changed.
-4. **`lineage()`'s four sections** (verified once on the real genome: maternal
-   H2a1c, paternal I-DF29, 5 of 13 archaic items carried; 1.6 s warm). Finer
-   ancestry reported itself not installed until 2026-12-14; with the catalog in
-   place it places this genome in group **CEU+GBR at confidence 0.933** using
-   19,532 of 20,000 markers, and `lineage()` answers in 2.2 s.
+4. **`lineage()`'s four sections**, each with a result or the reason for none.
+   With the finer-ancestry catalog in place `lineage()` answers in 2.2 s.
 5. **The documented examples** in the docstrings, `skills/genoscope/SKILL.md`
    and `recipes.md`, run against the deployment.
 6. **The callable-track scan time** for finer ancestry on a real genome: measured
-   2026-12-14 on rz2 at **~1 s** (975-1000 ms over two runs, 19,532 markers used,
-   468 missed). The data document still records it as not measured.
+   2026-12-14 at **~1 s** (975-1000 ms over two runs). The data document still
+   records it as not measured.
 
 ## 1. One-time setup
 

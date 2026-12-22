@@ -143,7 +143,7 @@ does not have.
 - On the real production genome (measured read-only on 2026-12-10): 1,445 carried
   SNPedia genotype findings (431 with magnitude >= 1; 93 Good, 267 Bad), no firing
   genosets, 2,051 polygenic scores with coverage >= 0.9, 157,908 articles in the
-  per-genome corpus, ancestry EUR at confidence 1.0. The raw VCF behind it had about
+  per-genome corpus. The raw VCF behind it had about
   4.7 million PASS records including chrY (7,451) and chrM (10).
 - The ingest pipeline PASS-filters and splits multi-allelic records
   (`annotate_vcf.sh`), so `filter` is PASS on every stored row.

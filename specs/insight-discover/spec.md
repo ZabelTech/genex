@@ -713,7 +713,7 @@ Product and domain review remains open for stable class selection and the suppli
 
 ### Calibration (read-only, one genome, `genoscope-rz` deployment; sanity check, not constants)
 
-- Ancestry EUR, confidence 1.0. 1,445 carried findings, 431 with magnitude >= 1; no genoset
+- 1,445 carried findings, 431 with magnitude >= 1; no genoset
   fired, so genoset paths need fixtures. Citation coverage 99.5% of cited PMIDs in corpus;
   grade D comes from pages citing nothing (29 of 431).
 - Grades (magnitude >= 1): A 188, B 96, C 118, D 29. A is common (44%), so the proxy-limit

@@ -95,7 +95,7 @@ clients drop server `instructions`), and until now results steer only on errors.
   `_infer_ancestry()` (NotFound without `pop_freq`); pubmed `articles` table.
 - Production genome (measured 2026-12-10): ~4.9 million variant rows in ~500 MB; 1,445
   carried SNPedia genotypes (431 with magnitude >= 1: 93 Good, 267 Bad), no firing
-  genosets, 2,051 scores at coverage >= 0.9, 157,908 articles, ancestry EUR at 1.0.
+  genosets, 2,051 scores at coverage >= 0.9, 157,908 articles.
 
 ## Decisions taken in this spec
 

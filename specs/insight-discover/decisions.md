@@ -78,7 +78,6 @@ Measured with the deployed code's own internals (`_infer_ancestry`, `_query_find
 `_polygenic_scores`) and the spec's grade rules. These numbers describe one genome; use
 them as a sanity check, not as constants.
 
-- Ancestry: EUR, confidence 1.0 (10,855 markers).
 - Carried SNPedia genotype findings: 1,445; with magnitude >= 1: 431. **No genoset fired**
   for this genome, so genoset paths must be exercised by fixtures, not assumed from data.
 - Citation coverage: 9,971 distinct cited PMIDs, 9,921 (99.5%) present in the per-genome
@@ -92,7 +91,7 @@ them as a sanity check, not as constants.
     would be 28 candidates (B: 22).
   - `good_news`: 93 candidates; A 43 [39], B 62 [54], C 88 [78], D 93 [82].
   - `risks`: 267 candidates; A 124 [104], B 184 [154], C 250 [210], D 267 [224].
-- Polygenic scores: 2,051 scores with coverage >= 0.9, all with a EUR percentile; 65
+- Polygenic scores: 2,051 scores with coverage >= 0.9, all with a percentile; 65
   `homref_sensitive` dropped; 1,986 scores collapse to 404 traits. In the 5% tails: 44
   traits, against 40.4 expected by chance. So being in a tail is, in aggregate, exactly
   what chance predicts; `base_rate` is essential, not decoration.

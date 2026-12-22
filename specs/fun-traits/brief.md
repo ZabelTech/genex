@@ -141,8 +141,8 @@ claims) are excluded and listed as excluded with the reason.
   several rows.
 - Rarity source: `pop_freq(rsid, population, genotype, freq)` in `data/snpedia.db`
   (SNPedia HapMap tables, superpopulations), read by discover's rarity helpers.
-- The production genome (read-only check on 2026-12-10): ancestry EUR at confidence
-  1.0; no `callable_regions` table is assumed to be present yet.
+- The production genome (read-only check on 2026-12-10): no `callable_regions` table is
+  assumed to be present yet.
 - Example of why strand and reference matter: for lactase persistence (rs4988235) the
   literature usually names alleles on the opposite strand from GRCh37 plus. A wrong
   strand or direction silently inverts the answer, so every panel entry needs alleles

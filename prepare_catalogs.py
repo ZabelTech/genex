@@ -6,10 +6,9 @@ Two prerequisites are covered, both idempotent and both cheap to check:
 
 * **`genoset_attrs` in `snpedia.db`** — derived from `snpedia_pages` in the same file by
   `build_snpedia_db.derive_genosets`, no network. A seeded `snpedia.db` can arrive with
-  every other table but this one: that is how rz2 shipped, and the cost was silent —
-  `query_findings(genoset=...)` answered "genoset table not built" while a plain
-  `query_findings()` returned no genoset findings at all, hiding three real ones on that
-  genome (gs144, gs191 impaired NSAID drug metabolism, gs325).
+  every other table but this one, and the cost is silent —
+  `query_findings(genoset=...)` answers "genoset table not built" while a plain
+  `query_findings()` returns no genoset findings at all.
 * **The prepared 1000 Genomes sites file** — made by `setup.sh` step 6. Without it
   `build_allele_freq.py` exits 2 ("nothing to do") and the genome quietly gets no
   population allele frequencies at all, which is the failure this script exists to stop.

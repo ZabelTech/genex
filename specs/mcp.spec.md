@@ -147,9 +147,8 @@ stores each rsID's `StabilizedOrientation` (plus/minus) in `genotype_attrs`;
 deterministic, this is correct for palindromic A/T and C/G SNPs — **no homozygote
 false positives** — and recovers genuine strand flips — **no false negatives** —
 wherever orientation is known; unknown orientation falls back to a direct compare.
-Verified on the real genome (78% of minus-orientation entries are the complement
-of the genome's alleles, e.g. rs237025 SNPedia (C;T) minus ↔ genome G/A → finding
-(C;T)). NOTE: an earlier reverse-complement-either-way attempt was wrong — it
+For example a minus-orientation page `(C;T)` matches a genome call `G/A`.
+NOTE: an earlier reverse-complement-either-way attempt was wrong — it
 produced false-positive matches for palindromic homozygotes; the orientation
 approach fixes that. Covered by FP/FN unit tests.
 

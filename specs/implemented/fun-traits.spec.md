@@ -423,10 +423,9 @@ Cases, in order:
    per-site missed-call rate in 30x short-read data), the trait is undetermined with reason
    `implausible_reference` and is not returned. If no frequency is available (no resolved
    population, no `pop_freq` table, or no row for that rsID, population and genotype) the
-   assumption stands with its caveat. Measured on the production genome (EUR): 11 of the 18
-   panel traits are assumed references; their `(ref;ref)` EUR frequencies range from 0.13 to
-   1.0, two have no `pop_freq` rows (rs671, rs61729907), none is blocked by the guard, and the
-   raw DeepVariant VCF holds no record at all at any of the 11 sites (no filtered-out call).
+   assumption stands with its caveat. Two panel sites have no `pop_freq` rows (rs671,
+   rs61729907). On one production genome the guard blocked no assumed reference, and the raw
+   DeepVariant VCF held no record at any of these sites (no filtered-out call).
 
 **`_looks_like_wgs(conn)`.** True iff both hold: (a) total variant rows >=
 `_WGS_MIN_VARIANTS = 2_000_000` (named module constant), taken from the genome `meta` key
