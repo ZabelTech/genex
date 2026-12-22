@@ -985,13 +985,13 @@ class GradeRuleTests(unittest.TestCase):
         self.assertTrue(s.endswith("; low coverage (below 0.95)"))
 
 
-def _tail_specs():
-    """Every trait in a tail so discover drops nothing; several multi-score traits."""
-    return [_spec("PGS001", "Trait One", "EFO_1", 2), _spec("PGS002", "Trait One", "EFO_1", 99),
-            _spec("PGS003", "Trait One", "EFO_1", 98),
-            _spec("PGS004", "Trait Two", "EFO_2", 97), _spec("PGS005", "Trait Two", "EFO_2", 3),
+def _tail_specs(*, disputed=False):
+    """Five traits, with three multi-score groups whose directions we can reverse."""
+    return [_spec("PGS001", "Trait One", "EFO_1", 2), _spec("PGS002", "Trait One", "EFO_1", 99 if disputed else 1),
+            _spec("PGS003", "Trait One", "EFO_1", 98 if disputed else 2),
+            _spec("PGS004", "Trait Two", "EFO_2", 97), _spec("PGS005", "Trait Two", "EFO_2", 3 if disputed else 96),
             _spec("PGS006", "Trait Six", "EFO_6", 1),
-            _spec("PGS007", None, "EFO_Y,EFO_X", 96), _spec("PGS008", None, "EFO_X, EFO_Y", 4),
+            _spec("PGS007", None, "EFO_Y,EFO_X", 96), _spec("PGS008", None, "EFO_X, EFO_Y", 4 if disputed else 97),
             _spec("PGS009", "no efo", None, 99)]
 
 
@@ -1013,6 +1013,25 @@ class BestPerTraitTests(unittest.TestCase):
         kw.setdefault("limit", 100)
         with use(paths or self.paths):
             return run(polygenic_scores(**kw))
+
+    def test_opposite_tails_preserve_details_and_withhold_only_disputed_traits(self):
+        from mcp_server.tools import discover
+
+        with tempfile.TemporaryDirectory() as root:
+            paths = build_world(root, prs=_tail_specs(disputed=True))
+            details = self.ps(paths)
+            collapsed = self.ps(paths, best_per_trait=True)
+            with use(paths):
+                discovery = run(discover(lens="polygenic_extremes", min_evidence="D", limit=100))
+        self.assertEqual(details.disputed_traits, 3)
+        self.assertEqual({f.score_id: f.percentile for f in details.factors}, {
+            "PGS001": 2, "PGS002": 99, "PGS003": 98, "PGS004": 97, "PGS005": 3,
+            "PGS006": 1, "PGS007": 96, "PGS008": 4, "PGS009": 99})
+        self.assertEqual((collapsed.disputed_traits, collapsed.total_matches), (3, 2))
+        expected = {"PGS006", "PGS009"}
+        self.assertEqual({f.score_id for f in collapsed.factors}, expected)
+        self.assertEqual({i.id for i in discovery.insights}, expected)
+        self.assertTrue(any("3 disputed trait(s)" in note for note in discovery.notes))
 
     def test_equals_discover_choice(self):
         """The brief's requirement: best_per_trait keeps the score discover keeps for each
