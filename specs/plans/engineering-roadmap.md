@@ -14,6 +14,10 @@ batch on a new candidate. PROFILE reached a refresh-time lookup failure on
 `381e361`. The operator prioritized the read-availability repair before further
 timing comparisons. The earlier LOAD hold remains open.
 
+The [implementation status and offline examples](../../docs/engineering-status.md)
+record the five follow-on decisions, including the test-only scope for
+upload removal and the outstanding measurement and image checks.
+
 The [correctness and maintainability roadmap](maintainability-roadmap.plan.md)
 addresses the review of `9d60ca7`. It includes a corrective release, a
 [task list](maintainability-tasks.json) and ten checks for reassessment.

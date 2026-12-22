@@ -71,3 +71,16 @@ A lowercase comma case alone fails if delimiter parsing breaks, case normalizati
 Startup has 14 oracle scenarios and 12 source states. Dosage has 46 case IDs and 22 source states. Both paired targeted replays use different fixed orders, including unchanged B, singles, interactions, harmless rewrites, competing diagnoses and residual repairs. Arms use at most four startup assertions or eight dosage input-result pairs. The proposed startup cases share setup across two assertions. Wider suite counts and offline runner limits are separate from those matched counts. The trial measures functional detections only. Independent review of the final integration revision is a separate acceptance step.
 
 The retained startup test passed on B and both equivalent rewrites, and failed on the wrong selection and merge cases. The new dosage assertion passed on B and both equivalent rewrites, and failed with comma recognition removed. The focused run on integration base `cdfed35` passed 20 tests. That base includes the transient SQLite read-lock change around verified selection. The startup regression passed with that change, and the dosage helper has the same source as B. The retained checks also passed from a Git-free source snapshot.
+
+A separate reviewer on `ce0f4df` recorded predictions and an unseen dosage
+case before opening the replay key. The regrade confirmed 3/4 startup
+detections on B and 11/15 dosage detections on the integrated code. Both
+equivalent edits passed for each surface. The new adverse case changed a
+withheld dosage into a reported dosage while all eight submitted assertions
+still passed. The retained candidate tests passed.
+
+The original startup proposal cannot be scored against the integrated
+revision. Its publication stub takes one argument. The real selection call
+now supplies a timeout, so the control errors before reaching its assertion.
+In a separate diagnostic, adapting only the stub signature recovered the ten
+historical outcomes examined. The captured patch keeps its original bytes.
