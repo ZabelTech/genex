@@ -11,6 +11,7 @@ import threading
 import sqlite3
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
@@ -313,15 +314,24 @@ publication.publish(Path(sys.argv[1]))
                 self.assertEqual(webapp.current()["active_job_id"], "Beta")
                 self.assertTrue(all(call.args[0].startswith(selected.as_uri())
                                     for call in connections.call_args_list))
-        with closing(sqlite3.connect(selected)) as writer:
+        with ThreadPoolExecutor(max_workers=4) as pool, closing(sqlite3.connect(selected)) as writer:
             writer.execute("BEGIN EXCLUSIVE")
-            self.assertEqual(config.resolve_selection().state, "busy")
-            with self.assertRaisesRegex(GenoscopeError, "busy"):
-                config.connect_ro("genome")
+            resolving = pool.submit(config.resolve_selection)
+            reading = pool.submit(config.connect_ro, "genome")
+            pinned = pool.submit(before.connect)
             with self.assertRaises(HTTPException) as error:
-                webapp.current()
+                pool.submit(webapp.current).result(timeout=1.5)
             self.assertEqual(error.exception.status_code, 503)
+            self.assertEqual(resolving.result(timeout=5).state, "busy")
+            with self.assertRaisesRegex(GenoscopeError, "busy"):
+                reading.result(timeout=5)
+            with self.assertRaisesRegex(GenoscopeError, "busy") as blocked:
+                pinned.result(timeout=5)
+            self.assertEqual(blocked.exception.__cause__.sqlite_errorcode, sqlite3.SQLITE_BUSY)
         self.assertEqual(config.resolve_selection(), before)
+        with closing(config.connect_ro("genome")) as db:
+            self.assertEqual(dict(db.execute("SELECT * FROM meta"))["publication_id"],
+                             before.publication_id)
 
     def cli(self, action, job, *options, expected=0):
         return in_child("-m", "mcp_server.publication", "--uploads", str(self.uploads),

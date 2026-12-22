@@ -36,7 +36,7 @@ def resolve_selection() -> publication.Selection:
     """Fresh snapshot, independent of any current request."""
     if path := os.environ.get("GENOME_DB"):
         return publication.direct(path)
-    return publication.resolve(SCRIPT_DIR / "uploads")
+    return publication.resolve(SCRIPT_DIR / "uploads", timeout=publication.READ_TIMEOUT)
 
 
 _inputs_resolver = ContextVar[Callable[[], "SessionInputs"] | None](

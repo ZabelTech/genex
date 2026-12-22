@@ -40,6 +40,11 @@ from .errors import GenoscopeError, NotFound
 if TYPE_CHECKING:
     from .admission import Lease
 
+# A PRS refresh can hold an exclusive SQLite lock from a dirty-page spill
+# through commit. Allow data reads to wait on that lock during both selection
+# and use. Status probes and publication operations keep their shorter wait.
+READ_TIMEOUT = 2.0
+_PROBE_TIMEOUT = 0.25
 PUBLICATION_LOCK = ".publication.lock"
 REGISTRY = ".active.json"
 INITIALIZED = ".registry-created"
@@ -111,9 +116,9 @@ def _busy(exc: BaseException | None) -> bool:
         sqlite3.SQLITE_IOERR, sqlite3.SQLITE_CANTOPEN)
 
 
-def _open(path: Path, mode: str = "ro") -> sqlite3.Connection:
+def _open(path: Path, mode: str = "ro", *, timeout: float = _PROBE_TIMEOUT) -> sqlite3.Connection:
     return sqlite3.connect(path.resolve().as_uri() + "?mode=" + mode, uri=True,
-                           timeout=0.25, check_same_thread=False)
+                           timeout=timeout, check_same_thread=False)
 
 
 @dataclass(frozen=True)
@@ -190,16 +195,16 @@ class Selection:
     inode: int | None = None
     device: int | None = None
 
-    def verified(self) -> Selection:
+    def verified(self, *, timeout: float = _PROBE_TIMEOUT) -> Selection:
         """For consumers that need availability before they open their own connection."""
         if self.state in ("active", "direct"):
             try:
-                self.connect().close()
+                self.connect(timeout=timeout).close()
             except GenoscopeError as exc:
                 return replace(self, path=None, state="busy" if _busy(exc.__cause__) else "unavailable")
         return self
 
-    def connect(self) -> sqlite3.Connection:
+    def connect(self, *, timeout: float = READ_TIMEOUT) -> sqlite3.Connection:
         """Verify the actual connection. Never follow a newer activation here."""
         if self.state == "busy":
             raise GenoscopeError("Genome database busy or awaiting recovery", entity="genome",
@@ -216,7 +221,7 @@ class Selection:
         path = Path(self.path)
         try:
             self._verify_file(path)
-            db = _open(path)
+            db = _open(path, timeout=timeout)
             try:
                 db.row_factory = sqlite3.Row
                 require_genome_schema(db)
@@ -312,9 +317,9 @@ def _read_registry(uploads: Path) -> Selection:
         return Selection("unavailable")
 
 
-def resolve(uploads: Path) -> Selection:
+def resolve(uploads: Path, *, timeout: float = _PROBE_TIMEOUT) -> Selection:
     """Resolve and verify only the selected result, including after a restart."""
-    return _read_registry(uploads).verified()
+    return _read_registry(uploads).verified(timeout=timeout)
 
 
 @contextmanager
@@ -541,7 +546,7 @@ def _switch(uploads: Path, job: str, *, publishing: bool, adopt_legacy: bool = F
 
     # A kill here leaves a complete result for explicit recovery and no switch.
     selected = Selection("active", uuid.uuid4().hex, str(path), job, pid, inode)
-    with closing(selected.connect()) as reader:
+    with closing(selected.connect(timeout=_PROBE_TIMEOUT)) as reader:
         _check(reader.execute("PRAGMA quick_check(1)").fetchone()[0] == "ok")
         _sync_directory(path.parent)
         selected._verify_file(path)

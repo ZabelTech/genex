@@ -1,4 +1,5 @@
 """One PRS publisher per genome, including upload vs. background refresh."""
+import asyncio
 import fcntl
 import io
 import multiprocessing
@@ -6,14 +7,18 @@ import os
 import signal
 import sqlite3
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import closing, redirect_stderr, redirect_stdout
+from contextvars import copy_context
 from pathlib import Path
 from unittest.mock import patch
 
 import build_prs_precomputed as builder
-from mcp_server import config, prs_lock, publication
+from mcp_server import config, prs_lock, publication, tools
 from mcp_server.errors import GenoscopeError, NotFound
+from mcp_server.schemas import VariantsOut
 from tests.test_prs import _build_genome, _build_prs
 
 WAIT = 30
@@ -248,6 +253,82 @@ class PrsLockTests(unittest.TestCase):
         self.assertTrue(builder.precompute_fresh(self.genome, self.prs))
         self.assertNotEqual(self.revision(), revision)
         self.assertEqual(self.sidecar.stat().st_ino, lock.st_ino)
+
+    def test_lookup_waits_for_spilled_prs_publication_on_the_same_genome(self):
+        root = Path(self.genome).parent
+        target = root / "uploads" / "Alpha" / "result.sqlite"
+        target.parent.mkdir(parents=True)
+        Path(self.genome).rename(target)
+        self.genome = self.args[1] = str(target)
+        with closing(sqlite3.connect(target)) as db, db:
+            db.execute("INSERT INTO meta VALUES ('published_ns', 'pending')")
+            db.execute("INSERT INTO variants(chrom,pos,ref,alt,gt,filter,dp,gq) "
+                       "VALUES ('chr1',5,'A','G','0/1','PASS',30,99)")
+        selected = publication.publish(target.parent)
+        self.enterContext(patch.object(config, "SCRIPT_DIR", root))
+        self.enterContext(patch.dict(os.environ, GENOME_DB=""))
+        self.expand_cache()
+        self.make_stale()
+        revision = self.revision()
+        session = self.enterContext(config.session_scope())
+        session.initialize()
+
+        def lookup():
+            return asyncio.run(tools.query_variant(chrom="1", pos=5))
+
+        def pinned(selection):
+            with config.genome_scope(selection):
+                return lookup()
+
+        expected = lookup()
+        row, = expected.variants
+        self.assertEqual((row.chrom, row.pos, row.ref, row.alt, row.gt, row.dp, row.gq),
+                         ("chr1", 5, "A", "G", "0/1", 30, 99))
+        worker, publisher = self.start_worker(first=True)
+        self.expect(publisher, "staged")
+        # Confirm actual contention before starting the readers.
+        with closing(sqlite3.connect(target, timeout=0)) as probe:
+            with self.assertRaises(sqlite3.OperationalError) as error:
+                probe.execute("SELECT * FROM meta")
+            self.assertEqual(error.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
+
+        verifying = threading.Semaphore(0)
+        verify = publication.require_genome_schema
+
+        def observe(db):
+            verifying.release()
+            verify(db)
+
+        # Wait until each reader is verifying its own SQLite connection.
+        # Keep the transaction open beyond the old 250 ms busy timeout.
+        with (ThreadPoolExecutor(max_workers=4) as pool,
+              patch.object(publication, "require_genome_schema", observe)):
+            reads = {
+                "session": pool.submit(copy_context().run, lookup),
+                "unscoped": pool.submit(lookup),
+                "pinned": pool.submit(pinned, selected),
+                "direct": pool.submit(pinned, publication.direct(str(target))),
+            }
+            try:
+                for _ in reads:
+                    self.assertTrue(verifying.acquire(timeout=WAIT))
+                finished, _ = wait(reads.values(), timeout=0.4)
+            finally:
+                publisher.send("continue")
+            for mode, future in reads.items():
+                with self.subTest(mode=mode):
+                    result = future.result(timeout=WAIT)
+                    self.assertIsInstance(result, VariantsOut)
+                    self.assertEqual(result, expected)
+                    self.assertNotIn(future, finished)
+
+        self.expect(publisher, ("done", 1))
+        worker.join(WAIT)
+        self.assertEqual(worker.exitcode, 0)
+        self.assertEqual(config.resolve_selection(), selected)
+        self.assertEqual(lookup(), expected)
+        self.assertNotEqual(self.revision(), revision)
+        self.assertEqual(self.rows(), self.fresh)
 
     def test_waiter_rechecks_after_commit(self):
         self.contend(interrupt=False)
