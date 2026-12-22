@@ -137,6 +137,30 @@ class WiringTests(unittest.TestCase):
                 mcp_auth_server.auth_server_routes()
                 self.assertEqual(warning.call_count, expected)
 
+    def test_other_sites_cannot_use_a_server_without_sign_in(self):
+        """Any page open on the same computer could clear the genome. One that points its own
+        domain name at this computer could also read it."""
+        gate = mcp_auth_server.WebappSessionMiddleware(Response("served"))
+        own, other = "http://127.0.0.1:8000", "https://site.example"
+        for base, method, origin, status in (
+            (own, "POST", own, 200), (own, "POST", None, 200),  # its own page and a script
+            ("http://localhost:8000", "POST", "http://localhost:8000", 200),
+            ("http://[::1]:8000", "GET", None, 200),
+            (own, "POST", other, 403), (own, "POST", "null", 403),
+            (own, "POST", "http://127.0.0.1:9000", 403),
+            ("http://site.example:8000", "GET", None, 403),
+            ("http://site.example:8000", "POST", "http://site.example:8000", 403),
+        ):
+            with self.subTest(base=base, method=method, origin=origin):
+                client = TestClient(gate, base_url=base)
+                headers = {"Origin": origin} if origin else {}
+                with env(GENOSCOPE_REQUIRE_AUTH="0"):
+                    self.assertEqual(client.request(method, "/clean", headers=headers).status_code, status)
+                # With a sign-in the server has a public name, and the login decides.
+                with env(GENOSCOPE_REQUIRE_AUTH=None):
+                    self.assertIn(client.request(method, "/clean", headers=headers,
+                                                 follow_redirects=False).status_code, (302, 303, 307, 401))
+
     def test_protected_resource_routes_read_genoscope_env(self):
         with env(GENOSCOPE_OAUTH_ISSUER="https://idp.example",
                  GENOSCOPE_OAUTH_RESOURCE="https://rs.example/mcp"):

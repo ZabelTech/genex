@@ -57,8 +57,9 @@ This gate wraps the whole app: every path except `/health`, the login pages, and
 auth bootstrap (`/.well-known/*`, `/authorize`, `/token`, and `/mcp` which keeps its own
 bearer gate) requires auth; an unauthenticated **browser** GET is **redirected to
 `/login`**, a programmatic request gets `401`. It self-bypasses when
-`GENOSCOPE_REQUIRE_AUTH=0` (local single-user), so the existing local experience is
-unchanged. (`tests/test_webapp_auth.py`.)
+`GENOSCOPE_REQUIRE_AUTH=0` (local single-user). Any website open on the same computer can
+reach such a server, so it then answers `403` to a request with a foreign `Origin` and to a
+domain name in `Host`. Localhost and IP addresses work. (`tests/test_auth_wiring.py`.)
 
 ## 2. Data + tooling — volume and image both grow
 

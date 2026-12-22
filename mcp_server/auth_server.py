@@ -27,6 +27,7 @@ import mcp_oauth
 from mcp_oauth import auth_server as _shared
 from mcp_oauth.auth_server import _main as _main
 from mcp_oauth.auth_server import hash_password, make_session, verify_session
+from starlette.datastructures import Headers
 from starlette.requests import Request
 from starlette.responses import PlainTextResponse, Response
 from starlette.routing import Route
@@ -148,14 +149,30 @@ def webapp_login_routes() -> list[Route]:
 
 
 # ─── webapp gate ────────────────────────────────────────────────────────────
+def _from_another_site(scope: Scope) -> bool:
+    """Whether a page of another site may have sent this request. Browsers name that page in
+    `Origin`. In `Host` they send the address they used. A site can point its own domain
+    name at this computer, but neither localhost nor an IP address."""
+    headers = Headers(scope=scope)
+    host, origin = headers.get("host", ""), headers.get("origin")
+    _, dot, ending = host.partition(":")[0].rpartition(".")
+    return (origin is not None and origin.partition("://")[2] != host) or (
+        dot != "" and not ending.isdigit())
+
+
 class WebappSessionMiddleware(_shared.WebappSessionMiddleware):
     """An access token only reads. Every connected AI app holds one, so replacing or
-    clearing the genome takes the owner's browser session."""
+    clearing the genome takes the owner's browser session. Without a sign-in only
+    pages of this server may ask. The MCP transport checks the same on its own."""
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if (scope["type"] == "http" and scope["method"] not in ("GET", "HEAD")
-                and not scope["path"].startswith("/mcp")):
-            scope = {**scope, "headers": [h for h in scope["headers"] if h[0] != b"authorization"]}
+        if scope["type"] == "http" and not scope["path"].startswith("/mcp"):
+            if not config.require_auth() and _from_another_site(scope):
+                refusal = PlainTextResponse("Without a sign-in, open this server as localhost "
+                                            "or by its IP address.", 403)
+                return await refusal(scope, receive, send)
+            if scope["method"] not in ("GET", "HEAD"):
+                scope = {**scope, "headers": [h for h in scope["headers"] if h[0] != b"authorization"]}
         await super().__call__(scope, receive, send)
 
 

@@ -258,9 +258,9 @@ def test_connect_page_has_a_tab_per_assistant_with_the_mcp_address():
     request, never hard-coded): whichever assistant the person picks, the address
     to paste, `/mcp` suffix included, is right there."""
     r = TestClient(webapp.app).get(
-        "/connect", headers={"host": "genome.example", "x-forwarded-proto": "https"})
+        "/connect", headers={"host": "192.0.2.7:8443", "x-forwarded-proto": "https"})
     assert r.status_code == 200, r.status_code
-    html, url = r.text, "https://genome.example/mcp"
+    html, url = r.text, "https://192.0.2.7:8443/mcp"
     tabs = re.findall(r'<button[^>]*role="tab"[^>]*>([^<]+)</button>', html)
     assert tabs == ["Claude", "ChatGPT", "Gemini"], tabs
     assert re.search(r'id="tab-claude"[^>]*aria-selected="true"', html)
