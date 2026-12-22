@@ -17,7 +17,7 @@ from .errors import GenoscopeError, NotFound, ReconnectRequired
 from .sqlite_checks import has_table
 
 
-PRS_POLICY_VERSION = 4  # Extreme directions require explicit panel evidence.
+PRS_POLICY_VERSION = 5  # Many unread weights are judged by their likely range.
 PGX_POLICY_VERSION = 2  # A deleted defining site is undetermined.
 
 

@@ -636,11 +636,15 @@ In-place PRS refresh is supported for a verified database on the working copy.
   `build_prs_models.py`, preserving the category map. Check skipped scores
   and dropped rows. Use the original imports when the prior catalog has no
   verified source digests.
-- The shared panel scoring version is **5**. Rebuild older or changed
+- Import the PGS files again for catalogs built before scoring version 6.
+  Rows with a dominant, recessive or interaction weight are now left out, and
+  the catalog did not record these flags. Use a fresh database or `--force`.
+  `--incremental` skips scores that are already present.
+- The shared panel scoring version is **6**. Rebuild older or changed
   reference distributions on a catalog copy using the panel procedure
   below with `--force --fill-eaf` and the correct population. Never just
   edit the stamp. Old distributions withhold percentiles even after genome
-  refresh. Genome coverage version **5** requires a new precompute even
+  refresh. Genome coverage version **6** requires a new precompute even
   with current panel distributions. After final catalog installation and
   frequency updates, run the following for each verified result, including
   retained and direct results. Replace the PRS path for an override.

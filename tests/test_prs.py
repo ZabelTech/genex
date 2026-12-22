@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import gzip
+import io
 import json
 import math
 import os
@@ -24,7 +25,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import closing, nullcontext
+from contextlib import closing, nullcontext, redirect_stderr
 from pathlib import Path
 from unittest import mock
 
@@ -385,6 +386,27 @@ class PrsBuildTests(unittest.TestCase):
             ids = [r[0] for r in c.execute("SELECT score_id FROM prs_scores")]
             c.close()
             self.assertEqual(ids, ["PGS_TEST"])      # PGS_SKIP (weight_type=NR) dropped
+
+    def test_weights_that_are_not_additive_are_left_out_and_counted_as_missing(self):
+        """A dominant weight counts once for one or two copies, a recessive one only for
+        two. The sum added both per copy. No column stores the model of a row, so such a
+        row cannot be scored. The published total must still contain it."""
+        flags = "is_dominant\tis_recessive\tis_interaction"
+        head, _, _ = _SCOREFILE.partition("rsID")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "PGS_TEST.txt")
+            with open(path, "w") as fh:
+                fh.write(head.replace("variants_number=3", "variants_number=6")
+                         + f"hm_chr\thm_pos\teffect_allele\tother_allele\teffect_weight\t{flags}\n"
+                         + "1\t100\tG\tA\t1\tFalse\tFALSE\t\n1\t200\tG\tA\t1\tTrue\tFalse\tFalse\n"
+                           "1\t300\tG\tA\t1\tFalse\tTRUE\tFalse\n1\t400\tG\tA\t1\tFalse\tFalse\tTrue\n"
+                           "1\t500\tG\tA\t1\t\t\t\n1\t600\tG\tA\t1\ttrue\t\t\n")
+            errors = io.StringIO()
+            with redirect_stderr(errors):
+                meta, rows = build_prs_models.parse_scorefile(path)
+        self.assertEqual([row["pos"] for row in rows], [100, 500])
+        self.assertEqual(meta["variants_number"], "6")
+        self.assertIn("dropped 4/6 rows", errors.getvalue())
 
     def test_end_to_end_build_and_query(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -365,6 +365,43 @@ class Builders(unittest.TestCase):
                     expected["complete"] = True
                 self.assertEqual(payload, expected)
 
+    def test_rows_without_genotype_or_frequency_are_left_out_of_the_panel(self):
+        # The genome leaves the same rows out, so the common part stays complete. With a
+        # published frequency the genome does count its alleles, but no member can.
+        for freq, expected in ((None, {"lattice": [1., 2.], "complete": True}),
+                               (.25, {"lattice": [2.5, 3.5], "lower": [1., 2.], "upper": [7., 8.]})):
+            rows = model_rows([1., 3.])
+            for row in rows:
+                row["effect_allele_freq"] = freq
+            self.models({"P": ("beta", rows)})
+            self.panel(["a", "b"], [(1, "G", [1, 2])])
+            for jobs in (0, 2):
+                with self.subTest(freq=freq, jobs=jobs):
+                    self.build(jobs)
+                    with closing(sqlite3.connect(self.db)) as db:
+                        payload, = db.execute("SELECT stats_json FROM prs_distributions").fetchone()
+                    self.assertEqual(json.loads(payload), expected)
+
+    def test_members_with_many_missing_calls_get_their_likely_range(self):
+        # 24 unit weights and one copy each. The regional builder sees at most two rows
+        # at a time and must judge the sum, or it would keep the range of all copies.
+        gaps = (0, 5, 6, 12)
+        rows = model_rows([1.] * 24)
+        for row in rows:
+            row["effect_allele_freq"] = .5
+        self.models({"P": ("beta", rows)})
+        self.panel(["a", "b", "c", "d"],
+                   [(pos, "G", [None if pos <= n else 1 for n in gaps]) for pos in range(1, 25)])
+        reach = [0, 5, 3 * math.sqrt(6 / 2), 3 * math.sqrt(12 / 2)]
+        for jobs in (0, 4):
+            with self.subTest(jobs=jobs):
+                self.assertEqual(self.build(jobs), {"P": [24.] * 4})
+                with closing(sqlite3.connect(self.db)) as db:
+                    payload, = db.execute("SELECT stats_json FROM prs_distributions").fetchone()
+                stored = json.loads(payload)
+                self.assertEqual(stored["lower"], sorted(24 - r for r in reach))
+                self.assertEqual(stored["upper"], sorted(24 + r for r in reach))
+
     def test_nominal_panel_gaps(self):
         for paired in (False, True):
             masks = [(0, 1), (2, 3)] if paired else [(0, 2), (1, 3)]

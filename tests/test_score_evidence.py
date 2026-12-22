@@ -64,7 +64,7 @@ class ScoreEvidenceTests(unittest.TestCase):
                                      GENOSCOPE_KEEPAWAKE_URL="", FLY_APP_NAME=""))
         with closing(sqlite3.connect(self.prs)) as db, db:
             catalog.create_schema(db)
-            db.execute("INSERT INTO prs_meta VALUES ('distributions_version','5')")
+            db.execute("INSERT INTO prs_meta VALUES ('distributions_version','6')")
 
     def test_upload_to_both_transports(self):
         # The mounted app's MCP session manager accepts one lifespan per process.

@@ -259,6 +259,17 @@ class ScoreTests(unittest.TestCase):
         self.assertAlmostEqual(result.raw, 2 * math.log(2))
         self.assertTrue(scoring.consistent_counts(result.counts, result.mapped))
 
+    def test_a_row_that_the_panel_lacks_adds_nothing_for_any_genotype(self):
+        # Every panel member adds zero there. The person's copies would shift only the person.
+        rows = [_model(1, "G", "A", "A"), _model(2, "G", "A", None, freq=None)]
+        het, hom = [_rec("A", "G", "0/1")], [_rec("A", "G", "1/1")]
+        for calls, detail in (({("1", 1): het, ("1", 2): hom}, {}),
+                              ({("1", 1): het}, {"no_coverage": 1})):
+            with self.subTest(detail=detail):
+                score = scoring.score_evidence(rows, calls, "beta", lambda *_: "no_coverage", True)
+                self.assertEqual((score.raw, score.counts),
+                                 (1, scoring.EvidenceCounts(observed=1, unusable=1, **detail)))
+
     def test_invalid_denominators_and_impossible_partitions_never_rank(self):
         counts = scoring.EvidenceCounts
         for total in (None, 0, -1, True, 1.0, "1"):

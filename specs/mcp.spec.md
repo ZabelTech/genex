@@ -455,8 +455,10 @@ Implementation notes:
   counts and `rank_withheld_reason` to remain visible. A caller filter can
   never enable a rank. `unsupported_rank` caps the grade at D. A valid
   percentile remains visible for raw inspection even when selection is blocked.
-  `selection_eligible` requires a stable lower, central or upper class across
-  unresolved dosages with known weights for the full model. Observed and
+  `selection_eligible` requires a stable lower, central or upper class over the
+  likely range of unresolved dosages with known weights for the full model. Up
+  to five of them are checked in every combination. Sites that the reference
+  panel cannot score count for neither side and appear as `unusable`. Observed and
   supplied-reference dosages are fixed under the provisional policy. Missing
   weights, uncertain bounds and disqualifying caveats block selection.
   `selection_excluded_reason` explains that decision independently of
@@ -962,10 +964,10 @@ deterministic post-check in the consuming app, outside this server.
 
 The upload worker's NCBI rate limits apply to permitted literature requests.
 Genome summary statistics and precomputed PRS results are stored locally
-and checked for compatibility before use. PRS cache coverage version 5 requires
+and checked for compatibility before use. PRS cache coverage version 6 requires
 an atomic completion record and evidence counts for every catalog score.
 Old or partial caches withhold ranks until a successful rebuild. Shared
-panel scoring uses version 5. The operator guide describes
+panel scoring uses version 6. The operator guide describes
 [PRS refresh and distribution versions](../DEPLOY.md#prs-catalog-rollout-prs-scoring-spec).
 
 ## 12. Concurrency & event-loop discipline

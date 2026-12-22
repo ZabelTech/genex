@@ -15,7 +15,9 @@ from .genotypes import COMPLEMENT as _COMP, PLACEHOLDER_ALTS, gt_alleles, resolv
 # selecting a symbolic placeholder. Rebuild panel distributions with --fill-eaf.
 # Version 5 couples the distribution and cache to the panel uncertainty policy.
 # Version 4 readers must withhold ranks produced under this publication format.
-SCORING_VERSION = 5
+# Version 6 leaves out rows that the panel cannot score on both sides and replaces
+# the range of all completions by the likely one where many weights are unread.
+SCORING_VERSION = 6
 
 
 # Rows can be named database rows or dictionaries.
@@ -245,12 +247,16 @@ def _uncalled(m: _ModelRow, status: CoverageStatus | None) -> SiteEvidence:
 
 def score_evidence(
     model_rows: Sequence[_ModelRow], by_pos: Mapping[tuple[str, int], Sequence[GenomeCall] | None],
-    wtype: str, coverage_at: CoverageLookup | None = None,
+    wtype: str, coverage_at: CoverageLookup | None = None, compared: bool = False,
 ) -> GenomeScore:
     """Sum in model order. A None entry marks a site with only filtered rows.
 
     A missing key is a genuinely absent site. Only those sites may take
     supplied or assumed reference dosages from the panel.
+
+    `compared`: this model was scored on a panel. A row still without a frequency
+    adds zero to every panel member, because the panel has no genotype for it.
+    The person's own copies would shift only the person, so they add zero too.
     """
     raw = abs_sum = 0.0
     tally: Counter[str] = Counter()
@@ -277,13 +283,17 @@ def score_evidence(
         else:
             status = coverage_at(nc, pos) if not recs and coverage_at is not None else None
             site = site_evidence(m, recs, status)
+        freq = m["effect_allele_freq"]
+        if compared and freq is None:
+            completions.add(0.0, -w, False, None)  # members' copies are unread as well
+            if site.source != "unusable":
+                site = SiteEvidence("unusable", 0.0)
         tally[site.source] += 1
         if site.detail:
             tally[site.detail] += 1
         palindromic |= site.palindromic
         contribution = w * site.dosage
-        fixed = site.source in ("observed", "supplied_reference")
-        completions.add(contribution, None if fixed else w)
+        completions.add(contribution, w, site.source in ("observed", "supplied_reference"), freq)
         raw += contribution
         abs_sum += abs(contribution)
     ref_frac = n_effeqref / n_panel if n_panel else 0.0

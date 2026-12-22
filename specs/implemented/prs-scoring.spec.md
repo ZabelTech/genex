@@ -153,7 +153,7 @@ through and are summed as-is. Stored, not inferred. Scores whose `weight_type` i
    | `supplied_reference` | An absent record lies in a supplied callable interval and the model has a compatible panel reference. Use the dosage of (REF, REF). | Yes |
    | `assumed` | With no track or only estimated callable depth, use that same reference dosage for an absent record with a compatible panel reference. | No |
    | `imputed` | If no dosage resolves, use twice the catalog or panel frequency. A known frequency of zero is valid. | No |
-   | `unusable` | Without a usable frequency or with an invalid ratio weight, the term adds zero. | No |
+   | `unusable` | Without a usable frequency or with an invalid ratio weight, the term adds zero. After a panel build this includes every row that the panel lacks, whatever the genome reads there. | No |
 
    When REF is the effect allele, a reference pair contributes two copies.
    An assumed pair preserves this arithmetic even though neither a large
@@ -193,10 +193,21 @@ through and are summed as-is. Stored, not inferred. Scores whose `weight_type` i
    so the genome is imputed with the **same number** the panel used. The separate column
    is provenance: catalog values are never touched, and a later rebuild (e.g. a new
    panel, backlog `prs-high-coverage-panel`) clears and refreshes every panel value.
-   Rows not in the panel stay NULL (imputed 0 on both sides, a uniform shift).
+
+   **Rows that the panel lacks.** If the catalog names no frequency and no panel
+   sample can be scored, the row stays NULL and adds zero to every panel sample.
+   It must add zero to the genome as well, or the genome's own copies shift only
+   the genome. Measured on 503 real EUR haplotype pairs with 640 positive weights:
+   with 1% such rows 22% of the people landed in a tail instead of 10%, and half
+   of these tails were wrong. With 5% such rows it was 84%, and 94% were wrong.
+   `score_evidence(compared=True)` counts such a row as `unusable`. It lowers
+   coverage since the published model contains it. The panel leaves the row out
+   for everyone and stays complete. This holds for scores with a distribution
+   from the current `--fill-eaf` build (`prs_store.compared_scores`). A score
+   imported later keeps its observed sum and has no percentile yet.
 
    **Version gate.** A successful `--fill-eaf` run rebuilds every distribution and stamps
-   `prs_meta.distributions_version = scoring.SCORING_VERSION` (version 5). A single SQLite transaction publishes
+   `prs_meta.distributions_version = scoring.SCORING_VERSION` (version 6). A single SQLite transaction publishes
    the distributions, reference alleles, panel frequencies and stamp together. A failed
    rebuild preserves the prior complete artifact. An initial failed fill remains unstamped. The tool serves
    percentiles only from stamped distributions; otherwise it returns `percentile=null`
@@ -284,13 +295,43 @@ through and are summed as-is. Stored, not inferred. Scores whose `weight_type` i
    fixes observed and supplied reference dosages. Supplied evidence remains
    inference. Each assumed, imputed or unusable term can take zero, one or
    two effect copies independently. In scoring units its contribution lies
-   between `min(0, 2w)` and `max(0, 2w)`. Missing published terms, unknown
-   units, invalid weights and nonfinite bounds prevent selection.
+   between `min(0, 2w)` and `max(0, 2w)`. For a row that the panel lacks the
+   copies of the panel samples are unread too, so it lies between `-2|w|` and
+   `2|w|`. Missing published terms, unknown units, invalid weights and
+   nonfinite bounds prevent selection.
+
+   **Up to five unread weights** (`FEW_TERMS`): check every completion.
+   **More than five:** check the likely range. The range of all completions
+   grows with the number of unread weights, the error of their sum only with
+   its root. At 1% unread weights the full range kept 24% of the tails for 645
+   weights, 5% for 26,884 and 1% for 60,488. That favored small scores over
+   larger ones. The likely range kept 29, 51 and 43%, and none of these tails
+   was wrong. It is
+
+   `mean ± (3 · max(sd, share · panel_sd) + largest)`
+
+   - `mean` is the sum with twice the frequency for each unread weight.
+   - `sd` is the deviation of the unread part for independent sites, from
+     `2f(1-f)w²` per weight. A weight without a frequency takes the mean value
+     per `w²` of the rows that have one.
+   - `share` is `sd` over the deviation of the whole model calculated the same
+     way. `panel_sd` is half the distance between the 16th and 84th percentile
+     of the panel. Neighboring sites are inherited together. Without this
+     calibration the range held the true sum in only 60 to 89% of the cases
+     when the gaps of a large model were clustered.
+   - `largest` is the largest unread `|w|`. A carrier of a rare allele lies far
+     outside its small deviation.
+
+   The range always includes the raw sum and never exceeds all completions.
+   Without any known frequency only the range of all completions remains.
+   `Bounds.near` applies the range per panel, both for the class and for the
+   flags of extreme ranks. These figures come from 503 EUR members of 1000
+   Genomes on chromosomes 21 and 22 with simulated weights and gaps.
 
    Add the two extreme contributions in model order and separately add
    bounds on their absolute values. Rounded addition is monotone, so these
    bounds survive cancellation. With a fixed tie tolerance, the two
-   attainable endpoint ranks bound every completion. When tolerance can
+   endpoint ranks bound the whole range. When tolerance can
    change, replay all completions for models of at most 256 rows with
    at most five unresolved nonzero weights. Otherwise bound each end
    of the tie window independently. For sum bounds `[l,h]` and tolerance
@@ -455,6 +496,12 @@ Rule 6.)
   target coordinates, with no row-level fallback to the original build. Native
   files must declare GRCh37 or hg19. Report discarded rows by score and retain
   the published total for coverage, falling back to the input row count.
+  Drop rows flagged `is_dominant`, `is_recessive` or `is_interaction` in the
+  same way. The sum adds weight times copies. A dominant weight counts once
+  for one or two copies, a recessive one only for two, and an interaction
+  needs several sites. No column stores this, so such rows used to count
+  twice or at the wrong genotype. A catalog imported before this rule needs
+  a fresh import. `--incremental` skips scores that are already present.
   **Skip whole scores** whose
   `weight_type ∉ {beta, OR, HR, log(OR), ln(OR), log(HR)}` (logged). `variants_number` is
   stored as published (the coverage denominator).
@@ -462,7 +509,7 @@ Rule 6.)
   aliases. Each imported score stores a SHA-256 digest of its decompressed UTF-8 input.
   A matching ID can resume only with the same digest. Streaming completion markers
   carry this digest. A legacy position-keyed catalog requires reimport from the
-  original sources before a version 5 reference fill.
+  original sources before a reference fill.
 - **Safe resume.** Both importers commit metadata, topic links and weights in
   one transaction per score. They name the model columns so imports also work
   after `--fill-eaf` adds `panel_eaf`. A score with no weights is incomplete even
@@ -484,13 +531,17 @@ Rule 6.)
 
 ### `build_prs_distributions.py` → `prs_distributions`
 
-- **Version 5 panel evidence.** A fully observed panel of at most 1,001 members stores
+- **Panel evidence (since version 5).** A fully observed panel of at most 1,001 members stores
   `{"lattice": [...], "complete": true}`. The sample count must match the full array.
-  A bare array in a v5 catalog may supply a displayed percentile only. It carries no
-  evidence for promoting a tail. A v4 catalog still withholds percentiles through
+  A bare array may supply a displayed percentile only. It carries no
+  evidence for promoting a tail. An older catalog withholds percentiles through
   the scoring-version gate. A sampled panel or one with unresolved calls stores a JSON
   object with the displayed `lattice` and full sorted `lower` and `upper` arrays. Each
-  person contributes an attainable interval from their own missing sites, before sorting.
+  person contributes an interval from their own missing sites, before sorting. With up to
+  five missing sites it holds every completion. With more it is the raw sum
+  `± 3·√(Σw²/2)` within all completions, where `w²/2` is the largest variance of a
+  dosage. Count the missing sites over all regions before choosing. Rows left out for
+  everyone (design step 2) are not missing calls.
   Selection requires the displayed direction throughout both the complete panel and
   the sampled panel, across supported target completions. A tied-largest fallback
   population uses lexical population order for display. Disagreement across the tied
@@ -561,11 +612,11 @@ set of per-score results without another scan of the model sites.
   catalog stays the same. A fresh `--if-stale` skip preserves the revision.
   Replacing the coverage track drops both tables in the track transaction.
 - **Versions.** The signature includes device, inode, size, mtime and ctime,
-  the same fields for a nonempty SQLite WAL, and `:v5:coverage6`. Coverage version 6 recomputes scores that read a
+  the same fields for a nonempty SQLite WAL, and `:v6:coverage6`. Coverage version 6 recomputes scores that read a
   deleted base as reference.
-  Rebuild v4 reference catalogs from verified models and panel inputs, then
+  Rebuild v5 and older reference catalogs from verified models and panel inputs, then
   regenerate genome caches. Stored variant summary statistics remain v4.
-  PRS page policy revision 3 invalidates prior score, extremes and highlights
+  PRS page policy revision 5 invalidates prior score, extremes and highlights
   continuations even when their score IDs and order are identical.
 - **Query-time policy.** When catalog scores match, read the completion
   record and every cached row in a single snapshot. Validate the entire

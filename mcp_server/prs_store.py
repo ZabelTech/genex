@@ -12,7 +12,7 @@ from typing import NamedTuple
 from . import config, scoring
 from .coverage import guarded_revision, verified_track as coverage_stamp
 from .errors import GenoscopeError
-from .score_stability import Bounds
+from .score_stability import Bounds, Likely
 
 # Genome-only coverage changes must refresh raw scores without changing panel scoring.
 COVERAGE_VERSION: int = 6
@@ -71,6 +71,13 @@ def distributions_current(conn: sqlite3.Connection) -> bool:
     return True
 
 
+def compared_scores(conn: sqlite3.Connection) -> set[str]:
+    """Scores with a distribution from the current --fill-eaf build. A later import has none."""
+    if not distributions_current(conn):
+        return set()
+    return {row[0] for row in conn.execute("SELECT score_id FROM prs_distributions")}
+
+
 class ScoreSnapshot(NamedTuple):
     revision: str
     source: str | None
@@ -126,7 +133,7 @@ def _read_bounds(row: tuple[object, ...], encoded: object) -> Bounds | None:
     values = json.loads(payload)
     if values is None:
         return None
-    low, high, smallest, largest, exact = values
+    low, high, smallest, largest, exact, likely = values
     if not (math.isfinite(largest) and 0 <= smallest <= largest
             and -largest <= low <= high <= largest and isinstance(exact, list)):
         raise ValueError
@@ -135,7 +142,11 @@ def _read_bounds(row: tuple[object, ...], encoded: object) -> Bounds | None:
         if not (low <= value <= high and smallest <= scale <= largest and abs(value) <= scale):
             raise ValueError
         points.append((value, scale))
-    return Bounds(low, high, smallest, largest, points)
+    if likely is not None:
+        likely = Likely(*likely)
+        if not (low <= likely.mean <= high and all(0 <= v < math.inf for v in likely[1:])):
+            raise ValueError
+    return Bounds(low, high, smallest, largest, points, likely)
 
 
 def read_snapshot(genome: sqlite3.Connection, sig: str, catalog_ids: set[str]) -> ScoreSnapshot | None:

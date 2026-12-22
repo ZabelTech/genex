@@ -438,10 +438,12 @@ def _panel_exclusion(
     percentile: float | None, panel: _Distribution | None, score: scoring.GenomeScore,
     published: int | None, caveats: tuple[str, ...] | list[str],
 ) -> score_stability.SelectionBlock | None:
+    bounds = score.bounds and score.bounds.near(score.raw, panel.lattice if panel else [])
+
     def excluded(values: list[float]) -> score_stability.SelectionBlock | None:
         return score_stability.exclusion(
             percentile, caveats, trait_rules.PRS_KNOWN_CAVEATS, score.mapped,
-            published, score.bounds, partial(scoring.window_rank, values))
+            published, bounds, partial(scoring.window_rank, values))
 
     reason = excluded(panel.lattice if panel else [])
     if reason or not panel or percentile is None or score_stability.rank_class(percentile) == "central":
@@ -463,7 +465,7 @@ def _panel_exclusion(
 def _bound_grade(f: RiskFactor, panel: _Distribution, score: scoring.GenomeScore,
                  supplied: bool) -> None:
     """Bound the artifact flags used by selection over possible displayed ranks."""
-    b = score.bounds
+    b = score.bounds and score.bounds.near(score.raw, panel.lattice)
     if (b is None or f.percentile is None or score.ref_frac < _PRS_HOMREF_FRAC
             or (supplied and score.ref_frac < _PRS_PLATFORM_REF_FRAC)
             or (b.low == b.high and panel.lower is None)):

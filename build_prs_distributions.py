@@ -54,7 +54,7 @@ from mcp_server.coverage import chrom_aliases, chrom_key
 from mcp_server.genotypes import gt_alleles
 from mcp_server.prs_store import catalog_version, freq_expr
 from mcp_server.scoring import effect_dosage, split_dosage
-from mcp_server.score_stability import lattice_indices, MAX_LATTICE
+from mcp_server.score_stability import FEW_TERMS, lattice_indices, MAX_LATTICE, SPREAD
 
 if TYPE_CHECKING:
     from multiprocessing.synchronize import Lock
@@ -92,12 +92,12 @@ class _Model(TypedDict):
 
 
 class _PanelScores(NamedTuple):
-    values: NDArray[np.float64]
-    missing: NDArray[np.bool_]
+    values: NDArray[np.float64]        # raw, lowest, highest and unread variance per sample
+    missing: NDArray[np.uint32]        # unread rows per sample
 
 
 class _Worker(TypedDict):
-    missing: NDArray[np.bool_]
+    missing: NDArray[np.uint32]
     arr: NDArray[np.float64]
     lock: Lock
     samples: list[str]
@@ -282,8 +282,8 @@ def _model_ref(site: _Site, ea: str, oa: str | None) -> str | None:
 def _accumulate(variant_iter: Iterable[_Term], weight_type: str | None,
                 raw: NDArray[np.float64], sites: _Sites, eaf: _Frequencies | None = None,
                 refs: _References | None = None,
-                bounds: tuple[NDArray[np.float64], NDArray[np.float64]] | None = None,
-                missing: NDArray[np.bool_] | None = None,
+                bounds: NDArray[np.float64] | None = None,
+                missing: NDArray[np.uint32] | None = None,
                 ) -> NDArray[np.float64]:
     """Add Σ wᵢ·dosageᵢ into `raw` for `variant_iter` (yields (chrom,pos,ea,oa,w,freq)).
     A model site absent from the panel is mean-imputed for every sample (a uniform
@@ -295,7 +295,12 @@ def _accumulate(variant_iter: Iterable[_Term], weight_type: str | None,
     the panel is imputed at the PANEL's effect-allele frequency (mean matched dosage / 2)
     instead of 0, and that frequency is recorded in eaf[(chrom,pos,ea,oa)] so the caller
     can persist it to prs_models — query time then imputes the genome with the same
-    number. Without `eaf`, NULL freq imputes 0 on both sides, as before."""
+    number. A row that no sample can be scored on then adds nothing here nor for the
+    genome (score_evidence, `compared`). The rows that both have stay complete.
+    Without `eaf`, NULL freq imputes 0 on both sides, as before.
+
+    `bounds` collects the lowest and highest sum and the unread variance per sample,
+    `missing` the number of unread rows."""
     israt = weight_type in ("OR", "HR")   # raw ratio -> log; log(OR)/log(HR) fall through
     for chrom, pos, ea, oa, w, freq in variant_iter:
         if israt:
@@ -303,22 +308,15 @@ def _accumulate(variant_iter: Iterable[_Term], weight_type: str | None,
                 w = math.log(w)
             except (ValueError, TypeError):
                 if missing is not None:
-                    missing[:] = True
+                    missing += 1
                 continue
         site = sites.get((chrom_key(chrom), pos))
-        if site is None:                  # not in panel -> impute all samples
-            if missing is not None:
-                missing[:] = True
-            raw += w * 2.0 * (freq or 0.0)
-            if bounds is not None:
-                low, high = bounds
-                low += min(0.0, 2*w)
-                high += max(0.0, 2*w)
-            continue
         key = (chrom, pos, ea, oa)
-        if refs is not None and key not in refs:
+        if site is not None and refs is not None and key not in refs:
             refs[key] = _model_ref(site, ea, oa)
-        if site[2] == "bi":
+        if site is None:                  # not in panel -> impute all samples
+            eff = np.full(len(raw), np.nan)
+        elif site[2] == "bi":
             sref, salt, _, counts = site
             eff = _bi_eff(ea, oa, sref, salt, counts, np.nan)
         elif site[2] == "split":
@@ -328,26 +326,29 @@ def _accumulate(variant_iter: Iterable[_Term], weight_type: str | None,
             sref, salt, _, genotypes = site
             eff = _cx_eff(ea, oa, sref, salt, genotypes, np.nan)
         miss = np.isnan(eff)              # missing genotype or unmatchable call
-        if missing is not None:
-            missing |= miss
-        if freq is None and eaf is not None and not miss.all():
+        if freq is None and eaf is not None:
+            if miss.all():
+                continue
             freq = float(eff[~miss].mean()) / 2.0
             eaf[key] = freq
+        if missing is not None:
+            missing += miss
         eff[miss] = 2.0 * (freq or 0.0)
         term = w * eff
         raw += term
         if bounds is not None:
-            low, high = bounds
+            low, high, variance = bounds
             low += np.where(miss, min(0.0, 2*w), term)
             high += np.where(miss, max(0.0, 2*w), term)
+            variance[miss] += w * w / 2       # the largest possible at any frequency
     return raw
 
 
 def _panel_scores(terms: Iterable[_Term], kind: str | None, n: int, sites: _Sites,
                   eaf: _Frequencies | None, refs: _References) -> _PanelScores:
-    scores = np.zeros((3, n), dtype=np.float64)
-    missing = np.zeros(n, dtype=np.bool_)
-    _accumulate(terms, kind, scores[0], sites, eaf, refs, (scores[1], scores[2]), missing)
+    scores = np.zeros((4, n), dtype=np.float64)
+    missing = np.zeros(n, dtype=np.uint32)
+    _accumulate(terms, kind, scores[0], sites, eaf, refs, scores[1:], missing)
     return _PanelScores(scores, missing)
 
 
@@ -496,7 +497,10 @@ def _write_distributions(
             "SELECT score_id,reference_population FROM prs_distributions"))
     written = skipped = 0
     for sid, scores in vectors:
-        raw, low, high = scores.values
+        raw, low, high, variance = scores.values
+        # Every completion of a few unread rows, else the likely range (score_stability).
+        reach = np.where(scores.missing <= FEW_TERMS, np.inf, SPREAD * np.sqrt(variance))
+        low, high = np.maximum(low, raw - reach), np.minimum(high, raw + reach)
         for pop, idx in pop_idx.items():
             if len(idx) < min_n or (sid, pop) in existing:
                 skipped += 1
@@ -739,7 +743,7 @@ def _score_chunk(task: _ChunkTask) -> tuple[list[_ReferenceRow], list[_Frequency
     with lock:
         for sid, vec in local.items():
             arr[sid_row[sid]] += vec.values
-            _W["missing"][sid_row[sid]] |= vec.missing
+            _W["missing"][sid_row[sid]] += vec.missing
     return ([(v, *key) for key, v in refs.items()],
             [(v, *key) for key, v in (eaf or {}).items()])
 
@@ -790,19 +794,19 @@ def _parallel_build(prs_db: str, vcf: str, samples_path: str, panel_name: str,
     sid_row = {sid: i for i, sid in enumerate(all_ids)}
 
     # Workers accumulate every score's partial raw vector in place into ONE shared-memory
-    # matrix (n_scores x 3 x n) instead of returning {sid: vector} dicts the parent sums.
+    # matrix (n_scores x 4 x n) instead of returning {sid: vector} dicts the parent sums.
     # Region sharding still reads each panel site once. fork: workers inherit `_W` (set
-    # below) and the mmap, so nothing is pickled. the vectors and missing-call mask occupy 25 bytes per score and sample, independent of region count.
+    # below) and the mmap, so nothing is pickled. the vectors and missing-call counts occupy 36 bytes per score and sample, independent of region count.
     global _W
     ctx = mp.get_context("fork")
-    shm = shared_memory.SharedMemory(create=True, size=n_scores * n * 25)
+    shm = shared_memory.SharedMemory(create=True, size=n_scores * n * 36)
     refmap_path = os.path.join(workdir, "reference.jsonl")
     eafmap_path = os.path.join(workdir, "frequency.jsonl")
     try:
-        arr = np.ndarray((n_scores, 3, n), dtype=np.float64, buffer=shm.buf)
+        arr = np.ndarray((n_scores, 4, n), dtype=np.float64, buffer=shm.buf)
         arr[:] = 0.0
-        missing = np.ndarray((n_scores, n), dtype=np.bool_, buffer=shm.buf, offset=arr.nbytes)
-        missing[:] = False
+        missing = np.ndarray((n_scores, n), dtype=np.uint32, buffer=shm.buf, offset=arr.nbytes)
+        missing[:] = 0
         _W = {"missing": missing, "samples": samples, "arr": arr, "lock": ctx.Lock(), "sid_row": sid_row}
         tasks = [(prs_db, vcf, c, lo, hi, n, fill_eaf) for (c, lo, hi) in chunks]
         # imap_unordered: results stream as workers finish (no in-order buffering), and

@@ -339,7 +339,8 @@ class PrsEvidence(BaseModel):
     references inferred from supplied callable intervals support a rank.
     Estimated depth marks a subset of unsupported sites. Filtered, uncovered
     and unresolved split sites are subsets of the imputed or unusable terms.
-    Unknown filter status marks observed sites where the direct database
+    Unusable sites include those that the reference panel cannot score. They
+    count for neither side. Unknown filter status marks observed sites where the direct database
     lacks FILTER metadata.
     """
     observed: int
@@ -362,8 +363,8 @@ class RiskFactor(BaseModel):
     Coverage divides observed plus supplied-reference sites by the published
     count, before rounding. A percentile needs {MIN_SUPPORTED_PERCENT}% support and a current panel.
     A rank alone does not qualify a score for selection. Selection needs a stable
-    tail or central class across unresolved dosages and known weights for the full
-    model. Supplied reference dosages are provisionally fixed. Inspect
+    tail or central class over the likely range of unresolved dosages and known
+    weights for the full model. Supplied reference dosages are provisionally fixed. Inspect
     selection_excluded_reason separately from rank_withheld_reason.
     """
     _possible_grade: str | None = PrivateAttr(default=None)

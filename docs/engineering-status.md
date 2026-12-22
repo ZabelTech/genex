@@ -22,7 +22,7 @@ requires both ranks to support the tail. Two equally supported scores on
 opposite tails retain their details and withhold the trait direction. The
 same-tail control keeps five distinct trait winners. Renaming a score must
 preserve these decisions. Model digests, ordered panel membership, per-member
-bounds and scoring version 5 bind the result to its inputs. For a small fully
+bounds and scoring version 6 bind the result to its inputs. For a small fully
 observed panel the builder records an explicit completion flag. A bare array
 can supply a displayed percentile, but its length cannot establish an
 extreme direction. Changing a model requires rebuilding its panel.

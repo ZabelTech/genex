@@ -132,6 +132,11 @@ def source_version(path: str) -> tuple[int, int, int, int, int]:
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
+# A score adds weight times copies. These weights count once from one copy on, only
+# with two copies, or for several sites together.
+_NOT_ADDITIVE = ("is_dominant", "is_recessive", "is_interaction")
+
+
 def _variant(row: dict[str, str], coord: tuple[str, str]) -> Variant | None:
     """Drop unusable positions or weights, retaining missing frequencies for panel fill."""
     chrom = (row.get(coord[0]) or "").strip()
@@ -139,6 +144,8 @@ def _variant(row: dict[str, str], coord: tuple[str, str]) -> Variant | None:
     ea = row.get("effect_allele")
     ow = row.get("effect_weight")
     if not (chrom and pos and ea and ow):
+        return None
+    if any((row.get(flag) or "").strip().lower() == "true" for flag in _NOT_ADDITIVE):
         return None
     try:
         pos_i, weight = int(pos), float(ow)
@@ -166,7 +173,7 @@ def parse_scorefile(
     header (pgs_id, trait_reported, trait_efo, weight_type, variants_number,
     genome_build). `variants` are dicts with chrom/pos (a complete GRCh37 pair),
     effect_allele, other_allele, weight, freq — rows without a usable GRCh37 position or
-    weight are dropped (harmonisation failures)."""
+    additive weight are dropped and stay in the published total."""
     meta: dict[str, str] = {}
     cols: list[str] | None = None
     variants: list[Variant] = []
@@ -225,7 +232,8 @@ def parse_scorefile(
         raise EOFError(f"{path}: received {seen} of {declared} declared variants")
     if seen > len(variants):
         print(f"  {meta.get('pgs_id') or path}: dropped {seen - len(variants)}/{seen} "
-              "rows without a usable GRCh37 coordinate, allele or weight", file=sys.stderr)
+              "rows without a usable GRCh37 coordinate, allele or additive weight",
+              file=sys.stderr)
         # A missing published total must not make mapping loss disappear.
         if not meta.get("variants_number"):
             meta["variants_number"] = str(seen)

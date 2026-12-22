@@ -43,7 +43,7 @@ class PrsCatalogStorageTests(unittest.TestCase):
             self.assertFalse(prs_store.distributions_current(db))
             db.execute("INSERT INTO prs_meta VALUES ('distributions_version', '3')")
             self.assertFalse(prs_store.distributions_current(db))
-            db.execute("UPDATE prs_meta SET value='5'")
+            db.execute("UPDATE prs_meta SET value='6'")
             self.assertTrue(prs_store.distributions_current(db))
             with patch.object(prs_store, "COVERAGE_VERSION", 1):
                 self.assertTrue(prs_store.distributions_current(db))
@@ -149,7 +149,7 @@ class PrsPrecomputeFreshnessTests(unittest.TestCase):
         _build_genome(self.genome)
         self.refresh()
         self.assertEqual(prs_store.precompute_sig(self.catalog),
-                         f"{config.catalog_sig(self.catalog)}:v5:coverage6")
+                         f"{config.catalog_sig(self.catalog)}:v6:coverage6")
         self.assertTrue(prs_store.precompute_fresh(self.genome, self.catalog))
         with patch.object(prs_store, "COVERAGE_VERSION", 1):
             self.assertFalse(prs_store.precompute_fresh(self.genome, self.catalog))

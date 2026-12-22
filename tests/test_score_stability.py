@@ -68,7 +68,7 @@ class StabilityTests(unittest.TestCase):
                            "VALUES ('1',?,'A','G','PASS','0/1',30,99)", [(i,) for i in range(1, 20)])
         self.catalog = self.enterContext(closing(sqlite3.connect(self.prs)))
         build_prs_models.create_schema(self.catalog)
-        self.catalog.execute("INSERT INTO prs_meta VALUES ('distributions_version','5')")
+        self.catalog.execute("INSERT INTO prs_meta VALUES ('distributions_version','6')")
 
     def add(self, sid, panel, weights=None, trait=None, kind="beta", published=20,
             positions=None, reverse_last=True):
@@ -132,9 +132,9 @@ class StabilityTests(unittest.TestCase):
         for sid, weight in (("plus", 1.), ("minus", -1.)):
             self.add(sid, [0.]*503, [weight], published=1, reverse_last=False)
         for version, payload, expected_ranks, reason in (
-            (5, observed_panel([0.]*503), {"minus": 0., "plus": 100.}, None),
-            (5, json.dumps([0.]*503), {"minus": 0., "plus": 100.}, "panel_tail_unproved"),
-            (4, json.dumps([0.]*503), {"minus": None, "plus": None}, "rank_withheld"),
+            (6, observed_panel([0.]*503), {"minus": 0., "plus": 100.}, None),
+            (6, json.dumps([0.]*503), {"minus": 0., "plus": 100.}, "panel_tail_unproved"),
+            (5, json.dumps([0.]*503), {"minus": None, "plus": None}, "rank_withheld"),
         ):
             with self.subTest(version=version, exclusion=reason):
                 self.catalog.execute("UPDATE prs_meta SET value=? WHERE key='distributions_version'",
@@ -348,8 +348,12 @@ class StabilityTests(unittest.TestCase):
                 if case == "observed":
                     self.assertEqual(a.evidence.observed, 20)
                 deck = asyncio.run(tools.discover(lens="polygenic_extremes", population="EUR"))
-                self.assertEqual([i.id for i in deck.insights], ["A", "B"] if fixed else ["B"])
-                self.assertEqual(deck.insights[0].evidence.grade, "C" if case == "estimated" else "B")
+                # Without a frequency the panel lacks the row as well. Its members may carry
+                # as many copies as the person, so no completion of the person alone decides.
+                self.assertEqual([i.id for i in deck.insights],
+                                 ["A", "B"] if fixed else [] if case == "unusable" else ["B"])
+                if deck.insights:
+                    self.assertEqual(deck.insights[0].evidence.grade, "C" if case == "estimated" else "B")
 
     def test_old_epoch_torn_export_and_stale_panel(self):
         from mcp_server.errors import GenoscopeError

@@ -242,7 +242,7 @@ python -m unittest -v tests.test_decisions tests.test_review_clinical
 |---|---|---|---:|
 | Resolving contradictory observations | `mcp_server/genotypes.py`, `mcp_server/lineage.py`, `mcp_server/call_quality.py`, `mcp_server/clinical.py`, `mcp_server/pgx.py`, `mcp_server/pgx_evidence.py` | `tests.test_decisions` `tests.test_review_clinical` `tests.test_review_loci` `tests.test_lineage` | 202 |
 | Loci and coverage provenance | `mcp_server/variant_lookup.py`, `mcp_server/genome_context.py`, `mcp_server/trait_panel.py`, `mcp_server/ancestry.py`, `mcp_server/ancestry_inference.py`, `mcp_server/genotype_calls.py`, `mcp_server/coordinates.py`, `mcp_server/genotypes.py`, `mcp_server/loci.py`, `mcp_server/coverage.py`, `mcp_server/finer_ancestry.py`, `build_callable_regions.py`, `estimate_callable_regions.py` | `tests.test_coordinates` `tests.test_ancestry_parity` `tests.test_genotype_calls` `tests.test_call_validation` `tests.test_locus_decisions` `tests.test_coverage_decisions` `tests.test_review_coverage` `tests.test_absent_sites` | 55 |
-| PRS scoring or cache validity | `mcp_server/trait_rules.py`, `mcp_server/scoring.py`, `mcp_server/score_stability.py`, `mcp_server/prs_store.py`, `build_prs_precomputed.py`, `mcp_server/prs_lock.py`, `build_prs_distributions.py`, `mcp_server/prs_refresh.py`, `mcp_server/polygenic_scores.py` | `tests.test_decisions.ScoreTests` `tests.test_decisions.SplitTests` `tests.test_prs_store` `tests.test_review_prs` `tests.test_independent_evidence` `tests.test_prs_lock` `tests.test_prs.PrsAutoRefreshTests` `tests.test_score_stability` `tests.test_rank_contract` `tests.test_catalog_resume` | 144 |
+| PRS scoring or cache validity | `mcp_server/trait_rules.py`, `mcp_server/scoring.py`, `mcp_server/score_stability.py`, `mcp_server/prs_store.py`, `build_prs_precomputed.py`, `mcp_server/prs_lock.py`, `build_prs_distributions.py`, `mcp_server/prs_refresh.py`, `mcp_server/polygenic_scores.py` | `tests.test_decisions.ScoreTests` `tests.test_decisions.SplitTests` `tests.test_prs_store` `tests.test_review_prs` `tests.test_independent_evidence` `tests.test_prs_lock` `tests.test_prs.PrsAutoRefreshTests` `tests.test_score_stability` `tests.test_score_spread` `tests.test_rank_contract` `tests.test_catalog_resume` | 144 |
 | Summary reads or pagination | `mcp_server/findings.py`, `mcp_server/finding_evidence.py`, `mcp_server/rarity.py`, `mcp_server/summary_checks.py`, `mcp_server/availability.py`, `mcp_server/variant_stats.py`, `mcp_server/sqlite_checks.py`, `build_genome_summary.py`, `mcp_server/genome_summary.py`, `mcp_server/tool_guard.py`, `mcp_server/pagination.py`, `mcp_server/resources.py` | `tests.test_review_ingest.IngestReview.test_summary_cannot_mix_genomes_during_publication` `tests.test_review_evidence` `tests.test_tool_guard` `tests.test_pagination` `tests.test_variant_stats` `tests.test_summary_hooks` `tests.test_api_upgrades` `tests.test_sqlite_checks` `tests.test_page_contract` | 235 |
 | Upload state or startup | `webapp.py`, `upload_jobs.py`, `mcp_server/admission.py`, `mcp_server/publication.py`, `mcp_server/config.py`, `mcp_server/artifacts.py`, `sqlite_export.py` | `tests.test_active_publication` `tests.test_review_ingest` `tests.test_publication_decisions` `tests.test_prepare_catalogs` `tests.test_allele_frequencies.WiringTests` `tests.test_reference_bundle` `tests.test_optional_outputs` `tests.test_sqlite_download` `tests.test_enrichment_policy` `tests.test_migration` `tests.test_admission` `tests.test_writer_lifetime` `tests.test_refresh_destination` `tests.test_removal_contract` `tests.test_engineering_changes` | 190 |
 | Public MCP surface | `mcp_server/discovery.py`, `mcp_server/discovery_ranking.py`, `mcp_server/literature.py`, `mcp_server/retrieval.py`, `mcp_server/server.py`, `mcp_server/app.py` and registrations in `mcp_server/resources.py` and `mcp_server/tools.py` | `tests.test_discover` `tests.test_retrieval` `tests.test_service_auth` `tests.test_publication_sessions` `tests.test_steering_text` `tests.test_import_boundaries` `tests.test_interface_contract` | 195 |
@@ -393,7 +393,7 @@ the in-repository mutation tool v1 on CPython 3.12. It negates equality
 and membership comparisons, toggles inclusive bounds and replaces score
 multiplication with addition. The reviewed
 [operator and expression inventory](data/interface/mutations.tsv) contains
-102 cases, including repeated sites. The expected report is 99 detected and
+107 cases, including repeated sites. The expected report is 104 detected and
 3 equivalent (one clinical and two PGx). Check both edges of the shared
 tail rule, dosage stability, PGx counts, and the percentile window and
 tolerance helpers. The zero ratio guard has its own assertion that
@@ -525,7 +525,7 @@ pairs per row in this table.
 | `4m-model-mix` | `a55072c1d66e4bfdfee66df83fff086ae36ceb49` | Signed supplemental models with 32, 256 or 4,096 terms, EUR and AFR panels |
 
 Both historical layouts use scoring and panel version 4. The old 19-column
-cache uses coverage epoch 2. The current reader uses panel version 5,
+cache uses coverage epoch 2. The current reader uses panel version 6,
 20 cache columns, coverage epoch 6 and origin checks. Each revision builds
 its reference distributions from the shared synthetic inputs. The revision
 selects the expected layout even when HEAD occupies the baseline slot.

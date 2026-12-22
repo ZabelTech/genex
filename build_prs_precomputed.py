@@ -38,8 +38,8 @@ from mcp_server.coverage import (
 from mcp_server.errors import GenoscopeError
 from mcp_server.genotypes import replaced_span
 from mcp_server.prs_lock import genome_writer, prs_writer_lock, recover_upload_journals
-from mcp_server.prs_store import (coverage_stamp, freq_expr, precompute_fresh, precompute_sig,
-                                  stability_payload)
+from mcp_server.prs_store import (compared_scores, coverage_stamp, freq_expr, precompute_fresh,
+                                  precompute_sig, stability_payload)
 from mcp_server.scoring import EvidenceCounts, GenomeCall, score_evidence
 
 _COUNT_COLUMNS = ", ".join(f"{key} INTEGER NOT NULL" for key in EvidenceCounts._fields)
@@ -187,12 +187,14 @@ def _score(gn: sqlite3.Connection, genome_path: str, genome_file: os.stat_result
         scores: list[sqlite3.Row] = prs.execute(
             "SELECT score_id, weight_type FROM prs_scores").fetchall()
         freq = freq_expr(prs)        # catalog freq, else the panel's (same as panel)
+        compared = compared_scores(prs)
         for i, s in enumerate(scores, 1):
             mv: list[sqlite3.Row] = prs.execute(
                 "SELECT chrom, pos, effect_allele, other_allele, weight, "
                 f"{freq} AS effect_allele_freq, ref_allele FROM prs_models "
                 "WHERE score_id=? ORDER BY chrom,pos,rowid", (s["score_id"],)).fetchall()
-            result = score_evidence(mv, by_pos, s["weight_type"], coverage_at)
+            result = score_evidence(mv, by_pos, s["weight_type"], coverage_at,
+                                    s["score_id"] in compared)
             del mv  # Release this model before fetching the next one.
             if not math.isfinite(result.abs_sum):
                 raise GenoscopeError("Nonfinite score contribution. Check catalog weights.",

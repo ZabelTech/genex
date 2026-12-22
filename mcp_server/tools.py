@@ -152,7 +152,8 @@ async def search_literature(query: list[str] | str | None = None,
     variants observed or supported by supplied callable intervals, before rounding.
     Estimated depth, assumptions and imputation add no support. `min_coverage` filters
     raw results. `rank_withheld_reason` explains missing ranks. Selection needs a stable
-    tail or central class across unresolved dosages and known weights for the full model.
+    tail or central class over the likely range of unresolved dosages and known weights
+    for the full model.
     Supplied reference is provisionally fixed.
     Inspect `selection_eligible`, `selection_excluded_reason` and `ranked_excluded`
     (ranked scores blocked from selection before grouping or paging). Read `caveats`
@@ -212,8 +213,8 @@ async def genome_summary() -> GenomeSummaryOut | ErrorOut:
     outside the LD map stay ungrouped with a note. `limit` (8 for highlights, else
     5, max 25) and `offset` 0 page. Copy `continuation` from `more_results`.
     PRS comparisons require a current panel, at least {MIN_SUPPORTED_PERCENT}% support
-    and `selection_eligible` (stable rank class across unresolved dosages with all
-    weights known). `base_rate` counts eligible grouped traits before grade filtering.
+    and `selection_eligible` (stable rank class over the likely range of unresolved
+    dosages with all weights known). `base_rate` counts eligible grouped traits before grade filtering.
     Check `notes` for withheld ranks and ranked exclusions. Use uncollapsed
     polygenic_scores() for `ranked_excluded`, `rank_withheld_reason` and
     `selection_excluded_reason`. Inference-only PGx can reach grade B and moderate

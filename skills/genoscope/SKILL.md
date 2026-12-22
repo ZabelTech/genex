@@ -330,7 +330,7 @@ and appropriate testing.
   it against `base_rate`. Do not multiply odds ratios of findings sharing a `clump_id`.
   Promote a score only when `selection_eligible` is true. Percentiles use supported
   coverage before rounding and a current panel. Eligibility for comparison also needs
-  known weights and a stable rank class across unresolved dosages. See
+  known weights and a stable rank class over the likely range of unresolved dosages. See
   `rank_withheld_reason` for a missing percentile and `selection_excluded_reason`
   when a result cannot enter comparisons. Missing eligibility evidence means no
   promotion. Use `ranked_excluded` to explain exclusions from the matching score set.

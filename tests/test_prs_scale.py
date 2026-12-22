@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from build_prs_precomputed import META_SCHEMA, SCHEMA
-from mcp_server import prs_store
+from mcp_server import prs_store, scoring
 from mcp_server.score_stability import Completions
 from tests import check_prs_scale as scale, check_scale
 
@@ -63,7 +63,7 @@ class PrsScaleChecks(unittest.TestCase):
             truth = scale.reference_truth("unit", True)
             with self.assertRaises(AssertionError):
                 scale.validate_reference(source/"data/prs.db", "unit", True, version, *truth)
-            other = 4 if version == 5 else 5
+            other = 5 if version == 4 else 4
             with self.assertRaises(AssertionError):
                 scale.build_references(source, "unit", other)
             with closing(sqlite3.connect(source/"refresh.db")) as db, db:
@@ -231,7 +231,9 @@ class PrsScaleChecks(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         genome = root / "score.db"
         payload = self.score_payload()
-        sig = "sig:v4:coverage5"
+        schema = dict(scale.CURRENT, scoring_version=scoring.SCORING_VERSION,
+                      coverage_version=prs_store.COVERAGE_VERSION)
+        sig = "sig:v{scoring_version}:coverage{coverage_version}".format(**schema)
         with closing(sqlite3.connect(genome)) as db, db:
             db.executescript(SCHEMA + META_SCHEMA)
             db.execute("INSERT INTO prs_precompute_meta VALUES ('r', ?, 'provided', 'coverage', 3)", (sig,))
@@ -241,16 +243,17 @@ class PrsScaleChecks(unittest.TestCase):
                 # Fixed observed contribution plus 0.5 per unit-weight gap.
                 proof = Completions(f["variants_mapped"])
                 gaps = f["evidence"]["imputed"]
-                proof.add(f["raw_score"] - 0.5 * gaps, None)
+                for i in range(f["variants_used"]):
+                    proof.add(0 if i else f["raw_score"] - 0.5 * gaps, 1.0, True, 0.25)
                 for _ in range(gaps):
-                    proof.add(0.5, 1.0)
+                    proof.add(0.5, 1.0, False, 0.25)
                 fields += (prs_store.stability_payload(fields, proof.finish()),)
                 db.execute("INSERT INTO prs_precomputed VALUES (" + ",".join("?" * len(fields)) + ")",
                            fields)
         # Exercise the benchmark comparison independently of publication freshness.
         with patch("mcp_server.prs_store.precompute_fresh", return_value=True), \
                 patch("mcp_server.prs_store.precompute_sig", return_value=sig):
-            self.assertEqual(scale.validate_cache(genome, 2200, False),
+            self.assertEqual(scale.validate_cache(genome, 2200, False, schema=schema),
                              ("r", {"cache_sha256": scale.cache_truth(2200, False),
                                     "cache_columns": scale.CURRENT["cache_columns"]}))
             with self.assertRaisesRegex(AssertionError, "cache schema"):
@@ -258,11 +261,11 @@ class PrsScaleChecks(unittest.TestCase):
             with closing(sqlite3.connect(genome)) as db, db:
                 db.execute("UPDATE prs_precomputed SET raw_score=10 WHERE score_id=?", (scale.SMALL,))
             with self.assertRaisesRegex(AssertionError, "PGS_SYNTH_SMALL cache row"):
-                scale.validate_cache(genome, 2200, False)
+                scale.validate_cache(genome, 2200, False, schema=schema)
             with closing(sqlite3.connect(genome)) as db, db:
                 db.execute("DELETE FROM prs_precomputed WHERE score_id=?", (scale.SMALL,))
             with self.assertRaisesRegex(AssertionError, "missing cache rows"):
-                scale.validate_cache(genome, 2200, False)
+                scale.validate_cache(genome, 2200, False, schema=schema)
 
     def test_fingerprints_detect_same_size_change(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

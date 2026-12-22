@@ -198,7 +198,7 @@ def current_version(revision, root):
         stats = constant("variant_stats", "STATS_VERSION")
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         raise ValueError("unrecognized revision or layout") from error
-    if version not in (4, 5) or coverage not in (5, 6) or stats != 4:
+    if version not in (4, 5, 6) or coverage not in (5, 6) or stats != 4:
         raise ValueError("unsupported runtime layout")
     return version, coverage
 

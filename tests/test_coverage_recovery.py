@@ -48,7 +48,7 @@ def seed(root, tail):
             db.executemany("INSERT INTO prs_models VALUES (?,'1',?,'C','T',1,0.25,'C')",
                            [(sid, p) for p in (*range(1, 10), 11)])
             values = [10, 15, 17, 18, 19]
-            payload = {"lattice": values, "complete": True} if SCORING_VERSION == 5 else values
+            payload = {"lattice": values, "complete": True} if SCORING_VERSION >= 5 else values
             db.execute("INSERT INTO prs_distributions VALUES (?,'EUR',?,'1000G',5)",
                        (sid, json.dumps(payload)))
         _stamp_current(db)

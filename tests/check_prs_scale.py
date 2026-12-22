@@ -21,6 +21,7 @@ from importlib.metadata import version
 from itertools import groupby
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import platform
@@ -239,7 +240,7 @@ def import_sources(db, directory, profile, updated, sources, version):
         require(file_hash(path), sources[sid], "score source bytes")
         meta, variants = importer.parse_scorefile(str(path))
         require(len(variants), truth[sid][2], "mapped source rows")
-        if version == 5:
+        if version >= 5:
             require(meta["_source_sha256"], sources[sid], "imported source identity")
         importer.insert_score(db, sid, meta, variants, {}, "beta")
         del variants
@@ -274,10 +275,10 @@ def reference_truth(profile, updated):
 
 def reference_payload(version, values):
     """Native encoding of ten fully observed samples in each supported panel version."""
-    if version not in (4, 5):
+    if version not in (4, 5, 6):
         raise ValueError("unsupported reference version")
     require(len(values), 10, "full reference sample")
-    return {"lattice": values, "complete": True} if version == 5 else values
+    return {"lattice": values, "complete": True} if version >= 5 else values
 
 
 def validate_reference(path, profile, updated, version, values, sources):
@@ -286,7 +287,7 @@ def validate_reference(path, profile, updated, version, values, sources):
         require(meta.get("distributions_version"), str(version), "native distribution version")
         require(meta.get("distributions_panel"), PANEL, "native distribution panel")
         modern = db.execute("SELECT COUNT(*) FROM pragma_table_info('prs_models') WHERE pk").fetchone()[0] == 0
-        require(modern, version == 5, "native model layout")
+        require(modern, version >= 5, "native model layout")
         if modern:
             guards = {"panel_prs_models_insert", "panel_prs_models_update", "panel_prs_models_delete",
                       "panel_prs_scores_update", "panel_prs_scores_delete"}
@@ -440,13 +441,18 @@ def abs_score(sid, raw, mapped, profile):
     return raw
 
 
-def bounds(sid, n, raw, scale):
+def bounds(sid, n, raw, scale, version):
+    likely = None
     if sid == GAP:
-        return [1.0, 3.0, 1.0, 3.0, [[i, i] for i in (1.0, 2.0, 3.0)]]
-    if sid == LARGE:
+        proof = [1.0, 3.0, 1.0, 3.0, [[i, i] for i in (1.0, 2.0, 3.0)]]
+    elif sid == LARGE:
         fixed = raw_dense(n) - 11.0
-        return [fixed, fixed + 44.0, fixed, fixed + 44.0, []]
-    return [raw, raw, scale, scale, []]
+        proof = [fixed, fixed + 44.0, fixed, fixed + 44.0, []]
+        # 22 of n+44 equal weights are unread, each with frequency 1/4.
+        likely = [raw, math.sqrt(22 * 0.375), math.sqrt(22 / (n + 44)), 1.0]
+    else:
+        proof = [raw, raw, scale, scale, []]
+    return [*proof, likely] if version >= 6 else proof
 
 
 def digest_json(value):
@@ -486,7 +492,8 @@ def validate_cache(genome, n, updated, *, schema=CURRENT, profile=None):
                     f"{sid} cache invariants")
             if schema["origins"]:
                 proof = str(tail[-1]).partition(":")[2]
-                require(json.loads(proof), bounds(sid, n, raw, scale), f"{sid} stability bounds")
+                require(json.loads(proof), bounds(sid, n, raw, scale, schema["scoring_version"]),
+                        f"{sid} stability bounds")
         require(list(expected), [], "missing cache rows")
         proof = dict(cache_sha256=digest_json(actual), cache_columns=columns)
         if profile:
