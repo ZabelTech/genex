@@ -317,7 +317,9 @@ catalog. A local miss is final. Without an index or permission for the
 fallback, the worker skips the lookup. Neither a local hit nor one remote
 permission enables another stage. `pmid_metadata.py` and `pmc_fulltext.py`
 require verified PMIDs and can run independently. Full text can reuse
-verified metadata. An explicit no-hit remains distinct from a failed lookup.
+verified metadata. A stored PMCID or DOI comes from the article's own ID
+list, never from the works it cites, because the PMCID selects the text
+that is downloaded. An explicit no-hit remains distinct from a failed lookup.
 
 The worker passes `--skip-sites` to `prepare_catalogs.py` and prevents
 SNPedia copy, removal and replacement. Operators prepare frequency sites

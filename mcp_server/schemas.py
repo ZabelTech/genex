@@ -304,7 +304,8 @@ class LiteratureOut(Capped):
     # silent drop; evidence-tier.spec.md §3). include_retracted=True keeps them.
     retracted_excluded: int = 0
     # In-band nudge on a zero-result query: reformulate a lay term to formal MeSH
-    # vocabulary and retry (see mesh-entry-expansion.spec).
+    # vocabulary and retry (see mesh-entry-expansion.spec). Without any cached full
+    # text it names that cause instead, because no wording could match.
     suggestion: str | None = None
     next: list[str] = []
 

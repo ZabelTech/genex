@@ -58,7 +58,8 @@ def respond(req, **kwargs):
         body = b'{"linksets":[{"ids":[10],"linksetdbs":[{"linkname":"snp_pubmed","links":[123]}]}]}'
     elif path.endswith("efetch.fcgi"):
         body = (b"<PubmedArticleSet><PubmedArticle><MedlineCitation><PMID>123</PMID></MedlineCitation>"
-                b"<ArticleId IdType='pmc'>PMC456</ArticleId></PubmedArticle></PubmedArticleSet>")
+                b"<PubmedData><ArticleIdList><ArticleId IdType='pmc'>PMC456</ArticleId>"
+                b"</ArticleIdList></PubmedData></PubmedArticle></PubmedArticleSet>")
     elif "idconv" in path:
         body = b'{"records":[{"pmid":"123","pmcid":"PMC456"}]}'
     else:

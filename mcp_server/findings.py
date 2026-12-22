@@ -16,13 +16,14 @@ from . import (ancestry_inference, availability, call_quality, config, coordinat
 from .coverage import chrom_key
 from .errors import GenoscopeError, NotFound
 from .genotypes import COMPLEMENT, gt_alleles
+from .loci import CalledRow
 from .page_sources import ordered_digest
 from .rarity import rarity_phrase
 from .schemas import CallQuality, Finding, FindingsOut
 from .sqlite_checks import has_table
 
 
-type CarriedGenotype = tuple[Finding, sqlite3.Row]
+type CarriedGenotype = tuple[Finding, CalledRow]
 type _LdBlocks = dict[str, list[tuple[int, int, int]]]
 type _ClumpKey = tuple[str, str, int]
 type _OrderKey = tuple[float, str] | tuple[str, str] | tuple[str, int, str]
@@ -422,11 +423,11 @@ def genoset_findings(
     # Resolve co-located aliases and split rows exactly as for direct findings.
     rsids = {r for c in gcrit.values()
              for r in (coordinates.norm_rsid(x) for x in re.findall(r"rs\d+", c, re.I)) if r}
-    alleles = {}  # rsid -> [allele, allele] (the user's plus-strand genotype)
+    alleles = {}  # rsid -> the user's plus-strand alleles, one or two
     try:
         for rsid, v in genotype_calls.resolved_genotypes(rsids).items():
             al = gt_alleles(v["gt"], v["ref"], v["alt"])
-            if al and len(al) == 2:
+            if al:
                 alleles[rsid] = al
     except GenoscopeError:
         if genoset:
@@ -573,18 +574,22 @@ def carried_genotypes(
 
     calls = genotype_calls.resolved_genotypes({r["rsid"] for r in cand}, ambiguous=ambiguous)
     carried = []
+    one_copy_pages = {(r["rsid"], r["allele1"]) for r in cand if not r["allele2"]}
     for r in cand:
         v = calls.get(r["rsid"])
         if v is None or (chrom and chrom_key(v["chrom"]) != chrom_key(chrom)):
             continue
-        # The resolver has already accepted the same decoder's diploid call.
+        # The resolver has already accepted the same decoder's call.
         alleles = cast(list[str], gt_alleles(v["gt"], v["ref"], v["alt"]))
         if not genotype_calls.alleles_match(alleles, r["allele1"], r["allele2"], r["orientation"]):
+            continue
+        # SNPedia can describe a man's one copy on chrX apart from two equal copies.
+        if len(alleles) == 1 and r["allele2"] and (r["rsid"], r["allele1"]) in one_copy_pages:
             continue
         carried.append((Finding(
             type="snpedia", id=r["rsid"], variant_id=r["rsid"], gene=r["gene"],
             chrom=v["chrom"], pos=v["pos"],
-            genotype=f"({r['allele1']};{r['allele2']})",
+            genotype=f"({';'.join([r['allele1'], r['allele2']][:len(alleles)])})",
             magnitude=r["magnitude"], repute=r["repute"], summary=r["summary"]), v))
     return carried, blocks, len(cand)
 
@@ -664,7 +669,7 @@ def _query_findings(
                                           population, genoset))
     out._page_order = ordered_digest(finding_evidence.annotation_key(f) for f in results)
     if rsid and ambiguous:
-        out.suggestion = ("No unambiguous diploid genotype could be resolved for this "
+        out.suggestion = ("No unambiguous genotype could be resolved for this "
                           "site. Inspect its raw calls with query_variant.")
     elif warning and (not blocks or population or clump):
         out.suggestion = warning

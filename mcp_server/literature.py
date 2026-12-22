@@ -14,6 +14,9 @@ from .sqlite_checks import has_table
 
 
 _LIT_ORDER = ("relevance", "year", "evidence")
+_NO_FULLTEXT = ("No full text is cached for this genome, so a keyword search has no paper to "
+                "search. This says nothing about the literature. Use query_findings(keyword=...) "
+                "for the abstracts its variants cite, or fetch one paper with pmid=.")
 
 
 async def search_literature(query: list[str] | str | None = None,
@@ -37,7 +40,7 @@ async def search_literature(query: list[str] | str | None = None,
     out = await asyncio.to_thread(_search_literature, query,
                                   max_results, offset, include_abstract,
                                   order_by, include_retracted)
-    if out.total_matches == 0:
+    if out.total_matches == 0 and out.suggestion is None:
         out.suggestion = retrieval.reformulate_suggestion(query)
     return out
 
@@ -99,15 +102,18 @@ def _search_literature(
         # status='downloaded'). Without a reachable manifest, no paper qualifies as
         # full-text, so the search returns nothing rather than silently widening.
         man = config.manifest_db_path()
+        cached = None
         if man and os.path.exists(man):
             try:
                 pm.execute("ATTACH ? AS man", (Path(man).resolve().as_uri() + "?mode=ro",))
+                cached = pm.execute("SELECT 1 FROM man.fulltext WHERE status='downloaded' "
+                                    "LIMIT 1").fetchone()
             except sqlite3.Error as exc:
                 raise GenoscopeError("Full-text manifest unavailable", entity="pubmed") from exc
-            ft = (" AND a.pmid IN (SELECT pmid FROM man.fulltext "
-                  "WHERE status='downloaded')")
-        else:
-            ft = " AND 0"
+        if cached is None:
+            return LiteratureOut(query=retrieval.qdisplay(query), total_matches=0, returned=0,
+                                 articles=[], suggestion=_NO_FULLTEXT)
+        ft = " AND a.pmid IN (SELECT pmid FROM man.fulltext WHERE status='downloaded')"
         ret = "" if include_retracted else " AND COALESCE(a.retracted,0)=0"
         if has_table(pm, "articles_fts"):
             out = _search_literature_fts(pm, query, max_results, offset,

@@ -861,7 +861,7 @@ def _map_sites(
             "grch38": {"chrom": r["chrom"], "pos": r["pos"], "ref": r["ref"],
                        "alt": ",".join(r["alts"])},
             "type": typ, "repeat": rsid in REPEAT_RSIDS,
-            "inverted": inverted, "verified": True
+            "inverted": inverted, "verified": seq is not None
         }
         if typ != "snv":
             strings = {str(v["variantallele"]): mapped[n] for n, locs in sorted(kept_defs.items())

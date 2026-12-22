@@ -154,7 +154,8 @@ class OptionalOutputs(unittest.TestCase):
                 raise TimeoutError("efetch failed")
             return (f"<PubmedArticleSet><PubmedArticle><MedlineCitation><PMID>{n}</PMID>"
                     "<Article><ArticleTitle>synthetic</ArticleTitle></Article></MedlineCitation>"
-                    f"<ArticleId IdType='pmc'>PMC{n}</ArticleId></PubmedArticle></PubmedArticleSet>").encode()
+                    f"<PubmedData><ArticleIdList><ArticleId IdType='pmc'>PMC{n}</ArticleId></ArticleIdList>"
+                    "</PubmedData></PubmedArticle></PubmedArticleSet>").encode()
 
         def fetch(pmcid):
             if pmcid == "PMC126":

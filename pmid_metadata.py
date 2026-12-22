@@ -140,6 +140,15 @@ class _Article(TypedDict):
     pub_types: list[str]
 
 
+def _own_id(article: ET.Element, kind: str) -> str | None:
+    """An ID of the article itself. Each work in its ReferenceList lists IDs as well."""
+    for parent in ("PubmedData", "BookDocument", "PubmedBookData"):
+        v = _text(article.find(f"{parent}/ArticleIdList/ArticleId[@IdType='{kind}']"))
+        if v:
+            return v
+    return None
+
+
 def parse_article(article: ET.Element) -> _Article | None:
     """Parse one <PubmedArticle>/<PubmedBookArticle> into a record dict, or None
     if it carries no PMID."""
@@ -150,14 +159,6 @@ def parse_article(article: ET.Element) -> _Article | None:
 
     art = article.find(".//MedlineCitation/Article")
     journal = art.find("Journal") if art is not None else None
-
-    def doi() -> str | None:
-        for path in (".//ArticleIdList/ArticleId[@IdType='doi']",
-                     ".//ELocationID[@EIdType='doi']"):
-            v = _text(article.find(path))
-            if v:
-                return v
-        return None
 
     rec: _Article = {
         "pmid": pmid,
@@ -172,8 +173,9 @@ def parse_article(article: ET.Element) -> _Article | None:
         "volume": _text(article.find(".//JournalIssue/Volume")),
         "issue": _text(article.find(".//JournalIssue/Issue")),
         "pages": _text(article.find(".//Pagination/MedlinePgn")),
-        "doi": doi(),
-        "pmcid": _text(article.find(".//ArticleId[@IdType='pmc']")),
+        "doi": (_own_id(article, "doi")
+                or _text(article.find(".//ELocationID[@EIdType='doi']"))),
+        "pmcid": _own_id(article, "pmc"),
         "language": _text(article.find(".//Article/Language")),
         # Faithful re-serialization (lossless content, not byte-identical).
         "raw_xml": ET.tostring(article, encoding="unicode"),

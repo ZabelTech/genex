@@ -8,7 +8,7 @@ from typing import TypedDict
 from . import config, frequencies
 from .call_quality import low_confidence
 from .genotypes import COMPLEMENT, PLACEHOLDER_ALTS as PLACEHOLDER_ALTS, gt_alleles
-from .loci import resolve_rows
+from .loci import CalledRow, resolve_rows
 
 
 class _GenotypeRow(TypedDict):
@@ -34,19 +34,18 @@ def alleles_match(
     compared directly. Being deterministic, this handles palindromic A/T and C/G
     SNPs correctly — no homozygote false positives — and matches genuine strand
     flips where orientation is known (no false negatives). Indels / multi-base
-    alleles are compared directly (complement undefined)."""
+    alleles are compared directly (complement undefined). A one-copy call matches
+    the page of that copy, 'Rs6152(A)' on chrX, and the page of two equal ones."""
     u = sorted(x.upper() for x in user)
-    a1u, a2u = (a1 or "").upper(), (a2 or "").upper()
-    if orientation == "minus" and a1u in COMPLEMENT and a2u in COMPLEMENT:
-        sn = sorted([COMPLEMENT[a1u], COMPLEMENT[a2u]])
-    else:
-        sn = sorted([a1u, a2u])
-    return u == sn
+    sn = sorted(a.upper() for a in (a1, a2) if a)
+    if orientation == "minus" and all(a in COMPLEMENT for a in sn):
+        sn = sorted(COMPLEMENT[a] for a in sn)
+    return u == sn or len(u) == 1 and sn == u * 2
 
 
 def resolved_genotypes(
     rsids: Collection[str], *, ambiguous: set[str] | None = None,
-) -> dict[str, sqlite3.Row]:
+) -> dict[str, CalledRow]:
     """Catalog rsID -> matched genome row, shared by findings, ancestry and genosets."""
     if not rsids:
         return {}
@@ -55,9 +54,10 @@ def resolved_genotypes(
 
 
 def plus_genotype(row: sqlite3.Row | _GenotypeRow) -> str | None:
-    """Return the sorted plus-strand alleles, or None for an undecodable call."""
+    """Return the sorted plus-strand alleles, or None for an undecodable call.
+    None for one copy too, because population tables list pairs."""
     al = gt_alleles(row["gt"], row["ref"], row["alt"])
-    return ";".join(sorted(a.upper() for a in al)) if al else None
+    return ";".join(sorted(a.upper() for a in al)) if al and len(al) == 2 else None
 
 
 def user_plus_genotypes(rsids: Collection[str]) -> dict[str, str | None]:

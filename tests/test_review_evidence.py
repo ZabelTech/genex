@@ -1,11 +1,12 @@
 """Contract checks for missing evidence, lookup identity, and citation harvesting."""
+import io
 import json
 import os
 import shutil
 import sqlite3
 import tempfile
 import unittest
-from contextlib import chdir, closing
+from contextlib import chdir, closing, redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
@@ -319,6 +320,67 @@ class EvidenceReview(unittest.TestCase):
             with self.subTest(pop=pop):
                 f = run(tools.query_findings(rsid="rs123", population=pop)).findings[0]
                 self.assertEqual(f.population_geno_freq, expected)
+
+    def test_chip_ids_do_not_become_rsids(self):
+        """SNPedia files variants without an rsID under 23andMe's ID. Its digits are the
+        rsID of an unrelated variant, whose carriers were shown the wrong disease."""
+        geno = "{{Genotype|%sallele1=A|allele2=G|magnitude=6|repute=Bad|summary=%s}}"
+        for pid, title, body in [
+                (990, "I5000123(A;G)", geno % ("", "of the chip ID")),
+                (991, "I5000124(A;G)", geno % ("rsid=i5000123|", "of the chip ID")),
+                (992, "Rs5000123(A;G)", geno % ("", "of the rsID")),
+                (993, "I5000125(A;G)", geno % ("rsid=5000125|", "named by its template")),
+                (994, "I5000123", "{{Rsnum|StabilizedOrientation=minus}}")]:
+            self.edit("snpedia", "INSERT INTO snpedia_pages VALUES (?,?,'now',?)",
+                      (pid, title, json.dumps({"revisions": [{"*": body}]})))
+        for pos in (5000123, 5000125):
+            self.edit("genome", """INSERT INTO variants (chrom,pos,rsid,ref,alt,gt)
+                      VALUES ('1', ?, ?, 'A', 'G', '0/1')""", (pos, f"rs{pos}"))
+        # A deployed catalog is repaired from its stored pages. The dump is not on the box.
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(build_snpedia_db.main(
+                ["--dump", str(self.root / "absent"), "-o", self.paths["snpedia"]]), 0)
+        for rsid, summary in (("rs5000123", "of the rsID"),
+                              ("rs5000125", "named by its template")):
+            found = run(tools.query_findings(rsid=rsid)).findings
+            self.assertEqual([f.summary for f in found], [summary])
+
+    def test_one_copy_on_x_is_found_and_not_ranked_among_pairs(self):
+        """A man's X may be called as `1`. Dropping it hid X-linked findings. A population
+        table lists pairs, so it cannot say how rare the single allele is."""
+        for page in [("rs6152", "A", "", 3.0, "Good", "one copy", "plus"),
+                     ("rs6152", "A", "A", 3.5, "Good", "two copies", "plus"),
+                     ("rs1050828", "T", "T", 5.0, "Bad", "listed as a pair only", "plus")]:
+            self.edit("snpedia", "INSERT INTO genotype_attrs VALUES (?,?,?,?,?,?,?)", page)
+        self.edit("snpedia", "INSERT INTO pop_freq VALUES ('rs6152','EUR','A;A',0.1), "
+                             "('rs1050828','EUR','T;T',0.01)")
+        self.edit("snpedia", "INSERT INTO genoset_attrs VALUES "
+                             "('gs9004',4.0,'Bad','one copy counts','and(rs1050828(T),rs6152(A))')")
+        self.edit("genome", """INSERT INTO variants (chrom,pos,rsid,ref,alt,gt) VALUES
+                  ('X', 66765627, 'rs6152', 'G', 'A', '1'),
+                  ('X', 153764217, 'rs1050828', 'C', 'T', '1')""")
+
+        def shown(rsid):
+            return [(f.genotype, f.summary, f.population_geno_freq, f.frequency_flag)
+                    for f in run(tools.query_findings(rsid=rsid, population="EUR")).findings]
+
+        self.assertEqual(shown("rs6152"), [("(A)", "one copy", None, None)])
+        self.assertEqual(shown("rs1050828"), [("(T)", "listed as a pair only", None, None)])
+        cards = {i.id: i for i in run(tools.discover(lens="risks", population="EUR", limit=25,
+                                                     min_evidence="D")).insights}
+        self.assertIsNone(cards["rs1050828"].rarity)
+        self.assertNotIn("genotype_not_in_population_table", cards["rs1050828"].caveats)
+        self.assertIn("gs9004", cards)
+        self.edit("genome", "UPDATE variants SET gt='1/1' WHERE chrom='X'")
+        self.assertEqual(shown("rs6152"), [("(A;A)", "two copies", 0.1, None)])
+
+    def test_two_variants_of_one_record_match_their_page(self):
+        self.edit("snpedia", "INSERT INTO genotype_attrs VALUES "
+                             "('rs900','A','T',3,'Bad','both variants','plus')")
+        self.edit("genome", """INSERT INTO variants (chrom,pos,rsid,ref,alt,gt) VALUES
+                  ('5', 900, 'rs900', 'G', 'A', '1/0'), ('5', 900, 'rs900', 'G', 'T', '0/1')""")
+        found = run(tools.query_findings(rsid="rs900")).findings
+        self.assertEqual([(f.genotype, f.summary) for f in found], [("(A;T)", "both variants")])
 
     def test_r07_an_unread_site_cannot_satisfy_a_negation(self):
         rule = "and(rs101(A;G),not(rs102(C;T)))"

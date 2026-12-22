@@ -134,8 +134,10 @@ the attribute extract is a build step.
 
 **Implemented in `build_snpedia_db.py` and the findings modules.** The build parses
 100,207 genotype attrs (with per-rsID `StabilizedOrientation`) into
-`data/snpedia.db`. Gene is **not** taken from SNPedia — it comes from the dbSNP
-`gene_lookup` table (below).
+`data/snpedia.db`. A page belongs to the rsID that its template or its title names.
+Pages under a 23andMe ID such as `I5000123(A;G)` stay searchable but supply no
+genotype, because rs5000123 is an unrelated variant. Gene is **not** taken from
+SNPedia — it comes from the dbSNP `gene_lookup` table (below).
 
 **Strand handling — StabilizedOrientation (implemented).** SNPedia genotypes are
 often on the opposite (dbSNP) strand from the user's plus-strand VCF. The build
@@ -197,6 +199,19 @@ row), and a true multiallelic site legitimately yields more than one row — hen
 `query_variant` returns **all** surviving matches (§8). `query_findings` already
 allele-matches every genome row at the site (StabilizedOrientation), so it needs
 no `ref`/`alt` and is unchanged.
+
+**One call per SNPedia site.** Findings, genosets and ancestry read a single genotype
+per rsID from all compatible rows at its position. Contradictory rows leave it
+undetermined. Two notations need care:
+
+- **Two called ALTs.** `bcftools norm` writes `1/2` as `1/0` and `0/1`. Such rows are
+  joined again, so a page like `(A;T)` at a G site matches. Two `0/1` rows name the
+  same copy twice. They may be separate records and stay undetermined.
+- **One copy.** A haploid call is complete on chrM and on chrX and chrY outside the
+  pseudoautosomal regions. It matches the page for this one allele, e.g. `Rs6152(A)`,
+  and otherwise the page with two equal alleles. The finding shows one allele and has
+  no population frequency, because the tables list pairs. Elsewhere a single allele
+  is an incomplete call.
 
 **Coverage track — `callable_regions` (implemented).** When there is no
 corresponding variant, `query_variant` reports the evidence at the requested
@@ -588,7 +603,9 @@ Implementation notes:
   `query` keyword search is the **full-text layer**: it returns **only papers whose
   full text is cached** (`fulltext` manifest `status='downloaded'`, ATTACHed read-only
   from the genome's sibling `fulltext/manifest.sqlite` or `$FULLTEXT_MANIFEST`, §14).
-  No reachable manifest → no paper qualifies (empty), never a silent widen.
+  No reachable manifest → no paper qualifies (empty), never a silent widen. As long
+  as no full text is cached, `suggestion` names that cause and does not ask for
+  another wording.
   Abstract-only discovery moves to `query_findings`'s keyword (above). A `pmid=`
   argument does an **exact, UNrestricted fetch of one article by PubMed ID** (the
   model-driven counterpart to the addressable `genome://literature/{pmid}` resource,

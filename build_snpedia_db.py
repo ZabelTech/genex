@@ -12,7 +12,8 @@ Two parts:
         genotype_attrs(rsid, allele1, allele2, magnitude, repute, summary, orientation)
      (gene is NOT taken from SNPedia — it comes from dbSNP via build_gene_lookup.py.)
 
-  build_snpedia_db.py                 # data/snpedia_mirror.sql.gz -> data/snpedia.db
+  build_snpedia_db.py                 # data/snpedia_mirror.sql.gz -> data/snpedia.db;
+                                      # an existing DB is re-derived without the dump
   build_snpedia_db.py --force         # rebuild even if data/snpedia.db exists
 
 Stdlib only (uses the system `sqlite3` CLI to load the dump robustly).
@@ -32,7 +33,6 @@ import time
 DUMP = "data/snpedia_mirror.sql.gz"
 OUT = "data/snpedia.db"
 
-RSID_RE = re.compile(r"(?:rs)?(\d+)", re.IGNORECASE)  # 'rs' optional: templates use bare digits
 # A SNPedia template body: {{Name |k=v |k=v ...}} — these two have no nested {{ }}.
 _GENO_RE = re.compile(r"\{\{\s*Genotype\b(.*?)\}\}", re.S | re.I)
 _RSNUM_RE = re.compile(r"\{\{\s*Rsnum\b(.*?)\}\}", re.S | re.I)
@@ -46,10 +46,11 @@ def norm_gs(value: object) -> str | None:
     return f"gs{int(m.group(1))}" if m else None
 
 
-def norm_rsid(value: object) -> str | None:
-    if value is None:
-        return None
-    m = RSID_RE.search(str(value))
+def page_rsid(field: str | None, title: str | None) -> str | None:
+    """The variant that a page describes. Templates may name an rsID by its bare digits.
+    A title may not: the digits of 'I5000123(A;G)', a 23andMe ID, belong to another variant."""
+    m = (re.fullmatch(r"(?:rs)?(\d+)", (field or "").strip(), re.I)
+         or re.match(r"rs(\d+)\b", (title or "").strip(), re.I))
     return f"rs{int(m.group(1))}" if m else None
 
 
@@ -128,7 +129,7 @@ def derive(out: str) -> tuple[int, int]:
             gm = _GENO_RE.search(wt)
             if gm:
                 f = template_fields(gm.group(1))
-                rsid = norm_rsid(f.get("rsid") or title)
+                rsid = page_rsid(f.get("rsid"), title)
                 if rsid:
                     mag = None
                     try:
@@ -140,7 +141,7 @@ def derive(out: str) -> tuple[int, int]:
             rm = _RSNUM_RE.search(wt)
             if rm:
                 f = template_fields(rm.group(1))
-                rsid = norm_rsid(f.get("rsid") or title)
+                rsid = page_rsid(f.get("rsid"), title)
                 if rsid:
                     # Prefer StabilizedOrientation (relative to the current
                     # reference); fall back to Orientation. plus/minus or None.
@@ -241,10 +242,10 @@ def main(argv: list[str] | None = None) -> int:
                     help="reload the dump even if the output DB exists")
     args = ap.parse_args(argv)
 
-    if not os.path.exists(args.dump):
-        print(f"ERROR: dump not found: {args.dump}", file=sys.stderr)
-        return 1
     if args.force or not os.path.exists(args.output):
+        if not os.path.exists(args.dump):
+            print(f"ERROR: dump not found: {args.dump}", file=sys.stderr)
+            return 1
         load_dump(args.dump, args.output)
     else:
         print(f"Using existing {args.output}; re-deriving tables. "

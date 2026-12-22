@@ -1,13 +1,14 @@
-"""Indexed resolution of SNPedia markers to one diploid call per catalog rsID."""
+"""Indexed resolution of SNPedia markers to one call per catalog rsID."""
 
 import sqlite3
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
-from typing import TypeVar
+from typing import TypedDict, TypeVar, cast
 
 from .variant_identity import matched_ids
 from .coverage import chrom_key, variant_chrom_aliases
 from .genotypes import PLACEHOLDER_ALTS, resolved_pair
+from .variant_stats import single_copy
 
 _Item = TypeVar("_Item", int, str)
 _Allele = tuple[str, str]
@@ -15,6 +16,19 @@ _Sites = defaultdict[str, defaultdict[int, defaultdict[str, set[_Allele]]]]
 _DecodeAlleles = Callable[[str | None, str, str], Sequence[str] | None]
 _LowConfidence = Callable[[object, object, object], bool]
 _QualityKey = tuple[bool, bool, bool, int | None, bool, int | None, str, str, str, str, str]
+
+
+class CalledRow(TypedDict):
+    """The genome row behind a call. Two ALTs of a split record share one."""
+    chrom: str
+    pos: int
+    ref: str
+    alt: str | None
+    gt: str | None
+    filter: str | None
+    dp: int | None
+    gq: int | None
+    rsid: str | None
 
 
 def _batches(items: Iterable[_Item], size: int = 900) -> Iterator[tuple[list[_Item], str]]:
@@ -49,13 +63,31 @@ def _placements(sn: sqlite3.Connection, gn: sqlite3.Connection, rsids: Collectio
     return sites
 
 
+def _joined_alts(calls: list[tuple[sqlite3.Row, tuple[str, str]]]) -> tuple[str, str] | None:
+    """Undo the split of a record with two called ALTs. bcftools writes its 1/2 as 1/0 and
+    0/1, one ALT per copy. Two 0/1 rows can be separate records and stay unresolved."""
+    refs = {row["ref"].upper() for row, _ in calls}
+    first, second = ({pair[i] for _, pair in calls} - refs for i in (0, 1))
+    unused = {alt for row, pair in calls if refs.issuperset(pair)
+              for alt in (row["alt"] or "").upper().split(",")}
+    if not len(refs) == len(first) == len(second) == 1 or first == second \
+            or unused & (first | second):
+        return None
+    return first.pop(), second.pop()
+
+
 def _one_call(
     rows: Iterable[sqlite3.Row],
     records: set[_Allele],
     gt_alleles: _DecodeAlleles,
     low_confidence: _LowConfidence,
-) -> sqlite3.Row | None:
+    one_copy: bool,
+) -> CalledRow | None:
     """Keep the weakest compatible observation of the resolved pair."""
+    def weakest(candidates: Iterable[sqlite3.Row]) -> CalledRow:
+        row = min(candidates, key=lambda r: _quality_key(r, low_confidence))
+        return cast(CalledRow, dict(row))
+
     calls = []
     for row in rows:
         ref: str = (row["ref"] or "").upper()
@@ -72,22 +104,28 @@ def _one_call(
         if not ref or "-" in (gt or ""):
             return None
         alleles = gt_alleles(gt, ref, alt)
+        if alleles and len(alleles) == 1 and one_copy:
+            alleles = [*alleles, *alleles]
         if not alleles or len(alleles) != 2 or any(
                 not a or a in (".", "*") or a.startswith("<") for a in alleles):
             return None
-        first, second = sorted(alleles)
-        pair = first, second
+        pair = alleles[0], alleles[1]
         if any(a != ref and (ref, a) not in records for a in pair):
             return None
         if not compatible:
             continue
         calls.append((row, pair))
     if len(calls) == 1:
-        return calls[0][0]
+        return cast(CalledRow, dict(calls[0][0]))
     result = resolved_pair((r["ref"], r["alt"], p) for r, p in calls)
-    if result is None:
+    if result is not None:
+        return weakest(r for r, p in calls if sorted(p) == sorted(result))
+    alts = _joined_alts(calls)
+    if alts is None:
         return None
-    return min((r for r, p in calls if p == result), key=lambda r: _quality_key(r, low_confidence))
+    call = weakest(r for r, _ in calls)
+    call["alt"], call["gt"] = ",".join(alts), "1/2"
+    return call
 
 
 def _quality_key(row: sqlite3.Row, low_confidence: _LowConfidence) -> _QualityKey:
@@ -106,12 +144,12 @@ def resolve_rows(
     gt_alleles: _DecodeAlleles,
     low_confidence: _LowConfidence,
     ambiguous: set[str] | None = None,
-) -> dict[str, sqlite3.Row]:
+) -> dict[str, CalledRow]:
     """Batch indexed lookups by chromosome and position, retaining only one
     unambiguous placement per rsID. Never choose between loci by SQLite row order.
     """
     sites = _placements(sn, gn, rsids)
-    resolved: dict[str, sqlite3.Row] = {}
+    resolved: dict[str, CalledRow] = {}
     blocked: set[str] = set()
     for chrom, positions in sites.items():
         names = variant_chrom_aliases(chrom)
@@ -123,7 +161,8 @@ def resolve_rows(
                 rows[int(row["pos"])].append(row)
             for pos, variants in rows.items():
                 for rs, records in positions[pos].items():
-                    call = _one_call(variants, records, gt_alleles, low_confidence)
+                    call = _one_call(variants, records, gt_alleles, low_confidence,
+                                     single_copy(chrom, pos))
                     if call is None or rs in resolved or rs in blocked:
                         resolved.pop(rs, None)
                         blocked.add(rs)

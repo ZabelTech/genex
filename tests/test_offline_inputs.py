@@ -22,6 +22,7 @@ import build_mesh
 import build_snpedia_db
 import ncbi_eutils
 import pmc_fulltext
+import pmid_metadata
 
 
 class WikiRevisionTests(unittest.TestCase):
@@ -252,6 +253,35 @@ class OfflineLiteratureInputsTests(unittest.TestCase):
                 '<license-p>Use  <bold>with</bold> credit</license-p>'
                 f'{reference}</license></permissions></article>')
             self.assertEqual(pmc_fulltext.extract_license(article), ("Use with credit", "urn:test"))
+
+    def test_an_article_never_takes_the_ids_of_a_work_it_cites(self):
+        # The PMCID decides which full text is downloaded and shown for this article.
+        cited = ("<ReferenceList><Reference><ArticleIdList><ArticleId IdType='doi'>10.1/cited"
+                 "</ArticleId><ArticleId IdType='pmc'>PMC9</ArticleId></ArticleIdList>"
+                 "</Reference></ReferenceList>")
+
+        def ids(text):
+            record = pmid_metadata.parse_article(ET.fromstring(text))
+            return record["pmcid"], record["doi"]
+
+        def article(own="", location=""):
+            return ("<PubmedArticle><MedlineCitation><PMID>1</PMID><Article>"
+                    f"{location}</Article></MedlineCitation><PubmedData><ArticleIdList>"
+                    f"<ArticleId IdType='pubmed'>1</ArticleId>{own}</ArticleIdList>{cited}"
+                    "</PubmedData></PubmedArticle>")
+
+        self.assertEqual(ids(article()), (None, None))
+        self.assertEqual(ids(article(location="<ELocationID EIdType='doi'>10.1/own"
+                                              "</ELocationID>")), (None, "10.1/own"))
+        self.assertEqual(ids(article("<ArticleId IdType='pmc'>PMC1</ArticleId>"
+                                     "<ArticleId IdType='doi'>10.1/own</ArticleId>")),
+                         ("PMC1", "10.1/own"))
+        own = "<ArticleIdList><ArticleId IdType='pmc'>PMC2</ArticleId></ArticleIdList>"
+        for book in (f"<BookDocument><PMID>1</PMID>{own}{cited}</BookDocument>",
+                     f"<BookDocument><PMID>1</PMID>{cited}</BookDocument>"
+                     f"<PubmedBookData>{own}</PubmedBookData>"):
+            self.assertEqual(ids(f"<PubmedBookArticle>{book}</PubmedBookArticle>"),
+                             ("PMC2", None))
 
     def test_id_converter_separates_confirmed_misses_from_retryable_errors(self):
         records = [{"pmid": 11, "pmcid": 111}, {"requested-id": "12", "status": "ok"},

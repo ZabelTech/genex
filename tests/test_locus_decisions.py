@@ -85,3 +85,54 @@ class LocusDecisions(unittest.TestCase):
         self.assertEqual(self.resolve(carried, ("rs1", "A", "G", "0/0", 30)), ({}, {"rs1"}))
         self.assertEqual(self.resolve(carried, ("rs1", "A", "T", "0/0", 30)),
                          ({"rs1": ("rs1", "0/1", 30)}, set()))
+
+    def test_two_called_alts_of_one_record_are_one_genotype(self):
+        # bcftools norm splits 1/2 into 1/0 and 0/1. The person carries both ALTs and
+        # no reference base, so dropping the site hides what was read best.
+        self.place(("A", "G,T,C"))
+        first, second = ("rs1", "A", "G", "1/0", 30), ("rs1", "A", "T", "0/1", 12)
+        unused = ("rs1", "A", "C", "0/0", 30)
+        for rows in ((first, second), (second, first), (unused, second, first)):
+            with self.subTest(rows=rows):
+                self.assertEqual(self.resolve(*rows), ({"rs1": ("rs1", "1/2", 12)}, set()))
+                call, = loci.resolve_rows(self.catalog, self.genome, {"rs1"}, gt_alleles,
+                                          low_confidence).values()
+                self.assertEqual(gt_alleles(call["gt"], call["ref"], call["alt"]), ["G", "T"])
+        phased = ("rs1", "A", "G", "0|1", 30), ("rs1", "A", "T", "1|0", 30)
+        self.assertEqual(self.resolve(*phased)[0], {"rs1": ("rs1", "1/2", 30)})
+
+    def test_only_complementary_copies_are_joined(self):
+        self.place(("A", "G,T"), ("C", "T"))
+        first, second = ("rs1", "A", "G", "1/0", 30), ("rs1", "A", "T", "0/1", 30)
+        for rows in ((("rs1", "A", "G", "0/1", 30), second),        # both name one copy
+                     (("rs1", "A", "G", "1/1", 30), second),        # three ALT copies
+                     (("rs1", "A", "G", "1/1", 30), ("rs1", "A", "G", "0/1", 30)),
+                     (("rs1", "A", "G", "1/1", 30), ("rs1", "A", "G", "0/0", 30)),
+                     (first, second, ("rs1", "A", "G", "0/0", 30)),
+                     (first, ("rs1", "A", "C", "0/1", 30)),         # unknown to the catalog
+                     (first, ("rs1", "C", "T", "0/1", 30))):        # another reference base
+            with self.subTest(rows=rows):
+                self.assertEqual(self.resolve(*rows), ({}, {"rs1"}))
+
+    def test_one_allele_is_complete_only_where_one_copy_is_normal(self):
+        # Callers may write a man's X as `1`. On an autosome the second copy is missing.
+        self.catalog.execute("CREATE TABLE snpedia_loci(rsid, chrom, pos, ref, alt)")
+        for chrom, pos, complete in (("X", 2699520, False), ("X", 2699521, True),
+                                     ("X", 154931043, True), ("X", 154931044, False),
+                                     ("Y", 2649520, False), ("Y", 2649521, True),
+                                     ("MT", 100, True), ("1", 100, False)):
+            self.catalog.execute("DELETE FROM snpedia_loci")
+            self.catalog.execute("INSERT INTO snpedia_loci VALUES ('rs1',?,?,'A','G,T')",
+                                 (chrom, pos))
+            for rows in ([("G", "1")], [("G", "1"), ("T", "0")]):
+                self.genome.execute("DELETE FROM variants")
+                self.genome.executemany(
+                    "INSERT INTO variants(chrom,pos,rsid,ref,alt,gt,dp,gq,filter) "
+                    "VALUES (?,?,'rs1','A',?,?,30,60,'PASS')",
+                    [("chrM" if chrom == "MT" else f"chr{chrom}", pos, *row) for row in rows])
+                ambiguous = set()
+                found = loci.resolve_rows(self.catalog, self.genome, {"rs1"},
+                                          gt_alleles, low_confidence, ambiguous)
+                with self.subTest(chrom=chrom, pos=pos, rows=rows):
+                    self.assertEqual([r["gt"] for r in found.values()], ["1"] * complete)
+                    self.assertEqual(ambiguous, set() if complete else {"rs1"})

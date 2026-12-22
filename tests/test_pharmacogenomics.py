@@ -1545,6 +1545,15 @@ class BuildScriptTests(unittest.TestCase):
         self.assertEqual(stats, {"structural": 1, "definitionless": 1, "skew": 1})
         self.assertIsNone(entry["phenotypes"]["No function / Normal function"])
 
+    def test_a_site_without_its_grch37_sequence_is_not_verified(self):
+        """Why: the first pass collects the regions and has no sequence yet. Its sites were
+        marked as verified all the same, so the check before writing could never fail."""
+        cpic, rows = self._mini_cpic()
+        for sequence, failures in (("C", []), (None, ["CYP3A5 site 7:1200:C not verified"])):
+            entry, _ = bpd.assemble_gene("CYP3A5", cpic, rows, lambda c, p, n: ("7", p + 1000),
+                                         lambda c, p, n: sequence, "3.4.0", lambda *_: None)
+            self.assertEqual(bpd.check_sites({"CYP3A5": entry}), failures)
+
     def test_core_allele_presence(self):
         genes = copy.deepcopy(RAW["genes"])
         self.assertEqual(bpd.check_core_alleles(genes), [])

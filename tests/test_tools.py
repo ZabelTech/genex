@@ -17,7 +17,7 @@ import sqlite3
 import tempfile
 import unittest
 from unittest import mock
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from tests.test_variant_identity import CATALOG_SCHEMA
@@ -1346,6 +1346,21 @@ class ToolTests(unittest.TestCase):
         hit = run(search_literature(query="powerword"))
         self.assertGreater(hit.total_matches, 0)
         self.assertIsNone(hit.suggestion)               # a hit gets no nudge
+
+    def test_literature_without_full_text_names_that_cause(self):
+        # The same query finds papers above. Asking for another wording would send the
+        # client in circles, because no word can match while nothing is cached.
+        empty = os.path.join(self.tmp, "nothing-downloaded.db")
+        with closing(sqlite3.connect(empty)) as db, db:
+            db.execute("CREATE TABLE fulltext (pmid TEXT, pmcid TEXT, status TEXT)")
+            db.execute("INSERT INTO fulltext VALUES ('300','PMC300','not_open_access')")
+        for manifest in (empty, os.path.join(self.tmp, "missing.db")):
+            with self.subTest(manifest=manifest), \
+                    mock.patch.dict(os.environ, FULLTEXT_MANIFEST=manifest):
+                miss = run(search_literature(query="powerword"))
+                self.assertEqual((miss.total_matches, miss.articles), (0, []))
+                self.assertIn("No full text is cached", miss.suggestion)
+                self.assertNotIn("MeSH", miss.suggestion)
 
     def test_query_findings_zero_result_suggestion(self):
         miss = run(query_findings(keyword="zzznosuchterm"))

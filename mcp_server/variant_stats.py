@@ -48,6 +48,13 @@ class VariantStats(TypedDict):
     freq_built_at: NotRequired[str | None]
 
 
+def single_copy(chrom: object, pos: int) -> bool:
+    """Whether one allele can be a complete call here: chrM, and X and Y outside the PAR."""
+    key = chrom_key(chrom)
+    return key == "MT" or key in PAR_GRCH37 and not any(
+        lo <= pos <= hi for lo, hi in PAR_GRCH37[key])
+
+
 def variant_stats(conn: sqlite3.Connection) -> VariantStats:
     """Aggregate JSON-safe statistics with a grouped scan and indexed PAR queries."""
     snv = f"ref IN {SNV_BASES_SQL} AND alt IN {SNV_BASES_SQL}"

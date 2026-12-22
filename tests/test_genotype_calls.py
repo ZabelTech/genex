@@ -25,11 +25,22 @@ class GenotypeCalls(unittest.TestCase):
         self.assertFalse(alleles_match(["A", "A"], "T", "T", None))
         self.assertTrue(alleles_match(["A", "A"], "T", "T", "minus"))
 
+    def test_one_copy_matches_its_own_page_and_two_equal_alleles(self):
+        # SNPedia lists a man's allele on chrX as Rs6152(A). Many X pages have only (A;A).
+        for missing in (None, ""):
+            self.assertTrue(alleles_match(["a"], "A", missing, "plus"))
+            self.assertTrue(alleles_match(["T"], "A", missing, "minus"))
+            self.assertFalse(alleles_match(["A", "A"], "A", missing, "plus"))
+            self.assertFalse(alleles_match(["A"], missing, missing, "plus"))
+        self.assertTrue(alleles_match(["T"], "A", "A", "minus"))
+        self.assertFalse(alleles_match(["A"], "A", "G", "plus"))
+
     def test_plus_genotype_decodes_indices_before_sorting(self):
         self.assertEqual(plus_genotype({"gt": "1|2", "ref": "C", "alt": "t,a"}), "A;T")
         self.assertEqual(plus_genotype({"gt": "0/0", "ref": "C", "alt": None}), "C;C")
         self.assertIsNone(plus_genotype({"gt": "./.", "ref": "C", "alt": "T"}))
         self.assertIsNone(plus_genotype({"gt": "0/-1", "ref": "C", "alt": "T"}))
+        self.assertIsNone(plus_genotype({"gt": "1", "ref": "C", "alt": "T"}))
 
     def test_missing_counts_differ_from_low_or_malformed_counts(self):
         self.assertFalse(low_confidence(None, None, None))
