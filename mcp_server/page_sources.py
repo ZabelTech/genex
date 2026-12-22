@@ -43,9 +43,11 @@ def _database(path: str | Path | None) -> tuple[str | None, str | None]:
     main = _stamp(path)
     if path and main:
         try:
-            wal = Path(f"{Path(path).resolve()}-wal")
-            if wal.stat().st_size:
-                return main, _stamp(wal)
+            wal = Path(f"{Path(path).resolve()}-wal").stat()
+            if wal.st_size:
+                # Leave out the ctime. As root, SQLite resets the owner of the
+                # WAL whenever a reader opens it, and that alone changes it.
+                return main, f"{wal.st_dev}:{wal.st_ino}:{wal.st_size}:{wal.st_mtime_ns}"
         except (OSError, RuntimeError):
             pass
     return main, None

@@ -22,6 +22,7 @@ import build_callable_regions
 from mcp_server import clinical, config, discovery, findings, pgx, tools, trait_panel
 from mcp_server.coverage import coverage_metadata
 from mcp_server.errors import NotFound
+from mcp_server.page_sources import CatalogVersion
 from mcp_server.schemas import DiscoverOut, FindingsOut
 from tests.interface_contract import next_args
 from tests.test_claim_evidence import _CARCINOMA, _HEIGHT
@@ -264,6 +265,11 @@ class DiscoverySources(World):
                 db.execute("INSERT INTO gwas_assoc VALUES (?,?,?,?,?,?)", _CARCINOMA)
             self.assertGreater(Path(f"{self.gwas}-wal").stat().st_size, 0)
             self.assertEqual(config.catalog_sig(str(self.gwas)), main)
+            # As root, SQLite resets the WAL's owner whenever a reader opens it.
+            # Such a touch is no new data and must not make a fresh page stale.
+            touched = CatalogVersion.capture(str(self.gwas))
+            os.chmod(f"{self.gwas}-wal", 0o600)
+            self.assertEqual(CatalogVersion.capture(str(self.gwas)), touched)
             self.assertEqual(_news(25).insights[3].sensitivity, "serious")
             self.assertEqual(_error(_discover(**replay)), "invalid_continuation")
 
