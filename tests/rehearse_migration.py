@@ -25,6 +25,13 @@ ROOT = Path("/data")
 UPLOADS = ROOT / "uploads"
 PRS = ROOT / "data/prs.db"
 RESULT = "result.sqlite"
+BASELINE_COMMIT = "381e361ec917d344ef596d3d1e3cf63cc741a610"
+# (distribution version, coverage version, summary version, registry present)
+PREDECESSORS = {
+    "12ce32d1d9d02051c576012bdd353cfd964ad151": (3, 1, 3, False),
+    "9d60ca798baefa5eb9594aa99b7dbb53e2ee6ed5": (4, 1, 3, True),
+    BASELINE_COMMIT: (4, 5, 4, True),
+}
 
 
 def manifest(root: Path) -> dict[str, str]:
@@ -314,6 +321,7 @@ def compare(http: Any, job: str, name: str, *, prior: bool = False, restored: bo
     from tests import image_service as probe
     from tests.service_client import Session, expect
 
+    legacy_ids = prior and os.environ["REHEARSAL_SOURCE_SHA"] != BASELINE_COMMIT
     current = probe.get(http, "/current")
     assert current.get("active_job_id", current["job_id"]) == job, current
     status = probe.get(http, "/status/" + job)
@@ -325,7 +333,7 @@ def compare(http: Any, job: str, name: str, *, prior: bool = False, restored: bo
     session = Session(http)
     summary = probe.summary(session)
     assert (summary.subject.name, summary.variants.total, summary.variants.heterozygous) == (name, 2, 1)
-    assert summary.variants.no_rsid == int(not prior and name == "B")
+    assert summary.variants.no_rsid == int(not legacy_ids and name == "B")
     if name == "A":
         assert summary.coverage.callable_bases == 12
     probe.check_variant(http, "A")  # shared observed call
@@ -333,7 +341,7 @@ def compare(http: Any, job: str, name: str, *, prior: bool = False, restored: bo
     assert (row.ref, row.alt, row.gt) == ("G", "A" if name == "A" else "T", "1/1")
     if name == "A":
         assert row.rsid == "rs1801133"
-    elif prior:
+    elif legacy_ids:
         assert row.rsid == "rs999999"
     else:
         assert (row.rsid, row.submitted_id, row.rsid_status) == (None, "rs999999", "unmatched")
@@ -345,10 +353,10 @@ def compare(http: Any, job: str, name: str, *, prior: bool = False, restored: bo
     scores = session.call("polygenic_scores", PrsOut, population="EUR")
     observed, absent = sorted(scores.factors, key=lambda x: x.score_id)
     assert (observed.score_id, observed.raw_score, observed.percentile) == ("PGS1", 0.25, 20)
-    eligible = prior or name == "A"
+    eligible = legacy_ids or name == "A"
     assert (absent.score_id, absent.raw_score, absent.variants_used, absent.percentile) == (
         "PGS2", 0, int(eligible), 2 if eligible else None)
-    if not prior:
+    if not legacy_ids:
         assert observed.evidence.observed == 1
         assert absent.evidence.supplied_reference == int(eligible)
         assert absent.evidence.assumed == int(not eligible)
@@ -491,14 +499,17 @@ def isolate() -> dict[str, dict[str, tuple[str, str]]]:
 
     report = twice("prior")
     assert report["sha256"] == os.environ["SOURCE_SHA256"]
-    assert report["target_versions"] == {"scoring": 4, "coverage": 5, "summary": 4}
+    assert report["target_versions"] == {"scoring": 5, "coverage": 5, "summary": 4}
+    source_sha = os.environ["REHEARSAL_SOURCE_SHA"]
+    scoring, coverage, summary, registry = PREDECESSORS[source_sha]
     assert report["reference"]["ref/GRCh37_chr.fa.gz"]
     assert report["reference"]["ref/dbsnp_GRCh37_chr.vcf.gz"]
     version = report["catalogs"]["data/prs.db"]["distributions_version"]
-    assert version in ("3", "4")
+    assert version == str(scoring)
     jobs = {info["subject"]: job for job, info in report["jobs"].items()}
     assert len(report["jobs"]) == 2 and jobs.keys() == {"A", "B"}
     modern = report["registry_job"] is not None
+    assert modern == registry
     if modern:
         assert report["registry_job"] == jobs["A"]
         assert report["registry"] == "unavailable"  # copied inode
@@ -509,17 +520,20 @@ def isolate() -> dict[str, dict[str, tuple[str, str]]]:
         info = report["jobs"][job]
         assert info["state"] == ("bound" if modern else "marked")
         assert info["build"] == "GRCh37" and info["variants"] == 2
-        assert info["rsid_bundle"] is None and info["matched_rows"] == 0
-        assert info["summary_version"] == 3 and not info["summary_current"]
+        verified_ids = source_sha == BASELINE_COMMIT
+        assert bool(info["rsid_bundle"]) == verified_ids
+        assert info["matched_rows"] == (2 if name == "A" else 1) * int(verified_ids)
+        assert info["summary_version"] == summary and info["summary_current"] == verified_ids
         sig, = info["score_signatures"]
-        assert sig.endswith(f":v{version}:coverage1") and not info["score_revision"]
+        assert sig.endswith(f":v{version}:coverage{coverage}") and not info["score_revision"]
         vcf, bed = sources(UPLOADS / job, info, provided=name == "A")
         files = {"file": (vcf.name, vcf.read_text())}
         if bed:
             files["coverage"] = (bed.name, bed.read_text())
         assert files == originals(name)
         inputs[name] = files
-    check_unverified(UPLOADS / jobs["A"])
+    if source_sha != BASELINE_COMMIT:
+        check_unverified(UPLOADS / jobs["A"])
     # Old jobs can be downloaded by ID independently of MCP selection.
     # Preserve the entire old tree outside of serving paths before startup.
     UPLOADS.rename(ROOT / "held")
@@ -601,7 +615,7 @@ def refresh(http: Any, job: str) -> None:
 
 
 def check_old_panel(files: dict[str, tuple[str, str]]) -> None:
-    """A raw precompute cannot make a version 3 reference panel current."""
+    """A raw precompute cannot make a predecessor reference panel current."""
     from mcp_server.schemas import PrsOut
     from tests.service_client import Session
 
@@ -716,6 +730,8 @@ def rehearse(old: str, candidate: str, volume: str | None, expected: str | None,
     if bool(receipt) != bool(run_id) or not __debug__:
         raise ValueError("Require Python assertions and supply both --receipt and --run-id or neither")
 
+    if old_commit not in PREDECESSORS:
+        raise ValueError("No migration contract for the predecessor commit")
     if candidate_commit != subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip():
         raise ValueError("Check out the candidate commit before archiving the probes")
     for image, commit in ((old, old_commit), (candidate, candidate_commit)):
@@ -732,6 +748,7 @@ def rehearse(old: str, candidate: str, volume: str | None, expected: str | None,
         result = subprocess.run(
             ["docker", "run", "--rm", "-i", "--pull=never", "--network=none", "-v", mount,
              "-e", "PYTHONPATH=/tmp", "-e", "GENOSCOPE_USAGE_LOG=off",
+             "-e", "REHEARSAL_SOURCE_SHA=" + old_commit,
              "--entrypoint", "sh", *extra, image, "-ec", "tar -C /tmp -xf -; " + command],
             input=scripts, timeout=240, check=True, stdout=subprocess.PIPE if capture else None)
         return result.stdout or b""

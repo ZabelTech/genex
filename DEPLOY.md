@@ -624,13 +624,14 @@ In-place PRS refresh is supported for a verified database on the working copy.
 - For catalogs built with coordinate fallback or partial files, import
   complete GRCh37-harmonised PGS files into a fresh database with
   `build_prs_models.py`, preserving the category map. Check skipped scores
-  and dropped rows. Incremental mode retains existing models.
-- The shared panel scoring version remains **4**. Rebuild older or changed
+  and dropped rows. Use the original imports when the prior catalog has no
+  verified source digests.
+- The shared panel scoring version is **5**. Rebuild older or changed
   reference distributions on a catalog copy using the panel procedure
   below with `--force --fill-eaf` and the correct population. Never just
   edit the stamp. Old distributions withhold percentiles even after genome
   refresh. Genome coverage version **5** requires a new precompute even
-  with an unchanged v4 catalog. After final catalog installation and
+  with current panel distributions. After final catalog installation and
   frequency updates, run the following for each verified result, including
   retained and direct results. Replace the PRS path for an override.
 
@@ -940,6 +941,15 @@ rollback_drill() {
 }
 rollback_drill pre-registry 12ce32d1d9d02051c576012bdd353cfd964ad151 "$PRE_IMAGE"
 rollback_drill registry 9d60ca798baefa5eb9594aa99b7dbb53e2ee6ed5 "$REGISTRY_IMAGE"
+```
+
+For the five-project follow-on, also run the same function for the verified
+baseline image. Keep the two original receipts and record the third one
+separately. Set `BASELINE_IMAGE` to the approved immutable image ID for this
+revision before running the command.
+
+```bash
+rollback_drill baseline 381e361ec917d344ef596d3d1e3cf63cc741a610 "$BASELINE_IMAGE"
 ```
 
 The optional scratch flag creates a new local bind-backed anonymous volume
