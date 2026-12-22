@@ -172,6 +172,9 @@ def _any_highlights_source(annotation: AnnotationSummary) -> bool:
 def _genome_summary() -> GenomeSummaryOut:
     notes: list[str] = []
     with closing(config.connect_ro("genome")) as gn:       # NotFound -> standard ErrorOut
+        # Keep the frequency counts, catalog stamps and coverage on one SQLite snapshot.
+        if not gn.in_transaction:
+            gn.execute("BEGIN")
         meta = meta_values(gn)
         stats = stored_stats(gn, meta.get("genome_summary_stats"))
         if stats is None:

@@ -1000,6 +1000,36 @@ class GenomeSummaryTests(ToolBase):
         self.assertIn(summary_checks.LIVE_NOTE, recomputed.notes)
         self.assertEqual(recomputed.frequency.population.bands.snv, eur)
 
+    def test_concurrent_refresh_keeps_frequency_counts_and_stamp_together(self):
+        from mcp_server import genome_summary
+
+        with closing(sqlite3.connect(self.genome)) as setup:
+            self.assertEqual(setup.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+        read_coverage = genome_summary._coverage
+
+        def refresh_after_counts(reader):
+            with closing(sqlite3.connect(self.genome)) as writer, writer:
+                writer.execute("DELETE FROM variant_freq")
+                writer.execute("UPDATE meta SET value='new-source' WHERE key='variant_freq_source'")
+                writer.execute("UPDATE meta SET value='new-build' WHERE key='variant_freq_built_at'")
+            return read_coverage(reader)
+
+        for stored in (False, True):
+            with self.subTest(stored=stored):
+                self.built()
+                if stored:
+                    self.assertEqual(build_genome_summary.main(["--genome", self.genome]), 0)
+                before, _ = self.summary()
+                self.assertEqual(summary_checks.LIVE_NOTE in before.notes, not stored)
+                with mock.patch.object(genome_summary, "_coverage", refresh_after_counts):
+                    during, _ = self.summary()
+                self.assertEqual(during.frequency, before.frequency)
+                after, _ = self.summary()
+                self.assertEqual((after.frequency.source, after.frequency.built_at),
+                                 ("new-source", "new-build"))
+                self.assertEqual(after.frequency.overall.snv.common, 0)
+                self.assertNotEqual(before.frequency.overall.snv.common, 0)
+
     def test_staleness_and_stored_path(self):
         """Stats stored before the frequencies were built (or at the old version) must
         be recomputed live, and a rebuild of the frequencies alone invalidates them
