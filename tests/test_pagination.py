@@ -164,15 +164,16 @@ class PageRefreshTests(unittest.IsolatedAsyncioTestCase):
                            (tools.discover, {"lens": "polygenic_extremes"}),
                            (tools.discover, {"lens": "good_news"})):
             with self.subTest(args=args):
-                # The rounded-coverage policy can produce an identical order
-                # on this fixture. Its continuations still need a restart.
-                with patch.object(page_sources, "PRS_POLICY_VERSION", 1):
-                    replay = next_args(await tool(limit=1, **args))
-                result = await tool(**replay)
-                if args.get("lens") == "good_news":
-                    self.assertTrue(result.insights)
-                else:
-                    self.assertEqual(getattr(result, "error_type", None), "invalid_continuation")
+                # Both the older coverage rule and the version that trusted a
+                # bare full-length panel array can leave this row order intact.
+                for previous in (1, 3):
+                    with patch.object(page_sources, "PRS_POLICY_VERSION", previous):
+                        replay = next_args(await tool(limit=1, **args))
+                    result = await tool(**replay)
+                    if args.get("lens") == "good_news":
+                        self.assertTrue(result.insights)
+                    else:
+                        self.assertEqual(getattr(result, "error_type", None), "invalid_continuation")
 
     async def test_pgx_policy_changes_only_decks_even_without_prs(self):
         from mcp_server import page_sources, tools

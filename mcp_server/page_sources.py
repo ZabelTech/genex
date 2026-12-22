@@ -17,7 +17,7 @@ from .errors import GenoscopeError, NotFound, ReconnectRequired
 from .sqlite_checks import has_table
 
 
-PRS_POLICY_VERSION = 3  # Full-panel support and disputed trait winners.
+PRS_POLICY_VERSION = 4  # Extreme directions require explicit panel evidence.
 PGX_POLICY_VERSION = 1
 
 
