@@ -22,8 +22,10 @@ requires both ranks to support the tail. Two equally supported scores on
 opposite tails retain their details and withhold the trait direction. The
 same-tail control keeps five distinct trait winners. Renaming a score must
 preserve these decisions. Model digests, ordered panel membership, per-member
-bounds and cache version 5 bind the result to its inputs. Changing a model
-requires rebuilding its panel.
+bounds and scoring version 5 bind the result to its inputs. For a small fully
+observed panel the builder records an explicit completion flag. A bare array
+can supply a displayed percentile, but its length cannot establish an
+extreme direction. Changing a model requires rebuilding its panel.
 
 The numerical pilot compares exact binary products with a rational reference
 using one synthetic model. Integer accumulators add memory and processing
@@ -31,6 +33,17 @@ per member. Production's binary64 partial sums can still misrank long ties.
 Choosing or shipping a replacement needs matched cost and correctness
 results. Keep the prior complete catalog and its compatible reader together
 for rollback. [Scoring contract](../specs/implemented/prs-scoring.spec.md)
+
+The pilot controller can be checked without measuring either implementation.
+For a future reserved measurement window its CLI accepts `--baseline`,
+`--candidate`, `--scratch`, `--cases`, `--pairs` and `--workers`. The
+`dyadic600` case has an exactly representable weight. The decimal and signed
+cases challenge numerical agreement. A mismatched raw score, absolute sum,
+lattice or rank invalidates the block.
+
+```sh
+python -m unittest -v tests.test_rank_contract.RankPilotRunnerTests
+```
 
 ## 2. Finish a query when evidence changes
 
@@ -43,7 +56,9 @@ ID and ordering. Comparing IDs alone missed it. Replaying a continuation
 that used that mirror now asks for a restart. The independent fun query
 returns the same rows and evidence. The 27 scheduled source changes allow
 either a coherent page or a restart. Tied annotations keep their multiplicity
-and citations. The transport controls check JSON types, order and the full
+and citations. A genotype-specific keyword selects the matching carried
+annotation. Shared page prose selects all carried siblings of that rsID.
+The transport controls check JSON types, order and the full
 displayed and structured payload. To challenge the contract, change the
 GWAS trait under the same ID in a disposable copy and repeat the two lens
 checks. A mixed page or an invalidated unrelated query blocks promotion.
@@ -95,6 +110,16 @@ first-ready request distinct from the warm request. A concurrent frequency
 update exercises a separate rule: counts and their source must come from the
 same SQLite snapshot. A transaction enforces that rule without introducing a
 new aggregation algorithm.
+
+The matched drivers now build references with each revision's own importer,
+preserve the typed result of every request and independently verify the
+complete synthetic genome and summary. The release checker also validates
+supplemental records for additional comparisons and repeated restores.
+Exercise the report and database checks with small fixtures:
+
+```sh
+python -m unittest -v tests.test_read_cost tests.test_prs_scale tests.test_release
+```
 
 The original PROFILE includes 100 completed trials on their original
 revisions. Its incomplete fragmented block exposed the read error. The
