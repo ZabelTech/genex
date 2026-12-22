@@ -13,10 +13,12 @@ bundle is an offline operator task.
 from __future__ import annotations
 
 import asyncio
+import gzip
 import hashlib
 import zlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -34,6 +36,7 @@ from contextlib import ExitStack, asynccontextmanager, closing, contextmanager, 
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
+from itertools import takewhile
 from pathlib import Path
 from typing import IO, Literal, Unpack
 
@@ -164,8 +167,11 @@ def _reference_bundle() -> _ReferenceBundle:
         raise ValueError(f"FASTA {fasta.name} does not have the GRCh37 chr1 length.")
 
     try:
-        contigs = _vcf_contigs(_header_lines(dbsnp))
-    except subprocess.CalledProcessError as exc:
+        # Anyone may ask /health, so read the header here instead of starting bcftools.
+        with gzip.open(dbsnp, "rt") as lines:
+            contigs = _vcf_contigs([line.rstrip("\n") for line in
+                                    takewhile(lambda line: line.startswith("#"), lines)])
+    except (OSError, EOFError, ValueError, zlib.error) as exc:
         raise ValueError(f"Cannot read dbSNP header from {dbsnp.name}.") from exc
     if contigs.get("chr1") != _GRCH37_CHR1_LENGTH or _chr_style(contigs) != _UPLOAD_STYLE:
         raise ValueError(f"dbSNP {dbsnp.name} is not a GRCh37 chr-prefixed cache.")
@@ -358,7 +364,9 @@ def _none_if_dot(v: str) -> str | None:
 
 
 def _int_or_none(v: str) -> int | None:
-    return None if v in (".", "") else int(v)
+    # Some callers write decimals. Rounding down keeps 19.9 below a threshold of 20.
+    number = _float_or_none(v)
+    return math.floor(number) if number is not None and math.isfinite(number) else None
 
 
 def _float_or_none(v: str) -> float | None:
@@ -1329,11 +1337,12 @@ async def _save_upload(file: UploadFile, job_dir: Path, stem: str, what: str) ->
                 raise HTTPException(413, f"{what} upload exceeds 500 MB limit")
             if size > room:
                 raise admission.Full("job inputs")
-            if out.write(chunk) != len(chunk):
+            # A slow volume can take seconds, so write and sync beside the event loop.
+            if await asyncio.to_thread(out.write, chunk) != len(chunk):
                 raise OSError("Short upload write")
             chunk = await file.read(CHUNK)
         out.flush()
-        os.fsync(out.fileno())
+        await asyncio.to_thread(os.fsync, out.fileno())
     await _decoded(path, is_gz)
     return path
 

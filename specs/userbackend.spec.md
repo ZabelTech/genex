@@ -18,6 +18,8 @@ upgrading old uploads, verifying backups and rolling back.
   submission and execution. Another upload gets 409 before a body read. HTTP request handlers are served independently of that worker
   (the sync handlers `/status`, `/download`, `/health`, `/` run in Starlette's
   threadpool; `/upload` is `async`), so they never block on the running pipeline.
+  `/upload` stores and syncs its files in a worker thread, so a slow volume does not
+  hold up the other requests.
 - `webapp.py` guards the **in-memory registry** with `_jobs_lock`. The
   submitted, running and terminal records are defined in `upload_jobs.py`.
   Status and download requests recover completed results on demand from
@@ -349,6 +351,8 @@ coordinate query against a stored GRCh37 genome uses a separate liftover path.
 `.fai` and `.gzi`. The normalized dbSNP VCF needs `.tbi` or `.csi`.
 The FASTA index and dbSNP header must agree on the GRCh37 `chr1` length
 and declared lengths for shared contigs. Prepare missing files offline.
+Anyone may call `/health`, so it reads both headers itself and starts no
+process.
 Header and index checks cannot establish the provenance of the underlying
 sequences. Record the source versions and checksums during installation.
 
@@ -386,7 +390,8 @@ Operators still need the installation checksums and release versions.
 - Checks for exactly one sample even when called outside the web worker.
   Reads the header to determine which FORMAT tags are present and builds a
   `bcftools query` format string that always emits the core columns + `GT`, and
-  conditionally `DP` / `GQ` only if those tags exist (absent → `NULL`).
+  conditionally `DP` / `GQ` only if those tags exist (absent → `NULL`). A
+  decimal value is rounded down.
 - Spawns `bcftools query` and consumes stdout line-by-line, inserting in batches
   of at most `INSERT_BATCH`. Reject query records above 16 Mi characters.
   Discard query stderr and check the exit code to avoid a diagnostic spool.

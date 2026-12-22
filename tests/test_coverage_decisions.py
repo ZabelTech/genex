@@ -223,6 +223,14 @@ class CoverageDecisions(unittest.TestCase):
         self.assertEqual(list(estimator.estimate(str(self.raw), low_min=0)),
                          [("chr1", 0, 3, "no_coverage", 0)])
 
+    def test_a_decimal_depth_is_a_depth(self):
+        """A skipped site would leave its stretch to be judged by well read neighbours."""
+        sample = "chr1\t{}\t.\tA\tG\t.\tPASS\t.\tGT:DP\t0/1:{}\n"
+        self.raw.write_text(HEADER + "".join(sample.format(pos, depth) for pos, depth in (
+            (1, "30"), (11, "2.5"), (15, "nan"), (17, "inf"), (19, "."), (21, "30.0"), (31, "30"))))
+        self.assertEqual([row[:4] for row in estimator.estimate(str(self.raw))],
+                         [("chr1", 0, 20, "low_coverage"), ("chr1", 20, 31, "callable")])
+
     def test_bad_header_or_thresholds_preserve_the_existing_track(self):
         builder.build(self.bed, self.db)
         old = self.track(self.db)

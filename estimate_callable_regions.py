@@ -33,6 +33,7 @@ neither usable depth nor a filtered site. Stdlib only.
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import sys
 import tempfile
@@ -42,7 +43,7 @@ from dataclasses import dataclass
 import build_callable_regions as bcr
 
 
-_Site = tuple[str, int, int]
+_Site = tuple[str, int, float]
 _Estimate = tuple[str, int, int, str, float]
 
 
@@ -75,9 +76,14 @@ def _sites(vcf_path: str) -> Iterator[_Site]:
                 continue
             vals = parts[9].split(":")
             i = keys.index("DP")
-            if i >= len(vals) or not vals[i].isdigit():
+            if i >= len(vals):
                 continue
-            yield parts[0], int(parts[1]), int(vals[i])
+            try:
+                depth = float(vals[i])  # some callers write decimals
+            except ValueError:
+                continue
+            if 0 <= depth < math.inf:
+                yield parts[0], int(parts[1]), depth
 
 
 def _distinct_sites(vcf_path: str) -> Iterator[_Site]:

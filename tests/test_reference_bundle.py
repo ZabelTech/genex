@@ -353,6 +353,20 @@ print(json.dumps([webapp.current()["active_job_id"], selected.job_id, selected.g
         subprocess.run(["bcftools", "index", str(index.with_suffix(""))], check=True)
         self.assertTrue(self.client.get("/health").json()["dbsnp_ready"])
 
+    def test_health_starts_no_program_and_reports_a_damaged_cache(self):
+        """Anyone may ask /health. A process per request would let them load the machine."""
+        catalog = self.ref / "dbsnp_GRCh37_chr.vcf.gz"
+        whole = catalog.read_bytes()
+        with patch.object(subprocess, "Popen", side_effect=AssertionError("started a program")):
+            self.assertTrue(self.client.get("/health").json()["dbsnp_ready"])
+            for name, data in (("cut short", whole[:40]), ("damaged", whole[:18] + b"\xff" * 60),
+                               ("not compressed", gzip.decompress(whole)),
+                               ("not text", gzip.compress(b"##\xff\n")), ("empty", b"")):
+                with self.subTest(name):
+                    catalog.write_bytes(data)
+                    self.assertFalse(self.client.get("/health").json()["dbsnp_ready"])
+        self.rejected(UPLOAD_VCF, "dbSNP")
+
     def test_upload_rejects_unsupported_and_mixed_chromosome_names_before_annotation(self):
         grch37_length = str(GRCH37_CHR1_LENGTH)
         _build_dbsnp(self.ref / "dbsnp_GRCh38_chr.vcf", CATALOG_VCF.replace(grch37_length, "248956422"))

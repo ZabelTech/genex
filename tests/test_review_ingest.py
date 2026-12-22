@@ -126,6 +126,19 @@ class IngestReview(unittest.TestCase):
         self.assertEqual({f.alt for f in findings.findings}, {"CAT", "CATAT"})
         self.assertNotIn("Conflicting calls", " ".join(findings.notes))
 
+    @unittest.skipUnless(shutil.which("bcftools"), "bcftools required")
+    def test_decimal_depth_and_quality_round_down(self):
+        """Some callers write decimals. The import must not stop on them after hours of
+        annotation, and 19.9 must stay below a threshold of 20."""
+        self.raw.write_text(
+            VCF.replace("ID=DP,Number=1,Type=Integer", "ID=DP,Number=1,Type=Float")
+            .replace("##FILTER", '##FORMAT=<ID=GQ,Number=1,Type=Float,Description="Quality">\n##FILTER')
+            .replace("GT:DP\t1/1:30", "GT:DP:GQ\t1/1:9.99:19.9").replace("GT:DP\t0/1:30", "GT:DP:GQ\t0/1:30:nan"))
+        self.assertEqual(webapp.parse_to_sqlite(self.raw, self.db, {}), (3, 0))
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(db.execute("SELECT dp,gq FROM variants ORDER BY pos").fetchall(),
+                             [(9, 19), (30, None), (30, None)])
+
     def test_r01_filtered_and_interpolated_sites_are_not_measured(self):
         self.build_pass()
         self.assertEqual(estimate_callable_regions.main(

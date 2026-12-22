@@ -190,6 +190,58 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(webapp.current(), dict(expected, job_id=reply.json()["job_id"]))
         self.assertEqual(publication.resolve(self.uploads), self.old)
 
+    def _store(self, during_sync):
+        """Upload 100 kB in this loop and call during_sync while its file is synced."""
+        data = b"x" * 100_000
+        real = os.fsync
+
+        async def run():
+            loop, task = asyncio.get_running_loop(), asyncio.current_task()
+
+            def fsync(fd):
+                if os.fstat(fd).st_size == len(data):
+                    during_sync(loop, task)
+                return real(fd)
+
+            with patch.object(os, "fsync", fsync):
+                return await webapp.upload(webapp.UploadFile(io.BytesIO(data), filename="large.vcf"))
+
+        return asyncio.run(run())
+
+    def test_storing_a_file_does_not_hold_up_other_requests(self):
+        """Syncing 500 MB can take seconds. The health check and other pages must go on."""
+        served = []
+
+        def other_request(loop, _):
+            answered = threading.Event()
+            loop.call_soon_threadsafe(answered.set)
+            served.append(answered.wait(5))
+
+        self.assertIn(self._store(other_request)["job_id"], webapp._jobs)
+        self.assertEqual(served, [True])
+
+    def test_cancelling_while_a_file_is_stored_leaves_nothing_behind(self):
+        gone = threading.Event()
+        self.addCleanup(gone.set)
+
+        def cancel(loop, task):
+            loop.call_soon_threadsafe(task.cancel)
+            gone.wait(5)
+
+        discard = webapp._discard_upload
+
+        def discarded(*args):
+            discard(*args)
+            gone.set()  # the sync ends only after its job was removed
+
+        with patch.object(webapp, "_discard_upload", discarded), self.assertRaises(asyncio.CancelledError):
+            self._store(cancel)
+        self.assertTrue(gone.is_set())
+        self.assertFalse(webapp._jobs)
+        self.assertEqual([x for x in self.uploads.iterdir() if x.is_dir()], [self.path.parent])
+        self.assertEqual(publication.resolve(self.uploads), self.old)
+        self.assertEqual(self.post(body(("file", b"retry"))).status_code, 202)
+
     def test_shared_job_flock_alone_blocks_cleanup_before_clear(self):
         fd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
