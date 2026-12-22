@@ -580,3 +580,118 @@ class Builders(unittest.TestCase):
                 winner, disputed = self.evaluate_pair(labels, signs, 97, doses)
                 self.assertEqual(winner, None if signs == (1, -1) else "A")
                 self.assertEqual(disputed, signs == (1, -1))
+
+
+class RankPilotRunnerTests(unittest.TestCase):
+    """Controller correctness only. No timing subprocess or scoring worker is started."""
+
+    def test_scheduling_and_oracle(self):
+        from tests import bench_rank as pilot
+
+        events = pilot.schedule(["dyadic600", "decimal120"], 3)
+        self.assertEqual(len(events), 12)
+        self.assertEqual(events[:6], [
+            ("dyadic600", 1, "baseline"), ("dyadic600", 1, "candidate"),
+            ("dyadic600", 2, "candidate"), ("dyadic600", 2, "baseline"),
+            ("dyadic600", 3, "baseline"), ("dyadic600", 3, "candidate")])
+        self.assertEqual(events[6:], [("decimal120", pair, role) for _, pair, role in events[:6]])
+        for bad in (([], 1), (["typo"], 1), (["dyadic600"]*2, 1), (["dyadic600"], 0)):
+            with self.assertRaises(ValueError):
+                pilot.schedule(*bad)
+        for case, weights in pilot.CASES.items():
+            score = ref.score(weights, [1]*len(weights))
+            lattice = ref.lattice([0]*3 + [score.raw]*500)
+            oracle = pilot.expected(case)
+            self.assertEqual((oracle["rank"], oracle["raw"], oracle["scale"]),
+                             (ref.percentile(score, lattice), float(score.raw), float(score.scale)))
+
+    def test_corpus_fingerprint_binds_contents_and_membership(self):
+        from tests import bench_rank as pilot
+
+        with tempfile.TemporaryDirectory() as tmp:
+            corpus = Path(tmp) / "corpus"
+            pilot.make_corpus(corpus, [.125])
+            original = pilot.fingerprint(corpus)
+            with closing(sqlite3.connect(corpus / "model.db")) as db, db:
+                db.execute("UPDATE prs_models SET weight=.25")
+            self.assertNotEqual(pilot.fingerprint(corpus), original)
+            before = pilot.fingerprint(corpus)
+            (corpus / "unexpected").touch()
+            self.assertNotEqual(pilot.fingerprint(corpus), before)
+
+    def test_missing_duplicated_unsafe_and_unmatched_receipts(self):
+        from copy import deepcopy
+        from tests import bench_rank as pilot
+
+        key = "decimal120"
+        truth = {key: pilot.expected(key)}
+        plan = [dict(case=k, pair=p, role=r, workers=2, event=r)
+                for k, p, r in pilot.schedule([key], 1)]
+        identity = {"inputs": "frozen corpus"}
+        attempts = [dict(slot=s, verified_inputs=identity,
+                         observed=dict(slot=s, result=truth[key], resources=dict(elapsed_ns=1,
+                                       self_maxrss_kib=1, child_maxrss_kib=1, self_cpu_s=0.,
+                                       child_cpu_s=0.))) for s in plan]
+        def verify(rows):
+            pilot.validate_block(plan, rows, truth, identity, 100)
+
+        verify(attempts)
+        for rows in (attempts[:1], attempts[::-1], attempts*2, [attempts[0]]*2):
+            with self.assertRaises(ValueError):
+                verify(rows)
+        for field, value in (("rank", 100), ("used", 119), ("scale", -1.),
+                             ("lattice_sha256", "wrong"), ("panel_sha256", "wrong")):
+            rows = deepcopy(attempts)
+            rows[1]["observed"]["result"][field] = value
+            with self.assertRaisesRegex(ValueError, "unsafe"):
+                verify(rows)
+        rows = deepcopy(attempts)
+        rows[1]["verified_inputs"] = {"inputs": "drift"}
+        with self.assertRaisesRegex(ValueError, "identity changed"):
+            verify(rows)
+        rows = deepcopy(attempts)
+        rows[1]["observed"]["resources"]["child_maxrss_kib"] = 101
+        with self.assertRaisesRegex(ValueError, "ceiling exceeded"):
+            verify(rows)
+
+    def test_driver_finishes_only_after_all_verified_stub_responses(self):
+        from tests import bench_rank as pilot
+
+        identity = "a"*40
+        def fake_archive(repo, revision, dest):
+            dest.mkdir()
+            (dest / "source").write_text(revision)
+            return identity
+
+        with tempfile.TemporaryDirectory() as tmp:
+            args = ["bench_rank", "--baseline", "B", "--candidate", "C", "--scratch", tmp,
+                    "--cases", "dyadic600", "--pairs", "2"]
+            def respond(command, cwd, timeout):
+                slot = json.loads(command[-2])
+                self.assertEqual(cwd.name, slot["role"])
+                return dict(slot=slot, result=pilot.expected(slot["case"]), resources=dict(
+                    elapsed_ns=1, self_maxrss_kib=1, child_maxrss_kib=1, self_cpu_s=0., child_cpu_s=0.))
+
+            def corrupt(command, cwd, timeout):
+                data = respond(command, cwd, timeout)
+                Path(command[-1], "target.json").write_text("[]")
+                return data
+
+            with patch.object(pilot, "archive", side_effect=fake_archive), patch.object(sys, "argv", args), \
+                    patch.object(pilot, "bound_harness", return_value=identity), \
+                    patch.object(pilot, "cgroup_readings", return_value=None):
+                with patch.object(pilot, "run_child", side_effect=respond) as runner:
+                    pilot.main()
+                    self.assertEqual(runner.call_count, 4)
+                good, = Path(tmp).iterdir()
+                receipt = good / "complete.json"
+                completion = receipt.read_bytes()
+                self.assertEqual(json.loads(completion)["trials"], 4)
+                with patch.object(pilot, "run_child", side_effect=corrupt) as runner:
+                    with self.assertRaisesRegex(ValueError, "identity changed"):
+                        pilot.main()
+                    self.assertEqual(runner.call_count, 1)
+                bad, = set(Path(tmp).iterdir()) - {good}
+                self.assertEqual(receipt.read_bytes(), completion)
+                self.assertFalse((bad / "complete.json").exists())
+                self.assertIn("error", json.loads((bad / "receipts.jsonl").read_text()))
