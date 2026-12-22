@@ -24,6 +24,7 @@ from tests.test_e2e_ingest import DBSNP_VCF, GRCH37_CHR1_LENGTH, INPUT_VCF, _bui
 
 UPLOAD_VCF = INPUT_VCF.replace("chr1,length=15>", f"chr1,length={GRCH37_CHR1_LENGTH}>")
 CATALOG_VCF = DBSNP_VCF.replace("chr1,length=15>", f"chr1,length={GRCH37_CHR1_LENGTH}>")
+DECOY_VCF = UPLOAD_VCF.replace("##contig", "##contig=<ID=hs37d5,length=35477943>\n##contig", 1)
 
 
 class ReferenceBundleTests(unittest.TestCase):
@@ -416,6 +417,12 @@ print(json.dumps([webapp.current()["active_job_id"], selected.job_id, selected.g
                              records.replace("##contig", reference + "##contig", 1))
                 self.assertIs(self.client.get("/health").json()["dbsnp_ready"], ready)
 
+    def test_unused_contig_outside_the_reference_is_accepted(self):
+        """Callers declare every contig of their own reference, so a decoy without
+        variants says nothing against the file."""
+        job = self.upload(DECOY_VCF)
+        self.assertEqual(self.client.get(f"/status/{job}").json()["state"], "done")
+
     def test_upload_rejects_unsupported_and_mixed_chromosome_names_before_annotation(self):
         grch37_length = str(GRCH37_CHR1_LENGTH)
         _build_dbsnp(self.ref / "dbsnp_GRCh38_chr.vcf", CATALOG_VCF.replace(grch37_length, "248956422"))
@@ -425,6 +432,7 @@ print(json.dumps([webapp.current()["active_job_id"], selected.job_id, selected.g
             (UPLOAD_VCF.replace("chr", ""), "GRCh37 with chr-prefixed chromosomes"),
             (UPLOAD_VCF.replace("ID=chr3", "ID=3").replace("\nchr3\t", "\n3\t"), "mixed"),
             (UPLOAD_VCF.replace("\nchr3\t", "\n3\t"), "not declared"),
+            (DECOY_VCF.replace("\nchr3\t", "\nhs37d5\t"), "hs37d5 is absent"),
             (UPLOAD_VCF.replace("chr3,length=12", "chr3,length=13"), "chr3"),
         ):
             with self.subTest(message=message):

@@ -427,13 +427,16 @@ def _query_lines(vcf: Path, fmt: str) -> Iterator[IO[str]]:
         raise RuntimeError(f"bcftools query failed (rc={rc})")
 
 
-def _require_declared_contigs(vcf: Path, contigs: dict[str, int | None]) -> None:
+def _require_declared_contigs(vcf: Path, contigs: dict[str, int | None],
+                              reference: dict[str, int]) -> None:
     # VCF bodies can contain contigs without a matching header declaration.
     with _query_lines(vcf, "%CHROM\n") as rows:
         for row in rows:
             name = row.rstrip("\n")
             if name not in contigs:
                 raise ValueError(f"VCF contig {name} is not declared in the header.")
+            if name not in reference:
+                raise ValueError(f"VCF contig {name} is absent from the reference FASTA.")
 
 
 _VariantRow = tuple[
@@ -862,12 +865,11 @@ class _Upload:
             if (build, style) != (_UPLOAD_BUILD, _UPLOAD_STYLE):
                 raise ValueError("Uploads require GRCh37 with chr-prefixed chromosomes.")
             bundle = _reference_bundle()
+            # Callers declare every contig of their own reference, unused decoys included.
             for name, length in contigs.items():
-                if name not in bundle.lengths:
-                    raise ValueError(f"VCF contig {name} is absent from the reference FASTA.")
-                if length is not None and length != bundle.lengths[name]:
+                if length is not None and length != bundle.lengths.get(name, length):
                     raise ValueError(f"VCF and reference FASTA lengths differ for {name}.")
-            _require_declared_contigs(self.input_path, contigs)
+            _require_declared_contigs(self.input_path, contigs, bundle.lengths)
         except ValueError as exc:
             self.log(f"PREFLIGHT FAILED: {exc}")
             # A malformed header can put arbitrary text in a contig identifier.

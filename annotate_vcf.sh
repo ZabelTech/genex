@@ -93,11 +93,11 @@ detect_chr_style() {
 
 check_ref_lengths() {
     local source="$1"
-    # dbSNP retains unused scaffold definitions after filtering to reference contigs.
+    # Both headers can declare contigs without records. bcftools norm stops at a used one.
     awk -F '\t' -v source="$source" '
         NR == FNR { ref[$1] = $2; next }
         !$1 { next }
-        !($1 in ref) && (source == "input" || $1 ~ /^(chr)?1$/) {
+        !($1 in ref) && $1 ~ /^(chr)?1$/ {
             printf "ERROR: reference missing %s contig %s\n", source, $1 > "/dev/stderr"
             exit 1
         }
