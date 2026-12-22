@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import NotRequired, TypedDict, cast
 
+from . import config
 from .errors import GenoscopeError
 
 _log = logging.getLogger("genoscope.pgx")
@@ -354,16 +354,14 @@ def _parse_gene(name: str, g: object) -> GeneData:
                     display_notes=notes, phase_note=g.get("phase_note"))
 
 
-def _read_bundle(path: str) -> Bundle:
-    if not os.path.exists(path):
+def _read_bundle(path: str, source: config.CatalogText | None = None) -> Bundle:
+    source = source or config.catalog_text(path)
+    if source.error == "FileNotFoundError":
         raise _unavailable("pgx_panel.json not found")
-    try:
-        with open(path, encoding="utf-8") as fh:
-            text = fh.read()
-    except (OSError, UnicodeDecodeError):
+    if source.error:
         raise _unavailable("pgx_panel.json could not be read") from None
     try:
-        data: object = json.loads(text)
+        data: object = json.loads(source.text)
     except (ValueError, RecursionError):
         raise _unavailable("pgx_panel.json is not valid JSON") from None
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import hmac
@@ -11,20 +13,10 @@ from typing import Any, TypeVar
 
 from . import config
 from .errors import GenoscopeError, ReconnectRequired
-from .page_sources import PageSources
+from .page_sources import CatalogReads, InvalidContinuation, MirrorRead, PageSources, mirror_scope
 from .schemas import Capped, DiscoverOut, ErrorOut, PrsOut
 
 _Result = TypeVar("_Result", bound=Capped)
-
-
-class InvalidContinuation(GenoscopeError):
-    error_type = "invalid_continuation"
-
-    def __init__(self) -> None:
-        super().__init__(
-            "Missing, stale or mismatched page continuation.", entity="continuation",
-            suggestion="Discard previous pages. Restart from the first page and follow "
-                       "more_results exactly.")
 
 
 PAGE_CALL = "results {first}-{end} of {total}: {left} more not returned. Next page: {call}."
@@ -43,6 +35,8 @@ class Page:
     sources: PageSources | None
     lens: str
     continuation: str | None
+    mirror: MirrorRead | None = None
+    catalogs: CatalogReads | None = None
 
     @classmethod
     def bind(cls, name: str, sig: inspect.Signature, given: dict[str, Any]) -> Page:
@@ -72,10 +66,18 @@ class Page:
         sources = PageSources.capture(name, lens)
         binding = json.dumps([inputs.selected.generation, sources.catalogs, sources.revision,
                               name, query], sort_keys=True, separators=(",", ":")).encode()
-        page = cls(name, offset, arguments, binding, sources, lens, token)
+        page = cls(name, offset, arguments, binding, sources, lens, token,
+                   MirrorRead() if "gwas" in sources.versions else None, CatalogReads(sources.versions))
         if token is not None and not hmac.compare_digest(token, page.token(offset, token[:32])):
             raise InvalidContinuation()
         return page
+
+    @contextmanager
+    def reading(self) -> Iterator[None]:
+        with (config.document_scope(self.sources.documents if self.sources else {}),
+              config.catalog_scope(self.catalogs.open if self.catalogs else None),
+              mirror_scope(self.mirror)):
+            yield
 
     def token(self, end: int, order: str) -> str:
         # Bind the opaque order fingerprint to the exact query and next offset.
@@ -85,7 +87,8 @@ class Page:
         return order + hashlib.blake2s(payload, digest_size=16).hexdigest()
 
     def check_sources(self) -> None:
-        if self.sources != PageSources.capture(self.name, self.lens):
+        current = PageSources.capture(self.name, self.lens)
+        if self.sources != current or (self.catalogs and self.catalogs.changed):
             if config.current_selection().generation != config.resolve_selection().generation:
                 raise ReconnectRequired()
             raise InvalidContinuation()
@@ -97,10 +100,34 @@ class Page:
         if isinstance(result, (PrsOut, DiscoverOut)) and result._revision is not None:
             if result._revision != self.sources.revision:
                 raise InvalidContinuation()
-        order = hashlib.blake2s(self.binding + result._page_order, digest_size=16).hexdigest()
+        payload = self.binding + result._page_order
+        if self.mirror:
+            return self._mirror_order(payload)
+        order = hashlib.blake2s(payload, digest_size=16).hexdigest()
         if self.continuation is not None and not hmac.compare_digest(self.continuation[:32], order):
             raise InvalidContinuation()
         return order
+
+    def _mirror_order(self, payload: bytes) -> str:
+        assert self.mirror is not None
+        if self.mirror.conflict:
+            raise InvalidContinuation()
+        actual = self.mirror.outcome
+
+        def fingerprint(state: str) -> str:
+            return hashlib.blake2s(payload + state.encode(), digest_size=16).hexdigest()
+
+        current = fingerprint(actual)
+        if self.continuation is None:
+            return current
+        previous = self.continuation[:32]
+        # An entirely skipped prefix can take its first observed state. A skipped
+        # page in the middle must carry its predecessor's exact state forward.
+        allowed = ("skipped", actual) if actual != "skipped" else (
+            "skipped", "readable", "absent", "unreadable")
+        if any(hmac.compare_digest(previous, fingerprint(state)) for state in allowed):
+            return previous if actual == "skipped" else current
+        raise InvalidContinuation()
 
     def fit(self, result: _Result, budget: int) -> _Result | ErrorOut:
         """Measure the full page first, then prefixes with all resumption text.

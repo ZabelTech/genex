@@ -22,6 +22,13 @@ def meets_minimum_grade(grade: str, minimum: str) -> bool:
     return trait_rules.GRADE_ORDER[grade] <= trait_rules.GRADE_ORDER[minimum]
 
 
+def annotation_key(f: Finding) -> tuple:
+    """Distinguish annotations sharing a variant, even when both match its call."""
+    return (f.type, f.id, f.genotype or "", f.magnitude is None, f.magnitude or 0.0,
+            f.repute is None, f.repute or "", f.summary is None, f.summary or "",
+            f.gene is None, f.gene or "", f.variant_id or "")
+
+
 def findings_pmids(sn: sqlite3.Connection, rsids: Iterable[str]) -> dict[str, list[str]]:
     """rsid -> sorted distinct SNPedia-cited PMIDs, for the given rsIDs (mcp.spec.md
     §8). Joins each rsID's SNPedia page (title 'Rs<digits>') to
@@ -212,7 +219,7 @@ def _publication_types(pm: sqlite3.Connection, pmids: Collection[str]) -> dict[s
             ch = matched[i:i + 900]
             ph = ",".join("?" * len(ch))
             for r in pm.execute("SELECT pmid,pub_type FROM pub_types "
-                                f"WHERE pmid IN ({ph})", ch):
+                                f"WHERE pmid IN ({ph}) ORDER BY pmid,pub_type", ch):
                 ptypes.setdefault(str(r["pmid"]), []).append(r["pub_type"])
     return ptypes
 
@@ -237,7 +244,8 @@ def pmid_findings(
     anchor: dict[str, Finding] = {}  # highest-magnitude finding for each rsID
     for f in carried:
         cur = anchor.get(f.id)
-        if cur is None or (f.magnitude or 0.0) > (cur.magnitude or 0.0):
+        if cur is None or (-(f.magnitude or 0.0), annotation_key(f)) < (
+                -(cur.magnitude or 0.0), annotation_key(cur)):
             anchor[f.id] = f
     cited = _citing_rsids(anchor)
     if not cited:

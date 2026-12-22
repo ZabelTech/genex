@@ -542,7 +542,8 @@ Implementation notes:
   (rsid | PMID); group a variant with its papers by `variant_id`. Candidates are
   filtered by gene/magnitude/repute/rsid (not keyword — pmid findings depend on
   papers cited by **all** carried variants); `order_by` against a **whitelist**
-  whose keys end in `id` so the order is **total/stable** — required for
+  whose ties are resolved by ID and annotation identity, including genotype.
+  Distinct annotations of one rsID share its page prose and citations. This preserves
   **`offset` pagination** (`limit` ≤100 + `offset`; `total_matches` is the full
   count, so the previously-unreachable tail beyond the cap is now pageable). Runs
   off the event loop (§12). A **bare `rsid` query** (no keyword) is the **by-id
@@ -937,10 +938,10 @@ deterministic post-check in the consuming app, outside this server.
 
 The upload worker's NCBI rate limits apply to permitted literature requests.
 Genome summary statistics and precomputed PRS results are stored locally
-and checked for compatibility before use. PRS coverage version 2 requires
+and checked for compatibility before use. PRS cache coverage version 5 requires
 an atomic completion record and evidence counts for every catalog score.
 Old or partial caches withhold ranks until a successful rebuild. Shared
-panel scoring remains at version 4. The operator guide describes
+panel scoring uses version 5. The operator guide describes
 [PRS refresh and distribution versions](../DEPLOY.md#prs-catalog-rollout-prs-scoring-spec).
 
 ## 12. Concurrency & event-loop discipline
@@ -1004,6 +1005,13 @@ an earlier `polygenic_scores`, `discover(lens="highlights")` or
 `discover(lens="polygenic_extremes")` continuation, even with the same
 score catalog and total. A failed refresh that leaves the same scores
 available preserves those continuations.
+
+Discovery binds the GWAS mirror for surprising, risks, good_news and highlights.
+Page-local lookups use one SQLite read transaction per request. A genoset-only
+page preserves the last observed lookup state. A readable lookup (including
+zero hits) and an unavailable lookup cannot be combined across pages. Changes
+to ACMG, the trait panel and the PGx bundle invalidate continuations for their
+consumers. Each request parses the same reference contents used for its binding.
 
 Policy versions also bind `polygenic_scores`, `polygenic_extremes` and
 `highlights` to PRS selection, and `highlights` and `actionable` to PGx

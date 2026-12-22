@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterable
-from contextlib import closing
+import sqlite3
+from collections.abc import Iterable, Iterator
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
 from . import config, prs_store, trait_panel
 from .coverage import coverage_metadata
-from .errors import GenoscopeError, ReconnectRequired
+from .errors import GenoscopeError, NotFound, ReconnectRequired
 from .sqlite_checks import has_table
 
 
@@ -49,21 +51,153 @@ def _database(path: str | Path | None) -> tuple[str | None, str | None]:
     return main, None
 
 
+class InvalidContinuation(GenoscopeError):
+    error_type = "invalid_continuation"
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Missing, stale or mismatched page continuation.", entity="continuation",
+            suggestion="Discard previous pages. Restart from the first page and follow "
+                       "more_results exactly.")
+
+
+@dataclass(frozen=True)
+class CatalogVersion:
+    path: str
+    stamp: tuple[str | None, str | None]
+
+    @classmethod
+    def capture(cls, path: str) -> CatalogVersion:
+        if path:
+            try:
+                path = str(Path(path).resolve())
+            except (OSError, RuntimeError):
+                path = str(Path(path).absolute())
+        return cls(path, _database(path))
+
+
+@dataclass
+class CatalogReads:
+    versions: dict[str, CatalogVersion]
+    changed: bool = False
+
+    def open(self, label: str, configured_path: str) -> sqlite3.Connection:
+        version = self.versions.get(label)
+        if version is None:
+            return config.open_catalog(label, configured_path)
+        path = version.path
+        if _database(path) != version.stamp:
+            self.changed = True
+            raise InvalidContinuation()
+        # A session-local corpus must still pass its permission/identity checks
+        # on each lookup, even when it was available at bind.
+        if label == "pubmed" and not configured_path:
+            path = ""
+        try:
+            db = config.open_catalog(label, path)
+        except Exception:
+            if _database(path) != version.stamp:
+                self.changed = True
+            raise
+        try:
+            db.execute("BEGIN")
+            db.execute("SELECT rootpage FROM sqlite_schema LIMIT 1").fetchone()
+            opened = db.execute("PRAGMA database_list").fetchone()[2]
+            if opened != path or _database(path) != version.stamp:
+                self.changed = True
+                raise InvalidContinuation()
+            return db
+        except BaseException:
+            db.close()
+            if _database(path) != version.stamp:
+                self.changed = True
+            raise
+
+
+@dataclass
+class MirrorRead:
+    """Open the resolved target lazily and hold one SQLite transaction per deck."""
+    db: sqlite3.Connection | None = None
+    outcome: str = "skipped"
+    conflict: bool = False
+    failure: Exception | None = None
+
+    def connection(self) -> sqlite3.Connection:
+        if self.failure:
+            raise self.failure
+        if self.db is not None:
+            return self.db
+        try:
+            self.db = config.connect_ro("gwas")
+        except Exception as exc:
+            self.failure = exc
+            raise
+        return self.db
+
+    def observe(self, state: str) -> None:
+        if self.outcome not in ("skipped", state):
+            self.conflict = True
+        self.outcome = state
+
+    def close(self) -> None:
+        if self.db is not None:
+            self.db.close()
+            self.db = None
+
+
+_mirror = ContextVar[MirrorRead | None]("discovery_mirror", default=None)
+
+
+@contextmanager
+def mirror_scope(read: MirrorRead | None) -> Iterator[None]:
+    token = _mirror.set(read)
+    try:
+        yield
+    finally:
+        _mirror.reset(token)
+
+
+@contextmanager
+def mirror_worker() -> Iterator[None]:
+    # The sync worker owns closure even if its awaiting coroutine is cancelled.
+    try:
+        yield
+    finally:
+        if read := _mirror.get():
+            read.close()
+
+
+@contextmanager
+def mirror_connection() -> Iterator[sqlite3.Connection]:
+    read = _mirror.get()
+    if read is None:
+        with closing(config.connect_ro("gwas")) as db:
+            yield db
+        return
+    try:
+        yield read.connection()
+    except NotFound:
+        read.observe("absent")
+        raise
+    except Exception:
+        read.observe("unreadable")
+        raise
+    else:
+        read.observe("readable")
+
+
 def _catalogs(name: str, lens: str, scores: bool) -> tuple[object, ...]:
     inputs = config.current_inputs()
     stamps: list[object] = []
-    if name in ("search_literature", "list_vocabulary", "query_findings", "discover"):
+    if name in ("search_literature", "list_vocabulary"):
         corpus = inputs.corpus
         stamps.append((_database(corpus.path), corpus.permitted()))
     if name == "search_literature":
         manifest = inputs.manifest
         stamps.append((_database(manifest.path), manifest.permitted()))
-    if name in ("query_findings", "discover"):
-        stamps.append(_database(config.snpedia_db_path()))
     if name == "clinical_variants":
-        stamps.extend((_database(config.clinvar_db_path()), _stamp(config.ACMG_PATH)))
+        stamps.append(_database(config.clinvar_db_path()))
     if name == "discover" and lens in ("highlights", "actionable", "fun"):
-        stamps.append(_stamp(trait_panel.PANEL_PATH))
         # Equal ranking and IDs can conceal a replacement of inferred evidence.
         if inputs.selected.state in ("active", "direct"):
             try:
@@ -77,7 +211,6 @@ def _catalogs(name: str, lens: str, scores: bool) -> tuple[object, ...]:
                 raise
     if name == "discover" and lens in ("highlights", "actionable"):
         stamps.append(("pgx_policy", PGX_POLICY_VERSION))
-        stamps.append(_stamp(config.PGX_PANEL_PATH))
     if scores:
         stamps.append(("prs_policy", PRS_POLICY_VERSION))
         stamps.extend((_database(config.prs_db_path()), _database(config.prs_performance_db_path())))
@@ -87,6 +220,8 @@ def _catalogs(name: str, lens: str, scores: bool) -> tuple[object, ...]:
 @dataclass(frozen=True)
 class PageSources:
     catalogs: tuple[object, ...]
+    documents: dict[str, config.CatalogText]
+    versions: dict[str, CatalogVersion]
     revision: str | None
     genome: tuple[str | None, str | None]
 
@@ -100,4 +235,23 @@ class PageSources:
                   if name in ("discover", "polygenic_scores", "query_findings", "clinical_variants")
                   else (None, None))
         catalogs = _catalogs(name, lens, scores)
-        return cls(catalogs, prs_store.current_revision() if scores else None, genome)
+        paths = []
+        if name in ("discover", "clinical_variants"):
+            from . import clinical
+            paths.append(clinical.ACMG_PATH)
+        if name == "discover" and lens in ("highlights", "actionable", "fun"):
+            paths.append(trait_panel.PANEL_PATH)
+        if name == "discover" and lens in ("highlights", "actionable"):
+            from . import pgx
+            paths.append(pgx.PANEL_PATH)
+        documents = {p: config.CatalogText.read(p) for p in paths}
+        catalogs += tuple((p, doc.error, doc.digest) for p, doc in documents.items())
+        versions = {}
+        if name in ("query_findings", "discover"):
+            versions["snpedia"] = CatalogVersion.capture(config.snpedia_db_path())
+            if name == "query_findings" or lens != "polygenic_extremes":
+                versions["pubmed"] = CatalogVersion.capture(config.pubmed_db_path())
+        if name == "discover" and lens in ("surprising", "risks", "good_news", "highlights"):
+            versions["gwas"] = CatalogVersion.capture(config.gwas_db_path())
+        catalogs += tuple((label, v.path, v.stamp) for label, v in versions.items())
+        return cls(catalogs, documents, versions, prs_store.current_revision() if scores else None, genome)

@@ -36,19 +36,21 @@ class GenotypeCandidate:
 
 def genotype_key(
     lens: str, candidate: GenotypeCandidate,
-) -> tuple[bool, float, int, float, str] | tuple[bool, float, float, str]:
+) -> tuple:
     """Sort low-confidence calls last, then apply the lens priorities and ID tiebreaker."""
     assert candidate.evidence is not None
     grade = candidate.evidence.grade
     grade_order = trait_rules.GRADE_ORDER[grade] if grade else _GRADE_NULL
     low_confidence = bool(candidate.call and candidate.call.low_confidence)
     magnitude = -(candidate.magnitude or 0.0)
+    identity = (candidate.id, candidate.genotype or "", candidate.summary or "",
+                candidate.repute or "", candidate.gene or "")
     if lens == "surprising":
         assert candidate.rarity is not None and candidate.rarity.genotype_freq is not None
-        return (low_confidence, candidate.rarity.genotype_freq, grade_order, magnitude, candidate.id)
+        return (low_confidence, candidate.rarity.genotype_freq, grade_order, magnitude, identity)
     if lens == "good_news":
-        return (low_confidence, grade_order, magnitude, candidate.id)
-    return (low_confidence, magnitude, grade_order, candidate.id)
+        return (low_confidence, grade_order, magnitude, identity)
+    return (low_confidence, magnitude, grade_order, identity)
 
 
 def rank_genotypes(lens: str, candidates: Sequence[GenotypeCandidate]) -> list[GenotypeCandidate]:

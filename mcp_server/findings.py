@@ -65,8 +65,7 @@ def _wikitext(raw_json: str | bytes | bytearray | None) -> str | None:
     return r.get("*") or r.get("slots", {}).get("main", {}).get("*")
 
 
-# Each key ends with `id` so the order is TOTAL (deterministic ties) — required for
-# stable offset pagination: without it, tied findings could reshuffle between pages.
+# The annotation identity breaks ties when several annotations carry the same rsID.
 _ORDER: dict[str, Callable[[Finding], _OrderKey]] = {
     "magnitude_desc": lambda f: (-(f.magnitude or 0.0), f.id),
     "magnitude_asc": lambda f: ((f.magnitude or 0.0), f.id),
@@ -188,7 +187,7 @@ def _collapse_clumps(findings: Iterable[Finding]) -> list[Finding]:
         else:
             groups.setdefault(f.clump_id, []).append(f)
     for members in groups.values():
-        members.sort(key=lambda f: (-(f.magnitude or 0.0), f.id))
+        members.sort(key=lambda f: (-(f.magnitude or 0.0), f.id, finding_evidence.annotation_key(f)))
         lead = members[0]
         if len(members) > 1:
             lead.clump_members = sorted(m.id for m in members[1:])
@@ -204,7 +203,9 @@ def _attach_content_and_pmids(snpedia_findings: Sequence[Finding]) -> None:
     prose as plain text (`_wikitext_to_text`, always), pmids = the page's cited PMIDs (evidence handles)."""
     if not snpedia_findings:
         return
-    by_title = {f"Rs{f.id[2:]}": f for f in snpedia_findings}
+    by_title: dict[str, list[Finding]] = {}
+    for finding in snpedia_findings:
+        by_title.setdefault(f"Rs{finding.id[2:]}", []).append(finding)
     with closing(config.connect_ro("snpedia")) as sn:
         if has_table(sn, "snpedia_pages"):
             tl = list(by_title)
@@ -212,9 +213,9 @@ def _attach_content_and_pmids(snpedia_findings: Sequence[Finding]) -> None:
                 ch = tl[i:i + 900]; ph = ",".join("?" * len(ch))
                 for row in sn.execute("SELECT title,raw_json FROM snpedia_pages "
                                       f"WHERE title IN ({ph})", ch):
-                    f = by_title.get(row["title"])
-                    if f:
-                        f.content = _wikitext_to_text(_wikitext(row["raw_json"]))
+                    content = _wikitext_to_text(_wikitext(row["raw_json"]))
+                    for finding in by_title[row["title"]]:
+                        finding.content = content
         pmids = finding_evidence.findings_pmids(sn, [f.id for f in snpedia_findings])
     for f in snpedia_findings:
         f.pmids = pmids.get(f.id)
@@ -648,7 +649,7 @@ def _query_findings(
         results = _collapse_clumps(snp) + [f for f in results if f.type != "snpedia"]
 
     total = len(results)
-    results.sort(key=_ORDER[order_by])
+    results.sort(key=lambda f: (_ORDER[order_by](f), finding_evidence.annotation_key(f)))
     returned = results[offset:offset + limit]  # stable page (id tiebreaker, above)
     # content (full wikitext) + cited pmids for the returned snpedia findings; pmid
     # findings already carry content (the abstract); genosets get the genoset page.
@@ -662,7 +663,7 @@ def _query_findings(
                       retracted_excluded=retracted_excluded,
                       next=_findings_next(returned, rsid, gene, chrom, keyword,
                                           population, genoset))
-    out._page_order = ordered_digest((f.type, f.id, f.variant_id) for f in results)
+    out._page_order = ordered_digest(finding_evidence.annotation_key(f) for f in results)
     if rsid and ambiguous:
         out.suggestion = ("No unambiguous diploid genotype could be resolved for this "
                           "site. Inspect its raw calls with query_variant.")

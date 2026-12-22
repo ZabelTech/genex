@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import sqlite3
 from collections import Counter
 from collections.abc import Collection, Iterable, Sequence
@@ -109,29 +108,27 @@ CONVENTIONAL_WORDING = (
     "unphased calls also fit {alts}, which cannot be ruled out without phased or clinical "
     "testing.")
 _REF_MISMATCH_LOGGED: set[str] = set()   # site ids already logged (per process)
-_BUNDLE_CACHE: tuple[str, int | None, Bundle | PgxBundleUnavailable] | None = None
+_BUNDLE_CACHE: tuple[str, config.CatalogText, Bundle | PgxBundleUnavailable] | None = None
 
 
 def load_bundle(path: str | None = None) -> Bundle:
-    """The validated bundle, cached by (path, mtime). Raises PgxBundleUnavailable on a
+    """The validated bundle, cached by reference contents. Raises PgxBundleUnavailable on a
     fatal problem; never called at import."""
     global _BUNDLE_CACHE
     path = path or PANEL_PATH
-    try:
-        mtime = os.stat(path).st_mtime_ns
-    except OSError:
-        mtime = None
-    if _BUNDLE_CACHE and _BUNDLE_CACHE[0] == path and _BUNDLE_CACHE[1] == mtime:
-        hit = _BUNDLE_CACHE[2]
+    source = config.catalog_text(path)
+    cached = _BUNDLE_CACHE
+    if cached and cached[0] == path and cached[1] == source:
+        hit = cached[2]
         if isinstance(hit, PgxBundleUnavailable):
             raise hit
         return hit
     try:
-        b = _read_bundle(path)
+        b = _read_bundle(path, source)
     except PgxBundleUnavailable as e:
-        _BUNDLE_CACHE = (path, mtime, e)
+        _BUNDLE_CACHE = (path, source, e)
         raise
-    _BUNDLE_CACHE = (path, mtime, b)
+    _BUNDLE_CACHE = (path, source, b)
     return b
 
 

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import re
 import sqlite3
 from collections.abc import Collection, Iterable, Mapping, Sequence
@@ -19,7 +18,7 @@ from . import discovery_ranking, finding_evidence, findings, score_stability
 from . import polygenic_scores as prs_feature
 from . import rarity as rarity_text
 from .errors import GenoscopeError, NotFound
-from .page_sources import ordered_digest
+from .page_sources import InvalidContinuation, mirror_connection, mirror_worker, ordered_digest
 from .schemas import (AncestryOut, BaseRate, CallQuality, DiscoverOut, Evidence,
                       Finding, GwasStatement, Insight, PrsEvidence, PrsOut, PrsValidation, Rarity)
 from .sqlite_checks import has_table
@@ -142,32 +141,30 @@ _SERIOUS_EXCEPTION_RE = re.compile("|".join(_SERIOUS_EXCEPTIONS), re.IGNORECASE)
 _SERIOUS_ALS_RE = re.compile(r"\bALS\b")
 
 
-_ACMG_GENES_CACHE: tuple[tuple[str, float | None], frozenset[str]] | None = None        # ((path, mtime), frozenset of symbols); tests reset to None
+_ACMG_GENES_CACHE: tuple[tuple[str, config.CatalogText], frozenset[str]] | None = None
 
 
 def _acmg_genes() -> frozenset[str]:
     """The bundled ACMG SF gene symbols (spec §4.2). Unlike `clinical._load_acmg`, which
     degrades to None so `clinical_variants` can still report findings without ACMG status,
     a missing or unparsable list is a loud `GenoscopeError` here: `sensitivity` must never
-    quietly decide that an ACMG gene is not serious. Cached by (path, mtime)."""
+    quietly decide that an ACMG gene is not serious. Cached by reference contents."""
     global _ACMG_GENES_CACHE
     from . import clinical  # Defer registration until server.py has loaded all adapters.
     path = clinical.ACMG_PATH
-    key: tuple[str, float | None]
-    try:
-        key = (path, os.path.getmtime(path))
-    except OSError:
-        key = (path, None)
-    if _ACMG_GENES_CACHE is not None and _ACMG_GENES_CACHE[0] == key:
-        return _ACMG_GENES_CACHE[1]
-    acmg, problem = clinical._read_acmg(path)
+    key = (path, config.catalog_text(path))
+    cached = _ACMG_GENES_CACHE
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    acmg, problem = clinical._read_acmg(path, key[1])
     if acmg is None:
         raise GenoscopeError(
             f"the ACMG SF gene list at {path} could not be loaded ({problem}), so "
             "`discover` cannot tell which findings are serious",
             suggestion="restore mcp_server/acmg_sf.json")
-    _ACMG_GENES_CACHE = (key, frozenset(acmg.genes))
-    return _ACMG_GENES_CACHE[1]
+    genes = frozenset(acmg.genes)
+    _ACMG_GENES_CACHE = key, genes
+    return genes
 
 
 def _gene_tokens(gene: str | None) -> list[str]:
@@ -468,7 +465,7 @@ def _gwas_for_rsids(rsids: Iterable[str]) -> tuple[dict[str, list[GwasStatement]
     if not want:
         return {}, None
     try:
-        with closing(config.connect_ro("gwas")) as gw:
+        with mirror_connection() as gw:
             rel = gw.execute("SELECT value FROM gwas_meta WHERE key='release'").fetchone()
             if rel is None:
                 raise KeyError("release")
@@ -483,6 +480,8 @@ def _gwas_for_rsids(rsids: Iterable[str]) -> tuple[dict[str, list[GwasStatement]
                                     f"alias IN ({ph})", ch):
                     alias[r["alias"]] = r["rsid"]
             by_target = _gwas_select(gw, sorted(set(alias.values()))) if alias else {}
+    except InvalidContinuation:
+        raise
     except NotFound:
         return {}, _gwas_absent_note()
     except Exception as e:                      # noqa: BLE001 — optional, never fatal
@@ -676,7 +675,8 @@ def _discover_genotype_lenses(
             _shortfall(notes, shortfall, f"no candidates for lens '{lens}': {reason}")
     return _LensResult(insights, total, withheld, notes, withheld_ids=withheld_ids,
                        shortfall_notes=shortfall, gwas_note=gwas_note,
-                       page_order=ordered_digest((c.kind, c.id) for c in ordered))
+                       page_order=ordered_digest(finding_evidence.annotation_key(c.finding)
+                                                 if c.finding else (c.kind, c.id) for c in ordered))
 
 
 def _prs_notes(out: PrsOut) -> tuple[list[str], bool]:
@@ -1812,6 +1812,7 @@ def _discover_actionable(
                        page_order=ordered_digest((i.kind, i.id) for i in insights))
 
 
+@mirror_worker()
 def _discover(
     lens: str, min_evidence: str, population: str | None, limit: int, offset: int,
 ) -> DiscoverOut:

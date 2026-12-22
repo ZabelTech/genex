@@ -10,10 +10,12 @@ from dataclasses import dataclass, field
 from itertools import pairwise
 from typing import TypeGuard
 
+from . import config
+
 _Validation = tuple[dict | None, str | None]
 panel_log = logging.getLogger('genoscope.panel')
 PANEL_PATH = os.path.join(os.path.dirname(__file__), "traits_panel.json")
-_PANEL_CACHE: Panel | None = None             # the cached Panel; tests reset it
+_PANEL_CACHE: tuple[config.CatalogText, Panel] | None = None             # the cached Panel; tests reset it
 FUN_CATEGORIES = ("taste_food", "senses", "sleep", "sport", "appearance", "metabolism",
                    "immunity", "blood_group")
 FUN_POPS = ("AFR", "AMR", "EAS", "EUR", "SAS")
@@ -369,28 +371,27 @@ def _validate_model(entry: object, file_index: int) -> _Validation:
 
 
 def load_panel() -> Panel:
-    """Load + validate the panel once per process. Never raises; never run at import."""
+    """Reuse the validated panel for the same source contents. Never raises; never run at import."""
     global _PANEL_CACHE
-    if _PANEL_CACHE is not None:
-        return _PANEL_CACHE
-    panel = _read_panel()
+    source = config.catalog_text(PANEL_PATH)
+    cached = _PANEL_CACHE
+    if cached is not None and cached[0] == source:
+        return cached[1]
+    panel = _read_panel(source)
     if panel.fatal or panel.skipped:
         panel_log.error("fun panel problems: fatal=%s skipped=%s", panel.fatal,
                          ", ".join(f"{i}: {r}" for i, r in panel.skipped) or None)
-    _PANEL_CACHE = panel
+    _PANEL_CACHE = source, panel
     return panel
 
 
-def _read_panel() -> Panel:
-    if not os.path.exists(PANEL_PATH):
+def _read_panel(source: config.CatalogText) -> Panel:
+    if source.error == "FileNotFoundError":
         return _fatal("traits_panel.json not found")
-    try:
-        with open(PANEL_PATH, encoding="utf-8") as fh:
-            text = fh.read()
-    except (OSError, UnicodeDecodeError):
+    if source.error:
         return _fatal("traits_panel.json could not be read")
     try:
-        data = json.loads(text)
+        data = json.loads(source.text)
     except (ValueError, RecursionError):
         return _fatal("traits_panel.json is not valid JSON")
     return _validate_panel(data)

@@ -24,7 +24,15 @@ async def query_variant(rsid: str | None = None, chrom: str | None = None,
         raise GenoscopeError(
             "provide either rsid, or both chrom and pos",
             suggestion="Use only one form: rsid='rs53576', or chrom='3' and pos=8762685")
-    return await asyncio.to_thread(_query_variant, rsid, chrom, pos, build)
+    try:
+        return await asyncio.to_thread(_query_variant, rsid, chrom, pos, build)
+    except sqlite3.OperationalError as exc:
+        # Validation and the first SELECT can straddle a writer taking a lock.
+        code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+        if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise
+        raise GenoscopeError("Variant lookup busy", entity="variant",
+                             suggestion="Retry after the current write completes.") from exc
 
 
 def _snpedia_loci(rsid: str | None) -> list[tuple[str, int, str, str | None]]:

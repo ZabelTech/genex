@@ -7,6 +7,7 @@ env var is picked up without restarting the process."""
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import sqlite3
 import threading
@@ -158,6 +159,41 @@ def catalog_sig(path: str) -> str:
     """
     st = os.stat(path)
     return f"{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}"
+
+
+@dataclass(frozen=True)
+class CatalogText:
+    """One opened edition of a small bundled JSON reference."""
+    text: str
+    error: str | None
+    digest: str
+
+    @classmethod
+    def read(cls, path: str) -> CatalogText:
+        try:
+            raw = Path(path).read_bytes()
+            return cls(raw.decode("utf-8"), None, hashlib.blake2s(raw).hexdigest())
+        except (OSError, UnicodeDecodeError) as exc:
+            return cls("", type(exc).__name__, "")
+
+
+_documents = ContextVar[Mapping[str, CatalogText] | None]("catalog_documents", default=None)
+
+
+def catalog_text(path: str) -> CatalogText:
+    documents = _documents.get()
+    if documents and path in documents:
+        return documents[path]
+    return CatalogText.read(path)
+
+
+@contextmanager
+def document_scope(documents: Mapping[str, CatalogText]) -> Iterator[None]:
+    token = _documents.set(documents)
+    try:
+        yield
+    finally:
+        _documents.reset(token)
 
 
 @dataclass(frozen=True)
@@ -573,6 +609,19 @@ _ENV = {"snpedia": "SNPEDIA_DB", "pubmed": "PUBMED_DB",
         "gwas": "GWAS_DB"}
 
 
+type CatalogOpener = Callable[[str, str], sqlite3.Connection]
+_catalog_opener = ContextVar[CatalogOpener | None]("catalog_opener", default=None)
+
+
+@contextmanager
+def catalog_scope(opener: CatalogOpener | None) -> Iterator[None]:
+    token = _catalog_opener.set(opener)
+    try:
+        yield
+    finally:
+        _catalog_opener.reset(token)
+
+
 def connect_ro(label: str) -> sqlite3.Connection:
     """Open a read-only connection to the data source named by `label`
     ('genome'|'snpedia'|'pubmed'), resolving its path now. Caller closes.
@@ -580,6 +629,10 @@ def connect_ro(label: str) -> sqlite3.Connection:
     if label == "genome":
         return current_selection().connect()
     path = _RESOLVE[label]()
+    return (_catalog_opener.get() or open_catalog)(label, path)
+
+
+def open_catalog(label: str, path: str) -> sqlite3.Connection:
     if not path or not os.path.exists(path):
         raise NotFound(f"{label} data is not available on this server",
                        entity=label,

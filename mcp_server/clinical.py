@@ -23,7 +23,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import re
 import sqlite3
 from collections import Counter
@@ -322,23 +321,20 @@ class Acmg:
     genes: dict[str, _AcmgGene]
 
 
-_AcmgKey = tuple[str, float | None]
+_AcmgKey = tuple[str, config.CatalogText]
 _ACMG_CACHE: tuple[_AcmgKey, Acmg | None] | None = None
 
 
 def _load_acmg() -> Acmg | None:
     """The bundled ACMG SF list, validated; None (degraded) when missing or invalid, with
-    an error logged. Cached by (path, mtime); never raises, never runs at import."""
+    an error logged. Cached by reference contents; never raises, never runs at import."""
     global _ACMG_CACHE
     path = ACMG_PATH
-    key: _AcmgKey
-    try:
-        key = (path, os.path.getmtime(path))
-    except OSError:
-        key = (path, None)
-    if _ACMG_CACHE is not None and _ACMG_CACHE[0] == key:
-        return _ACMG_CACHE[1]
-    acmg, problem = _read_acmg(path)
+    key = (path, config.catalog_text(path))
+    cached = _ACMG_CACHE
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    acmg, problem = _read_acmg(path, key[1])
     if problem:
         _log.error("ACMG list not loaded (%s): %s", path, problem)
     _ACMG_CACHE = (key, acmg)
@@ -352,12 +348,14 @@ def _complete_variant(v: object) -> TypeGuard[_SpecificVariant]:
             and type(v.get("pos")) is int)
 
 
-def _read_acmg(path: str) -> tuple[Acmg | None, str | None]:
-    try:
-        with open(path, encoding="utf-8") as fh:
-            data: object = json.load(fh)
-    except FileNotFoundError:
+def _read_acmg(path: str, source: config.CatalogText | None = None) -> tuple[Acmg | None, str | None]:
+    source = source or config.catalog_text(path)
+    if source.error == "FileNotFoundError":
         return None, "file not found"
+    if source.error:
+        return None, f"unreadable or invalid JSON ({source.error})"
+    try:
+        data: object = json.loads(source.text)
     except (OSError, UnicodeDecodeError, ValueError, RecursionError) as e:
         return None, f"unreadable or invalid JSON ({type(e).__name__})"
     if not isinstance(data, dict):

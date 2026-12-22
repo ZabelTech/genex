@@ -4,6 +4,7 @@ import asyncio
 import functools
 import inspect
 import time
+from contextlib import nullcontext
 from collections.abc import Awaitable, Callable, Mapping
 from typing import ParamSpec, TypeVar, cast
 
@@ -35,7 +36,8 @@ def tool_guard(
                 page = (await asyncio.to_thread(Page.bind, fn.__name__, sig, arguments)
                         if "continuation" in sig.parameters else None)
                 try:
-                    result = await fn(*a, **k)
+                    with page.reading() if page else nullcontext():
+                        result = await fn(*a, **k)
                     final = cap_response(result, arguments, page)
                 except ReconnectRequired:
                     raise
