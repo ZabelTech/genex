@@ -77,6 +77,5 @@ jobs:
   candidate:
     if: >-
       github.event_name == 'pull_request' ||
-      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-      github.ref == 'refs/heads/claude/relaxed-ride-a8xy9n'
+      (github.event_name == 'push' && github.ref == 'refs/heads/main')
     uses: ./.github/workflows/candidate.yml
