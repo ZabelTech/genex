@@ -226,6 +226,8 @@ def site_evidence(
 
 
 def _uncalled(m: _ModelRow, status: CoverageStatus | None) -> SiteEvidence:
+    if status == "deleted":
+        return _fallback(m)
     if status == "filtered":
         return _fallback(m, "filtered")
     if status == "no_coverage":

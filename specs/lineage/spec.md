@@ -724,8 +724,9 @@ Precedence for a marker's position, applied to the **usable** rows at it, first 
 (rows at the position are never judged one at a time):
 
 0. **A called deletion spans the marker base (D24).** A usable row at an earlier position
-   whose `ref` covers the marker position and whose genotype is hom-alt or heterozygous with
-   `len(alt) < len(ref)` says the base is not there, so it cannot be an assumed reference:
+   whose `ref` covers the marker position and whose ALT is called (`genotypes.replaced_span`,
+   the span rule every tool shares, mcp.spec.md section 7.2; it includes multi-base
+   replacements) says the reference base is not there, so it cannot be an assumed reference:
    the marker is `no_call`, counted in `stats.no_call_rows` (a site the caller spoke about).
    Reporting `high` confidence for "I or one of its sub-branches" when every defining call was
    deleted is not acceptable at any incidence, and the fix is cheap. The spans are collected

@@ -69,9 +69,10 @@ resistance), graded A or B at claim level.
    - **The trait is only shifted, not decided.** Many panel traits (asparagus smell,
      quinine bitterness, blond hair, hair curl) move the odds; plenty of people go the
      other way. The curated caveats usually say how strong the effect is.
-   - **An assumed reference.** With caveat `assumed_reference_no_coverage_track`, the
-     genome simply has no variant at that site; on whole-genome data that most likely
-     means the reference genotype, but it was not measured directly.
+   - **An assumed reference.** With caveat `assumed_reference_no_coverage_track` or
+     `assumed_reference_estimated_coverage`, the genome simply has no variant at that site;
+     on whole-genome data that most likely means the reference genotype, but it was not
+     measured directly.
    - **Other variants not tested.** A single-SNP trait reads one site; the multi-site
      models read several and can come back with no outcome at all rather than guess.
      Several caveats name other variants or genes that also matter (further
@@ -310,6 +311,8 @@ For "what is rs…?" or "do I have the … variant?".
      covered or not read at all. The genotype is unknown. Do not exclude the variant
      or infer exact depth from status alone.
    - `filtered` or `estimated_coverage`: the genotype is unknown.
+   - `deleted`: a deletion that starts earlier covers the site. Follow `next` for its
+     genotype before you describe the site.
    - `not_found` or insufficient evidence: explain the returned reason. A missing
      row alone cannot establish reference status or exclude the variant.
 2. `query_findings(rsid='rs…', population=…)` for SNPedia's interpretation: `summary`,

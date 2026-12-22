@@ -23,7 +23,8 @@ judged; "paper-type proxy:" means say "judging by the kind of studies cited"; \
 4. What it means day to day, or how they can check it against themselves.
 5. The data-quality caveat that matters most, if it carries one. In the fun lens the \
 curated caveats are written sentences; the others are tokens such as \
-assumed_reference_no_coverage_track (a likely answer, not a measured one) or \
+assumed_reference_no_coverage_track or assumed_reference_estimated_coverage (a likely \
+answer, not a measured one) or \
 low_confidence_call (`call`, the read quality, is present only when the genome has \
 a variant row for the site).
 Playful for traits, plain and direct for health. {HOST_GUIDANCE} {MEDICATION_GUIDANCE}"""
@@ -80,8 +81,9 @@ def fun_traits() -> str:
         "ancestry when `rarity` is present.\n"
         "3. Say whether their answer matched. If it did not, the trait's caveats "
         "usually explain why: other genes, environment, or ancestry outside the groups "
-        "studied. If the caveats include assumed_reference_no_coverage_track, the "
-        "result is a likely answer rather than a measured one.\n"
+        "studied. If the caveats include assumed_reference_no_coverage_track or "
+        "assumed_reference_estimated_coverage, the result is a likely answer rather than "
+        "a measured one.\n"
         "Keep it light and playful. A predicted blood group is predicted from DNA, not "
         "measured. Offer another round with "
         f"the exact call in `more_results`, including `offset` and `continuation`. {HOST_GUIDANCE}"

@@ -26,8 +26,8 @@ async def query_variant(rsid: str | None = None, chrom: str | None = None,
     `rsid_bundle` for annotation evidence. A position can hold several co-located
     records. An rsID miss retries compatible GRCh37 alleles. Without a variant,
     `status` and `region_mean_dp` distinguish `homozygous_reference` from `no_coverage`,
-    `filtered` (failed call) and `estimated_coverage` (interpolated depth). The last
-    three leave the genotype unknown.
+    `filtered` (failed call), `estimated_coverage` (interpolated depth) and `deleted` (a
+    called deletion covers the site, `next` names it). Only the first is a genotype.
     `frequency` holds the 1000 Genomes allele frequency overall and by superpopulation,
     or a status of `not_seen`, `no_reference` (contig not covered, e.g. chrM) or
     `not_built`; unseen is not proof of a new variant.

@@ -178,9 +178,9 @@ def check_observation(observation, truth):
 
 
 def current_version(revision, root):
-    """Classify a committed descendant before execution, never from its report."""
+    """-> (scoring, coverage) of a committed descendant, never taken from its report."""
     if revision in (R, B):
-        return 4
+        return 4, 5
     if not re.fullmatch("[a-f0-9]{40}", revision):
         raise ValueError("unrecognized revision")
     try:
@@ -198,9 +198,9 @@ def current_version(revision, root):
         stats = constant("variant_stats", "STATS_VERSION")
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         raise ValueError("unrecognized revision or layout") from error
-    if version not in (4, 5) or coverage != 5 or stats != 4:
+    if version not in (4, 5) or coverage not in (5, 6) or stats != 4:
         raise ValueError("unsupported runtime layout")
-    return version
+    return version, coverage
 
 
 if __name__ == "__main__":

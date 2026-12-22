@@ -205,7 +205,7 @@ class MigrationTests(unittest.TestCase):
                          ("active", active.name, selected.generation))
         self.assertEqual(report["reference"], {"ref/reference.fa": before["ref/reference.fa"]})
         self.assertEqual(report["jobs"][retained.name]["state"], "bound")
-        self.assertEqual(report["target_versions"], {"summary": 4, "scoring": 5, "coverage": 5})
+        self.assertEqual(report["target_versions"], {"summary": 4, "scoring": 5, "coverage": 6})
         for info in (report["jobs"][active.name], report["direct"]):
             self.assertEqual((info["variants"], info["matched_rows"]), (1, 0))
             self.assertIsNone(info["rsid_bundle"])
@@ -234,7 +234,7 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(build_prs_precomputed.main(args), 0)
         current = inventory(self.root)["jobs"]["A"]
         self.assertTrue(current["score_revision"])
-        self.assertTrue(current["score_signatures"][0].endswith(":v5:coverage5"))
+        self.assertTrue(current["score_signatures"][0].endswith(":v5:coverage6"))
         with closing(sqlite3.connect(genome)) as db, db:
             db.execute("UPDATE prs_precomputed SET stability='damaged'")
         before = manifest(self.root)

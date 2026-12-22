@@ -199,7 +199,8 @@ class PageRefreshTests(unittest.IsolatedAsyncioTestCase):
                 with patch.object(page_sources, "_catalogs", side_effect=previous):
                     legacy = next_args(await tools.discover(**args))
                 after_upgrade = await tools.discover(**legacy)
-                with patch.object(page_sources, "PGX_POLICY_VERSION", 2):
+                with patch.object(page_sources, "PGX_POLICY_VERSION",
+                                  page_sources.PGX_POLICY_VERSION + 1):
                     self.assertEqual((await tools.discover(**args)).insights, first.insights)
                     after_bump = await tools.discover(**replay)
                 for result in (after_upgrade, after_bump):

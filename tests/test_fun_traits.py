@@ -593,7 +593,7 @@ class FunCase(unittest.TestCase):
     callable_regions, pop_freq) and an injected synthetic panel."""
 
     def world(self, panel=None, *, rows=(), wgs=False, callable=None, freq=None,
-              **build_kw):
+              source="provided", **build_kw):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
         paths = td.build_world(os.path.join(tmp, "w"), **build_kw)
@@ -621,7 +621,7 @@ class FunCase(unittest.TestCase):
             g.execute("CREATE TABLE callable_regions (chrom TEXT, start INTEGER, end INTEGER,"
                       " status TEXT, mean_dp REAL)")
             g.executemany("INSERT INTO callable_regions VALUES (?,?,?,?,30.0)", callable)
-            stamp_coverage(g)
+            stamp_coverage(g, source)
         g.commit(); g.close()
         if freq and build_kw.get("snpedia", True) and build_kw.get("pop_freq", True):
             s = sqlite3.connect(paths["snpedia"])
@@ -910,6 +910,35 @@ class LensNoRowBranchTests(FunCase):
             self.assertIsNone(i.call)
             self.assertFalse(any(q.startswith("query_variant") for q in i.next))
         self.assertIn(self.ASSUMED_NOTE.format(n=3), out.notes)
+
+    def test_branch5_estimated_track_is_an_assumption_and_says_so(self):
+        """Why: every upload without a coverage file gets an estimated track. Reading it as
+        "no coverage" emptied the lens for each reference genotype; reading it as a
+        confirmation would claim more than an interpolation between calls can show."""
+        cover = [("7", 1, 9999, "callable"), ("8", 1, 9999, "callable"),
+                 ("9", 1, 6999, "callable")]                  # rs9000003 lies in a gap
+        self.world(wgs=True, callable=cover, source="estimated")
+        out = self.fun()
+        self.assertEqual(sorted(i.id for i in out.insights), ["rs9000001", "rs9000002"])
+        for i in out.insights:
+            self.assertIn("assumed_reference_estimated_coverage", i.caveats)
+            self.assertNotIn("confirmed_reference_by_coverage", i.caveats)
+            self.assertNotIn("assumed_reference_no_coverage_track", i.caveats)
+            self.assertFalse(any(q.startswith("query_variant") for q in i.next))
+        self.assertIn("2 result(s) assume a homozygous-reference genotype because the genome has no "
+                      "variant at the site and only an estimate of the coverage there, made from the "
+                      "read depth of neighbouring calls (caveat assumed_reference_estimated_coverage)",
+                      out.notes)
+        self.assertIn(self.UND.format(n=1, parts="no_coverage: 1"), out.notes)
+        self.assertInvariant(out, 3)
+        # A rare reference genotype stays implausible, and a small upload stays unread.
+        self.world(wgs=True, callable=cover, source="estimated",
+                   freq=[("rs9000001", "EUR", "G;G", 0.01)])
+        self.assertEqual([i.id for i in self.fun().insights], ["rs9000002"])
+        self.world(callable=cover, source="estimated")
+        out = self.fun()
+        self.assertEqual(out.insights, [])
+        self.assertIn(self.UND.format(n=3, parts="no_coverage: 1, not_wgs: 2"), out.notes)
 
     def test_branch4_small_upload_not_wgs(self):
         self.world()

@@ -26,7 +26,7 @@ from pydantic import BaseModel, TypeAdapter
 from . import config
 from .app import mcp
 from .call_quality import clear_winner, independent_references, low_confidence
-from .coverage import CoverageOrigin, site_coverage, verified_track
+from .coverage import AbsenceOrigin, absent_site, verified_track
 from .pgx_evidence import SiteCounts
 from .errors import GenoscopeError, NotFound
 from .genome_context import looks_like_wgs
@@ -133,7 +133,7 @@ def load_bundle(path: str | None = None) -> Bundle:
 
 
 # ─── site resolution ─────────────────────────────────────────────────────────
-SiteOrigin = CoverageOrigin | Literal["row", "assumed", "no_track", "track_gap"]
+SiteOrigin = AbsenceOrigin | Literal["row"]
 
 
 @dataclass
@@ -275,24 +275,15 @@ def resolve_site(ctx: _Ctx, site: Site) -> SiteCall:
     ref37 = site["ref37"]
     if matching:
         return _matching_call(site, matching)
-    c, p = site["chrom"], site["pos37"]
-    if ctx.track:
-        evidence = site_coverage(ctx.conn, [(c, p)])
-        if evidence is None:
-            return SiteCall(site, origin="track_gap")
-        if evidence.status == "filtered":
-            return SiteCall(site, call="no_call", origin=evidence.origin)
-        if evidence.status == "homozygous_reference":
-            return SiteCall(site, genotype=(ref37, ref37), call="supplied_reference",
-                            origin=evidence.origin)
-        if evidence.status != "estimated_coverage" or not ctx.wgs:
-            return SiteCall(site, origin=evidence.origin)
-        origin: SiteOrigin = "estimated"
-    elif ctx.wgs:
-        origin = "assumed"
-    else:
-        return SiteCall(site, origin="no_track")
-    return SiteCall(site, genotype=(ref37, ref37), call="assumed_reference", origin=origin)
+    absence, origin = absent_site(ctx.conn, site["chrom"], site["pos37"], track=ctx.track,
+                                  wgs=lambda: ctx.wgs)
+    if absence == "deleted":
+        return SiteCall(site, call="unexpected_allele", origin=origin)
+    if absence == "filtered":
+        return SiteCall(site, call="no_call", origin=origin)
+    if absence == "not_covered":
+        return SiteCall(site, origin=origin)
+    return SiteCall(site, genotype=(ref37, ref37), call=absence, origin=origin)
 
 
 def _matching_call(site: Site, matching: list[_Classified]) -> SiteCall:
@@ -371,7 +362,7 @@ def _resolve_dosages(site: Site, by_alt: dict[str, list[tuple[_Observation, int]
 
 # ─── output models ───────────────────────────────────────────────────────────
 class PgxSite(BaseModel):
-    """Origin describes the evidence, including masks and gaps for unread sites.
+    """Origin describes the evidence, including masks, gaps and deletions for unread sites.
 
     A supplied_reference genotype is inferred from regional callability.
     Only a measured genotype has site quality.

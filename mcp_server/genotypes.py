@@ -27,6 +27,17 @@ def gt_alleles(gt: str | None, ref: str, alt: str | None) -> list[str] | None:
     return out
 
 
+def replaced_span(pos: int, ref: str, gt: str | None) -> tuple[int, int] | None:
+    """The bases after the first one that a called ALT removes or replaces.
+
+    A site inside them usually has no row of its own. The person does not carry
+    the reference there, however deeply the region was read.
+    """
+    if len(ref) < 2 or not re.search("[1-9]", gt or ""):
+        return None
+    return pos + 1, pos + len(ref) - 1
+
+
 def resolved_pair(
     records: Iterable[tuple[str, str | None, Sequence[str] | None]],
 ) -> tuple[str, str] | None:

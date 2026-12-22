@@ -243,7 +243,7 @@ class ReportTests(unittest.TestCase):
                 if row["event"] == "trial_inputs":
                     row["files"].update(artifact["files"])
                     events[index+1].update(scoring_version=5, distribution_version=5)
-        with patch.object(scored.oracle, "current_version", return_value=5):
+        with patch.object(scored.oracle, "current_version", return_value=(5, 5)):
             for filename in ("data/prs.db", "refresh.db"):
                 with self.assertRaisesRegex(ValueError, "relabelled catalog"):
                     self.validate(events, expected)

@@ -19,7 +19,8 @@ from collections import Counter
 from pathlib import Path
 from unittest.mock import patch
 
-from mcp_server import call_quality, clinical, genotypes, pgx, pgx_evidence, score_stability, scoring
+from mcp_server import (call_quality, clinical, coverage, genotypes, pgx, pgx_evidence,
+                        score_stability, scoring)
 from tests import test_check_candidate as boundaries
 from tests import test_decisions as cases
 
@@ -46,6 +47,7 @@ TARGETS = {
     call_quality.clear_winner: cases.QualityTests,
     clinical._resolve_genotype: cases.ClinicalTests,
     pgx.resolve_site: cases.SiteTests,
+    coverage.absent_site: cases.SiteTests,
     pgx._matching_call: cases.SiteTests,
     pgx._resolve_dosages: cases.SiteTests,
     pgx_evidence.SiteCounts.discovery_support: boundaries.SelectionChecks,

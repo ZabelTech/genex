@@ -135,7 +135,8 @@ class VariantsOut(Capped):
     # present; on a no-variant lookup the callable_regions track resolves it to
     # "homozygous_reference" (callable, matches the reference) or "no_coverage" (the
     # site wasn't reliably sequenced). "filtered" and "estimated_coverage" also
-    # leave the genotype unresolved. An uncovered site stays a not_found error.
+    # leave the genotype unresolved, as does "deleted" (a called deletion from upstream
+    # covers the site). An uncovered site stays a not_found error.
     status: str = "variant"
     region_mean_dp: float | None = None
     # Build provenance (mcp.spec.md §8): query_build echoes the requested

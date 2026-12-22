@@ -544,7 +544,11 @@ A longer-REF indel row whose first base equals `S.ref37`'s first base is therefo
    `conflicting` (undetermined); if fewer than two the remaining copies are `ref37`. This
    reconstructs the genotype of a split multi-allelic site (UGT1A1 rs3064744 and NUDT15
    rs746071566 are the cases; research pitfall 8).
-2. **Track present, no matching or unresolved row.** A verified supplied
+2. **No matching or unresolved row.** The shared rule for sites without a row
+   applies ([mcp.spec.md](../mcp.spec.md), section 7.2). A called deletion from
+   upstream that covers the site gives `unexpected_allele` with origin
+   `deleted`, with or without a track. Steps 3 and 4 cover a missing track.
+   With a track, a verified supplied
    callable interval gives `supplied_reference`, genotype `ref37/ref37` and
    null quality. Origin is `supplied_explicit` for status-only or explicit
    callable with positive mean, `supplied_depth` for derived numeric callability
@@ -571,7 +575,7 @@ changes the shared revision and removes dependent scores in the transaction.
 A lost or changed origin table on a marked generation blocks reads, refresh
 and export. Old tracks without this feature retain unknown origin even
 after score refresh. Replay verified original inputs to recover it. The PRS
-epoch stays at 5, scoring and stored summary stats at 4.
+epoch stays at 5 for this change, scoring and stored summary stats at 4.
 
 Undetermined = `not_covered`, `no_call`, `conflicting`, `unexpected_allele`, `ref_mismatch`.
 

@@ -18,9 +18,12 @@ resolve_site	Eq	NotEq	k.kind == 'ref_mismatch'	k.kind != 'ref_mismatch'
 resolve_site	Eq	NotEq	k.kind == 'unexpected_allele'	k.kind != 'unexpected_allele'
 resolve_site	Eq	NotEq	k.kind == 'match'	k.kind != 'match'
 resolve_site	In	NotIn	A in _PLACEHOLDER_ALTS	A not in _PLACEHOLDER_ALTS
-resolve_site	Eq	NotEq	evidence.status == 'filtered'	evidence.status != 'filtered'
-resolve_site	Eq	NotEq	evidence.status == 'homozygous_reference'	evidence.status != 'homozygous_reference'
-resolve_site	NotEq	Eq	evidence.status != 'estimated_coverage'	evidence.status == 'estimated_coverage'
+resolve_site	Eq	NotEq	absence == 'deleted'	absence != 'deleted'
+resolve_site	Eq	NotEq	absence == 'filtered'	absence != 'filtered'
+resolve_site	Eq	NotEq	absence == 'not_covered'	absence != 'not_covered'
+absent_site	Eq	NotEq	evidence.status == 'homozygous_reference'	evidence.status != 'homozygous_reference'
+absent_site	Eq	NotEq	evidence.status == 'estimated_coverage'	evidence.status != 'estimated_coverage'
+absent_site	Eq	NotEq	evidence.status == 'filtered'	evidence.status != 'filtered'
 discovery_support	NotEq	Eq	resolved + self.sites_undetermined != self.sites_total	resolved + self.sites_undetermined == self.sites_total
 discovery_support	NotEq	Eq	supplied != self.sites_supplied_reference	supplied == self.sites_supplied_reference
 discovery_support	Gt	GtE	self.sites_estimated > self.sites_assumed	self.sites_estimated >= self.sites_assumed
@@ -64,6 +67,7 @@ resolved_pair	NotEq	Eq	a != ref	a == ref
 resolved_pair	In	NotIn	a in unused	a not in unused
 site_evidence	Gt	GtE	len(recs) > 1	len(recs) >= 1
 site_evidence	Eq	NotEq	len(al) == 2	len(al) != 2
+uncalled	Eq	NotEq	status == 'deleted'	status != 'deleted'
 uncalled	Eq	NotEq	status == 'filtered'	status != 'filtered'
 uncalled	Eq	NotEq	status == 'no_coverage'	status != 'no_coverage'
 uncalled	Eq	NotEq	status == 'estimated_coverage'	status != 'estimated_coverage'

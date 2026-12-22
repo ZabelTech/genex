@@ -12,12 +12,13 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Protocol
 
-from . import (ancestry_inference, call_quality, config, genome_context, genotype_calls,
-               retrieval, trait_panel, trait_rules)
+from . import (ancestry_inference, call_quality, config, coverage, genome_context,
+               genotype_calls, retrieval, trait_panel, trait_rules)
 from . import discovery_ranking, finding_evidence, findings, score_stability
 from . import polygenic_scores as prs_feature
 from . import rarity as rarity_text
 from .errors import GenoscopeError, NotFound
+from .genotypes import replaced_span
 from .page_sources import InvalidContinuation, mirror_connection, mirror_worker, ordered_digest
 from .schemas import (AncestryOut, BaseRate, CallQuality, DiscoverOut, Evidence,
                       Finding, GwasStatement, Insight, PrsEvidence, PrsOut, PrsValidation, Rarity)
@@ -33,7 +34,7 @@ type _Frequencies = dict[str, dict[str, float]]
 # These dictionaries are shaped by the panel loader's schema validation.
 type _PanelEntry = dict[str, Any]
 type _FunRank = tuple[bool, bool, bool, int, int]
-type _RankedFun = tuple[_FunRank, Insight, bool]
+type _RankedFun = tuple[_FunRank, Insight, str | None]
 
 
 _log = logging.getLogger("genoscope.tools")
@@ -1108,7 +1109,6 @@ _FUN_CATEGORY_PHRASE = {"taste_food": "taste and food", "senses": "senses",
 # lenses use") is gone: CPIC and GWAS statements are claim-level too, so `fun` is no
 # longer the exception, and the prefix would have said "claim-level" twice.
 _FUN_BASIS_PREFIX = _CLAIM_PREFIX
-_MODEL_OVERLAP_WINDOW = 1000    # rows starting this far upstream of a site are still looked at
 _FUN_MODEL_UNDETERMINED_ORDER = _FUN_UNDETERMINED_ORDER + ("no_indel_evidence",
                                                            "all_sites_assumed")
 _ANCESTRY_DECISIVE_MIN = 0.99   # see `_ancestry_decisive`
@@ -1128,6 +1128,17 @@ _FUN_MODEL_REASON_TEXT = {
     "all_sites_assumed": ("no site is called or confirmed by a coverage track, so a coverage "
                           "gap is more likely than a true all-reference result"),
 }
+# A reference genotype read from a missing row: its caveat and the reason in the note.
+_ASSUMED_REFERENCE = {
+    "assumed_reference_no_coverage_track": "no coverage track to confirm it",
+    "assumed_reference_estimated_coverage": ("only an estimate of the coverage there, made "
+                                             "from the read depth of neighbouring calls"),
+}
+
+
+def _assumed_caveat(estimated: bool) -> str:
+    return ("assumed_reference_estimated_coverage" if estimated
+            else "assumed_reference_no_coverage_track")
 
 
 @dataclass
@@ -1137,6 +1148,7 @@ class _SiteRes:
     reason: str | None = None     # unread reason token
     call_row: sqlite3.Row | None = None
     stored_chrom: str | None = None
+    estimated: bool = False       # an assumption resting on estimated depth
 
 
 @dataclass
@@ -1166,11 +1178,13 @@ def _classify_model_row(row: sqlite3.Row, site: _PanelEntry) -> str:
 
 
 def _model_site_rows(gn: sqlite3.Connection, site: _PanelEntry) -> list[sqlite3.Row]:
-    """Rows whose span overlaps the site's span, weakest evidence first."""
-    start = site["pos"] - _MODEL_OVERLAP_WINDOW
+    """Rows at the site or inside its span, plus calls from upstream that remove its base,
+    weakest evidence first."""
+    start = site["pos"] - coverage.SPAN_WINDOW
     end = site["pos"] + len(site["ref"]) - 1
     rows = genome_context.site_rows(gn, site["chrom"], start, end)
-    return [r for r in rows if r["pos"] + max(len(r["ref"] or ""), 1) - 1 >= site["pos"]]
+    return [r for r in rows if r["pos"] >= site["pos"]
+            or ((span := replaced_span(r["pos"], r["ref"] or "", r["gt"])) and span[1] >= site["pos"])]
 
 
 def _determine_model_site(
@@ -1181,7 +1195,8 @@ def _determine_model_site(
         g = genome_context.missing_row_geno(gn, site, ctx)
         if g.cls is None:
             return _SiteRes("unread", reason=g.reason)
-        return _SiteRes("confirmed" if g.confirmed else "assumed", stored_chrom=g.stored_chrom)
+        return _SiteRes("confirmed" if g.confirmed else "assumed", stored_chrom=g.stored_chrom,
+                        estimated=g.estimated)
     kinds = [_classify_model_row(r, site) for r in rows]
     if "ref_mismatch" in kinds:
         return _SiteRes("ref_mismatch", reason="ref_mismatch")
@@ -1320,13 +1335,13 @@ def _model_insight(
     model: _PanelEntry, ev: _ModelEval, pop: str | None,
     in_corpus: Collection[str], retracted: Collection[str],
 ) -> _RankedFun:
-    """-> (sort key, Insight, assumed flag) for one evaluated model (spec "Insight fields")."""
+    """-> (sort key, Insight, assumption caveat) for one evaluated model (spec "Insight fields")."""
     evid = model["evidence"]
     outcome = model["outcomes"][ev.outcome_key] if ev.outcome_key is not None else None
     det = outcome is not None
     indeterminate = bool(outcome and outcome.get("indeterminate"))
     caveats = list(model["caveats"])
-    call, outside = None, False
+    call, outside, assumed = None, False, None
     if det:
         cqs = []
         for r in ev.call_rows:
@@ -1339,7 +1354,8 @@ def _model_insight(
             if call.low_confidence:
                 caveats.append("low_confidence_call")
         if ev.assumed:
-            caveats.append("assumed_reference_no_coverage_track")
+            assumed = _assumed_caveat(any(r.estimated for r in ev.sites))
+            caveats.append(assumed)
             caveats.append("assumed_reference_sites: " + ", ".join(ev.assumed))
         if ev.confirmed:
             caveats.append("confirmed_reference_by_coverage")
@@ -1386,7 +1402,7 @@ def _model_insight(
         category=model["category"])
     key = discovery_ranking.fun_key(not det or indeterminate, low, outside,
                                     evid["grade"], model["file_index"])
-    return key, ins, bool(det and ev.assumed)
+    return key, ins, assumed
 
 
 def _is_undetermined(ins: Insight) -> bool:
@@ -1508,8 +1524,9 @@ def _trait_insight(
                            low_confidence=call_quality.low_confidence(dp, gq, r["filter"]))
         if call.low_confidence:
             caveats.append("low_confidence_call")
-    if g.assumed:
-        caveats.append("assumed_reference_no_coverage_track")
+    assumed = _assumed_caveat(g.estimated) if g.assumed else None
+    if assumed:
+        caveats.append(assumed)
     elif g.confirmed:
         caveats.append("confirmed_reference_by_coverage")
     unknown_anc = pop is None
@@ -1551,7 +1568,7 @@ def _trait_insight(
         outcome=out["sentence"], self_check=t["self_check"], category=t["category"])
     key = discovery_ranking.fun_key(False, bool(call and call.low_confidence),
                                     outside, ev["grade"], t["file_index"])
-    return key, ins, g.assumed
+    return key, ins, assumed
 
 
 def _discover_fun(
@@ -1587,11 +1604,12 @@ def _discover_fun(
     ranked.sort(key=lambda x: x[0])
     total = len(ranked)
     insights = [i for _, i, _ in ranked[offset:offset + limit]]
-    n_assumed = sum(1 for _, _, assumed in ranked if assumed)
-    if n_assumed:
-        notes.append(f"{n_assumed} result(s) assume a homozygous-reference genotype "
-                     "because the genome has no variant at the site and no coverage track "
-                     "to confirm it (caveat assumed_reference_no_coverage_track)")
+    for caveat, why in _ASSUMED_REFERENCE.items():
+        n_assumed = sum(1 for _, _, assumed in ranked if assumed == caveat)
+        if n_assumed:
+            notes.append(f"{n_assumed} result(s) assume a homozygous-reference genotype "
+                         f"because the genome has no variant at the site and {why} "
+                         f"(caveat {caveat})")
     shortfall: list[str] = []
     if withheld and len(insights) < limit:
         _shortfall(notes, shortfall,

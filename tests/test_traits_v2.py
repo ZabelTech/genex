@@ -123,7 +123,7 @@ class ModelCase(tf.FunCase):
             g.execute("UPDATE variants SET chrom='chr'||chrom")
             g.commit(); g.close()
 
-    def set_rows(self, rows, callable=None):
+    def set_rows(self, rows, callable=None, source="provided"):
         g = sqlite3.connect(self.paths["genome"])
         g.execute("DELETE FROM variants WHERE rsid='rsGENOME'")
         for chrom, pos, ref, alt, gt, *rest in rows:
@@ -139,12 +139,12 @@ class ModelCase(tf.FunCase):
             g.executemany("INSERT INTO callable_regions VALUES (?,?,?,?,30.0)",
                           [(("chr" if self.prefix else "") + c, a, b, st)
                            for c, a, b, st in callable])
-            stamp_coverage(g)
+            stamp_coverage(g, source)
         g.commit(); g.close()
 
-    def one(self, mid, rows=(), pop="EUR", callable=None, infer=False, **kw):
+    def one(self, mid, rows=(), pop="EUR", callable=None, infer=False, source="provided", **kw):
         """Set the genome rows, run the lens, return the insight with id `mid`."""
-        self.set_rows(rows, callable)
+        self.set_rows(rows, callable, source)
         out = self.fun(population=pop, **kw) if pop else self.fun(**kw)
         if pop is None and not infer:
             self.assertIsNone(out.population, "population must be unresolved here")
@@ -239,6 +239,21 @@ class ReferenceTrapTests(ModelCase):
                       i.caveats)
         self.assertTrue(i.outcome.endswith(NOT_A_BLOOD_TEST))
         self.assertIn("Blood group A (predicted)", self.one("abo_blood_group", [row(ABO_F, "0/1")]).title)
+
+    def test_estimated_depth_is_an_assumption_for_models_too(self):
+        """Why: an upload without a coverage file carries an estimated track. It permits the
+        same assumption as no track and must be named; a site in one of its gaps is unread."""
+        self.setup_world()
+        sites = cover(ABO_F, ABO_B, ABO_B2, ABO_O2)
+        i = self.one("abo_blood_group", callable=sites, source="estimated")
+        self.assertIn("Blood group O (predicted)", i.title)
+        self.assertIn("assumed_reference_estimated_coverage", i.caveats)
+        self.assertNotIn("confirmed_reference_by_coverage", i.caveats)
+        i = self.one("abo_blood_group", callable=sites[1:], source="estimated")
+        self.assertNotDetermined(i, "no_coverage")
+        taste = cover(TAS_P49, TAS_ALA, TAS_VAL)
+        self.assertNotDetermined(self.one("bitter_taste_ptc", callable=taste, source="estimated"),
+                                 "all_sites_assumed")
 
     def test_abo_non_wgs_is_never_o(self):
         """Why: without a whole genome a missing row means nothing; the indel gate ends

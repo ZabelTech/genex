@@ -90,7 +90,8 @@ class Genotype:
     cls: str | None = None        # hom_ref | het | hom_alt | None (undetermined)
     reason: str | None = None     # undetermined reason token
     call_row: sqlite3.Row | None = None       # the genome row behind a real call
-    assumed: bool = False         # assumed reference, no coverage track
+    assumed: bool = False         # assumed reference, no supplied coverage track
+    estimated: bool = False       # the assumption rests on depth estimated from the VCF
     confirmed: bool = False       # reference confirmed by callable_regions
     stored_chrom: str | None = None
     genotype: str | None = None   # "(A;G)"
@@ -148,23 +149,25 @@ def reduce_matching_rows(
 
 
 def missing_row_geno(gn: sqlite3.Connection, snp: dict, ctx: GenotypeContext) -> Genotype:
-    """A site with no usable row: the coverage track decides, else not WGS-like, else a
-    rare reference genotype is implausible, else assumed reference. Shared by traits and
-    models (an indel site has no ref_freq entry, so it has no plausibility guard)."""
+    """A site with no usable row, read by the shared rule. A rare reference genotype is
+    too implausible to assume. Shared by traits and models (an indel site has no ref_freq
+    entry, so it has no plausibility guard)."""
     ref_gt = f"({snp['ref']};{snp['ref']})"
     c = snp["chrom"]
-    if has_table(gn, "callable_regions"):                # case 2: the track decides
-        st = coverage.callable_status(gn, [(c, snp["pos"]), (f"chr{c}", snp["pos"])])
-        if st and st[0] == "homozygous_reference":
-            r = gn.execute("SELECT chrom FROM callable_regions WHERE chrom IN (?, ?) AND "
-                           "? BETWEEN start AND end AND status='callable' LIMIT 1",
-                           (c, f"chr{c}", snp["pos"])).fetchone()
-            return Genotype(cls="hom_ref", confirmed=True, genotype=ref_gt,
-                         stored_chrom=r["chrom"] if r else c)
-        return Genotype(reason="no_coverage")
-    if not ctx.looks_wgs(gn):                             # case 3
-        return Genotype(reason="not_wgs")
-    f = ctx.ref_freq.get(snp["rsid"])
-    if f is not None and f < ASSUMED_REF_MIN_FREQ:
-        return Genotype(reason="implausible_reference")
-    return Genotype(cls="hom_ref", assumed=True, genotype=ref_gt)
+    absence, origin = coverage.absent_site(gn, c, snp["pos"], wgs=lambda: ctx.looks_wgs(gn),
+                                           track=has_table(gn, "callable_regions"))
+    if absence == "supplied_reference":                   # case 2: a supplied track decides
+        r = gn.execute("SELECT chrom FROM callable_regions WHERE chrom IN (?, ?) AND "
+                       "? BETWEEN start AND end AND status='callable' LIMIT 1",
+                       (c, f"chr{c}", snp["pos"])).fetchone()
+        return Genotype(cls="hom_ref", confirmed=True, genotype=ref_gt,
+                        stored_chrom=r["chrom"] if r else c)
+    if absence == "assumed_reference":                    # case 3
+        f = ctx.ref_freq.get(snp["rsid"])
+        if f is not None and f < ASSUMED_REF_MIN_FREQ:
+            return Genotype(reason="implausible_reference")
+        return Genotype(cls="hom_ref", assumed=True, estimated=origin == "estimated",
+                        genotype=ref_gt)
+    if absence == "deleted":
+        return Genotype(reason="unexpected_allele")
+    return Genotype(reason="not_wgs" if origin in ("no_track", "estimated") else "no_coverage")

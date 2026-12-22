@@ -5,8 +5,13 @@ open questions; the spec must be written for the decided option only.
 
 ## D1. Panel site with no variant row: assume reference on whole-genome uploads only (user)
 
-- When `callable_regions` exists, it decides: `callable` -> homozygous reference
-  (confirmed, no assumption caveat); low/no coverage -> undetermined.
+- When `callable_regions` was supplied with the upload, it decides: `callable` ->
+  homozygous reference (confirmed, no assumption caveat); low/no coverage -> undetermined.
+- When `callable_regions` is only estimated from the VCF, `callable` permits the assumption
+  below under its own caveat `assumed_reference_estimated_coverage` (added on 2026-12-22;
+  every upload without a coverage file gets such an estimate, so treating it as "undetermined"
+  left the panel without a single answer for a reference genotype); low/no coverage ->
+  undetermined.
 - When `callable_regions` is absent:
   - if the upload looks like a whole genome, assume homozygous reference and return the
     trait with caveat `assumed_reference_no_coverage_track` on each such insight plus one

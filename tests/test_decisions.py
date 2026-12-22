@@ -63,14 +63,15 @@ class ClinicalTests(unittest.TestCase):
 
 
 class SiteTests(unittest.TestCase):
-    def resolve(self, rows, *, site=None, others=(), coverage=None):
+    def resolve(self, rows, *, site=None, others=(), coverage=None, row_pos=1):
         site = site or dict(id="one", chrom="1", pos37=1, ref37="A", type="snv",
                             alts37=["G"], min={"G": ("A", "G")})
         bundle = SimpleNamespace(pos_index={("1", 1): [site, *others]})
         with closing(sqlite3.connect(":memory:")) as db:
             db.row_factory = sqlite3.Row
             db.execute("CREATE TABLE variants(chrom,pos,ref,alt,gt,filter,dp,gq)")
-            db.executemany("INSERT INTO variants VALUES ('1',1,?,?,?,'PASS',?,40)", rows)
+            db.executemany("INSERT INTO variants VALUES ('1',?,?,?,?,'PASS',?,40)",
+                           [(row_pos, *row) for row in rows])
             if coverage:
                 source, status = coverage
                 db.execute("CREATE TABLE callable_regions(chrom,start,end,status,mean_dp)")
@@ -114,6 +115,11 @@ class SiteTests(unittest.TestCase):
                                          ("estimated", "callable", "assumed_reference")):
             out = self.resolve([], coverage=(source, status))
             self.assertEqual(out.call, expected)
+
+    def test_a_deletion_from_upstream_outranks_callable_depth(self):
+        for source in ("provided", "estimated"):
+            out = self.resolve([("TA", "T", "1/1", 20)], coverage=(source, "callable"), row_pos=0)
+            self.assertEqual((out.call, out.origin, out.genotype), ("unexpected_allele", "deleted", None))
 
 
 class DosageTests(unittest.TestCase):
@@ -201,6 +207,7 @@ class ScoreTests(unittest.TestCase):
             ([], None, 0, counts(assumed=1), "no_support", None),
             ([], "estimated_coverage", 0, counts(assumed=1, estimated=1), "estimated_coverage", None),
             ([], "filtered", 1.6, counts(imputed=1, filtered=1), "filtered", None),
+            ([], "deleted", 1.6, counts(imputed=1), "no_support", None),
             ([], "no_coverage", 1.6, counts(imputed=1, no_coverage=1), "no_coverage", None),
             ([], supplied, 0, counts(supplied_reference=1), None, 2),
             ([ref], None, 0, counts(observed=1), None, 2),

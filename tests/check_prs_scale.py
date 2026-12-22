@@ -95,7 +95,8 @@ def sites(n, chrom):
 def contract(revision):
     if revision in (SAFE, PLANNING):
         return ARCHIVED
-    return MODERN if oracle.current_version(revision, ROOT) == 5 else CURRENT
+    scoring, coverage = oracle.current_version(revision, ROOT)
+    return dict(CURRENT, scoring_version=scoring, distribution_version=scoring, coverage_version=coverage)
 
 
 def model_widths(n, profile=None):
@@ -1137,7 +1138,7 @@ def benchmark(args):
         refs["candidate"] = resolve(args.candidate)
         if refs["candidate"] == refs["baseline"]:
             raise ValueError("paired revisions must be distinct")
-        if contract(refs["candidate"]) not in (CURRENT, MODERN):
+        if contract(refs["candidate"]) == ARCHIVED:
             raise ValueError("candidate must use the current runtime contract")
     cases = args.case or DEFAULT_CASES
     schemas = {role: contract(revision) for role, revision in refs.items()}

@@ -74,8 +74,9 @@ class InterfaceContractTests(unittest.TestCase):
                 pgx = schemas["pharmacogenomics"]
                 self.assertIn("origin", pgx["PgxSite"]["required"])
                 options = pgx["PgxSite"]["properties"]["origin"]["anyOf"]
-                self.assertCountEqual([value for group in options for value in group["enum"]], [
-                    "row", "assumed", "no_track", "track_gap", "filtered", "no_coverage",
+                self.assertCountEqual([value for group in options
+                                       for value in group.get("enum") or [group["const"]]], [
+                    "row", "deleted", "assumed", "no_track", "track_gap", "filtered", "no_coverage",
                     "estimated", "supplied_explicit", "supplied_depth", "supplied_unknown",
                 ])
                 gene = pgx["PgxGene"]

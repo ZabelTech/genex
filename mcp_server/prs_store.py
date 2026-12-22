@@ -15,7 +15,7 @@ from .errors import GenoscopeError
 from .score_stability import Bounds
 
 # Genome-only coverage changes must refresh raw scores without changing panel scoring.
-COVERAGE_VERSION: int = 5
+COVERAGE_VERSION: int = 6
 
 # An incomplete table cannot support reference sensitivity checks or floating-point ties.
 PRECOMPUTED_SQL: str = (

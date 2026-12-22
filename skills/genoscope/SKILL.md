@@ -380,6 +380,8 @@ effects shift odds, so say by how much.
   genome has no variant at the site and there is no coverage track; on whole-genome data
   that most likely means the reference genotype, but it was not measured directly. Say
   "most likely" and, if the self-check disagrees, name this as a possible reason.
+  `assumed_reference_estimated_coverage` means the same, with an estimate of the coverage
+  made from the read depth of neighbouring calls.
   (`confirmed_reference_by_coverage` means it was confirmed.)
 - **Ignoring ancestry fit.** Caveat `outside_established_ancestry` means the trait was
   established in other populations, so the prediction is less certain for this person;
@@ -394,8 +396,9 @@ effects shift odds, so say by how much.
   not the person's ancestry.
 - **Reading `no_coverage` as "you don't carry it".** `query_variant` can infer
   `homozygous_reference` from coverage. With `no_coverage`, `filtered` or
-  `estimated_coverage`, the genotype remains unknown. A `not_found` error does
-  not exclude the variant. If the match is ambiguous, explain why and check
+  `estimated_coverage`, the genotype remains unknown. With `deleted`, a deletion
+  that starts earlier covers the site: read it with the call in `next`. A `not_found`
+  error does not exclude the variant. If the match is ambiguous, explain why and check
   the build, position and alleles before making a claim about an rsID.
 - **Multiplying odds ratios within a clump.** Findings sharing a `clump_id` (or an insight
   with `clump_size` > 1 and a `correlated_with_N_other_findings` caveat) are correlated

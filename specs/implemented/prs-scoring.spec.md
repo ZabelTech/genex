@@ -162,6 +162,9 @@ through and are summed as-is. Stored, not inferred. Scores whose `weight_type` i
    `filtered`, `no_coverage` and `unresolved_split` describe subsets of
    imputed or unusable rows. These details never add to the number mapped.
    A track gap, a missing chromosome or low depth counts as `no_coverage`.
+   A called deletion from upstream that covers the site outranks its depth.
+   No reference pair remains, so the row is imputed like one with an
+   incompatible record.
 
    Uploads retain PASS rows. For a compatible direct database, disregard
    explicitly failed rows. A failed-only site remains filtered even inside a
@@ -558,7 +561,8 @@ set of per-score results without another scan of the model sites.
   catalog stays the same. A fresh `--if-stale` skip preserves the revision.
   Replacing the coverage track drops both tables in the track transaction.
 - **Versions.** The signature includes device, inode, size, mtime and ctime,
-  the same fields for a nonempty SQLite WAL, and `:v5:coverage5`.
+  the same fields for a nonempty SQLite WAL, and `:v5:coverage6`. Coverage version 6 recomputes scores that read a
+  deleted base as reference.
   Rebuild v4 reference catalogs from verified models and panel inputs, then
   regenerate genome caches. Stored variant summary statistics remain v4.
   PRS page policy revision 3 invalidates prior score, extremes and highlights

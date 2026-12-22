@@ -206,11 +206,35 @@ mitochondrial aliases. The returned variant retains its stored chromosome label.
 
 | Evidence | Status | Interpretation |
 |---|---|---|
+| Called deletion or multi-base replacement from upstream that covers the position | `deleted` | No reference base on at least one copy, at any depth. `next` names the call |
 | Callable interval in a supplied BED | `homozygous_reference` | Reference inferred from coverage and absence of an ALT call |
 | Callable interval estimated from VCF depth | `estimated_coverage` | Unknown genotype |
 | Excluded raw call | `filtered` | Unknown genotype even at high depth |
 | Shallow or unread interval | `no_coverage` | Unknown genotype |
 | No matching interval or no track | `not_found` | Unknown genotype |
+
+**Sites without a row.** Curated traits and models, archaic tags, drug genes and
+score weights read fixed positions, and most of those have no row. All of them
+follow one rule, `coverage.absent_site`. The first match decides:
+
+| Evidence | Reading |
+|---|---|
+| A called ALT from up to 1,000 bp upstream removes or replaces the base | Undetermined |
+| Callable interval in a supplied BED | Reference, supported by coverage |
+| Callable interval estimated from VCF depth, whole genome | Reference assumed, marked as an estimate |
+| No track, whole genome | Reference assumed |
+| Excluded call, low depth or a gap in the track | Undetermined |
+| Anything else in an upload that is not a whole genome | Undetermined |
+
+Scoring takes the same precedence from its snapshot of the track and keeps its own
+arithmetic for assumed sites ([scoring rules](implemented/prs-scoring.spec.md)). The
+paternal line applies the same span rule to its batch read. A `0/0` row removes
+nothing. Splitting a multi-allelic record leaves it behind for the ALT that was not
+called. Rows at the site itself follow the rules of each feature. Two limits remain:
+a symbolic `<DEL>` record has no sequence to measure, and finer ancestry does not
+look upstream. In a synthetic genome with 392,449 deletions, 11 of 20,000 random
+sites lay inside one. [test_absent_sites.py](../tests/test_absent_sites.py) runs the
+rule through every tool.
 
 `region_mean_dp` describes an interval when depth is available. The pipeline
 passes the single-sample raw VCF to either coverage builder. Failed and missing

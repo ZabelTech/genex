@@ -33,8 +33,10 @@ from uuid import uuid4
 from mcp_server import config
 from mcp_server.coverage import (
     TRACK_COUNTS_INDEX, build_coverage_lookup, chrom_key, guard_track, guarded_revision,
+    with_deletions,
 )
 from mcp_server.errors import GenoscopeError
+from mcp_server.genotypes import replaced_span
 from mcp_server.prs_lock import genome_writer, prs_writer_lock, recover_upload_journals
 from mcp_server.prs_store import (coverage_stamp, freq_expr, precompute_fresh, precompute_sig,
                                   stability_payload)
@@ -134,6 +136,19 @@ def _calls(gn: sqlite3.Connection) -> dict[tuple[str, int], list[GenomeCall] | N
     return by_pos
 
 
+def _deletions(
+    by_pos: dict[tuple[str, int], list[GenomeCall] | None],
+) -> dict[str, list[tuple[int, int]]]:
+    """Bases that called deletions remove. Their sites have no row and must not
+    pass for an inferred reference."""
+    spans: dict[str, list[tuple[int, int]]] = {}
+    for (chrom, pos), calls in by_pos.items():
+        for call in calls or ():
+            if span := replaced_span(pos, call.ref, call.gt):
+                spans.setdefault(chrom, []).append(span)
+    return spans
+
+
 def _precompute(genome_path: str, prs_path: str) -> int:
     sig = precompute_sig(prs_path)
     genome_file = os.stat(genome_path)
@@ -158,7 +173,7 @@ def _score(gn: sqlite3.Connection, genome_path: str, genome_file: os.stat_result
         config.require_genome_schema(gn)
         coverage = coverage_stamp(gn)
         by_pos = _calls(gn)
-        coverage_at = build_coverage_lookup(gn)
+        coverage_at = with_deletions(build_coverage_lookup(gn), _deletions(by_pos))
     print(f"loaded {len(by_pos):,} positions in {time.time() - t0:.0f}s "
           f"(callable_regions track: {coverage[0] or 'absent'})", flush=True)
 

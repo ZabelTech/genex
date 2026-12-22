@@ -18,7 +18,7 @@ from .sqlite_checks import has_table
 
 
 PRS_POLICY_VERSION = 4  # Extreme directions require explicit panel evidence.
-PGX_POLICY_VERSION = 1
+PGX_POLICY_VERSION = 2  # A deleted defining site is undetermined.
 
 
 def ordered_digest(keys: Iterable[object]) -> bytes:

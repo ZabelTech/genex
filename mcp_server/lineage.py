@@ -34,12 +34,12 @@ from .ancestry_inference import infer_population
 from .app import mcp
 from .availability import has_pop_freq, hint
 from .call_quality import low_confidence
-from .coverage import coverage_source, variant_chrom_aliases
+from .coverage import coverage_source, merge_intervals as _merge_intervals, variant_chrom_aliases
 from .errors import GenoscopeError
 from .finer_ancestry import FinerAccuracy, FinerProvenance
 from .genome_context import Genotype, GenotypeContext, determine_genotype
 from .genotype_calls import PLACEHOLDER_ALTS
-from .genotypes import gt_alleles, resolved_pair
+from .genotypes import gt_alleles, replaced_span, resolved_pair
 from .lineage_placement import (
     MarkerState, Mask, YNode, YWalk,
     Y_ANCESTRAL_DENOM, Y_MAX_ANCESTRAL as Y_MAX_ANCESTRAL, Y_MIN_DERIVED,
@@ -1063,17 +1063,6 @@ def _y_rows_by_pos(gn: Connection, mask: Mask) -> _CallsBySite:
     return by_pos
 
 
-def _merge_intervals(ivs: Iterable[tuple[int, int]]) -> list[list[int]]:
-    """Sorted, disjoint union of 1-based inclusive intervals, for `_in_mask` lookups."""
-    out: list[list[int]] = []
-    for s, e in sorted(ivs):
-        if out and s <= out[-1][1] + 1:
-            out[-1][1] = max(out[-1][1], e)
-        else:
-            out.append([s, e])
-    return out
-
-
 def _y_track(gn: Connection, mask: Mask) -> _Track:
     """D17: read the chrY coverage-track intervals overlapping the callable mask **once**,
     instead of one indexed probe per marker (23 s per call with a 20,000-interval track).
@@ -1107,14 +1096,9 @@ def _y_track_status(track: _Track, pos: int) -> str | None:
 def _y_deleted_spans(by_pos: _CallsBySite) -> list[list[int]]:
     """D24: the base positions covered by a called deletion in the batch-read rows. A base
     the caller reports as deleted is not an assumed reference: the marker is a no-call."""
-    spans = []
-    for pos, rows in by_pos.items():
-        for r in rows:
-            R, A = (r["ref"] or "").upper(), (r["alt"] or "").upper()
-            if len(R) > 1 and len(A) < len(R) and _row_passes_filter(r["filter"]) \
-                    and _y_row_kind(r) in ("homalt", "het"):
-                spans.append((pos + 1, pos + len(R) - 1))
-    return _merge_intervals(spans)
+    return _merge_intervals(
+        span for pos, rows in by_pos.items() for r in rows if _row_passes_filter(r["filter"])
+        if (span := replaced_span(pos, r["ref"] or "", r["gt"])))
 
 
 def _y_row_kind(r: _Call) -> Literal["nocall", "het", "homref", "homalt"]:

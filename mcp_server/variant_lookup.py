@@ -81,7 +81,7 @@ def _query_variant(
         return conn.execute(f"SELECT {cols} FROM variants WHERE chrom IN ({marks}) AND pos=?",
                             (*names, int(p))).fetchall()
 
-    cover = None
+    cover = over = None
     with closing(config.connect_ro("genome")) as c:
         bundle = variant_identity.catalog_bundle(c)
         ent: str | None
@@ -115,14 +115,17 @@ def _query_variant(
             sites = [(str(chrom), int(pos))]
             rows = at_position(c, chrom, pos)
         if not rows:  # no ALT call here — is the site callable (hom-ref) or unread?
-            cover = coverage.callable_status(c, sites)
+            over = coverage.deletion_over(c, *sites[0]) if sites else None
+            cover = ("deleted", None) if over else coverage.callable_status(c, sites)
         else:
             freq = genotype_calls.row_frequencies(c, rows)
     if not rows:
         if cover:
             return VariantsOut(total_matches=0, variants=[], status=cover[0],
                                region_mean_dp=cover[1], query_build=b,
-                               lifted_from=lifted_from)
+                               lifted_from=lifted_from,
+                               next=[f"query_variant(chrom={over[0]!r}, pos={over[1]})"]
+                               if over else [])
         raise NotFound(f"variant {ent} not found in this genome", entity="variant",
                        suggestion="check the rsID / position (genome build is GRCh37)")
     rows.sort(key=lambda r: r["filter"] != "PASS")  # PASS first; stable otherwise

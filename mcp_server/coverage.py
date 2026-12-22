@@ -3,17 +3,20 @@ from __future__ import annotations
 
 import sqlite3
 from bisect import bisect_right
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from itertools import product
 from operator import itemgetter
 from typing import Literal, NamedTuple, cast
 from uuid import uuid4
 
 from .errors import GenoscopeError
+from .genotypes import replaced_span
 
 _CoverageSource = Literal["estimated", "provided"]
-CoverageStatus = Literal["filtered", "no_coverage", "estimated_coverage", "homozygous_reference"]
-CoverageLookup = Callable[[str, int], CoverageStatus]
+CoverageStatus = Literal["deleted", "filtered", "no_coverage", "estimated_coverage",
+                         "homozygous_reference"]
+CoverageLookup = Callable[[str, int], CoverageStatus | None]
+SPAN_WINDOW = 1000    # a longer called deletion is not found from the sites it covers
 
 
 def chrom_key(chrom: object) -> str:
@@ -297,6 +300,71 @@ def site_coverage(conn: sqlite3.Connection, sites: Iterable[tuple[str, int]]) ->
                 return SiteCoverage(status, row[1], "supplied_depth")
             raise _unsafe()
     return None
+
+
+def deletion_over(conn: sqlite3.Connection, chrom: str, pos: int) -> tuple[str, int] | None:
+    """Where the call starts that removes or replaces this base from upstream."""
+    names = variant_chrom_aliases(chrom)
+    marks = ",".join("?" * len(names))
+    rows = conn.execute(
+        f"SELECT chrom,pos,ref,gt FROM variants WHERE chrom IN ({marks}) "
+        "AND pos BETWEEN ? AND ? AND pos+length(ref)>? ORDER BY pos DESC",
+        (*names, pos - SPAN_WINDOW, pos - 1, pos))
+    return next(((ch, start) for ch, start, ref, gt in rows if replaced_span(start, ref, gt)), None)
+
+
+Absence = Literal["supplied_reference", "assumed_reference", "deleted", "filtered", "not_covered"]
+AbsenceOrigin = CoverageOrigin | Literal["deleted", "assumed", "no_track", "track_gap"]
+
+
+def absent_site(conn: sqlite3.Connection, chrom: str, pos: int, *, track: bool,
+                wgs: Callable[[], bool]) -> tuple[Absence, AbsenceOrigin]:
+    """What a site without a row of its own shows, for every tool that would otherwise
+    report the reference there: traits, models, archaic tags and drug genes.
+
+    A called deletion outranks any depth. Supplied coverage supports the reference.
+    Depth estimated from the VCF and a missing track only permit an assumption, and
+    only in a whole genome.
+    """
+    if deletion_over(conn, chrom, pos):
+        return "deleted", "deleted"
+    evidence = site_coverage(conn, [(chrom, pos)])
+    if evidence is None:
+        if track:
+            return "not_covered", "track_gap"
+        return ("assumed_reference", "assumed") if wgs() else ("not_covered", "no_track")
+    if evidence.status == "homozygous_reference":
+        return "supplied_reference", evidence.origin
+    if evidence.status == "estimated_coverage" and wgs():
+        return "assumed_reference", evidence.origin
+    return "filtered" if evidence.status == "filtered" else "not_covered", evidence.origin
+
+
+def merge_intervals(ivs: Iterable[tuple[int, int]]) -> list[list[int]]:
+    """Sorted, disjoint union of 1-based inclusive intervals."""
+    out: list[list[int]] = []
+    for s, e in sorted(ivs):
+        if out and s <= out[-1][1] + 1:
+            out[-1][1] = max(out[-1][1], e)
+        else:
+            out.append([s, e])
+    return out
+
+
+def with_deletions(
+    status_at: CoverageLookup | None, spans: Mapping[str, Iterable[tuple[int, int]]],
+) -> CoverageLookup:
+    """The same precedence for scoring: a called deletion outranks any depth over it."""
+    deleted = {chrom: merge_intervals(rows) for chrom, rows in spans.items()}
+
+    def at(key: str, pos: int) -> CoverageStatus | None:
+        rows = deleted.get(key, ())
+        index = bisect_right(rows, pos, key=itemgetter(0)) - 1
+        if index >= 0 and pos <= rows[index][1]:
+            return "deleted"
+        return status_at(key, pos) if status_at is not None else None
+
+    return at
 
 
 def build_coverage_lookup(conn: sqlite3.Connection) -> CoverageLookup | None:

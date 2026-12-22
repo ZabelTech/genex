@@ -228,7 +228,7 @@ def check_expected(conf, fixtures):
     require(all(digest(revision, commit=True) for revision in revisions.values()), "exact revision")
     if "candidate" in revisions:
         require(revisions["baseline"] != revisions["candidate"]
-                and scored.contract(revisions["candidate"]) in (scored.CURRENT, scored.MODERN), "candidate revision contract")
+                and scored.contract(revisions["candidate"]) != scored.ARCHIVED, "candidate revision contract")
     else:
         require(conf["start"] == "baseline", "unpaired starting role")
     equal(conf["contracts"], {role: scored.contract(sha) for role, sha in revisions.items()}, "revision contracts")
