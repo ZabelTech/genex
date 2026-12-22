@@ -185,4 +185,4 @@ O14 requires distinguishing evidence from assumptions. The current coverage
 contract supersedes O7’s “unread” shorthand. A `no_coverage` status means coverage
 was insufficient to call the genotype. Coverage may be low or absent, so the
 genotype remains unknown. The status alone cannot exclude the variant or establish
-exact depth. [MCP coverage contract](../mcp.spec.md#L206)
+exact depth. [MCP coverage contract](../mcp.spec.md#L221)

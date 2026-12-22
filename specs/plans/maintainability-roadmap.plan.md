@@ -162,7 +162,7 @@ in success fixtures that currently omit it. Keep explicit omission cases.
 `chr3:5` from A to C. Today the pipeline logs `REF_MISMATCH`, activates
 the job and returns its input `PASS` filter. Make reference disagreement a
 hard error during [normalization](../../annotate_vcf.sh#L140). Propagate it
-through [the worker](../../webapp.py#L794) distinctly from its recoverable
+through [the worker](../../webapp.py#L802) distinctly from its recoverable
 zero-new-ID warning. Preserve a clear reason and phase in job status.
 
 Publish a valid A, then try the faulty B. Require a terminal failed B, no
@@ -192,7 +192,7 @@ outbound requests for the faulty ID even with remote enrichment allowed.
 ### SCORE
 
 **Scoring owner** · Change the [whole-genome assumption](../implemented/prs-scoring.spec.md#L147)
-and [scoring decision](../../mcp_server/scoring.py#L192) together. Use a typed
+and [scoring decision](../../mcp_server/scoring.py#L196) together. Use a typed
 result for site evidence. Classify each mapped contribution exactly once as
 observed, reference supported by a supplied callable interval, assumed,
 imputed or unusable. Track estimated coverage separately as provenance.
@@ -204,7 +204,7 @@ rules and the arithmetic for supported inputs.
 supplied-coverage-supported sites. Divide by the published count before
 rounding. Withhold a rank on an invalid denominator, inconsistent counts,
 no support or less than 90% supported coverage. The 90% proposal reuses
-the current [discovery threshold](../../mcp_server/discovery.py#L672) and
+the current [discovery threshold](../../mcp_server/discovery.py#L673) and
 needs product and domain review. A lower caller filter cannot override rank
 eligibility. Return the reason and contribution counts even when a low
 filter permits inspection of the raw result. Explain residual assumptions
@@ -341,7 +341,7 @@ smoke scenario small enough for routine checks.
 
 ### BOUND
 
-**Performance owner** · The [builder](../../build_prs_precomputed.py#L115)
+**Performance owner** · The [builder](../../build_prs_precomputed.py#L118)
 retains all calls and materializes each model. If the measured workload
 exceeds the budget, prototype bounded reads by
 ordered genomic range, keeping all records at a position together. Stream
@@ -376,7 +376,7 @@ again after SAFE. The baseline totals below partition all 84 files and all
 | LINEAGE | 2 | 161 | Separate [panel parsing and validation](../../mcp_server/lineage.py#L349) from marker evidence and section rendering. Verify missing sections, defaults and abstentions. |
 | ANCESTRY | 3 | 165 | Type the study input, comparison and report records. Split the study entry point into independently tested steps. Preserve the frozen comparisons and tie handling. |
 | PRSTYPES | 13 | 62 | After BOUND, type coverage readers, catalog builders and cache writes end to end. Separate [score loading](../../mcp_server/polygenic_scores.py#L161), eligibility and presentation. Replay SCORE and refresh races. |
-| SERVICE | 45 | 35 | Cover remaining server and web paths. Separate trait validation and evidence filtering from [discovery assembly](../../mcp_server/discovery.py#L1353). Test authentication, error mapping, pagination and registration. |
+| SERVICE | 45 | 35 | Cover remaining server and web paths. Separate trait validation and evidence filtering from [discovery assembly](../../mcp_server/discovery.py#L1369). Test authentication, error mapping, pagination and registration. |
 | BUILDERS | 17 | 62 | Type remaining offline readers and writers. Isolate input validation, aggregation and I/O in allele frequency and literature jobs. Compare outputs on malformed, empty and resumed inputs. |
 
 **Rules for every package**

@@ -112,7 +112,7 @@ An in-flight read must finish on Alpha while its inputs remain valid. If those
 inputs disappear, stop explicitly. Never mix Alpha and Beta.
 Test two simultaneous sessions, a new client after publication,
 rollback to Alpha, session disposal and a process restart. Preserve the
-in-flight assertion in [the image scenario](../../tests/image_service.py#L224)
+in-flight assertion in [the image scenario](../../tests/image_service.py#L225)
 and change its next-call expectation alongside the
 [initialization contract](../../tests/test_interface_contract.py#L44).
 
