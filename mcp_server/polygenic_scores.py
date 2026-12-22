@@ -232,6 +232,10 @@ def _decode_distribution(encoded: object, n: int | None) -> _Distribution | None
         lattice = _ordered(values.get("lattice"))
         if not lattice:
             return None
+        if "complete" in values:
+            valid = (values.keys() == {"lattice", "complete"} and values["complete"] is True
+                     and n is not None and n == len(lattice) <= score_stability.MAX_LATTICE)
+            return _Distribution(lattice, n, incomplete=not valid)
         lower = _ordered(values.get("lower"))
         upper = _ordered(values.get("upper"))
         valid = (lower is not None and upper is not None and len(lower) == len(upper) == n
@@ -241,7 +245,7 @@ def _decode_distribution(encoded: object, n: int | None) -> _Distribution | None
                          zip(score_stability.lattice_indices(n), lattice, strict=True)))
         return _Distribution(lattice, n, lower, upper, not valid)
     lattice = _ordered(values)
-    return _Distribution(lattice, n, incomplete=len(lattice) != n) if lattice else None
+    return _Distribution(lattice, n, incomplete=True) if lattice else None
 
 
 class _Rank(NamedTuple):

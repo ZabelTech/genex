@@ -91,7 +91,13 @@ class _Model(TypedDict):
     variants: list[_Term]
 
 
+class _PanelScores(NamedTuple):
+    values: NDArray[np.float64]
+    missing: NDArray[np.bool_]
+
+
 class _Worker(TypedDict):
+    missing: NDArray[np.bool_]
     arr: NDArray[np.float64]
     lock: Lock
     samples: list[str]
@@ -277,6 +283,7 @@ def _accumulate(variant_iter: Iterable[_Term], weight_type: str | None,
                 raw: NDArray[np.float64], sites: _Sites, eaf: _Frequencies | None = None,
                 refs: _References | None = None,
                 bounds: tuple[NDArray[np.float64], NDArray[np.float64]] | None = None,
+                missing: NDArray[np.bool_] | None = None,
                 ) -> NDArray[np.float64]:
     """Add Σ wᵢ·dosageᵢ into `raw` for `variant_iter` (yields (chrom,pos,ea,oa,w,freq)).
     A model site absent from the panel is mean-imputed for every sample (a uniform
@@ -295,9 +302,13 @@ def _accumulate(variant_iter: Iterable[_Term], weight_type: str | None,
             try:
                 w = math.log(w)
             except (ValueError, TypeError):
+                if missing is not None:
+                    missing[:] = True
                 continue
         site = sites.get((chrom_key(chrom), pos))
         if site is None:                  # not in panel -> impute all samples
+            if missing is not None:
+                missing[:] = True
             raw += w * 2.0 * (freq or 0.0)
             if bounds is not None:
                 low, high = bounds
@@ -317,6 +328,8 @@ def _accumulate(variant_iter: Iterable[_Term], weight_type: str | None,
             sref, salt, _, genotypes = site
             eff = _cx_eff(ea, oa, sref, salt, genotypes, np.nan)
         miss = np.isnan(eff)              # missing genotype or unmatchable call
+        if missing is not None:
+            missing |= miss
         if freq is None and eaf is not None and not miss.all():
             freq = float(eff[~miss].mean()) / 2.0
             eaf[key] = freq
@@ -331,10 +344,11 @@ def _accumulate(variant_iter: Iterable[_Term], weight_type: str | None,
 
 
 def _panel_scores(terms: Iterable[_Term], kind: str | None, n: int, sites: _Sites,
-                  eaf: _Frequencies | None, refs: _References) -> NDArray[np.float64]:
+                  eaf: _Frequencies | None, refs: _References) -> _PanelScores:
     scores = np.zeros((3, n), dtype=np.float64)
-    _accumulate(terms, kind, scores[0], sites, eaf, refs, (scores[1], scores[2]))
-    return scores
+    missing = np.zeros(n, dtype=np.bool_)
+    _accumulate(terms, kind, scores[0], sites, eaf, refs, (scores[1], scores[2]), missing)
+    return _PanelScores(scores, missing)
 
 
 _REF_UPDATE = ("UPDATE prs_models SET ref_allele=? WHERE chrom=? AND pos=? AND "
@@ -471,7 +485,7 @@ def _invalidate_plain_build(conn: sqlite3.Connection) -> None:
 
 
 def _write_distributions(
-    conn: sqlite3.Connection, vectors: Iterable[tuple[str, NDArray[np.float64]]],
+    conn: sqlite3.Connection, vectors: Iterable[tuple[str, _PanelScores]],
     pop_idx: dict[str, NDArray[np.intp]], panel_name: str, min_n: int,
     force: bool, fill_eaf: bool,
 ) -> tuple[int, int]:
@@ -481,15 +495,15 @@ def _write_distributions(
         existing = set(conn.execute(
             "SELECT score_id,reference_population FROM prs_distributions"))
     written = skipped = 0
-    for sid, values in vectors:
-        raw, low, high = values
+    for sid, scores in vectors:
+        raw, low, high = scores.values
         for pop, idx in pop_idx.items():
             if len(idx) < min_n or (sid, pop) in existing:
                 skipped += 1
                 continue
             lattice = _lattice(raw[idx])
-            payload: list[float] | dict[str, list[float]] = lattice
-            if len(idx) > _MAX_LATTICE or not np.array_equal(low[idx], high[idx]):
+            payload: dict[str, list[float] | bool] = {"lattice": lattice, "complete": True}
+            if len(idx) > _MAX_LATTICE or scores.missing[idx].any():
                 payload = {"lattice": lattice, "lower": np.sort(low[idx]).tolist(),
                            "upper": np.sort(high[idx]).tolist()}
             conn.execute(
@@ -724,7 +738,8 @@ def _score_chunk(task: _ChunkTask) -> tuple[list[_ReferenceRow], list[_Frequency
     arr, lock, sid_row = _W["arr"], _W["lock"], _W["sid_row"]
     with lock:
         for sid, vec in local.items():
-            arr[sid_row[sid]] += vec
+            arr[sid_row[sid]] += vec.values
+            _W["missing"][sid_row[sid]] |= vec.missing
     return ([(v, *key) for key, v in refs.items()],
             [(v, *key) for key, v in (eaf or {}).items()])
 
@@ -777,16 +792,18 @@ def _parallel_build(prs_db: str, vcf: str, samples_path: str, panel_name: str,
     # Workers accumulate every score's partial raw vector in place into ONE shared-memory
     # matrix (n_scores x 3 x n) instead of returning {sid: vector} dicts the parent sums.
     # Region sharding still reads each panel site once. fork: workers inherit `_W` (set
-    # below) and the mmap, so nothing is pickled. the three vectors occupy 24 bytes per score and sample, independent of region count.
+    # below) and the mmap, so nothing is pickled. the vectors and missing-call mask occupy 25 bytes per score and sample, independent of region count.
     global _W
     ctx = mp.get_context("fork")
-    shm = shared_memory.SharedMemory(create=True, size=n_scores * 3 * n * 8)
+    shm = shared_memory.SharedMemory(create=True, size=n_scores * n * 25)
     refmap_path = os.path.join(workdir, "reference.jsonl")
     eafmap_path = os.path.join(workdir, "frequency.jsonl")
     try:
         arr = np.ndarray((n_scores, 3, n), dtype=np.float64, buffer=shm.buf)
         arr[:] = 0.0
-        _W = {"samples": samples, "arr": arr, "lock": ctx.Lock(), "sid_row": sid_row}
+        missing = np.ndarray((n_scores, n), dtype=np.bool_, buffer=shm.buf, offset=arr.nbytes)
+        missing[:] = False
+        _W = {"missing": missing, "samples": samples, "arr": arr, "lock": ctx.Lock(), "sid_row": sid_row}
         tasks = [(prs_db, vcf, c, lo, hi, n, fill_eaf) for (c, lo, hi) in chunks]
         # imap_unordered: results stream as workers finish (no in-order buffering), and
         # the parent collects each region's
@@ -801,10 +818,11 @@ def _parallel_build(prs_db: str, vcf: str, samples_path: str, panel_name: str,
                 for frequency in eafmap:            # json: other_allele may be None
                     ef.write(json.dumps(frequency) + "\n")
                 print(f"  scored region {i}/{len(tasks)}", file=sys.stderr, flush=True)
+        missing_total = missing.copy()
         raw_total = arr.copy()  # detach before the shared block is freed
     finally:
         _W = None
-        del arr  # release the buffer export so shm.close() doesn't BufferError
+        del arr, missing  # release the buffer export so shm.close() doesn't BufferError
         shm.close()
         shm.unlink()
 
@@ -816,7 +834,7 @@ def _parallel_build(prs_db: str, vcf: str, samples_path: str, panel_name: str,
             raise RuntimeError("score catalog changed while reading the panel")
         if fill_eaf:
             _prepare_fill(conn)
-        vectors = ((sid, raw_total[sid_row[sid]]) for sid in all_ids)
+        vectors = ((sid, _PanelScores(raw_total[i], missing_total[i])) for i, sid in enumerate(all_ids))
         written, skipped = _write_distributions(
             conn, vectors, pop_idx, panel_name, min_n, force, fill_eaf)
         n_eaf = 0

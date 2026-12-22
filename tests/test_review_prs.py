@@ -749,7 +749,8 @@ class PrsRegressionTests(unittest.TestCase):
                         self.assertEqual(db.execute(
                             "SELECT ref_allele,panel_eaf FROM prs_models").fetchone(), ("A", 0.75))
                         lat = db.execute("SELECT stats_json FROM prs_distributions").fetchone()[0]
-                        self.assertEqual(json.loads(lat), [1] * 100 + [2] * 100)
+                        self.assertEqual(json.loads(lat), {"lattice": [1] * 100 + [2] * 100,
+                                                           "complete": True})
 
     @unittest.skipUnless(shutil.which("bcftools"), "bcftools required")
     def test_panel_reference_is_specific_to_model_and_record_kind(self):

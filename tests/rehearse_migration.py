@@ -280,8 +280,9 @@ def catalog() -> None:
             db.execute("INSERT INTO prs_models VALUES (?, '3', ?, ?, ?, ?, 0.8, ?)",
                        (sid, pos, effect, ref, weight, ref))
             panel = [0] + [weight] * 8 + [2 * weight] * 16
+            payload = {"lattice": panel, "complete": True} if SCORING_VERSION == 5 else panel
             db.execute("INSERT INTO prs_distributions VALUES (?, 'EUR', ?, 'synthetic', 25)",
-                       (sid, json.dumps(panel)))
+                       (sid, json.dumps(payload)))
         db.execute("INSERT INTO prs_meta VALUES ('distributions_version', ?)", (str(SCORING_VERSION),))
 
 

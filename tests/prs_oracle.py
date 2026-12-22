@@ -7,6 +7,7 @@ binary64. Keep products and sums rational until the raw/scale storage boundary.
 from fractions import Fraction
 from itertools import product
 import math
+import json
 from typing import NamedTuple
 
 
@@ -35,6 +36,15 @@ def lattice(values, limit=1001):
         return ordered
     return [ordered[round(Fraction(i * (len(ordered) - 1), limit - 1))]
             for i in range(limit)]
+
+
+def observed_panel(values):
+    """Encode a synthetic v5 distribution whose full panel was observed."""
+    full = sorted(values)
+    sampled = lattice(full)
+    if len(full) == len(sampled):
+        return json.dumps({"lattice": full, "complete": True})
+    return json.dumps({"lattice": sampled, "lower": full, "upper": full})
 
 
 def percentile(query, panel):

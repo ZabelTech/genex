@@ -13,6 +13,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from tests.prs_oracle import observed_panel
 import build_prs_models
 import build_prs_precomputed
 from mcp_server import prs_store, scoring, tools
@@ -83,7 +84,7 @@ class StabilityTests(unittest.TestCase):
 
     def panel(self, sid, panel, population):
         self.catalog.execute("INSERT INTO prs_distributions VALUES (?,?,?,'synthetic',?)",
-                             (sid, population, json.dumps(panel), len(panel)))
+                             (sid, population, observed_panel(panel), len(panel)))
 
     def refresh(self):
         self.catalog.commit()

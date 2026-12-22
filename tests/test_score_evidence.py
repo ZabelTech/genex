@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from tests.prs_oracle import observed_panel
 import build_prs_models as catalog
 import build_prs_precomputed as builder
 from mcp_server import config, prs_store, tools
@@ -23,7 +24,7 @@ def score(db, sid, total, positions, panel):
     db.executemany("INSERT INTO prs_models VALUES (?, '3', ?, 'G', 'A', 1, 0.8, 'A')",
                    [(sid, p) for p in positions])
     db.execute("INSERT INTO prs_distributions VALUES (?, 'EUR', ?, 'synthetic', ?)",
-               (sid, json.dumps(panel), len(panel)))
+               (sid, observed_panel(panel), len(panel)))
 
 
 def upload_cases():

@@ -148,6 +148,7 @@ print(json.dumps([webapp.current()["active_job_id"], selected.job_id, selected.g
         import build_prs_precomputed
         from mcp_server import prs_store
         from mcp_server.coverage import build_coverage_lookup, callable_status
+        from tests.prs_oracle import observed_panel
         from tests.test_prs import _stamp_current
 
         prs = self.root / "prs.sqlite"
@@ -160,7 +161,7 @@ print(json.dumps([webapp.current()["active_job_id"], selected.job_id, selected.g
             db.executemany("INSERT INTO prs_models VALUES ('PGS1','1',?,'C','T',1,0.25,'C')",
                            [(pos,) for pos in (*range(1, 10), 11)])
             db.execute("INSERT INTO prs_distributions VALUES "
-                       "('PGS1','EUR','[10,15,17,18,19]','synthetic',5)")
+                       "('PGS1','EUR',?,'synthetic',5)", (observed_panel([10, 15, 17, 18, 19]),))
 
         def verify_result(want_status, depth, supported, raw, percentile):
             call = asyncio.run(tools.query_variant(chrom="1", pos=1))

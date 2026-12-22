@@ -176,6 +176,27 @@ class Arithmetic(unittest.TestCase):
                 self.assertEqual(reader._panel_exclusion(95., decoded, score, 1, ()),
                                  "panel_tail_unproved")
 
+    def test_only_explicit_complete_evidence_proves_an_unsampled_tail(self):
+        from mcp_server import polygenic_scores as reader
+        values = [0.] * 503
+        for sign, rank in ((1, 100.), (-1, 0.)):
+            score = scoring.score_evidence(model_rows([float(sign)]), calls([1]), "beta")
+            for payload, n, eligible in (
+                ({"lattice": values, "complete": True}, 503, True),
+                (values, 503, False), ({"lattice": values}, 503, False),
+                ({"lattice": values, "complete": False}, 503, False),
+                ({"lattice": values, "complete": 1}, 503, False),
+                ({"lattice": values, "complete": "true"}, 503, False),
+                ({"lattice": values, "complete": True}, 504, False),
+                ({"lattice": values, "complete": True}, 503., False),
+                ({"lattice": values * 2, "complete": True}, 1006, False),
+                ({"lattice": values, "complete": True, "lower": values}, 503, False),
+            ):
+                panel = reader._decode_distribution(json.dumps(payload), n)
+                self.assertEqual(scoring.prs_percentile(score.raw, panel.lattice, score.abs_sum), rank)
+                expected = None if eligible else "panel_tail_unproved"
+                self.assertEqual(reader._panel_exclusion(rank, panel, score, 1, ()), expected)
+
     def test_equal_fallback_panels_in_both_orders(self):
         from mcp_server import polygenic_scores as reader
         score = scoring.score_evidence(model_rows([1.]), calls([1]), "beta")
@@ -328,6 +349,21 @@ class Builders(unittest.TestCase):
                     target.add(w, 1.)
                 raw, scale = target.export()
                 self.assertEqual(scoring.prs_percentile(raw, lattice, scale), rank)
+
+    def test_native_complete_marker_requires_observation_even_for_zero_weight(self):
+        self.models({"P": ("beta", model_rows([0., 1.]))})
+        for missing in (False, True):
+            self.panel(["a", "b"], [(1, "G", [1, None if missing else 1]), (2, "G", [1, 1])])
+            for jobs in (0, 2):
+                self.build(jobs)
+                with closing(sqlite3.connect(self.db)) as db:
+                    payload = json.loads(db.execute("SELECT stats_json FROM prs_distributions").fetchone()[0])
+                expected = {"lattice": [1., 1.]}
+                if missing:
+                    expected.update(lower=[1., 1.], upper=[1., 1.])
+                else:
+                    expected["complete"] = True
+                self.assertEqual(payload, expected)
 
     def test_nominal_panel_gaps(self):
         for paired in (False, True):

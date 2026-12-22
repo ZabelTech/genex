@@ -481,8 +481,11 @@ Rule 6.)
 
 ### `build_prs_distributions.py` → `prs_distributions`
 
-- **Version 5 panel evidence.** A complete, fully observed panel can store the entire
-  sorted array directly. A sampled panel or one with unresolved calls stores a JSON
+- **Version 5 panel evidence.** A fully observed panel of at most 1,001 members stores
+  `{"lattice": [...], "complete": true}`. The sample count must match the full array.
+  A bare array in a v5 catalog may supply a displayed percentile only. It carries no
+  evidence for promoting a tail. A v4 catalog still withholds percentiles through
+  the scoring-version gate. A sampled panel or one with unresolved calls stores a JSON
   object with the displayed `lattice` and full sorted `lower` and `upper` arrays. Each
   person contributes an attainable interval from their own missing sites, before sorting.
   Selection requires the displayed direction throughout both the complete panel and

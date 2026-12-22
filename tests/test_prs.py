@@ -30,6 +30,7 @@ from unittest import mock
 
 import numpy as np
 
+from tests.prs_oracle import observed_panel
 import build_prs_distributions
 import build_prs_models
 import build_prs_precomputed
@@ -108,9 +109,9 @@ def _build_prs(path):
     ])
     # One supported and one unsupported score with current panels.
     c.execute("INSERT INTO prs_distributions VALUES (?,?,?,?,?)",
-              ("PGS_BETA", "EUR", json.dumps([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]), "1000G", 10))
+              ("PGS_BETA", "EUR", observed_panel([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]), "1000G", 10))
     c.execute("INSERT INTO prs_distributions VALUES (?,?,?,?,?)",
-              ("PGS_FLIP", "EUR", json.dumps([0, 1, 2, 3]), "1000G", 4))
+              ("PGS_FLIP", "EUR", observed_panel([0, 1, 2, 3]), "1000G", 4))
     _stamp_current(c)
     c.commit(); c.close()
 
@@ -610,7 +611,7 @@ class PrsBuildTests(unittest.TestCase):
             c.executemany("INSERT INTO prs_models VALUES (?,?,?,?,?,?,?,?)", [
                 ("PGS_RR", "1", pos, "A", "G", 1.0, 0.5, "A") for pos in range(500, 510)])
             c.execute("INSERT INTO prs_distributions VALUES('PGS_RR','EUR',?,'1000G',10)",
-                      (json.dumps([0] * 10),))
+                      (observed_panel([0] * 10),))
             _stamp_current(c)
             c.commit(); c.close()
             genome = os.path.join(tmp, "genome.db"); _build_genome(genome)  # no callable track
@@ -658,7 +659,7 @@ class PrsBuildTests(unittest.TestCase):
                              ("PGS_RM", list(range(10))),   # 4 below + half of 1 tie -> pct 45
                              ("PGS_AX", [1] * 10)):         # 0.0 below all -> pct 0
                 c.execute("INSERT INTO prs_distributions VALUES(?,'EUR',?,'1000G',10)",
-                          (sid, json.dumps(lat)))
+                          (sid, observed_panel(lat)))
             _stamp_current(c)
             c.commit(); c.close()
             genome = os.path.join(tmp, "genome.db"); _build_genome(genome)

@@ -37,6 +37,8 @@ from tests.test_traits_v2 import model_entry
 
 def seed(root, tail):
     """Two model IDs allow checking continuations even when ordering is unchanged."""
+    from mcp_server.scoring import SCORING_VERSION
+
     data = root / "data"
     data.mkdir()
     with closing(sqlite3.connect(data / "prs.db")) as db, db:
@@ -45,8 +47,10 @@ def seed(root, tail):
             db.execute("INSERT INTO prs_scores VALUES (?,?,NULL,'beta',10,'GRCh37',NULL)", (sid, sid))
             db.executemany("INSERT INTO prs_models VALUES (?,'1',?,'C','T',1,0.25,'C')",
                            [(sid, p) for p in (*range(1, 10), 11)])
-            db.execute("INSERT INTO prs_distributions VALUES (?,'EUR','[10,15,17,18,19]','1000G',5)",
-                       (sid,))
+            values = [10, 15, 17, 18, 19]
+            payload = {"lattice": values, "complete": True} if SCORING_VERSION == 5 else values
+            db.execute("INSERT INTO prs_distributions VALUES (?,'EUR',?,'1000G',5)",
+                       (sid, json.dumps(payload)))
         _stamp_current(db)
     with closing(sqlite3.connect(data / "snpedia.db")) as db:
         db.executescript("CREATE TABLE snpedia_loci(rsid,chrom,pos,ref,alt);"

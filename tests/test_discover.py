@@ -21,6 +21,7 @@ import unittest
 from contextlib import contextmanager
 from unittest import mock
 
+from tests.prs_oracle import observed_panel
 import build_prs_models
 import build_prs_precomputed
 import build_pubtypes
@@ -355,10 +356,10 @@ def _build_prs(path, specs, stamped=True):
                       (s["id"], "19", 1000, "G", "A", raw / 2, 0.1, "A"))
         if s["kind"] != "nodist":
             c.execute("INSERT INTO prs_distributions VALUES (?,?,?,?,?)",
-                      (s["id"], "EUR", json.dumps(list(range(1000))), "1000G", 1000))
+                      (s["id"], "EUR", observed_panel(list(range(1000))), "1000G", 1000))
             if s["afr"]:   # the larger panel: without population= it is the default
                 c.execute("INSERT INTO prs_distributions VALUES (?,?,?,?,?)",
-                          (s["id"], "AFR", json.dumps(list(range(2000))), "1000G", 2000))
+                          (s["id"], "AFR", observed_panel(list(range(2000))), "1000G", 2000))
     c.commit(); c.close()
 
 
