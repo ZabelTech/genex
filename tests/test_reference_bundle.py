@@ -56,11 +56,11 @@ class ReferenceBundleTests(unittest.TestCase):
         self.client = TestClient(webapp.app)
         self.addCleanup(self.client.close)
 
-    def upload(self, vcf: str, *, bed: tuple[str, str | bytes] | None = None, **fields: str) -> str:
+    def upload(self, vcf: str, *, bed: tuple[str, str | bytes] | None = None) -> str:
         files = {"file": ("synthetic.vcf", vcf)}
         if bed is not None:
             files["coverage"] = bed
-        response = self.client.post("/upload", files=files, data=fields)
+        response = self.client.post("/upload", files=files)
         self.assertEqual(response.status_code, 202, response.text)
         self.pool.submit(lambda: None).result(timeout=30)
         return response.json()["job_id"]
@@ -267,29 +267,34 @@ print(json.dumps([webapp.current()["active_job_id"], selected.job_id, selected.g
         self.assertEqual((row.submitted_id, row.rsid, row.rsid_status), ("rs53576", None, "unmatched"))
         self.enrich.assert_called_once_with(0)
 
-    def test_submitted_id_cannot_start_remote_enrichment(self):
-        from tests.test_enrichment_policy import CHILD_GUARD, FIELDS
+    def test_submitted_id_cannot_start_a_paper_lookup(self):
+        from tests.test_enrichment_policy import CHILD_GUARD
 
-        # Run the real enrichment coordinator and log every child HTTP attempt.
+        # Run the real enrichment coordinator and log every child it starts.
         (self.root / "sitecustomize.py").write_text(CHILD_GUARD)
         trace = self.root / "attempts"
         missing = self.root / "absent"
+        # Papers exist for the submitted ID, but this site carries another variant.
+        index = self.root / "litvar.db"
+        with closing(sqlite3.connect(index)) as db, db:
+            db.execute("CREATE TABLE rsid2pmid(rsid TEXT,pmid TEXT)")
+            db.execute("INSERT INTO rsid2pmid VALUES ('rs1801133','123')")
         header = UPLOAD_VCF.split("\nchr3\t")[0] + "\n"
         vcf = header + "chr3\t6\trs1801133\tT\tG\t60\tPASS\t.\tGT:DP:GQ\t0/1:30:99\n"
-        with (patch.dict(os.environ, ATTEMPTS=str(trace), STUB_HTTP="0",
+        with (patch.dict(os.environ, ATTEMPTS=str(trace),
                          PYTHONPATH=os.pathsep.join((str(self.root), str(webapp.SCRIPT_DIR))),
                          SNPEDIA_DB=str(missing), ALLELE_FREQ_SITES=str(missing), PRS_DB=str(missing)),
-              patch.object(webapp, "LITVAR_DB", missing), patch.object(webapp, "SNPEDIA_DB", missing),
+              patch.object(webapp, "LITVAR_DB", index), patch.object(webapp, "SNPEDIA_DB", missing),
               patch.object(webapp._Upload, "enrich", self.real_enrich)):
-            job = self.upload(vcf, **dict.fromkeys(FIELDS, "true"))
+            job = self.upload(vcf)
         status = self.client.get(f"/status/{job}").json()
         self.assertEqual(status["state"], "done", status)
-        self.assertTrue(webapp.Enrichment.load(self.uploads / job).remote_dbsnp)
         self.assertEqual(read_rsids_sqlite(str(self.uploads / job / "result.sqlite")), [])
         self.assertIn("build_genome_summary.py started", trace.read_text())
         self.assertEqual([line for line in trace.read_text().splitlines()
                           if not line.endswith(" started")], [])
         self.assertNotIn("rsid_to_pmid.py", trace.read_text())
+        self.assertFalse((self.uploads / job / "pmids.tsv").exists())
 
     def test_split_ids_and_allele_specific_matches_in_downloads_and_joins(self):
         # The same merged dbSNP ID names two valid placements. An additional

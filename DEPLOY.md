@@ -52,6 +52,7 @@ files already, so they need no build.
 | 6 | **Operator step before upload** — stage sites and index as described in §3, or run `FREQ_ONLY=1 bash setup.sh` | the prepared 1000 Genomes sites file | ~1.4 GB download, 881 MB + 2.2 MB index. Uploads skip missing default sites and have no population frequencies. |
 | 7 | `build_allele_freq.py --genome uploads/<id>/result.sqlite`, per genome | 4 to 5 minutes. The genome file grows by about 275 MB |
 | 8 | `build_genome_summary.py --genome uploads/<id>/result.sqlite`, per genome | **not optional in practice**: without it `genome_summary` takes 20.7 s on a real genome, and `lineage` pays a bounded probe instead of the stored statistics. 29 s to run. The "well under a second" this used to claim did **not** hold on a deployed genome: with a valid cache (`meta.genome_summary_stats`, row_count matching `variants` exactly) the tool still answers in **2.8 s warm**, so the remaining cost is in the other sections, not the variant scan |
+| 9 | **Operator step after the first upload** — prepare the [article catalog](#article-catalog-prepare-and-refresh), `data/pubmed.sqlite` and `data/fulltext/` | can take hours for a whole genome; several GB of metadata plus more than 100,000 full texts. Uploads never fetch articles. **Until this runs**, findings have no citation grades and `search_literature` is unavailable |
 
 **Checks only real data can make.** Each of these found a defect during this
 release, which is why they are listed rather than assumed.
@@ -96,7 +97,7 @@ fly secrets set GENOSCOPE_OAUTH_JWKS_URL="$APP/.well-known/jwks.json"
 fly secrets set GENOSCOPE_OAUTH_RESOURCE="$APP/mcp"
 fly secrets set GENOSCOPE_ALLOWED_SUBJECTS=<you>     # = GENOSCOPE_AS_USERNAME
 
-# Optional literature pipeline credentials. Upload permissions are separate.
+# Optional, used only when you prepare the article catalog (step 3).
 fly secrets set NCBI_EMAIL=<email> NCBI_API_KEY=<key>
 ```
 
@@ -180,7 +181,8 @@ query data and remove expired copies under your retention policy.
 The volume is empty after creation. Push the pre-built local `ref/` plus the
 **universal** query DBs — no re-download, no re-normalize. **Do not push
 `pubmed.sqlite`:** it's genome-specific (only papers cited for the served
-genome's rsIDs). Fetching metadata needs explicit upload permission (step 4).
+genome's rsIDs). Prepare it on the server after the first upload
+([article catalog](#article-catalog-prepare-and-refresh)).
 The seeded `snpedia.db` / `litvar_rsid2pmid.sqlite` /
 `snpedia_rsid2pmid.sqlite` are universal — they're the rsID→PMID maps the on-box
 literature pipeline joins against (and `snpedia.db` is queried directly).
@@ -387,6 +389,32 @@ no `samtools` check); `FREQ_RAW=<bgzip VCF>` (with its `.tbi`) uses a local copy
 of the download and skips the size check; `FREQ_REF=<fasta>` is the reference for `norm`
 (uncompressed or bgzip, not plain gzip); `FREQ_OUT=<path>` is the output file.
 
+### Article catalog: prepare and refresh
+
+Titles, abstracts, citation grades and keyword search come from one article catalog that
+all uploads share: `data/pubmed.sqlite` and the full texts in `data/fulltext/`. An upload
+reads the catalog and never adds to it. It only lists the papers cited for its variants in
+`uploads/<id>/pmids.tsv`. Fetch the articles for that list on the server while no upload is
+running, and keep the machine awake as described under Resumability above.
+
+```sh
+python pmid_metadata.py uploads/<id>/pmids.tsv -o data/pubmed.new
+python pmc_fulltext.py uploads/<id>/pmids.tsv --from-sqlite data/pubmed.new --outdir data/fulltext.new
+mv data/fulltext data/fulltext.old      # only if there is an earlier catalog
+mv data/fulltext.new data/fulltext
+mv data/pubmed.new data/pubmed.sqlite
+```
+
+Then reconnect the assistant. Repeat these steps to pick up retractions and corrected
+records. The new catalog replaces the old one, so pass the lists of all genomes whose
+articles you want to keep. New papers first need rebuilt paper indexes
+(`data/litvar_rsid2pmid.sqlite`, `data/snpedia_rsid2pmid.sqlite`) and a new upload to list them.
+
+**What leaves the server:** the first command sends the PMIDs to NCBI PubMed. The second
+sends PMIDs without a metadata record to the NCBI ID Converter and PMCIDs to PMC Open Access
+on Amazon S3. These IDs reveal which variants the person carries. So does the catalog
+itself, and it stays on the volume when upload jobs are cleared. Delete it separately.
+
 ## 4. End-to-end verify (spec §5.3)
 
 ```sh
@@ -409,10 +437,8 @@ status and downloads from the volume. An interrupted annotation can appear in
 the status UI as an error without downloads. Reprocess the original VCF and
 any supplied coverage BED as a new job.
 
-For uploads with permission to fetch metadata and matching PMIDs, check
-the metadata stage and verify ranked hits with `search_literature`. A full
-corpus build may take hours. See the [outbound settings](#3-prepare-catalogs-and-control-outbound-access)
-before authorizing any disclosure.
+With an [article catalog](#article-catalog-prepare-and-refresh) in place,
+verify ranked hits with `search_literature`.
 
 ### Rehearse locally before deployment
 
@@ -451,8 +477,9 @@ and back, in containers with synthetic data. Otherwise start with step 1 below.
    ```
 4. [Prepare the catalogs](#3-prepare-catalogs-and-control-outbound-access). PRS
    percentiles stay withheld until the reference distributions are rebuilt.
-5. Sign in and upload the original VCF again. Check the result before you delete the
-   old folder.
+5. Sign in and upload the original VCF again. Then prepare the
+   [article catalog](#article-catalog-prepare-and-refresh). Check the result before you
+   delete the old folder.
 
 To go back, swap the two folders again and release the previous image.
 
@@ -583,9 +610,9 @@ revoked. Identify affected recipients through controlled records and arrange
 review and replacement through the operator. Never reuse an old session or
 continuation as evidence of recovery.
 
-Re-ingest verified inputs as a new job on the isolated installation, with new
-stage permissions. Require new publication and coverage revisions and a fresh
-score revision where applicable. Compare the missing and observed sites,
+Re-ingest verified inputs as a new job on the isolated installation.
+Require new publication and coverage revisions and a fresh score revision
+where applicable. Compare the missing and observed sites,
 trait and model evidence, PGx counts, raw scores and ranks, summary and
 standalone exports. After an interrupted rebuild retain the prior verified
 selection, isolate the incomplete copy and restart deliberately. Re-inventory
@@ -689,27 +716,21 @@ In-place PRS refresh is supported for a verified database on the working copy.
   of that rsID a foreign finding. The run derives genotypes, genosets and
   population frequencies again from the stored pages, including the strand and
   missing-cell corrections. It needs no dump. LD blocks and genes stay.
-- Fetch an explicit `PUBMED_DB` mirror and its full texts again. Earlier versions
-  could store the PMCID or DOI of a cited work, so the wrong text was shown.
-  Job-local files are regenerated by a fresh upload.
+- [Prepare the article catalog](#article-catalog-prepare-and-refresh) again,
+  including an explicit `PUBMED_DB` mirror. Earlier versions could store the
+  PMCID or DOI of a cited work, so the wrong text was shown.
 - If an LD map has duplicate population spellings, reload it
   once from the authoritative BED, e.g.
   `python build_ld_blocks.py eur_ld_blocks.bed --snpedia data/snpedia.db --population EUR`.
-- Uploads default to local processing. Each job requires separate explicit
-  permission for each outbound stage. Omitted fields mean false. Do not
-  reuse prior consent. Missing, invalid or wrong-job `enrichment.json`
-  grants nothing. Interrupted uploads need a new submission. Configured
-  keep-awake health requests are separate. If enabled, set
+- Uploads read only the prepared catalogs and contact no literature service.
+  Earlier releases offered `remote_dbsnp`, `remote_metadata` and
+  `remote_fulltext` as form fields. `/upload` now refuses them with HTTP 400,
+  so remove them from scripts. Interrupted uploads need a new submission.
+  Configured keep-awake health requests are separate. If enabled, set
   `GENOSCOPE_KEEPAWAKE_INTERVAL` to a finite positive number of seconds
   or leave it unset. An invalid interval blocks startup and admission.
 
-| Form field | Allowed outbound use when enabled |
-| --- | --- |
-| `remote_dbsnp` | rsIDs to NCBI dbSNP only if both local indexes are absent. An empty local result never triggers a fallback. |
-| `remote_metadata` | PMIDs to NCBI PubMed for article metadata. |
-| `remote_fulltext` | PMIDs to the NCBI ID Converter as needed and PMCIDs to PMC Open Access on Amazon S3. |
-
-A local index can still generate `pmids.tsv`. Check stage outcomes and counts.
+The local paper indexes generate `pmids.tsv`. Check stage outcomes and counts.
 When identity, reference or literature inputs change, quarantine the entire
 old job and regenerate its outputs through a fresh upload. Never carry
 forward a PMID list, article database, archive, manifest or proof.
@@ -790,9 +811,8 @@ difference. In particular, check the following.
    while its copy correctly returns 404, even after reactivation. Check the
    original manifest and proof separately. Preserve that set and leave
    copied artifacts unavailable. Restore the intact matched volume or
-   reprocess verified originals with new permissions on a separate working
-   copy. Never edit file signatures or reuse old proofs. Older software can
-   offer files without proofs. Keep unverifiable features isolated through
+   reprocess verified originals on a separate working copy. Never edit file
+   signatures or reuse old proofs. Older software can offer files without proofs. Keep unverifiable features isolated through
    rollback and notify affected owners of any continued loss of access.
 
 ### Disposable upgrade exercise
@@ -1094,9 +1114,10 @@ closed on software without the required safety checks.
 - **Selection** persists in `uploads/.active.json` with a separate
   `.registry-created` marker. Keep both in backups. A new successful upload
   changes the selection atomically. Legacy jobs require deliberate migration.
-- **Retention:** `uploads/` (per-job genomes + full-text bundles) can reach tens
-  of GB; the 80 GB volume has headroom but isn't unbounded — prune old job dirs
+- **Retention:** `uploads/` (per-job genomes, full-text bundles from earlier releases) can
+  reach tens of GB; the 80 GB volume has headroom but isn't unbounded — prune old job dirs
   under `/data/uploads/` only after verifying active selection, backup and retention obligations.
+  The [article catalog](#article-catalog-prepare-and-refresh) is outside `uploads/`.
 - **Reference auto-download is preflighted off:** `webapp.py` fails a job fast if
   the dbSNP cache is missing rather than triggering the multi-hour download, so a
   missing seed surfaces immediately instead of hanging a request.

@@ -177,7 +177,7 @@ class PrsScaleChecks(unittest.TestCase):
     def test_done_upload_with_skipped_or_failed_prs_is_rejected(self):
         outcomes = dict.fromkeys(("normalize", "annotate", "build_db", "callable", "prs_precompute",
                                   "allele_freq", "genome_summary", "pmids"), ("done", 4))
-        outcomes.update(dict.fromkeys(("catalogs", "metadata", "fulltext"), ("skipped", 4)))
+        outcomes["catalogs"] = ("skipped", 4)
         visible = dict(state="done", phase="done",
                        phases=[dict(key=key, label=label, status=outcomes[key][0])
                                for key, label in check_scale.ROWS])
@@ -193,29 +193,31 @@ class PrsScaleChecks(unittest.TestCase):
         for baseline in (scale.SAFE, check_scale.BASE, "a55072c1d66e4bfdfee66df83fff086ae36ceb49"):
             self.assertEqual(check_scale.baseline_layout(baseline), "legacy-9")
             with self.assertRaisesRegex(ValueError, "contradictory"):
-                check_scale.baseline_layout(baseline, "current-11")
-        self.assertEqual(check_scale.baseline_layout(scale.oracle.B), "current-11")
+                check_scale.baseline_layout(baseline, "current-9")
+        self.assertEqual(check_scale.baseline_layout(scale.oracle.B), "previous-11")
         with self.assertRaises(ValueError):
             check_scale.baseline_layout("other", "legacy-9")
         with self.assertRaises(ValueError):
             check_scale.baseline_layout("other", "permissive")
         keys = "normalize annotate build_db callable catalogs prs_precompute allele_freq genome_summary pmids metadata fulltext".split()
-        values = {**dict.fromkeys(scale.REQUIRED, "done"), **dict.fromkeys(scale.SKIPPED, "skipped")}
-        status = dict(phase_outcomes={k: (v, 3) for k, v in values.items()},
-                      phase_log=[("prs_precompute", 1)])
-        for layout, names in (("current-11", keys), ("legacy-9", keys[:6] + keys[8:])):
+        layouts = {"current-9": keys[:9], "previous-11": keys, "legacy-9": keys[:6] + keys[8:]}
+        self.assertEqual(check_scale.LAYOUTS.keys(), layouts.keys())
+        for layout, names in layouts.items():
+            values = scale.phase_outcomes(layout)
+            status = dict(phase_outcomes={k: (v, 3) for k, v in values.items()},
+                          phase_log=[("prs_precompute", 1)])
             self.assertEqual([k for k, _ in check_scale.LAYOUTS[layout]], names)
             rows = [dict(key=k, label=label, status=values[k], elapsed=None)
                     for k, label in check_scale.LAYOUTS[layout]]
             visible = dict(state="done", phase="done", phases=rows, elapsed_total=1)
             self.assertEqual(scale.validate_phases(status, visible, layout), 2)
             recovered = dict(state="done", phase="", elapsed_total=None,
-                             phases=rows if layout == "current-11" else [])
+                             phases=[] if layout == "legacy-9" else rows)
             check_scale.validate_projection(recovered, values, layout, recovered=True)
-            with self.assertRaisesRegex(AssertionError, "phase projection"):
-                check_scale.validate_projection(recovered, values,
-                                                "legacy-9" if layout == "current-11" else "current-11",
-                                                recovered=True)
+            for other in layouts.keys() - {layout}:
+                with self.assertRaisesRegex(AssertionError, "phase projection"):
+                    check_scale.validate_projection(recovered, scale.phase_outcomes(other), other,
+                                                    recovered=True)
             for wrong in (rows[:6] + rows[7:], rows + rows[-1:], rows[::-1],
                           [dict(rows[0], status="failed"), *rows[1:]]):
                 changed = dict(visible, phases=wrong)
@@ -223,9 +225,9 @@ class PrsScaleChecks(unittest.TestCase):
                     scale.validate_phases(status, changed, layout)
                 with self.assertRaisesRegex(AssertionError, "phase projection"):
                     check_scale.validate_projection(changed, values, layout)
-            if layout == "legacy-9":
-                with self.assertRaisesRegex(AssertionError, "phase projection"):
-                    scale.validate_phases(status, visible)  # candidate always defaults to eleven
+            if layout != "current-9":
+                with self.assertRaisesRegex(AssertionError, "upload phases"):
+                    scale.validate_phases(status, visible)  # candidate always defaults to nine
 
     def test_complete_metadata_cannot_hide_missing_or_corrupt_scores(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

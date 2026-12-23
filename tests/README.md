@@ -32,7 +32,7 @@ processes that clear the environment need OS isolation for the same
 guarantee. Use a loopback-only network namespace as in CI for that boundary.
 
 Review collected IDs and outcomes in `test-results/{unittest,upload}.json`.
-The reviewed inventory contains 2,393 unittest cases and 9 standalone
+The reviewed inventory contains 2,390 unittest cases and 9 standalone
 upload cases.
 A skip, a missing result, a duplicate ID or a changed inventory fails the
 run. When a change is intentional, collect both suites without running them,
@@ -84,7 +84,7 @@ on that filesystem for each runner.
 
 The exercise checks the exact DevTools version before submitting two
 synthetic subjects to a loopback backend. It verifies both summaries,
-permissions, pending edits, retries, confirmation and the displayed
+pending edits, retries, confirmation and the displayed
 selection after cleanup failures and late replies. It forces individual
 frequency and summary failures, skips, timeouts and unverified reloads. It disables the browser
 sandbox inside this isolated runner and creates a temporary profile. Use
@@ -127,7 +127,7 @@ export PYTHONPATH="$PWD/tests/isolated:$PWD" GENOSCOPE_USAGE_LOG=off PYTHONHASHS
 | --- | --- | ---: |
 | [Assembly](#assembly) | Reject a marked wrong-build database and a PASS REF mismatch without changing selection. | 2 |
 | [Coverage recovery](#coverage-recovery) | Refuse historical contradictions, lost intervals and incomplete restores. Check legacy upgrades, backups and rollback. | 14 |
-| [IDs](#ids) | Keep legacy and wrong-site submitted IDs out of verified lookup, summaries and outbound enrichment. | 10 |
+| [IDs](#ids) | Keep legacy and wrong-site submitted IDs out of verified lookup, summaries and the paper lookup. | 10 |
 | [Score eligibility](#score-eligibility) | Compare 89, 90 and 91 supported sites out of 100 published, check the cutoff in client descriptions, exercise both transports and reject stale or partial caches. | 9 |
 | [Paging](#paging) | Reject replay after a new score revision with identical scores, check mid-request source changes, and exercise both transports. | 14 |
 | [Host guidance](#host-guidance) | Check initialization, prompts, skill and README, including shallow coverage and medication guidance in a prompt-only client. | 10 |
@@ -172,7 +172,7 @@ git archive a55072c1d66e4bfdfee66df83fff086ae36ceb49 | tar -xf - -C "$scratch/ol
 ```sh
 python -m unittest -v tests.test_variant_identity \
   tests.test_reference_bundle.ReferenceBundleTests.test_wrong_site_submitted_id_cannot_be_a_public_match \
-  tests.test_reference_bundle.ReferenceBundleTests.test_submitted_id_cannot_start_remote_enrichment
+  tests.test_reference_bundle.ReferenceBundleTests.test_submitted_id_cannot_start_a_paper_lookup
 ```
 
 ### Score eligibility
@@ -244,8 +244,8 @@ python -m unittest -v tests.test_decisions tests.test_review_clinical
 | Loci and coverage provenance | `mcp_server/variant_lookup.py`, `mcp_server/genome_context.py`, `mcp_server/trait_panel.py`, `mcp_server/ancestry.py`, `mcp_server/ancestry_inference.py`, `mcp_server/genotype_calls.py`, `mcp_server/coordinates.py`, `mcp_server/genotypes.py`, `mcp_server/loci.py`, `mcp_server/coverage.py`, `mcp_server/finer_ancestry.py`, `build_callable_regions.py`, `estimate_callable_regions.py` | `tests.test_coordinates` `tests.test_ancestry_parity` `tests.test_genotype_calls` `tests.test_call_validation` `tests.test_locus_decisions` `tests.test_coverage_decisions` `tests.test_review_coverage` `tests.test_absent_sites` | 64 |
 | PRS scoring or cache validity | `mcp_server/trait_rules.py`, `mcp_server/scoring.py`, `mcp_server/score_stability.py`, `mcp_server/prs_store.py`, `build_prs_precomputed.py`, `mcp_server/prs_lock.py`, `build_prs_distributions.py`, `mcp_server/prs_refresh.py`, `mcp_server/polygenic_scores.py` | `tests.test_decisions.ScoreTests` `tests.test_decisions.SplitTests` `tests.test_prs_store` `tests.test_review_prs` `tests.test_independent_evidence` `tests.test_prs_lock` `tests.test_prs.PrsAutoRefreshTests` `tests.test_score_stability` `tests.test_score_spread` `tests.test_rank_contract` `tests.test_catalog_resume` | 160 |
 | Summary reads or pagination | `mcp_server/findings.py`, `mcp_server/finding_evidence.py`, `mcp_server/rarity.py`, `mcp_server/summary_checks.py`, `mcp_server/availability.py`, `mcp_server/variant_stats.py`, `mcp_server/sqlite_checks.py`, `build_genome_summary.py`, `mcp_server/genome_summary.py`, `mcp_server/tool_guard.py`, `mcp_server/pagination.py`, `mcp_server/resources.py` | `tests.test_review_ingest.IngestReview.test_summary_cannot_mix_genomes_during_publication` `tests.test_review_evidence` `tests.test_tool_guard` `tests.test_pagination` `tests.test_variant_stats` `tests.test_summary_hooks` `tests.test_api_upgrades` `tests.test_sqlite_checks` `tests.test_page_contract` | 238 |
-| Upload state or startup | `webapp.py`, `upload_jobs.py`, `mcp_server/admission.py`, `mcp_server/publication.py`, `mcp_server/config.py`, `mcp_server/artifacts.py`, `sqlite_export.py` | `tests.test_active_publication` `tests.test_review_ingest` `tests.test_publication_decisions` `tests.test_prepare_catalogs` `tests.test_allele_frequencies.WiringTests` `tests.test_reference_bundle` `tests.test_optional_outputs` `tests.test_sqlite_download` `tests.test_enrichment_policy` `tests.test_migration` `tests.test_admission` `tests.test_writer_lifetime` `tests.test_refresh_destination` `tests.test_removal_contract` `tests.test_engineering_changes` | 200 |
-| Public MCP surface | `mcp_server/discovery.py`, `mcp_server/discovery_ranking.py`, `mcp_server/literature.py`, `mcp_server/retrieval.py`, `mcp_server/server.py`, `mcp_server/app.py` and registrations in `mcp_server/resources.py` and `mcp_server/tools.py` | `tests.test_discover` `tests.test_retrieval` `tests.test_service_auth` `tests.test_publication_sessions` `tests.test_steering_text` `tests.test_import_boundaries` `tests.test_interface_contract` | 196 |
+| Upload state or startup | `webapp.py`, `upload_jobs.py`, `mcp_server/admission.py`, `mcp_server/publication.py`, `mcp_server/config.py`, `mcp_server/artifacts.py`, `sqlite_export.py` | `tests.test_active_publication` `tests.test_review_ingest` `tests.test_publication_decisions` `tests.test_prepare_catalogs` `tests.test_allele_frequencies.WiringTests` `tests.test_reference_bundle` `tests.test_optional_outputs` `tests.test_sqlite_download` `tests.test_enrichment_policy` `tests.test_migration` `tests.test_admission` `tests.test_writer_lifetime` `tests.test_refresh_destination` `tests.test_removal_contract` `tests.test_engineering_changes` | 196 |
+| Public MCP surface | `mcp_server/discovery.py`, `mcp_server/discovery_ranking.py`, `mcp_server/literature.py`, `mcp_server/retrieval.py`, `mcp_server/server.py`, `mcp_server/app.py` and registrations in `mcp_server/resources.py` and `mcp_server/tools.py` | `tests.test_discover` `tests.test_retrieval` `tests.test_service_auth` `tests.test_publication_sessions` `tests.test_steering_text` `tests.test_import_boundaries` `tests.test_interface_contract` | 197 |
 | Releases and measurements | `tests/check_image.py`, `tests/check_release.py`, `tests/rehearse_migration.py`, `tests/check_prs_scale.py`, `tests/check_scale.py` and `tests/check_scale_gate.py` | `tests.test_release` `tests.test_release_smoke` `tests.test_check_image` `tests.test_migration` `tests.test_prs_scale` `tests.test_scale_gate` `tests.test_read_cost` | 71 |
 
 Counts refer to the reviewed IDs in [inventory.txt](inventory.txt).
@@ -259,10 +259,10 @@ python -m unittest -v tests.test_claim_evidence tests.test_claim_evidence_review
 ```
 
 Run `python -m unittest -v tests.test_usage tests.test_auth_wiring tests.test_release`
-for access expiry, refresh, event privacy and stale releases. The enrichment
-matrix in `tests.test_enrichment_policy` launches worker children and records
-attempted destinations. It uses stubbed responses and a second run with
-requests blocked. No external account or catalog is required.
+for access expiry, refresh, event privacy and stale releases. The index
+matrix in `tests.test_enrichment_policy` launches worker children with
+requests blocked and records every attempt. None is expected.
+No external account or catalog is required.
 
 The [operator rehearsal](../DEPLOY.md#deploying-the-current-upload-format)
 runs separately from the offline suite. It compares copies of a disposable
@@ -469,16 +469,17 @@ Each trial submits an authenticated multipart upload through FastAPI's
 in-process test client. Both historical and current upload paths must
 publish and select the new database, write the expected row and rsID counts,
 and report the expected outcomes for their declared phase layout.
-Historical runs expose nine live rows and none on restart. The current
-layout includes allele frequency and genome summary in its eleven rows. The trial checks
+The oldest runs expose nine live rows and none on restart. Later revisions add
+allele frequency and genome summary for eleven rows. The current layout has nine
+again, because it no longer fetches article metadata and full text per upload. The trial checks
 66 typed `query_variant` results at the first, second and final site on each
 chromosome. Connected MCP sessions are covered by VERIFY.
 
 The current fixture pads chr1 to its GRCh37 reference length for preflight.
 Use fresh pairs for both baselines so every revision gets that fixture. The
 candidate's upload includes durable selection work. With an empty local PMID
-index, the historical revisions start the metadata and full-text scripts to
-record skips. The candidate records those skips within the worker.
+index, the oldest revisions start the metadata and full-text scripts to
+record skips. The candidate has no such steps.
 
 The report compares the median of five trial values for each revision.
 

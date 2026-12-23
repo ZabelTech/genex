@@ -470,7 +470,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--workers", type=int, default=0,
                     help="concurrent fetches (default: 200 for s3, 1 for efetch; "
                          "efetch stays under NCBI's global rate cap regardless)")
-    ap.add_argument("--report", metavar="PATH", help="write JSON item counts for the upload worker")
+    ap.add_argument("--report", metavar="PATH", help="write JSON item counts")
     args = ap.parse_args(argv)
     workers = args.workers or (S3_WORKERS if args.source == "s3" else 1)
 

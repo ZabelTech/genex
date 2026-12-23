@@ -321,7 +321,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--workers", type=int, default=6,
                     help="concurrent efetch batches (default 6). The shared "
                          "throttle still caps the aggregate at NCBI's rate limit.")
-    ap.add_argument("--report", metavar="PATH", help="write JSON item counts for the upload worker")
+    ap.add_argument("--report", metavar="PATH", help="write JSON item counts")
     args = ap.parse_args(argv)
 
     try:

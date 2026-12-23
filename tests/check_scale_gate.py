@@ -158,7 +158,7 @@ def check_trial(trial, fixture, case, conf, role):
         check_gc(trial["gc_serve"], elapsed)
         check_gc(trial["gc_restart"], elapsed)
         require(trial["gc_serve"]["wall_s"] + trial["gc_restart"]["wall_s"] <= elapsed, "GC stage durations")
-    outcomes = {**dict.fromkeys(scored.REQUIRED, "done"), **dict.fromkeys(scored.SKIPPED, "skipped")}
+    outcomes = scored.phase_outcomes(contract["phase_layout"])
     expected_rows = [[key, label, outcomes[key]]
                      for key, label in projections.LAYOUTS[contract["phase_layout"]]]
     equal(initial["phases"], outcomes, "scored phase outcomes")
@@ -288,7 +288,7 @@ def validate_light_report(raw, expected, sha256):
         require(set(revisions) == set(roles) and len(set(revisions.values())) == 2, "light revisions")
         equal(conf["layouts"], {role: projections.baseline_layout(revisions[role]) for role in roles},
               "light projection layouts")
-        equal(conf["layouts"]["candidate"], projections.CURRENT, "light candidate layout")
+        require(conf["layouts"]["candidate"] != projections.LEGACY, "light candidate layout")
         equal(sorted(fixture["work"]), roles, "light work roles")
         equal(sorted(fixture["files"]), sorted(FIXTURE_FILES - {"data/prs.db", "refresh.db", "coverage.bed"}),
               "light fixture files")
@@ -296,8 +296,6 @@ def validate_light_report(raw, expected, sha256):
             integer(value["bytes"], "light input size", 1)
             require(digest(value["sha256"]), "light fixture digest")
         results = {role: [] for role in roles}
-        outcomes = dict.fromkeys(scored.REQUIRED - {"prs_precompute"}, "done")
-        outcomes.update(dict.fromkeys(scored.SKIPPED | {"prs_precompute"}, "skipped"))
         seen = set()
         for repeat in range(1, 6):
             for role in projections.trial_order(roles, repeat, conf["start"]):
@@ -308,6 +306,7 @@ def validate_light_report(raw, expected, sha256):
                 require(isinstance(run, str) and re.fullmatch("[a-f0-9]{32}", run) and run not in seen,
                         "light trial replay")
                 seen.add(run)
+                outcomes = scored.phase_outcomes(conf["layouts"][role]) | {"prs_precompute": "skipped"}
                 equal([trial[k] for k in ("variant_rows", "rsid_rows", "published", "phases", "typed_queries")],
                       [n, 22, True, outcomes, 66], "light work or publication")
                 equal(trial["files"], fixture["files"], "copied light input files")

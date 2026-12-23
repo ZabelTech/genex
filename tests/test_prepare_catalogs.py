@@ -236,7 +236,8 @@ class PipelineWiringTests(unittest.TestCase):
 
         directory = Path(self.enterContext(tempfile.TemporaryDirectory())) / "job"
         directory.mkdir()
-        webapp.Enrichment(True, True, True).save(directory)
+        index = directory.parent / "index.db"
+        index.touch()
         source = directory / "input.vcf"
         source.write_text(VCF)
         calls = []
@@ -255,6 +256,7 @@ class PipelineWiringTests(unittest.TestCase):
             publish(path)
 
         with mock.patch.object(webapp, "UPLOADS", directory.parent), \
+                mock.patch.object(webapp, "LITVAR_DB", index), \
                 mock.patch.object(webapp, "_jobs", {}), synthetic_annotation(directory), \
                 mock.patch.object(webapp, "_run_step", side_effect=step), \
                 mock.patch.object(webapp, "_publish_result", side_effect=record_publication):
@@ -267,7 +269,5 @@ class PipelineWiringTests(unittest.TestCase):
             ("allele_freq", "build_allele_freq.py"),
             ("genome_summary", "build_genome_summary.py"),
             ("pmids", "rsid_to_pmid.py"),
-            ("metadata", "pmid_metadata.py"),
-            ("fulltext", "pmc_fulltext.py"),
             ("publish", directory),
         ])

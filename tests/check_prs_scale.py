@@ -65,12 +65,11 @@ CACHE_BASE = ("score_id", "raw_score", "variants_used", "variants_mapped", "pali
               "ref_frac", "abs_sum", "catalog_sig", "refresh_revision", *COUNTS)
 ARCHIVED = dict(phase_layout=projections.LEGACY, scoring_version=4, distribution_version=4,
                 coverage_version=2, cache_columns=list(CACHE_BASE), origins=False)
-CURRENT = dict(phase_layout=projections.CURRENT, scoring_version=4, distribution_version=4,
+CURRENT = dict(phase_layout=projections.PREVIOUS, scoring_version=4, distribution_version=4,
                coverage_version=5, cache_columns=[*CACHE_BASE, "stability"], origins=True)
 MODERN = dict(CURRENT, scoring_version=5, distribution_version=5)
 REQUIRED = {"normalize", "annotate", "build_db", "callable", "prs_precompute",
             "allele_freq", "genome_summary", "pmids"}
-SKIPPED = {"catalogs", "metadata", "fulltext"}
 RUNNER_PACKAGES = ("fastapi", "starlette", "httpx", "mcp", "numpy", "pydantic", "mcp-oauth")
 RUNNER_TOOLS = ("bcftools", "samtools", "bgzip", "tabix", "systemd", "taskset")
 PAGE_RESTART = {
@@ -97,7 +96,12 @@ def contract(revision):
     if revision in (SAFE, PLANNING):
         return ARCHIVED
     scoring, coverage = oracle.current_version(revision, ROOT)
-    return dict(CURRENT, scoring_version=scoring, distribution_version=scoring, coverage_version=coverage)
+    return dict(CURRENT, phase_layout=projections.baseline_layout(revision), scoring_version=scoring,
+                distribution_version=scoring, coverage_version=coverage)
+
+
+def phase_outcomes(layout):
+    return {**dict.fromkeys(REQUIRED, "done"), **dict.fromkeys(projections.skipped(layout), "skipped")}
 
 
 def model_widths(n, profile=None):
@@ -561,8 +565,7 @@ def validate_scores(payload, n, updated, *, schema=CURRENT):
 
 def validate_phases(status, visible, layout=projections.CURRENT):
     outcomes = {key: value for key, (value, _) in status["phase_outcomes"].items()}
-    require(outcomes, {**dict.fromkeys(REQUIRED, "done"), **dict.fromkeys(SKIPPED, "skipped")},
-            "upload phases")
+    require(outcomes, phase_outcomes(layout), "upload phases")
     projections.validate_projection(visible, outcomes, layout)
     began, = [when for phase, when in status["phase_log"] if phase == "prs_precompute"]
     return status["phase_outcomes"]["prs_precompute"][1] - began
@@ -818,8 +821,8 @@ def boot(repo, profile, stage, state, revision, gc_diagnostics):
             require(config.genome_db_path(), str(genome), "restart publication")
             view = client.get("/status/" + genome.parent.name)
             require(view.status_code, 200, "restart status HTTP result")
-            outcomes = {**dict.fromkeys(REQUIRED, "done"), **dict.fromkeys(SKIPPED, "skipped")}
-            projections.validate_projection(view.json(), outcomes, schema["phase_layout"], recovered=True)
+            layout = schema["phase_layout"]
+            projections.validate_projection(view.json(), phase_outcomes(layout), layout, recovered=True)
             session = Session(client)
             score_proof = []
             _, score_s = score_request(session, n, updated=True, schema=schema, proof=score_proof)

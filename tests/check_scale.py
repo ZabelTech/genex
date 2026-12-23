@@ -36,7 +36,8 @@ ROOT = HERE.parents[1]
 
 # Declared by the driver, never inferred from the response under test.
 LEGACY = "legacy-9"
-CURRENT = "current-11"
+PREVIOUS = "previous-11"
+CURRENT = "current-9"
 HISTORICAL = {BASE, "12ce32d1d9d02051c576012bdd353cfd964ad151",
               "65d5c7f9f3b45e3678af89d946da6cb104056c70", "a55072c1d66e4bfdfee66df83fff086ae36ceb49"}
 ROWS = (
@@ -44,15 +45,27 @@ ROWS = (
     ("build_db", "Build database"), ("callable", "Callable regions"),
     ("catalogs", "Prepare catalogs"), ("prs_precompute", "PRS precompute"),
     ("allele_freq", "Allele frequencies"), ("genome_summary", "Genome summary"),
-    ("pmids", "Find PubMed IDs"), ("metadata", "PubMed metadata"), ("fulltext", "Full text"),
+    ("pmids", "Find PubMed IDs"),
 )
-LAYOUTS = {LEGACY: ROWS[:6] + ROWS[8:], CURRENT: ROWS}
+# Uploads used to fetch articles in two more steps.
+ARTICLES = (("metadata", "PubMed metadata"), ("fulltext", "Full text"))
+LAYOUTS = {LEGACY: ROWS[:6] + ROWS[8:] + ARTICLES, PREVIOUS: ROWS + ARTICLES, CURRENT: ROWS}
+
+
+def skipped(layout):
+    """Steps without work in the fixture: genosets are ready and no articles are requested."""
+    return {"catalogs"} if layout == CURRENT else {"catalogs", *dict(ARTICLES)}
 
 
 def baseline_layout(revision, declared=None):
-    if revision not in HISTORICAL:
+    if revision in HISTORICAL:
+        expected = LEGACY
+    elif revision in (oracle.R, oracle.B):
+        expected = PREVIOUS
+    else:
         oracle.current_version(revision, ROOT)
-    expected = LEGACY if revision in HISTORICAL else CURRENT
+        steps = subprocess.check_output(["git", "show", f"{revision}:upload_jobs.py"], cwd=ROOT, text=True)
+        expected = PREVIOUS if "    FULLTEXT = auto()\n" in steps else CURRENT
     if declared is not None and declared != expected:
         raise ValueError("contradictory baseline phase layout")
     return expected
@@ -227,8 +240,8 @@ def measure(n, layout, gc_diagnostics=False):
             raise AssertionError("the completed upload was not published and selected")
         outcomes = {key: value for key, (value, _) in sorted(status["phase_outcomes"].items())}
         required = {"normalize", "annotate", "build_db", "callable", "allele_freq", "genome_summary", "pmids"}
-        skipped = {"catalogs", "prs_precompute", "metadata", "fulltext"}
-        if outcomes != {**dict.fromkeys(required, "done"), **dict.fromkeys(skipped, "skipped")}:
+        idle = skipped(layout) | {"prs_precompute"}
+        if outcomes != {**dict.fromkeys(required, "done"), **dict.fromkeys(idle, "skipped")}:
             raise AssertionError(f"unexpected pipeline outcomes: {outcomes}")
         view = client.get(f"/status/{job}").json()
         validate_projection(view, outcomes, layout)

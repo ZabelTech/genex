@@ -11,7 +11,7 @@ flowchart TD
     Upload --> Admission["Reserve intake capacity before reading multipart data"]
     Admission --> Worker["Worker validates, annotates and builds SQLite"]
     Worker --> Outcomes["Record allele frequency and genome summary outcomes"]
-    Outcomes --> Literature["Literature enrichment uses local indexes and per-upload permissions"]
+    Outcomes --> Literature["Paper lookup uses only the local indexes"]
     Literature --> Ready["Commit and verify job completion"]
     Ready --> Registry["Atomically activate the verified job in .active.json"]
     Registry --> Session["MCP initialize pins the selection generation"]
@@ -39,11 +39,11 @@ proof in `meta.literature_v1`. Copying files can invalidate that proof.
   uploads directory before recovery. Cooperating CLI writers need the
   same fence. The explicit live switch still takes the registry lock.
   [Admission](../mcp_server/admission.py#L114) reserves space and inodes
-  before [multipart parsing](../upload_jobs.py#L413). It bounds upload,
+  before [multipart parsing](../upload_jobs.py#L361). It bounds upload,
   refresh and export work separately and counts retained jobs on disk.
   The [input budget](../mcp_server/admission.py#L195) charges both spooled
   files and reserves room for control files before the job is created.
-  The [status projection](../upload_jobs.py#L234) shows optional steps
+  The [status projection](../upload_jobs.py#L193) shows optional steps
   separately and reports unknown when completion evidence cannot be verified.
 - `webapp.py` coordinates uploads. `mcp_server/publication.py` verifies and
   activates results. `mcp_server/artifacts.py` checks literature completion
@@ -72,7 +72,7 @@ when the deployment has existing genomes or caches.
 | --- | --- | --- |
 | Assembly · [`publication.require_storage_build`](../mcp_server/publication.py#L66) validates stored coordinates for direct reads, selection, export and migration. [Upload normalization](../annotate_vcf.sh#L181) separately checks REF against the selected FASTA. | Storage needs one nonempty GRCh37 build value (including accepted aliases). Trying to adopt a marked job with only `meta.build=GRCh38` leaves the previous selection in place. A single PASS row with a mismatched REF fails the upload before activation. [Upload build contract](../specs/userbackend.spec.md#5-build--chr-style-detection--dbsnp-preflight) | A GRCh38 coordinate query can still lift to GRCh37 with the configured chain. Reprocess compatible originals for missing or incompatible storage metadata or an unverified reference. Preserve the previous image and volume for rollback. |
 | Coverage · [`parse_line`](../build_callable_regions.py#L75) checks supplied intervals before replacement. [`coverage.verified_track`](../mcp_server/coverage.py#L234) checks stored evidence when opening a genome. | Explicit callable with numeric depth zero fails import. Depth-only zero supplies no coverage. Status-only callable and positive supplied depths remain valid. Changing a guarded interval invalidates the track. Lost rows or tables with surviving evidence block selection and export. [Recovery tests](../tests/README.md#coverage-recovery) | Isolate affected and unknown jobs and previous exports. Check the backup against its independent manifest. Re-ingest verified originals for incomplete tracks. A successful rescore of a verified legacy track installs the [row change checks](../mcp_server/coverage.py#L82) and rebuilds the coverage cache. Keep quarantined jobs out of old readers during [rollback](../DEPLOY.md#1-freeze-and-inventory). |
-| Upload form · [draft and selection handlers](../templates/index.html#L291) bind subject fields and permissions to the submitted file and check the active job after cleanup. | Selecting a second file clears inherited details. Cancellation sends no request. A partial failure can leave files behind after selection has already cleared. [UI contract](../specs/userinterface.spec.md) | Verify selection and status before showing readiness. Ignore late replies from a previous view. [Single-tab exercise](../tests/README.md#single-tab-upload-and-cleanup) |
+| Upload form · [draft and selection handlers](../templates/index.html#L274) bind subject fields to the submitted file and check the active job after cleanup. | Selecting a second file clears inherited details. Cancellation sends no request. A partial failure can leave files behind after selection has already cleared. [UI contract](../specs/userinterface.spec.md) | Verify selection and status before showing readiness. Ignore late replies from a previous view. [Single-tab exercise](../tests/README.md#single-tab-upload-and-cleanup) |
 | IDs · [`variant_identity.catalog_bundle`](../mcp_server/variant_identity.py#L44) gates catalog ID use by all readers. Ingest passes trusted annotator output through [`identifiers`](../mcp_server/variant_identity.py#L33). | The annotator clears input IDs before normalized allele matching. A submitted `rs1801133` on an unmatched `chr3:6 T>G` can appear in coordinate provenance but cannot create an rsID hit, match count, catalog join or literature request. [Download provenance](../specs/userbackend.spec.md#identifier-provenance-in-annotated-downloads) | Legacy IDs without verified provenance are exposed only as submitted IDs. Reprocess from originals. Rebuild summaries and regenerate job-local literature outputs on the replacement upload. |
 | Score eligibility · [`scoring.MIN_SUPPORTED_PERCENT`](../mcp_server/scoring.py#L311) sets the cutoff used by [`scoring.rank_eligibility`](../mcp_server/scoring.py#L342) for scores, discovery, best-per-trait selection and summary counts. | Observed calls plus references supported by supplied callable intervals must cover at least 90% of the published site count before rounding. For 100 published sites and 98 mapped, 89 supported withholds the rank and 90 clears the support gate. A low `min_coverage` can show the raw sum, evidence counts and `rank_withheld_reason`. [Score contract](../specs/implemented/prs-scoring.spec.md#design) | Estimated coverage, assumed sites and imputation contribute no support. A cutoff-only change reuses current caches because the gate runs on read. Changes to computed genome evidence require a coverage version bump and new precompute. Changes to shared panel arithmetic require a scoring version bump and regenerated distributions. |
 | Score selection · [`score_stability`](../mcp_server/score_stability.py#L8) defines the tail cutoff and [tests completions](../mcp_server/score_stability.py#L124). | Raw rank can survive exclusion. Unresolved dosage that can move a score between classes disqualifies it before trait grouping. Inconclusive bounds also withhold selection. Within each trait, [choose the winner](../mcp_server/trait_rules.py#L78) by grade, exact support fraction and then score ID. [Signed controls](../specs/plans/evidence-policy.md#predicted-synthetic-controls) | Keep the distinction between withheld and ranked but excluded in summaries and discovery. Check both tails, instability, stale caches and paging after a change. |
@@ -86,7 +86,7 @@ the [`RiskFactor` schema description](../mcp_server/schemas.py#L362) use
 `MIN_SUPPORTED_PERCENT` when the server builds its tool registration.
 
 [Releases](../DEPLOY.md#releasing) start by hand once the tests of `main` have passed.
-Public health reports liveness. [Private readiness](../webapp.py#L1197)
+Public health reports liveness. [Private readiness](../webapp.py#L1093)
 requires an authenticated local request. The operator must compare the
 intended selection and a known result on the isolated instance.
 [Offline validation](../tests/check_release.py) binds the retained image,

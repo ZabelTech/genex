@@ -307,28 +307,26 @@ def refresh_limit(directory: Path, grown: int) -> int:
     return min(limits.database, grown + (limits.refresh - MiB - 128 * unit) // 3)
 
 
-def prefix(directory: Path, role: str, *, articles: int = 0, grown: int = 0) -> tuple[str, ...]:
+def prefix(directory: Path, role: str, *, grown: int = 0) -> tuple[str, ...]:
     """Serialize fixed fan-out stages. The isolated launcher enforces each cap.
 
     All Python steps write to the log, one DB and a rollback journal at
     most, plus a stage DB/estimated BED, lock, report and atomic replacement.
-    Full text adds at most one XML per verified PMID. Annotation uses a
-    single pass (no per-contig files), two BGZF/index pairs and shell scratch.
+    Annotation uses a single pass (no per-contig files), two BGZF/index pairs
+    and shell scratch.
     """
     import sys
 
     if role == "refresh":
         cap = refresh_limit(directory, grown)
-    elif role == "archive":
-        cap = allowance(directory, 1)
     else:
-        cap = allowance(directory, 8 + articles, grown)
+        cap = allowance(directory, 8, grown)
         if role == "annotate":
             cap = min(cap, limits.scratch // 6)
     if cap < 4096:
         raise Full("child work")
     return (sys.executable, "-S", str(Path(__file__).resolve()), str(directory.resolve()),
-            role, str(cap), str(articles))
+            role, str(cap))
 
 
 def check_exit(status: int) -> None:
@@ -338,7 +336,7 @@ def check_exit(status: int) -> None:
         raise Full("child work")
 
 
-def _python_child(script: str, args: list[str], directory: Path, role: str, articles: int) -> None:
+def _python_child(script: str, args: list[str], directory: Path, role: str) -> None:
     import runpy
     import site
     import sys
@@ -366,16 +364,10 @@ def _python_child(script: str, args: list[str], directory: Path, role: str, arti
             os._exit(_STOP)
 
     def verify(event: str, args: tuple[Any, ...]) -> None:
-        nonlocal articles
         # prepare_catalogs --skip-sites may still replace SNPedia. The
         # service can probe prebuilt catalogs but may not derive them.
         if role == "catalogs" and event in ("shutil.copyfile", "os.remove", "os.rename"):
             raise PermissionError("Prebuild genosets offline")
-        if role == "fulltext" and event == "open" and str(args[0]).endswith(".xml"):
-            if args[2] & (os.O_WRONLY | os.O_RDWR):
-                articles -= 1
-                if articles < 0:
-                    os._exit(_STOP)
 
     sys.addaudithook(verify)
     monitor = sys.monitoring
@@ -391,13 +383,13 @@ def _launch() -> None:
     import signal
     import sys
 
-    directory, role, maximum, articles, *command = sys.argv[1:]
+    directory, role, maximum, *command = sys.argv[1:]
     cap = int(maximum)
     resource.setrlimit(resource.RLIMIT_FSIZE, (cap, cap))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     for key in ("TMPDIR", "TMP", "TEMP", "SQLITE_TMPDIR"):
         os.environ[key] = directory
-    if role in ("annotate", "archive"):
+    if role == "annotate":
         # annotate_vcf.sh asks nproc for both --threads and xargs fanout.
         # Pin its tree too, in case the shell discards exported functions.
         os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
@@ -406,7 +398,7 @@ def _launch() -> None:
         signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
         signal.signal(signal.SIGPIPE, signal.SIG_DFL)
         os.execvp(command[0], command)
-    _python_child(command[1], command[2:], Path(directory), role, int(articles))
+    _python_child(command[1], command[2:], Path(directory), role)
 
 
 if __name__ == "__main__":

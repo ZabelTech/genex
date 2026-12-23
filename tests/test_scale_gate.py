@@ -243,7 +243,8 @@ class ReportTests(unittest.TestCase):
                 if row["event"] == "trial_inputs":
                     row["files"].update(artifact["files"])
                     events[index+1].update(scoring_version=5, distribution_version=5)
-        with patch.object(scored.oracle, "current_version", return_value=(5, 5)):
+        with (patch.object(scored.oracle, "current_version", return_value=(5, 5)),
+              patch.object(check_scale, "baseline_layout", return_value=scored.MODERN["phase_layout"])):
             for filename in ("data/prs.db", "refresh.db"):
                 with self.assertRaisesRegex(ValueError, "relabelled catalog"):
                     self.validate(events, expected)
@@ -290,8 +291,7 @@ class ReportTests(unittest.TestCase):
         expected = dict(configuration=conf, fixture=fixture)
         events = [dict(event="configuration", **conf), dict(event="fixture", **fixture)]
         results = {role: [] for role in roles}
-        outcomes = dict.fromkeys(scored.REQUIRED, "done") | dict.fromkeys(scored.SKIPPED, "skipped")
-        outcomes["prs_precompute"] = "skipped"
+        outcomes = scored.phase_outcomes(check_scale.PREVIOUS) | {"prs_precompute": "skipped"}
         for repeat in range(1, 6):
             for role in check_scale.trial_order(roles, repeat, conf["start"]):
                 queries = [dict(row=row, elapsed_s=i/1000)

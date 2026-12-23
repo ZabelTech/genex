@@ -145,22 +145,20 @@ class AdmissionTests(unittest.TestCase):
 
     def test_block_rounded_pair_and_fixed_files_must_fit_before_job_creation(self):
         unit = os.statvfs(self.uploads).f_frsize
-        # Directory, consent record, two input blocks and one coverage block.
+        # Directory, two input blocks and one coverage block.
         payload = body(("file", b"x" * unit + b"\n"), ("coverage", b"y"))
-        exact = 16 * admission.MiB + (32 + 5) * unit
-        for job, files in ((unit, 36), (exact - 1, 36), (exact, 35)):
+        exact = 16 * admission.MiB + (32 + 4) * unit
+        for job, files in ((unit, 35), (exact - 1, 35), (exact, 34)):
             with self.subTest(job=job, files=files), \
                     patch.object(admission, "limits", replace(admission.limits, job=job, files=files)), \
-                    patch.object(publication, "reserve", wraps=publication.reserve) as reserve, \
-                    patch.object(webapp.Enrichment, "save") as save:
+                    patch.object(publication, "reserve", wraps=publication.reserve) as reserve:
                 response = self.post(payload)
                 reserve.assert_not_called()
-                save.assert_not_called()
                 self.assertEqual(response.status_code, 507)
                 self.assertEqual(publication.resolve(self.uploads), self.old)
                 self.assertEqual([x for x in self.uploads.iterdir() if x.is_dir()], [self.path.parent])
         webapp._executor.submit.assert_not_called()
-        with patch.object(admission, "limits", replace(admission.limits, job=exact, files=36)):
+        with patch.object(admission, "limits", replace(admission.limits, job=exact, files=35)):
             self.assertEqual(self.post(payload).status_code, 202)
 
     def test_rejected_replay_preserves_interrupted_bookmark_even_with_residue(self):
@@ -168,8 +166,6 @@ class AdmissionTests(unittest.TestCase):
             publication.reserve(self.uploads, "interrupted")
         interrupted = self.uploads / "interrupted"
         interrupted.mkdir()
-        policy = webapp.Enrichment(False, False, True)
-        policy.save(interrupted)
         expected = {"job_id": "interrupted", "active_job_id": "old", "selection_state": "active"}
         self.assertEqual(webapp.current(), expected)
         for payload in (b"", b"\x1f\x8b", b""):
@@ -184,7 +180,6 @@ class AdmissionTests(unittest.TestCase):
                 patch.object(webapp.shutil, "rmtree", return_value=None):
             self.assertEqual(self.post(valid).status_code, 503)
         self.assertEqual(webapp.current(), expected)
-        self.assertEqual(webapp.Enrichment.load(interrupted), policy)
         reply = self.post(valid)
         self.assertEqual(reply.status_code, 202)
         self.assertEqual(webapp.current(), dict(expected, job_id=reply.json()["job_id"]))
@@ -258,7 +253,7 @@ class AdmissionTests(unittest.TestCase):
 
     def test_unknown_direct_stream_cannot_write_past_remaining_blocks(self):
         unit = os.statvfs(self.uploads).f_frsize
-        cap = 16 * admission.MiB + (32 + 3) * unit
+        cap = 16 * admission.MiB + (32 + 2) * unit
         upload = webapp.UploadFile(io.BytesIO(b"x" * (unit + 1)), filename="unknown.vcf")
         with patch.object(admission, "limits", replace(admission.limits, job=cap)), \
                 patch.object(webapp.shutil, "rmtree", return_value=None), \
@@ -341,7 +336,7 @@ async def interrupt(path, compressed):
 webapp._decoded = interrupt
 def source():
     return webapp.UploadFile(io.BytesIO(b'sample'), filename='test.vcf')
-asyncio.run(webapp.upload(source(), source(), remote_metadata=True))
+asyncio.run(webapp.upload(source(), source()))
 """
         killed = subprocess.run([sys.executable, "-c", script, str(self.uploads)], timeout=20)
         self.assertEqual(killed.returncode, -signal.SIGKILL)
@@ -355,7 +350,6 @@ asyncio.run(webapp.upload(source(), source(), remote_metadata=True))
             self.assertEqual(self.http.get("/download/" + interrupted + "/sqlite").status_code, 404)
             self.assertEqual(self.post(body(("file", b""))).status_code, 400)
             self.assertEqual(webapp.current(), expected)
-        self.assertTrue(webapp.Enrichment.load(self.uploads / interrupted).remote_metadata)
         self.assertEqual(self.post(body(("file", b"accepted"))).status_code, 202)
         self.assertEqual(publication.resolve(self.uploads), self.old)
 
@@ -437,8 +431,7 @@ asyncio.run(webapp.upload(source(), source(), remote_metadata=True))
                         self.assertEqual(self.post(body(*parts, (key, payload))).status_code, expected)
         self.assertFalse(webapp._jobs)
         self.assertEqual(self.post(body(("file", b"x"), ("age", b"2" * 4097))).status_code, 413)
-        self.assertEqual(self.post(body(("file", b"x"), ("remote_dbsnp", b"on"),
-                                        ("remote_dbsnp", b"no"))).status_code, 400)
+        self.assertEqual(self.post(body(("file", b"x"), ("age", b"20"), ("age", b"30"))).status_code, 400)
         self.assertEqual(self.post(body(("file", b"x")).replace(b"file.vcf", b"x" * 20000)).status_code, 413)
         with patch.object(admission, "limits", replace(admission.limits, decoded=16)):
             self.assertEqual(self.post(body(("file", member + member))).status_code, 202)
@@ -474,7 +467,7 @@ asyncio.run(webapp.upload(source(), source(), remote_metadata=True))
         enough = (64 * admission.GiB, 100000, 4096)
         with patch.object(admission, "probe", side_effect=[enough, enough, (0, 0, 4096)]):
             self.assertEqual(self.post(data).status_code, 507)
-        with patch.object(webapp.Enrichment, "save", side_effect=OSError(errno.EDQUOT, "quota")):
+        with patch.object(webapp, "_save_upload", side_effect=OSError(errno.EDQUOT, "quota")):
             self.assertEqual(self.post(data).status_code, 507)
         self.assertFalse(webapp._jobs)
         self.assertEqual([p for p in self.uploads.iterdir() if p.is_dir()], [self.path.parent])
@@ -502,7 +495,7 @@ asyncio.run(webapp.upload(source(), source(), remote_metadata=True))
         self.assertEqual(messages[-1]["body"], b"synthetic")
         self.assertEqual(publication.resolve(self.uploads), self.old)
 
-    def test_child_enforced_file_size_count_and_no_catalog_derivation(self):
+    def test_child_enforced_file_size_and_no_catalog_derivation(self):
         directory = self.uploads / "work"
         directory.mkdir()
         (directory / "result.sqlite").touch()
@@ -513,16 +506,9 @@ asyncio.run(webapp.upload(source(), source(), remote_metadata=True))
                           "except OSError: pass\n")
         with patch.object(admission, "limits", replace(admission.limits, database=8192)):
             with self.assertRaises(admission.Full):
-                webapp._safe_step("work", "metadata", directory / "run.log", directory,
+                webapp._safe_step("work", "pmids", directory / "run.log", directory,
                                   lambda *_: None, str(script))
         self.assertLessEqual((directory / "large").stat().st_size, 8192)
-        script.write_text("from pathlib import Path\n"
-                          "for n in range(2): Path(str(n)+'.xml').write_text('x')\n")
-        result = subprocess.run([*admission.prefix(directory, "fulltext", articles=1),
-                                 sys.executable, script], cwd=directory, timeout=10)
-        with self.assertRaises(admission.Full):
-            admission.check_exit(result.returncode)
-        self.assertEqual(len(list(directory.glob("*.xml"))), 1)
         command = admission.prefix(directory, "annotate")
         result = subprocess.run([*command, "bash", "-c", 'echo "$(nproc):$TMPDIR"'],
                                 capture_output=True, text=True, timeout=10, check=True)
@@ -562,7 +548,7 @@ asyncio.run(webapp.upload(source(), source(), remote_metadata=True))
         with publication.refresh_writer(self.path):
             self.assertEqual(int(prs_refresh.command_prefix.get()[5]), limits.database)
 
-    def test_killed_worker_recounts_retained_permissions_without_replay(self):
+    def test_killed_worker_recounts_retained_job_without_replay(self):
         script = """
 import asyncio, io, os, signal, sys, threading
 from pathlib import Path
@@ -572,7 +558,7 @@ def halt(job, source):
     print(job, flush=True)
     signal.pause()
 webapp._run_job_body = halt
-asyncio.run(webapp.upload(webapp.UploadFile(io.BytesIO(b'sample'), filename='test.vcf'), remote_dbsnp=True))
+asyncio.run(webapp.upload(webapp.UploadFile(io.BytesIO(b'sample'), filename='test.vcf')))
 threading.Event().wait()
 """
         child = subprocess.Popen([sys.executable, "-c", script, str(self.uploads)], stdout=subprocess.PIPE,
@@ -593,12 +579,9 @@ threading.Event().wait()
             self.assertEqual(webapp.current()["job_id"], job)
             status = self.http.get("/status/" + job).json()
             self.assertEqual((status["state"], status["downloads"]), ("error", []))
-            self.assertTrue(webapp.Enrichment.load(self.uploads / job).remote_dbsnp)
         with patch.object(admission, "limits", replace(admission.limits, jobs=2)):
             self.assertEqual(self.post(body(("file", b"retry"))).status_code, 507)
-        retry = self.post(body(("file", b"retry")))
-        self.assertEqual(retry.status_code, 202)
-        self.assertFalse(webapp.Enrichment.load(self.uploads / retry.json()["job_id"]).remote_dbsnp)
+        self.assertEqual(self.post(body(("file", b"retry"))).status_code, 202)
 
     def test_idle_upload_times_out_and_never_queues(self):
         async def stalled():

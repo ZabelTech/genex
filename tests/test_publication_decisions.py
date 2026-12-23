@@ -69,7 +69,7 @@ class PublicationDecisionTests(unittest.TestCase):
             status = json.loads(webapp.status("job").body)
             self.assertEqual(status["elapsed_total"], 5)
             rows = status["phases"]
-            self.assertEqual([r["status"] for r in rows], ["done", "done", "active"] + ["pending"] * 8)
+            self.assertEqual([r["status"] for r in rows], ["done", "done", "active"] + ["pending"] * 6)
             self.assertEqual(rows[2]["progress"], {"total": 20, "parsed": 5, "eta": 6})
             webapp._set("job", state="error", ended_at=0)
             failed = json.loads(webapp.status("job").body)["phases"][2]
@@ -114,8 +114,7 @@ class PublicationDecisionTests(unittest.TestCase):
     def test_exact_live_and_recovered_image_projections(self):
         job = self.pending("job")
         image_service.check_projection(json.loads(webapp.status("job").body), recovered=True, unknown=True)
-        outcomes = {p: ("skipped" if p in ("catalogs", "prs_precompute", "metadata", "fulltext")
-                        else "done", 1.0) for p in Phase}
+        outcomes = {p: ("skipped" if p in ("catalogs", "prs_precompute") else "done", 1.0) for p in Phase}
         save_outcomes(job, {"state": "running", "phase_outcomes": outcomes})
         webapp._publish_result(job)
         recovered = json.loads(webapp.status("job").body)
@@ -125,9 +124,11 @@ class PublicationDecisionTests(unittest.TestCase):
         live = json.loads(webapp.status("job").body)
         image_service.check_projection(live)
         rows = live["phases"]
-        historical = dict(live, phases=rows[:6] + rows[8:])
+        articles = [dict(rows[-1], key=key, label=label, status="skipped")
+                    for key, label in (("metadata", "PubMed metadata"), ("fulltext", "Full text"))]
+        historical = dict(live, phases=rows[:6] + rows[8:] + articles)
         image_service.check_projection(historical, layout="legacy-9")
-        for broken in (historical, dict(live, phases=rows[:6] + rows[7:]),
+        for broken in (historical, dict(live, phases=rows + articles), dict(live, phases=rows[:6] + rows[7:]),
                        dict(live, phases=rows[::-1]), dict(live, log_tail="private")):
             with self.assertRaises(AssertionError):
                 image_service.check_projection(broken)
@@ -145,6 +146,20 @@ class PublicationDecisionTests(unittest.TestCase):
         restored.mkdir(parents=True)
         shutil.copyfile(job / "result.sqlite", restored / "result.sqlite")
         self.assertEqual(read_outcomes(restored), {})
+
+    def test_result_from_before_the_article_steps_were_removed_keeps_its_steps(self):
+        """An update must not turn the record of a finished upload into "unknown" steps.
+        That looks like an incomplete result, and processing a genome again takes hours."""
+        job = self.pending("job")
+        outcomes = dict.fromkeys(Phase, ("done", 0.0)) | {Phase.PRS_PRECOMPUTE: ("failed", 0.0)}
+        save_outcomes(job, {"state": "running", "phase_outcomes": outcomes})
+        with closing(sqlite3.connect(job / "result.sqlite")) as db, db:
+            db.execute("UPDATE meta SET value=json_set(value, '$.outcomes.metadata', 'skipped', "
+                       "'$.outcomes.fulltext', 'done') WHERE key='upload_phases_v1'")
+        webapp._publish_result(job)
+        rows = json.loads(webapp.status("job").body)["phases"]
+        self.assertEqual([(row["key"], row["status"]) for row in rows],
+                         [(phase, status) for phase, (status, _) in outcomes.items()])
 
     def test_unverified_phase_record_never_supplies_a_success_or_leaks_diagnostics(self):
         job = self.pending("job")

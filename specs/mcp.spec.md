@@ -24,8 +24,8 @@ constructed controls cover software behavior.
 Genoscope is a single-operator service. Its read-only MCP tools query the
 selected genome and local catalogs. The web app handles ingestion and uses
 authentication on public installations. The current tool surface is listed
-in §8. The web worker can make literature requests with separate,
-per-upload permission. See [upload enrichment](userbackend.spec.md#41-literature-pipeline).
+in §8. The web worker uses only local catalogs too.
+See [upload enrichment](userbackend.spec.md#41-literature-pipeline).
 
 ## 2. Runtime
 
@@ -88,7 +88,8 @@ data/                      # local catalogs and source dumps
 ├── snpedia_rsid2pmid.sqlite   # curated rsID->PMID index (build_snpedia.py)
 ├── litvar_rsid2pmid.sqlite    # text-mined rsID->PMID index (build_litvar.py)
 ├── litvar2_variants.json.gz   # LitVar source dump
-└── pubmed.sqlite          # optional shared PubMed metadata
+├── pubmed.sqlite          # shared article catalog: PubMed metadata (pmid_metadata.py)
+└── fulltext/              # its full texts and manifest.sqlite (pmc_fulltext.py)
 
 ref/                       # setup-script downloads — reference data (gitignored)
 ├── GRCh37_chr.fa.gz(+.fai/.gzi)   # reference genome (prepare_reference.sh)
@@ -601,7 +602,8 @@ Implementation notes:
   out-of-scope external `pubmed_search` (§17); runs off the event loop (§12). The
   `query` keyword search is the **full-text layer**: it returns **only papers whose
   full text is cached** (`fulltext` manifest `status='downloaded'`, ATTACHed read-only
-  from the genome's sibling `fulltext/manifest.sqlite` or `$FULLTEXT_MANIFEST`, §14).
+  from the shared `data/fulltext/manifest.sqlite`, the genome's own manifest or
+  `$FULLTEXT_MANIFEST`, §14).
   No reachable manifest → no paper qualifies (empty), never a silent widen. As long
   as no full text is cached, `suggestion` names that cause and does not ask for
   another wording.
@@ -1018,7 +1020,7 @@ These environment variables override the local defaults in §7.1.
 | `PUBMED_DB` | shared `data/pubmed.sqlite` if present, otherwise the selected job’s verified `pubmed.sqlite` |
 | `PRS_PERF_DB` | `data/prs_performance.db` (optional; absent -> `validation` null) |
 | `FINER_ANCESTRY_DB` | `data/finer_ancestry.db` (optional; absent -> `lineage().finer_ancestry` is `available: false` with its reason — §8) |
-| `FULLTEXT_MANIFEST` | the selected upload's verified `fulltext/manifest.sqlite`, when available |
+| `FULLTEXT_MANIFEST` | shared `data/fulltext/manifest.sqlite` if present, otherwise the selected upload's verified `fulltext/manifest.sqlite` |
 | `LIFTOVER_CHAIN` | `ref/hg38ToHg19.over.chain.gz` (only read for a `build="GRCh38"` query — §8) |
 | `NCBI_API_KEY` / `NCBI_EMAIL` | from `.env` (shared with the webapp) |
 
@@ -1104,11 +1106,11 @@ and shutdown. The same tool and resource implementations serve stdio.
 
 ## 16. Security & privacy
 
-- Tool and resource queries read local data. Upload enrichment is
-  local by default. Separate [upload permissions](userbackend.spec.md#41-literature-pipeline)
-  control remote rsID lookup, article metadata and full-text requests.
+- Tool and resource queries read local data, and so does
+  [upload enrichment](userbackend.spec.md#41-literature-pipeline).
   Operators must also consider keep-awake health checks, standalone
-  catalog downloads and any remote client used to access MCP.
+  catalog downloads, above all the [article catalog](../DEPLOY.md#article-catalog-prepare-and-refresh),
+  and any remote client used to access MCP.
 - Newly issued access tokens default to one hour. Existing signed tokens
   retain their previous expiry unless invalidated by key rotation.
   [Client upgrade guidance](../DEPLOY.md#upgrading-clients-and-retiring-credentials)

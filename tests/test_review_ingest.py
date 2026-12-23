@@ -852,7 +852,7 @@ class IngestReview(unittest.TestCase):
         source.write_text(VCF.replace(":30", ":.").replace("\tLowQual\t", "\tPASS\t"))
 
         def run(command, **kwargs):
-            command = command[7:]
+            command = command[6:]
             if Path(command[1]).name == "estimate_callable_regions.py":
                 rc = estimate_callable_regions.main(
                     [str(directory / command[2]), command[3], str(directory / command[4])])
@@ -901,22 +901,19 @@ class IngestReview(unittest.TestCase):
             "allele_freq": "build_allele_freq.py",
             "genome_summary": "build_genome_summary.py",
             "pmids": "rsid_to_pmid.py",
-            "metadata": "pmid_metadata.py",
-            "fulltext": "pmc_fulltext.py",
         }
+        index = self.root / "index.db"
+        index.touch()
+        self.enterContext(patch.object(webapp, "LITVAR_DB", index))
         for failed, script in scripts.items():
             directory = webapp._job_dir(failed)
             directory.mkdir(parents=True)
-            webapp.Enrichment(True, True, True).save(directory)
             live = []
 
             def run(command, **kwargs):
                 from tests.test_optional_outputs import successful_step
-                command = command[7:]
-                if command[0] == "tar":
-                    import gzip
-                    Path(command[command.index("-cf") + 1]).write_bytes(gzip.compress(b"synthetic"))
-                elif Path(command[1]).name == script:
+                command = command[6:]
+                if Path(command[1]).name == script:
                     live.append(json.loads(webapp.status(failed).body))
                     if failed == "prs_precompute":
                         raise subprocess.TimeoutExpired(command, kwargs["timeout"])
@@ -933,8 +930,6 @@ class IngestReview(unittest.TestCase):
                                  ("running", failed, []))
                 expected = dict.fromkeys(["normalize", "annotate", "build_db", "callable", *scripts], "done")
                 expected[failed] = "failed"
-                if failed == "pmids":
-                    expected.update(metadata="skipped", fulltext="skipped")
                 outcomes = webapp._get(failed)["phase_outcomes"]
                 self.assertEqual({key: value for key, (value, _) in outcomes.items()}, expected)
                 status = json.loads(webapp.status(failed).body)
@@ -1017,7 +1012,7 @@ class IngestReview(unittest.TestCase):
                         self.assertNotIn("CANARY", json.dumps(view))
                         self.assertEqual(view["log_tail"], "")
                         rows = {r["key"]: r for r in view["phases"]}
-                        self.assertEqual(len(rows), 11)
+                        self.assertEqual(len(rows), 9)
                         for phase in ("allele_freq", "genome_summary"):
                             self.assertEqual(rows[phase]["status"], expected if phase == target else "done")
                         if restart:
@@ -1051,8 +1046,6 @@ class IngestReview(unittest.TestCase):
         real_step = webapp._safe_step
 
         def offline(job, phase, *params):
-            if phase != "pmids":
-                return "skipped"
             self.assertIn("--local-db", params)
             return real_step(job, phase, *params)
 
@@ -1060,12 +1053,13 @@ class IngestReview(unittest.TestCase):
             webapp._run_literature(*args)
         self.assertIn("rs123\t900\t", (genome.parent / "pmids.tsv").read_text())
 
-    def test_r14_loci_catalog_is_optional_in_dbsnp_fallback(self):
+    def test_r14_loci_catalog_is_optional(self):
         loci = self.root / "snpedia.db"
         os.environ["SNPEDIA_DB"] = str(loci)
         directory = self._upload("demo", stamp="pending").parent
-        webapp.Enrichment(True, False, False).save(directory)
-        with patch.object(webapp, "SNPEDIA_DB", self.root / "no-index"), \
+        index = self.root / "index.db"
+        index.touch()
+        with patch.object(webapp, "SNPEDIA_DB", index), \
                 patch.object(webapp, "LITVAR_DB", self.root / "no-litvar"), \
                 patch.object(webapp, "_safe_step", return_value="skipped") as run:
             for available in (False, True):
@@ -1073,7 +1067,7 @@ class IngestReview(unittest.TestCase):
                     loci.touch()
                 webapp._run_literature("demo", directory, self.root / "log", lambda *_: None, 1)
                 args = run.call_args.args[6:]
-                self.assertEqual(args[args.index("--source") + 1], "dbsnp")
+                self.assertEqual(args[args.index("--snpedia-db") + 1], str(index))
                 self.assertEqual("--loci-db" in args, available)
                 if available:
                     self.assertEqual(args[args.index("--loci-db") + 1], str(loci))

@@ -23,7 +23,7 @@ Top to bottom:
 1. **Title + description** — static text.
 2. **Reference readiness** (§3) and a separate MCP selection status.
 3. **Upload form** with a single VCF picker, optional name, sex and age,
-   three remote lookup checkboxes and the submit button.
+   and the submit button.
 4. **Result area** (hidden until a job is submitted *or* reattached on load, §4.1)
    containing, in order:
    - **Phase stepper** (§5).
@@ -49,20 +49,13 @@ failure leaves the banner hidden (no error shown).
 
 ## 4. Upload flow and job lifecycle
 
-The browser leaves all remote permissions unchecked. The form explains
-the identifiers sent to each recipient. The server can use local indexes
-without permission for any external request.
+Every upload uses only the catalogs prepared on the server
+([literature pipeline](userbackend.spec.md#41-literature-pipeline)). The form
+offers no lookup by another service.
 
-| Checkbox | Multipart field | Permitted disclosure |
-|---|---|---|
-| Look up papers if neither index exists | `remote_dbsnp` | rsIDs to NCBI dbSNP |
-| Fetch titles and abstracts | `remote_metadata` | PMIDs to NCBI PubMed |
-| Fetch open-access full text | `remote_fulltext` | PMIDs to NCBI for conversion when needed, PMCIDs to the PMC archive on Amazon S3 |
-
-Select the file before entering subject details or choosing permissions. A file
-change clears all three subject fields and all three permission choices. An
-accepted upload consumes those values. If an upload reply is missing or
-ambiguous, assume the submitted values may have been used and clear them.
+Select the file before entering subject details. A file change clears all
+three subject fields. An accepted upload consumes those values. If an upload
+reply is missing or ambiguous, assume the submitted values may have been used and clear them.
 New edits and values entered for a new file while the request was pending are
 kept. After a definitive rejection, the unchanged file and its draft can be
 corrected and retried.
@@ -86,15 +79,14 @@ corrected and retried.
 
 Upload outcomes appear in the notice below the job status. A `400`, `408`, `409`,
 `413`, `422`, `507` or recognized application `503` rejects the upload before
-work starts. Preserve the file, subject and independent permission choices
-for deliberate retry. On `409` wait for the current operation. On `507`
+work starts. Preserve the file and subject for deliberate retry. On `409` wait for the current operation. On `507`
 check storage, inodes and retention limits, let downloads finish and verify
 backups before considering removal. Clearing jobs also deletes the selected
 upload. Check the selection and resubmit interrupted work from verified
-original files with explicit permissions. Other failures can leave the outcome unknown.
+original files. Other failures can leave the outcome unknown.
 The selection and progress are checked after a rejection or an ambiguous reply.
 A rejected attempt preserves the earlier interrupted job for reattachment.
-A successful retry uses a new job ID and only its own permission choices.
+A successful retry uses a new job ID.
 
 ### 4.1 Reattach on load, and clearing jobs
 
@@ -127,19 +119,19 @@ A successful retry uses a new job ID and only its own permission choices.
 {
   "job_id": "...",
   "state": "queued|running|done|error",
-  "phase": "preparing|normalize|annotate|build_db|callable|catalogs|prs_precompute|allele_freq|genome_summary|pmids|metadata|fulltext|done",
+  "phase": "preparing|normalize|annotate|build_db|callable|catalogs|prs_precompute|allele_freq|genome_summary|pmids|done",
   "message": "string",
   "phases": [ {phase row}, ... ],
   "elapsed_total": 55.4,            // seconds, or null if no timing
   "log_tail": "",
   // Only for completed jobs, from the current set of verified artifacts
-  "downloads": ["sqlite","vcf","pmids","pubmed","fulltext"]
+  "downloads": ["sqlite","vcf","pmids"]
 }
 ```
 
 ### 5.1 Phase stepper
 
-The stepper displays eleven worker phases in order.
+The stepper displays nine worker phases in order.
 
 | Key | Label | Group |
 |---|---|---|
@@ -152,8 +144,6 @@ The stepper displays eleven worker phases in order.
 | `allele_freq` | Allele frequencies | Enrichment |
 | `genome_summary` | Genome summary | Enrichment |
 | `pmids` | Find PubMed IDs | Literature |
-| `metadata` | PubMed metadata | Literature |
-| `fulltext` | Full text | Literature |
 
 Validation (`preparing`) and completion (`done`) have no separate rows.
 A queued job has no rows until the worker starts. Each row shows an icon,
@@ -178,7 +168,7 @@ that allele frequencies may be unavailable or that the summary can still
 be computed from variants if the corresponding builder did not succeed.
 The two rows distinguish a timeout from other failures.
 
-After a restart, `phase` is empty and the eleven rows show recovered
+After a restart, `phase` is empty and the nine rows show recovered
 outcomes or explicit unknowns. Missing, invalid and incomplete history
 includes older uploads and restored copies with changed file identity.
 The page omits all elapsed times, progress and ETA for recovered jobs.
@@ -224,8 +214,8 @@ one link per eligible key at `GET /download/{job_id}/{key}`.
 | `pubmed`   | ⬇ PubMed metadata (SQLite)     | `.pubmed.sqlite` |
 | `fulltext` | ⬇ full-text papers (.tgz)      | `.fulltext.tgz` |
 
-Unverified literature files stay hidden after a restart. A failed archive
-also withholds its manifest from MCP. The core SQLite attachment comes
+Only results from earlier releases can offer `pubmed` and `fulltext`.
+Unverified literature files stay hidden after a restart. The core SQLite attachment comes
 from a verified backup. A client resuming with a stale validator receives
 a new complete file. See [download behavior](userbackend.spec.md#8-download-endpoints).
 

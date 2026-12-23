@@ -32,7 +32,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import ExitStack, asynccontextmanager, closing, contextmanager, suppress
+from contextlib import ExitStack, asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
@@ -52,7 +52,7 @@ from mcp_server import admission, artifacts, config, prs_lock, prs_refresh, publ
 from mcp_server.errors import GenoscopeError
 from upload_jobs import (
     TIMED_BUILDERS, read_form, read_outcomes, save_outcomes,
-    Demographics, Enrichment, Job, JobFields, JobState, Outcome, Phase, SubmittedJob, TerminalJob,
+    Demographics, Job, JobFields, JobState, Outcome, Phase, SubmittedJob, TerminalJob,
     job_record, phase_view,
 )
 
@@ -62,9 +62,8 @@ UPLOADS = SCRIPT_DIR / "uploads"
 TEMPLATES = Jinja2Templates(directory=str(SCRIPT_DIR / "templates"))
 ANNOTATE = SCRIPT_DIR / "annotate_vcf.sh"
 
-# Load NCBI_EMAIL / NCBI_API_KEY from a local .env into the environment so the
-# literature subprocesses (spawned by run_job) inherit them. Real env vars set
-# at launch still take precedence.
+# Load local settings from .env into the environment. Real env vars set at launch
+# still take precedence.
 ncbi.load_env(str(SCRIPT_DIR / ".env"))
 
 MAX_UPLOAD_BYTES = 500 * 1024 * 1024  # 500 MB
@@ -300,7 +299,7 @@ def _job_status(job_id: str) -> Job:
         if isinstance(stamp, int):
             return j or {"state": "done", "message": "(recovered from disk)"}
         message = ("Incomplete or unavailable result. Check the active selection and storage. "
-                   "Reprocess the original VCF with explicit permissions.")
+                   "Reprocess the original VCF.")
     if j is None:
         return {"state": "error", "message": message}
     j["message"] = message
@@ -536,36 +535,22 @@ def _write_variants(
 
 
 # ─── Literature pipeline (best-effort, post-annotation) ───────────────────
-LIT_SCRIPTS = {  # phase -> script filename
-    Phase.PMIDS: "rsid_to_pmid.py",
-    Phase.METADATA: "pmid_metadata.py",
-    Phase.FULLTEXT: "pmc_fulltext.py",
-}
-# Prebuilt rsID->PMID indexes. When present, the pmids phase resolves by a local
-# join — instant, no NCBI, no rate limit, no cap. LitVar (build_litvar.py) is
-# text-mined; SNPedia (build_snpedia.py) is curated. Either or both are unioned
-# (deduped) by rsid_to_pmid.py. Remote fallback requires explicit permission.
+# Prebuilt rsID->PMID indexes. The pmids phase resolves by a local join. LitVar
+# (build_litvar.py) is text-mined; SNPedia (build_snpedia.py) is curated. Either or
+# both are unioned (deduped) by rsid_to_pmid.py. With neither, the phase is skipped.
 LITVAR_DB = SCRIPT_DIR / "data" / "litvar_rsid2pmid.sqlite"
 SNPEDIA_DB = SCRIPT_DIR / "data" / "snpedia_rsid2pmid.sqlite"
 
 
 def _run_step(job_id: str, phase: Phase, log_path: Path, job_dir: Path,
               script: str, *args: str) -> int:
-    """Run one literature script as a subprocess of this interpreter (so
-    ncbi_eutils imports resolve and the venv is reused), teeing its output to the
-    run log. Inherits the environment (NCBI_EMAIL/NCBI_API_KEY). Returns the rc."""
+    """Run one script as a subprocess of this interpreter (so the venv is reused),
+    teeing its output to the run log. Returns the rc."""
     _enter_phase(job_id, phase)
     timeout = prs_refresh.PRS_TIMEOUT if phase == Phase.PRS_PRECOMPUTE else LIT_TIMEOUT
-    articles = 0
-    if phase == Phase.FULLTEXT:
-        with (job_dir / "pmids.tsv").open("rb") as rows:
-            for _ in rows:
-                articles += 1
-                if articles > admission.limits.files:
-                    raise admission.Full("full text")
-    # Literature only reads the result. Every other step may extend it.
-    grown = 0 if phase in LIT_SCRIPTS else _result_db(job_dir).stat().st_size
-    command = admission.prefix(job_dir, phase, articles=articles, grown=grown)
+    # The PMID lookup only reads the result. Every other step may extend it.
+    grown = 0 if phase == Phase.PMIDS else _result_db(job_dir).stat().st_size
+    command = admission.prefix(job_dir, phase, grown=grown)
     with prs_lock.volume(job_dir.parent) as fd, open(log_path, "a") as logfh:
         if logfh.tell() >= 4 * admission.MiB:
             raise admission.Full("log")
@@ -592,7 +577,7 @@ def _safe_step(
         rc = _run_step(job_id, phase, log_path, job_dir, script, *args)
         admission.check_exit(rc)
         outcome: Outcome = "done" if rc == 0 else ("skipped" if rc == 2 else "failed")
-        log(f"{phase}: exit {rc}" if phase in LIT_SCRIPTS else f"{phase}: exit {rc} -> {outcome}")
+        log(f"{phase}: exit {rc}" if phase == Phase.PMIDS else f"{phase}: exit {rc} -> {outcome}")
     except Exception as e:  # noqa: BLE001 — best-effort; degrade this step
         if admission.storage_fault(e):
             raise
@@ -610,40 +595,15 @@ def _safe_step(
         # Later enrichment steps need to open the result read-only.
         if not prs_lock.recover_prs_journal(_result_db(job_dir)):
             log("PRS journal recovery deferred")
-    # Literature phases finish after the parent verifies the child report.
-    if phase not in LIT_SCRIPTS:
+    # The PMID lookup finishes after the parent verifies the child report.
+    if phase != Phase.PMIDS:
         _finish_phase(job_id, phase, outcome)
     return outcome
 
 
-def _make_tgz(src_dir: Path, dest: Path) -> None:
-    """Tar+gzip src_dir/ into dest using `gzip -1` in a dedicated process.
-
-    The full-text bundle is a regenerable convenience artifact, not archival, and
-    can hold 100k+ files / tens of GB. Gzipping that in-process at the default
-    level 9 is pathologically slow (CPU- and GIL-bound — observed ~70 KB/s);
-    `gzip -1` in a subprocess runs off the GIL at ~15 MB/s (~200x). `tar -C parent
-    name` preserves the same `<dir>/...` layout the previous tarfile call produced.
-    Both source and destination are private to this attempt."""
-    directory = dest.parent.parent
-    command = admission.prefix(directory, "archive")
-    result = subprocess.run(
-        [*command, "tar", "-C", str(src_dir.parent), "--use-compress-program", "gzip -1",
-         "-cf", str(dest), src_dir.name],
-        check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True,
-        pass_fds=prs_lock.child_fds(UPLOADS), timeout=admission.timeout(directory, LIT_TIMEOUT))
-    if result.returncode:
-        # gzip or tar may translate SIGXFSZ or ENOSPC to an ordinary rc.
-        raise admission.Full("archive")
-    with dest.open("rb") as archive:
-        if archive.read(3) != b"\x1f\x8b\x08":
-            raise ValueError("Missing gzip archive")
-
-
-def _verify_pmids(path: Path, counts: artifacts.Counts) -> set[str]:
+def _verify_pmids(path: Path, counts: artifacts.Counts) -> None:
     # The writer emits each rsID as one contiguous group and a single
     # empty row for a confirmed miss. Stream the millions of links.
-    pmids: set[str] = set()
     hits = misses = 0
     previous = None
     with path.open() as rows:
@@ -656,130 +616,66 @@ def _verify_pmids(path: Path, counts: artifacts.Counts) -> set[str]:
             if pmid:
                 if not pmid.isascii() or not pmid.isdigit():
                     raise ValueError("Invalid PMID")
-                pmids.add(pmid)
                 hits += rsid != previous
             else:
                 misses += 1
             previous = rsid
     if (hits, misses) != (counts.completed, counts.unavailable):
         raise ValueError("Incomplete PMID output")
-    return pmids
-
-
-def _verify_database(work: Path, phase: Phase, counts: artifacts.Counts, pmids: set[str]) -> None:
-    path = work / artifacts.FILES[phase][0]
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-        if db.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
-            raise ValueError("Corrupt literature database")
-        if phase == Phase.METADATA:
-            db.execute("SELECT evidence_tier,retracted FROM articles LIMIT 0")
-            db.execute("SELECT ui FROM mesh LIMIT 0")
-            ids = {row[0] for row in db.execute("SELECT pmid FROM articles")}
-            if ids != pmids or len(ids) != counts.completed:
-                raise ValueError("Incomplete metadata")
-        else:
-            ids = set()
-            downloaded = 0
-            for pmid, status, name, size in db.execute("SELECT pmid,status,path,bytes FROM fulltext"):
-                ids.add(pmid)
-                if status == "downloaded":
-                    if (not re.fullmatch(r"PMC[0-9]+[.]xml", name, re.I) or not size
-                            or (path.parent / name).stat().st_size != size):
-                        raise ValueError("Incomplete XML")
-                    downloaded += 1
-                elif status not in ("no_pmcid", "not_open_access"):
-                    raise ValueError("Full-text request failed")
-            if ids != pmids or downloaded != counts.completed:
-                raise ValueError("Incomplete full text")
 
 
 def _run_literature(
     job_id: str, job_dir: Path, log_path: Path, log: Callable[[str], None], with_rsid: int,
 ) -> str:
-    """Run rsID->PMID->metadata->full-text after annotation. Best-effort: each
-    step records its own phase outcome and the job still finishes 'done'."""
+    """List the papers cited for this genome's rsIDs. Best-effort: the job still finishes 'done'.
+
+    An upload reads only the catalogs prepared on this server. It asks no other service,
+    because rsIDs and PMIDs reveal which variants a person carries. Titles, abstracts and
+    evidence come from the article catalog that all uploads share (config.pubmed_db_path)."""
     prs_lock.service_owner(job_dir.parent)
-    empty = artifacts.Counts(0, 0, 0, 0)
-    stages = {str(ph): artifacts.Stage("skipped", empty) for ph in LIT_SCRIPTS}
-    # Fresh attempt prevents stale reports, rows or archives from being
-    # carried into a new run. Leave interrupted databases private for repair.
-    work = Path(tempfile.mkdtemp(prefix=".literature-", dir=job_dir)).resolve()
-    pmids: set[str] = set()
-
-    def run(phase: Phase, *args: str) -> bool:
-        report = work / f"{phase}.json"
-        counts = None
-        try:
-            outcome = _safe_step(job_id, phase, log_path, job_dir, log, LIT_SCRIPTS[phase],
-                                 *args, "--report", str(report))
-            counts = artifacts.Counts(**json.loads(report.read_text()))
-            if outcome == "skipped" and not counts.requested:
-                stages[phase] = artifacts.Stage("skipped", counts)
-                return False
-            if (outcome != "done" or counts.failed or not counts.requested
-                    or (phase != Phase.PMIDS and counts.requested != len(pmids))):
-                raise ValueError("Incomplete request batch")
-            if phase == Phase.PMIDS:
-                pmids.update(_verify_pmids(work / "pmids.tsv", counts))
-                (work / "pmids.tsv").replace(job_dir / "pmids.tsv")
-            else:
-                _verify_database(work, phase, counts, pmids)
-                if phase == Phase.FULLTEXT:
-                    _make_tgz(work / "fulltext", work / "fulltext.tgz")
-                    (work / "fulltext").replace(job_dir / "fulltext")
-                    (work / "fulltext.tgz").replace(job_dir / "fulltext.tgz")
-                else:
-                    (work / "pubmed.sqlite").replace(job_dir / "pubmed.sqlite")
-            stages[phase] = artifacts.Stage.verified(job_dir, phase, counts)
-            return True
-        except Exception as exc:
-            # Without a final report, no attempted item is confirmed.
-            if counts is None and phase != Phase.PMIDS:
-                counts = artifacts.Counts(len(pmids), 0, 0, len(pmids))
-            stages[phase] = artifacts.Stage("failed", counts)
-            if isinstance(exc, admission.Full):
-                # The genome is complete. Only this private directory holds partial files.
-                # The final recheck still stops the upload if the volume itself is short.
-                for path in work.iterdir():
-                    shutil.rmtree(path) if path.is_dir() else path.unlink()
-            elif admission.storage_fault(exc):
-                raise
-            log(f"{phase}: incomplete output withheld ({exc})")
-            return False
-        finally:
-            _finish_phase(job_id, phase, stages[phase].status)
-
+    counts: artifacts.Counts | None = artifacts.Counts(0, 0, 0, 0)
+    stage = artifacts.Stage("skipped", counts)
     loci = Path(config.snpedia_db_path()).resolve()
     loci_args = ["--loci-db", str(loci)] if loci.is_file() else []
-    # Read the original decision on every attempt, even after a restart.
-    policy = Enrichment.load(job_dir)
     source_args: list[str] = []
     if LITVAR_DB.is_file():
         source_args += ["--local-db", str(LITVAR_DB)]
     if SNPEDIA_DB.is_file():
         source_args += ["--snpedia-db", str(SNPEDIA_DB)]
-    if source_args:
-        srcs = ", ".join(p.name for p in (LITVAR_DB, SNPEDIA_DB) if p.is_file())
-        log(f"pmids: local join against {srcs} (no NCBI calls)")
-    elif policy.remote_dbsnp:
-        source_args = ["--source", "dbsnp"]
     # Without a source argument the standalone CLI would query NCBI.
     if source_args and (with_rsid > 0 or loci_args):
-        run(Phase.PMIDS, "--from-sqlite", "result.sqlite", *source_args, *loci_args,
-            "-o", str(work / "pmids.tsv"))
-    if stages["pmids"].complete() and pmids:
-        metadata = policy.remote_metadata and run(
-            Phase.METADATA, "pmids.tsv", "-o", str(work / "pubmed.sqlite"))
-        if policy.remote_fulltext:
-            # Only a verified metadata DB can be authoritative for PMCID lookup.
-            reuse = ["--from-sqlite", "pubmed.sqlite"] if metadata else []
-            run(Phase.FULLTEXT, "pmids.tsv", "--outdir", str(work / "fulltext"), "--workers", "4", *reuse)
-    for ph in LIT_SCRIPTS:
-        if stages[ph].status == "skipped":
-            _finish_phase(job_id, ph, "skipped")
+        srcs = ", ".join(p.name for p in (LITVAR_DB, SNPEDIA_DB) if p.is_file())
+        log(f"pmids: local join against {srcs} (no NCBI calls)")
+        # A fresh directory keeps a stale report or partial rows out of this attempt.
+        work = Path(tempfile.mkdtemp(prefix=".literature-", dir=job_dir)).resolve()
+        output, report = work / "pmids.tsv", work / "pmids.json"
+        counts = None
+        try:
+            outcome = _safe_step(job_id, Phase.PMIDS, log_path, job_dir, log, "rsid_to_pmid.py",
+                                 "--from-sqlite", "result.sqlite", *source_args, *loci_args,
+                                 "-o", str(output), "--report", str(report))
+            counts = artifacts.Counts(**json.loads(report.read_text()))
+            if outcome == "skipped" and not counts.requested:
+                stage = artifacts.Stage("skipped", counts)
+            else:
+                if outcome != "done" or counts.failed or not counts.requested:
+                    raise ValueError("Incomplete request batch")
+                _verify_pmids(output, counts)
+                output.replace(job_dir / "pmids.tsv")
+                stage = artifacts.Stage.verified(job_dir, "pmids", counts)
+        except Exception as exc:
+            stage = artifacts.Stage("failed", counts)
+            if isinstance(exc, admission.Full):
+                # The genome is complete. Only this private directory holds partial files.
+                # The final recheck still stops the upload if the volume itself is short.
+                shutil.rmtree(work)
+            elif admission.storage_fault(exc):
+                raise
+            log(f"pmids: incomplete output withheld ({exc})")
+    _finish_phase(job_id, Phase.PMIDS, stage.status)
     admission.recheck(job_dir)
-    artifacts.save(job_dir, stages)
-    return "Literature: " + ", ".join(f"{ph} {s.status}" for ph, s in stages.items()) + "."
+    artifacts.save(job_dir, {"pmids": stage})
+    return f"Literature: pmids {stage.status}."
 
 
 # ─── Worker ───────────────────────────────────────────────────────────────
@@ -1061,7 +957,7 @@ def _run_job_body(job_id: str, input_path: Path) -> None:
                 terminal = {"state": "done", "phase": "done", "message": worker.process()}
             except Exception as exc:
                 message = ("Storage limit reached or write failed. Check space and inodes before "
-                           "resubmitting with fresh permissions." if admission.storage_fault(exc) else str(exc))
+                           "resubmitting." if admission.storage_fault(exc) else str(exc))
                 # Worker diagnostics can contain command lines, paths or private input.
                 public = "Upload failed. Verify the input and storage before retrying."
                 if admission.storage_fault(exc) or isinstance(exc, _InputRejected):
@@ -1394,9 +1290,7 @@ async def receive_upload(request: Request) -> dict[str, str]:
                     form = await read_form(request, stack, UPLOADS, _file_limit())
                     return await upload(
                         form.files["file"], form.files.get("coverage"), form.values.get("name"),
-                        form.values.get("sex"), form.values.get("age"),
-                        form.permitted("remote_dbsnp"), form.permitted("remote_metadata"),
-                        form.permitted("remote_fulltext"), lease=lease, spools=stack,
+                        form.values.get("sex"), form.values.get("age"), lease=lease, spools=stack,
                     )
         except BaseException:
             lease.release()
@@ -1415,9 +1309,6 @@ async def upload(
     name: str | None = None,
     sex: str | None = None,
     age: str | None = None,
-    remote_dbsnp: bool = False,
-    remote_metadata: bool = False,
-    remote_fulltext: bool = False,
     *, lease: admission.Lease | None = None, spools: ExitStack | None = None,
 ) -> dict[str, str]:
     if not file or not file.filename:
@@ -1434,9 +1325,7 @@ async def upload(
     inputs = [getattr(file, "size", None) or 0]
     if coverage is not None and coverage.filename:
         inputs.append(getattr(coverage, "size", None) or 0)
-    choices = Enrichment(remote_dbsnp, remote_metadata, remote_fulltext)
     job_dir = _job_dir(job_id)
-    permission_bytes = len(choices.encoded(job_dir))
     # Waiting for a cleanup or an activation integrity check must not block
     # the event loop. The executor callback may outlive a cancelled request.
     cancelled = threading.Event()
@@ -1453,9 +1342,9 @@ async def upload(
                     lease.release()
                     return
                 lease.directory = job_dir
-                # Include the directory and the fixed-size consent record
-                # before creating either. Unknown direct streams start at one block.
-                lease.input_room(1, permission_bytes, *inputs)
+                # Include the directory before creating it. Unknown direct streams
+                # start at one block.
+                lease.input_room(1, *inputs)
                 publication.reserve(UPLOADS, job_id, lease)
                 with _jobs_lock:
                     if cancelled.is_set():
@@ -1476,8 +1365,7 @@ async def upload(
     try:
         await asyncio.to_thread(reserve)
         assert lease is not None
-        lease.input_room(permission_bytes, *inputs)
-        choices.save(job_dir)
+        lease.input_room(*inputs)
         input_path = await _save_upload(file, job_dir, "input.vcf", "file")
         # Optional coverage/callability BED (e.g. mosdepth --quantize output): saved
         # as callable.bed[.gz] so the pipeline's `callable` phase ingests it before

@@ -11,8 +11,6 @@
   .banner { padding: .6rem .8rem; border-radius: 6px; margin: 1rem 0; }
   .banner.warn { background: #fff3cd; border: 1px solid #ffe08a; }
   .banner.ok { background: #e6f4ea; border: 1px solid #b7dfc2; }
-  #enrichment { margin: 1rem 0; }
-  #enrichment label { display: block; margin: .6rem 0; }
   form { margin: 1rem 0; }
   button { padding: .5rem 1rem; font-size: 1rem; cursor: pointer; }
   button:disabled { cursor: default; opacity: .5; }
@@ -75,18 +73,6 @@ compressed max.</p>
     </select>
     <input type="number" id="age" min="0" max="120" placeholder="Age">
   </fieldset>
-  <fieldset id="enrichment" disabled>
-    <legend>Remote literature lookups (optional)</legend>
-    Local indexes are used when available. Leave all boxes unchecked to keep
-    enrichment on this server. These identifiers can reveal genetic information.
-    <label><input type="checkbox" name="remote_dbsnp" autocomplete="off">
-      If neither local index exists, send variant IDs (rsIDs) to NCBI dbSNP to find papers.</label>
-    <label><input type="checkbox" name="remote_metadata" autocomplete="off">
-      Send article IDs (PMIDs) to NCBI PubMed for titles and abstracts.</label>
-    <label><input type="checkbox" name="remote_fulltext" autocomplete="off">
-      Fetch open-access full text. Send PMIDs to NCBI for ID conversion if needed
-      and PubMed Central IDs (PMCIDs) to the PMC archive on Amazon S3.</label>
-  </fieldset>
   <button type="submit" id="submit-btn">Upload &amp; annotate</button>
 </form>
 
@@ -114,9 +100,7 @@ const fileInput = document.getElementById('file');
 const selectionEl = document.getElementById('selection');
 const operationEl = document.getElementById('operation-message');
 const subjectInputs = Array.from(form.querySelectorAll('#subject-fields input, #subject-fields select'));
-const permissionInputs = Array.from(form.querySelectorAll('#enrichment input'));
-const draftInputs = [...subjectInputs, ...permissionInputs];
-const editVersions = new Map(draftInputs.map(input => [input, 0]));
+const editVersions = new Map(subjectInputs.map(input => [input, 0]));
 const resultBox = document.getElementById('result');
 const stepperEl = document.getElementById('stepper');
 const totalElapsedEl = document.getElementById('total-elapsed');
@@ -285,24 +269,18 @@ function syncControls() {
   submitBtn.disabled = submitting || cleaning || followedJob !== null;
   cleanBtn.disabled = submitting || cleaning;
   document.getElementById('subject-fields').disabled = !fileInput.files.length;
-  document.getElementById('enrichment').disabled = !fileInput.files.length;
 }
 
-for (const input of draftInputs) {
+for (const input of subjectInputs) {
   function markEdited() { editVersions.set(input, ++editVersion); }
   input.addEventListener('input', markEdited);
   input.addEventListener('change', markEdited);
 }
 
-function clearDraftInput(input) {
-  if (input.type === 'checkbox') input.checked = false;
-  else input.value = '';
-}
-
 fileInput.addEventListener('change', () => {
   fileVersion++;
   editVersion++;
-  draftInputs.forEach(clearDraftInput);
+  subjectInputs.forEach(input => { input.value = ''; });
   syncControls();
 });
 
@@ -390,7 +368,6 @@ const UPLOAD_UNAVAILABLE = new Set([
   'Upload worker configuration is invalid.',
   'Verify or migrate the active selection before uploading.',
   'Cannot verify upload storage. Check current status and storage before retrying.',
-  'Unable to save upload preferences.',
   'Unable to start the upload worker. Please retry.',
 ]);
 
@@ -436,8 +413,8 @@ form.addEventListener('submit', async (e) => {
   // An accepted or ambiguous upload consumes only its unchanged draft.
   // Leave newer edits intact, including edits that restored the old value.
   if (!rejection && submittedFileVersion === fileVersion) {
-    for (const input of draftInputs) {
-      if (submittedEdits.get(input) === editVersions.get(input)) clearDraftInput(input);
+    for (const input of subjectInputs) {
+      if (submittedEdits.get(input) === editVersions.get(input)) input.value = '';
     }
   }
 
@@ -476,7 +453,7 @@ cleanBtn.addEventListener('click', async () => {
   if (receipt?.ok === true && Number.isSafeInteger(receipt.removed) && receipt.removed >= 0) {
     if (editVersion === confirmedEditVersion) {
       form.reset();
-      draftInputs.forEach(clearDraftInput);
+      subjectInputs.forEach(input => { input.value = ''; });
     }
     operation('All upload jobs cleared.');
   } else if (result?.status === 409) {

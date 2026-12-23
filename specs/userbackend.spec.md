@@ -114,9 +114,9 @@ isolated test environment to exercise these boundaries.
 | `MAX_UPLOAD_BYTES` | 500 MiB | Hard upload size cap |
 | `CHUNK` | 1 MiB | Upload streaming chunk size |
 | `PIPELINE_TIMEOUT` | 2 h | Watchdog kill ceiling for the pipeline subprocess |
-| `LIT_TIMEOUT` | 6 h | Backstop per literature step (`_run_step`, §4.1) |
+| `LIT_TIMEOUT` | 6 h | Backstop for the literature step (`_run_step`, §4.1) |
 | `INSERT_BATCH` | 5000 | SQLite insert batch size |
-| `upload_jobs.Phase`, `upload_jobs.DISPLAY` | 11 worker phases, 11 display rows | Worker keys (§4) and ordered UI labels (§7) |
+| `upload_jobs.Phase`, `upload_jobs.DISPLAY` | 9 worker phases, 9 display rows | Worker keys (§4) and ordered UI labels (§7) |
 
 ## 2. HTTP endpoints
 
@@ -125,7 +125,7 @@ isolated test environment to exercise these boundaries.
 | `GET /` | Serve the single-page UI | 200 HTML | — |
 | `GET /connect` | Show the MCP address and client steps | 200 HTML | — |
 | `GET /health` | Check the GRCh37 reference bundle | 200 `{ok, commit, dbsnp_ready}` | — |
-| `POST /upload` | Reserve a job and save the inputs | 202 `{job_id}` | 400 invalid input, 408 timeout, 409 busy, 413 over cap, 422 missing required file or invalid flag, 503 unavailable, 507 capacity |
+| `POST /upload` | Reserve a job and save the inputs | 202 `{job_id}` | 400 invalid input, 408 timeout, 409 busy, 413 over cap, 422 missing required file, 503 unavailable, 507 capacity |
 | `GET /status/{job_id}` | Poll progress | 200 job JSON (§7) | 404 unknown job, 503 busy |
 | `GET /download/{job_id}/{artifact}` | Retrieve an eligible file | 200 or 206 | 404 unavailable, 409 busy, 416 unsatisfiable range, 503 temporary failure, 507 insufficient space |
 | `GET /current` | Distinguish progress from active selection | 200 `{job_id, active_job_id, selection_state}` | 503 busy |
@@ -142,12 +142,12 @@ isolated test environment to exercise these boundaries.
    reserve a server-generated UUID, create `uploads/<job_id>/` and register
    a queued job. Cancellation releases the reservation even when the
    request is still waiting for the lock.
-3. Save the per-job choices from §4.1. Stream each file in 1 MiB chunks
-   with a 500 MiB limit. Gzip magic bytes select the suffix for
-   `input.vcf[.gz]` and `callable.bed[.gz]`. Use the client filename for
-   display and attachment names. Empty input, cancellation or failure
-   during admission drops the pending bookmark before attempting to
-   remove the partial job. Count any residue against retention.
+3. Stream each file in 1 MiB chunks with a 500 MiB limit. Gzip magic bytes
+   select the suffix for `input.vcf[.gz]` and `callable.bed[.gz]`. Use the
+   client filename for display and attachment names. Empty input,
+   cancellation or failure during admission drops the pending bookmark
+   before attempting to remove the partial job. Count any residue against
+   retention.
 4. Submit `run_job` under the submission lock. The worker proceeds only if
    the queued reservation still exists and the intake bookmark has been
    promoted. Rejected submissions release the reservation. A failed
@@ -177,8 +177,8 @@ lock acquisition. Group charges by device, include allocation rounding,
 and compare unprivileged free bytes and inodes independently. Recheck
 before saving, child launches, database commits, publication and backup.
 Before creating the job directory, charge one allocation unit for the
-directory, the exact encoded permission record and the measured file and
-optional coverage part. Round each entry up separately to a whole block.
+directory and the measured file and optional coverage part. Round each
+entry up separately to a whole block.
 Within the per-job limit, keep the same 16 MiB and 32 inodes used by the
 worker for logs, reports, lock files and publication rollback, including a
 block of slack per reserved inode. Recount actual allocations before saving
@@ -201,13 +201,13 @@ conflicts with all three. Hold shared job locks through artifact streaming.
 | Untouched headroom per device | 1 GiB | 2,048 |
 
 Count all jobs including legacy, failed, interrupted and promised uploads.
-Keep at most **32** within **16 GiB and 16,384 inodes**. This adjusts the
-[worksheet](plans/upload-capacity.md) count to retain a full set of small
-permission and index combinations. The byte and inode ceilings still apply
-independently. Count both logical and allocated sizes conservatively. A
-pending job uses its full reservation exactly once. Reserve permanent
-refresh growth as well. Recount from disk on each admission, including
-residue after cancellation, death or partial cleanup. Never evict a job.
+Keep at most **32** within **16 GiB and 16,384 inodes**. This raises the
+[worksheet](plans/upload-capacity.md) count so that more small uploads can
+be retained. The byte and inode ceilings still apply independently. Count
+both logical and allocated sizes conservatively. A pending job uses its full
+reservation exactly once. Reserve permanent refresh growth as well. Recount
+from disk on each admission, including residue after cancellation, death or
+partial cleanup. Never evict a job.
 
 The supported service uses the shipped scripts and local Linux filesystems.
 The launcher sets a hard inherited file-size limit before each writer
@@ -215,11 +215,9 @@ starts. It divides remaining job bytes among the maximum possible files
 and reserves inodes first. Keep 16 MiB and 32 entries for control writes,
 logs, directories, locks and publication. Use up to eight growing files
 per step including the log, database, journal, staging files, reports and
-renames. Charge a separate XML for each input row and enforce that count.
-Limit full-text fetching to four workers. Run annotation on one CPU in
-single-pass mode to bound its intermediate files to the normalized data,
-two data/index pairs including final output and shell scratch. Archive
-creation has one destination. The refresh ceiling accounts separately for
+renames. Run annotation on one CPU in single-pass mode to bound its
+intermediate files to the normalized data, two data/index pairs including
+final output and shell scratch. The refresh ceiling accounts separately for
 database, journal or WAL and shared memory. A file limit counts from the
 start of the file, and the result of a whole genome with common annotations
 already exceeds such a share. Add the present size of the result to the limit
@@ -228,10 +226,9 @@ new file in such a step could therefore exceed its share. The shipped scripts
 write no such file, and the check after each step counts all of them. Python
 children keep SQLite temporary tables in memory. All child temp paths point
 at the job or refresh directory. An optional write or storage-limit failure
-stops activation. A limit reached by a literature child fails only its stage,
+stops activation. A limit reached by the literature child fails only its stage,
 because its files are all in a private directory. Remove them and keep the
-genome. A whole genome can cite more articles than one job may hold as full
-text. The recheck before publication still stops an upload when the volume is
+genome. The recheck before publication still stops an upload when the volume is
 short. The worker has a 24-hour overall deadline in addition to individual
 step timeouts.
 
@@ -250,16 +247,15 @@ retention obligations before deliberately clearing anything. On 503
 verify ownership, selection and storage. Check current status after a
 disconnect. Startup takes the volume lock before journal and snapshot
 recovery. Reprocess interrupted jobs from verified originals with fresh
-subject details and permissions. Never replay a bookmark automatically.
+subject details. Never replay a bookmark automatically.
 
 ## 4. Job lifecycle (`run_job`, on the worker thread)
 
 A job moves from `queued` to `running` and ends in `done` or `error`.
-After `preparing`, the worker can record 11 phase outcomes in this order.
+After `preparing`, the worker can record nine phase outcomes in this order.
 
 `normalize` → `annotate` → `build_db` → `callable` → `catalogs` →
-`prs_precompute` → `allele_freq` → `genome_summary` → `pmids` → `metadata` →
-`fulltext`.
+`prs_precompute` → `allele_freq` → `genome_summary` → `pmids`.
 
 The coordinator marks the live phase `done` only after publication succeeds.
 An uncaught phase error or failed publication ends the job in `error` and
@@ -300,7 +296,7 @@ leaves the live phase at the last step reached.
    estimator may skip when there is no usable depth or filtered call. Catalog
    preparation, score precomputation, allele frequencies and stored summary
    statistics are best-effort.
-9. Run the eligible literature steps (§4.1). An optional stage can fail
+9. List the cited papers (§4.1). This optional stage can fail
    without preventing publication of a valid genome.
 10. Store a complete outcome record in the pending result when available (§7).
     A storage failure, including a failed outcome write or exhausted capacity
@@ -309,27 +305,21 @@ leaves the live phase at the last step reached.
 
 ### 4.1 Literature pipeline
 
-Each upload accepts three independent multipart booleans. All default to
-false. `upload_jobs.Enrichment` records the job ID and choices in
-`enrichment.json` before submission. Each attempt reloads the record.
-Missing, malformed, incomplete or mismatched records grant no remote
-access. This includes duplicate keys and values of the wrong type.
-
-| Field | When enabled | Identifiers sent |
-|---|---|---|
-| `remote_dbsnp` | Use dbSNP links only if neither local index exists | rsIDs to NCBI |
-| `remote_metadata` | Fetch article metadata for resolved papers | PMIDs to NCBI PubMed |
-| `remote_fulltext` | Resolve missing identifiers and retrieve open-access XML | PMIDs to NCBI for conversion when needed, PMCIDs to the PMC archive on Amazon S3 |
+An upload reads only the catalogs prepared on the server and contacts no
+literature service, because rsIDs and PMIDs reveal which variants a person
+carries. The upload form has no option to change this.
 
 `rsid_to_pmid.py` combines available LitVar and SNPedia indexes and
 deduplicates matches. It can use allele-compatible IDs from the local loci
-catalog. A local miss is final. Without an index or permission for the
-fallback, the worker skips the lookup. Neither a local hit nor one remote
-permission enables another stage. `pmid_metadata.py` and `pmc_fulltext.py`
-require verified PMIDs and can run independently. Full text can reuse
-verified metadata. A stored PMCID or DOI comes from the article's own ID
-list, never from the works it cites, because the PMCID selects the text
-that is downloaded. An explicit no-hit remains distinct from a failed lookup.
+catalog. A local miss is final. Without an index the worker skips the lookup.
+An explicit no-hit remains distinct from a failed lookup.
+
+Titles, abstracts, citation grades and full texts come from the shared article
+catalog when a client asks a question. The operator prepares it with
+`pmid_metadata.py` and `pmc_fulltext.py`
+([deployment guide](../DEPLOY.md#article-catalog-prepare-and-refresh)). A
+stored PMCID or DOI comes from the article's own ID list, never from the works
+it cites, because the PMCID selects the text that is downloaded.
 
 The worker passes `--skip-sites` to `prepare_catalogs.py` and prevents
 SNPedia copy, removal and replacement. Operators prepare frequency sites
@@ -337,13 +327,14 @@ and genosets offline. A required derivation fails the optional catalog step. A c
 independent of literature processing. Standalone operator scripts have
 their own command-line behavior.
 
-Each literature child writes a private output and a request report. The
-worker checks the exit status, counts and output contents before moving
-verified files into place. A partial batch can exit zero and still fail
-verification. A failed archive withholds the full-text manifest and archive
-together. The pending genome records stage status, counts and file signatures
+The literature child writes a private output and a request report. The
+worker checks the exit status, counts and output contents before moving the
+verified file into place. A partial batch can exit zero and still fail
+verification. The pending genome records stage status, counts and file signatures
 in `meta.literature_v1`. This evidence becomes visible with publication.
 Status, downloads and MCP require the same proof for job-local files.
+Results from earlier releases can also hold their own article metadata and full
+texts. Those stay available under their recorded proofs.
 Relocation or changes to a file can invalidate its signature. Reprocess the
 affected outputs on the target volume. Shared external mirrors remain separate.
 
@@ -395,7 +386,7 @@ Operators still need the installation checksums and release versions.
 - Count each row with at least one matched dbSNP rsID once. Store the first
   canonical rsID in `variants.rsid` and index additional IDs in
   `variant_aliases`. Only matched IDs or independent allele-compatible local
-  catalog placements may initiate literature requests.
+  catalog placements may enter the paper lookup.
 
 - Checks for exactly one sample even when called outside the web worker.
   Reads the header to determine which FORMAT tags are present and builds a
@@ -470,7 +461,7 @@ Response JSON:
 {
   "job_id": "...",
   "state": "queued|running|done|error",
-  "phase": "preparing|normalize|annotate|build_db|callable|catalogs|prs_precompute|allele_freq|genome_summary|pmids|metadata|fulltext|done",
+  "phase": "preparing|normalize|annotate|build_db|callable|catalogs|prs_precompute|allele_freq|genome_summary|pmids|done",
   "message": "string",
   "phases": [
     {"key":"normalize","label":"Normalize","status":"done|active|pending|failed|skipped|timeout|unknown","elapsed": 1.7},
@@ -482,17 +473,15 @@ Response JSON:
     {"key":"prs_precompute","label":"PRS precompute","status":"...","elapsed": 2.4},
     {"key":"allele_freq","label":"Allele frequencies","status":"done","elapsed": 0.6},
     {"key":"genome_summary","label":"Genome summary","status":"timeout","elapsed": 10.1},
-    {"key":"pmids","label":"Find PubMed IDs","status":"...","elapsed": 3.2},
-    {"key":"metadata","label":"PubMed metadata","status":"...","elapsed": 18.4},
-    {"key":"fulltext","label":"Full text","status":"...","elapsed": 570.1}
+    {"key":"pmids","label":"Find PubMed IDs","status":"...","elapsed": 3.2}
   ],
-  "elapsed_total": 616.0,
+  "elapsed_total": 27.5,
   "log_tail": "",
-  "downloads": ["sqlite","vcf","pmids","pubmed","fulltext"]
+  "downloads": ["sqlite","vcf","pmids"]
 }
 ```
 
-`upload_jobs.phase_view` displays all eleven phases in worker order. Queued
+`upload_jobs.phase_view` displays all nine phases in worker order. Queued
 jobs without a start time have no rows. The live projection reads the job
 snapshot under the registry lock. Each explicit outcome wins. The two
 optional builders `allele_freq` and `genome_summary` distinguish `timeout`
@@ -502,13 +491,14 @@ without an outcome is pending until it starts, active while running, done
 when a later phase starts or failed when the job errors during it.
 
 Before activation, the worker stores `upload_phases_v1` in the pending SQLite
-`meta` table. It contains only the eleven outcomes and a digest binding the
+`meta` table. It contains only the nine outcomes and a digest binding the
 job ID to the result file's device and inode. The write uses the same service
 capacity and database page limits as publication. Only a published result
 with matching publication metadata and a complete, correctly bound record
 of at most 2048 bytes can supply restart outcomes. Interrupted, legacy,
-invalid and incomplete records yield eleven `unknown` rows, as do restored
-copies with a changed device or inode. This digest identifies a file within
+invalid and incomplete records yield nine `unknown` rows, as do restored
+copies with a changed device or inode. Results from earlier releases also
+record `metadata` and `fulltext`. Those two are ignored. This digest identifies a file within
 the trusted volume. It does not authenticate data from untrusted storage.
 
 Recovery leaves `phase` empty, every `elapsed` and `elapsed_total` null and
@@ -543,6 +533,7 @@ a small `_ARTIFACTS` registry (key → job-dir file + media type + name suffix):
 | `pubmed`   | `pubmed.sqlite`      | `<stem>.pubmed.sqlite` | `application/x-sqlite3` |
 | `fulltext` | `fulltext.tgz`       | `<stem>.fulltext.tgz`  | `application/gzip` |
 
+Only results from earlier releases can hold `pubmed` and `fulltext`.
 Only completed jobs qualify. Unknown keys, pending jobs and missing or
 unverified artifacts return 404. Recheck eligibility on each request.
 A publication can remain downloadable by ID after another job becomes active.
@@ -612,19 +603,17 @@ and requires the uploader schema and valid GRCh37 build metadata. See the
 uploads/<job_id>/
 ├── input.vcf[.gz]            # the uploaded file (server-named)
 ├── callable.bed[.gz]         # supplied coverage, when present
-├── enrichment.json           # recorded outbound permissions
-├── .literature-*/            # private request reports and staged work
+├── .literature-*/            # private request report and staged work
 ├── .sqlite-export-*/         # private backup under construction
 ├── run.log                   # combined pipeline + parse + literature log
 ├── input.rsid.vcf.gz(+.tbi)  # annotated VCF (downloadable: vcf)
 ├── result.sqlite             # parsed variants DB (downloadable: sqlite)
-├── pmids.tsv                 # rsid_to_pmid output (downloadable: pmids)
-├── pubmed.sqlite             # pmid_metadata output (downloadable: pubmed)
-├── fulltext/                 # pmc_fulltext: PMC<id>.xml + manifest.sqlite
-└── fulltext.tgz              # tarball of fulltext/ (downloadable: fulltext)
+└── pmids.tsv                 # rsid_to_pmid output (downloadable: pmids)
 ```
 
-The literature files are present only when those steps ran and produced output.
+`pmids.tsv` is present only when the lookup ran and produced output. Results from
+earlier releases can also hold `enrichment.json`, `pubmed.sqlite`, `fulltext/`
+(PMC<id>.xml + manifest.sqlite) and `fulltext.tgz`.
 `annotate_vcf.sh` uses private scratch inside the job directory. A killed
 worker can leave charged intermediate files there.
 
@@ -636,6 +625,7 @@ ref/    GRCh37_chr.fa.gz(+.fai/.gzi)        # reference genome (prepare_referenc
 data/   litvar_rsid2pmid.sqlite             # text-mined rsID→PMID index (build_litvar.py)
         snpedia_rsid2pmid.sqlite            # curated rsID→PMID index (build_snpedia.py)
         snpedia_mirror.sql.gz               # SNPedia source dump (build_snpedia.py input)
+        pubmed.sqlite, fulltext/            # shared article catalog (pmid_metadata.py, pmc_fulltext.py)
 ```
 
 
@@ -650,7 +640,5 @@ See [usage logging and retention](../DEPLOY.md#usage-logs-and-retention).
 ## 12. Known limitations
 
 There is no automatic eviction, per-job deletion, job-history API or
-interactive cancellation. The UI polls for progress. A large optional
-literature run can occupy the single worker for hours. If configured,
-literature children inherit the operator's `NCBI_EMAIL` and `NCBI_API_KEY`.
-Supplying those credentials does not grant any upload permission.
+interactive cancellation. The UI polls for progress. An upload never extends
+the shared article catalog.

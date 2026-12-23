@@ -520,6 +520,26 @@ class SessionScopeTests(unittest.IsolatedAsyncioTestCase):
                          ["descriptors"][0]["descriptor"], "Shared Humans")
         self.stale(await tools.query_variant(rsid="rs2"))
 
+    async def test_shared_articles_serve_every_upload(self):
+        """An upload brings no articles. Without the shared full-text list a keyword
+        search finds nothing, although the prepared articles are on the server."""
+        from mcp_server import tools
+        from tests.test_tools import _build_manifest
+
+        (self.root / "data/fulltext").mkdir(parents=True)
+        corpus(self.root / "data/pubmed.sqlite", "Shared")
+        _build_manifest(self.root / "data/fulltext/manifest.sqlite")
+        for job in (self.alpha, self.beta):
+            for name in ("pubmed.sqlite", "fulltext/manifest.sqlite"):
+                (job / name).unlink()
+        publication.publish(self.alpha)
+        self.initialize()
+        initial = await tools.search_literature(**self.search)
+        self.assertEqual(initial.total_matches, 2)
+        self.assertEqual(initial.articles[0].title, "Shared pagingdoc one")
+        publication.publish(self.beta)
+        self.assertEqual(await tools.search_literature(**self.search), initial)
+
     async def test_explicit_corpus_and_manifest_are_usable_without_genome(self):
         from mcp_server import resources, tools
         from tests.test_tools import _build_manifest

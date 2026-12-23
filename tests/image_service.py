@@ -32,33 +32,32 @@ SYMLINK_TARGET = Path("/data/symlink-target")
 A = fixture.INPUT_VCF.replace("chr1,length=15>", f"chr1,length={fixture.GRCH37_CHR1_LENGTH}>")
 B = A.replace("\tA\tG\t60", "\tA\tT\t60").replace("0/1:30", "1/1:30")
 # Catalogs are seeded, PRS absent, and the local PMID index deliberately has no hits.
-LEGACY_PHASES = [
+PHASES = [
     ("normalize", "Normalize", "done"),
     ("annotate", "Annotate rsIDs", "done"),
     ("build_db", "Build database", "done"),
     ("callable", "Callable regions", "done"),
     ("catalogs", "Prepare catalogs", "skipped"),
     ("prs_precompute", "PRS precompute", "skipped"),
+    ("allele_freq", "Allele frequencies", "done"),
+    ("genome_summary", "Genome summary", "done"),
     ("pmids", "Find PubMed IDs", "done"),
-    ("metadata", "PubMed metadata", "skipped"),
-    ("fulltext", "Full text", "skipped"),
 ]
-PHASES = [*LEGACY_PHASES[:6],
-          ("allele_freq", "Allele frequencies", "done"),
-          ("genome_summary", "Genome summary", "done"),
-          *LEGACY_PHASES[6:]]
+LEGACY_PHASES = [*PHASES[:6], *PHASES[8:],
+                 ("metadata", "PubMed metadata", "skipped"),
+                 ("fulltext", "Full text", "skipped")]
 
 
-def check_projection(status, *, layout="current-11", recovered=False, unknown=False):
+def check_projection(status, *, layout="current-9", recovered=False, unknown=False):
     """Use the declared fixture, never choose an oracle from the observed rows."""
-    assert layout in ("current-11", "legacy-9")
-    if layout == "current-11":
+    assert layout in ("current-9", "legacy-9")
+    if layout == "current-9":
         assert status["log_tail"] == ""
         expected = PHASES
     else:
         expected = [] if recovered else LEGACY_PHASES
     if unknown:
-        assert recovered and layout == "current-11"
+        assert recovered and layout == "current-9"
         expected = [(key, label, "unknown") for key, label, _ in PHASES]
     assert status["phase"] == ("" if recovered else "done")
     rows = [(row["key"], row["label"], row["status"]) for row in status["phases"]]

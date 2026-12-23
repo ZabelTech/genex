@@ -465,8 +465,6 @@ class EvidenceReview(unittest.TestCase):
         self.enterContext(chdir(self.root))
 
         def offline(job, phase, log_path, job_dir, log, script, *args):
-            if phase != "pmids":
-                return "skipped"
             self.assertIn("--snpedia-db", args)  # local only
             self.assertEqual(rsid_to_pmid.main(list(args)), 0)
             return "done"

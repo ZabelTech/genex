@@ -92,14 +92,11 @@ populations and assay types.
 
 ## Data leaving the server
 
-Upload processing and tool data lookups use local files by default. Each
-upload can independently allow these literature requests.
-
-| Upload permission | Data and destination |
-| --- | --- |
-| `remote_dbsnp` | rsIDs to NCBI dbSNP when both local paper indexes are absent |
-| `remote_metadata` | PMIDs to NCBI PubMed |
-| `remote_fulltext` | PMIDs to the NCBI ID Converter as needed and PMCIDs to PMC Open Access on Amazon S3 |
+Upload processing and tool data lookups read only the catalogs prepared on
+the server. Neither sends anything about the genome to another service. The
+operator fetches the shared articles by hand. That step sends article IDs to
+NCBI and Amazon S3, and they reveal which variants a person carries.
+[Article catalog](DEPLOY.md#article-catalog-prepare-and-refresh)
 
 A configured keep-awake request separately contacts the app's health URL.
 MCP responses go to the connected client and downloads to the requesting
@@ -107,8 +104,8 @@ browser or client. Review their data handling before using personal genomes.
 The usage log records call metadata on disk and omits argument values by
 default. [Usage logs and retention](DEPLOY.md#usage-logs-and-retention)
 
-The assistant controls its own web search outside the server's upload
-permissions and visibility. Genoscope asks it to skip search by default and
+The assistant controls its own web search outside the server's control
+and visibility. Genoscope asks it to skip search by default and
 to send only a general public topic if it can do so without sharing personal
 context. Keep raw tool outputs, genotypes, coordinates, variant and subject
 identifiers, quoted unique text and combinations that identify a person out of

@@ -108,16 +108,14 @@ class Browser:
         node = self.cdp("DOM.querySelector", nodeId=root, selector="#file")["nodeId"]
         self.cdp("DOM.setFileInputFiles", files=[str(file)], nodeId=node)
 
-    def fields(self, name, sex, age, permission):
+    def fields(self, name, sex, age):
         values = json.dumps(dict(name=name, sex=sex, age=age))
         self.js(f"""for (const [id, value] of Object.entries({values})) {{
             const el = document.getElementById(id);
             el.value = value;
             el.dispatchEvent(new Event('input', {{bubbles: true}}));
             el.dispatchEvent(new Event('change', {{bubbles: true}}));
-        }}
-        document.querySelector('[name="{permission}"]').click();
-        """)
+        }}""")
 
     def enter(self, selector):
         self.js(f"document.querySelector({json.dumps(selector)}).focus()")
@@ -151,8 +149,7 @@ class Browser:
                    "completed job matching verified selection")
 
     def draft(self):
-        return self.js("""['name', 'sex', 'age'].map(id => document.getElementById(id).value)
-                       .concat(document.querySelectorAll('#enrichment input:checked').length)""")
+        return self.js("['name', 'sex', 'age'].map(id => document.getElementById(id).value)")
 
     def assert_cleared(self):
         assert self.js("document.querySelector('#selection').textContent.includes('cleared')"), \
@@ -203,8 +200,7 @@ def backend(root):
     ref.mkdir()
     _build_reference(ref / "GRCh37_chr.fa", chr1_length=GRCH37_CHR1_LENGTH)
     _build_dbsnp(ref / "dbsnp_GRCh37_chr.vcf", CATALOG_VCF)
-    # Real upload, annotation, publication, and MCP. Omit optional enrichment
-    # even when the synthetic subject authorizes it.
+    # Real upload, annotation, publication, and MCP. Omit optional enrichment.
     with patch.object(config, "SCRIPT_DIR", root), patch.object(webapp, "UPLOADS", root / "uploads"), \
             patch.object(webapp._Upload, "enrich", return_value=""), \
             socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
@@ -237,21 +233,17 @@ def current(http):
     return http.get("/current").raise_for_status().json()
 
 
-def permissions(root, job):
-    return webapp.Enrichment.load(root / "uploads" / job)
-
-
 def first_upload(browser, http, root, *, check_pending=False):
     a = root / "a.vcf"
     a.write_text(UPLOAD_VCF)
     browser.file(a)
-    browser.fields("Synthetic Alpha", "female", "36", "remote_metadata")
+    browser.fields("Synthetic Alpha", "female", "36")
     if check_pending:
         browser.js("probe.hold['/upload'] = 'releaseUpload'")
     browser.enter("#name")
     request = browser.request("/upload", 202)
     job = request["job"]
-    assert request["fields"] == ["age", "name", "remote_metadata", "sex"]
+    assert request["fields"] == ["age", "name", "sex"]
     if check_pending:
         browser.until("!!probe.releaseUpload", "held upload response")
         # Editing back to the same value still marks the field as newly entered.
@@ -268,11 +260,10 @@ def first_upload(browser, http, root, *, check_pending=False):
         browser.until("!document.querySelector('#submit-btn').disabled", "completed first upload")
         assert browser.js("probe.requests.filter(r => r.path === '/upload').length") == 1
         assert browser.js("document.querySelector('#name').value") == "Synthetic Alpha"
-        assert browser.draft() == ["Synthetic Alpha", "", "", 0]
+        assert browser.draft() == ["Synthetic Alpha", "", ""]
     browser.done(job)
     assert current(http)["active_job_id"] == job
     summary(http, ("Synthetic Alpha", "female", "36"), "0/1")
-    assert permissions(root, job) == webapp.Enrichment(False, True, False)
     return job
 
 
@@ -287,7 +278,6 @@ def second_upload(browser, http, root):
     assert current(http)["active_job_id"] == job
     summary(http, None, "1/1")
     assert request["fields"] == [], "File B unexpectedly inherited multipart fields"
-    assert permissions(root, job) == webapp.Enrichment(False, False, False)
     return job
 
 
@@ -320,7 +310,7 @@ def rejection_and_retry(browser, root):
     candidate = root / "retry.vcf"
     candidate.write_text(UPLOAD_VCF)
     browser.file(candidate)
-    browser.fields("Synthetic Retry", "other", "200", "remote_dbsnp")
+    browser.fields("Synthetic Retry", "other", "200")
     before = browser.js("probe.requests.filter(r => r.path === '/upload').length")
     browser.enter("#age")
     assert browser.js("probe.requests.filter(r => r.path === '/upload').length") == before
@@ -330,7 +320,7 @@ def rejection_and_retry(browser, root):
     browser.enter("#age")
     browser.request("/upload", 400, count=2)
     browser.until("!document.querySelector('#submit-btn').disabled", "invalid value rejection")
-    assert browser.draft() == ["Synthetic Retry", "other", "1e2", 1]
+    assert browser.draft() == ["Synthetic Retry", "other", "1e2"]
     browser.js("document.querySelector('#age').value = '0'")
 
 
@@ -371,8 +361,8 @@ def cleanup_with_late_responses(browser, url, http, root):
         next_file = root / "next.vcf"
         next_file.write_text(UPLOAD_VCF.replace("0/1:30:99", "1/1:30:99"))
         browser.file(next_file)
-        assert browser.draft() == ["", "", "", 0]
-        browser.fields("Synthetic Next", "male", "55", "remote_fulltext")
+        assert browser.draft() == ["", "", ""]
+        browser.fields("Synthetic Next", "male", "55")
         browser.js("probe.releaseUpload()")
         browser.request(f"/status/{job}", 200)
         browser.until("!document.querySelector('#clean-btn').disabled", "cleanup button enabled")
@@ -390,8 +380,7 @@ def cleanup_with_late_responses(browser, url, http, root):
         browser.until("!!probe.releaseStatus", "held terminal poll")
         assert http.get(status_path).raise_for_status().json()["state"] == "done"
         summary(http, ("Synthetic Retry", "other", "0"), "0/1")
-        assert permissions(root, job) == webapp.Enrichment(True, False, False)
-        assert browser.draft() == ["Synthetic Next", "male", "55", 1]
+        assert browser.draft() == ["Synthetic Next", "male", "55"]
 
         # A lost cleanup reply followed by a failed state refresh must hide the
         # old job even when its real, already received terminal poll arrives.
@@ -407,7 +396,7 @@ def cleanup_with_late_responses(browser, url, http, root):
         assert browser.js("document.querySelector('#ready').hidden && "
                           "document.querySelector('#result').hidden")
         assert browser.js("document.querySelector('#selection').textContent.includes('Could not verify')")
-        assert browser.draft() == ["Synthetic Next", "male", "55", 1]
+        assert browser.draft() == ["Synthetic Next", "male", "55"]
 
     # Reconciliation can locate an accepted upload with a lost reply. It
     # follows the job without another POST and consumes its submitted draft.
@@ -417,9 +406,8 @@ def cleanup_with_late_responses(browser, url, http, root):
     browser.done(last)
     assert current(http)["active_job_id"] == last
     summary(http, ("Synthetic Next", "male", "55"), "1/1")
-    assert permissions(root, last) == webapp.Enrichment(False, False, True)
     assert browser.js("probe.requests.filter(r => r.path === '/upload').length") == 4
-    assert browser.draft() == ["", "", "", 0]
+    assert browser.draft() == ["", "", ""]
 
     # Include the success path and verify the server's state after reload.
     browser.confirm_clean(True)
@@ -444,7 +432,7 @@ def ambiguous_responses(browser, url, http, root):
         if previous:
             browser.done(previous)
         browser.file(fixture)
-        browser.fields("Synthetic Reply", "other", "20", "remote_metadata")
+        browser.fields("Synthetic Reply", "other", "20")
         browser.js("probe.replace['/upload'] = " + json.dumps(
             {"status": response_status, "body": response_body}))
         browser.enter("#name")
@@ -452,36 +440,35 @@ def ambiguous_responses(browser, url, http, root):
         browser.done(job)
         assert current(http)["active_job_id"] == job
         previous = job
-        assert browser.draft() == ["", "", "", 0]
+        assert browser.draft() == ["", "", ""]
         assert browser.js("probe.requests.filter(r => r.path === '/upload').length") == 1
         assert browser.js("document.querySelector('#operation-message').textContent.includes('Could not confirm')")
 
     browser.navigate(url)
     browser.done(previous)
     browser.file(fixture)
-    browser.fields("Synthetic Refusal", "male", "21", "remote_dbsnp")
+    browser.fields("Synthetic Refusal", "male", "21")
     with webapp.admission.hold(webapp.UPLOADS, "upload"):
         browser.enter("#name")
         browser.request("/upload", 409)
         browser.until("!document.querySelector('#submit-btn').disabled", "busy refusal")
-        assert browser.draft() == ["Synthetic Refusal", "male", "21", 1]
+        assert browser.draft() == ["Synthetic Refusal", "male", "21"]
     with patch.object(webapp.admission, "probe", return_value=(0, 0, 4096)):
         browser.enter("#name")
         browser.request("/upload", 507)
         browser.until("!document.querySelector('#submit-btn').disabled", "retention refusal")
-        assert browser.draft() == ["Synthetic Refusal", "male", "21", 1]
+        assert browser.draft() == ["Synthetic Refusal", "male", "21"]
         assert browser.js("document.querySelector('#operation-message').textContent.includes('backups')")
         assert current(http)["active_job_id"] == previous
-    with patch.object(webapp.Enrichment, "save", side_effect=PermissionError):
+    with patch.object(webapp, "_save_upload", side_effect=PermissionError):
         browser.enter("#name")
         browser.request("/upload", 503)
         browser.until("!document.querySelector('#submit-btn').disabled", "definitive 503 refusal")
-        assert browser.draft() == ["Synthetic Refusal", "male", "21", 1]
+        assert browser.draft() == ["Synthetic Refusal", "male", "21"]
     browser.enter("#name")
     retry = browser.request("/upload", 202)["job"]
     browser.done(retry)
     summary(http, ("Synthetic Refusal", "male", "21"), "0/1")
-    assert permissions(root, retry) == webapp.Enrichment(True, False, False)
     print("PASS malformed acceptance, opaque gateway error, definitive 503 and retry")
 
 
@@ -489,7 +476,7 @@ def cleanup_without_receipt(browser, http, root):
     fixture = root / "draft.vcf"
     fixture.write_text(UPLOAD_VCF)
     browser.file(fixture)
-    browser.fields("Synthetic Draft", "other", "24", "remote_metadata")
+    browser.fields("Synthetic Draft", "other", "24")
     invalid_receipts = ["<html>Gateway page</html>", '{"ok": true, "removed": "0"}']
     for count, body in enumerate(invalid_receipts, start=1):
         browser.js("probe.replace['/clean'] = " + json.dumps({"status": 200, "body": body}))
@@ -501,14 +488,14 @@ def cleanup_without_receipt(browser, http, root):
         assert browser.js("document.querySelector('#operation-message').textContent.includes('Could not confirm')"), \
             "An HTTP 200 without a valid receipt must not claim cleanup success"
         assert browser.js("document.querySelector('#file').files.length") == 1
-        assert browser.draft() == ["Synthetic Draft", "other", "24", 1]
+        assert browser.draft() == ["Synthetic Draft", "other", "24"]
 
     browser.confirm_clean(True)
     browser.request("/clean", 200, count=3)
     browser.until("!document.querySelector('#clean-btn').disabled", "cleanup with valid receipt")
     assert browser.js("document.querySelector('#operation-message').textContent.includes('jobs cleared')")
     assert browser.js("document.querySelector('#file').files.length") == 0
-    assert browser.draft() == ["", "", "", 0]
+    assert browser.draft() == ["", "", ""]
     print("PASS invalid cleanup receipts preserve the draft and a valid receipt clears it")
 
 
@@ -563,7 +550,7 @@ def optional_outcomes(browser, url, http, root):
         for phase in webapp.Phase:
             if phase in targets:
                 worker.step(phase, "synthetic.py")
-            elif phase in webapp.LIT_SCRIPTS or phase in ("catalogs", "prs_precompute"):
+            elif phase in ("catalogs", "prs_precompute", "pmids"):
                 webapp._finish_phase(worker.job_id, phase, "skipped")
         return ""
 
@@ -611,7 +598,7 @@ def optional_outcomes(browser, url, http, root):
         browser.navigate(url)
         browser.done(job)
         assert browser.js("""[...document.querySelectorAll('#stepper .outcome')].map(e => e.textContent)""") == [
-            "Unknown"] * 11
+            "Unknown"] * 9
         assert browser.js("document.querySelector('#total-elapsed').textContent") == ""
         assert browser.js("[...document.querySelectorAll('#downloads a')].map(a => a.pathname)") == paths
     print("PASS independent builder failures, exceptions, timeouts, skips, success and unknown on reload")
@@ -631,7 +618,7 @@ def run_case(browser, url, http, root, case):
     job = first_upload(browser, http, root, check_pending=case == "all")
     if case in {"identity", "all"}:
         job = second_upload(browser, http, root)
-        print("PASS independent subjects, permissions and genotypes")
+        print("PASS independent subjects and genotypes")
     if case in {"cancel", "all"}:
         before = browser.js("probe.requests.length")
         browser.confirm_clean(False)

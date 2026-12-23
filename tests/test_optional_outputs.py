@@ -10,11 +10,10 @@ import subprocess
 import tempfile
 import unittest
 from contextlib import chdir, closing
+from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import patch
 
-import pmc_fulltext
-import pmid_metadata
 import rsid_to_pmid
 import webapp
 from mcp_server import admission, artifacts, config, publication, tools
@@ -23,25 +22,10 @@ from tests.test_publication_sessions import corpus, stage
 
 
 def successful_step(script, args):
-    """Provide outputs to worker-order tests that stub the child processes."""
-    if script not in webapp.LIT_SCRIPTS.values():
-        return
-    report = args[args.index("--report") + 1]
-    work = Path(report).parent
-    counts = artifacts.Counts(1, 1, 0, 0)
+    """Provide the PMID list to worker-order tests that stub the child processes."""
     if script == "rsid_to_pmid.py":
-        (work / "pmids.tsv").write_text("rsid\tpmid\tsource\nrs10\t1\tsnpedia\n")
-    elif script == "pmid_metadata.py":
-        with closing(sqlite3.connect(work / "pubmed.sqlite")) as db, db:
-            db.executescript(pmid_metadata.DDL)
-            db.execute("INSERT INTO articles(pmid,raw_xml) VALUES ('1','<Article/>')")
-    else:
-        (work / "fulltext").mkdir()
-        with closing(sqlite3.connect(work / "fulltext/manifest.sqlite")) as db, db:
-            db.executescript(pmc_fulltext.DDL)
-            db.execute("INSERT INTO fulltext(pmid,status) VALUES ('1','no_pmcid')")
-        counts = artifacts.Counts(1, 0, 1, 0)
-    counts.write(report)
+        Path(args[args.index("-o") + 1]).write_text("rsid\tpmid\tsource\nrs10\t1\tsnpedia\n")
+        artifacts.Counts(1, 1, 0, 0).write(args[args.index("--report") + 1])
 
 
 class OptionalOutputs(unittest.TestCase):
@@ -100,13 +84,12 @@ class OptionalOutputs(unittest.TestCase):
                     self.assertEqual(asyncio.run(tools.search_literature(query="pagingdoc")).total_matches, 0)
 
     def process(self, fault="none"):
-        """Real child entry points against fake upstream services."""
+        """The real child entry point against a local index."""
         name = f"job-{fault}"
         job = webapp.UPLOADS / name
         with publication.writer(job.parent):
             publication.reserve(job.parent, name)
         job.mkdir()
-        webapp.Enrichment(True, True, True).save(job)
         with closing(sqlite3.connect(job / "result.sqlite")) as db, db:
             db.executescript(webapp.DDL + CATALOG_META)
             db.execute("INSERT INTO meta VALUES ('build','GRCh37')")
@@ -114,143 +97,83 @@ class OptionalOutputs(unittest.TestCase):
             db.executemany("INSERT INTO variants (chrom,pos,ref,alt,rsid,rsid_status) "
                            "VALUES ('1',?,'A','T',?,'matched')",
                            [(1, "rs1"), (2, "rs2")])
-        self.codes = {}
+        index = self.root / "index.db"
+        index.unlink(missing_ok=True)
+        with closing(sqlite3.connect(index)) as db, db:
+            db.execute("CREATE TABLE rsid2pmid(rsid TEXT,pmid TEXT)")
+            if fault != "no-hit":
+                db.execute("INSERT INTO rsid2pmid VALUES ('rs1','125')")
         self.work = None
 
         def step(job_id, phase, log_path, directory, script, *args):
-            self.work = Path(args[args.index("--report") + 1]).parent
+            output = Path(args[args.index("-o") + 1])
+            self.work = output.parent
             webapp._enter_phase(job_id, phase)
             with chdir(directory):
-                if phase == "pmids":
-                    rc = rsid_to_pmid.main(list(args))
-                elif phase == "metadata":
-                    if fault == "interrupted":
-                        # Simulate the child dying after committing its first batch.
-                        path = self.work / "pubmed.sqlite"
-                        with closing(sqlite3.connect(path)) as db, db:
-                            db.executescript(pmid_metadata.DDL)
-                            db.execute("INSERT INTO articles(pmid) VALUES ('125')")
-                        raise subprocess.TimeoutExpired(script, 1)
-                    rc = pmid_metadata.main(list(args))
-                    if fault == "limit":
-                        raise admission.Full("child work")
-                else:
-                    rc = pmc_fulltext.main(list(args))
-            self.codes[phase] = rc
-            return rc
+                code = rsid_to_pmid.main(list(args))
+            if fault == "timeout":
+                raise subprocess.TimeoutExpired(script, 1)
+            if fault == "limit":
+                raise admission.Full("child work")
+            if fault == "truncated":
+                output.write_text("".join(output.read_text().splitlines(keepends=True)[:-1]))
+            return code
 
-        def lookup(url, **kwargs):
-            if "elink.fcgi" not in url:
-                if fault == "interrupted":
-                    raise TimeoutError("converter failed")
-                return {"records": [{"pmid": n, "pmcid": f"PMC{n}"} for n in ("125", "126")]}
-            if fault == "pmids" and "id=2" in url:
-                raise TimeoutError("unanswered rsID")
-            return {"linksets": [{"ids": [n], "linksetdbs": [] if fault == "no-hit" else
-                                   [{"linkname": "snp_pubmed", "links": [124 + n]}]}
-                                  for n in (1, 2) if f"id={n}" in url]}
-
-        def request(url, data, **kwargs):
-            n = data["id"]
-            if fault == "metadata" and n == "126":
-                raise TimeoutError("efetch failed")
-            return (f"<PubmedArticleSet><PubmedArticle><MedlineCitation><PMID>{n}</PMID>"
-                    "<Article><ArticleTitle>synthetic</ArticleTitle></Article></MedlineCitation>"
-                    f"<PubmedData><ArticleIdList><ArticleId IdType='pmc'>PMC{n}</ArticleId></ArticleIdList>"
-                    "</PubmedData></PubmedArticle></PubmedArticleSet>").encode()
-
-        def fetch(pmcid):
-            if pmcid == "PMC126":
-                status = "error" if fault == "fulltext" else "not_open_access"
-                return status, None, None, None, None
-            return "downloaded", b"<article/>", None, None, None
-
-        def broken_archive(src, dest):
-            dest.write_bytes(b"truncated")
-            raise OSError("no space left")
-
-        if fault == "archive":
-            self.enterContext(patch.object(webapp, "_make_tgz", broken_archive))
         with patch.object(webapp, "_run_step", side_effect=step), \
-                patch.object(webapp, "LITVAR_DB", self.root / "absent"), \
+                patch.object(webapp, "LITVAR_DB", index), \
                 patch.object(webapp, "SNPEDIA_DB", self.root / "absent"), \
-                patch.dict(os.environ, SNPEDIA_DB=str(self.root / "absent")), \
-                patch.object(rsid_to_pmid.ncbi, "get_json", side_effect=lookup), \
-                patch.object(pmid_metadata.ncbi, "request", side_effect=request), \
-                patch.object(pmid_metadata, "EFETCH_BATCH", 1), \
-                patch.object(pmc_fulltext, "s3_fetch_fulltext", side_effect=fetch):
+                patch.dict(os.environ, SNPEDIA_DB=str(self.root / "absent")):
             webapp._run_literature(name, job, job / "log", lambda *_: None, 2)
         publication.publish(job)
         webapp._set(name, state="done")
         self.assertEqual(config.genome_db_path(), str(job / "result.sqlite"))
         return job
 
-    def test_partial_zero_exit_at_each_stage(self):
-        for fault, allowed in [("pmids", []), ("metadata", ["pmids", "fulltext"]),
-                               ("fulltext", ["pmids", "pubmed"])]:
+    def test_incomplete_pmid_list_is_withheld(self):
+        """The list is offered as complete. A shorter one would hide papers without a trace."""
+        counts = dict(requested=2, completed=1, unavailable=1, failed=0)
+        for fault in ("timeout", "truncated"):
             with self.subTest(fault=fault):
                 job = self.process(fault)
-                self.assertEqual(self.codes[fault], 0)
-                self.assertEqual(webapp._get(job.name)["phase_outcomes"][fault][0], "failed")
+                self.assertEqual(webapp._get(job.name)["phase_outcomes"]["pmids"][0], "failed")
                 live = self.status(job)["literature"]
-                restart = self.verify_downloads(job, ["sqlite", *allowed])
-                self.assertEqual(live, restart)
-                self.assertEqual(restart[fault], dict(status="failed", counts=dict(
-                    requested=2, completed=1, unavailable=0, failed=1)))
-                if fault == "pmids":
-                    self.assertEqual(self.codes, {"pmids": 0})
-                if fault == "metadata":
-                    os.environ["PUBMED_DB"] = str(self.work / "pubmed.sqlite")
-                    self.assertTrue(asyncio.run(tools.search_literature(pmid="125")).error)
-                    del os.environ["PUBMED_DB"]
-                if fault == "fulltext":
-                    os.environ["FULLTEXT_MANIFEST"] = str(self.work / "fulltext/manifest.sqlite")
-                    self.assertEqual(asyncio.run(tools.search_literature(query="synthetic")).total_matches, 0)
-                    del os.environ["FULLTEXT_MANIFEST"]
+                self.assertEqual(live, {"pmids": dict(status="failed", counts=counts)})
+                self.assertEqual(self.verify_downloads(job, ["sqlite"]), live)
+                self.assertTrue((self.work / "pmids.tsv").exists())
 
-    def test_valid_no_hits_need_no_downstream_requests(self):
+    def test_valid_no_hits_are_a_complete_list(self):
         job = self.process("no-hit")
-        stages = self.verify_downloads(job, ["sqlite", "pmids"])
-        self.assertEqual(stages["pmids"], dict(status="done", counts=dict(
-            requested=2, completed=0, unavailable=2, failed=0)))
-        self.assertEqual(self.codes, {"pmids": 0})
-        self.assertEqual([stages[p]["status"] for p in ("metadata", "fulltext")], ["skipped"] * 2)
-
-    def test_interrupted_metadata_and_failed_id_conversion_are_private(self):
-        job = self.process("interrupted")
-        stages = self.verify_downloads(job, ["sqlite", "pmids"])
-        self.assertTrue((self.work / "pubmed.sqlite").exists())
-        self.assertFalse((job / "pubmed.sqlite").exists())
-        self.assertEqual(stages["metadata"]["status"], "failed")
-        self.assertEqual(stages["fulltext"]["counts"]["failed"], 2)
-        self.assertIsNone(asyncio.run(tools.genome_summary()).annotation.literature_articles)
+        self.assertEqual(self.verify_downloads(job, ["sqlite", "pmids"]), {"pmids": dict(
+            status="done", counts=dict(requested=2, completed=0, unavailable=2, failed=0))})
 
     def test_limit_reached_by_literature_keeps_the_genome(self):
-        """A whole genome cites more articles than one upload may hold. That must cost the
-        literature, not the finished result, and leave none of the partial files behind."""
+        """A full volume share must cost the PMID list, not the finished result after
+        hours of work, and leave none of the partial files behind."""
         job = self.process("limit")
-        stages = self.verify_downloads(job, ["sqlite", "pmids", "fulltext"])
-        self.assertEqual(stages["metadata"], dict(status="failed", counts=dict(
-            requested=2, completed=0, unavailable=0, failed=2)))
-        self.assertFalse((self.work / "pubmed.sqlite").exists())
+        stages = self.verify_downloads(job, ["sqlite"])
+        self.assertEqual(stages["pmids"]["status"], "failed")
+        self.assertFalse(self.work.exists())
 
-    def test_partial_archive_withholds_manifest_too(self):
-        job = self.process("archive")
-        stages = self.verify_downloads(job, ["sqlite", "pmids", "pubmed"])
-        self.assertEqual(stages["fulltext"]["status"], "failed")
-        self.assertEqual(self.codes["fulltext"], 0)
-        self.assertEqual(asyncio.run(tools.search_literature(pmid="125")).articles[0].title, "synthetic")
-        self.assertEqual(asyncio.run(tools.search_literature(query="synthetic")).total_matches, 0)
+    def with_articles(self):
+        """A result from the time when each upload could fetch its own articles."""
+        job = stage(self.root, "former", "0/1")
+        (job / "pmids.tsv").write_text("rsid\tpmid\tsource\nrs2\t125\tdbsnp\n")
+        with closing(sqlite3.connect(job / "result.sqlite")) as db, db:
+            pmids = artifacts.Stage.verified(job, "pmids", artifacts.Counts(1, 1, 0, 0))
+            db.execute("UPDATE meta SET value=json_set(value,'$.pmids',json(?)) WHERE key='literature_v1'",
+                       (json.dumps(asdict(pmids)),))
+        publication.publish(job)
+        return job
 
     def test_completed_outputs_require_unchanged_files_and_proof(self):
-        job = self.process()
+        job = self.with_articles()
         stages = self.verify_downloads(job, ["sqlite", "pmids", "pubmed", "fulltext"])
         self.assertEqual(stages["fulltext"]["counts"], dict(
-            requested=2, completed=1, unavailable=1, failed=0))
-        self.assertEqual(asyncio.run(tools.search_literature(query="synthetic")).total_matches, 1)
+            requested=8, completed=6, unavailable=2, failed=0))
+        self.assertGreater(asyncio.run(tools.search_literature(query="pagingdoc")).total_matches, 0)
         (job / "fulltext.tgz").write_bytes(b"truncated")
         self.verify_downloads(job, ["sqlite", "pmids", "pubmed"])
-        self.assertEqual(asyncio.run(tools.search_literature(query="synthetic")).total_matches, 0)
+        self.assertEqual(asyncio.run(tools.search_literature(query="pagingdoc")).total_matches, 0)
         replacement = job / "replacement"
         replacement.write_bytes((job / "pubmed.sqlite").read_bytes())
         replacement.replace(job / "pubmed.sqlite")
@@ -261,7 +184,7 @@ class OptionalOutputs(unittest.TestCase):
         self.verify_downloads(job, ["sqlite"])
 
     def test_reactivated_copy_cannot_reuse_literature_proof_from_original(self):
-        job = self.process()
+        job = self.with_articles()
         original = ["sqlite", "pmids", "pubmed", "fulltext"]
         self.verify_downloads(job, original)
         copy = self.root / "restored"
@@ -283,18 +206,19 @@ class OptionalOutputs(unittest.TestCase):
         with publication.writer(job.parent):
             publication.reserve(job.parent, job.name)
         job.mkdir()
-        webapp.Enrichment(True, True, False).save(job)
         source = job / "input.vcf"
         source.write_text(VCF)
+        index = self.root / "index.db"
+        index.touch()
 
         def step(job_id, phase, log_path, directory, script, *args):
-            if phase == "metadata":
-                raise asyncio.CancelledError
             successful_step(script, args)
             return 0
 
         future = Future()
         with synthetic_annotation(job), patch.object(webapp, "_run_step", step), \
+                patch.object(webapp, "LITVAR_DB", index), \
+                patch.object(webapp, "save_outcomes", side_effect=asyncio.CancelledError), \
                 self.assertRaises(asyncio.CancelledError):
             webapp._run_job_body(job.name, source)
         future.cancel()

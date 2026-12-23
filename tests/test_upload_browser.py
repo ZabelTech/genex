@@ -79,8 +79,7 @@ async function exercise() {
     const file = element('file');
     const name = element('name');
     const subject = [name, element('sex'), element('age')];
-    const permission = Object.assign(element('permission'), {type: 'checkbox', checked: false});
-    form.querySelectorAll = selector => selector.startsWith('#subject') ? subject : [permission];
+    form.querySelectorAll = () => subject;
 
     const upload = deferred();
     const status = deferred();
@@ -115,22 +114,17 @@ async function exercise() {
     file.files = [{name: 'old.vcf'}];
     file.fire('change');
     name.value = 'Synthetic Old';
-    permission.checked = true;
     const pending = form.fire('submit');
     assert.equal(requests.find(request => request.path === '/upload').options.body.fields.name,
                  'Synthetic Old');
     file.files = [{name: 'replacement.vcf'}];
     file.fire('change');
     assert.equal(name.value, '');
-    assert.equal(permission.checked, false);
     name.value = 'Synthetic Replacement';
     name.fire('input');
-    permission.checked = true;
-    permission.fire('change');
     upload.resolve(response(202, {job_id: job}));
     await pending;
     assert.equal(name.value, 'Synthetic Replacement');
-    assert.equal(permission.checked, true);
     assert(requests.some(request => request.path === '/status/' + job));
 
     const before = requests.length;

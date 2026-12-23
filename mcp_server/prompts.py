@@ -2,7 +2,7 @@
 menu. The design doc's external-tool prompts (cardiovascular_risk_report,
 drug_interaction_check, pathway_deep_dive) are out of scope. Every prompt steers
 genome analysis through this server's tools and carries the client web search
-boundary in HOST_GUIDANCE. Server literature permissions apply independently."""
+boundary in HOST_GUIDANCE."""
 
 from __future__ import annotations
 

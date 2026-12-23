@@ -105,7 +105,7 @@ class ScoreEvidenceTests(unittest.TestCase):
                 files = {"file": ("sample.vcf", vcf)}
                 if bed:
                     files["coverage"] = ("supplied.bed", f"chr3\t4\t5\t{bed}\n")
-                with patch.dict(os.environ, ATTEMPTS=str(trace), STUB_HTTP="0",
+                with patch.dict(os.environ, ATTEMPTS=str(trace),
                                 PYTHONPATH=os.pathsep.join((str(self.root), str(webapp.SCRIPT_DIR)))):
                     response = client.post("/upload", files=files)
                     self.assertEqual(response.status_code, 202, response.text)

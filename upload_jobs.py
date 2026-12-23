@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import os
 import re
 import tempfile
 import sqlite3
@@ -16,7 +15,6 @@ from fastapi import HTTPException, UploadFile
 from starlette.requests import Request
 from mcp_server import admission
 from mcp_server.admission import Lease
-from dataclasses import asdict, dataclass
 from enum import StrEnum, auto
 import json
 from pathlib import Path
@@ -30,46 +28,6 @@ def _unique_record(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return record
 
 
-@dataclass(frozen=True)
-class Enrichment:
-    """One upload's outbound permissions. Only its server-written record grants access."""
-
-    remote_dbsnp: bool
-    remote_metadata: bool
-    remote_fulltext: bool
-
-    def encoded(self, directory: Path) -> bytes:
-        return json.dumps({"job_id": directory.name, **asdict(self)}).encode()
-
-    def save(self, directory: Path) -> None:
-        from mcp_server import prs_lock
-
-        data = self.encoded(directory)
-        with (prs_lock.volume(directory.parent),
-              (directory / "enrichment.json").open("xb") as out):
-            if out.write(data) != len(data):
-                raise OSError("Short permission write")
-            out.flush()
-            os.fsync(out.fileno())
-
-    @classmethod
-    def load(cls, directory: Path) -> Enrichment:
-        # Legacy, incomplete, copied or damaged records never authorize a call.
-        local = cls(False, False, False)
-        path = directory / "enrichment.json"
-        try:
-            if path.is_symlink() or not path.is_file():
-                return local
-            record = json.loads(path.read_bytes(), object_pairs_hook=_unique_record)
-            if not isinstance(record, dict) or record.pop("job_id", None) != directory.name:
-                return local
-            if any(type(value) is not bool for value in record.values()):
-                return local
-            return cls(**record)  # all three fields required, no extras
-        except (OSError, ValueError, TypeError, RecursionError):
-            return local
-
-
 class Phase(StrEnum):
     NORMALIZE = auto()
     ANNOTATE = auto()
@@ -80,8 +38,6 @@ class Phase(StrEnum):
     ALLELE_FREQ = auto()
     GENOME_SUMMARY = auto()
     PMIDS = auto()
-    METADATA = auto()
-    FULLTEXT = auto()
 
 
 DISPLAY = (
@@ -94,8 +50,6 @@ DISPLAY = (
     (Phase.ALLELE_FREQ, "Allele frequencies"),
     (Phase.GENOME_SUMMARY, "Genome summary"),
     (Phase.PMIDS, "Find PubMed IDs"),
-    (Phase.METADATA, "PubMed metadata"),
-    (Phase.FULLTEXT, "Full text"),
 )
 
 TIMED_BUILDERS = (Phase.ALLELE_FREQ, Phase.GENOME_SUMMARY)
@@ -224,7 +178,12 @@ def read_outcomes(directory: Path) -> dict[Phase, Outcome]:
                 record["binding"] != _binding(directory)):
             return {}
         outcomes = record["outcomes"]
-        if not isinstance(outcomes, dict) or not _complete(outcomes):
+        if not isinstance(outcomes, dict):
+            return {}
+        # Uploads once had two more steps. Results from then keep the rest of their record.
+        for step in ("metadata", "fulltext"):
+            outcomes.pop(step, None)
+        if not _complete(outcomes):
             return {}
         return {phase: cast(Outcome, outcomes[phase]) for phase in Phase}
     except (OSError, sqlite3.Error, KeyError, TypeError, ValueError, RecursionError):
@@ -304,9 +263,6 @@ def _disposition(raw: bytes) -> tuple[str, str | None]:
     return name, part.get_filename()
 
 
-_PERMISSIONS = {"remote_dbsnp", "remote_metadata", "remote_fulltext"}
-
-
 class _Parts:
     """Parse just the multipart subset used by the upload form.
 
@@ -335,7 +291,7 @@ class _Parts:
             # Browsers may submit an unselected optional file input. Count
             # the part for duplicate detection and require an empty value.
             self.scalar.clear()
-        elif self.key in _PERMISSIONS | {"name", "sex", "age"} and filename is None:
+        elif self.key in ("name", "sex", "age") and filename is None:
             self.scalar.clear()
         else:
             raise HTTPException(400, "Unexpected form field or missing filename.")
@@ -400,14 +356,6 @@ class _Parts:
                 raise HTTPException(400, "Unexpected multipart trailer.")
             else:
                 return
-
-    def permitted(self, key: str) -> bool:
-        value = self.values.get(key, "false").lower()
-        if value in ("1", "on", "yes", "true", "t", "y"):
-            return True
-        if value in ("0", "off", "no", "false", "f", "n"):
-            return False
-        raise HTTPException(422, "Invalid permission value.")
 
 
 async def read_form(request: Request, stack: ExitStack, root: Path, limit: int) -> _Parts:

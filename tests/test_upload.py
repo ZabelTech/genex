@@ -68,7 +68,7 @@ def test_routing_by_content():
             files = _job_files(job_id)
             assert expected in files, f"{filename!r}: expected {expected}, got {files}"
             # exactly one input file, so the other branch never also fired
-            assert files == ["enrichment.json", expected], f"{filename!r}: stray files {files}"
+            assert files == [expected], f"{filename!r}: stray files {files}"
     finally:
         webapp.run_job = orig_run
         for job_id in created:
@@ -84,8 +84,7 @@ def test_upload_captures_demographics():
     try:
         r = client.post(
             "/upload",
-            data={"name": "Ada Lovelace", "sex": "Female", "age": "36",
-                  "remote_metadata": "on"},
+            data={"name": "Ada Lovelace", "sex": "Female", "age": "36"},
             files={"file": ("s.vcf", VCF, "application/octet-stream")})
         assert r.status_code == 202, r.text
         job_id = r.json()["job_id"]; created.append(job_id)
@@ -93,7 +92,6 @@ def test_upload_captures_demographics():
         assert j["subject_name"] == "Ada Lovelace", j
         assert j["subject_sex"] == "female", j      # normalized to lowercase
         assert j["subject_age"] == "36", j
-        assert webapp.Enrichment.load(webapp.UPLOADS / job_id) == webapp.Enrichment(False, True, False)
 
         # invalid values are rejected (400), not silently dropped
         for bad in ({"sex": "dog"}, {"age": "200"}, {"age": "x"}):
@@ -108,7 +106,6 @@ def test_upload_captures_demographics():
         jid2 = r2.json()["job_id"]; created.append(jid2)
         second = webapp._get(jid2)
         assert not {"subject_name", "subject_sex", "subject_age"} & second.keys()
-        assert webapp.Enrichment.load(webapp.UPLOADS / jid2) == webapp.Enrichment(False, False, False)
     finally:
         webapp.run_job = orig_run
         for jid in created:
@@ -141,7 +138,7 @@ def test_coverage_track_saved_where_pipeline_finds_it():
             found = webapp._coverage_track(webapp.UPLOADS / jid)
             if expected is None:
                 assert found is None, found
-                assert _job_files(jid) == ["enrichment.json", "input.vcf"], _job_files(jid)
+                assert _job_files(jid) == ["input.vcf"], _job_files(jid)
             else:
                 assert found is not None and found.name == expected, (cov[0], found)
                 assert found.read_bytes() == cov[1]
@@ -238,18 +235,16 @@ def test_upload_page_offers_only_the_vcf_picker():
     """The owner removed the optional coverage box from the upload page: the form
     takes one file, the VCF. The /upload endpoint still accepts a `coverage` part
     (test_coverage_track_saved_where_pipeline_finds_it) for scripted uploads; only the
-    page stopped offering it, so nothing on it should mention coverage."""
+    page stopped offering it, so nothing on it should mention coverage. The owner also
+    removed the choices for remote lookups: every upload uses the prepared catalogs."""
     r = TestClient(webapp.app).get("/")
     assert r.status_code == 200, r.status_code
     assert r.text.count('type="file"') == 1, "upload page has more than one file input"
     assert 'id="file"' in r.text
     assert "coverage" not in r.text.lower()
-    controls = re.findall(r'<input type="checkbox"[^>]+>', r.text)
-    assert len(controls) == 3 and all("checked" not in control for control in controls)
-    for field in ("remote_dbsnp", "remote_metadata", "remote_fulltext"):
-        assert any(f'name="{field}"' in control for control in controls)
-    for disclosure in ("rsIDs", "PMIDs", "PMCIDs", "NCBI dbSNP", "NCBI PubMed", "Amazon S3"):
-        assert disclosure in r.text
+    assert "checkbox" not in r.text
+    for service in ("NCBI", "PubMed Central", "Amazon"):
+        assert service not in r.text, f"upload page still offers {service}"
 
 
 def test_connect_page_has_a_tab_per_assistant_with_the_mcp_address():

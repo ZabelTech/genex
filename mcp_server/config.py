@@ -270,7 +270,8 @@ class SessionInputs:
     def capture(cls, selected: publication.Selection | None = None) -> SessionInputs:
         selected = selected or resolve_selection()
         corpus = _source(selected, "PUBMED_DB", "pubmed.sqlite", SCRIPT_DIR / "data/pubmed.sqlite")
-        manifest = _source(selected, "FULLTEXT_MANIFEST", "fulltext/manifest.sqlite")
+        manifest = _source(selected, "FULLTEXT_MANIFEST", "fulltext/manifest.sqlite",
+                           SCRIPT_DIR / "data/fulltext/manifest.sqlite")
         return cls(selected, corpus, manifest)
 
     def genome_bound(self, name: str, arguments: Mapping[str, object]) -> bool:
@@ -380,7 +381,7 @@ def pubmed_db_path() -> str:
 
 
 def manifest_db_path() -> str | None:
-    """The full-text manifest is selected independently from the corpus."""
+    """Same order as the corpus, but selected independently from it."""
     return _source_path(current_inputs().manifest)
 
 
