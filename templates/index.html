@@ -5,18 +5,38 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>VCF annotation</title>
 <style>
+  :root { --accent: #0f766e; --accent-dark: #0b5d57; --tint: #eef6f5;
+          --line: #d5dde2; --muted: #57606a; }
+  html { background: #f3f6f8; }
   body { font-family: system-ui, sans-serif; max-width: 760px; margin: 2rem auto;
-         padding: 0 1rem; color: #1a1a1a; }
-  h1 { font-size: 1.4rem; }
-  .banner { padding: .6rem .8rem; border-radius: 6px; margin: 1rem 0; }
+         padding: 1.5rem 1.5rem 2rem; color: #1a1a1a; background: #fff;
+         border-top: 4px solid var(--accent); border-radius: 10px;
+         box-shadow: 0 1px 4px rgba(16, 24, 40, .08); line-height: 1.5; }
+  h1 { font-size: 1.5rem; color: var(--accent-dark); margin-top: 0; }
+  a { color: var(--accent); }
+  .banner { padding: .7rem .9rem; border-radius: 8px; margin: 1rem 0; }
   .banner.warn { background: #fff3cd; border: 1px solid #ffe08a; }
   .banner.ok { background: #e6f4ea; border: 1px solid #b7dfc2; }
-  form { margin: 1rem 0; }
-  button { padding: .5rem 1rem; font-size: 1rem; cursor: pointer; }
+  form { margin: 1.2rem 0; padding: 1rem; background: var(--tint);
+         border: 1px solid #cfe5e2; border-radius: 10px; }
+  input, select { font: inherit; padding: .5rem .6rem; border: 1px solid var(--line);
+                  border-radius: 8px; background: #fff; max-width: 100%;
+                  box-sizing: border-box; }
+  input[type="file"] { width: 100%; }
+  fieldset { border: 1px solid var(--line); border-radius: 8px; margin: 1rem 0;
+             display: flex; flex-wrap: wrap; gap: .5rem; background: #fff; }
+  fieldset:disabled { opacity: .6; }
+  fieldset input[type="text"] { flex: 1 1 12rem; }
+  button { padding: .55rem 1.1rem; font: inherit; cursor: pointer; color: #fff;
+           background: var(--accent); border: 1px solid var(--accent);
+           border-radius: 8px; }
+  button:hover { background: var(--accent-dark); }
   button:disabled { cursor: default; opacity: .5; }
+  #clean-btn { background: #fff; color: #b42318; border-color: #e4b4ae; }
+  #clean-btn:hover { background: #fdf1ef; }
 
   /* Stepper */
-  #stepper { margin: 1rem 0; border: 1px solid #e1e4e8; border-radius: 8px;
+  #stepper { margin: 1rem 0; border: 1px solid var(--line); border-radius: 10px;
              overflow: hidden; }
   .step { display: flex; align-items: center; gap: .7rem; padding: .65rem .9rem;
           border-top: 1px solid #eef0f2; }
@@ -31,13 +51,13 @@
   .step.failed .outcome, .step.timeout .outcome { font-weight: 600; color: #b42318; }
   .step.done .icon { color: #1a7f37; }
   .step.failed .icon, .step.timeout .icon { color: #b42318; }
-  .step.active { background: #f6f8fa; font-weight: 600; }
+  .step.active { background: var(--tint); font-weight: 600; }
   .spinner { display: inline-block; width: .95rem; height: .95rem;
-             border: 2px solid #d0d7de; border-top-color: #0969da;
+             border: 2px solid #d0d7de; border-top-color: var(--accent);
              border-radius: 50%; animation: spin .8s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
   .progress-wrap { padding: 0 .9rem .7rem 3rem; margin-top: -.2rem; }
-  .progress-wrap progress { width: 100%; height: 12px; }
+  .progress-wrap progress { width: 100%; height: 12px; accent-color: var(--accent); }
   .progress-text { color: #57606a; font-size: .82rem;
                    font-variant-numeric: tabular-nums; }
 
@@ -47,6 +67,11 @@
   #message.error, #operation-message.error { color: #b42318; font-weight: 600; }
   .downloads a { display: inline-block; margin-right: 1rem; }
   .muted { color: #57606a; font-size: .85rem; }
+  @media (max-width: 600px) {
+    html { background: #fff; }
+    body { margin: 0; padding: 1rem 1rem 1.5rem; border-radius: 0; box-shadow: none; }
+    button { width: 100%; }
+  }
 </style>
 </head>
 <body>

@@ -52,11 +52,34 @@ _MAX_WAITING = 16            # requests per pool, running ones included
 _package_form, _package_check = _shared._login_form, _shared._check_credentials
 
 
+# The package's forms carry no viewport, so a phone lays them out at desktop width and
+# shows them too small to read or tap.
+_PAGE_STYLE = (
+    '<meta name="viewport" content="width=device-width, initial-scale=1"><style>'
+    "body{margin:0;padding:0 1rem;background:#f3f6f8;color:#1a1a1a;line-height:1.5}"
+    "form{box-sizing:border-box;padding:1.5rem;background:#fff;border-top:4px solid #0f766e;"
+    "border-radius:10px;box-shadow:0 1px 4px rgba(16,24,40,.08);overflow-wrap:anywhere}"
+    "h2{margin-top:0;color:#0b5d57}"
+    "input,button{box-sizing:border-box;width:100%;font:inherit;font-size:1rem;"
+    "padding:.7rem .8rem;border-radius:8px}"
+    "input{border:1px solid #d5dde2}"
+    "button{color:#fff;background:#0f766e;border:1px solid #0f766e;cursor:pointer}"
+    "@media (max-width:600px){form{margin-top:1.5rem!important}}"
+    "</style>")
+
+
+def _styled(page: str) -> str:
+    head, mark, rest = page.partition("</title>")
+    if not mark:
+        raise RuntimeError("the mcp_oauth sign-in form changed: update the page style")
+    return f"{head}{mark}{_PAGE_STYLE}{rest}"
+
+
 def _login_form(p: dict[str, str], error: str | None = None) -> str:
     """Name the app that asks and where the browser goes next. The package's form shows
     only our own name, so a prepared link would look like a normal sign-in."""
     app, target = (escape(urlsplit(p[key]).netloc) for key in ("client_id", "redirect_uri"))
-    head, mark, form = _package_form(p, error).partition("</h2>")
+    head, mark, form = _styled(_package_form(p, error)).partition("</h2>")
     if not mark:
         raise RuntimeError("the mcp_oauth sign-in form changed: update the app notice")
     return (f"{head}{mark}<p><b>{app}</b> wants to read your genome. After you sign in, your "
@@ -71,6 +94,15 @@ def _check_credentials(username: str, password: str) -> bool:
 
 
 _shared._login_form, _shared._check_credentials = _login_form, _check_credentials
+
+_package_session_form = _shared._session_login_form
+
+
+def _session_login_form(nxt: str, error: str | None = None) -> str:
+    return _styled(_package_session_form(nxt, error))
+
+
+_shared._session_login_form = _session_login_form
 
 
 # ─── sign-in requests off the event loop ────────────────────────────────────

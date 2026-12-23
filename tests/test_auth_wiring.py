@@ -358,6 +358,18 @@ class CredentialLifecycleTests(unittest.TestCase):
                     self.assertIn("<b>client.example</b> wants to read your genome", reply.text)
                     self.assertIn("browser goes to <b>callback.example</b>", reply.text)
 
+    def test_sign_in_pages_fit_a_phone_screen(self):
+        """Without a viewport a phone lays the form out at desktop width, too small to tap."""
+        self.fetch.return_value = {"redirect_uris": [self.request()["redirect_uri"]]}
+        wrong = {"username": "tester", "password": "wrong"}
+        with patch.object(mcp_auth_server, "_FAILURE_PAUSE", 0):
+            pages = (self.http.get("/login"), self.http.post("/login", data=wrong),
+                     self.http.get("/authorize", params=self.request()))
+        for page in pages:
+            with self.subTest(url=str(page.url), status=page.status_code):
+                self.assertIn('name="viewport" content="width=device-width', page.text)
+                self.assertIn('type="password"', page.text)
+
     def test_waiting_for_an_app_does_not_stop_other_requests(self):
         """The metadata request can take seconds and needs no login. It used to hold up
         everything else the server does, including the health check."""
