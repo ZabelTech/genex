@@ -4,6 +4,7 @@ from __future__ import annotations
 import sqlite3
 from bisect import bisect_right
 from collections.abc import Callable, Iterable, Mapping
+from functools import lru_cache
 from itertools import product
 from operator import itemgetter
 from typing import Literal, NamedTuple, cast
@@ -19,6 +20,7 @@ CoverageLookup = Callable[[str, int], CoverageStatus | None]
 SPAN_WINDOW = 1000    # a longer called deletion is not found from the sites it covers
 
 
+@lru_cache
 def chrom_key(chrom: object) -> str:
     """Canonical key for lookups. Keep the original label on returned records."""
     name = str(chrom)

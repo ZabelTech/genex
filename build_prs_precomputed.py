@@ -121,6 +121,8 @@ def _calls(gn: sqlite3.Connection) -> dict[tuple[str, int], list[GenomeCall] | N
     and explicitly called genotypes from older databases without FILTER.
     """
     by_pos: dict[tuple[str, int], list[GenomeCall] | None] = {}
+    # Millions of sites repeat a few calls. Those with one equal call share a list.
+    single: dict[GenomeCall, list[GenomeCall]] = {}
     for chrom, pos, ref, alt, gt, filt in gn.execute(
             "SELECT chrom, pos, ref, alt, gt, filter FROM variants"):
         key = chrom_key(chrom), int(pos)
@@ -130,7 +132,9 @@ def _calls(gn: sqlite3.Connection) -> dict[tuple[str, int], list[GenomeCall] | N
         call = GenomeCall(ref, alt, gt, unknown_filter=filt != "PASS")
         records = by_pos.get(key)
         if records is None:
-            by_pos[key] = [call]
+            by_pos[key] = single.setdefault(call, [call])
+        elif len(records) == 1:
+            by_pos[key] = [*records, call]  # never extend a shared list
         else:
             records.append(call)
     return by_pos

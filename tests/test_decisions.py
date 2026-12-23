@@ -259,6 +259,23 @@ class ScoreTests(unittest.TestCase):
         self.assertAlmostEqual(result.raw, 2 * math.log(2))
         self.assertTrue(scoring.consistent_counts(result.counts, result.mapped))
 
+    def test_rows_of_one_model_score_together_as_they_do_alone(self):
+        # A settled call is looked up once per model. A row must not borrow the result of
+        # another row that differs in its frequency, second record, alleles or FILTER.
+        het, hom, unread = (_rec("A", "G", gt) for gt in ("0/1", "1/1", "./."))
+        sites = [([unread], "G", "A", 0.1, 0.2), ([unread], "G", "A", 0.4, 0.8),
+                 ([het, _rec("A", "T", "0/0")], "G", "A", 0.3, 1), ([het, hom], "G", "A", 0.3, 0.6),
+                 ([hom], "G", "A", 0.3, 2), ([hom], "A", "G", 0.3, 0),
+                 ([hom._replace(unknown_filter=True)], "G", "A", 0.3, 2)]
+        rows = [_model(i, *site[1:3], None, site[3]) for i, site in enumerate(sites)]
+        calls = {("1", i): site[0] for i, site in enumerate(sites)}
+        alone = [scoring.score_evidence([row], calls, "beta") for row in rows]
+        self.assertEqual([score.raw for score in alone], [site[4] for site in sites])
+        together = scoring.score_evidence(rows, calls, "beta")
+        self.assertAlmostEqual(together.raw, 6.6)
+        self.assertEqual(together.counts, scoring.EvidenceCounts(
+            observed=4, imputed=3, unresolved_split=1, unknown_filter=1))
+
     def test_a_row_that_the_panel_lacks_adds_nothing_for_any_genotype(self):
         # Every panel member adds zero there. The person's copies would shift only the person.
         rows = [_model(1, "G", "A", "A"), _model(2, "G", "A", None, freq=None)]

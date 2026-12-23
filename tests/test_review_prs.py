@@ -443,6 +443,18 @@ class PrsRegressionTests(unittest.TestCase):
                                              (raw, pct, reason))
                             self.assertEqual("unknown_filter" in f.caveats, expected == legacy)
 
+    def test_a_second_record_at_one_site_never_reaches_a_site_with_the_same_call(self):
+        # Sites with one equal call share a list. If a later record extended it, every other
+        # site with this call would look like an unresolved split and lose its observation.
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE TABLE variants (chrom TEXT,pos INTEGER,ref TEXT,alt TEXT,gt TEXT,filter TEXT)")
+            db.executemany("INSERT INTO variants VALUES ('chr1',?,'A',?,?,'PASS')", [
+                (1, "G", "0/1"), (2, "G", "0/1"), (1, "T", "0/0"), (1, "C", "0/0"), (3, "G", "0/1")])
+            calls = precompute._calls(db)
+        het, no_t, no_c = (scoring.GenomeCall("A", alt, gt)
+                           for alt, gt in (("G", "0/1"), ("T", "0/0"), ("C", "0/0")))
+        self.assertEqual(calls, {("1", 1): [het, no_t, no_c], ("1", 2): [het], ("1", 3): [het]})
+
     def test_read_only_cache_keeps_current_rows_but_rejects_stale_until_retry(self):
         from mcp_server import prs_refresh
 

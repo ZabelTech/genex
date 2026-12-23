@@ -80,6 +80,8 @@ score_evidence	In	NotIn	wtype in ('beta', 'OR', 'HR', 'log(OR)', 'ln(OR)', 'log(
 score_evidence	In	NotIn	site.source in ('observed', 'supplied_reference')	site.source not in ('observed', 'supplied_reference')
 score_evidence	NotIn	In	type(w) not in (int, float)	type(w) in (int, float)
 score_evidence	LtE	Lt	w <= 0	w < 0
+score_evidence	Eq	NotEq	len(recs) == 1	len(recs) != 1
+score_evidence	Eq	NotEq	site.source == 'observed'	site.source != 'observed'
 score_evidence	NotEq	Eq	site.source != 'unusable'	site.source == 'unusable'
 consistent_counts	Eq	NotEq	counts.used + counts.assumed + fallback == mapped	counts.used + counts.assumed + fallback != mapped
 consistent_counts	LtE	Lt	counts.unknown_filter <= counts.observed	counts.unknown_filter < counts.observed

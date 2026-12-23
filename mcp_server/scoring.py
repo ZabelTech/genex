@@ -264,9 +264,11 @@ def score_evidence(
     n_panel = n_effeqref = 0
     completions = Completions(len(model_rows))
     known = wtype in ("beta", "OR", "HR", "log(OR)", "ln(OR)", "log(HR)")
+    ratio = wtype in ("OR", "HR")
+    # A model repeats a few pairs of call and alleles millions of times.
+    observed: dict[tuple[GenomeCall, str | None, str | None], SiteEvidence] = {}
     for m in model_rows:
         w = m["weight"]
-        ratio = wtype in ("OR", "HR")
         if type(w) not in (int, float) or not math.isfinite(w) or (ratio and w <= 0):
             known = False
             tally["unusable"] += 1
@@ -278,7 +280,12 @@ def score_evidence(
             n_effeqref += (m["effect_allele"] or "").upper() == m["ref_allele"].upper()
         nc, pos = chrom_key(m["chrom"]), int(m["pos"])
         recs = by_pos.get((nc, pos), ())
-        if recs is None:
+        if recs and len(recs) == 1:
+            pair = recs[0], m["effect_allele"], m["other_allele"]
+            site = observed.get(pair) or site_evidence(m, recs, None)
+            if site.source == "observed":  # any other source depends on the row's frequency
+                observed[pair] = site
+        elif recs is None:
             site = _fallback(m, "filtered")
         else:
             status = coverage_at(nc, pos) if not recs and coverage_at is not None else None
