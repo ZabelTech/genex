@@ -1583,7 +1583,10 @@ time.sleep(60)
                     break
                 time.sleep(0.02)
             self.assertIsNone(prs_refresh._awake_thread)
-            ping.assert_called_with("http://example.invalid/health", timeout=10)
+            request = ping.call_args.args[0]
+            self.assertEqual(request.full_url, "http://example.invalid/health")
+            self.assertEqual(request.get_header(prs_refresh.HOLD_HEADER.capitalize()),
+                             prs_refresh.hold_token)
 
     def test_keep_awake_is_a_no_op_off_fly(self):
         env = {k: v for k, v in os.environ.items()

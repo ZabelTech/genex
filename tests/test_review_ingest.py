@@ -553,6 +553,47 @@ class IngestReview(unittest.TestCase):
             self.assertIsInstance(error, webapp.HTTPException)
             self.assertEqual(error.status_code, 503)
 
+    def test_health_stays_open_for_the_app_itself_exactly_while_work_runs(self):
+        # Fly stops the machine when no request is open at its check, so a job needs one
+        # open request throughout. Strangers must not be able to keep the machine running.
+        def ask(token):
+            headers = [(prs_refresh.HOLD_HEADER.lower().encode(), token.encode())]
+            return webapp.health(webapp.Request({"type": "http", "headers": headers}))
+
+        async def scenario():
+            with prs_refresh.keep_awake():
+                self.assertIsInstance(ask("guess"), dict)
+                body = ask(prs_refresh.hold_token).body_iterator
+                for _ in range(3):
+                    self.assertTrue(await anext(body))
+            with self.assertRaises(StopAsyncIteration):
+                await anext(body)
+
+        with patch.dict(os.environ, GENOSCOPE_KEEPAWAKE_URL="http://localhost/health"), \
+                patch("urllib.request.urlopen"):
+            asyncio.run(scenario())
+
+    def test_received_upload_keeps_the_machine_awake_before_its_job_starts(self):
+        # Once the bytes are here the browser may leave, but saving and checking them
+        # takes a while. Nothing else would keep the machine running meanwhile.
+        seen = []
+
+        async def save(*_):
+            seen.append(prs_refresh.awake())
+            raise webapp.HTTPException(400, "stop here")
+
+        async def received(*_):
+            return SimpleNamespace(values={}, files={
+                "file": webapp.UploadFile(io.BytesIO(b"x"), filename="a.vcf")})
+
+        with patch.dict(os.environ, GENOSCOPE_KEEPAWAKE_URL="http://localhost/health"), \
+                patch("urllib.request.urlopen"), patch.object(webapp, "_save_upload", save), \
+                patch.object(webapp, "read_form", received), \
+                self.assertRaises(webapp.HTTPException) as stopped:
+            asyncio.run(webapp.receive_upload(None))
+        self.assertEqual((stopped.exception.status_code, seen), (400, [True]))
+        self.assertFalse(prs_refresh.awake())
+
     def test_keep_awake_thread_failure_finishes_accepted_job_and_allows_retry(self):
         pool = self._worker_fixture()
         self._upload("previous")

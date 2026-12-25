@@ -21,6 +21,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import shutil
 import signal
 import sqlite3
@@ -41,7 +42,7 @@ from pathlib import Path
 from typing import IO, Literal, Unpack
 
 from fastapi import FastAPI, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.templating import Jinja2Templates
 from starlette.requests import ClientDisconnect, Request
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -1083,8 +1084,18 @@ def connect(request: Request) -> HTMLResponse:
         request, "connect.html", {"mcp_url": f"{_public_base_url(request)}/mcp"})
 
 
+async def _hold() -> AsyncIterator[bytes]:
+    while prs_refresh.awake():
+        yield b"\n"
+        await asyncio.sleep(1)
+
+
 @app.get("/health", response_model=None)
-def health() -> dict[str, bool | str]:
+def health(request: Request) -> dict[str, bool | str] | StreamingResponse:
+    # The app's own request stays open while work runs (prs_refresh.keep_awake).
+    if secrets.compare_digest(request.headers.get(prs_refresh.HOLD_HEADER, "").encode(),
+                              prs_refresh.hold_token.encode()):
+        return StreamingResponse(_hold(), media_type="text/plain")
     # Report readiness for the build the prepared reference targets (GRCh37/chr).
     return {"ok": True, "commit": os.environ.get("GIT_COMMIT_SHA", "unknown"),
             "dbsnp_ready": dbsnp_ready()}
@@ -1288,6 +1299,8 @@ async def receive_upload(request: Request) -> dict[str, str]:
             async with asyncio.timeout(admission.limits.intake):
                 with ExitStack() as stack:
                     form = await read_form(request, stack, UPLOADS, _file_limit())
+                    # The browser may leave once its bytes are here.
+                    stack.enter_context(keep_awake())
                     return await upload(
                         form.files["file"], form.files.get("coverage"), form.values.get("name"),
                         form.values.get("sex"), form.values.get("age"), lease=lease, spools=stack,

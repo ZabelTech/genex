@@ -20,8 +20,8 @@ primary_region = "fra"
   # requests. The proxy wakes the machine on the next request (a few seconds' delay).
   #
   # A background job alone does not count as proxy activity. During annotation
-  # or PRS refresh, keep_awake sends best-effort /health requests through the
-  # proxy every minute by default. See DEPLOY.md for restart recovery.
+  # or PRS refresh, keep_awake holds one /health request open through the
+  # proxy, so the machine always has traffic. See DEPLOY.md for restart recovery.
   auto_stop_machines = "stop"
   auto_start_machines = true
   min_machines_running = 0

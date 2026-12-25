@@ -8,9 +8,10 @@ startup and a polygenic_scores query that finds no fresh precompute call
 a background thread (deduplicated in-process; serialised across processes by the
 script's own file lock).
 
-Fly's proxy stops an auto_stop machine once no REQUESTS arrive, even while a long job
-runs in the background (fly.toml). `keep_awake()` covers such work: while active it
-requests the app's own public /health every minute, through the proxy, so the machine
+Every few minutes Fly's proxy stops an auto_stop machine that has no request open at
+that moment, even while a long job runs in the background (fly.toml). Short pings mostly
+fall between two checks. `keep_awake()` covers such work: while active it holds one
+request to the app's own public /health open, through the proxy, so the machine always
 counts as busy. Off Fly (no FLY_APP_NAME / GENOSCOPE_KEEPAWAKE_URL) it is a no-op.
 """
 from __future__ import annotations
@@ -18,6 +19,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import secrets
 import sqlite3
 import subprocess
 import sys
@@ -39,6 +41,10 @@ SCRIPT_DIR = Path(__file__).resolve().parent.parent
 PRS_TIMEOUT = 6 * 60 * 60  # seconds per precompute, including waiting for the writer lock
 _logger = logging.getLogger(__name__)
 
+# Only this process can ask its own /health to hold a response open (webapp.health).
+HOLD_HEADER = "X-Genoscope-Hold"
+hold_token = secrets.token_urlsafe(32)
+
 _awake_lock = threading.Condition()
 _awake_n = 0
 _awake_thread: threading.Thread | None = None
@@ -58,7 +64,7 @@ def keep_awake_settings() -> tuple[str, float] | None:
         return None
     error = "GENOSCOPE_KEEPAWAKE_INTERVAL must be a finite positive number of seconds"
     try:
-        interval = float(os.environ.get("GENOSCOPE_KEEPAWAKE_INTERVAL", "60"))
+        interval = float(os.environ.get("GENOSCOPE_KEEPAWAKE_INTERVAL", "5"))
     except ValueError:
         raise ValueError(error) from None
     if not math.isfinite(interval) or interval <= 0:
@@ -66,8 +72,14 @@ def keep_awake_settings() -> tuple[str, float] | None:
     return url, interval
 
 
+def awake() -> bool:
+    """Whether any work currently needs the machine."""
+    return _awake_n > 0
+
+
 def _ping_loop(url: str, interval: float) -> None:
     global _awake_thread
+    request = urllib.request.Request(url, headers={HOLD_HEADER: hold_token})
     try:
         while True:
             with _awake_lock:
@@ -75,9 +87,9 @@ def _ping_loop(url: str, interval: float) -> None:
                     _awake_thread = None
                     return
             try:
-                with urllib.request.urlopen(url, timeout=10) as r:
-                    r.read()
-            except Exception:  # best effort: a failed ping isn't fatal
+                with urllib.request.urlopen(request, timeout=10) as r:
+                    r.read()  # returns when the work ends or the connection drops
+            except Exception:  # best effort: a failed request isn't fatal
                 pass
             with _awake_lock:
                 _awake_lock.wait_for(lambda: _awake_n == 0,

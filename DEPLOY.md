@@ -901,9 +901,10 @@ scores. Duration varies with the inputs and any wait for another writer.
    any supplied coverage BED as a new upload. Verify the result with
    `polygenic_scores` before retiring any inputs.
 
-During upload or refresh, the app makes best-effort requests to
-`https://$FLY_APP_NAME.fly.dev/health` every minute by default to reduce
-idle stops. Override the URL with `GENOSCOPE_KEEPAWAKE_URL`. A restart
+During upload or refresh, the app holds one request to
+`https://$FLY_APP_NAME.fly.dev/health` open, so Fly's idle check sees traffic
+even after the browser is closed. If the request drops, the app opens a new
+one after `GENOSCOPE_KEEPAWAKE_INTERVAL` seconds (default 5). Override the URL with `GENOSCOPE_KEEPAWAKE_URL`. A restart
 can still interrupt a job.
 
 ### Rebuild reference distributions off the serving machine
