@@ -39,13 +39,13 @@ class Limits:
     idle: int = 60
     intake: int = 7200
     worker: int = 86400
-    job: int = 24 * GiB
+    job: int = 16 * GiB
     files: int = 8192
     database: int = 2 * GiB
-    scratch: int = 8 * GiB
+    scratch: int = 6 * GiB
     refresh: int = 3 * GiB
     jobs: int = 32
-    retained: int = 48 * GiB
+    retained: int = 32 * GiB
     inodes: int = 16384
     headroom: int = GiB
     spare: int = 2048

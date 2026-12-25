@@ -9,8 +9,9 @@ runs:
       if: runner.environment == 'github-hosted'
       shell: bash
       run: |
-        if (( $(df -Pk "$RUNNER_TEMP" | awk 'END {print $4}') < 24 * 1024 * 1024 )); then
-          sudo rm -rf -- /usr/local/lib/android/sdk
+        if (( $(df -Pk "$RUNNER_TEMP" | awk 'END {print $4}') < 40 * 1024 * 1024 )); then
+          sudo rm -rf -- /usr/local/lib/android/sdk /usr/share/dotnet /usr/share/swift \
+            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
         fi
         df -h "$RUNNER_TEMP" /tmp
         df -i "$RUNNER_TEMP" /tmp
