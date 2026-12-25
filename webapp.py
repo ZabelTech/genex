@@ -67,7 +67,7 @@ ANNOTATE = SCRIPT_DIR / "annotate_vcf.sh"
 # still take precedence.
 ncbi.load_env(str(SCRIPT_DIR / ".env"))
 
-MAX_UPLOAD_BYTES = 500 * 1024 * 1024  # 500 MB
+MAX_UPLOAD_BYTES = 1024 * 1024 * 1024  # 1 GB
 CHUNK = 1024 * 1024  # 1 MB
 PIPELINE_TIMEOUT = 2 * 60 * 60  # 2 h hard ceiling (preflight removes the worst case)
 LIT_TIMEOUT = 6 * 60 * 60  # generous backstop per literature step ("no cap" chosen)
@@ -1212,7 +1212,7 @@ async def _decoded(path: Path, compressed: bool) -> None:
             await asyncio.sleep(0)
             size += len(block)
             members += 1
-            if size > limits.decoded or members > 262144:
+            if size > limits.decoded or members > 1048576:
                 raise HTTPException(413, "Decoded file or compression work limit exceeded.")
             rows = (partial + block).split(b"\n")
             partial = rows.pop()
@@ -1255,7 +1255,7 @@ async def _save_upload(file: UploadFile, job_dir: Path, stem: str, what: str) ->
         while chunk:
             size += len(chunk)
             if size > _file_limit():
-                raise HTTPException(413, f"{what} upload exceeds 500 MB limit")
+                raise HTTPException(413, f"{what} upload exceeds 1 GB limit")
             if size > room:
                 raise admission.Full("job inputs")
             # A slow volume can take seconds, so write and sync beside the event loop.

@@ -40,7 +40,29 @@ def wait_for(check, description, timeout=30):
 PROBE = """
 window.probe = { requests: [], hold: {}, drop: {}, replace: {} };
 const realFetch = window.fetch;
-window.fetch = async (path, options) => {
+// The page uploads with XMLHttpRequest, for its progress events. Send the real request
+// the same way, then pass its reply through the same holds and drops as fetch.
+const RealXHR = window.XMLHttpRequest;
+const realUpload = (body, onprogress) => new Promise((resolve, reject) => {
+  const xhr = new RealXHR();
+  xhr.open('POST', '/upload');
+  xhr.upload.onprogress = event => { probe.sent = [event.loaded, event.total]; onprogress(event); };
+  xhr.onload = () => resolve(new Response(xhr.responseText, {status: xhr.status}));
+  xhr.onerror = () => reject(new TypeError('network'));
+  xhr.send(body);
+});
+window.XMLHttpRequest = class {
+  upload = {};
+  open(method, path) { this.path = path; }
+  send(body) {
+    window.fetch(this.path, {method: 'POST', body}, event => this.upload.onprogress(event)).then(async reply => {
+      this.status = reply.status;
+      this.responseText = await reply.text();
+      this.onload();
+    }, () => this.onerror());
+  }
+};
+window.fetch = async (path, options, onprogress) => {
   const request = {path, status: null, released: false};
   if (path === '/upload') {
     request.fields = [...options.body.keys()].filter(key => key !== 'file').sort();
@@ -51,7 +73,7 @@ window.fetch = async (path, options) => {
   const replacement = probe.replace[path];
   delete probe.replace[path];
   if (drop) delete probe.drop[path];
-  const response = await realFetch(path, options);
+  const response = await (path === '/upload' ? realUpload(options.body, onprogress) : realFetch(path, options));
   if (path === '/upload' && response.ok) {
     request.job = (await response.clone().json()).job_id;
   }
@@ -246,6 +268,8 @@ def first_upload(browser, http, root, *, check_pending=False):
     assert request["fields"] == ["age", "name", "sex"]
     if check_pending:
         browser.until("!!probe.releaseUpload", "held upload response")
+        assert browser.js("probe.sent[0] > 0 && probe.sent[0] === probe.sent[1]")
+        assert browser.js("document.querySelector('.transfer .progress-text').textContent").endswith("checking the file…")
         # Editing back to the same value still marks the field as newly entered.
         browser.js("""
             const name = document.querySelector('#name');

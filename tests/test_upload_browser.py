@@ -55,12 +55,15 @@ class Element {
         this.id = id;
         this.value = '';
         this.files = [];
+        this.children = [];
         this.hidden = id === 'ready';
         this.listeners = new Map();
     }
     addEventListener(event, callback) {
         this.listeners.set(event, callback);
     }
+    set innerHTML(_) { this.children = []; }
+    appendChild(child) { this.children.push(child); }
     fire(event) {
         return this.listeners.get(event)?.({preventDefault() {}});
     }
@@ -87,10 +90,11 @@ async function exercise() {
     let server = {selection_state: 'empty', active_job_id: null};
     const requests = [];
     let approved = false;
+    let transfer;
     const response = (code, data) => ({status: code, ok: code < 400, json: async () => data});
     const script = fs.readFileSync(process.argv[1], 'utf8').match(/<script>([\s\S]*)<\/script>/)[1];
     vm.runInNewContext(script, {
-        document: {getElementById: element},
+        document: {getElementById: element, createElement: () => new Element()},
         window: {confirm: () => approved},
         FormData: class {
             fields = {};
@@ -100,13 +104,25 @@ async function exercise() {
             requests.push({path, options});
             if (path === '/health') return response(200, {});
             if (path === '/current') return response(200, server);
-            if (path === '/upload') return upload.promise;
             if (path === '/status/' + job) return status.promise;
             if (path === '/clean') {
                 server = {selection_state: 'cleared', active_job_id: null};
                 return response(503, {});
             }
             throw new Error('Unexpected request: ' + path);
+        },
+        XMLHttpRequest: class {
+            upload = {};
+            open(method, path) { this.path = path; }
+            send(body) {
+                requests.push({path: this.path, options: {body}});
+                transfer = this;
+                upload.promise.then(async reply => {
+                    this.status = reply.status;
+                    this.responseText = JSON.stringify(await reply.json());
+                    this.onload();
+                });
+            }
         },
         setTimeout() {}, clearTimeout() {}, setInterval() {}, clearInterval() {},
     });
@@ -120,6 +136,17 @@ async function exercise() {
     file.files = [{name: 'replacement.vcf'}];
     file.fire('change');
     assert.equal(name.value, '');
+
+    // A large file takes many minutes. Without a moving bar the owner cannot tell a slow
+    // transfer from a dead one, and closing the page too early loses the upload.
+    const [bar, text] = [0, 1].map(i => () => element('stepper').children[0].children[i]);
+    transfer.upload.onprogress({loaded: 50e6, total: 200e6});
+    assert.deepEqual([bar().value, bar().max], [50e6, 200e6]);
+    assert.match(text().textContent, /^50 \/ 200 MB · 25%/);
+    transfer.upload.onprogress({loaded: 200e6, total: 200e6});
+    assert.ok(!bar().value, 'The check has no known length');
+    assert.match(text().textContent, /checking the file/);
+    assert.match(element('message').textContent, /Keep this page open/);
     name.value = 'Synthetic Replacement';
     name.fire('input');
     upload.resolve(response(202, {job_id: job}));

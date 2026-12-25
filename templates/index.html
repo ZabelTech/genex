@@ -58,6 +58,7 @@
   @keyframes spin { to { transform: rotate(360deg); } }
   .progress-wrap { padding: 0 .9rem .7rem 3rem; margin-top: -.2rem; }
   .progress-wrap progress { width: 100%; height: 12px; accent-color: var(--accent); }
+  .progress-wrap.transfer { padding: .8rem .9rem; margin: 0; }
   .progress-text { color: #57606a; font-size: .82rem;
                    font-variant-numeric: tabular-nums; }
 
@@ -79,7 +80,7 @@
 <p class="muted">Upload a DeepVariant VCF. It is PASS-filtered, normalized, and
 annotated with dbSNP rsIDs, then parsed into a downloadable SQLite database.</p>
 <p class="muted">Plain VCF or gzipped (<code>gzip</code> or <code>bgzip</code> both
-fine); detected by content, so the file extension doesn't matter. 500&nbsp;MB
+fine); detected by content, so the file extension doesn't matter. 1&nbsp;GB
 compressed max.</p>
 
 <div id="dbsnp-banner" class="banner" hidden></div>
@@ -195,6 +196,42 @@ function renderDownloads(job_id, downloads) {
   }
 }
 
+const mb = bytes => (bytes / 1e6).toFixed(bytes < 1e7 ? 1 : 0);
+
+function renderTransfer({ sent, total, started }) {
+  const wrap = document.createElement('div');
+  wrap.className = 'progress-wrap transfer';
+  const bar = document.createElement('progress');
+  const txt = document.createElement('div');
+  txt.className = 'progress-text';
+  if (total && sent >= total) {
+    // No value attribute → indeterminate bar while the server checks the file.
+    txt.textContent = `${mb(total)} MB sent · checking the file…`;
+  } else if (total) {
+    bar.max = total;
+    bar.value = sent;
+    const eta = sent ? (Date.now() - started) / 1000 * (total - sent) / sent : null;
+    txt.textContent = `${mb(sent)} / ${mb(total)} MB · ${Math.floor(100 * sent / total)}%` +
+      (eta == null ? '' : ` · ~${fmt(eta)} left`);
+  }
+  wrap.appendChild(bar);
+  wrap.appendChild(txt);
+  stepperEl.appendChild(wrap);
+}
+
+// fetch cannot report how much of a request body has been sent.
+function postUpload(body, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/upload');
+    xhr.upload.onprogress = event => onProgress(event.loaded, event.total);
+    xhr.onload = () => resolve({ status: xhr.status, ok: xhr.status >= 200 && xhr.status < 300,
+                                 json: async () => JSON.parse(xhr.responseText) });
+    xhr.onerror = xhr.onabort = () => reject(new TypeError('Upload connection lost'));
+    xhr.send(body);
+  });
+}
+
 // Re-render purely from `current`, adding a client-side time delta so the
 // active phase's elapsed / total / ETA tick smoothly between polls.
 function render() {
@@ -208,6 +245,7 @@ function render() {
     // Waiting for the first phase.
     stepperEl.innerHTML = '';
     totalElapsedEl.textContent = '';
+    if (current.transfer) renderTransfer(current.transfer);
   } else {
     stepperEl.innerHTML = '';
     for (const p of phases) {
@@ -413,13 +451,19 @@ form.addEventListener('submit', async (e) => {
   const expectedView = newView();
   syncControls();
   operation('');
-  current = { state: 'queued', message: 'Uploading…' };
-  render();
+  const started = Date.now();
+  function progress(sent, total) {
+    if (view !== expectedView) return;
+    current = { state: 'queued', transfer: { sent, total, started },
+                message: 'Uploading… Keep this page open until the upload is accepted.' };
+    render();
+  }
+  progress(0, 0);
 
   let acceptedJob = null;
   let rejection = null;
   try {
-    const response = await fetch('/upload', { method: 'POST', body: fd });
+    const response = await postUpload(fd, progress);
     if (response.status === 202) {
       const payload = await response.json();
       if (typeof payload?.job_id === 'string' && /^[a-f0-9]{32}$/.test(payload.job_id)) {
@@ -444,7 +488,8 @@ form.addEventListener('submit', async (e) => {
   }
 
   if (acceptedJob) {
-    current.message = 'Queued…';
+    current = { state: 'queued', message: 'Queued…' };
+    operation('Upload accepted. You can close this page now.');
     follow(acceptedJob, expectedView);
   } else {
     operation(rejection ? 'Upload rejected: ' + rejection :

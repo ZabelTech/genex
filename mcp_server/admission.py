@@ -30,22 +30,22 @@ _CONTROL_FILES = 32
 
 @dataclass(frozen=True)
 class Limits:
-    file: int = 500 * MiB
+    file: int = GiB
     framing: int = MiB
-    decoded: int = 4 * GiB
+    decoded: int = 16 * GiB
     line: int = MiB
     header: int = 8 * MiB
     contigs: int = 256
     idle: int = 60
-    intake: int = 3600
+    intake: int = 7200
     worker: int = 86400
-    job: int = 8 * GiB
+    job: int = 24 * GiB
     files: int = 8192
     database: int = 2 * GiB
-    scratch: int = 4 * GiB
+    scratch: int = 8 * GiB
     refresh: int = 3 * GiB
     jobs: int = 32
-    retained: int = 16 * GiB
+    retained: int = 48 * GiB
     inodes: int = 16384
     headroom: int = GiB
     spare: int = 2048
@@ -144,7 +144,7 @@ class Lease:
 
     def _cost(self) -> tuple[int, int]:
         if self.kind == "upload":
-            return limits.job + GiB + limits.scratch, limits.files + 8 + 1024
+            return limits.job + 2 * limits.file + limits.scratch, limits.files + 8 + 1024
         if self.kind == "refresh":
             return limits.refresh + limits.scratch, 128 + 1024
         if self.kind == "export":

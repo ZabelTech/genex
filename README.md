@@ -57,7 +57,7 @@ env -i PATH="$PATH" PYTHONPATH="$PWD/tests/isolated:$PWD" GENOSCOPE_USAGE_LOG=of
   matching plain or gzipped coverage BED. The upload requires
   `chr`-prefixed contigs, a declared
   `chr1` length of 249,250,621, and matching local FASTA and normalized dbSNP
-  references with indexes. Each file has a 500 MiB limit. Name, sex and age
+  references with indexes. Each file has a 1 GiB limit. Name, sex and age
   are optional. [Upload contract](specs/userbackend.spec.md#3-upload-handling-post-upload)
 - Existing installations can set `GENOME_DB` to an uploader-schema SQLite
   database with valid GRCh37 build metadata. GRCh38 coordinate queries require

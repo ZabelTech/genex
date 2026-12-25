@@ -548,6 +548,17 @@ asyncio.run(webapp.upload(source(), source()))
         with publication.refresh_writer(self.path):
             self.assertEqual(int(prs_refresh.command_prefix.get()[5]), limits.database)
 
+    def test_annotation_of_the_largest_accepted_file_has_room_for_its_output(self):
+        """The annotated copy is about as large as the upload. A smaller limit would accept
+        a file, let its owner wait for the transfer and then fail it."""
+        limits = admission.limits
+        directory = self.uploads / "work"
+        directory.mkdir()
+        for name in ("input.vcf.gz", "callable.bed.gz"):
+            with (directory / name).open("wb") as file:
+                file.truncate(limits.file)
+        self.assertGreaterEqual(int(admission.prefix(directory, "annotate")[-1]), limits.file)
+
     def test_killed_worker_recounts_retained_job_without_replay(self):
         script = """
 import asyncio, io, os, signal, sys, threading

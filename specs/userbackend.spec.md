@@ -111,7 +111,7 @@ isolated test environment to exercise these boundaries.
 
 | Constant | Value | Meaning |
 |---|---|---|
-| `MAX_UPLOAD_BYTES` | 500 MiB | Hard upload size cap |
+| `MAX_UPLOAD_BYTES` | 1 GiB | Hard upload size cap |
 | `CHUNK` | 1 MiB | Upload streaming chunk size |
 | `PIPELINE_TIMEOUT` | 2 h | Watchdog kill ceiling for the pipeline subprocess |
 | `LIT_TIMEOUT` | 6 h | Backstop for the literature step (`_run_step`, §4.1) |
@@ -142,7 +142,7 @@ isolated test environment to exercise these boundaries.
    reserve a server-generated UUID, create `uploads/<job_id>/` and register
    a queued job. Cancellation releases the reservation even when the
    request is still waiting for the lock.
-3. Stream each file in 1 MiB chunks with a 500 MiB limit. Gzip magic bytes
+3. Stream each file in 1 MiB chunks with a 1 GiB limit. Gzip magic bytes
    select the suffix for `input.vcf[.gz]` and `callable.bed[.gz]`. Use the
    client filename for display and attachment names. Empty input,
    cancellation or failure during admission drops the pending bookmark
@@ -162,12 +162,12 @@ isolated test environment to exercise these boundaries.
 The authenticated request handler parses the body directly in blocks of
 at most 64 KiB. It accepts each named field once, with up to 4 KiB per
 text field, 16 KiB per part header and a 70-byte boundary. Allow 1 MiB
-total overhead and 1,001 MiB total wire bytes, counting actual chunks
+total overhead and 2,049 MiB total wire bytes, counting actual chunks
 even without a length. Reject inconsistent framing. Use a 60-second
-idle read and one hour for intake. Spools use unnamed files in uploads.
+idle read and two hours for intake. Spools use unnamed files in uploads.
 Before acceptance, read each saved input through EOF, including every
-gzip or BGZF member. Require valid checksums, at most 4 GiB decoded,
-262,144 decoder iterations, 1 MiB per line, 8 MiB of headers and
+gzip or BGZF member. Require valid checksums, at most 16 GiB decoded,
+1,048,576 decoder iterations, 1 MiB per line, 8 MiB of headers and
 256 declared contigs per file. A file under the wire cap can still fail.
 
 [Admission](../mcp_server/admission.py) installs a promise under a process
