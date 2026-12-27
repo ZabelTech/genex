@@ -622,6 +622,8 @@ threading.Event().wait()
             async with httpx.AsyncClient(transport=httpx.ASGITransport(webapp.app),
                                          base_url="http://testserver") as http:
                 await exchange(http)
+            if webapp._transfer and webapp._transfer.result is None:
+                webapp._transfer.close()  # its reservation would count against the next test
 
         with patch.object(webapp, "_transfer", None):
             asyncio.run(run())
