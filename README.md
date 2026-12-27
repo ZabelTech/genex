@@ -1,5 +1,34 @@
 # Genoscope
 
+**You can't ask a PDF a follow-up question. So I made my genome queryable.**
+
+Genoscope gives Claude, ChatGPT and Gemini read-only access to a whole genome.
+It has 11 tools for variants, medication response, ancestry, risk scores and
+literature, and about 2,400 automated tests. Use it for exploration, not as
+medical advice.
+
+## Right paper. Right row. Wrong human.
+
+[<img src="docs/media/episode-03-cover.jpg" width="360" alt="Video cover: Right paper. Wrong human.">](https://www.linkedin.com/feed/update/urn:li:activity:7539722290872086528/)
+
+I built Genoscope with AI agents. Every citation they gave me was real, and
+three errors would still have made it into the product. One agent had read the
+neighbouring column of a table and credited a Denisovan with a modern human's
+variant. An independent verification agent caught it.
+
+**[▶ Watch Episode 03 on LinkedIn](https://www.linkedin.com/feed/update/urn:li:activity:7539722290872086528/)** ·
+[Episode 02: Steering rules](https://www.linkedin.com/feed/update/urn:li:activity:7539358065561645057/) ·
+[Episode 01: Context is King](https://www.linkedin.com/feed/update/urn:li:activity:7538996349883617280/)
+
+## Who built this
+
+I'm Robert Zabel, a hands-on principal engineer. I build AI tools that engineers
+actually use, and engineering teams that can thrive without me. I work fully
+remotely and I'm open to consulting.
+**[Message me on LinkedIn](https://www.linkedin.com/in/robert-zabel-b520a3136/)**
+
+## What it does
+
 Genoscope turns a single-sample VCF into a local SQLite genome. Its web app
 manages uploads and downloads, and its Model Context Protocol (MCP) server
 provides read-only queries for variants, annotations, literature, ancestry,
@@ -120,3 +149,14 @@ clients and versions in the connection guide.
 - [Decision owners](docs/architecture.md#decision-map) and [focused regression checks](tests/README.md#focused-checks)
 - [Changing evidence rules](specs/mcp.spec.md#changing-evidence-rules)
 - [Deployment, upgrade and rollback](DEPLOY.md#deploying-the-current-upload-format)
+
+## License
+
+The code is released under the [WTFPL](LICENSE). Reference data in this
+repository keeps the licenses of its sources, some of which require attribution
+or sharing alike. See the notices for
+[lineage](mcp_server/LINEAGE_DATA.md),
+[pharmacogenomics](mcp_server/PGX_DATA.md) and
+[finer ancestry](mcp_server/FINER_ANCESTRY_DATA.md). The SNPedia database is not
+included. Its license (CC BY-NC-SA) excludes commercial use. The video artwork
+in `docs/media` is not covered by the WTFPL.
