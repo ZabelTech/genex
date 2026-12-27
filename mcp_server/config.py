@@ -538,14 +538,24 @@ def mcp_allowed_origins() -> list[str]:
     return origins
 
 
+# Where the assistants the owner uses publish their CIMD documents (checked 2026-12-27).
+DEFAULT_CLIENT_ID_HOSTS = (
+    "claude.ai",                  # Claude web, desktop and mobile, Claude Code
+    "chatgpt.com",                # ChatGPT web and mobile, Codex
+    "accountlinking.google.com",  # Gemini web and mobile: one document per Google user
+)
+
+
 def as_client_id_allowlist() -> set[str]:
     """Hosts of the apps that may ask for access, from their CIMD `client_id` URLs.
 
-    Comma-separated $GENOSCOPE_AS_CLIENT_ID_ALLOWLIST, e.g. `claude.ai`. The AS neither
-    fetches nor accepts any other `client_id`, so a prepared link cannot send the owner's
-    sign-in to a foreign app. Empty -> no app can connect.
+    Comma-separated $GENOSCOPE_AS_CLIENT_ID_ALLOWLIST replaces DEFAULT_CLIENT_ID_HOSTS.
+    The AS neither fetches nor accepts any other `client_id`, so a prepared link cannot
+    send the owner's sign-in to a foreign app. Set but empty -> no app can connect.
     """
-    raw = os.environ.get("GENOSCOPE_AS_CLIENT_ID_ALLOWLIST", "")
+    raw = os.environ.get("GENOSCOPE_AS_CLIENT_ID_ALLOWLIST")
+    if raw is None:
+        return set(DEFAULT_CLIENT_ID_HOSTS)
     return {h.strip() for h in raw.split(",") if h.strip()}
 
 

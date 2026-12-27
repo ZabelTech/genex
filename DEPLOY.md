@@ -89,7 +89,6 @@ fly secrets set GENOSCOPE_AS_ENABLED=1
 fly secrets set GENOSCOPE_AS_SIGNING_KEY="$(python -m mcp_server.auth_server genkey)"
 fly secrets set GENOSCOPE_AS_USERNAME=<you>
 fly secrets set GENOSCOPE_AS_PASSWORD_HASH="$(python -m mcp_server.auth_server hash '<password>')"
-fly secrets set GENOSCOPE_AS_CLIENT_ID_ALLOWLIST=claude.ai   # hosts of the apps that may connect, comma-sep
 
 # Resource-server side — point at our own URL
 fly secrets set GENOSCOPE_OAUTH_ISSUER="$APP"
@@ -101,9 +100,13 @@ fly secrets set GENOSCOPE_ALLOWED_SUBJECTS=<you>     # = GENOSCOPE_AS_USERNAME
 fly secrets set NCBI_EMAIL=<email> NCBI_API_KEY=<key>
 ```
 
-Only apps on `GENOSCOPE_AS_CLIENT_ID_ALLOWLIST` can ask for access, and an empty
-list admits none. To admit another assistant, start its connection once. The address
-bar of the refused sign-in shows its `client_id`. Add that host if you trust it.
+Only known apps can ask for access. Without a setting these are Claude and Claude Code
+(`claude.ai`), ChatGPT and Codex (`chatgpt.com`) and Gemini
+(`accountlinking.google.com`), on the web and on phones.
+`GENOSCOPE_AS_CLIENT_ID_ALLOWLIST` replaces that list with your own comma-separated
+hosts, and an empty value admits none. To admit another assistant, start its connection
+once. The address bar of the refused sign-in shows its `client_id`. If you trust it, set
+the list to that host and the ones above that you use.
 
 ### Credential lifetimes
 
@@ -140,7 +143,7 @@ Setting `31536000` restores the old year-long exposure for new tokens.
   answer it with HTTP 401. Scripts that upload must sign in at `/login` and
   send the session cookie, like the browser.
 - **Upgrading from a release that accepted every app** (2026-12-13 until the
-  allowlist returned): set the allowlist first, deploy, then replace
+  allowlist returned): deploy, then replace
   `GENOSCOPE_AS_SIGNING_KEY` as described below. Tokens that other apps may
   have obtained in the meantime stay valid until the key changes.
 - MCP session IDs and continuations cannot authenticate a request. When

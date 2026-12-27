@@ -116,7 +116,8 @@ Advertise `client_id_metadata_document_supported:true` + `"none"` in
 `token_endpoint_auth_methods_supported`. When `client_id` is an HTTPS URL, fetch it,
 parse the client metadata, and enforce its `redirect_uris`. **SSRF guard:** only fetch
 `client_id` URLs whose host is on an allowlist of known connector identities
-(`GENOSCOPE_AS_CLIENT_ID_ALLOWLIST`, e.g. `claude.ai`);
+(`GENOSCOPE_AS_CLIENT_ID_ALLOWLIST`; unset, it is `claude.ai`, `chatgpt.com` and
+`accountlinking.google.com`, owner decision 2026-12-27);
 reject others. An empty list admits nobody and is logged at startup. The host check was
 switched off between 2026-12-13 and 2026-12-22. With a sign-in form that named nobody and
 long-lived tokens, a prepared link was then enough to give a foreign app the genome. **CIMD-only — no DCR fallback** (decision below): a client lacking CIMD
@@ -201,7 +202,9 @@ Numbered, each independently checkable.
    rejected; `/token` with a `code_verifier` whose `S256` hash ≠ the challenge →
    `400 invalid_grant`.
 5. **Redirect strictness.** A `redirect_uri` not in the client's registered set is
-   rejected at `/authorize` (exact match only — no open redirect). The sign-in form
+   rejected at `/authorize` (exact match only — no open redirect). Only a registered
+   loopback address without a port accepts any port (RFC 8252 §7.3), which Codex and
+   Claude Code need. The sign-in form
    names the requesting app and the redirect host.
 6. **CIMD + SSRF guard.** A URL `client_id` on the allowlisted host is fetched and its
    `redirect_uris` enforced; a `client_id` URL on a non-allowlisted host is rejected

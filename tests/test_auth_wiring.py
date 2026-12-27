@@ -130,7 +130,7 @@ class WiringTests(unittest.TestCase):
 
     def test_enabled_without_allowed_apps_says_that_nobody_can_connect(self):
         # An empty list fails closed. Without a word, the operator sees only failed logins.
-        for hosts, expected in ((None, 1), (" , ", 1), ("claude.ai", 0)):
+        for hosts, expected in ((None, 0), ("", 1), (" , ", 1), ("claude.ai", 0)):
             with (self.subTest(hosts=hosts),
                   env(GENOSCOPE_AS_ENABLED="1", GENOSCOPE_AS_CLIENT_ID_ALLOWLIST=hosts),
                   patch.object(mcp_auth_server.log, "warning") as warning):
@@ -340,9 +340,44 @@ class CredentialLifecycleTests(unittest.TestCase):
                 reply = self.http.post("/authorize", data={
                     **params, "username": "tester", "password": self.password})
                 self.assertEqual(reply.status_code, 400)
-        with env(GENOSCOPE_AS_CLIENT_ID_ALLOWLIST=None):  # nobody by default
-            self.assertEqual(self.http.get("/authorize", params=self.request()).status_code, 400)
+        for hosts in (None, ""):  # not a default app, and an empty list admits nobody
+            with self.subTest(hosts=hosts), env(GENOSCOPE_AS_CLIENT_ID_ALLOWLIST=hosts):
+                self.assertEqual(self.http.get("/authorize", params=self.request()).status_code, 400)
         self.fetch.assert_not_called()
+
+    def test_the_owners_assistants_connect_without_a_setting(self):
+        apps = ("https://claude.ai/oauth/mcp-oauth-client-metadata",
+                "https://claude.ai/oauth/claude-code-client-metadata",
+                "https://chatgpt.com/oauth/client.json",
+                "https://chatgpt.com/oauth/codex/client.json",
+                "https://accountlinking.google.com/clientidmetadata/user_bound_provider/"
+                "user_bound_custom-mcp-1")
+        for client_id in apps:
+            params = self.request(client_id=client_id)
+            with self.subTest(client_id=client_id):
+                with env(GENOSCOPE_AS_CLIENT_ID_ALLOWLIST=None):
+                    self.assertEqual(self.http.get("/authorize", params=params).status_code, 200)
+                with env(GENOSCOPE_AS_CLIENT_ID_ALLOWLIST="client.example"):  # replaces them
+                    self.assertEqual(self.http.get("/authorize", params=params).status_code, 400)
+
+    def test_only_a_loopback_address_may_add_a_port(self):
+        """Codex and Claude Code pick a free port and register their address without it."""
+        self.fetch.return_value = {"redirect_uris": [
+            "http://127.0.0.1/callback", "http://localhost/callback", self.redirect]}
+        for target, status in (
+            ("http://127.0.0.1:49152/callback", 200), ("http://localhost:3118/callback", 200),
+            ("http://127.0.0.1/callback", 200), (self.redirect, 200),
+            ("http://127.0.0.1:49152/other", 400), ("http://127.0.0.1:49152/callback?x=1", 400),
+            ("https://127.0.0.1:49152/callback", 400), ("http://127.0.0.1:/callback", 400),
+            ("http://127.0.0.1:1@evil.example/callback", 400),
+            ("http://localhost.evil.example:80/callback", 400),
+            ("https://client.example:8443/callback", 400),
+        ):
+            with self.subTest(target=target):
+                reply = self.http.get("/authorize", params=self.request(redirect_uri=target))
+                self.assertEqual(reply.status_code, status)
+        self.redirect = "http://127.0.0.1:49152/callback"
+        self.assert_access(self.login(), 204)
 
     def test_sign_in_page_names_the_app_and_where_the_browser_goes(self):
         """Without the names, a link prepared by somebody else looks like a normal login."""

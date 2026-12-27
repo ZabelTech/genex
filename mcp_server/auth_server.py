@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import sys
 import time
 from collections.abc import Awaitable, Callable
@@ -103,6 +104,32 @@ def _session_login_form(nxt: str, error: str | None = None) -> str:
 
 
 _shared._session_login_form = _session_login_form
+
+
+# ─── apps on the owner's own computer ───────────────────────────────────────
+_LOOPBACK = re.compile(r"(http://(?:127\.0\.0\.1|localhost)):[0-9]{1,5}(/[^?#]*)")
+
+
+class _RedirectUris(list[str]):
+    """Codex and Claude Code listen on a free port and register their address without one.
+    RFC 8252 §7.3 has the server accept any port there. The package compares exactly, and
+    for every other address that stays so."""
+
+    def __contains__(self, uri: object) -> bool:
+        if super().__contains__(uri):
+            return True
+        local = _LOOPBACK.fullmatch(uri) if isinstance(uri, str) else None
+        return local is not None and super().__contains__(local[1] + local[2])
+
+
+_package_redirect_uris = _shared._client_redirect_uris
+
+
+def _client_redirect_uris(client_id: str) -> list[str]:
+    return _RedirectUris(_package_redirect_uris(client_id))
+
+
+_shared._client_redirect_uris = _client_redirect_uris
 
 
 # ─── sign-in requests off the event loop ────────────────────────────────────
