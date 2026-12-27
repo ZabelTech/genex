@@ -958,7 +958,8 @@ A merge alone releases nothing. After the migration you can set the repository v
 Unset it before you merge a change that needs a migration.
 
 The workflow releases the app in `fly.toml`, `genoscope-rz`. It never releases
-`genoscope-cz`. Release that one by hand from a clean checkout of the tested commit:
+`genoscope-cz` or `genoscope-kamil`. Release those by hand from a clean checkout of the
+tested commit, with `fly.cz.toml` or `fly.kamil.toml` as the config:
 `fly deploy --config fly.cz.toml --build-arg GIT_COMMIT_SHA=$(git rev-parse HEAD)`.
 
 To go back, restore the previous image together with its own volume

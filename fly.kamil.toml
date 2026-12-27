@@ -1,0 +1,49 @@
+# Fly.io config — full genoscope app (webapp + /upload + /mcp), one machine
+# that stops when idle. Rename `app` and pick `primary_region`
+# before first deploy. Secrets (auth + NCBI) are set via `fly secrets`, see DEPLOY.md.
+app = "genoscope-kamil"
+primary_region = "fra"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  # Enable the refresh grant. Default lifetimes are 1h for new access tokens and
+  # 30d for static refresh tokens. See DEPLOY.md for overrides and cookie lifetime.
+  GENOSCOPE_AS_REFRESH_ENABLED = "1"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # Single machine, scale-to-zero when idle: the performance-4x box costs ~$120/month
+  # always-on, and after the initial annotation the app only serves sporadic MCP/web
+  # requests. The proxy wakes the machine on the next request (a few seconds' delay).
+  #
+  # A background job alone does not count as proxy activity. During annotation
+  # or PRS refresh, keep_awake holds one /health request open through the
+  # proxy, so the machine always has traffic. See DEPLOY.md for restart recovery.
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+
+  # /health is the only unauthenticated, side-effect-free route (spec §1).
+  [[http_service.checks]]
+    method = "GET"
+    path = "/health"
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "30s"
+
+# Annotation (bcftools norm/annotate) is CPU-heavy and multi-hour — size for a real
+# pass, not the slim plan's small box (spec §3). Tune up if jobs are slow.
+[[vm]]
+  cpu_kind = "performance"
+  cpus = 4
+  memory = "8gb"
+
+# Reference + corpus (read-only in practice) and the writable uploads/ live here.
+# Create with: fly volumes create genoscope_data --size 80 --region fra
+# (~36 GB static + headroom for uploads and full-text bundles — spec §2/§7).
+[mounts]
+  source = "genoscope_data"
+  destination = "/data"
