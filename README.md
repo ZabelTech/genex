@@ -9,7 +9,7 @@ medical advice.
 
 ## Right paper. Right row. Wrong human.
 
-[<img src="docs/media/episode-03-cover.jpg" width="360" alt="Episode 03 cover: Right paper. Wrong human.">](https://www.linkedin.com/feed/update/urn:li:activity:7539722290872086528/)
+[<img src="docs/media/episode-03-cover.jpg" width="360" alt="Video cover: Right paper. Wrong human.">](https://www.linkedin.com/feed/update/urn:li:activity:7539722290872086528/)
 
 I built Genoscope with AI agents. Every citation they gave me was real, and
 three errors would still have made it into the product. One agent had read the
