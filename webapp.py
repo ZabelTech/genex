@@ -44,6 +44,7 @@ from typing import IO, Literal, Unpack
 from fastapi import FastAPI, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.templating import Jinja2Templates
+from pydantic import BaseModel
 from starlette.requests import ClientDisconnect, Request
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -69,6 +70,9 @@ ncbi.load_env(str(SCRIPT_DIR / ".env"))
 
 MAX_UPLOAD_BYTES = 1024 * 1024 * 1024  # 1 GB
 CHUNK = 1024 * 1024  # 1 MB
+PART_BYTES = 8 * 1024 * 1024  # largest part of a browser upload (PART_BYTES in index.html)
+TRANSFER_IDLE = 5 * 60  # an upload in parts ends when nothing arrives for this long
+FINISH_WAIT = 20  # seconds one request waits for the check of a received file
 PIPELINE_TIMEOUT = 2 * 60 * 60  # 2 h hard ceiling (preflight removes the worst case)
 LIT_TIMEOUT = 6 * 60 * 60  # generous backstop per literature step ("no cap" chosen)
 INSERT_BATCH = 5000
@@ -1290,9 +1294,21 @@ def _storage_response(exc: OSError) -> HTTPException:
     return HTTPException(503, "Cannot verify upload storage. Check current status and storage before retrying.")
 
 
+@contextmanager
+def _intake_errors() -> Iterator[None]:
+    try:
+        yield
+    except ClientDisconnect as exc:
+        raise HTTPException(400, "Upload interrupted. Check current status before retrying.") from exc
+    except TimeoutError as exc:
+        raise HTTPException(408, "Upload timed out. Check current status and retry.") from exc
+    except OSError as exc:
+        raise _storage_response(exc) from exc
+
+
 @app.post("/upload", status_code=202, response_model=None)
 async def receive_upload(request: Request) -> dict[str, str]:
-    try:
+    with _intake_errors():
         prs_lock.service_owner(UPLOADS)
         lease = await asyncio.to_thread(admission.Lease(UPLOADS, "upload").reserve)
         try:
@@ -1308,12 +1324,168 @@ async def receive_upload(request: Request) -> dict[str, str]:
         except BaseException:
             lease.release()
             raise
-    except ClientDisconnect as exc:
-        raise HTTPException(400, "Upload interrupted. Check current status before retrying.") from exc
-    except TimeoutError as exc:
-        raise HTTPException(408, "Upload timed out. Check current status and retry.") from exc
-    except OSError as exc:
-        raise _storage_response(exc) from exc
+
+
+class TransferStart(BaseModel):
+    filename: str
+    size: int
+    name: str | None = None
+    sex: str | None = None
+    age: str | None = None
+
+
+class _Transfer:
+    """A browser upload that arrives in parts, so a dropped connection costs one part.
+
+    It holds the upload reservation and an unnamed spool until the file is handed to
+    upload(). It lives in this process only. A restart ends it."""
+
+    def __init__(self, start: TransferStart) -> None:
+        self.id = uuid.uuid4().hex
+        self.start = start
+        self.received = 0
+        self.closed = False
+        self.result: asyncio.Task[dict[str, str]] | None = None
+        self.lock = asyncio.Lock()
+        self.deadline = time.monotonic() + admission.limits.intake
+        self.timer: asyncio.TimerHandle | None = None
+        self.stack = ExitStack()
+        self.lease = admission.Lease(UPLOADS, "upload")
+
+    def open(self) -> None:
+        prs_lock.service_owner(UPLOADS)
+        self.lease.reserve()
+        try:
+            self.spool = self.stack.enter_context(tempfile.TemporaryFile(dir=UPLOADS))
+            # Between two parts no request is open.
+            self.stack.enter_context(keep_awake())
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        self.closed = True
+        if self.timer:
+            self.timer.cancel()
+        self.stack.close()
+        self.lease.release()
+
+    def touch(self) -> None:
+        """Restart the idle limit, never past the limit for the whole intake."""
+        if self.timer:
+            self.timer.cancel()
+        if not self.closed and self.result is None:
+            wait = max(0.0, min(TRANSFER_IDLE, self.deadline - time.monotonic()))
+            self.timer = asyncio.get_running_loop().call_later(wait, self._expire)
+
+    def _expire(self) -> None:
+        if self.lock.locked():
+            self.timer = asyncio.get_running_loop().call_later(1, self._expire)
+        elif self.result is None:
+            self.close()
+
+    async def add(self, offset: int, data: bytearray) -> int:
+        """Append a part and return how much of the file is here.
+
+        A browser repeats a part when the reply is lost, and may do so on its own.
+        Only the part that continues the file counts. The page goes on from the reply."""
+        async with self.lock:
+            _open_transfer(self.id)
+            if self.result is None and offset == self.received:
+                if offset + len(data) > self.start.size:
+                    raise HTTPException(413, "Upload is larger than announced.")
+                await asyncio.to_thread(self._store, offset, data)
+                self.received += len(data)
+            self.touch()
+            return self.received
+
+    def _store(self, offset: int, data: bytearray) -> None:
+        self.spool.seek(offset)
+        if self.spool.write(data) != len(data):
+            raise OSError("Short spool write")
+        self.spool.flush()
+
+    async def finish(self) -> asyncio.Task[dict[str, str]]:
+        async with self.lock:
+            _open_transfer(self.id)
+            if self.result is None:
+                if self.received != self.start.size:
+                    raise HTTPException(400, "Upload is incomplete. Please retry.")
+                self.result = asyncio.create_task(self._submit())
+                self.touch()
+            return self.result
+
+    async def _submit(self) -> dict[str, str]:
+        try:
+            with _intake_errors():
+                async with asyncio.timeout(admission.limits.intake):
+                    self.spool.seek(0)
+                    return await upload(
+                        UploadFile(self.spool, size=self.received, filename=self.start.filename),
+                        None, self.start.name, self.start.sex, self.start.age,
+                        lease=self.lease, spools=self.stack,
+                    )
+        except BaseException:
+            self.close()
+            raise
+
+
+_transfer: _Transfer | None = None  # the only one, like the reservation it holds
+
+
+def _open_transfer(transfer_id: str) -> _Transfer:
+    if _transfer is None or _transfer.id != transfer_id or (_transfer.closed and _transfer.result is None):
+        raise HTTPException(404, "Upload expired or replaced by a newer one. Start again.")
+    return _transfer
+
+
+@app.post("/upload/parts", status_code=201, response_model=None)
+async def begin_transfer(start: TransferStart) -> dict[str, str]:
+    """Start an upload in parts. An unfinished earlier one, such as from a reloaded page, ends."""
+    global _transfer
+    _clean_demographics(start.name, start.sex, start.age)
+    if not start.filename or start.size <= 0:
+        raise HTTPException(400, "uploaded file is empty")
+    if start.size > _file_limit():
+        raise HTTPException(413, "file upload exceeds 1 GB limit")
+    if (previous := _transfer) is not None:
+        async with previous.lock:
+            if previous.result is None:
+                previous.close()
+    transfer = _Transfer(start)
+    with _intake_errors():
+        await asyncio.to_thread(transfer.open)
+    _transfer = transfer
+    transfer.touch()
+    return {"transfer_id": transfer.id}
+
+
+@app.put("/upload/parts/{transfer_id}", response_model=None)
+async def receive_part(transfer_id: str, offset: int, request: Request) -> dict[str, int]:
+    transfer = _open_transfer(transfer_id)
+    data = bytearray()
+    with _intake_errors():
+        stream = request.stream()
+        while True:
+            async with asyncio.timeout(admission.limits.idle):
+                chunk = await anext(stream, None)
+            if chunk is None:
+                break
+            data += chunk
+            if len(data) > PART_BYTES:
+                raise HTTPException(413, "Upload part too large.")
+            transfer.touch()
+        # Kept only when complete, so a repeated part cannot mix with a broken one.
+        return {"received": await transfer.add(offset, data)}
+
+
+@app.post("/upload/parts/{transfer_id}", status_code=202, response_model=None)
+async def finish_transfer(transfer_id: str) -> dict[str, str | None]:
+    """Check and queue the received file. A null job_id means ask again: the check of a
+    large file outlasts a proxy's idle limit. Repeats return the same job."""
+    result = await _open_transfer(transfer_id).finish()
+    await asyncio.wait({result}, timeout=FINISH_WAIT)
+    return {"job_id": result.result()["job_id"] if result.done() else None}
 
 
 async def upload(

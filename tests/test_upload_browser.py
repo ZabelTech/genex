@@ -85,23 +85,31 @@ async function exercise() {
     form.querySelectorAll = () => subject;
 
     const upload = deferred();
+    const sent = [];
     const status = deferred();
     const job = '1'.repeat(32);
     let server = {selection_state: 'empty', active_job_id: null};
     const requests = [];
     let approved = false;
     let transfer;
+    let finishes = 0;
+    const settle = () => new Promise(resolve => setImmediate(() => setImmediate(resolve)));
     const response = (code, data) => ({status: code, ok: code < 400, json: async () => data});
     const script = fs.readFileSync(process.argv[1], 'utf8').match(/<script>([\s\S]*)<\/script>/)[1];
     vm.runInNewContext(script, {
         document: {getElementById: element, createElement: () => new Element()},
         window: {confirm: () => approved},
-        FormData: class {
-            fields = {};
-            append(key, value) { this.fields[key] = value; }
-        },
+        AbortSignal,
         fetch: async (path, options) => {
             requests.push({path, options});
+            if (path === '/upload/parts') return response(201, {transfer_id: 'synthetic'});
+            // The check outlasts one request, then its reply is lost once.
+            if (path === '/upload/parts/synthetic') {
+                finishes += 1;
+                if (finishes === 1) return response(202, {job_id: null});
+                if (finishes === 2) throw new TypeError('network');
+                return upload.promise;
+            }
             if (path === '/health') return response(200, {});
             if (path === '/current') return response(200, server);
             if (path === '/status/' + job) return status.promise;
@@ -115,24 +123,28 @@ async function exercise() {
             upload = {};
             open(method, path) { this.path = path; }
             send(body) {
-                requests.push({path: this.path, options: {body}});
                 transfer = this;
-                upload.promise.then(async reply => {
-                    this.status = reply.status;
-                    this.responseText = JSON.stringify(await reply.json());
-                    this.onload();
-                });
+                sent.push([this.path, ...body]);
+            }
+            reply(code, data) {
+                this.status = code;
+                this.responseText = typeof data === 'string' ? data : JSON.stringify(data);
+                this.onload();
             }
         },
-        setTimeout() {}, clearTimeout() {}, setInterval() {}, clearInterval() {},
+        // Pauses before a retry pass at once. Polls and the stall limit never fire.
+        setTimeout(callback, ms) { if (ms >= 1e3 && ms <= 1e4 && finishes < 3) setImmediate(callback); },
+        clearTimeout() {}, setInterval() {}, clearInterval() {},
     });
 
-    file.files = [{name: 'old.vcf'}];
+    const MiB = 2 ** 20;
+    const size = 20 * MiB;
+    file.files = [{name: 'old.vcf', size, slice: (from, to) => [from, Math.min(to, size)]}];
     file.fire('change');
     name.value = 'Synthetic Old';
     const pending = form.fire('submit');
-    assert.equal(requests.find(request => request.path === '/upload').options.body.fields.name,
-                 'Synthetic Old');
+    assert.deepEqual(JSON.parse(requests.find(request => request.path === '/upload/parts').options.body),
+                     {filename: 'old.vcf', size, name: 'Synthetic Old'});
     file.files = [{name: 'replacement.vcf'}];
     file.fire('change');
     assert.equal(name.value, '');
@@ -140,10 +152,31 @@ async function exercise() {
     // A large file takes many minutes. Without a moving bar the owner cannot tell a slow
     // transfer from a dead one, and closing the page too early loses the upload.
     const [bar, text] = [0, 1].map(i => () => element('stepper').children[0].children[i]);
-    transfer.upload.onprogress({loaded: 50e6, total: 200e6});
-    assert.deepEqual([bar().value, bar().max], [50e6, 200e6]);
-    assert.match(text().textContent, /^50 \/ 200 MB · 25%/);
-    transfer.upload.onprogress({loaded: 200e6, total: 200e6});
+    await settle();
+    transfer.upload.onprogress({loaded: 5 * MiB});
+    assert.deepEqual([bar().value, bar().max], [5 * MiB, size]);
+    assert.match(text().textContent, /^5.2 \/ 21 MB · 25%/);
+    transfer.reply(200, {received: 8 * MiB});
+    await settle();
+
+    // A dropped connection, a gateway page and a part the server already has each cost
+    // at most this part. The page goes on from what the server reports.
+    transfer.onerror();
+    assert.equal(sent.length, 2);
+    await settle();
+    transfer.reply(502, '<html>Bad gateway</html>');
+    await settle();
+    assert.match(element('message').textContent, /Connection lost.*Keep this page open/);
+    transfer.reply(200, {received: 16 * MiB});
+    await settle();
+    transfer.reply(200, {received: size});
+    const part = '/upload/parts/synthetic?offset=';
+    assert.deepEqual(sent, [
+        [part + 0, 0, 8 * MiB],
+        [part + 8 * MiB, 8 * MiB, 16 * MiB], [part + 8 * MiB, 8 * MiB, 16 * MiB],
+        [part + 8 * MiB, 8 * MiB, 16 * MiB], [part + 16 * MiB, 16 * MiB, size],
+    ]);
+    await settle();
     assert.ok(!bar().value, 'The check has no known length');
     assert.match(text().textContent, /checking the file/);
     assert.match(element('message').textContent, /Keep this page open/);
@@ -152,6 +185,7 @@ async function exercise() {
     upload.resolve(response(202, {job_id: job}));
     await pending;
     assert.equal(name.value, 'Synthetic Replacement');
+    assert.equal(finishes, 3);
     assert(requests.some(request => request.path === '/status/' + job));
 
     const before = requests.length;

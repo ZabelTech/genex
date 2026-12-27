@@ -66,8 +66,10 @@ corrected and retried.
    being followed reaches a terminal state.
 2. The result area is shown; the UI displays a transient "uploading…"/"queued"
    state.
-3. The file is POSTed to `POST /upload` (multipart). On success the response is
-   `202 { "job_id": "<hex>" }`.
+3. The file is sent in parts of 8 MiB ([upload in parts](userbackend.spec.md#upload-in-parts)).
+   A lost connection, a stall of 45 seconds or a reply that is not from the app repeats
+   the same request, for up to five minutes. The page shows that it is trying again.
+   Reloading the page starts over. The last reply is `202 { "job_id": "<hex>" }`.
 4. The UI follows the job ID from the accepted response. It fetches the job
    status and checks `GET /current` for the MCP selection before rendering. It
    schedules each next poll after **2 seconds** and updates elapsed counters
@@ -75,7 +77,7 @@ corrected and retried.
 5. Polling and ticking stop at a terminal job state or when the status endpoint
    confirms that the job is unknown. A transient status failure retries. If the
    upload outcome is ambiguous, the page checks `/current` and follows the job
-   it reports. The browser does not automatically resubmit an upload.
+   it reports. The browser does not automatically start another upload.
 
 Upload outcomes appear in the notice below the job status. A `400`, `408`, `409`,
 `413`, `422`, `507` or recognized application `503` rejects the upload before

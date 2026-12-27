@@ -126,6 +126,9 @@ isolated test environment to exercise these boundaries.
 | `GET /connect` | Show the MCP address and client steps | 200 HTML | — |
 | `GET /health` | Check the GRCh37 reference bundle | 200 `{ok, commit, dbsnp_ready}` | — |
 | `POST /upload` | Reserve a job and save the inputs | 202 `{job_id}` | 400 invalid input, 408 timeout, 409 busy, 413 over cap, 422 missing required file, 503 unavailable, 507 capacity |
+| `POST /upload/parts` | Reserve an upload that arrives in parts (used by the page) | 201 `{transfer_id}` | as `/upload` |
+| `PUT /upload/parts/{transfer_id}?offset=` | Append one part of at most 8 MiB | 200 `{received}` | 404 expired or replaced, 408 timeout, 413 over cap, 507 capacity |
+| `POST /upload/parts/{transfer_id}` | Check and queue the received file | 202 `{job_id}`, null while the check runs | 404 expired or replaced, otherwise as `/upload` |
 | `GET /status/{job_id}` | Poll progress | 200 job JSON (§7) | 404 unknown job, 503 busy |
 | `GET /download/{job_id}/{artifact}` | Retrieve an eligible file | 200 or 206 | 404 unavailable, 409 busy, 416 unsatisfiable range, 503 temporary failure, 507 insufficient space |
 | `GET /current` | Distinguish progress from active selection | 200 `{job_id, active_job_id, selection_state}` | 503 busy |
@@ -156,6 +159,23 @@ isolated test environment to exercise these boundaries.
    A failed or cancelled worker reaches a terminal state while the process
    survives. Failure during keep-awake teardown cannot undo a publication
    that already succeeded.
+
+### Upload in parts
+
+Some lines drop every long request. The page therefore sends the VCF in parts
+of 8 MiB, so a lost connection costs one part. `POST /upload/parts` takes JSON with
+`filename`, `size` and the optional subject fields, validates them, reserves the
+upload and opens one unnamed spool. Only the part whose offset continues the file is
+appended, and only when it arrived complete. Every other part is ignored. Each reply
+gives the bytes received, from which the page goes on, so a repeated part is harmless.
+
+The last request hands the spool to the steps above. It answers after at most
+20 seconds. While the check runs `job_id` is null and the page asks again. Repeated
+requests return the same job or the same refusal.
+
+There is one upload in parts at a time. It keeps the machine awake and ends after
+five minutes without data, after two hours, on restart, or when the page starts
+another one. `/upload` remains for scripts and for the optional BED.
 
 ### Capacity and recovery
 

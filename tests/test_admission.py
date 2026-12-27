@@ -18,7 +18,9 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
+import httpx
 from fastapi.testclient import TestClient
+from starlette.requests import ClientDisconnect
 
 import webapp
 from mcp_server import admission, publication
@@ -613,6 +615,111 @@ threading.Event().wait()
             asyncio.run(stalled())
         self.assertFalse(webapp._jobs)
         self.assertEqual(self.post(body(("file", b"retry"))).status_code, 202)
+
+    def in_parts(self, exchange):
+        """Run one conversation of the upload page with the app."""
+        async def run():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(webapp.app),
+                                         base_url="http://testserver") as http:
+                await exchange(http)
+
+        with patch.object(webapp, "_transfer", None):
+            asyncio.run(run())
+
+    @staticmethod
+    async def begin(http, size, **subject):
+        reply = await http.post("/upload/parts", json={"filename": "big.vcf", "size": size, **subject})
+        assert reply.status_code == 201, reply.text
+        return "/upload/parts/" + reply.json()["transfer_id"]
+
+    def test_lost_repeated_and_broken_parts_still_give_the_exact_file_once(self):
+        # A line that drops long uploads must cost one part, never the file. Browsers
+        # also repeat a request on their own, so a part can arrive twice.
+        data = bytes(range(256)) * 40
+        async def exchange(http):
+            url = await self.begin(http, len(data), name="Synthetic")
+
+            async def put(offset, part, received):
+                reply = await http.put(url, params={"offset": offset}, content=part)
+                self.assertEqual(reply.json(), {"received": received})
+
+            async def broken():
+                yield data[4000:5000]
+                raise ClientDisconnect
+
+            await put(0, data[:4000], 4000)
+            await put(0, data[:4000], 4000)
+            reply = await http.put(url, params={"offset": 4000}, content=broken())
+            self.assertEqual(reply.status_code, 400)
+            await put(6000, data[6000:], 4000)
+            self.assertEqual((await http.post(url)).status_code, 400)
+            await asyncio.gather(put(4000, data[4000:], len(data)), put(4000, data[4000:], len(data)))
+            # The reply to the last request can be lost as well.
+            replies = [await http.post(url) for _ in range(2)]
+            self.assertEqual([r.status_code for r in replies], [202, 202])
+            self.assertEqual(replies[0].json(), replies[1].json())
+            job = replies[0].json()["job_id"]
+            self.assertEqual((self.uploads / job / "input.vcf").read_bytes(), data)
+            self.assertEqual(webapp._jobs[job]["subject_name"], "Synthetic")
+            self.assertEqual((await http.post("/upload/parts", json={"filename": "b", "size": 1})).status_code, 409)
+
+        self.in_parts(exchange)
+        webapp._executor.submit.assert_called_once()
+
+    def test_a_reloaded_page_starts_over_and_an_abandoned_upload_ends(self):
+        # The page forgets its upload on reload. The old one must not block the owner.
+        async def exchange(http):
+            old = await self.begin(http, 6)
+            self.assertEqual((await asyncio.to_thread(self.http.post, "/clean")).status_code, 409)
+            url = await self.begin(http, 6)
+            self.assertEqual((await http.put(old, params={"offset": 0}, content=b"old")).status_code, 404)
+            with patch.object(webapp, "TRANSFER_IDLE", 0.05):
+                await http.put(url, params={"offset": 0}, content=b"new")
+                await asyncio.sleep(0.2)
+            self.assertEqual((await http.post(url)).status_code, 404)
+            with admission.hold(self.uploads, "upload"):
+                pass
+
+        self.in_parts(exchange)
+        webapp._executor.submit.assert_not_called()
+
+    def test_a_transfer_is_refused_before_its_bytes_are_sent(self):
+        async def exchange(http):
+            for status, change in ((400, {"size": 0}), (400, {"age": "1e2"}), (413, {"size": webapp.MAX_UPLOAD_BYTES + 1})):
+                reply = await http.post("/upload/parts", json={"filename": "big.vcf", "size": 5, **change})
+                self.assertEqual(reply.status_code, status)
+            with patch.dict(os.environ, GENOSCOPE_REQUIRE_AUTH="1"):
+                self.assertEqual((await http.post("/upload/parts", json={"filename": "a", "size": 5})).status_code, 401)
+            url = await self.begin(http, 5)
+            with patch.object(webapp, "PART_BYTES", 5):
+                self.assertEqual((await http.put(url, params={"offset": 0}, content=b"x" * 6)).status_code, 413)
+            self.assertEqual((await http.put(url, params={"offset": 0}, content=b"x" * 6)).status_code, 413)
+            await http.put(url, params={"offset": 0}, content=b"\x1f\x8b123")
+            # A file that fails its check gives the reservation back and keeps its answer.
+            self.assertEqual([(await http.post(url)).status_code for _ in range(2)], [400, 400])
+            await self.begin(http, 5)
+
+        self.in_parts(exchange)
+        self.assertFalse(webapp._jobs)
+
+    def test_a_long_check_answers_before_a_proxy_gives_up(self):
+        release = threading.Event()
+        save = webapp._save_upload
+
+        async def slow(*args):
+            await asyncio.to_thread(release.wait, 5)
+            return await save(*args)
+
+        async def exchange(http):
+            url = await self.begin(http, 3)
+            await http.put(url, params={"offset": 0}, content=b"abc")
+            with patch.object(webapp, "FINISH_WAIT", 0.05):
+                self.assertEqual((await http.post(url)).json(), {"job_id": None})
+            release.set()
+            self.assertIn((await http.post(url)).json()["job_id"], webapp._jobs)
+
+        with patch.object(webapp, "_save_upload", slow):
+            self.in_parts(exchange)
 
     def test_running_worker_keeps_slot_even_during_registry_reset(self):
         from concurrent.futures import ThreadPoolExecutor

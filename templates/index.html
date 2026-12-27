@@ -219,17 +219,86 @@ function renderTransfer({ sent, total, started }) {
   stepperEl.appendChild(wrap);
 }
 
+// Some connections drop during a long upload. Parts limit the loss to one part.
+const PART_BYTES = 8 * 1024 * 1024;  // PART_BYTES in webapp.py
+const STALLED = 45e3;                // no byte sent and no reply for this long
+const GIVE_UP = 5 * 60e3;            // the server drops an idle upload after this long
+
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+const refused = (status, detail) => ({ status, ok: false, json: async () => ({ detail }) });
+
 // fetch cannot report how much of a request body has been sent.
-function postUpload(body, onProgress) {
+function putPart(url, body, onProgress) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', '/upload');
-    xhr.upload.onprogress = event => onProgress(event.loaded, event.total);
-    xhr.onload = () => resolve({ status: xhr.status, ok: xhr.status >= 200 && xhr.status < 300,
-                                 json: async () => JSON.parse(xhr.responseText) });
-    xhr.onerror = xhr.onabort = () => reject(new TypeError('Upload connection lost'));
+    let timer = null;
+    const alive = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => xhr.abort(), STALLED);
+    };
+    xhr.open('PUT', url);
+    xhr.upload.onprogress = event => { alive(); onProgress(event.loaded); };
+    xhr.onload = () => {
+      clearTimeout(timer);
+      resolve({ status: xhr.status, ok: xhr.status >= 200 && xhr.status < 300,
+                json: async () => JSON.parse(xhr.responseText) });
+    };
+    xhr.onerror = xhr.onabort = () => {
+      clearTimeout(timer);
+      reject(new TypeError('Upload connection lost'));
+    };
+    alive();
     xhr.send(body);
   });
+}
+
+// Repeat a request until the app itself answers. Repeating is safe: the server counts
+// each part once and creates one job. Returns null when the connection stays lost.
+async function persist(send, onLost) {
+  const started = Date.now();
+  for (let pause = 1e3; ; pause = Math.min(2 * pause, 1e4)) {
+    try {
+      const response = await send();
+      const body = await response.json().catch(() => null);
+      const final = response.status < 500 && ![408, 429].includes(response.status);
+      if (response.ok ? body : final || typeof body?.detail === 'string') {
+        return { status: response.status, ok: response.ok, json: async () => body };
+      }
+    } catch (e) { /* lost connection or a reply that is not from the app */ }
+    if (Date.now() - started > GIVE_UP) return null;
+    onLost();
+    await wait(pause);
+  }
+}
+
+async function uploadInParts(file, subject, onProgress) {
+  const post = (path, body) => fetch(path, { method: 'POST', signal: AbortSignal.timeout(60e3),
+    headers: { 'Content-Type': 'application/json' }, body: body && JSON.stringify(body) });
+  const gone = () => refused(408, 'The connection stayed lost. Check it and start again.');
+  const begun = await persist(() => post('/upload/parts',
+    { filename: file.name, size: file.size, ...subject }), () => onProgress(0, true));
+  if (!begun) return gone();
+  // Nothing is queued before the last request, so every refusal until then is definite.
+  const refusal = async reply => refused(408, (await reply.json())?.detail || 'Sign in again and start over.');
+  if (!begun.ok) return refusal(begun);
+  const url = '/upload/parts/' + (await begun.json()).transfer_id;
+
+  let received = 0;
+  while (received < file.size) {
+    const offset = received;
+    const lost = () => onProgress(offset, true);
+    const reply = await persist(() => putPart(`${url}?offset=${offset}`,
+      file.slice(offset, offset + PART_BYTES), sent => onProgress(Math.min(offset + sent, file.size))), lost);
+    if (!reply) return gone();
+    if (!reply.ok) return refusal(reply);
+    received = (await reply.json()).received;
+    onProgress(received);
+  }
+  for (;;) {
+    const reply = await persist(() => post(url), () => onProgress(file.size, true));
+    if (!reply) throw new TypeError('Upload connection lost');
+    if (!reply.ok || (await reply.json()).job_id) return reply;
+  }
 }
 
 // Re-render purely from `current`, adding a client-side time delta so the
@@ -440,11 +509,11 @@ form.addEventListener('submit', async (e) => {
 
   const submittedFileVersion = fileVersion;
   const submittedEdits = new Map(editVersions);
-  const fd = new FormData(form);
-  fd.append('file', fileInput.files[0]);
+  const file = fileInput.files[0];
+  const subject = {};
   for (const input of subjectInputs) {
     const value = input.value.trim();
-    if (value) fd.append(input.id, value);
+    if (value) subject[input.id] = value;
   }
 
   submitting = true;
@@ -452,18 +521,19 @@ form.addEventListener('submit', async (e) => {
   syncControls();
   operation('');
   const started = Date.now();
-  function progress(sent, total) {
+  function progress(sent, lost = false) {
     if (view !== expectedView) return;
-    current = { state: 'queued', transfer: { sent, total, started },
-                message: 'Uploading… Keep this page open until the upload is accepted.' };
+    current = { state: 'queued', transfer: { sent, total: file.size, started },
+                message: (lost ? 'Connection lost. Trying again…' : 'Uploading…') +
+                  ' Keep this page open until the upload is accepted.' };
     render();
   }
-  progress(0, 0);
+  progress(0);
 
   let acceptedJob = null;
   let rejection = null;
   try {
-    const response = await postUpload(fd, progress);
+    const response = await uploadInParts(file, subject, progress);
     if (response.status === 202) {
       const payload = await response.json();
       if (typeof payload?.job_id === 'string' && /^[a-f0-9]{32}$/.test(payload.job_id)) {

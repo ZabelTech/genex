@@ -40,41 +40,29 @@ def wait_for(check, description, timeout=30):
 PROBE = """
 window.probe = { requests: [], hold: {}, drop: {}, replace: {} };
 const realFetch = window.fetch;
-// The page uploads with XMLHttpRequest, for its progress events. Send the real request
-// the same way, then pass its reply through the same holds and drops as fetch.
-const RealXHR = window.XMLHttpRequest;
-const realUpload = (body, onprogress) => new Promise((resolve, reject) => {
-  const xhr = new RealXHR();
-  xhr.open('POST', '/upload');
-  xhr.upload.onprogress = event => { probe.sent = [event.loaded, event.total]; onprogress(event); };
-  xhr.onload = () => resolve(new Response(xhr.responseText, {status: xhr.status}));
-  xhr.onerror = () => reject(new TypeError('network'));
-  xhr.send(body);
-});
-window.XMLHttpRequest = class {
-  upload = {};
-  open(method, path) { this.path = path; }
-  send(body) {
-    window.fetch(this.path, {method: 'POST', body}, event => this.upload.onprogress(event)).then(async reply => {
-      this.status = reply.status;
-      this.responseText = await reply.text();
-      this.onload();
-    }, () => this.onerror());
+// A page upload is several requests. Report it as one '/upload' entry that settles when
+// it is refused or gets its job. Holds and drops then apply to that last reply.
+window.fetch = async (path, options) => {
+  const begins = path === '/upload/parts';
+  const ends = !begins && path.startsWith('/upload/parts/');
+  const request = ends ? probe.upload : {path: begins ? '/upload' : path, status: null, released: false};
+  if (!ends) probe.requests.push(request);
+  if (begins) {
+    probe.upload = request;
+    request.fields = Object.keys(JSON.parse(options.body)).filter(key => !['filename', 'size'].includes(key)).sort();
+    const response = await realFetch(path, options);
+    if (!response.ok) request.status = response.status;
+    return response;
   }
-};
-window.fetch = async (path, options, onprogress) => {
-  const request = {path, status: null, released: false};
-  if (path === '/upload') {
-    request.fields = [...options.body.keys()].filter(key => key !== 'file').sort();
-  }
-  probe.requests.push(request);
+  const url = path;
+  path = request.path;
   let hold = probe.hold[path];
   const drop = probe.drop[path];
   const replacement = probe.replace[path];
   delete probe.replace[path];
   if (drop) delete probe.drop[path];
-  const response = await (path === '/upload' ? realUpload(options.body, onprogress) : realFetch(path, options));
-  if (path === '/upload' && response.ok) {
+  const response = await realFetch(url, options);
+  if (ends && response.ok) {
     request.job = (await response.clone().json()).job_id;
   }
   // Browser.request waits on status and reads the job ID immediately.
@@ -268,7 +256,6 @@ def first_upload(browser, http, root, *, check_pending=False):
     assert request["fields"] == ["age", "name", "sex"]
     if check_pending:
         browser.until("!!probe.releaseUpload", "held upload response")
-        assert browser.js("probe.sent[0] > 0 && probe.sent[0] === probe.sent[1]")
         assert browser.js("document.querySelector('.transfer .progress-text').textContent").endswith("checking the file…")
         # Editing back to the same value still marks the field as newly entered.
         browser.js("""
@@ -422,8 +409,8 @@ def cleanup_with_late_responses(browser, url, http, root):
         assert browser.js("document.querySelector('#selection').textContent.includes('Could not verify')")
         assert browser.draft() == ["Synthetic Next", "male", "55"]
 
-    # Reconciliation can locate an accepted upload with a lost reply. It
-    # follows the job without another POST and consumes its submitted draft.
+    # The page asks again after a lost reply and gets the same job. It
+    # follows that job and consumes its submitted draft.
     browser.js("probe.drop['/upload'] = true")
     browser.enter("#name")
     last = browser.request("/upload", 202, count=2)["job"]
@@ -466,7 +453,7 @@ def ambiguous_responses(browser, url, http, root):
         previous = job
         assert browser.draft() == ["", "", ""]
         assert browser.js("probe.requests.filter(r => r.path === '/upload').length") == 1
-        assert browser.js("document.querySelector('#operation-message').textContent.includes('Could not confirm')")
+        assert browser.js("document.querySelector('#operation-message').textContent.includes('Upload accepted')")
 
     browser.navigate(url)
     browser.done(previous)
@@ -494,6 +481,35 @@ def ambiguous_responses(browser, url, http, root):
     browser.done(retry)
     summary(http, ("Synthetic Refusal", "male", "21"), "0/1")
     print("PASS malformed acceptance, opaque gateway error, definitive 503 and retry")
+
+
+def dropped_connection(browser, http, root):
+    """The line drops in the middle of a file of several parts. The upload goes on."""
+    fixture = root / "large.vcf"
+    # Long rows that the PASS filter removes make the file large without more variants.
+    start = UPLOAD_VCF.index("chr1\t10\t")
+    filler = f"chr1\t10\t.\tG\tA\t55\tLowQual\tS={'x' * 1_000_000}\tGT:DP:GQ\t1/1:25:90\n"
+    fixture.write_text(UPLOAD_VCF[:start] + filler * 20 + UPLOAD_VCF[start:])
+    browser.cdp("Network.enable")
+
+    def network(offline):
+        browser.cdp("Network.emulateNetworkConditions", offline=offline, latency=0,
+                    downloadThroughput=-1, uploadThroughput=6_000_000)
+
+    network(False)
+    browser.file(fixture)
+    browser.enter("#name")
+    browser.until("document.querySelector('.transfer progress')?.value > 9e6", "second part under way")
+    network(True)
+    browser.until("document.querySelector('#message').textContent.includes('Connection lost')", "noticed loss")
+    assert browser.js("document.querySelector('.transfer progress').value") >= 8 * 1024 * 1024
+    network(False)
+    job = browser.request("/upload", 202, count=browser.js(
+        "probe.requests.filter(r => r.path === '/upload' && r.status === 202).length + 1"))["job"]
+    browser.cdp("Network.disable")
+    browser.done(job)
+    assert (root / "uploads" / job / "input.vcf").read_bytes() == fixture.read_bytes()
+    print("PASS a dropped connection costs one part of the upload")
 
 
 def cleanup_without_receipt(browser, http, root):
@@ -639,6 +655,9 @@ def run_case(browser, url, http, root, case):
     if case == "removed-poll":
         removed_job_stops_polling(browser, http, root)
         return
+    if case == "dropped":
+        dropped_connection(browser, http, root)
+        return
     job = first_upload(browser, http, root, check_pending=case == "all")
     if case in {"identity", "all"}:
         job = second_upload(browser, http, root)
@@ -666,6 +685,7 @@ def run_case(browser, url, http, root, case):
         cleanup_without_receipt(browser, http, root)
         removed_job_stops_polling(browser, http, root)
         ambiguous_responses(browser, url, http, root)
+        dropped_connection(browser, http, root)
         optional_outcomes(browser, url, http, root)
 
 
@@ -677,7 +697,7 @@ def main():
     parser.add_argument("--browser", required=True, help="Absolute path to the Chromium executable")
     parser.add_argument("--browser-version", required=True, help="Exact DevTools Browser version, e.g. Chrome/159.0.8154.113")
     parser.add_argument("--case", default="all",
-                        choices=["all", "identity", "cancel", "partial", "opaque-clean", "removed-poll", "phases"])
+                        choices=["all", "identity", "cancel", "partial", "opaque-clean", "removed-poll", "phases", "dropped"])
     args = parser.parse_args()
     browser = str(Path(args.browser).absolute())
     if os.geteuid() == 0 or {name for _, name in socket.if_nameindex()} != {"lo"}:
