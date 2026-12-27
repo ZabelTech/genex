@@ -957,7 +957,9 @@ A merge alone releases nothing. After the migration you can set the repository v
 `DEPLOY_ON_MERGE` to `true`. Every merge is then released as soon as its tests pass.
 Unset it before you merge a change that needs a migration.
 
-The workflow releases the app in `fly.toml`.
+The workflow releases the app in `fly.toml`, `genoscope-rz`. It never releases
+`genoscope-cz`. Release that one by hand from a clean checkout of the tested commit:
+`fly deploy --config fly.cz.toml --build-arg GIT_COMMIT_SHA=$(git rev-parse HEAD)`.
 
 To go back, restore the previous image together with its own volume
 ([step 4](#4-verify-switch-and-roll-back)). Reverting the code alone does not undo a
