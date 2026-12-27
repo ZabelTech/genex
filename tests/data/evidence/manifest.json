@@ -1,0 +1,61 @@
+{
+  "source": "Genome in a Bottle on AWS, NIST HG002 benchmark, accessed 2026-12-17",
+  "release": "NISTv4.2.1",
+  "license": "Unrestricted use per the NIST-managed AWS Open Data registry",
+  "license_url": "https://registry.opendata.aws/giab/",
+  "assembly": "GRCh37",
+  "sample": "HG002",
+  "samples": 1,
+  "region_1_based": "1:1663396-1667371",
+  "source_calls": 24,
+  "normalized_calls": 25,
+  "exclusions": [],
+  "sources": [
+    {
+      "url": "https://giab.s3.amazonaws.com/release/AshkenazimTrio/HG002_NA24385_son/NISTv4.2.1/GRCh37/HG002_GRCh37_1_22_v4.2.1_benchmark.vcf.gz",
+      "md5": "ca24fb3952107f01eecfe1b222a2e66c",
+      "prefix_bytes": 1048576,
+      "prefix_sha256": "a32cca57aaca148d41b29b27224e73fc137baefe3a3b835c2d774c29ef8538e5"
+    },
+    {
+      "url": "https://giab.s3.amazonaws.com/release/AshkenazimTrio/HG002_NA24385_son/NISTv4.2.1/GRCh37/HG002_GRCh37_1_22_v4.2.1_benchmark_noinconsistent.bed",
+      "md5": "03de38ff97f02ed5a021419e69eaaa25",
+      "prefix_bytes": 262144,
+      "prefix_sha256": "236815408b6aa9d03ca305ce3298bc9b1a8da36cdb84a6e150b00e4e092c0234"
+    },
+    {
+      "url": "https://api.genome.ucsc.edu/getData/sequence?genome=hg19;chrom=chr1;start=1650000;end=1680000",
+      "release": "Genome Reference Consortium GRCh37 via UCSC hg19",
+      "license": "Freely available sequence data. Credit UCSC Genome Browser and GRC",
+      "license_url": "https://genome.ucsc.edu/conditions.html",
+      "uppercase_dna_sha256": "261b398856d8c40f48775f7d11833e3f7b672986246dc99070a7c3b47374eeb1"
+    }
+  ],
+  "absent_calls": {
+    "homozygous_reference": [1664280, 1664407, 1665215, 1665242, 1665632, 1665641, 1665677],
+    "no_coverage": [1664281, 1664406, 1665216, 1665241, 1665642, 1665659, 1665676]
+  },
+  "synthetic_controls": {
+    "clinical": [
+      "https://www.ncbi.nlm.nih.gov/clinvar/RCV000308358.6/",
+      "https://pmc.ncbi.nlm.nih.gov/articles/PMC12318660/"
+    ],
+    "pgx": [
+      "https://pmc.ncbi.nlm.nih.gov/articles/PMC9399309/",
+      "https://pmc.ncbi.nlm.nih.gov/articles/PMC10565868/",
+      "https://pmc.ncbi.nlm.nih.gov/articles/PMC4481158/"
+    ],
+    "prs": "specs/plans/test-quality.plan.md at 7dda8ac, milestone 3",
+    "literature": "13 fictional records written for this evaluation. One uncached."
+  },
+  "sha256": {
+    "placement.bed": "db944253b5369d9e013ee58edd773e7509d843316cafc69b77ef398476d31c7a",
+    "placement.json": "3867050761a4564d3ac255b32102c96ef081cfbd0076c9dc3651e4c4187d5e18",
+    "placement.vcf.in": "40bfaf432535a3290abc02f1c533d45dcb8da0cbb8c3318a8b2b21aac7f9b4f9",
+    "hg002.vcf.in": "8be02c8412cf7e270ad51ea62ce76fd0eeba62c77de14c0e48687c6a9b662f57",
+    "truth.tsv": "75453a01011c7e4116a42ca52f973c7cb85035d6e961a1402edb70b14ab531e2",
+    "mask.bed": "ab99bd7372e5d22fbc32bd6cee2f8742b45cd73d29c4891f38311948dcdbfbe6",
+    "hg19.txt": "c032a9b51d510ef6ce029ce74c015a7e9063de3433cd7751877b38672fd57944",
+    "literature.tsv": "611651e5ccdcda2b0c7a1a0d71d583cf74b6ad6043ce756535b645c5166450a0"
+  }
+}

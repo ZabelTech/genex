@@ -175,6 +175,12 @@ skipped and counted as `skipped_bad`; it is not a malformed file. The malformed-
 cases (exit 1, 2.2) are structural only: no `#CHROM` header, a data line with fewer than 8
 columns, a non-numeric POS, or a contig that reappears.
 
+Only finite frequencies in [0, 1] are usable. Require 0 ≤ AC ≤ AN, AN > 0
+and AF = 0 for AC = 0. Keep IDs with a matching but unusable global record
+in the optional `variant_freq_rejected` table unless a valid duplicate wins.
+This includes alleles listed in an unsplit record. A lookup or summary reports
+`no_reference` for these IDs. Unusable optional rates are omitted on lookup.
+
 2.5 Duplicate reference records (D4). Two records for the same `(chrom, pos, ref, alt)`
 (research: about 1 per 1.1 M rows) keep the one with the highest `AC`; ties keep the
 first in file order. The number of collisions is counted and printed
@@ -201,10 +207,12 @@ variant_freq(
 ```
 
 Rows exist only for variants seen in the reference set (D3), including records with
-`AC=0` (stored with `ac=0`, `af=0`). A genome variant with no row is "not seen" if its
-contig is covered, otherwise "no reference" (see 2.7).
+`AC=0` (stored with `ac=0`, `af=0`). The optional sparse table
+`variant_freq_rejected(variant_id INTEGER PRIMARY KEY)` records matched alleles
+for which no usable record survived. Only a genuinely absent, comparable allele
+on a covered contig is reported as `not_seen`.
 
-2.7 Meta keys written to the genome's `meta` table (created if missing), all TEXT:
+2.7 Meta keys written to the current genome's required `meta` table, all TEXT:
 - `variant_freq_source`: from the sites header `##genoscope_freq_source`; if the header
   line is absent, the stored value is exactly `1000 Genomes phase 3` and the build prints a
   warning to stderr.
@@ -215,12 +223,15 @@ contig is covered, otherwise "no reference" (see 2.7).
 - `variant_freq_counts`: JSON object `{rows, seen, ac_zero, not_seen, no_reference,
   duplicate_keys, skipped_unsplit, skipped_bad}` where `rows` is the genome row count at
   build time, `seen` the `variant_freq` row count (including `ac_zero`), `not_seen` the
-  genome rows on covered contigs without a row, `no_reference` the rows on uncovered
-  contigs, and `rows = seen + not_seen + no_reference`.
+  covered rows without a matching reference record. `no_reference` includes
+  uncovered contigs, unsupported alleles and rejected matches.
+  `rows = seen + not_seen + no_reference`.
 - `variant_freq_built_at`: UTC ISO-8601 timestamp.
 - `variant_freq_sites`: the sites file's basename (no directory, so no path leaks).
 
-2.8 Write mechanism (single choice: stage, then one short swap transaction).
+2.8 Write mechanism. A per-genome file lock protects the staging file.
+Verify the genome file identity inside the swap transaction before updating
+frequencies, rejected IDs and metadata.
 1. Read phase: the genome is opened read-only (as `build_genome_summary.py` does) for the
    per-contig `SELECT`s. No write lock on the genome is held during the stream.
 2. Staging: matched rows go to a temporary SQLite file next to the genome
@@ -297,9 +308,10 @@ class FreqState:
     contigs: frozenset[str]   # covered contigs, normalised with _chrom_key (4.2)
     source: str               # meta variant_freq_source
     samples: int              # meta variant_freq_samples
-    built_at: str | None      # meta variant_freq_built_at
+    built_at: str             # meta variant_freq_built_at
+    has_rejected: bool = False
 
-def band(af: float | None) -> str            # "common"|"low_frequency"|"rare"|"very_rare"; None -> "very_rare"
+def band(af: float | None) -> str            # missing or invalid rate -> "no_reference"
 def freq_state(conn) -> FreqState | None     # None when not built (4.2, `not_built`)
 def lookup_frequency(conn, chrom, pos, ref, alt,
                      state: FreqState | None = None) -> dict
@@ -316,16 +328,19 @@ as plain dicts (5.4).
 4.2 `lookup_frequency` takes an open genome connection (read only is enough) and returns a
 plain dict (JSON-safe; `query_variant` wraps it in a model). Resolution order: (1) no
 state -> `not_built`; (2) find the genome row for (chrom, pos, ref, alt) (4.3); none ->
-`not_in_genome`; (3) row exists: `variant_freq` row -> `seen`; none -> `not_seen` if its
-contig is covered, else `no_reference`.
+`not_in_genome`; (3) a usable global record yields `seen`. The `populations` map
+omits missing and invalid rates and preserves a measured zero. A missing rate
+affects only that population's summary. Unusable global records and incomparable
+alleles yield `no_reference`. A genuinely absent allele on a covered contig yields
+`not_seen`.
 
 | `status` | meaning | other keys |
 |---|---|---|
 | `seen` | the genome carries this (chrom, pos, ref, alt) and a `variant_freq` row exists | `af`, `ac`, `an`, `band`, `populations` (`{"AFR": x, "AMR": x, "EAS": x, "EUR": x, "SAS": x}`, NULL values omitted), `source`, `note` |
 | `not_seen` | the genome carries it, contig is covered, no row | `source`, `note` |
-| `no_reference` | the genome carries it, contig not in the covered set (chrM, `GL*`, anything else) | `source`, `note` |
+| `no_reference` | the contig lacks coverage, the allele cannot be compared or the matched record is unusable | `source`, `note` |
 | `not_in_genome` | the genome has no row for this (chrom, pos, ref, alt): the person does not carry it (or it was not called), so no frequency is stored. Says nothing about how common the variant is | `note` ("this genome has no call for this variant; frequencies are stored only for variants the genome carries") |
-| `not_built` | no `variant_freq` table, or no/corrupt `variant_freq_contigs` meta | `note` |
+| `not_built` | no `variant_freq` table, or missing or invalid contigs, source, sample count or build stamp | `note` |
 
 Key set of the returned dict (fixed, since other streams import it): every status returns
 all eight keys `status, af, ac, an, band, populations, source, note`, with `None` for keys
@@ -413,19 +428,21 @@ not_seen + no_reference` equals that group's row count, and `snv + indel_other` 
 
 5.3 Band assignment. Global: from `variant_freq.af` with `band()` (D5: common >= 0.05,
 low-frequency >= 0.01 and < 0.05, rare >= 0.001 and < 0.01, very rare < 0.001 including
-AC=0). Population view: the same bands applied to the person's superpopulation AF column;
-a NULL population AF (variant seen, population value missing) counts as `very_rare`,
-never `not_seen` (the prep keeps all five population keys, so this is expected to be 0;
-no separate count is stored). Rows without a
-`variant_freq` row go to `not_seen` if their contig is in `variant_freq_contigs`, else to
-`no_reference`. Boundaries are inclusive at the lower edge (`af == 0.05` is common).
+AC=0). Apply the same bands to a valid superpopulation AF. A missing or invalid
+rate counts as `no_reference` for that population alone. An observed zero counts
+as `very_rare`. The global rate and all other valid population rates retain their
+own bands. For a genuinely absent allele, all views use the global distinction
+between `not_seen` and `no_reference` in 4.2. Boundaries are inclusive at the
+lower edge (`af == 0.05` is common).
 
 5.4 Storage. `build_genome_summary.py` stores the frequency counts alongside the existing
 stats in `meta.genome_summary_stats`: a new key `frequency` inside the stats JSON holding
 `FrequencyBands` for `overall` and for each of the five superpopulations (so the live
 ancestry result selects one without recomputing), plus `freq_built_at` (the
-`variant_freq_built_at` value, or null); the stored JSON uses the same key `overall`. `STATS_VERSION` is bumped from 1 to 2 so existing
-stored stats are recomputed. The computation lives in one function in `frequencies.py`
+`variant_freq_built_at` value, or null). The stored JSON uses the same key `overall`.
+`STATS_VERSION = 3` invalidates older cached summaries, including version 2
+which counted missing population rates as very rare. Run `build_genome_summary.py`
+to restore the cached path. The computation lives in one function in `frequencies.py`
 (`band_counts`) called by both `_variant_stats` (live fallback) and the stored path; the
 `_variant_stats` change is only the added `frequency` key.
 The stored (and live) stats JSON holds only the bands and `freq_built_at`; `source` and
@@ -441,8 +458,7 @@ and the 5.1 note is added; the tool never fails.
 (including null versus present), so a genome that gets `variant_freq` after its stats
 were stored (the D8 backfill, or build order) is recomputed live and gets the new section,
 with the existing "computed live" note. `_stored_stats` reads that key itself with
-`SELECT value FROM meta WHERE key='variant_freq_built_at'` (guarded by the meta table
-existing); `_meta_values` and its fixed key list are not edited. Consequence, accepted and
+`SELECT value FROM meta WHERE key='variant_freq_built_at'`. The function `_meta_values` and its fixed key list are not edited. Consequence, accepted and
 documented in 9(b): rerunning `build_allele_freq.py` alone changes `built_at`, so
 `genome_summary` falls to the slow live path until `build_genome_summary.py` is rerun.
 
@@ -541,8 +557,9 @@ The word "novel" is absent from exactly these strings: the serialised `frequency
 string constants in `frequencies.py`, and the `query_variant` and `genome_summary`
 docstrings. `variants.no_rsid_note` (`_NO_RSID_NOTE`, which contains the word) is outside
 the assertion and is not edited.
-7.10 Staleness: stats stored at version 1, or stored without `freq_built_at` while a
-`variant_freq_built_at` exists, are ignored and recomputed live; `STATS_VERSION == 2`.
+7.10 Staleness. Recompute version 1 and 2 summaries live, even when the frequency
+build stamp still matches. Reject a missing or stale stamp after a frequency build.
+Check a missing EUR rate and a measured AFR zero on the same global record.
 7.11 chrX: a non-PAR chrX record with `an=3775` is stored and returned with that AN
 unmodified.
 7.12 Existing tests: edit only where a pinned field set changes (expected `VariantOut`

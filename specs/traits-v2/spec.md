@@ -313,10 +313,11 @@ per request, memoised on `ctx`. Failing either condition -> not determined, reas
 No site is read. This gate applies even if an indel-site row exists.
 
 **2. Site determination** for each site (`_determine_model_site`), with `W =
-_MODEL_OVERLAP_WINDOW = 1000`. Fetch rows with `chrom IN (c, 'chr'+c)` and
+coverage.SPAN_WINDOW = 1000`. Fetch rows with `chrom IN (c, 'chr'+c)` and
 `pos BETWEEN site.pos - W AND site.pos + len(site.ref) - 1`, same ordering as `_site_rows`
 (weakest evidence first). Keep only rows whose span `[pos, pos+len(ref)-1]` overlaps the site
-span; others are ignored. Classify each overlapping row (ALT upper-cased, REF upper-cased):
+span; others are ignored. A row that starts upstream counts only when its ALT is called: a
+`0/0` row is the unused half of a split record and removes nothing. Classify each overlapping row (ALT upper-cased, REF upper-cased):
 
 | row | class |
 |---|---|
@@ -325,7 +326,7 @@ span; others are ignored. Classify each overlapping row (ALT upper-cased, REF up
 | `pos == site.pos`, `REF == site.ref`, ALT in `{".", "<NON_REF>", "<*>"}` | `match` (reference-only row) |
 | `pos == site.pos`, `REF == site.ref`, any other ALT (including `*`, a longer or shorter ALT) | `unexpected_allele` |
 | `pos == site.pos`, single-base `REF` in `ACGT` different from a single-base `site.ref` | `ref_mismatch` (panel or strand wrong; hard, see 3) |
-| any other overlapping row (a different-length REF at the site, an MNV, a deletion starting upstream that spans the site) | `unexpected_allele` |
+| any other overlapping row (a different-length REF at the site, an MNV, a called deletion starting upstream that spans the site) | `unexpected_allele` |
 
 This is the D1.4 / brief rule: any row overlapping a site that is not the exact expected
 REF/ALT makes that site unread (`unexpected_allele`, handled by step 5); the model is then a
@@ -337,10 +338,11 @@ single-SNP rule that ignores anchored indels. Matching rows are then reduced exa
 two different genotypes -> `conflicting_rows`), giving the number of `alt` copies (0, 1, 2)
 and the `call_row`. With no overlapping row at all, the existing missing-row branch applies
 unchanged, shared with the single-SNP path (factored into one helper used by both, with the
-single-SNP behaviour byte-identical): `callable_regions` present -> the track decides
-(`homozygous_reference` -> confirmed, 0 copies, else `no_coverage`; checked at `site.pos`);
-else not WGS-like -> `not_wgs`; else (SNV sites only) `ref_freq` of the site's rsid below 0.02 ->
-`implausible_reference`; else **assumed reference**, 0 copies. A site result is one of
+single-SNP behaviour byte-identical, checked at `site.pos`): a supplied callable interval ->
+confirmed, 0 copies; an excluded call, low depth or a gap in the track -> `no_coverage`; else
+(no track, or only estimated depth) not WGS-like -> `not_wgs`; else (SNV sites only)
+`ref_freq` of the site's rsid below 0.02 -> `implausible_reference`; else **assumed
+reference**, 0 copies. A site result is one of
 called / confirmed / assumed / unread (reason token) / `ref_mismatch`.
 
 **3. Hard stop.** Any site with `ref_mismatch` -> not determined, reason `ref_mismatch`;
@@ -437,7 +439,8 @@ likely"; `no_indel_evidence` "this upload does not show small-insertion/deletion
 is more likely than a true all-reference result".
 
 **Caveats**, in this order. For a determinate or an indeterminate outcome: `model.caveats`;
-`low_confidence_call` (any called row); `assumed_reference_no_coverage_track` and
+`low_confidence_call` (any called row); `assumed_reference_no_coverage_track`, or
+`assumed_reference_estimated_coverage` when the assumption rests on estimated depth, and
 `assumed_reference_sites: <rsids>` when any site is assumed (D1.5: the caveat accompanies
 the result whenever it rests on missing rows); `confirmed_reference_by_coverage` when any
 site is confirmed; `unread_sites_do_not_change_outcome: <rsids>`;
@@ -481,8 +484,8 @@ as for traits).
   followed by the two model-only reasons, as a new constant
   `_FUN_MODEL_UNDETERMINED_ORDER = _FUN_UNDETERMINED_ORDER + ("no_indel_evidence",
   "all_sites_assumed")`.
-- The assumed-reference note counts every model result that carries
-  `assumed_reference_no_coverage_track`, that is a determinate or an indeterminate outcome
+- The assumed-reference note counts every model result that carries its caveat
+  (`assumed_reference_no_coverage_track` or `assumed_reference_estimated_coverage`), that is a determinate or an indeterminate outcome
   (e.g. ABO forced to "not predictable" with an assumed site) with at least one assumed site,
   along with traits; a non-determination never counts. Text unchanged.
 - Full note order: population notes; skipped-entries note; undetermined-traits note;
@@ -732,7 +735,7 @@ uploads and flagged. Nothing else in that file changes (S8 owns the rest).
   as data) even though `thresholds` could express it.
 - The `b != b2` and `b + o2 > f` pre-checks are expressed by the lookup `default` and table
   rows instead of extra pre-check types, so the closed pre-check set has one member.
-- `_INDEL_EVIDENCE_MIN = 10_000` and `_MODEL_OVERLAP_WINDOW = 1000` are named constants
+- `_INDEL_EVIDENCE_MIN = 10_000` and `coverage.SPAN_WINDOW = 1000` are named constants
   (a whole genome stores hundreds of thousands of indel rows; an SNV-only or filtered
   upload far fewer; a row starting more than 1 kb upstream of a site is not looked for).
 - `genotype` and `rarity` are null for models; the per-site picture is in the caveats and

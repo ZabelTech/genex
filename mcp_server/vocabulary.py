@@ -10,16 +10,17 @@ import asyncio
 from contextlib import closing
 from typing import ClassVar
 
-from pydantic import BaseModel, PrivateAttr
+from pydantic import BaseModel
 
 from . import config
 from .app import mcp
 from .errors import GenoscopeError
+from .retrieval import pubmed
 from .schemas import Capped, ErrorOut
-from .tools import _has_columns, _has_table, tool_guard
+from .sqlite_checks import has_table
+from .tool_guard import tool_guard
 
 KINDS = ("prs_topics", "mesh")
-_DEFAULT_LIMIT = 50
 _MAX_LIMIT = 200
 NOTE_NO_PRS = "no PRS source built (run build_prs_models.py)"
 NOTE_NO_MESH = "this corpus carries no MeSH data"
@@ -36,22 +37,6 @@ class VocabularyEntry(BaseModel):
     major_n: int | None = None
 
 
-def _hooks(kind, contains, limit, offset, total, entries) -> list[str]:
-    nxt = []
-    kept = offset + len(entries)
-    if kept < total and entries:
-        args = [f"kind={kind!r}"]
-        if contains is not None:
-            args.append(f"contains={contains!r}")
-        if limit != _DEFAULT_LIMIT:
-            args.append(f"limit={limit}")
-        args.append(f"offset={kept}")
-        nxt.append(f"list_vocabulary({', '.join(args)})")
-    if kind == "prs_topics" and entries:
-        nxt.append(f"polygenic_scores(topics=[{entries[0].name!r}])")
-    return nxt
-
-
 class VocabularyOut(Capped):
     LIST_FIELD: ClassVar[str | None] = "entries"
     kind: str
@@ -59,30 +44,14 @@ class VocabularyOut(Capped):
     entries: list[VocabularyEntry]
     notes: list[str] = []
     next: list[str] = []
-    _page: tuple = PrivateAttr(None)   # (contains, limit, offset) for rebuilding `next`
 
-    def cap(self, budget: int, offset: int = 0):
-        """As Capped.cap, but `next` is handled so it fits and resumes correctly: while
-        measuring, `next` carries the longest hooks a truncated page can have (a paging
-        hook is certain once entries are shed); afterwards it is rebuilt to resume right
-        after the entries actually kept (a stale hook would skip the dropped ones)."""
-        if self._page is None:
-            return super().cap(budget, offset)
-        contains, limit, off = self._page
-        original = self.next
-        self.next = _hooks(self.kind, contains, limit, off, 10 ** 9, self.entries)
-        res = super().cap(budget, offset)
-        if res is None and self.truncated:
-            self.next = _hooks(self.kind, contains, limit, off, self.total_matches,
-                               self.entries)
-        else:
-            self.next = original
-        return res
+    def page_hook(self, call: str) -> None:
+        self.next = [call, *self.next]
 
 
-def _prs_topics(contains) -> tuple[list[VocabularyEntry], list[str]]:
+def _prs_topics(contains: str | None) -> tuple[list[VocabularyEntry], list[str]]:
     with closing(config.connect_ro("prs")) as prs:
-        if not _has_table(prs, "prs_score_topics"):
+        if not has_table(prs, "prs_score_topics"):
             return [], [NOTE_NO_PRS]
         rows = prs.execute(
             "SELECT topic, count(DISTINCT score_id) AS score_count "
@@ -104,35 +73,34 @@ def _prs_topics(contains) -> tuple[list[VocabularyEntry], list[str]]:
         return out, []
 
 
-def _mesh(contains) -> tuple[list[VocabularyEntry], list[str]]:
-    with closing(config.connect_ro("pubmed")) as pm:
-        if not _has_table(pm, "mesh"):
+def _mesh(contains: str | None) -> tuple[list[VocabularyEntry], list[str]]:
+    with pubmed() as pm:
+        if not has_table(pm, "mesh"):
             return [], [NOTE_NO_MESH]
-        # A corpus built before build_mesh.py has no `ui` column; its terms still list.
-        ui = "MAX(ui)" if _has_columns(pm, "mesh", "ui") else "NULL"
         rows = pm.execute(
-            f"SELECT descriptor, {ui} AS ui, count(*) AS n, "
+            "SELECT descriptor, MAX(ui) AS ui, count(*) AS n, "
             "COALESCE(sum(major),0) AS major_n FROM mesh "
             "GROUP BY descriptor ORDER BY n DESC, descriptor").fetchall()
     return [VocabularyEntry(name=r["descriptor"], ui=r["ui"], n=r["n"], major_n=r["major_n"])
             for r in rows if not contains or contains in (r["descriptor"] or "").lower()], []
 
 
-def _list_vocabulary(kind, contains, limit, offset) -> VocabularyOut:
+def _list_vocabulary(kind: str, contains: str | None, limit: int, offset: int) -> VocabularyOut:
     entries, notes = (_prs_topics if kind == "prs_topics" else _mesh)(
         contains.lower() if contains else None)
     total = len(entries)
     page = entries[offset:offset + limit]
-    out = VocabularyOut(kind=kind, total_matches=total, entries=page, notes=notes,
-                        next=_hooks(kind, contains, limit, offset, total, page))
-    out._page = (contains, limit, offset)
-    return out
+    next_calls = []
+    if kind == "prs_topics" and page:
+        next_calls.append(f"polygenic_scores(topics=[{page[0].name!r}])")
+    return VocabularyOut(kind=kind, total_matches=total, entries=page, notes=notes, next=next_calls)
 
 
 @mcp.tool()
 @tool_guard
 async def list_vocabulary(kind: str, contains: str | None = None, limit: int = 50,
-                          offset: int = 0) -> VocabularyOut | ErrorOut:
+                          offset: int = 0, *,
+                          continuation: str | None = None) -> VocabularyOut | ErrorOut:
     """Use when you cannot read the resources `genome://prs/topics` or `genome://mesh`
     (your client does not expose resources) and need the exact vocabulary words: the
     polygenic topics that `polygenic_scores(topics=...)` accepts, or the MeSH descriptors
@@ -144,7 +112,7 @@ async def list_vocabulary(kind: str, contains: str | None = None, limit: int = 5
     `traits`, most scores first) or 'mesh' (entries carry `ui`, `n` documents and
     `major_n`, most frequent first). `contains` (default none) is a case-insensitive
     substring filter; for topics it also matches the trait labels. `limit` 50 (clamped
-    1-200) with `offset` 0 page the filtered list; `more_results` gives the next call.
+    1-200) with `offset` 0 page the filtered list; copy `continuation` from `more_results`.
     Failures: a missing `kind`, or any value but those two, is a structured error listing
     the choices; a database file that was never built is a `not_found` error, while a
     built file with no table is an empty result plus a note."""

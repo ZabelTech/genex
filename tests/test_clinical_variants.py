@@ -29,16 +29,18 @@ from contextlib import closing, contextmanager
 from unittest import mock
 
 import build_clinvar
+from tests.interface_contract import next_args
 from mcp_server import clinical, config
 from mcp_server.clinical import (CANNOT_SEE, CAVEAT_TEXT, INTERPRETATION_TEXT,
                                  ClinicalFinding, RULE_NOTES,
                                  SENSITIVE_GENES, acmg_rule_met, caveats_for, chrom_class,
                                  clinical_variants, held_back_call, interpret, is_common,
-                                 page_call, parse_gt)
+                                 parse_gt)
 from mcp_server.errors import GenoscopeError
 from mcp_server.schemas import ErrorOut
 from mcp_server.server import mcp   # registers every tool
-from mcp_server.tools import STATS_VERSION
+from mcp_server.summary_checks import LIVE_NOTE
+from mcp_server.variant_stats import variant_stats
 
 PINNED = "2026-01-01T00:00:00Z"
 RELEASE = "2026-12-08"
@@ -104,49 +106,40 @@ def make_gencc(path, rows, columns=("gene_symbol", "disease_curie", "disease_tit
             fh.write("\t".join(str(r.get(c, "x")) for c in columns) + "\n")
 
 
-def make_genome(path, rows, dpgq=True, meta=None):
-    """rows: (chrom, pos, rsid, ref, alt, gt[, dp, gq]); same schema and (chrom, pos)
+def make_genome(path, rows, meta=None):
+    """rows: (chrom, pos, rsid, ref, alt, gt[, dp, gq[, filter]]); same schema and (chrom, pos)
     index as a real result.sqlite."""
     c = sqlite3.connect(path)
-    extra = ", dp INTEGER, gq INTEGER" if dpgq else ""
-    c.executescript(f"""
+    c.executescript("""
         CREATE TABLE variants (id INTEGER PRIMARY KEY, chrom TEXT, pos INTEGER,
-            rsid TEXT, ref TEXT, alt TEXT, qual REAL, filter TEXT, gt TEXT{extra}, info TEXT);
+            rsid TEXT, ref TEXT, alt TEXT, qual REAL, filter TEXT, gt TEXT,
+            dp INTEGER, gq INTEGER, info TEXT);
         CREATE INDEX idx_variants_pos ON variants(chrom,pos);""")
     for r in rows:
         chrom, pos, rsid, ref, alt, gt = r[:6]
         dp, gq = (r[6], r[7]) if len(r) > 6 else (30, 50)
-        if dpgq:
-            c.execute("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt,dp,gq,info)"
-                      " VALUES (?,?,?,?,?,60,'PASS',?,?,?,'.')",
-                      (chrom, pos, rsid, ref, alt, gt, dp, gq))
-        else:
-            c.execute("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt,info) "
-                      "VALUES (?,?,?,?,?,60,'PASS',?,'.')", (chrom, pos, rsid, ref, alt, gt))
+        filt = r[8] if len(r) > 8 else "PASS"
+        c.execute("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt,dp,gq,info)"
+                  " VALUES (?,?,?,?,?,60,?,?,?,?,'.')",
+                  (chrom, pos, rsid, ref, alt, filt, gt, dp, gq))
     c.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
-    if meta:
-        c.executemany("INSERT INTO meta VALUES (?,?)", list(meta.items()))
+    c.executemany("INSERT INTO meta VALUES (?,?)", {"build": "GRCh37", **(meta or {})}.items())
     c.commit()
     c.close()
 
 
-def sex_stats(kind, row_count):
-    """A stored genome_summary_stats value whose sex check infers `kind`
-    (male | female | undetermined). row_count must equal the genome's count(*)."""
-    x = {"male": (0, 100), "female": (100, 100), "undetermined": (50, 100)}[kind]
-    y = 2000 if kind == "male" else 0
-    zero = {"snv": 0, "ti": 0, "homref": 0, "hap": 0, "norsid": 0, "dp_sum": 0, "dp_n": 0,
-            "gq_sum": 0, "gq_n": 0}
-    chroms = [dict(zero, chrom="chr1", n=200, het=100, homalt=100, par=None),
-              dict(zero, chrom="chrX", n=sum(x), het=x[0], homalt=x[1],
-                   par={"n": 0, "het": 0, "homalt": 0, "hap": 0}),
-              dict(zero, chrom="chrY", n=y, het=0, homalt=y,
-                   par={"n": 0, "het": 0, "homalt": 0, "hap": 0})]
-    return json.dumps({"stats_version": STATS_VERSION, "row_count": row_count,
-                       "chroms": chroms, "has_dp": True, "has_gq": True})
+def sex_signal_rows(kind):
+    """Supply autosomal and non-PAR calls away from the loci under test."""
+    x_hets = {"male": 0, "female": 100, "undetermined": 50}[kind]
+    y_calls = 2000 if kind == "male" else 0
+    calls = (("chr1", ["0/1"] * 100 + ["1/1"] * 100),
+             ("chrX", ["0/1"] * x_hets + ["1/1"] * 100),
+             ("chrY", ["1/1"] * y_calls))
+    return [(chrom, pos, None, "A", "G", gt) for chrom, genotypes in calls
+            for pos, gt in enumerate(genotypes, start=10_000_000)]
 
 
-def build_world(tmp, genome_rows, records, gencc_rows, meta=None, dpgq=True,
+def build_world(tmp, genome_rows, records, gencc_rows, meta=None,
                 sex=None, name="w"):
     d = os.path.join(tmp, name)
     os.makedirs(d, exist_ok=True)
@@ -156,8 +149,14 @@ def build_world(tmp, genome_rows, records, gencc_rows, meta=None, dpgq=True,
     make_gencc(tsv, gencc_rows)
     meta = dict(meta or {})
     if sex:
-        meta["genome_summary_stats"] = sex_stats(sex, len(genome_rows))
-    make_genome(genome, genome_rows, dpgq=dpgq, meta=meta)
+        genome_rows = [*genome_rows, *sex_signal_rows(sex)]
+    meta.setdefault("total_variants", str(len(genome_rows)))
+    make_genome(genome, genome_rows, meta=meta)
+    if sex:
+        with closing(sqlite3.connect(genome)) as c, c:
+            c.row_factory = sqlite3.Row
+            c.execute("INSERT INTO meta VALUES ('genome_summary_stats', ?)",
+                      (json.dumps(variant_stats(c)),))
     build_clinvar.build_catalog(vcf, tsv, cat, log=lambda *a: None, built_at=PINNED)
     return {"genome": genome, "clinvar": cat, "vcf": vcf, "gencc": tsv}
 
@@ -670,10 +669,7 @@ class InterpretationTests(unittest.TestCase):
 
 
 # ─── D25: fixed texts, copied from spec.md as literals ───────────────────────
-# original-feel O10 (owner, 2026-12-14) removed every disclaimer and hedge from them:
-# "research-grade", "confirm in a clinical laboratory", "not a diagnosis", "discuss
-# with a genetic professional" and the counselling offer. What is left describes the
-# data. `NoDisclaimerTests` below fails if one comes back.
+# O14 keeps the fixed result text and puts confirmation in the host guidance.
 _LIT_STATEMENT = (
     "ClinVar release {date}. Whole-genome sequencing calls matched by position and "
     "alleles to ClinVar's pathogenic and likely pathogenic variants.")
@@ -789,10 +785,6 @@ _LIT_SENSITIVE_GENE_QUERY_NOTE = (
     "Findings in this gene are shown only with include_sensitive=True.")
 _LIT_DOCSTRING = ("A missing finding was not detected by this method: `cannot_see` "
                   "lists what it misses.")
-# The phrases O10 removed. Matched case-insensitively against every fixed text.
-_DISCLAIMERS = ("research-grade", "clinical laborator", "not a diagnosis", "diagnos",
-                "medical decision", "genetic professional", "counsel", "clean bill",
-                "want to know", "confirm it", "reassur")
 
 
 class FixedTextLiteralTests(unittest.TestCase):
@@ -830,31 +822,17 @@ class FixedTextLiteralTests(unittest.TestCase):
                       " ".join(tools["clinical_variants"].description.split()))
 
 
-class NoDisclaimerTests(unittest.TestCase):
-    """original-feel O10: the owner asked for every disclaimer and hedge to go, from the
-    tool's output as well as its description, keeping only descriptions of the data. A
-    later edit that puts one back would silently restore the cautious tone."""
-
-    def _texts(self):
+class ClinicalGuidanceTests(unittest.TestCase):
+    def test_description_explains_the_evidence_and_recommends_confirmation(self):
         tools = {t.name: t for t in run(mcp.list_tools())}
-        yield "docstring", tools["clinical_variants"].description
-        yield "STATEMENT", clinical.STATEMENT
-        for i, t in enumerate(CANNOT_SEE):
-            yield f"CANNOT_SEE[{i}]", t
-        for k, t in {**INTERPRETATION_TEXT, **CAVEAT_TEXT, **RULE_NOTES}.items():
-            yield k, t or ""
-        for name in ("SENSITIVE_NOTE", "SENSITIVE_GENE_QUERY_NOTE", "FILTERED_SENSITIVE_NOTE",
-                     "NO_CONSEQUENCE_NOTE", "RECESSIVE_CONDITION_NOTE"):
-            yield name, getattr(clinical, name)
-
-    def test_no_fixed_text_carries_a_disclaimer(self):
-        for where, text in self._texts():
-            for phrase in _DISCLAIMERS:
-                self.assertNotIn(phrase, text.lower(), f"{where} says {phrase!r}")
+        description = " ".join(tools["clinical_variants"].description.split())
+        self.assertIn("Distinguish the observed call from ClinVar's classification", description)
+        self.assertIn("confirming health decisions with a qualified clinician", description)
+        self.assertIn("appropriate testing", description)
+        self.assertNotIn("no need to confirm", description.lower())
 
     def test_what_describes_the_data_is_still_said(self):
-        """Why: removing the hedges must not remove the quality descriptions the owner
-        asked to keep: what the method cannot detect, and how weak a call is."""
+        """Keep method limitations and per-call quality in the actual result."""
         self.assertEqual(len(CANNOT_SEE), 5)
         self.assertIn("low read depth", CAVEAT_TEXT["low_confidence_call"])
         self.assertIn("low penetrance", INTERPRETATION_TEXT["risk_allele_low_penetrance"])
@@ -988,11 +966,6 @@ class MiscPureTests(unittest.TestCase):
                          "clinical_variants(acmg_only=True, include_sensitive=False)")
         self.assertEqual(held_back_call(acmg, {"include_sensitive": True}),
                          "clinical_variants(acmg_only=True)")
-        self.assertEqual(page_call(dict(base, gene="HFE"), 5, 5),
-                         "clinical_variants(gene='HFE', limit=5, offset=5)")
-        self.assertEqual(page_call(base, 10, 10), "clinical_variants(offset=10)")
-        self.assertEqual(page_call(dict(base, min_stars=2, include_sensitive=False), 10, 10),
-                         "clinical_variants(min_stars=2, include_sensitive=False, offset=10)")
         # D28: the narrow opt-in is written last, so every example above is unchanged by
         # it, and a response built with it points at calls that keep it. Since D29 that
         # opt-in only does anything on a gate-closed call, so that is the caller shown
@@ -1003,16 +976,13 @@ class MiscPureTests(unittest.TestCase):
                          "show_withheld_condition_names=True)")
         self.assertEqual(held_back_call(narrow, {"include_sensitive": True}),
                          "clinical_variants(show_withheld_condition_names=True)")
-        self.assertEqual(page_call(narrow, 10, 10),
-                         "clinical_variants(include_sensitive=False, "
-                         "show_withheld_condition_names=True, offset=10)")
 
     def test_lower_case_gene_is_echoed_as_given(self):
         """Why: the spec writes the caller's string as given; rewriting it would change
         what the person typed (string construction only; matching is a Part C test)."""
         a = {"gene": "hfe", "acmg_only": False, "min_stars": 2, "include_sensitive": True}
         for s in (held_back_call(a, {"min_stars": 1}),
-                  held_back_call(a, {"include_sensitive": True}), page_call(a, 10, 10)):
+                  held_back_call(a, {"include_sensitive": True})):
             self.assertIn("gene='hfe'", s)
             self.assertNotIn("HFE", s)
 
@@ -1410,11 +1380,12 @@ class MainWorldTests(_World):
             pages = [n for n in out.next if "offset=" in n]
             if not pages:
                 break
-            self.assertEqual(pages[0], f"clinical_variants(limit=4, offset={len(seen)})")
-            kw = {"limit": 4, "offset": len(seen)}
+            self.assertIn(pages[0], out.more_results)
+            kw = next_args(out)
+            self.assertEqual((kw["limit"], kw["offset"]), (4, len(seen)))
         self.assertEqual(seen, full)
         out = call(self.W)
-        self.assertEqual(out.next[-1], "clinical_variants(offset=10)")
+        self.assertIn("clinical_variants(offset=10, continuation=", out.next[-1])
 
     def test_invalid_parameters_raise(self):
         """Why: out-of-range values must be refused with the valid range named, not
@@ -1501,15 +1472,15 @@ class MainWorldTests(_World):
         # a page that carries a paging hook: the hook is corrected to the first shed
         # finding (no gap) and the final payload still fits
         paged = call(self.W)
-        self.assertEqual(paged.next[-1], "clinical_variants(offset=10)")
+        self.assertIn("clinical_variants(offset=10, continuation=", paged.next[-1])
         n2 = len(paged.model_dump_json()) - 3000
         with budget(n2):
             out = call(self.W)
         self.assertTrue(out.truncated)
         self.assertLess(out.returned, 10)
         self.assertLessEqual(len(out.model_dump_json()), n2)
-        self.assertEqual(out.next[-1], f"clinical_variants(offset={out.returned})")
-        rest = call(self.W, offset=out.returned, limit=25)
+        self.assertIn(f"clinical_variants(offset={out.returned}, continuation=", out.next[-1])
+        rest = call(self.W, **next_args(out))
         self.assertEqual([f.id for f in out.findings + rest.findings],
                          [f.id for f in full.findings])
         with budget(3000):
@@ -1535,7 +1506,7 @@ class MainWorldTests(_World):
         self.assertLessEqual(len(" ".join(d.split())), 2000)
         self.assertEqual(set(tools["clinical_variants"].inputSchema["properties"]),
                          {"min_stars", "gene", "acmg_only", "include_sensitive",
-                          "show_withheld_condition_names", "limit", "offset"})
+                          "show_withheld_condition_names", "limit", "offset", "continuation"})
 
     def test_structured_errors_through_call_tool(self):
         """Why: FastMCP validates the result against the return annotation; without
@@ -1600,7 +1571,7 @@ class CatalogErrorTests(_World):
             with closing(config.connect_ro("genome")) as gn:
                 gn.execute("ATTACH DATABASE ? AS c", (f"file:{self.W['clinvar']}?mode=ro",))
                 plan = [r[3] for r in gn.execute("EXPLAIN QUERY PLAN " +
-                                                 clinical._join_sql(gn))]
+                                                 clinical._JOIN_SQL)]
                 self.assertTrue(any("SEARCH gv USING INDEX idx_variants_pos" in p
                                     for p in plan), plan)
                 self.assertFalse(any(p.startswith("SCAN gv") for p in plan), plan)
@@ -1609,6 +1580,29 @@ class CatalogErrorTests(_World):
 
 
 class AcmgDegradedTests(_World):
+    def test_non_string_closed_set_entries_degrade_without_hiding_findings(self):
+        """Arrays and objects are valid JSON but cannot be inheritance or rule tokens."""
+        bad = os.path.join(self.tmp, "invalid_rule.json")
+        for field in ("inheritance", "rule"):
+            for value in ([], {}):
+                with self.subTest(field=field, value=value):
+                    gene = dict(gene="APC", phenotype="p", added="1.0",
+                                inheritance="AD", rule="any_plp")
+                    gene[field] = value
+                    with open(bad, "w") as fh:
+                        json.dump(dict(version="3.3", citation={"text": "x"}, genes=[gene]), fh)
+                    with mock.patch.object(clinical, "_ACMG_CACHE", None), \
+                            mock.patch.object(clinical, "ACMG_PATH", bad), \
+                            self.assertLogs("genoscope.acmg", "ERROR") as logged:
+                        out = call(self.W, gene="APC")
+                        error = call(self.W, acmg_only=True)
+                    self.assertIn(f"APC: {field}", logged.output[0])
+                    self.assertIsNone(out.acmg)
+                    self.assertIsNone(one(out, "APC").genes[0].on_acmg_list)
+                    self.assertIn(clinical.ACMG_DEGRADED_NOTE, out.notes)
+                    self.assertIsInstance(error, ErrorOut)
+                    self.assertEqual(error.entity, "acmg")
+
     def test_tool_degrades_when_the_acmg_list_cannot_load(self):
         """Why: a broken bundled file must not hide findings; ACMG fields go null, a note
         says why, and acmg_only (which needs the list) is refused."""
@@ -1638,6 +1632,60 @@ class AcmgDegradedTests(_World):
 
 
 class SmallWorldTests(_World):
+    def test_sparse_catalog_preserves_unknowns_through_registered_tool(self):
+        """Missing optional values must survive the builder and registered response."""
+        record = rec(1, 100, 11, "G", "A", gene="TTN", cond=None, disdb=None,
+                     mc=None, origin=None, af=".") + ";AF_TGP=bad;AF_ESP;RS"
+        w = self.world([("chr1", 100, None, "G", "A", "0/1", None, None, None)],
+                       [record], [], "sparse")
+        with closing(sqlite3.connect(w["clinvar"])) as db, db:
+            db.execute("UPDATE variants SET allele_id=NULL")
+            db.execute("DELETE FROM meta WHERE key='built_at'")
+        with use(w):
+            result = run(mcp.call_tool("clinical_variants", {}))[1]["result"]
+        self.assertIsNone(result["catalog_built_at"])
+        self.assertIsNone(result["gencc_run_date"])
+        f, = result["findings"]
+        self.assertIsNone(f["clinvar"]["allele_id"])
+        self.assertIsNone(f["rsid"])
+        self.assertIsNone(f["genes"][0]["gene_id"])
+        self.assertIsNone(f["genes"][0]["acmg_rule_met"])
+        self.assertEqual(f["call"], dict(dp=None, gq=None, filter=None, low_confidence=False))
+        self.assertEqual(f["conditions"], [])
+        self.assertEqual(f["other_terms"], [])
+        self.assertEqual(f["molecular_consequence"], [])
+        self.assertEqual(f["caveats"], ["condition_not_specified", "acmg_rule_note"])
+        self.assertEqual(f["next"], ["query_variant(chrom='chr1', pos=100)"])
+
+    def test_merged_evidence_is_stable_across_catalog_and_call_order(self):
+        """A withheld condition still informs inheritance. A hidden conflict cannot
+        contribute a note or partner, even when one merged record names a visible gene."""
+        records = [rec(1, 100, 12, "G", "A", gene="OTHER:2", cond="Other"),
+                   rec(1, 100, 11, "G", "A", gene="MYH11:1", cond="BRCA1-related"),
+                   rec(1, 200, 21, "G", "A", gene="MYH11:1"),
+                   rec(1, 200, 22, "G", "A", gene="BRCA1:3"),
+                   rec(1, 300, 31, "G", "A", gene="MYH11:1", stars=3)]
+        rows = [("chr1", pos, None, "G", "A", "0/1") for pos in (100, 200, 300)]
+        rows.append(("chr1", 200, None, "G", "A", "1/1", None, 50))
+        outputs = []
+        for i, (calls, catalog) in enumerate(((rows, records), (rows[::-1], records[::-1]))):
+            w = self.world(calls, catalog, [g("MYH11")], f"merged_{i}")
+            out = call(w, include_sensitive=False, gene="myh11")
+            outputs.append(out.model_dump_json())
+            self.assertEqual([f.id for f in out.findings], ["clinvar:31", "clinvar:11"])
+            f = out.findings[1]
+            self.assertEqual(f.clinvar.also_variation_ids, [12])
+            self.assertEqual([gene.symbol for gene in f.genes], ["MYH11", "OTHER"])
+            self.assertEqual(f.same_gene_partners, [31])
+            self.assertIsNone(f.genes[0].acmg_rule_met)
+            self.assertEqual(f.genes[0].acmg_rule_note, D21_NOTE)
+            self.assertIsNone(f.conditions[0].mondo)
+            self.assertIsNone(f.conditions[0].medgen)
+            self.assertNotIn("BRCA1", outputs[-1])
+            self.assertNotIn("Conflicting calls", outputs[-1])
+            self.assertIn("Conflicting calls at 1", " ".join(call(w).notes))
+        self.assertEqual(*outputs)
+
     def test_hfe_homozygotes(self):
         """Why: spec test 5. A C282Y homozygote meets the ACMG HFE rule; another HFE
         variant in two copies does not."""
@@ -1857,11 +1905,11 @@ class SmallWorldTests(_World):
                           opened.held_back.below_min_stars), (0, 1))
         self.assertEqual(one(call(w, min_stars=1), "BRCA2").stars, 1)
 
-    def test_no_dp_gq_columns(self):
-        """Why: older genomes lack dp/gq; unknown quality is not low quality."""
-        w = self.world([("chr1", 1000, None, "G", "A", "0/1")],
+    def test_unknown_dp_gq(self):
+        """A VCF without DP or GQ yields NULL measurements, not low quality."""
+        w = self.world([("chr1", 1000, None, "G", "A", "0/1", None, None)],
                        [rec(1, 1000, 1, "G", "A", gene="RECA:1", **_dz("0000101"))],
-                       [_ar("RECA", "MONDO:0000101")], "nodp", dpgq=False)
+                       [_ar("RECA", "MONDO:0000101")], "nodp")
         f = one(call(w), "RECA")
         self.assertFalse(f.call.low_confidence)
         self.assertEqual((f.call.dp, f.call.gq), (None, None))
@@ -1915,7 +1963,7 @@ class SexChromosomeTests(_World):
                                 ("female", "homozygous", "consistent_with_affected"),
                                 ("undetermined", "homozygous", "consistent_with_affected")):
             w = self.world(X_GENOME, X_RECORDS, X_GENCC, f"x_{sex}", sex=sex)
-            with mock.patch.object(clinical, "_variant_stats",
+            with mock.patch.object(clinical, "variant_stats",
                                    side_effect=AssertionError("live scan")):
                 out = call(w)
             self.assertEqual(out.sex_check.inferred, sex)
@@ -1925,17 +1973,17 @@ class SexChromosomeTests(_World):
             h = one(out, "XLH")
             self.assertEqual(h.interpretation, "x_linked_heterozygous", sex)
             self.assertEqual("x_het_in_male" in h.caveats, sex == "male", sex)
-            self.assertFalse(any(n == clinical._LIVE_NOTE for n in out.notes))
+            self.assertNotIn(LIVE_NOTE, out.notes)
 
     def test_live_fallback_runs_when_no_stored_stats(self):
         """Why: positive control for the tests below: with a non-PAR chrX match and no
         stored stats, the live scan is what supplies the sex check (and is noted)."""
         w = self.world(X_GENOME, X_RECORDS, X_GENCC, "x_live")
-        real = clinical._variant_stats
-        with mock.patch.object(clinical, "_variant_stats", side_effect=real) as m:
+        real = clinical.variant_stats
+        with mock.patch.object(clinical, "variant_stats", side_effect=real) as m:
             out = call(w)
         m.assert_called()
-        self.assertIn(clinical._LIVE_NOTE, out.notes)
+        self.assertIn(LIVE_NOTE, out.notes)
         self.assertIsNotNone(out.sex_check)
 
     def test_sex_check_not_computed_without_non_par_x_match(self):
@@ -1947,7 +1995,7 @@ class SexChromosomeTests(_World):
         par = self.world([("chrX", 100000, None, "G", "A", "1/1")], X_RECORDS[1:2],
                          X_GENCC, "x_par")
         for w in (auto, par):
-            with mock.patch.object(clinical, "_variant_stats",
+            with mock.patch.object(clinical, "variant_stats",
                                    side_effect=AssertionError("live scan")) as m:
                 out = call(w)
             m.assert_not_called()
@@ -2135,15 +2183,27 @@ class ReviewFixTests(_World):
                    {"gene": "SOD1-DT"}, {"gene": "LOC106627981"}, {"acmg_only": True},
                    {"gene": "LOC126862571", "acmg_only": True}, {"gene": "APC"},
                    {"gene": "LINC00373"}]      # D26: a withheld condition name
-        paging = [{}, {"limit": 1}, {"limit": 1, "offset": 1}, {"offset": 5}]
-        for f, stars, pg in itertools.product(filters, (1, 2, 3, 4), paging):
+        def visible_pages(paths, kw):
+            pages = []
+            while kw:
+                out = call(paths, **kw)
+                self.assertEqual(out.held_back.sensitive_genes, 0, kw)
+                self.assertIsNone(out.held_back.sensitive_genes_call, kw)
+                self.assertFalse(any("include_sensitive=True" in n for n in out.next), kw)
+                self.assertEqual(sum(n.startswith(D18_SENTENCE[:40]) for n in out.notes), 1, kw)
+                current = out.model_dump_json()
+                kw = next_args(out) if out.more_results else {}
+                if kw:
+                    # Each fixture has its own generation. Verify each token
+                    # by following it before comparing the two sequences.
+                    self.assertIn(out.next[-1], out.more_results)
+                    current = current.replace(kw["continuation"], "<continuation>")
+                pages.append(current)
+            return pages
+
+        for f, stars, pg in itertools.product(filters, (1, 2, 3, 4), [{}, {"limit": 1}]):
             kw = dict(f, min_stars=stars, **pg, **shut)
-            a = call(with_hidden, **kw)
-            self.assertEqual(a.model_dump_json(), call(without, **kw).model_dump_json(), kw)
-            self.assertEqual(a.held_back.sensitive_genes, 0, kw)
-            self.assertIsNone(a.held_back.sensitive_genes_call, kw)
-            self.assertFalse(any("include_sensitive=True" in n for n in a.next), kw)
-            self.assertEqual(sum(n.startswith(D18_SENTENCE[:40]) for n in a.notes), 1, kw)
+            self.assertEqual(visible_pages(with_hidden, kw), visible_pages(without, kw), kw)
         out = call(with_hidden, gene="SOD1-DT", min_stars=1, **shut)
         self.assertIn(D18_SENTENCE.format(
             call="clinical_variants(gene='SOD1-DT')"), out.notes)
@@ -2208,9 +2268,9 @@ class ReviewFixTests(_World):
         fixtures: every mode in M or G is listed, and row 9 never has an empty list."""
         seen, orig = [], clinical._render
 
-        def spy(f, M, G, *a):
-            out = orig(f, M, G, *a)
-            seen.append((set(M) | set(G), out))
+        def spy(result, *a):
+            out = orig(result, *a)
+            seen.append((result.modes.matched | result.modes.all_modes, out))
             return out
         d21 = self.world([("chr16", 15800000, None, "G", "A", "0/1")],
                          [rec(16, 15800000, 1252066, "G", "A", gene="MYH11:4629",
@@ -2249,6 +2309,29 @@ class ReviewFixTests(_World):
         self.assertNotIn("condition_not_specified", one(out, "RECA").caveats)
         self.assertIn("condition_not_specified", one(out, "RECB").caveats)
 
+    def test_filtered_page_replays_quoted_input_and_rejects_changed_gates(self):
+        rows = [("chr7", 1000 + i, None, "G", "A", "0/1") for i in range(3)]
+        records = [rec(7, 1000 + i, 70000 + i, "G", "A", gene="GEN'E:1", stars=stars)
+                   for i, stars in enumerate([1, 2, 3])]
+        world = self.world(rows, records, [], "quoted")
+        filters = dict(gene="gen'e", min_stars=2, include_sensitive=False,
+                       show_withheld_condition_names=True, limit=1)
+        first = call(world, **filters)
+        self.assertEqual(first.total_matches, 2)
+        self.assertIn(first.next[-1], first.more_results)
+        request = next_args(first)
+        self.assertEqual(request, dict(filters, offset=1, continuation=request["continuation"]))
+        rest = call(world, **request)
+        self.assertIsNone(rest.more_results)
+        self.assertNotEqual(first.findings[0].id, rest.findings[0].id)
+        with mock.patch.object(clinical, "_matches", side_effect=AssertionError("read rows")):
+            for change in (dict(gene="OTHER"), dict(min_stars=1), dict(acmg_only=True),
+                           dict(include_sensitive=True), dict(show_withheld_condition_names=False),
+                           dict(limit=2), dict(offset=2)):
+                with self.subTest(change=change):
+                    error = call(world, **(request | change))
+                    self.assertEqual(error.error_type, "invalid_continuation")
+
     def test_capped_pages_walk_every_finding_once(self):
         """Why: a capped last page used to drop its paging call, silently losing the
         shed findings, and the truncation text named the wrong range past offset 0.
@@ -2259,7 +2342,13 @@ class ReviewFixTests(_World):
                 for i in range(60)]
         w = self.world([("chr7", 1000 + i, None, "G", "A", "0/1") for i in range(60)],
                        recs, [], "walk")
-        full = [f.id for o in (0, 25, 50) for f in call(w, limit=25, offset=o).findings]
+        full = []
+        with budget(10 ** 6):
+            kw = {"limit": 25}
+            for _ in range(3):
+                out = call(w, **kw)
+                full.extend(f.id for f in out.findings)
+                kw = next_args(out) if out.more_results else {}
         self.assertEqual(len(full), 60)
         visited, kw, pages = [], {"limit": 25}, 0
         while True:
@@ -2331,6 +2420,9 @@ class ReviewFixTests(_World):
             # rejected by the pre-check itself, before any finding is read
             with use(dict(self.W, clinvar=path)), self.assertRaises(GenoscopeError):
                 clinical._open_catalog()
+        # SQLite allows a blob in a text column. Never display it as a valid annotation.
+        bad_status = bad("invalid-status.db", "UPDATE variants SET review_status=x'00'")
+        assert_unknown(call(dict(self.W, clinvar=bad_status)), "binary review status")
         # a damaged data page: the pre-check passes, the join then fails
         corrupt = os.path.join(self.tmp, "corrupt.db")
         shutil.copy(self.W["clinvar"], corrupt)
@@ -2496,6 +2588,12 @@ class SensitiveConditionNameTests(_World):
             self.assertIsNone(f.call.dp, dp)          # coerced to unknown, not an error
             self.assertEqual(f.call.gq, 50)
             self.assertFalse(f.call.low_confidence)
+        # SQLite can also retain a BLOB in a TEXT column. Decoding the filter
+        # while matching would let a hidden malformed value break a visible query.
+        blob = self.world([hfe_row, ("chr17", 41245000, None, "C", "T", "0/1",
+                                    30, 50, b"\xff")], recs, gencc, "d27_blob")
+        self.assertEqual(call(blob, gene="HFE", **shut).model_dump_json(),
+                         call(clean, gene="HFE", **shut).model_dump_json())
         # the same coercion on a visible row, and through the registered tool
         w = self.world([("chr6", 26093141, None, "G", "A", "1/1", "abc", None)], recs,
                        gencc, "d27_vis")
@@ -2717,11 +2815,10 @@ class NarrowConditionNameOptInTests(_World):
                          "clinical_variants(min_stars=2, "
                          "show_withheld_condition_names=True)")
         paged = call(w, min_stars=1, limit=2, show_withheld_condition_names=True, **shut)
-        self.assertEqual(paged.next[-1], "clinical_variants(include_sensitive=False, "
-                                         "show_withheld_condition_names=True, limit=2, "
-                                         "offset=2)")
-        rest = call(w, min_stars=1, limit=2, show_withheld_condition_names=True, offset=2,
-                    **shut)
+        self.assertIn("clinical_variants(include_sensitive=False, "
+                      "show_withheld_condition_names=True, limit=2, offset=2, continuation=",
+                      paged.next[-1])
+        rest = call(w, **next_args(paged))
         self.assertNotIn(D26_PHRASE, rest.model_dump_json())
         plain = call(w, min_stars=1, limit=2, **shut)
         for s in plain.next + [plain.held_back.below_min_stars_call or "",
@@ -2768,8 +2865,7 @@ class NarrowConditionNameOptInTests(_World):
         self.assertTrue(out.truncated)
         self.assertIn(f"offset={out.returned}", out.truncation)
         with env:
-            rest = call(w, limit=25, offset=out.returned, include_sensitive=False,
-                        show_withheld_condition_names=True)
+            rest = call(w, **next_args(out))
         self.assertLessEqual(len(rest.model_dump_json()), cap)
         self.assertEqual(len({f.id for f in out.findings + rest.findings}),
                          out.returned + rest.returned)
@@ -2808,14 +2904,12 @@ class NarrowConditionNameOptInTests(_World):
             self.assertTrue(any(x.symbol.upper() in SENSITIVE_GENES for x in f.genes),
                             f.id)
         # paging reaches the rest, and each page fits too
-        seen, offset = [], 0
-        while True:
-            page = call(w, limit=25, offset=offset)
+        seen, kw = [], {"limit": 25}
+        while kw:
+            page = call(w, **kw)
             self.assertLessEqual(len(page.model_dump_json()), cap)
             seen += [f.id for f in page.findings]
-            offset += page.returned
-            if offset >= page.total_matches or not page.returned:
-                break
+            kw = next_args(page) if page.more_results else {}
         self.assertEqual(len(set(seen)), 26)
         # and the same world with the gate closed shows nothing at all, which is the
         # size difference the flip buys

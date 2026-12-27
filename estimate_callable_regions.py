@@ -10,7 +10,7 @@ and close together, the stretch between them was almost certainly read too. So:
 
   * the stretch between consecutive DP-carrying records on a chromosome, at most
     --max-gap bp apart, is `callable` if both ends have DP >= --callable-min-dp,
-    `low_coverage` if both have DP >= --low-min-dp, else `no_coverage`;
+    `low_coverage` if both have positive DP >= --low-min-dp, else `no_coverage`;
   * a gap wider than --max-gap is left untracked (no row), which PRS scoring treats
     as no-data (mean-imputed) rather than asserting hom-ref.
 
@@ -25,37 +25,48 @@ contribute their depth.
   estimate_callable_regions.py input.vcf.gz --genome result.sqlite
 
 Writes the estimated BED next to the genome (callable.estimated.bed) and ingests it
-via build_callable_regions.build. Exit 2 (skipped) when the VCF carries no
-FORMAT/DP. Stdlib only.
+via build_callable_regions.build. The database marks the track as estimated and
+masks failed genotypes, even when the VCF carries no depth. Exit 2 if there is
+neither usable depth nor a filtered site. Stdlib only.
 """
 
 from __future__ import annotations
 
 import argparse
-import gzip
+import math
 import os
 import sys
+import tempfile
+from collections.abc import Iterator
+from dataclasses import dataclass
 
 import build_callable_regions as bcr
 
 
-def _open(path: str):
-    with open(path, "rb") as probe:
-        is_gz = probe.read(2) == b"\x1f\x8b"
-    return gzip.open(path, "rt") if is_gz else open(path)
+_Site = tuple[str, int, float]
+_Estimate = tuple[str, int, int, str, float]
 
 
-def _sites(vcf_path: str):
+@dataclass(slots=True)
+class _Run:
+    chrom: str
+    start: int
+    end: int
+    status: str
+    depth_sum: float
+
+
+def _sites(vcf_path: str) -> Iterator[_Site]:
     """Yield (chrom, pos, dp) for every record with a numeric FORMAT/DP (first
-    sample), in file order. Raises LookupError if the header defines no FORMAT/DP."""
+    sample), in file order. A VCF without FORMAT/DP yields no intervals."""
     has_dp = False
-    with _open(vcf_path) as fh:
+    with bcr._open(vcf_path) as fh:
         for line in fh:
             if line.startswith("#"):
                 if line.startswith("##FORMAT=<ID=DP,"):
                     has_dp = True
                 elif line.startswith("#CHROM") and not has_dp:
-                    raise LookupError("VCF header defines no FORMAT/DP")
+                    return
                 continue
             parts = line.rstrip("\n").split("\t", 10)
             if len(parts) < 10:
@@ -65,49 +76,67 @@ def _sites(vcf_path: str):
                 continue
             vals = parts[9].split(":")
             i = keys.index("DP")
-            if i >= len(vals) or not vals[i].isdigit():
+            if i >= len(vals):
                 continue
-            yield parts[0], int(parts[1]), int(vals[i])
+            try:
+                depth = float(vals[i])  # some callers write decimals
+            except ValueError:
+                continue
+            if 0 <= depth < math.inf:
+                yield parts[0], int(parts[1]), depth
+
+
+def _distinct_sites(vcf_path: str) -> Iterator[_Site]:
+    """Collapse all records at a position before grading either adjacent span."""
+    pending = None
+    for chrom, pos, dp in _sites(vcf_path):
+        if pending is not None:
+            if pending[0] == chrom and pending[1] == pos:
+                dp = min(dp, pending[2])
+            else:
+                yield pending
+        pending = chrom, pos, dp
+    if pending is not None:
+        yield pending
 
 
 def estimate(vcf_path: str, max_gap: int = 20000, callable_min: float = 10.0,
-             low_min: float = 1.0):
+             low_min: float = 1.0) -> Iterator[_Estimate]:
     """Yield merged BED rows (chrom, start0, end, status, mean_dp). Each segment
     between consecutive sites a, b (<= max_gap apart) covers 1-based a..b-1, i.e.
     BED [a-1, b-1); a run is closed through its last site. Adjacent segments of the
     same status merge; mean_dp is the length-weighted mean of endpoint depths."""
-    run = None  # [chrom, start0, end, status, dp_len_sum]
+    bcr.validate_thresholds(callable_min, low_min)
+    run: _Run | None = None
 
-    def flush():
-        if run is not None and run[2] > run[1]:
-            yield (run[0], run[1], run[2], run[3], round(run[4] / (run[2] - run[1]), 1))
+    def flush() -> Iterator[_Estimate]:
+        if run is not None and run.end > run.start:
+            mean = round(run.depth_sum / (run.end - run.start), 1)
+            yield run.chrom, run.start, run.end, run.status, mean
 
     prev = None
-    for chrom, pos, dp in _sites(vcf_path):
-        if prev is not None and prev[0] == chrom and 0 <= pos - prev[1] <= max_gap:
-            if pos == prev[1]:
-                prev = (chrom, pos, min(dp, prev[2]))
-                continue
+    for chrom, pos, dp in _distinct_sites(vcf_path):
+        if prev is not None and prev[0] == chrom and 0 < pos - prev[1] <= max_gap:
             st = bcr.classify(min(dp, prev[2]), callable_min, low_min)
             seg_len = pos - prev[1]
             seg_dp = (dp + prev[2]) / 2 * seg_len
-            if run is not None and run[0] == chrom and run[3] == st and run[2] == prev[1] - 1:
-                run[2] = pos - 1
-                run[4] += seg_dp
+            if run is not None and run.chrom == chrom and run.status == st and run.end == prev[1] - 1:
+                run.end = pos - 1
+                run.depth_sum += seg_dp
             else:
                 yield from flush()
-                run = [chrom, prev[1] - 1, pos - 1, st, seg_dp]
+                run = _Run(chrom, prev[1] - 1, pos - 1, st, seg_dp)
         else:
             # Gap too wide (or new chromosome): close the open run through its last site.
-            if run is not None and prev is not None and run[2] == prev[1] - 1:
-                run[2] += 1
-                run[4] += prev[2]
+            if run is not None and prev is not None and run.end == prev[1] - 1:
+                run.end += 1
+                run.depth_sum += prev[2]
             yield from flush()
             run = None
         prev = (chrom, pos, dp)
-    if run is not None and prev is not None and run[2] == prev[1] - 1:
-        run[2] += 1
-        run[4] += prev[2]
+    if run is not None and prev is not None and run.end == prev[1] - 1:
+        run.end += 1
+        run.depth_sum += prev[2]
     yield from flush()
 
 
@@ -125,18 +154,29 @@ def main(argv: list[str] | None = None) -> int:
         if not os.path.exists(p):
             print(f"ERROR: not found: {p}", file=sys.stderr)
             return 1
+    original = os.stat(args.genome)
     bed = os.path.join(os.path.dirname(os.path.abspath(args.genome)),
                        "callable.estimated.bed")
+    # Do not publish a partial sidecar or overwrite an older track on a parsing error.
+    out = tempfile.NamedTemporaryFile("w", dir=os.path.dirname(bed), delete=False)
+    tmp = out.name
     try:
-        with open(bed, "w") as out:
+        with out:
+            out.write(bcr.ESTIMATED_HEADER + "\n")
             for row in estimate(args.vcf, args.max_gap, args.callable_min_dp,
                                 args.low_min_dp):
                 out.write("\t".join(map(str, row)) + "\n")
-    except LookupError as e:
-        print(f"skipped: {e} -> cannot estimate coverage", file=sys.stderr)
-        os.remove(bed)
-        return 2
-    n = bcr.build(bed, args.genome, args.callable_min_dp, args.low_min_dp)
+        n = bcr.build(tmp, args.genome, args.callable_min_dp, args.low_min_dp,
+                      vcf_path=args.vcf, estimated=True, expected_genome=original)
+        if not n:
+            print("skipped: no usable depth or filtered calls", file=sys.stderr)
+            return 2
+        if not os.path.samestat(original, os.stat(args.genome)):
+            raise RuntimeError("genome changed before publishing the estimated BED")
+        os.replace(tmp, bed)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
     print(f"Done: {n:,} estimated callable_regions rows -> {args.genome}", file=sys.stderr)
     return 0
 

@@ -6,10 +6,9 @@ Two prerequisites are covered, both idempotent and both cheap to check:
 
 * **`genoset_attrs` in `snpedia.db`** — derived from `snpedia_pages` in the same file by
   `build_snpedia_db.derive_genosets`, no network. A seeded `snpedia.db` can arrive with
-  every other table but this one: that is how rz2 shipped, and the cost was silent —
-  `query_findings(genoset=...)` answered "genoset table not built" while a plain
-  `query_findings()` returned no genoset findings at all, hiding three real ones on that
-  genome (gs144, gs191 impaired NSAID drug metabolism, gs325).
+  every other table but this one, and the cost is silent —
+  `query_findings(genoset=...)` answers "genoset table not built" while a plain
+  `query_findings()` returns no genoset findings at all.
 * **The prepared 1000 Genomes sites file** — made by `setup.sh` step 6. Without it
   `build_allele_freq.py` exits 2 ("nothing to do") and the genome quietly gets no
   population allele frequencies at all, which is the failure this script exists to stop.
@@ -29,6 +28,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from contextlib import closing
 
 from mcp_server import config
@@ -36,12 +36,12 @@ from mcp_server import config
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
-def _has_table(conn, name: str) -> bool:
+def _has_table(conn: sqlite3.Connection, name: str) -> bool:
     return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
                         (name,)).fetchone() is not None
 
 
-def ensure_genosets(snpedia: str, log=print) -> bool:
+def ensure_genosets(snpedia: str, log: Callable[[str], None] = print) -> bool:
     """Derive `genoset_attrs` when it is missing. True when this call built it.
 
     Derived onto a copy and renamed into place: `derive_genosets` sets
@@ -97,7 +97,7 @@ def ensure_genosets(snpedia: str, log=print) -> bool:
     return True
 
 
-def ensure_sites_file(log=print) -> bool:
+def ensure_sites_file(log: Callable[[str], None] = print) -> bool:
     """Prepare the 1000 Genomes sites file when it is missing. True when this call made
     it. Delegates to `setup.sh` (FREQ_ONLY=1) so there is one implementation of the
     download, contig filter and left-alignment."""
@@ -124,7 +124,7 @@ def ensure_sites_file(log=print) -> bool:
     return True
 
 
-def main(argv=None) -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--snpedia", help="snpedia.db (default: config snpedia)")

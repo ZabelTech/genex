@@ -6,7 +6,7 @@ Indexes, one shared population function each:
 
   * `articles_fts(title, abstract)` — an external-content FTS5 table over
     `articles` in pubmed.sqlite. `journal` is deliberately NOT indexed (journal
-    names match everywhere and add noise). `_search_literature` queries it and
+    names match everywhere and add noise). `search_literature` queries it and
     ranks by bm25 with the title weighted above the abstract.
   * `mesh_fts(pmid, descriptor)` — an FTS5 table over the `mesh` descriptors in
     pubmed.sqlite (`pmid` UNINDEXED — it rides along for retrieval, not matching).
@@ -16,7 +16,7 @@ Indexes, one shared population function each:
     (via the same `_wikitext()` the tools use), keyed by rsID/title, in
     snpedia.db. NOT external-content: the body is a transform of `raw_json`, not
     a stored column, so it's a plain FTS5 table populated by inserts.
-    `_snpedia_keyword_rsids` (the query_findings keyword leg) queries it.
+    `mcp_server.finding_evidence.snpedia_keyword_rsids` queries it for findings.
 
 Both are idempotent: each builder DROPs and recreates its table, so re-running
 (`build_search_index.py`, or the in-builder calls) rebuilds from scratch. For the
@@ -37,28 +37,15 @@ Stdlib only.
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sqlite3
 import sys
 
 
-def _wikitext(raw_json):
-    """Extract the page wikitext from a snpedia_pages.raw_json blob — the first
-    revision's main slot text. Kept in sync with mcp_server.tools._wikitext /
-    build_snpedia_db.wikitext (same shape)."""
-    try:
-        j = json.loads(raw_json)
-    except (json.JSONDecodeError, TypeError):
-        return None
-    revs = j.get("revisions") or []
-    if not revs:
-        return None
-    r = revs[0]
-    return r.get("*") or r.get("slots", {}).get("main", {}).get("*")
+from build_snpedia_db import wikitext as _wikitext
 
 
-def _norm_rsid(title):
+def _norm_rsid(title: str | None) -> str:
     """SNPedia page titles are 'Rs<digits>'; return 'rs<digits>' (lowercased) so
     the index's rsid column carries the canonical form the tools surface.
     Falls back to the raw title when it isn't an Rs-page."""
@@ -128,7 +115,7 @@ def build_snpedia_fts(conn: sqlite3.Connection) -> int:
     return n
 
 
-def _has_table(conn, name) -> bool:
+def _has_table(conn: sqlite3.Connection, name: str) -> bool:
     return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
                         "AND name=?", (name,)).fetchone() is not None
 

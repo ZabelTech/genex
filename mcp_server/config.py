@@ -6,47 +6,103 @@ env var is picked up without restarting the process."""
 
 from __future__ import annotations
 
-import glob
+import asyncio
+import hashlib
 import os
 import sqlite3
-from contextlib import closing
+import threading
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from contextlib import asynccontextmanager, closing, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
-from .errors import NotFound
+from . import artifacts, publication
+from .publication import require_genome_schema as require_genome_schema
+from .publication import upload_publication as upload_publication
+from .errors import GenoscopeError, NotFound, ReconnectRequired
 
 SCRIPT_DIR = Path(__file__).resolve().parent.parent  # repo root (mcp_server/ lives under it)
+ACMG_PATH = os.path.join(os.path.dirname(__file__), "acmg_sf.json")
+PGX_PANEL_PATH = os.path.join(os.path.dirname(__file__), "pgx_panel.json")
 
 
-def _newest_result() -> str | None:
-    cands = glob.glob(str(SCRIPT_DIR / "uploads" / "*" / "result.sqlite"))
-    return max(cands, key=os.path.getmtime) if cands else None
+def upload_published_ns(path: Path) -> int | None:
+    stamp = upload_publication(path)
+    return stamp if isinstance(stamp, int) else None
+
+
+def resolve_selection() -> publication.Selection:
+    """Fresh snapshot, independent of any current request."""
+    if path := os.environ.get("GENOME_DB"):
+        return publication.direct(path)
+    return publication.resolve(SCRIPT_DIR / "uploads", timeout=publication.READ_TIMEOUT)
+
+
+_inputs_resolver = ContextVar[Callable[[], "SessionInputs"] | None](
+    "genome_inputs", default=None)
+
+
+def current_inputs() -> SessionInputs:
+    """One view of the selection, its corpus and its full-text manifest."""
+    return (_inputs_resolver.get() or SessionInputs.capture)()
+
+
+def current_selection() -> publication.Selection:
+    """Use a request pin, even if a different upload is now active."""
+    if resolver := _inputs_resolver.get():
+        return resolver().selected
+    return resolve_selection()
+
+
+@contextmanager
+def genome_scope(selection: publication.Selection | None = None, *,
+                 inputs: SessionInputs | None = None) -> Iterator[None]:
+    """Resolve once, even across nested calls and concurrent to_thread readers."""
+    parent = _inputs_resolver.get() or SessionInputs.capture
+    lock = threading.Lock()
+
+    def once() -> SessionInputs:
+        nonlocal inputs
+        with lock:
+            if inputs is None:
+                inputs = SessionInputs.capture(selection) if selection else parent()
+            return inputs
+
+    token = _inputs_resolver.set(once)
+    try:
+        yield
+    finally:
+        _inputs_resolver.reset(token)
 
 
 def genome_db_path() -> str | None:
-    """The user's genome: $GENOME_DB, else the most recent webapp run's
-    result.sqlite (referenced in place — mcp.spec.md §7)."""
-    return os.environ.get("GENOME_DB") or _newest_result()
+    """Return the path for builders. Serving a direct database also checks its build."""
+    return current_selection().path
 
 
 def genome_demographics() -> dict:
-    """Subject name/sex/age recorded at upload (result.sqlite `meta` table), surfaced
-    in the MCP server description (app.py). Keys: name, sex, age — only those present.
-    Resolved per call (a new upload is picked up) and best-effort: returns {} when the
-    genome / meta is unavailable rather than raising."""
+    """Read optional name, sex and age from the selected genome, best effort."""
     try:
         with closing(connect_ro("genome")) as c:
             rows = dict(c.execute(
                 "SELECT key,value FROM meta WHERE key IN "
                 "('subject_name','subject_sex','subject_age')"))
-    except (NotFound, sqlite3.Error):
+    except (GenoscopeError, sqlite3.Error):
         return {}
     out = {}
-    for key, field in (("subject_name", "name"), ("subject_sex", "sex"),
+    for key, label in (("subject_name", "name"), ("subject_sex", "sex"),
                        ("subject_age", "age")):
         if rows.get(key):
-            out[field] = rows[key]
+            out[label] = rows[key]
     return out
+
+
+def annotation_reference_paths() -> tuple[Path, Path]:
+    """The GRCh37/chr FASTA and normalized dbSNP cache deployed together."""
+    reference = (SCRIPT_DIR / "ref").resolve()
+    return reference / "GRCh37_chr.fa.gz", reference / "dbsnp_GRCh37_chr.vcf.gz"
 
 
 def allele_freq_sites_path() -> str:
@@ -96,40 +152,237 @@ def gwas_db_path() -> str:
 
 
 def catalog_sig(path: str) -> str:
-    """Signature of a built catalog file: "{size}:{mtime}". build_prs_precomputed stamps
-    each precomputed row with this for the prs.db it scored against; the tool ignores rows
-    whose sig != the served prs.db's, so a rebuilt catalog invalidates stale precompute
-    instead of serving raw scores that no longer match the weights."""
+    """Detect in-place writes within a second and same-size file replacements.
+
+    Replacing a catalog can preserve its mtime. The file identity distinguishes
+    such swaps. The timestamps also catch updates within the same inode.
+    """
     st = os.stat(path)
-    return f"{st.st_size}:{int(st.st_mtime)}"
+    return f"{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}"
+
+
+@dataclass(frozen=True)
+class CatalogText:
+    """One opened edition of a small bundled JSON reference."""
+    text: str
+    error: str | None
+    digest: str
+
+    @classmethod
+    def read(cls, path: str) -> CatalogText:
+        try:
+            raw = Path(path).read_bytes()
+            return cls(raw.decode("utf-8"), None, hashlib.blake2s(raw).hexdigest())
+        except (OSError, UnicodeDecodeError) as exc:
+            return cls("", type(exc).__name__, "")
+
+
+_documents = ContextVar[Mapping[str, CatalogText] | None]("catalog_documents", default=None)
+
+
+def catalog_text(path: str) -> CatalogText:
+    documents = _documents.get()
+    if documents and path in documents:
+        return documents[path]
+    return CatalogText.read(path)
+
+
+@contextmanager
+def document_scope(documents: Mapping[str, CatalogText]) -> Iterator[None]:
+    token = _documents.set(documents)
+    try:
+        yield
+    finally:
+        _documents.reset(token)
+
+
+@dataclass(frozen=True)
+class _Source:
+    path: Path | None
+    local: bool
+    identity: tuple[int, int, int] | None
+    wrong_job: bool = False
+    upload: tuple[Path, str] | None = None
+
+    @staticmethod
+    def identify(path: Path | None) -> tuple[int, int, int] | None:
+        if path is not None:
+            try:
+                info = path.stat()
+                return info.st_dev, info.st_ino, info.st_ctime_ns
+            except OSError:
+                pass
+        return None
+
+    def permitted(self) -> bool:
+        if self.upload is None:
+            return True
+        job, stage = self.upload
+        return self.identity is not None and artifacts.available(artifacts.read(job), stage)
+
+    def check(self) -> None:
+        if self.wrong_job or self.identify(self.path) != self.identity:
+            raise ReconnectRequired()
+
+
+def _source(selected: publication.Selection, env: str, sibling: str,
+            default: Path | None = None) -> _Source:
+    directory = Path(selected.path).parent if selected.path else None
+    local = directory / sibling if directory else None
+    path: Path | None
+    if override := os.getenv(env):
+        path = Path(override)
+    elif default and default.is_file():
+        path = default
+    else:
+        path = local
+    if path is None:
+        # Even a session initialized with no genome must not acquire its first
+        # job's corpus or manifest on a subsequent request.
+        return _Source(default, True, None)
+    try:
+        resolved = path.resolve()
+        uploads = (SCRIPT_DIR / "uploads").resolve()
+        in_uploads = (resolved.is_relative_to(uploads)
+                      or path.absolute().is_relative_to((SCRIPT_DIR / "uploads").absolute()))
+        same_job = bool(directory and directory.resolve().parent == uploads
+                        and resolved.is_relative_to(directory.resolve()))
+        is_local = in_uploads or bool(local and resolved == local.resolve())
+        if in_uploads and same_job and directory and local:
+            # Even explicit overrides within this upload need proof. Never
+            # accept a scratch file or redirect a sibling through a symlink.
+            if resolved != directory.resolve() / sibling:
+                return _Source(None, True, None)
+            stage = "metadata" if env == "PUBMED_DB" else "fulltext"
+            return _Source(local, True, _Source.identify(local), upload=(directory, stage))
+        return _Source(path, is_local, _Source.identify(path), in_uploads and not same_job)
+    except (OSError, RuntimeError):
+        return _Source(path, True, None, wrong_job=True)
+
+
+@dataclass(frozen=True)
+class SessionInputs:
+    selected: publication.Selection
+    corpus: _Source
+    manifest: _Source
+
+    @classmethod
+    def capture(cls, selected: publication.Selection | None = None) -> SessionInputs:
+        selected = selected or resolve_selection()
+        corpus = _source(selected, "PUBMED_DB", "pubmed.sqlite", SCRIPT_DIR / "data/pubmed.sqlite")
+        manifest = _source(selected, "FULLTEXT_MANIFEST", "fulltext/manifest.sqlite",
+                           SCRIPT_DIR / "data/fulltext/manifest.sqlite")
+        return cls(selected, corpus, manifest)
+
+    def genome_bound(self, name: str, arguments: Mapping[str, object]) -> bool:
+        if name == "genome://prs/topics":
+            return False
+        if name == "list_vocabulary":
+            return arguments.get("kind") == "mesh" and self.corpus.local
+        if name == "genome://mesh":
+            return self.corpus.local
+        if name == "search_literature":
+            return self.corpus.local or (arguments.get("pmid") is None and self.manifest.local)
+        return True
+
+
+@dataclass
+class GenomeSession:
+    inputs: SessionInputs | None = None
+
+    def initialize(self) -> None:
+        # A second initialize on the same connection cannot rebind it.
+        if self.inputs is None:
+            self.inputs = SessionInputs.capture()
+
+
+@dataclass
+class _Read:
+    """One validated, in-flight request. Nested tools share this object."""
+    inputs: SessionInputs
+    checked: bool = False
+    used: dict[_Source, bool] = field(default_factory=dict)
+
+    def begin(self, name: str, arguments: Mapping[str, object]) -> None:
+        if not self.checked and self.inputs.genome_bound(name, arguments):
+            fresh = resolve_selection()
+            if fresh.generation != self.inputs.selected.generation:
+                raise ReconnectRequired()
+            if fresh.state == "busy":
+                fresh.connect()  # transient, the session can retry
+            if fresh != self.inputs.selected:
+                raise ReconnectRequired()
+            if fresh.state not in ("active", "direct"):
+                fresh.connect()  # preserve empty, migration and unavailable errors
+            self.checked = True
+
+    def finish(self) -> None:
+        # Optional feature probes can catch GenoscopeError. Never allow one
+        # to turn a disappeared input into a seemingly successful partial read.
+        if self.checked:
+            self.inputs.selected.connect().close()
+        for source, permitted in self.used.items():
+            source.check()
+            if source.permitted() != permitted:
+                raise ReconnectRequired()
+
+
+_session = ContextVar[GenomeSession | None]("genome_session", default=None)
+_read = ContextVar[_Read | None]("genome_read", default=None)
+
+
+@contextmanager
+def session_scope() -> Iterator[GenomeSession]:
+    session = GenomeSession()
+    token = _session.set(session)
+    try:
+        yield session
+    finally:
+        session.inputs = None
+        _session.reset(token)
+
+
+@asynccontextmanager
+async def request_scope(name: str, arguments: Mapping[str, object]) -> AsyncIterator[None]:
+    session = _session.get()
+    if session is None:
+        # Direct Python and offline builder callers have no transport session.
+        with genome_scope():
+            yield
+        return
+    if session.inputs is None:
+        raise ReconnectRequired()
+    outer = _read.get()
+    read = outer or _Read(session.inputs)
+    await asyncio.to_thread(read.begin, name, arguments)
+    token = _read.set(read)
+    try:
+        with genome_scope(inputs=read.inputs):
+            yield
+            if outer is None:
+                await asyncio.to_thread(read.finish)
+    finally:
+        _read.reset(token)
+
+
+def _source_path(source: _Source) -> str | None:
+    # Defer proof lookup until a tool actually uses this upload's literature.
+    permitted = source.permitted()
+    if read := _read.get():
+        if read.used.setdefault(source, permitted) != permitted:
+            raise ReconnectRequired()
+    source.check()
+    return str(source.path) if source.path and permitted else None
 
 
 def pubmed_db_path() -> str:
-    """The PubMed corpus search_literature reads. It is genome-specific — built per
-    upload, holding only papers cited for that genome's rsIDs. Resolution order:
-    $PUBMED_DB; else a manually-built global data/pubmed.sqlite if present (local
-    dev); else the served genome's sibling pubmed.sqlite (the per-upload build the
-    webapp produces — the public deploy, where data/pubmed.sqlite is not seeded).
-    Resolved per call, so a new upload's corpus is served without a restart."""
-    env = os.environ.get("PUBMED_DB")
-    if env:
-        return env
-    default = str(SCRIPT_DIR / "data" / "pubmed.sqlite")
-    if os.path.exists(default):
-        return default
-    g = genome_db_path()
-    return os.path.join(os.path.dirname(g), "pubmed.sqlite") if g else default
+    """Explicit override, shared mirror, then the pinned upload's corpus."""
+    return _source_path(current_inputs().corpus) or ""
 
 
 def manifest_db_path() -> str | None:
-    """The full-text manifest (pmid -> download status) for `search_literature`'s
-    full-text restriction: $FULLTEXT_MANIFEST, else the genome run's sibling
-    `fulltext/manifest.sqlite`. None if neither is resolvable."""
-    p = os.environ.get("FULLTEXT_MANIFEST")
-    if p:
-        return p
-    g = genome_db_path()
-    return os.path.join(os.path.dirname(g), "fulltext", "manifest.sqlite") if g else None
+    """Same order as the corpus, but selected independently from it."""
+    return _source_path(current_inputs().manifest)
 
 
 def liftover_chain_path() -> str:
@@ -210,9 +463,10 @@ def as_signing_key() -> str | None:
 
 
 def as_token_ttl() -> int:
-    """Webapp session-cookie lifetime in seconds (default 8 h). Also the access-token
-    fallback TTL when refresh is OFF; when refresh is ON, the access token uses
-    as_access_ttl() instead. $GENOSCOPE_AS_TOKEN_TTL."""
+    """Webapp session-cookie lifetime in seconds (default 8 h). $GENOSCOPE_AS_TOKEN_TTL.
+
+    The OAuth adapter uses as_access_ttl() for access tokens in both refresh modes.
+    """
     v = os.environ.get("GENOSCOPE_AS_TOKEN_TTL")
     try:
         return int(v) if v else 28_800
@@ -236,24 +490,16 @@ def as_refresh_rotation() -> bool:
 
 
 def as_access_ttl() -> int:
-    """Access-token lifetime in seconds. An explicit $GENOSCOPE_AS_ACCESS_TTL wins; else
-    one year (owner decision, 2026-12-13), whether or not refresh is on.
-
-    This departs from the package default of 3600 s, which existed so an access token
-    never inherited a long lifetime. A year-long access token is a bearer credential for
-    the whole genome that cannot be withdrawn before it expires: the AS verifies it by
-    signature alone and keeps no revocation list, so the only way to retire one early is
-    to rotate $GENOSCOPE_AS_SIGNING_KEY, which invalidates every client at once. It also
-    makes the refresh grant largely moot, since the access token now outlives the
-    30-day refresh token.
+    """Lifetime of newly issued OAuth access tokens in either refresh mode.
+    A positive GENOSCOPE_AS_ACCESS_TTL overrides one hour. Previously signed
+    tokens retain their own expiry until the signing key is retired.
     """
-    v = os.environ.get("GENOSCOPE_AS_ACCESS_TTL")
-    if v:
-        try:
-            return int(v)
-        except ValueError:
-            pass
-    return 31_536_000
+    default = 3600
+    try:
+        seconds = int(os.environ.get("GENOSCOPE_AS_ACCESS_TTL", default))
+    except ValueError:
+        return default
+    return seconds if seconds > 0 else default
 
 
 def as_refresh_ttl() -> int:
@@ -292,33 +538,25 @@ def mcp_allowed_origins() -> list[str]:
     return origins
 
 
-class _AnyHost(set):
-    """A host set that reports every host as a member.
-
-    `mcp_oauth`'s CIMD path gates its `client_id` fetch on
-    `u.netloc not in provider().as_client_id_allowlist()`, so a membership test that
-    always succeeds removes that gate. Implemented as a `set` subclass rather than a
-    sentinel string so every other use of the return value (iteration, `len`, `repr`,
-    the type annotation) keeps working and still shows the configured hosts.
-    """
-
-    def __contains__(self, item: object) -> bool:
-        return True
+# Where the assistants the owner uses publish their CIMD documents (checked 2026-12-27).
+DEFAULT_CLIENT_ID_HOSTS = (
+    "claude.ai",                  # Claude web, desktop and mobile, Claude Code
+    "chatgpt.com",                # ChatGPT web and mobile, Codex
+    "accountlinking.google.com",  # Gemini web and mobile: one document per Google user
+)
 
 
 def as_client_id_allowlist() -> set[str]:
-    """Hosts whose CIMD `client_id` URLs the AS will fetch.
+    """Hosts of the apps that may ask for access, from their CIMD `client_id` URLs.
 
-    The host check is disabled by owner decision (2026-12-13): this returns an allow-all
-    set, so the AS accepts any `client_id` host and will fetch that caller-supplied URL.
-    That removes the SSRF guard the host check provided — an unauthenticated caller can
-    now make the server issue an HTTPS request to a host of their choosing, including
-    private addresses reachable from the deployment. $GENOSCOPE_AS_CLIENT_ID_ALLOWLIST is
-    still parsed, so the configured hosts remain visible to an operator, but it no longer
-    restricts registration.
+    Comma-separated $GENOSCOPE_AS_CLIENT_ID_ALLOWLIST replaces DEFAULT_CLIENT_ID_HOSTS.
+    The AS neither fetches nor accepts any other `client_id`, so a prepared link cannot
+    send the owner's sign-in to a foreign app. Set but empty -> no app can connect.
     """
-    raw = os.environ.get("GENOSCOPE_AS_CLIENT_ID_ALLOWLIST", "")
-    return _AnyHost(h.strip() for h in raw.split(",") if h.strip())
+    raw = os.environ.get("GENOSCOPE_AS_CLIENT_ID_ALLOWLIST")
+    if raw is None:
+        return set(DEFAULT_CLIENT_ID_HOSTS)
+    return {h.strip() for h in raw.split(",") if h.strip()}
 
 
 def max_response_chars() -> int:
@@ -332,6 +570,11 @@ def max_response_chars() -> int:
         return int(v) if v else 100_000
     except ValueError:
         return 100_000
+
+
+def usage_log_args() -> bool:
+    """Explicit opt-in to retaining potentially sensitive query values."""
+    return os.environ.get("GENOSCOPE_USAGE_LOG_ARGS", "").strip() == "1"
 
 
 def usage_log_path() -> str | None:
@@ -350,24 +593,55 @@ def usage_log_path() -> str | None:
     return v
 
 
-_RESOLVE = {"genome": genome_db_path, "snpedia": snpedia_db_path,
+_RESOLVE = {"snpedia": snpedia_db_path,
             "pubmed": pubmed_db_path, "prs": prs_db_path,
             "prs_performance": prs_performance_db_path, "clinvar": clinvar_db_path,
             "gwas": gwas_db_path}
-_ENV = {"genome": "GENOME_DB", "snpedia": "SNPEDIA_DB", "pubmed": "PUBMED_DB",
+_ENV = {"snpedia": "SNPEDIA_DB", "pubmed": "PUBMED_DB",
         "prs": "PRS_DB", "prs_performance": "PRS_PERF_DB", "clinvar": "CLINVAR_DB",
         "gwas": "GWAS_DB"}
+
+
+type CatalogOpener = Callable[[str, str], sqlite3.Connection]
+_catalog_opener = ContextVar[CatalogOpener | None]("catalog_opener", default=None)
+
+
+@contextmanager
+def catalog_scope(opener: CatalogOpener | None) -> Iterator[None]:
+    token = _catalog_opener.set(opener)
+    try:
+        yield
+    finally:
+        _catalog_opener.reset(token)
 
 
 def connect_ro(label: str) -> sqlite3.Connection:
     """Open a read-only connection to the data source named by `label`
     ('genome'|'snpedia'|'pubmed'), resolving its path now. Caller closes.
     check_same_thread=False so it can be used from an asyncio.to_thread worker."""
+    if label == "genome":
+        return current_selection().connect()
     path = _RESOLVE[label]()
+    return (_catalog_opener.get() or open_catalog)(label, path)
+
+
+def open_catalog(label: str, path: str) -> sqlite3.Connection:
     if not path or not os.path.exists(path):
         raise NotFound(f"{label} data is not available on this server",
                        entity=label,
                        suggestion=f"set ${_ENV[label]} to a valid path")
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
+    try:
+        conn = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True,
+                               check_same_thread=False)
+    except (sqlite3.Error, OSError) as exc:
+        if label == "pubmed":
+            raise GenoscopeError("Literature corpus unavailable", entity="pubmed") from exc
+        raise
+    try:
+        conn.row_factory = sqlite3.Row
+        if label == "pubmed" and _inputs_resolver.get():
+            current_inputs().corpus.check()
+    except BaseException:
+        conn.close()
+        raise
     return conn

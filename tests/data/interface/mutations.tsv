@@ -1,0 +1,110 @@
+target	operator	replacement	expression	mutated
+quality	In	NotIn	filt.strip() in ('', '.', '0')	filt.strip() not in ('', '.', '0')
+quality	Lt	LtE	row[k] < 0	row[k] <= 0
+independent_references	NotIn	In	_quality(row) not in qualities	_quality(row) in qualities
+clear_winner	Eq	NotEq	len(winners) == 1	len(winners) != 1
+clear_winner	Eq	NotEq	row['filter'] == 'PASS'	row['filter'] != 'PASS'
+clear_winner	Eq	NotEq	row['dp'] == max_dp	row['dp'] != max_dp
+clear_winner	Eq	NotEq	row['gq'] == max_gq	row['gq'] != max_gq
+resolve_genotype	Eq	NotEq	len(genotypes) == 1	len(genotypes) != 1
+resolve_genotype	In	NotIn	gt in ('0', '0/0')	gt not in ('0', '0/0')
+resolve_genotype	In	NotIn	'1' in gt	'1' not in gt
+resolve_genotype	Gt	GtE	len(calls) > 1	len(calls) >= 1
+resolve_site	Gt	GtE	len(rows) > 1	len(rows) >= 1
+resolve_site	Eq	NotEq	site['type'] == 'indel'	site['type'] != 'indel'
+resolve_site	NotIn	In	site['id'] not in _REF_MISMATCH_LOGGED	site['id'] in _REF_MISMATCH_LOGGED
+resolve_site	NotEq	Eq	o['id'] != site['id']	o['id'] == site['id']
+resolve_site	Eq	NotEq	k.kind == 'ref_mismatch'	k.kind != 'ref_mismatch'
+resolve_site	Eq	NotEq	k.kind == 'unexpected_allele'	k.kind != 'unexpected_allele'
+resolve_site	Eq	NotEq	k.kind == 'match'	k.kind != 'match'
+resolve_site	In	NotIn	A in _PLACEHOLDER_ALTS	A not in _PLACEHOLDER_ALTS
+resolve_site	Eq	NotEq	absence == 'deleted'	absence != 'deleted'
+resolve_site	Eq	NotEq	absence == 'filtered'	absence != 'filtered'
+resolve_site	Eq	NotEq	absence == 'not_covered'	absence != 'not_covered'
+absent_site	Eq	NotEq	evidence.status == 'homozygous_reference'	evidence.status != 'homozygous_reference'
+absent_site	Eq	NotEq	evidence.status == 'estimated_coverage'	evidence.status != 'estimated_coverage'
+absent_site	Eq	NotEq	evidence.status == 'filtered'	evidence.status != 'filtered'
+discovery_support	NotEq	Eq	resolved + self.sites_undetermined != self.sites_total	resolved + self.sites_undetermined == self.sites_total
+discovery_support	NotEq	Eq	supplied != self.sites_supplied_reference	supplied == self.sites_supplied_reference
+discovery_support	Gt	GtE	self.sites_estimated > self.sites_assumed	self.sites_estimated >= self.sites_assumed
+discovery_support	Gt	GtE	self.sites_not_covered + self.sites_filtered > self.sites_undetermined	self.sites_not_covered + self.sites_filtered >= self.sites_undetermined
+discovery_support	Lt	LtE	n < 0	n <= 0
+matching_call	NotEq	Eq	len(got) != 2	len(got) == 2
+matching_call	In	NotIn	x in _PLACEHOLDER_ALTS	x not in _PLACEHOLDER_ALTS
+matching_call	NotEq	Eq	mapped != ref37	mapped == ref37
+matching_call	Eq	NotEq	x == R	x != R
+matching_call	Eq	NotEq	x == A	x != A
+resolve_dosages	Gt	GtE	n > 2	n >= 2
+resolve_dosages	Gt	GtE	len(observations) > 1	len(observations) >= 1
+resolve_dosages	Gt	GtE	len(observations) > 1	len(observations) >= 1
+resolve_dosages	Eq	NotEq	len({n for _, n in observations}) == 1	len({n for _, n in observations}) != 1
+effect_dosage	In	NotIn	_COMP.get(e) in others	_COMP.get(e) not in others
+effect_dosage	NotEq	Eq	model_indel != (len({len(x) for x in rec}) > 1)	model_indel == (len({len(x) for x in rec}) > 1)
+effect_dosage	In	NotIn	e in ua	e not in ua
+effect_dosage	In	NotIn	_COMP.get(e) in ua	_COMP.get(e) not in ua
+effect_dosage	NotIn	In	None not in cos	None in cos
+effect_dosage	Gt	GtE	len({len(x) for x in others | {e}}) > 1	len({len(x) for x in others | {e}}) >= 1
+effect_dosage	Gt	GtE	len(e) > 1	len(e) >= 1
+effect_dosage	Gt	GtE	len({len(x) for x in rec}) > 1	len({len(x) for x in rec}) >= 1
+effect_dosage	In	NotIn	a in ('.', '*')	a not in ('.', '*')
+effect_dosage	NotEq	Eq	len(x) != len(e)	len(x) == len(e)
+effect_dosage	Eq	NotEq	x == e	x != e
+effect_dosage	In	NotIn	x in others	x not in others
+effect_dosage	Eq	NotEq	x == ce	x != ce
+effect_dosage	In	NotIn	x in cos	x not in cos
+split_dosage	Gt	GtE	len(ea) > 1	len(ea) >= 1
+split_dosage	NotEq	Eq	any((len(a) != len(ref) for a in alts)) != indel	any((len(a) != len(ref) for a in alts)) == indel
+split_dosage	NotEq	Eq	resolved_pair(matching + mixed) != pair	resolved_pair(matching + mixed) == pair
+split_dosage	NotEq	Eq	len(a) != len(ea)	len(a) == len(ea)
+split_dosage	NotEq	Eq	len(a) != len(ref)	len(a) == len(ref)
+split_dosage	In	NotIn	a.upper() in PLACEHOLDER_ALTS	a.upper() not in PLACEHOLDER_ALTS
+split_dosage	Eq	NotEq	len(a) == len(ref)	len(a) != len(ref)
+resolved_pair	Eq	NotEq	pair == (ref, ref)	pair != (ref, ref)
+resolved_pair	NotEq	Eq	len(refs) != 1	len(refs) == 1
+resolved_pair	Gt	GtE	len(calls) > 1	len(calls) >= 1
+resolved_pair	NotEq	Eq	len(alleles) != 2	len(alleles) == 2
+resolved_pair	NotEq	Eq	a != ref	a == ref
+resolved_pair	In	NotIn	a in unused	a not in unused
+site_evidence	Gt	GtE	len(recs) > 1	len(recs) >= 1
+site_evidence	Eq	NotEq	len(al) == 2	len(al) != 2
+uncalled	Eq	NotEq	status == 'deleted'	status != 'deleted'
+uncalled	Eq	NotEq	status == 'filtered'	status != 'filtered'
+uncalled	Eq	NotEq	status == 'no_coverage'	status != 'no_coverage'
+uncalled	Eq	NotEq	status == 'estimated_coverage'	status != 'estimated_coverage'
+uncalled	Eq	NotEq	status == 'homozygous_reference'	status != 'homozygous_reference'
+fallback	Mult	Add	2.0 * freq	2.0 + freq
+score_evidence	In	NotIn	wtype in ('OR', 'HR')	wtype not in ('OR', 'HR')
+score_evidence	Mult	Add	w * site.dosage	w + site.dosage
+score_evidence	Eq	NotEq	(m['effect_allele'] or '').upper() == m['ref_allele'].upper()	(m['effect_allele'] or '').upper() != m['ref_allele'].upper()
+score_evidence	In	NotIn	wtype in ('beta', 'OR', 'HR', 'log(OR)', 'ln(OR)', 'log(HR)')	wtype not in ('beta', 'OR', 'HR', 'log(OR)', 'ln(OR)', 'log(HR)')
+score_evidence	In	NotIn	site.source in ('observed', 'supplied_reference')	site.source not in ('observed', 'supplied_reference')
+score_evidence	NotIn	In	type(w) not in (int, float)	type(w) in (int, float)
+score_evidence	LtE	Lt	w <= 0	w < 0
+score_evidence	Eq	NotEq	len(recs) == 1	len(recs) != 1
+score_evidence	Eq	NotEq	site.source == 'observed'	site.source != 'observed'
+score_evidence	NotEq	Eq	site.source != 'unusable'	site.source == 'unusable'
+consistent_counts	Eq	NotEq	counts.used + counts.assumed + fallback == mapped	counts.used + counts.assumed + fallback != mapped
+consistent_counts	LtE	Lt	counts.unknown_filter <= counts.observed	counts.unknown_filter < counts.observed
+consistent_counts	LtE	Lt	excluded <= fallback	excluded < fallback
+consistent_counts	LtE	Lt	counts.estimated + excluded <= counts.assumed + fallback	counts.estimated + excluded < counts.assumed + fallback
+consistent_counts	Lt	LtE	n < 0	n <= 0
+rank_eligibility	Lt	LtE	100 * counts.used < MIN_SUPPORTED_PERCENT * published	100 * counts.used <= MIN_SUPPORTED_PERCENT * published
+rank_eligibility	LtE	Lt	published <= 0	published < 0
+rank_eligibility	Gt	GtE	mapped > published	mapped >= published
+rank_eligibility	Mult	Add	100 * counts.used	100 + counts.used
+rank_eligibility	Mult	Add	MIN_SUPPORTED_PERCENT * published	MIN_SUPPORTED_PERCENT + published
+rank_eligibility	Eq	NotEq	counts.estimated == mapped	counts.estimated != mapped
+rank_eligibility	Eq	NotEq	counts.filtered == mapped	counts.filtered != mapped
+rank_eligibility	Eq	NotEq	counts.no_coverage == mapped	counts.no_coverage != mapped
+rank_eligibility	Eq	NotEq	counts.unresolved_split == mapped	counts.unresolved_split != mapped
+tie_tolerance	Mult	Add	8 * math.ulp(scale)	8 + math.ulp(scale)
+window_rank	Eq	NotEq	upper == 0	upper != 0
+window_rank	Eq	NotEq	lower == len(lattice)	lower != len(lattice)
+window_rank	Mult	Add	50.0 * (lower + upper)	50.0 + (lower + upper)
+rank_class	LtE	Lt	rank <= TAIL_PERCENT	rank < TAIL_PERCENT
+rank_class	GtE	Gt	rank >= 100 - TAIL_PERCENT	rank > 100 - TAIL_PERCENT
+exclusion	In	NotIn	'homref_sensitive' in caveats	'homref_sensitive' not in caveats
+exclusion	NotEq	Eq	mapped != published	mapped == published
+exclusion	Eq	NotEq	math.ulp(bounds.min_scale) == math.ulp(scale)	math.ulp(bounds.min_scale) != math.ulp(scale)
+exclusion	Eq	NotEq	rank_class(window_rank(value - t, value + t)) == target	rank_class(window_rank(value - t, value + t)) != target
+exclusion	NotIn	In	c not in known	c in known

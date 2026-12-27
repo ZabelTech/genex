@@ -7,26 +7,29 @@ Covers the gzipped-vcf-upload spec:
     "not a readable VCF".
 
 pytest is not installed in this env, so this also runs standalone:
-    .venv/bin/python tests/test_upload.py
+    GENOSCOPE_REQUIRE_AUTH=0 .venv/bin/python tests/test_upload.py
 """
 import gzip
 import re
 import shutil
 import subprocess
 import sys
+import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import webapp  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-# Minimal valid VCF with a GRCh37-recognizable chr1 contig (nochr style).
+# Minimal valid one-sample GRCh37 VCF.
 VCF = (
     "##fileformat=VCFv4.2\n"
-    "##contig=<ID=1,length=249250621>\n"
-    "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
-    "1\t100\t.\tA\tG\t50\tPASS\t.\n"
+    "##contig=<ID=chr1,length=249250621>\n"
+    '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+    "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tSAMPLE\n"
+    "chr1\t100\t.\tA\tG\t50\tPASS\t.\tGT\t0/1\n"
 ).encode()
 
 
@@ -101,7 +104,8 @@ def test_upload_captures_demographics():
                          files={"file": ("s.vcf", VCF, "application/octet-stream")})
         assert r2.status_code == 202
         jid2 = r2.json()["job_id"]; created.append(jid2)
-        assert "subject_name" not in webapp._get(jid2)
+        second = webapp._get(jid2)
+        assert not {"subject_name", "subject_sex", "subject_age"} & second.keys()
     finally:
         webapp.run_job = orig_run
         for jid in created:
@@ -193,8 +197,9 @@ def test_corrupt_gzip_distinct_error():
     try:
         # Valid gzip, trailer chopped off -> magic bytes ok, `gzip -t` fails.
         (job / "input.vcf.gz").write_bytes(gzip.compress(VCF)[:-5])
-        webapp._set(job_id, state="queued", source_filename="x.vcf.gz")
-        webapp.run_job(job_id, job / "input.vcf.gz")
+        with webapp.admission.hold(job.parent, "upload", directory=job) as lease:
+            webapp._set(job_id, state="queued", source_filename="x.vcf.gz", _lease=lease)
+            webapp.run_job(job_id, job / "input.vcf.gz")
         j = webapp._get(job_id)
         assert j["state"] == "error", j
         assert "corrupt or truncated" in j["message"], j["message"]
@@ -206,23 +211,21 @@ def test_corrupt_gzip_distinct_error():
 
 
 def test_valid_gzip_passes_validation():
-    """A valid gzipped VCF clears gzip+VCF validation (reaches dbSNP preflight)."""
+    """A valid gzipped VCF clears gzip+VCF validation (reaches bundle preflight)."""
     job_id = "_verify_valid"
     job = webapp.UPLOADS / job_id
     job.mkdir(parents=True, exist_ok=True)
-    orig_ready = webapp.dbsnp_ready
-    webapp.dbsnp_ready = lambda *a, **k: False  # stop before the real pipeline
     try:
         (job / "input.vcf.gz").write_bytes(gzip.compress(VCF))
-        webapp._set(job_id, state="queued", source_filename="x.vcf.gz")
-        webapp.run_job(job_id, job / "input.vcf.gz")
+        with (webapp.admission.hold(job.parent, "upload", directory=job) as lease,
+              patch.object(webapp, "_reference_bundle", side_effect=ValueError("Reference bundle not ready"))):
+            webapp._set(job_id, state="queued", source_filename="x.vcf.gz", _lease=lease)
+            webapp.run_job(job_id, job / "input.vcf.gz")
         j = webapp._get(job_id)
-        # Got past gzip integrity + VCF header parse: the only error is dbSNP.
         assert j["state"] == "error", j
-        assert "dbSNP not ready" in j["message"], j["message"]
+        assert "Reference bundle not ready" in j["message"], j["message"]
         assert j.get("build") == "GRCh37", j
     finally:
-        webapp.dbsnp_ready = orig_ready
         shutil.rmtree(job, ignore_errors=True)
         with webapp._jobs_lock:
             webapp._jobs.pop(job_id, None)
@@ -232,12 +235,16 @@ def test_upload_page_offers_only_the_vcf_picker():
     """The owner removed the optional coverage box from the upload page: the form
     takes one file, the VCF. The /upload endpoint still accepts a `coverage` part
     (test_coverage_track_saved_where_pipeline_finds_it) for scripted uploads; only the
-    page stopped offering it, so nothing on it should mention coverage."""
+    page stopped offering it, so nothing on it should mention coverage. The owner also
+    removed the choices for remote lookups: every upload uses the prepared catalogs."""
     r = TestClient(webapp.app).get("/")
     assert r.status_code == 200, r.status_code
     assert r.text.count('type="file"') == 1, "upload page has more than one file input"
     assert 'id="file"' in r.text
     assert "coverage" not in r.text.lower()
+    assert "checkbox" not in r.text
+    for service in ("NCBI", "PubMed Central", "Amazon"):
+        assert service not in r.text, f"upload page still offers {service}"
 
 
 def test_connect_page_has_a_tab_per_assistant_with_the_mcp_address():
@@ -246,9 +253,9 @@ def test_connect_page_has_a_tab_per_assistant_with_the_mcp_address():
     request, never hard-coded): whichever assistant the person picks, the address
     to paste, `/mcp` suffix included, is right there."""
     r = TestClient(webapp.app).get(
-        "/connect", headers={"host": "genome.example", "x-forwarded-proto": "https"})
+        "/connect", headers={"host": "192.0.2.7:8443", "x-forwarded-proto": "https"})
     assert r.status_code == 200, r.status_code
-    html, url = r.text, "https://genome.example/mcp"
+    html, url = r.text, "https://192.0.2.7:8443/mcp"
     tabs = re.findall(r'<button[^>]*role="tab"[^>]*>([^<]+)</button>', html)
     assert tabs == ["Claude", "ChatGPT", "Gemini"], tabs
     assert re.search(r'id="tab-claude"[^>]*aria-selected="true"', html)
@@ -264,15 +271,18 @@ def test_connect_page_has_a_tab_per_assistant_with_the_mcp_address():
         assert step in gemini, f"Gemini tab lost the step {step!r}"
 
 
+def suite():
+    """Collect the bare functions only in the dedicated upload process."""
+    if not __debug__:
+        raise SystemExit("Upload assertions require unoptimized Python")
+    return unittest.TestSuite(unittest.FunctionTestCase(fn)
+                              for name, fn in sorted(globals().items())
+                              if name.startswith("test_"))
+
+
 if __name__ == "__main__":
-    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
-    failed = 0
-    for t in tests:
-        try:
-            t()
-            print(f"PASS {t.__name__}")
-        except Exception as e:
-            failed += 1
-            print(f"FAIL {t.__name__}: {e!r}")
-    print(f"\n{len(tests) - failed}/{len(tests)} passed")
-    sys.exit(1 if failed else 0)
+    tests = suite()
+    if not tests.countTestCases():
+        raise SystemExit("Empty upload suite")
+    result = unittest.TextTestRunner(verbosity=2).run(tests)
+    sys.exit(not result.wasSuccessful() or bool(result.skipped))

@@ -1,0 +1,1203 @@
+{
+  "title": "Genoscope implementation",
+  "workers": 3,
+  "branch": "codex/genoscope-review-fixes",
+  "reference": "3ea682c2bd320eaec36d55407b8de90c100b18fe",
+  "source": "specs/plans/engineering-implementation.plan.md",
+  "scope": "Confirm provisional module and focused test names at dispatch. Include M4 within every A1–A4 move. At each switch the lead updates the shared tests, gate anchors and inventory together.",
+  "tasks": [
+    {
+      "id": "B",
+      "title": "Pin the fixes revision",
+      "owner": "Lead",
+      "model": "Astra",
+      "effort": "high",
+      "after": [],
+      "files": [],
+      "brief": "#schedule",
+      "accept": "Verify the intended fixes worktree, baseline SHA, committed inputs or read-only planning files and initial ownership."
+    },
+    {
+      "id": "T1",
+      "title": "Serialize PRS writes",
+      "owner": "Runtime",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "B"
+      ],
+      "files": [
+        "build_prs_precomputed.py",
+        "tests/test_prs_lock.py"
+      ],
+      "brief": "#t1",
+      "accept": "Serialize writes. Demonstrate lock failures, contention and interrupted-writer recovery."
+    },
+    {
+      "id": "M1",
+      "title": "Map focused tests",
+      "owner": "Delivery",
+      "model": "Sol",
+      "effort": "medium",
+      "after": [
+        "B"
+      ],
+      "files": [
+        "tests/README.md"
+      ],
+      "brief": "#m1",
+      "accept": "Six runnable groups in the test guide. Verify collected IDs against the starting inventory."
+    },
+    {
+      "id": "T3a",
+      "title": "Audit runbooks",
+      "owner": "Contracts",
+      "model": "Sol",
+      "effort": "medium",
+      "after": [
+        "B"
+      ],
+      "files": [
+        "DEPLOY.md",
+        "fly.toml",
+        "specs/implemented/public-mcp-deploy.spec.md",
+        "mcp_server/config.py"
+      ],
+      "brief": "#t3a",
+      "accept": "Correct operational guidance. Verify effective settings, unchanged auth behavior and parsed Fly files."
+    },
+    {
+      "id": "snap",
+      "title": "Record original evidence",
+      "owner": "Lead",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "B"
+      ],
+      "files": [],
+      "brief": "#schedule",
+      "accept": "Snapshot above, including the original 65 mutation trials and 1,785 discovered plus nine upload IDs."
+    },
+    {
+      "id": "T2",
+      "title": "Bound PRS refresh",
+      "owner": "Runtime",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "T1"
+      ],
+      "files": [
+        "mcp_server/prs_refresh.py",
+        "webapp.py",
+        "mcp_server/tools.py",
+        "tests/test_prs.py"
+      ],
+      "brief": "#t2",
+      "accept": "Bound refresh and handle retry. Supply the precise public response diff and cleanup evidence."
+    },
+    {
+      "id": "M2",
+      "title": "Add lint and typing",
+      "owner": "Delivery",
+      "model": "Sol",
+      "effort": "high",
+      "after": [
+        "M1",
+        "snap"
+      ],
+      "files": [
+        "requirements-dev.txt",
+        "pyproject.toml",
+        ".github/actions/setup-tests/action.yml",
+        ".github/workflows/tests.yml",
+        "tests/README.md",
+        "mcp_server/call_quality.py",
+        "mcp_server/coverage.py",
+        "mcp_server/loci.py",
+        "tests/test_locus_decisions.py",
+        "tests/test_coverage_decisions.py",
+        "tests/test_decisions.py"
+      ],
+      "brief": "#m2",
+      "accept": "Typed pilot, development pins and CI checks. Two deliberate errors fail for the intended reasons."
+    },
+    {
+      "id": "A0",
+      "title": "Test API and imports",
+      "owner": "Contracts",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "T3a",
+        "snap"
+      ],
+      "files": [
+        "tests/check_mutations.py",
+        "tests/test_import_boundaries.py",
+        "tests/test_interface_contract.py"
+      ],
+      "brief": "#a0",
+      "accept": "Interface comparison, import checks and explicit PRS mutation selection. Prove a wrong import and dropped operator are detected in disposable copies."
+    },
+    {
+      "id": "T3b",
+      "title": "Finish recovery guide",
+      "owner": "Lead",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "T3a",
+        "T1",
+        "T2"
+      ],
+      "files": [
+        "DEPLOY.md",
+        "specs/implemented/prs-scoring.spec.md"
+      ],
+      "brief": "#schedule",
+      "accept": "Finish lock, wait and recovery guidance using the observed exit and retry outcomes. Reserve the restart rehearsal for C1."
+    },
+    {
+      "id": "M3",
+      "title": "Split upload worker",
+      "owner": "Runtime",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "T2",
+        "M2"
+      ],
+      "files": [
+        "webapp.py",
+        "tests/test_prepare_catalogs.py",
+        "tests/test_publication_decisions.py",
+        "tests/test_review_ingest.py",
+        "tests/image_service.py",
+        "tests/check_scale.py",
+        "specs/userinterface.spec.md",
+        "specs/userbackend.spec.md"
+      ],
+      "brief": "#m3",
+      "accept": "Test order before splitting the worker. Verify 11 outcomes, nine UI rows, typed job records and publication failures."
+    },
+    {
+      "id": "T4",
+      "title": "Pin build inputs",
+      "owner": "Delivery",
+      "model": "Sol",
+      "effort": "high",
+      "after": [
+        "M2"
+      ],
+      "files": [
+        "requirements.txt",
+        "requirements-dev.txt",
+        "constraints.txt",
+        "Dockerfile",
+        ".github/actions/setup-tests/action.yml",
+        ".github/workflows/deploy.yml",
+        "tests/test_release.py",
+        "tests/README.md",
+        "tests/check_image.py"
+      ],
+      "brief": "#t4",
+      "accept": "Constrained installs, reviewed release inputs and update procedure. Compare versions and exercise a conflicting pin."
+    },
+    {
+      "id": "A0.compare",
+      "title": "Compare pinned environments",
+      "owner": "Contracts",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "A0",
+        "T2",
+        "T4"
+      ],
+      "files": [],
+      "brief": "#a0-comparison",
+      "accept": "Compare B and the integrated code under identical pinned packages. Isolate package differences from T2 wording. Recheck on C1 with M3."
+    },
+    {
+      "id": "C1.prep",
+      "title": "Integrate and freeze candidate",
+      "owner": "Lead",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "T3b",
+        "M3",
+        "A0.compare"
+      ],
+      "files": [
+        "tests/inventory.txt",
+        "tests/check_candidate.py",
+        "tests/check_mutations.py",
+        "tests/README.md",
+        "pyproject.toml"
+      ],
+      "brief": "#schedule",
+      "accept": "Integrate reviewed changes, shared test anchors and the intentional T2 wording. Record a clean candidate SHA."
+    },
+    {
+      "id": "C1.suite",
+      "title": "Ordered suite and API checks",
+      "owner": "Lead",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "C1.prep"
+      ],
+      "files": [],
+      "brief": "#verify-the-combined-revision",
+      "accept": "Run M2, the A0 comparison and `python -m tests.run_suite`. Inspect changed branches, independent results and every reviewed ID.",
+      "batch": "C1"
+    },
+    {
+      "id": "C1.controls",
+      "title": "Faults, mutations and shuffle",
+      "owner": "Verifier",
+      "model": "Sol",
+      "effort": "high",
+      "after": [
+        "C1.prep"
+      ],
+      "files": [],
+      "brief": "#controls",
+      "accept": "Run the nine deliberate faults, mutations and shuffled suite. Require the intended assertions, an explained operator inventory and zero unexpected skips.",
+      "batch": "C1"
+    },
+    {
+      "id": "C1.image",
+      "title": "Image and restart rehearsal",
+      "owner": "Service verifier",
+      "model": "Sol",
+      "effort": "high",
+      "after": [
+        "C1.prep"
+      ],
+      "files": [],
+      "brief": "#image",
+      "accept": "Check the built SHA, upload, publication, restart and interruption using clean Docker volumes. Include the short scale rehearsal at C1 and after affected changes.",
+      "batch": "C1"
+    },
+    {
+      "id": "C1.review",
+      "title": "Independent risk review",
+      "owner": "Reviewer",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "C1.prep"
+      ],
+      "files": [],
+      "brief": "#review",
+      "accept": "Independently inspect that checkpoint's highest-risk changes, reproduce a counterexample if possible and verify the stated invariants.",
+      "batch": "C1"
+    },
+    {
+      "id": "C1",
+      "title": "Freeze service behavior",
+      "owner": "Lead",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "C1.suite",
+        "C1.controls",
+        "C1.image",
+        "C1.review"
+      ],
+      "files": [],
+      "brief": "#schedule",
+      "accept": "Confirm all four reports passed on the same SHA. Verify the combined worker, build and service. Freeze the reviewed interface for mechanical moves.",
+      "batch": "C1"
+    },
+    {
+      "id": "A1.base",
+      "title": "SQLite and genotype helpers",
+      "owner": "Lead",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "C1"
+      ],
+      "files": [
+        "mcp_server/tools.py",
+        "tests/inventory.txt",
+        "tests/check_candidate.py",
+        "tests/check_mutations.py",
+        "tests/README.md",
+        "pyproject.toml",
+        "mcp_server/sqlite_checks.py",
+        "mcp_server/genotypes.py",
+        "mcp_server/scoring.py"
+      ],
+      "brief": "#schedule",
+      "accept": "Extract SQLite predicates first, then genotype decoding, complement map and the scoring version. Publish exact imports and callback signatures. Include M4 in the same move."
+    },
+    {
+      "id": "A1.score",
+      "title": "Extract PRS scoring",
+      "owner": "Runtime",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "A1.base"
+      ],
+      "files": [
+        "mcp_server/scoring.py",
+        "tests/test_decisions.py"
+      ],
+      "brief": "#a1-score",
+      "accept": "Scalar scoring and its direct tests. Preserve multiallelic, reference and missing calls. Include M4 in the same move."
+    },
+    {
+      "id": "A1.track",
+      "title": "Move coverage lookup",
+      "owner": "Delivery",
+      "model": "Sol",
+      "effort": "high",
+      "after": [
+        "A1.base"
+      ],
+      "files": [
+        "mcp_server/coverage.py",
+        "mcp_server/finer_ancestry.py",
+        "tests/test_finer_ancestry.py",
+        "tests/test_coverage_decisions.py"
+      ],
+      "brief": "#a1-track",
+      "accept": "Callable lookup and finer ancestry. Prove the lookup is used and absence differs from a gap. Include M4 in the same move."
+    },
+    {
+      "id": "A1.store",
+      "title": "Extract PRS storage",
+      "owner": "Contracts",
+      "model": "Sol",
+      "effort": "high",
+      "after": [
+        "A1.base"
+      ],
+      "files": [
+        "mcp_server/prs_store.py",
+        "tests/test_prs_store.py"
+      ],
+      "brief": "#a1-store",
+      "accept": "Cache signature, projection, frequency SQL and freshness. Test catalog and coverage invalidation. Include M4 in the same move."
+    },
+    {
+      "id": "A1.switch",
+      "title": "Switch PRS consumers",
+      "owner": "Lead",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "A1.score",
+        "A1.track",
+        "A1.store"
+      ],
+      "files": [
+        "mcp_server/tools.py",
+        "tests/inventory.txt",
+        "tests/check_candidate.py",
+        "tests/check_mutations.py",
+        "tests/README.md",
+        "pyproject.toml",
+        "build_prs_distributions.py",
+        "build_prs_precomputed.py",
+        "mcp_server/prs_refresh.py",
+        "tests/test_review_prs.py"
+      ],
+      "brief": "#schedule",
+      "accept": "Switch builders, refresh and public callers together. Block MCP imports and compare worksheet, vectorized and cached results. Include M4 in the same move."
+    },
+    {
+      "id": "A2.stats",
+      "title": "Share summary statistics",
+      "owner": "Runtime",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "A1.switch"
+      ],
+      "files": [
+        "mcp_server/variant_stats.py",
+        "build_genome_summary.py",
+        "tests/test_variant_stats.py"
+      ],
+      "brief": "#a2-stats",
+      "accept": "One version 3 statistics implementation and builder. Check stored, live and stale-frequency cases. Include M4 in the same move."
+    },
+    {
+      "id": "A2.race",
+      "title": "Test publication race",
+      "owner": "Delivery",
+      "model": "Sol",
+      "effort": "high",
+      "after": [
+        "A1.switch",
+        "M3"
+      ],
+      "files": [
+        "tests/image_service.py",
+        "tests/test_review_ingest.py"
+      ],
+      "brief": "#a2-race",
+      "accept": "Exercise the live summary pause and prove that broken request pinning is detected. Include M4 in the same move."
+    },
+    {
+      "id": "A2.switch",
+      "title": "Switch summary readers",
+      "owner": "Lead",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "A2.stats",
+        "A2.race"
+      ],
+      "files": [
+        "mcp_server/tools.py",
+        "tests/inventory.txt",
+        "tests/check_candidate.py",
+        "tests/check_mutations.py",
+        "tests/README.md",
+        "pyproject.toml",
+        "mcp_server/clinical.py",
+        "mcp_server/lineage.py",
+        "tests/image_service.py"
+      ],
+      "brief": "#schedule",
+      "accept": "Switch all remaining consumers, retarget any changed pause lookup and verify all three builders plus the publication race. Include M4 in the same move."
+    },
+    {
+      "id": "C2.suite",
+      "title": "Ordered suite and API checks",
+      "owner": "Lead",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "A2.switch"
+      ],
+      "files": [],
+      "brief": "#verify-the-combined-revision",
+      "accept": "Run M2, the A0 comparison and `python -m tests.run_suite`. Inspect changed branches, independent results and every reviewed ID.",
+      "batch": "C2"
+    },
+    {
+      "id": "C2.controls",
+      "title": "Faults, mutations and shuffle",
+      "owner": "Verifier",
+      "model": "Sol",
+      "effort": "high",
+      "after": [
+        "A2.switch"
+      ],
+      "files": [],
+      "brief": "#controls",
+      "accept": "Run the nine deliberate faults, mutations and shuffled suite. Require the intended assertions, an explained operator inventory and zero unexpected skips.",
+      "batch": "C2"
+    },
+    {
+      "id": "C2.image",
+      "title": "Image and restart rehearsal",
+      "owner": "Service verifier",
+      "model": "Sol",
+      "effort": "high",
+      "after": [
+        "A2.switch"
+      ],
+      "files": [],
+      "brief": "#image",
+      "accept": "Check the built SHA, upload, publication, restart and interruption using clean Docker volumes. Include the short scale rehearsal at C1 and after affected changes.",
+      "batch": "C2"
+    },
+    {
+      "id": "C2.review",
+      "title": "Independent risk review",
+      "owner": "Reviewer",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "A2.switch"
+      ],
+      "files": [],
+      "brief": "#review",
+      "accept": "Independently inspect that checkpoint's highest-risk changes, reproduce a counterexample if possible and verify the stated invariants.",
+      "batch": "C2"
+    },
+    {
+      "id": "C2",
+      "title": "Verify builders and publication",
+      "owner": "Lead",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "C2.suite",
+        "C2.controls",
+        "C2.image",
+        "C2.review"
+      ],
+      "files": [],
+      "brief": "#schedule",
+      "accept": "Confirm all four reports passed on the same SHA. Switch all remaining consumers, retarget any changed pause lookup and verify all three builders plus the publication race.",
+      "batch": "C2"
+    },
+    {
+      "id": "A3.base",
+      "title": "Move guard and paging",
+      "owner": "Lead",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "C2"
+      ],
+      "files": [
+        "mcp_server/tools.py",
+        "tests/inventory.txt",
+        "tests/check_candidate.py",
+        "tests/check_mutations.py",
+        "tests/README.md",
+        "pyproject.toml",
+        "mcp_server/tool_guard.py"
+      ],
+      "brief": "#schedule",
+      "accept": "Move guard, paging and caps. Assign each shared function and its direct tests to one destination. Include M4 in the same move."
+    },
+    {
+      "id": "A3.calls",
+      "title": "Resolve genotype calls",
+      "owner": "Runtime",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "A3.base"
+      ],
+      "files": [
+        "mcp_server/loci.py",
+        "mcp_server/call_quality.py",
+        "mcp_server/frequencies.py",
+        "tests/test_locus_decisions.py"
+      ],
+      "brief": "#a3-calls",
+      "accept": "Extract resolved calls, strand, quality and frequency operations. Preserve domain-specific rules. Include M4 in the same move."
+    },
+    {
+      "id": "A3.coords",
+      "title": "Normalize coordinates",
+      "owner": "Delivery",
+      "model": "Sol",
+      "effort": "high",
+      "after": [
+        "A3.base"
+      ],
+      "files": [
+        "mcp_server/coordinates.py",
+        "tests/test_coordinates.py"
+      ],
+      "brief": "#a3-coordinates",
+      "accept": "Extract coordinate normalization and liftover. Exercise the missing-chain error. Include M4 in the same move."
+    },
+    {
+      "id": "A3.text",
+      "title": "Extract text search",
+      "owner": "Contracts",
+      "model": "Sol",
+      "effort": "high",
+      "after": [
+        "A3.base"
+      ],
+      "files": [
+        "mcp_server/retrieval.py",
+        "tests/test_retrieval.py"
+      ],
+      "brief": "#a3-text",
+      "accept": "Extract PubMed, retractions, keyword and FTS parsing. Check existing retrieval examples. Include M4 in the same move."
+    },
+    {
+      "id": "A3.helpers",
+      "title": "Integrate shared helpers",
+      "owner": "Lead",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "A3.calls",
+        "A3.coords",
+        "A3.text"
+      ],
+      "files": [
+        "mcp_server/tools.py",
+        "tests/inventory.txt",
+        "tests/check_candidate.py",
+        "tests/check_mutations.py",
+        "tests/README.md",
+        "pyproject.toml",
+        "mcp_server/trait_rules.py",
+        "mcp_server/genome_context.py"
+      ],
+      "brief": "#schedule",
+      "accept": "Join the extractions, then move upload, panel and genotype context and shared trait, grade and direction rules. Make imports executable before distributing consumer changes. Include M4 in the same move."
+    },
+    {
+      "id": "A3.clinical",
+      "title": "Clinical and PGx callers",
+      "owner": "Runtime",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "A3.helpers"
+      ],
+      "files": [
+        "mcp_server/clinical.py",
+        "mcp_server/pgx.py",
+        "tests/test_review_clinical.py",
+        "tests/test_pharmacogenomics.py"
+      ],
+      "brief": "#a3-clinical",
+      "accept": "Clinical and PGx callers preserve independent interpretation and restore nested scope. Include M4 in the same move."
+    },
+    {
+      "id": "A3.ancestry",
+      "title": "Lineage and ancestry",
+      "owner": "Delivery",
+      "model": "Sol",
+      "effort": "high",
+      "after": [
+        "A3.helpers"
+      ],
+      "files": [
+        "mcp_server/lineage.py",
+        "mcp_server/finer_ancestry.py",
+        "tests/test_lineage.py",
+        "tests/test_finer_ancestry.py"
+      ],
+      "brief": "#a3-ancestry",
+      "accept": "Lineage and finer ancestry use shared operations. Check cached and live reads. Include M4 in the same move."
+    },
+    {
+      "id": "A3.retrieval",
+      "title": "Resources and retrieval",
+      "owner": "Contracts",
+      "model": "Sol",
+      "effort": "high",
+      "after": [
+        "A3.helpers"
+      ],
+      "files": [
+        "mcp_server/vocabulary.py",
+        "mcp_server/resources.py",
+        "evals/semantic_retrieval_eval.py",
+        "tests/test_api_upgrades.py"
+      ],
+      "brief": "#a3-retrieval",
+      "accept": "Vocabulary, resources and evaluation use the right owners. Preserve guarded calls and retrieval results. Include M4 in the same move."
+    },
+    {
+      "id": "C3.prep",
+      "title": "Remove reverse imports",
+      "owner": "Lead",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "A3.clinical",
+        "A3.ancestry",
+        "A3.retrieval"
+      ],
+      "files": [
+        "mcp_server/tools.py",
+        "tests/inventory.txt",
+        "tests/check_candidate.py",
+        "tests/check_mutations.py",
+        "tests/README.md",
+        "pyproject.toml"
+      ],
+      "brief": "#schedule",
+      "accept": "Remove obsolete aliases and deferred reverse imports. Verify registration, usage events, errors and scope restoration."
+    },
+    {
+      "id": "C3.suite",
+      "title": "Ordered suite and API checks",
+      "owner": "Lead",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "C3.prep"
+      ],
+      "files": [],
+      "brief": "#verify-the-combined-revision",
+      "accept": "Run M2, the A0 comparison and `python -m tests.run_suite`. Inspect changed branches, independent results and every reviewed ID.",
+      "batch": "C3"
+    },
+    {
+      "id": "C3.controls",
+      "title": "Faults, mutations and shuffle",
+      "owner": "Verifier",
+      "model": "Sol",
+      "effort": "high",
+      "after": [
+        "C3.prep"
+      ],
+      "files": [],
+      "brief": "#controls",
+      "accept": "Run the nine deliberate faults, mutations and shuffled suite. Require the intended assertions, an explained operator inventory and zero unexpected skips.",
+      "batch": "C3"
+    },
+    {
+      "id": "C3.image",
+      "title": "Image and restart rehearsal",
+      "owner": "Service verifier",
+      "model": "Sol",
+      "effort": "high",
+      "after": [
+        "C3.prep"
+      ],
+      "files": [],
+      "brief": "#image",
+      "accept": "Check the built SHA, upload, publication, restart and interruption using clean Docker volumes. Include the short scale rehearsal at C1 and after affected changes.",
+      "batch": "C3"
+    },
+    {
+      "id": "C3.review",
+      "title": "Independent risk review",
+      "owner": "Reviewer",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "C3.prep"
+      ],
+      "files": [],
+      "brief": "#review",
+      "accept": "Independently inspect that checkpoint's highest-risk changes, reproduce a counterexample if possible and verify the stated invariants.",
+      "batch": "C3"
+    },
+    {
+      "id": "C3",
+      "title": "Verify dependency boundaries",
+      "owner": "Lead",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "C3.suite",
+        "C3.controls",
+        "C3.image",
+        "C3.review"
+      ],
+      "files": [],
+      "brief": "#schedule",
+      "accept": "Confirm all four reports passed on the same SHA. Remove obsolete aliases and deferred reverse imports. Verify registration, usage events, errors and scope restoration.",
+      "batch": "C3"
+    },
+    {
+      "id": "A4.1",
+      "title": "Variant lookup",
+      "owner": "Lead",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "C3"
+      ],
+      "files": [
+        "mcp_server/tools.py",
+        "tests/inventory.txt",
+        "tests/check_candidate.py",
+        "tests/check_mutations.py",
+        "tests/README.md",
+        "pyproject.toml",
+        "specs/implemented/prs-scoring.spec.md",
+        "mcp_server/variant_lookup.py",
+        "tests/test_variant_lookup.py"
+      ],
+      "brief": "#schedule",
+      "accept": "Variant lookup with its queries, responses, M4 tests and live consumer hooks. Verify the interface before moving on. Include M4 in the same move."
+    },
+    {
+      "id": "A4.scan2",
+      "title": "Scan findings and genosets",
+      "owner": "Contracts",
+      "model": "Sol",
+      "effort": "medium",
+      "after": [
+        "C3"
+      ],
+      "files": [],
+      "brief": "#a4-scan",
+      "accept": "Trace remaining consumers for the next family while the lead moves the current one. Hand off only references that need action."
+    },
+    {
+      "id": "A4.review1",
+      "title": "Review variant lookup",
+      "owner": "Reviewer",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "A4.1"
+      ],
+      "files": [],
+      "brief": "#a4-review",
+      "accept": "Check that family against the frozen interface and consumer map before accepting the next move."
+    },
+    {
+      "id": "A4.2",
+      "title": "Findings and genosets",
+      "owner": "Lead",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "A4.review1",
+        "A4.scan2"
+      ],
+      "files": [
+        "mcp_server/tools.py",
+        "tests/inventory.txt",
+        "tests/check_candidate.py",
+        "tests/check_mutations.py",
+        "tests/README.md",
+        "pyproject.toml",
+        "specs/implemented/prs-scoring.spec.md",
+        "mcp_server/findings.py",
+        "tests/test_findings.py"
+      ],
+      "brief": "#schedule",
+      "accept": "Findings and genosets with its queries, responses, M4 tests and live consumer hooks. Verify the interface before moving on. Include M4 in the same move."
+    },
+    {
+      "id": "A4.scan3",
+      "title": "Scan literature",
+      "owner": "Contracts",
+      "model": "Sol",
+      "effort": "medium",
+      "after": [
+        "A4.review1"
+      ],
+      "files": [],
+      "brief": "#a4-scan",
+      "accept": "Trace remaining consumers for the next family while the lead moves the current one. Hand off only references that need action."
+    },
+    {
+      "id": "A4.review2",
+      "title": "Review findings and genosets",
+      "owner": "Reviewer",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "A4.2"
+      ],
+      "files": [],
+      "brief": "#a4-review",
+      "accept": "Check that family against the frozen interface and consumer map before accepting the next move."
+    },
+    {
+      "id": "A4.3",
+      "title": "Literature",
+      "owner": "Lead",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "A4.review2",
+        "A4.scan3"
+      ],
+      "files": [
+        "mcp_server/tools.py",
+        "tests/inventory.txt",
+        "tests/check_candidate.py",
+        "tests/check_mutations.py",
+        "tests/README.md",
+        "pyproject.toml",
+        "specs/implemented/prs-scoring.spec.md",
+        "mcp_server/literature.py",
+        "tests/test_literature.py"
+      ],
+      "brief": "#schedule",
+      "accept": "Literature with its queries, responses, M4 tests and live consumer hooks. Verify the interface before moving on. Include M4 in the same move."
+    },
+    {
+      "id": "A4.scan4",
+      "title": "Scan ancestry",
+      "owner": "Contracts",
+      "model": "Sol",
+      "effort": "medium",
+      "after": [
+        "A4.review2"
+      ],
+      "files": [],
+      "brief": "#a4-scan",
+      "accept": "Trace remaining consumers for the next family while the lead moves the current one. Hand off only references that need action."
+    },
+    {
+      "id": "A4.review3",
+      "title": "Review literature",
+      "owner": "Reviewer",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "A4.3"
+      ],
+      "files": [],
+      "brief": "#a4-review",
+      "accept": "Check that family against the frozen interface and consumer map before accepting the next move."
+    },
+    {
+      "id": "A4.4",
+      "title": "Ancestry",
+      "owner": "Lead",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "A4.review3",
+        "A4.scan4"
+      ],
+      "files": [
+        "mcp_server/tools.py",
+        "tests/inventory.txt",
+        "tests/check_candidate.py",
+        "tests/check_mutations.py",
+        "tests/README.md",
+        "pyproject.toml",
+        "specs/implemented/prs-scoring.spec.md",
+        "mcp_server/ancestry.py",
+        "tests/test_ancestry.py"
+      ],
+      "brief": "#schedule",
+      "accept": "Ancestry with its queries, responses, M4 tests and live consumer hooks. Verify the interface before moving on. Include M4 in the same move."
+    },
+    {
+      "id": "A4.scan5",
+      "title": "Scan polygenic scores",
+      "owner": "Contracts",
+      "model": "Sol",
+      "effort": "medium",
+      "after": [
+        "A4.review3"
+      ],
+      "files": [],
+      "brief": "#a4-scan",
+      "accept": "Trace remaining consumers for the next family while the lead moves the current one. Hand off only references that need action."
+    },
+    {
+      "id": "A4.review4",
+      "title": "Review ancestry",
+      "owner": "Reviewer",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "A4.4"
+      ],
+      "files": [],
+      "brief": "#a4-review",
+      "accept": "Check that family against the frozen interface and consumer map before accepting the next move."
+    },
+    {
+      "id": "A4.5",
+      "title": "Polygenic scores",
+      "owner": "Lead",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "A4.review4",
+        "A4.scan5"
+      ],
+      "files": [
+        "mcp_server/tools.py",
+        "tests/inventory.txt",
+        "tests/check_candidate.py",
+        "tests/check_mutations.py",
+        "tests/README.md",
+        "pyproject.toml",
+        "specs/implemented/prs-scoring.spec.md",
+        "mcp_server/polygenic_scores.py",
+        "tests/test_polygenic_scores.py"
+      ],
+      "brief": "#schedule",
+      "accept": "Polygenic scores with its queries, responses, M4 tests and live consumer hooks. Verify the interface before moving on. Include M4 in the same move."
+    },
+    {
+      "id": "A4.scan6",
+      "title": "Scan summary",
+      "owner": "Contracts",
+      "model": "Sol",
+      "effort": "medium",
+      "after": [
+        "A4.review4"
+      ],
+      "files": [],
+      "brief": "#a4-scan",
+      "accept": "Trace remaining consumers for the next family while the lead moves the current one. Hand off only references that need action."
+    },
+    {
+      "id": "A4.review5",
+      "title": "Review polygenic scores",
+      "owner": "Reviewer",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "A4.5"
+      ],
+      "files": [],
+      "brief": "#a4-review",
+      "accept": "Check that family against the frozen interface and consumer map before accepting the next move."
+    },
+    {
+      "id": "A4.6",
+      "title": "Summary",
+      "owner": "Lead",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "A4.review5",
+        "A4.scan6"
+      ],
+      "files": [
+        "mcp_server/tools.py",
+        "tests/inventory.txt",
+        "tests/check_candidate.py",
+        "tests/check_mutations.py",
+        "tests/README.md",
+        "pyproject.toml",
+        "specs/implemented/prs-scoring.spec.md",
+        "tests/image_service.py",
+        "mcp_server/genome_summary.py",
+        "tests/test_genome_summary.py"
+      ],
+      "brief": "#schedule",
+      "accept": "Summary with its queries, responses, M4 tests and live consumer hooks. Verify the interface before moving on. Include M4 in the same move."
+    },
+    {
+      "id": "A4.scan7",
+      "title": "Scan discovery",
+      "owner": "Contracts",
+      "model": "Sol",
+      "effort": "medium",
+      "after": [
+        "A4.review5"
+      ],
+      "files": [],
+      "brief": "#a4-scan",
+      "accept": "Trace remaining consumers for the next family while the lead moves the current one. Hand off only references that need action."
+    },
+    {
+      "id": "A4.review6",
+      "title": "Review summary",
+      "owner": "Reviewer",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "A4.6"
+      ],
+      "files": [],
+      "brief": "#a4-review",
+      "accept": "Check that family against the frozen interface and consumer map before accepting the next move."
+    },
+    {
+      "id": "A4.7",
+      "title": "Discovery",
+      "owner": "Lead",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "A4.review6",
+        "A4.scan7"
+      ],
+      "files": [
+        "mcp_server/tools.py",
+        "tests/inventory.txt",
+        "tests/check_candidate.py",
+        "tests/check_mutations.py",
+        "tests/README.md",
+        "pyproject.toml",
+        "specs/implemented/prs-scoring.spec.md",
+        "mcp_server/discovery.py",
+        "tests/test_discovery.py"
+      ],
+      "brief": "#schedule",
+      "accept": "Discovery with its queries, responses, M4 tests and live consumer hooks. Verify the interface before moving on. Include M4 in the same move."
+    },
+    {
+      "id": "A4.review7",
+      "title": "Review discovery",
+      "owner": "Reviewer",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "A4.7"
+      ],
+      "files": [],
+      "brief": "#a4-review",
+      "accept": "Check that family against the frozen interface and consumer map before accepting the next move."
+    },
+    {
+      "id": "C4.suite",
+      "title": "Ordered suite and API checks",
+      "owner": "Lead",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "A4.review7"
+      ],
+      "files": [],
+      "brief": "#verify-the-combined-revision",
+      "accept": "Run M2, the A0 comparison and `python -m tests.run_suite`. Inspect changed branches, independent results and every reviewed ID.",
+      "batch": "C4"
+    },
+    {
+      "id": "C4.controls",
+      "title": "Faults, mutations and shuffle",
+      "owner": "Verifier",
+      "model": "Sol",
+      "effort": "high",
+      "after": [
+        "A4.review7"
+      ],
+      "files": [],
+      "brief": "#controls",
+      "accept": "Run the nine deliberate faults, mutations and shuffled suite. Require the intended assertions, an explained operator inventory and zero unexpected skips.",
+      "batch": "C4"
+    },
+    {
+      "id": "C4.image",
+      "title": "Image and restart rehearsal",
+      "owner": "Service verifier",
+      "model": "Sol",
+      "effort": "high",
+      "after": [
+        "A4.review7"
+      ],
+      "files": [],
+      "brief": "#image",
+      "accept": "Check the built SHA, upload, publication, restart and interruption using clean Docker volumes. Include the short scale rehearsal at C1 and after affected changes.",
+      "batch": "C4"
+    },
+    {
+      "id": "C4.review",
+      "title": "Independent risk review",
+      "owner": "Reviewer",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "A4.review7"
+      ],
+      "files": [],
+      "brief": "#review",
+      "accept": "Independently inspect that checkpoint's highest-risk changes, reproduce a counterexample if possible and verify the stated invariants.",
+      "batch": "C4"
+    },
+    {
+      "id": "C4",
+      "title": "Verify final integration",
+      "owner": "Lead",
+      "model": "Astra",
+      "effort": "high",
+      "after": [
+        "C4.suite",
+        "C4.controls",
+        "C4.image",
+        "C4.review"
+      ],
+      "files": [],
+      "brief": "#schedule",
+      "accept": "Confirm all four reports passed on the same SHA. Final candidate checks, clean dependency graph, no stale private references and complete evidence for the checked SHA.",
+      "batch": "C4"
+    }
+  ],
+  "run_directory": "test-results/roadmap"
+}

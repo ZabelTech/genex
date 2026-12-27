@@ -3,8 +3,10 @@ acceptance criteria — each test names the criterion it covers."""
 
 import json
 import os
+import secrets
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from mcp_server import config, usage
@@ -26,18 +28,29 @@ def _findings(total, n):
                        findings=[Finding(type="snpedia", id=f"rs{i}") for i in range(n)])
 
 
-class EventBuildingTest(unittest.TestCase):
+class UsageTestCase(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(mock.patch.dict(os.environ))
+        os.environ.pop("GENOSCOPE_USAGE_LOG_ARGS", None)
+
+
+class EventBuildingTest(UsageTestCase):
     """Pure event construction — no IO."""
 
     def test_error_event(self):  # crit 2 (error outcome)
         ev = usage.event("query_variant", {"rsid": "rs1"},
                          ErrorOut(error_type="not_found", message="x"), 1.2)
         self.assertEqual((ev["v"], ev["tool"], ev["outcome"], ev["error_type"]),
-                         (1, "query_variant", "error", "not_found"))
+                         (2, "query_variant", "error", "not_found"))
         self.assertIsNone(ev["result"])
-        self.assertEqual(ev["args"], {"rsid": "rs1"})
+        self.assertNotIn("args", ev)
 
-    def test_args_keep_values_drop_none(self):  # crit 3
+    def test_args_require_explicit_opt_in(self):  # crit 3
+        for flag in ("", "off", "0", "typo"):
+            with mock.patch.dict(os.environ, GENOSCOPE_USAGE_LOG_ARGS=flag):
+                ev = usage.event("query_variant", {"rsid": "rs1"}, _variants(), 0.5)
+                self.assertNotIn("args", ev)
+        os.environ["GENOSCOPE_USAGE_LOG_ARGS"] = "1"
         ev = usage.event("query_variant",
                          {"rsid": "rs1815739", "chrom": None, "build": "GRCh38"},
                          _variants(0), 0.5)
@@ -47,7 +60,7 @@ class EventBuildingTest(unittest.TestCase):
         ev = usage.event("infer_ancestry", {},
                          AncestryOut(superpopulation="EUR", confidence=0.9,
                                      markers_used=10), 0.1)
-        self.assertEqual(ev["args"], {})
+        self.assertNotIn("args", ev)
         self.assertEqual(ev["outcome"], "ok")
         self.assertIsNone(ev["result"])
 
@@ -80,8 +93,9 @@ class EventBuildingTest(unittest.TestCase):
         self.assertIsNone(ev["result"])
 
 
-class WriteTest(unittest.TestCase):
+class WriteTest(UsageTestCase):
     def setUp(self):
+        super().setUp()
         usage._reset_for_tests()
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -95,6 +109,39 @@ class WriteTest(unittest.TestCase):
         rows = _read(self.path)
         self.assertEqual(len(rows), 2)
         self.assertEqual(rows[0]["tool"], "query_findings")
+
+    def test_value_free_events_on_success_and_failure(self):
+        value, token = secrets.token_hex(16), secrets.token_hex(16)
+        args = {"keyword": value, "continuation": token}
+        page = _findings(2, 1)
+        page.more_results = f"{value} {token}"
+        failure = ErrorOut(error_type="not_found", message=value, suggestion=token)
+        with mock.patch.object(config, "SCRIPT_DIR", Path(self.tmp.name)):
+            os.environ.pop("GENOSCOPE_USAGE_LOG", None)
+            path = Path(config.usage_log_path())
+            usage.record("query_findings", args, page, 1.0)
+            usage.record("query_findings", args, failure, 1.0)
+            usage.record_resource("genome://region", args, {"count": 1, "rows": [value]}, 1.0)
+            usage.record_resource("genome://region", args, failure.model_dump(), 1.0)
+        raw = path.read_text()
+        self.assertFalse(any(marker in raw for marker in (value, token, "continuation")))
+        rows = _read(path)
+        self.assertEqual([row["outcome"] for row in rows], ["ok", "error"] * 2)
+        for row in rows:
+            self.assertEqual(set(row), {"v", "ts", "tool", "outcome", "error_type",
+                                        "duration_ms", "result"})
+            self.assertEqual(row["v"], 2)
+
+    def test_opt_in_still_excludes_continuations(self):
+        token = secrets.token_hex(16)
+        args = {"keyword": "example", "continuation": token}
+        with mock.patch.dict(os.environ, GENOSCOPE_USAGE_LOG=self.path, GENOSCOPE_USAGE_LOG_ARGS="1"):
+            usage.record("query_findings", args, _findings(1, 1), 1.0)
+            usage.record("query_findings", args, ErrorOut(error_type="error", message=token), 1.0)
+        self.assertFalse(token in Path(self.path).read_text())
+        ok, error = _read(self.path)
+        for row in (ok, error):
+            self.assertEqual(row["args"], {"keyword": "example"})
 
     def test_default_path_is_on(self):  # crit 1
         env = dict(os.environ)
@@ -122,10 +169,11 @@ class WriteTest(unittest.TestCase):
         self.assertFalse(os.path.exists(bad))
 
 
-class IntegrationTest(unittest.IsolatedAsyncioTestCase):
+class IntegrationTest(UsageTestCase, unittest.IsolatedAsyncioTestCase):
     """Through the real tool_guard / resource edges (no genome -> structured error)."""
 
     def setUp(self):
+        super().setUp()
         usage._reset_for_tests()
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -144,7 +192,7 @@ class IntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["tool"], "query_variant")
         self.assertEqual(row["outcome"], "error")
         self.assertEqual(row["error_type"], "not_found")
-        self.assertEqual(row["args"], {"rsid": "rs1815739"})
+        self.assertNotIn("args", row)
         self.assertGreaterEqual(row["duration_ms"], 0)
 
     async def test_region_resource_logged(self):  # crit 6
@@ -153,8 +201,7 @@ class IntegrationTest(unittest.IsolatedAsyncioTestCase):
             await region_resource("1", "100", "200")
         (row,) = _read(self.path)
         self.assertEqual(row["tool"], "genome://region")
-        self.assertEqual(row["args"],
-                         {"chrom": "1", "start": "100", "end": "200", "build": "GRCh37"})
+        self.assertNotIn("args", row)
 
     async def test_mesh_resource_logged(self):  # crit 6
         from mcp_server.resources import mesh_vocabulary_resource
@@ -162,7 +209,7 @@ class IntegrationTest(unittest.IsolatedAsyncioTestCase):
             await mesh_vocabulary_resource()
         (row,) = _read(self.path)
         self.assertEqual(row["tool"], "genome://mesh")
-        self.assertEqual(row["args"], {})
+        self.assertNotIn("args", row)
 
 
 if __name__ == "__main__":

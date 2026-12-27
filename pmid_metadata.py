@@ -25,9 +25,11 @@ import xml.etree.ElementTree as ET
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from itertools import islice
+from typing import TypedDict
 
+import build_pubtypes
 import ncbi_eutils as ncbi
-from build_pubtypes import tier_and_retracted
+from mcp_server.artifacts import Counts
 
 USER_AGENT = "pmid_metadata/1.0 (+https://github.com/; stdlib urllib)"
 
@@ -103,7 +105,51 @@ def _year(article: ET.Element) -> int | None:
     return None
 
 
-def parse_article(article: ET.Element) -> dict | None:
+class _Author(TypedDict):
+    ord: int
+    last_name: str | None
+    fore_name: str | None
+    initials: str | None
+    collective_name: str | None
+    affiliation: str | None
+
+
+class _MeshDescriptor(TypedDict):
+    descriptor: str
+    ui: str | None
+    major: int
+
+
+class _Article(TypedDict):
+    pmid: str
+    title: str | None
+    abstract: str | None
+    journal: str | None
+    journal_iso: str | None
+    year: int | None
+    volume: str | None
+    issue: str | None
+    pages: str | None
+    doi: str | None
+    pmcid: str | None
+    language: str | None
+    raw_xml: str
+    authors: list[_Author]
+    mesh: list[_MeshDescriptor]
+    keywords: list[str]
+    pub_types: list[str]
+
+
+def _own_id(article: ET.Element, kind: str) -> str | None:
+    """An ID of the article itself. Each work in its ReferenceList lists IDs as well."""
+    for parent in ("PubmedData", "BookDocument", "PubmedBookData"):
+        v = _text(article.find(f"{parent}/ArticleIdList/ArticleId[@IdType='{kind}']"))
+        if v:
+            return v
+    return None
+
+
+def parse_article(article: ET.Element) -> _Article | None:
     """Parse one <PubmedArticle>/<PubmedBookArticle> into a record dict, or None
     if it carries no PMID."""
     pmid = _text(article.find(".//MedlineCitation/PMID")) \
@@ -114,15 +160,7 @@ def parse_article(article: ET.Element) -> dict | None:
     art = article.find(".//MedlineCitation/Article")
     journal = art.find("Journal") if art is not None else None
 
-    def doi() -> str | None:
-        for path in (".//ArticleIdList/ArticleId[@IdType='doi']",
-                     ".//ELocationID[@EIdType='doi']"):
-            v = _text(article.find(path))
-            if v:
-                return v
-        return None
-
-    rec: dict = {
+    rec: _Article = {
         "pmid": pmid,
         "title": _text(article.find(".//Article/ArticleTitle"))
                  or _text(article.find(".//BookDocument/ArticleTitle"))
@@ -135,8 +173,9 @@ def parse_article(article: ET.Element) -> dict | None:
         "volume": _text(article.find(".//JournalIssue/Volume")),
         "issue": _text(article.find(".//JournalIssue/Issue")),
         "pages": _text(article.find(".//Pagination/MedlinePgn")),
-        "doi": doi(),
-        "pmcid": _text(article.find(".//ArticleId[@IdType='pmc']")),
+        "doi": (_own_id(article, "doi")
+                or _text(article.find(".//ELocationID[@EIdType='doi']"))),
+        "pmcid": _own_id(article, "pmc"),
         "language": _text(article.find(".//Article/Language")),
         # Faithful re-serialization (lossless content, not byte-identical).
         "raw_xml": ET.tostring(article, encoding="unicode"),
@@ -159,8 +198,8 @@ def _abstract(article: ET.Element) -> str | None:
     return "\n".join(parts) or None
 
 
-def _authors(article: ET.Element) -> list[dict]:
-    out: list[dict] = []
+def _authors(article: ET.Element) -> list[_Author]:
+    out: list[_Author] = []
     for i, au in enumerate(article.findall(".//AuthorList/Author")):
         out.append({
             "ord": i,
@@ -173,8 +212,8 @@ def _authors(article: ET.Element) -> list[dict]:
     return out
 
 
-def _mesh(article: ET.Element) -> list[dict]:
-    out: list[dict] = []
+def _mesh(article: ET.Element) -> list[_MeshDescriptor]:
+    out: list[_MeshDescriptor] = []
     for mh in article.findall(".//MeshHeadingList/MeshHeading/DescriptorName"):
         name = _text(mh)
         if name:
@@ -184,12 +223,14 @@ def _mesh(article: ET.Element) -> list[dict]:
 
 
 def fetch_batch(pmids: list[str], params: dict[str, str],
-                min_interval: float) -> list[dict]:
+                min_interval: float) -> list[_Article]:
     """efetch one batch of PMIDs and parse them into records."""
     data = {**params, "db": "pubmed", "retmode": "xml", "id": ",".join(pmids)}
     raw = ncbi.request(f"{ncbi.EUTILS}/efetch.fcgi", data=data,
                        user_agent=USER_AGENT, min_interval=min_interval)
     root = ET.fromstring(raw)
+    if root.tag != "PubmedArticleSet" or root.find(".//ERROR") is not None:
+        raise ValueError("Invalid PubMed batch response")
     records = []
     for article in root.findall("PubmedArticle") + root.findall("PubmedBookArticle"):
         rec = parse_article(article)
@@ -234,15 +275,14 @@ CREATE INDEX IF NOT EXISTS idx_pub_types_pmid  ON pub_types(pmid);
 _CHILD_TABLES = ("authors", "mesh", "keywords", "pub_types")
 
 
-def upsert(conn: sqlite3.Connection, rec: dict, fetched_utc: str) -> None:
+def upsert(conn: sqlite3.Connection, rec: _Article, fetched_utc: str) -> None:
     """Replace all rows for rec['pmid'] across every table (idempotent re-fetch)."""
     pmid = rec["pmid"]
     for tbl in _CHILD_TABLES:
         conn.execute(f"DELETE FROM {tbl} WHERE pmid = ?", (pmid,))
     # Evidence tier + retraction flag from the already-parsed pub_types (the
-    # in-builder caller of build_pubtypes' shared function — Design §1, so fresh
-    # downloads populate the columns; build_pubtypes.py backfills the corpus).
-    evidence_tier, retracted = tier_and_retracted(rec["pub_types"])
+    # same rules are used by build_pubtypes.py for an offline refresh).
+    evidence_tier, retracted = build_pubtypes.tier_and_retracted(rec["pub_types"])
     conn.execute(
         "INSERT OR REPLACE INTO articles(pmid,title,abstract,journal,journal_iso,"
         "year,volume,issue,pages,doi,pmcid,language,raw_xml,fetched_utc,"
@@ -281,6 +321,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--workers", type=int, default=6,
                     help="concurrent efetch batches (default 6). The shared "
                          "throttle still caps the aggregate at NCBI's rate limit.")
+    ap.add_argument("--report", metavar="PATH", help="write JSON item counts")
     args = ap.parse_args(argv)
 
     try:
@@ -302,13 +343,20 @@ def main(argv: list[str] | None = None) -> int:
 
     conn = sqlite3.connect(args.output)
     try:
+        # Verify an existing corpus before modifying it or contacting NCBI.
+        existing = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        try:
+            if "articles" in existing:
+                conn.execute("SELECT evidence_tier,retracted FROM articles LIMIT 0")
+            if "mesh" in existing:
+                conn.execute("SELECT ui FROM mesh LIMIT 0")
+        except sqlite3.OperationalError as exc:
+            print(f"ERROR: incompatible PubMed schema ({exc}). Rebuild into a fresh database.",
+                  file=sys.stderr)
+            return 1
         conn.execute("PRAGMA journal_mode=MEMORY")
         conn.execute("PRAGMA synchronous=OFF")
         conn.executescript(DDL)
-        # Migrate corpora that predate the mesh.ui column (DDL's CREATE IF NOT EXISTS
-        # won't add it to an existing table) so the ui-aware INSERT below stays valid.
-        if "ui" not in {r[1] for r in conn.execute("PRAGMA table_info(mesh)")}:
-            conn.execute("ALTER TABLE mesh ADD COLUMN ui TEXT")
 
         fetched: set[str] = set()
         failed_batches = 0
@@ -338,6 +386,8 @@ def main(argv: list[str] | None = None) -> int:
                     done_n += 1
                     try:
                         records = fut.result()
+                        if any(rec["pmid"] not in batch for rec in records):
+                            raise ValueError("Unexpected PMID")
                         for rec in records:
                             upsert(conn, rec, now)
                         conn.commit()
@@ -387,6 +437,9 @@ def main(argv: list[str] | None = None) -> int:
         preview = ", ".join(missing[:20]) + (" ..." if len(missing) > 20 else "")
         print(f"WARNING: no PubMed record returned for: {preview}", file=sys.stderr)
 
+    # An omitted record is not proof of unavailability. Without an explicit
+    # negative response we cannot tell an incomplete batch from a deleted ID.
+    Counts(len(pmids), len(fetched), 0, len(missing)).write(args.report)
     # Fail loud only if nothing at all was fetched.
     if not fetched:
         print("ERROR: no records fetched.", file=sys.stderr)

@@ -21,13 +21,19 @@ import unittest
 from contextlib import contextmanager
 from unittest import mock
 
+from tests.prs_oracle import observed_panel
 import build_prs_models
 import build_prs_precomputed
 import build_pubtypes
-from mcp_server import tools, usage
+from tests.test_variant_identity import CATALOG_SCHEMA
+from tests.interface_contract import next_args
+from mcp_server import finding_evidence, findings, rarity
+from mcp_server import call_quality, trait_rules
+from mcp_server import discovery, discovery_ranking, scoring, usage
+from mcp_server.polygenic_scores import PERF_MISSING_NOTE
 from mcp_server.app import mcp
-from mcp_server.schemas import (DiscoverOut, ErrorOut, Evidence, Finding, FindingsOut,
-                                Insight, LiteratureOut, PrsOut)
+from mcp_server.schemas import (CallQuality, DiscoverOut, ErrorOut, Evidence, Finding,
+                                FindingsOut, Insight, LiteratureOut, PrsOut, Rarity)
 from mcp_server.tools import (discover, polygenic_scores, query_findings,
                               search_literature)
 
@@ -145,42 +151,27 @@ _ARTICLES = [
 
 def _build_genome(path, dpgq=True):
     c = sqlite3.connect(path)
-    extra = ", dp INTEGER, gq INTEGER" if dpgq else ""
-    c.executescript(f"""
+    c.executescript("""
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+        INSERT INTO meta VALUES ('build', 'GRCh37');
         CREATE TABLE variants (id INTEGER PRIMARY KEY, chrom TEXT, pos INTEGER,
-            rsid TEXT, ref TEXT, alt TEXT, qual REAL, filter TEXT, gt TEXT{extra},
-            info TEXT);
+            rsid TEXT, ref TEXT, alt TEXT, qual REAL, filter TEXT, gt TEXT,
+            dp INTEGER, gq INTEGER, info TEXT);
         CREATE INDEX idx_pos ON variants(chrom,pos);
     """)
-    for rsid, chrom, pos, ref, alt, gt, dp, gq in _GENOME_ROWS:
-        if dpgq:
-            c.execute("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt,dp,gq) "
-                      "VALUES (?,?,?,?,?,?,?,?,?,?)",
-                      (chrom, pos, rsid, ref, alt, 60.0, "PASS", gt, dp, gq))
-        else:
-            c.execute("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt) "
-                      "VALUES (?,?,?,?,?,?,?,?)",
-                      (chrom, pos, rsid, ref, alt, 60.0, "PASS", gt))
-    # 20 ancestry-informative markers, all A;G (see _build_snpedia)
-    for i in range(20):
-        if dpgq:
-            c.execute("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt,dp,gq) "
-                      "VALUES ('15',?,?,'A','G',60,'PASS','0/1',40,99)",
-                      (100 + i, f"rsM{i:02d}"))
-        else:
-            c.execute("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt) "
-                      "VALUES ('15',?,?,'A','G',60,'PASS','0/1')", (100 + i, f"rsM{i:02d}"))
-    # PRS variants: G/G at 19:1000, 19:2001-2009; A/A at 19:3000 (palindromic site)
-    for pos in [1000] + list(range(2001, 2010)):
-        if dpgq:
-            c.execute("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt,dp,gq) "
-                      "VALUES ('19',?,?,'A','G',60,'PASS','1/1',40,99)", (pos, f"rsP{pos}"))
-        else:
-            c.execute("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt) "
-                      "VALUES ('19',?,?,'A','G',60,'PASS','1/1')", (pos, f"rsP{pos}"))
-    cols = "(chrom,pos,rsid,ref,alt,qual,filter,gt" + (",dp,gq)" if dpgq else ")")
-    vals = "('19',3000,'rsP3000','A','T',60,'PASS','0/0'" + (",40,99)" if dpgq else ")")
-    c.execute(f"INSERT INTO variants{cols} VALUES {vals}")
+    c.executescript(CATALOG_SCHEMA)
+    records = [(chrom, pos, rsid, ref, alt, gt, dp, gq)
+               for rsid, chrom, pos, ref, alt, gt, dp, gq in _GENOME_ROWS]
+    # Ancestry markers and the PRS sites used in _build_snpedia and _build_prs.
+    records.extend(("15", 100+i, f"rs880{i:02d}", "A", "G", "0/1", 40, 99) for i in range(20))
+    records.extend(("19", pos, f"rs881{pos}", "A", "G", "1/1", 40, 99)
+                   for pos in [1000] + list(range(2001, 2010)))
+    records.append(("19", 3000, "rs8813000", "A", "T", "0/0", 40, 99))
+    c.executemany("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt,dp,gq) "
+                  "VALUES (?,?,?,?,?,60,'PASS',?,?,?)", records)
+    if not dpgq:
+        c.execute("UPDATE variants SET dp=NULL, gq=NULL")
+    c.execute("INSERT INTO meta VALUES ('total_variants',?)", (str(len(records)),))
     c.commit(); c.close()
 
 
@@ -241,10 +232,10 @@ def _build_snpedia(path, pop_freq=True, citation_tables=True, huge_genoset=False
         for i in range(n_markers):
             for pop in ("AFR", "AMR", "EAS", "EUR", "SAS"):
                 c.execute("INSERT INTO pop_freq VALUES (?,?,?,?)",
-                          (f"rsM{i:02d}", pop, "A;G", 0.6 if pop == "EUR" else 0.05))
+                          (f"rs880{i:02d}", pop, "A;G", 0.6 if pop == "EUR" else 0.05))
         # an unusable 20th marker: only EUR rows -> not "full" -> not counted (19 used)
         if n_markers == 19:
-            c.execute("INSERT INTO pop_freq VALUES ('rsM19','EUR','A;G',0.6)")
+            c.execute("INSERT INTO pop_freq VALUES ('rs88019','EUR','A;G',0.6)")
     c.commit(); c.close()
 
 
@@ -252,13 +243,18 @@ def _build_pubmed(path, tiers=True, retracted_col=True):
     c = sqlite3.connect(path)
     c.executescript("""
         CREATE TABLE articles (pmid TEXT PRIMARY KEY, title TEXT, abstract TEXT,
-            journal TEXT, year INTEGER, doi TEXT, pmcid TEXT, raw_xml TEXT);
+            journal TEXT, year INTEGER, doi TEXT, pmcid TEXT, raw_xml TEXT,
+            evidence_tier INTEGER, retracted INTEGER);
         CREATE TABLE authors (pmid TEXT, ord INTEGER, last_name TEXT, initials TEXT);
     """)
     for pmid, types in _ARTICLES:
-        c.execute("INSERT INTO articles VALUES (?,?,?,?,?,?,?,?)",
+        c.execute("INSERT INTO articles(pmid,title,abstract,journal,year,doi,pmcid,raw_xml) "
+                  "VALUES (?,?,?,?,?,?,?,?)",
                   (pmid, f"paper {pmid}", f"abstract of {pmid} zebrafishword", "J Test",
                    2020, None, None, _pubtype_xml(*types)))
+    if not tiers:
+        c.execute("ALTER TABLE articles DROP COLUMN evidence_tier")
+        c.execute("ALTER TABLE articles DROP COLUMN retracted")
     c.commit(); c.close()
     if tiers:
         build_pubtypes.build(path)
@@ -270,10 +266,7 @@ def _build_pubmed(path, tiers=True, retracted_col=True):
         c.commit(); c.close()
         if not retracted_col:   # evidence_tier present, retracted absent
             c = sqlite3.connect(path)
-            c.executescript("ALTER TABLE articles RENAME TO articles_old;"
-                            "CREATE TABLE articles AS SELECT pmid,title,abstract,journal,"
-                            "year,doi,pmcid,raw_xml,evidence_tier FROM articles_old;"
-                            "DROP TABLE articles_old;")
+            c.execute("ALTER TABLE articles DROP COLUMN retracted")
             c.commit(); c.close()
 
 
@@ -304,7 +297,7 @@ _PRS_FULL = [
     _spec("PGS030", "Trait Thirty", "EFO_30", 100), _spec("PGS031", "Trait Thirtyone", "EFO_31", 0),
     _spec("PGS032", "Trait Thirtytwo", "EFO_32", 99.9),
     _spec("PGS040", "Trait Forty", "EFO_40", 4, n_models=9, total=10),
-    _spec("PGS050", "Trait Fifty", "EFO_50", 100, kind="homref"),
+    _spec("PGS050", "Trait Fifty", "EFO_50", 100, kind="homref", total=10),
     _spec("PGS060", "Trait Sixty", "EFO_60", 50, kind="nodist"),
     *[_spec(f"PGS07{i}", f"Trait Seventy {i}", f"EFO_7{i}", 50) for i in range(4)],
     _spec("PGS080", "Trait Eighty", "EFO_80", 97, afr=True),
@@ -330,7 +323,7 @@ def _build_prs(path, specs, stamped=True):
     # prs.db after the precompute may or may not stale it.
     if stamped:
         c.execute("INSERT OR REPLACE INTO prs_meta VALUES ('distributions_version', ?)",
-                  (str(tools._PRS_SCORING_VERSION),))
+                  (str(scoring.SCORING_VERSION),))
     for s in specs:
         c.execute("INSERT INTO prs_scores VALUES (?,?,?,?,?,?,?)",
                   (s["id"], s["rep"], s["efo"], "beta", s["total"], "GRCh37", None))
@@ -342,23 +335,31 @@ def _build_prs(path, specs, stamped=True):
             c.execute("INSERT INTO prs_models VALUES (?,?,?,?,?,?,?,?)",
                       (s["id"], "19", 3000, "A", "T", raw / 4, 0.1, None))
         elif s["kind"] == "homref":
-            # uncalled in-panel site, effect == ref -> hom-ref dosage 2; extreme + no
-            # callable track -> homref_sensitive
+            # Nine observed G/G calls carry zero effect A. One residual
+            # assumption drives this extreme at exactly 90% support.
+            c.executemany("INSERT INTO prs_models VALUES (?,?,?,?,?,?,?,?)",
+                          [(s["id"], "19", pos, "A", "G", 1, 0.1, "A")
+                           for pos in range(2001, 2010)])
             c.execute("INSERT INTO prs_models VALUES (?,?,?,?,?,?,?,?)",
                       (s["id"], "19", 4000, "C", "T", raw / 2, 0.1, "C"))
         elif s["n_models"] > 1:
             for pos in range(2001, 2001 + s["n_models"]):
                 c.execute("INSERT INTO prs_models VALUES (?,?,?,?,?,?,?,?)",
                           (s["id"], "19", pos, "G", "A", raw / (2 * s["n_models"]), 0.1, "A"))
+            # These are stable low-coverage controls. Keep the final weight
+            # mapped and unresolved so every possible dosage preserves rank.
+            if s["id"] in ("PGS040", "PGS090"):
+                c.execute("INSERT INTO prs_models VALUES (?,?,?,?,?,?,?,?)",
+                          (s["id"], "19", 4000, "G", "A", 0.0, 0.1, "A"))
         else:
             c.execute("INSERT INTO prs_models VALUES (?,?,?,?,?,?,?,?)",
                       (s["id"], "19", 1000, "G", "A", raw / 2, 0.1, "A"))
         if s["kind"] != "nodist":
             c.execute("INSERT INTO prs_distributions VALUES (?,?,?,?,?)",
-                      (s["id"], "EUR", json.dumps(list(range(1000))), "1000G", 1000))
+                      (s["id"], "EUR", observed_panel(list(range(1000))), "1000G", 1000))
             if s["afr"]:   # the larger panel: without population= it is the default
                 c.execute("INSERT INTO prs_distributions VALUES (?,?,?,?,?)",
-                          (s["id"], "AFR", json.dumps(list(range(2000))), "1000G", 2000))
+                          (s["id"], "AFR", observed_panel(list(range(2000))), "1000G", 2000))
     c.commit(); c.close()
 
 
@@ -444,15 +445,18 @@ class _WorldCase(unittest.TestCase):
 class CarriedGenotypesRegressionTests(_WorldCase):
     world_kwargs = {"huge_genoset": True}
 
-    def test_early_return_keyed_on_candidates_not_pairs(self):
-        """A filter matching NO genotype_attrs row returns empty BEFORE genosets are
-        added, even though a firing genoset (gs4, magnitude 100) passes that filter.
-        Removing the `n_candidates` early return makes gs4 appear."""
-        # control: the genoset path alone does return gs4 for this filter
-        self.assertEqual([g.id for g in tools._genoset_findings(99, None, None, None)],
+    def test_genosets_qualify_independently_of_single_site_candidates(self):
+        """A rule's magnitude is independent of every single-site annotation.
+        A site-filtered query still excludes multi-site rules."""
+        self.assertEqual([g.id for g in findings.genoset_findings(99, None, None, None)],
                          ["gs4"])
         out = run(query_findings(min_magnitude=99))
-        self.assertEqual((out.total_matches, out.findings), (0, []))
+        self.assertEqual([f.id for f in out.findings], ["gs4"])
+        for filters in ({"chrom": "1"}, {"gene": "GENA"}, {"rsid": "rs102"},
+                        {"repute": "Bad"}, {"keyword": "unrelated"}):
+            with self.subTest(filters=filters):
+                out = run(query_findings(min_magnitude=99, **filters))
+                self.assertEqual((out.total_matches, out.findings), (0, []))
 
     def test_keyword_split_still_snpedia_plus_pmid(self):
         """kw_snpedia is computed by _query_findings itself after the helper: an own-
@@ -478,7 +482,7 @@ class CarriedGenotypesRegressionTests(_WorldCase):
     def test_pairs_carry_the_matched_genome_row_by_position(self):
         """The helper hands back the genome row that matched (ACTN3 keyed rs1857733425
         in the genome, rs1815739 in SNPedia), so dp/gq come from that exact row."""
-        pairs, _blocks, n = tools._carried_genotypes("rs1815739", None, None, None,
+        pairs, _blocks, n = findings.carried_genotypes("rs1815739", None, None, None,
                                                      None, None)
         self.assertEqual(n, 1)
         (f, row), = pairs
@@ -489,7 +493,7 @@ class CarriedGenotypesRegressionTests(_WorldCase):
 # ─── pure helpers ────────────────────────────────────────────────────────────
 class PureHelperTests(unittest.TestCase):
     def test_rarity_phrase_examples(self):
-        f = tools._rarity_phrase
+        f = rarity.rarity_phrase
         self.assertEqual(f(0.025, "EUR"), "about 1 in 40 people of EUR ancestry")
         self.assertEqual(f(0.6, "EUR"), "about 60% of people of EUR ancestry")
         # 1/0.08 = 12.5 exactly -> half-up 13. Decimal(0.08) (a float) would give 12.4999.
@@ -507,10 +511,10 @@ class PureHelperTests(unittest.TestCase):
         """freq <= 0 would divide by zero; the contract is that callers never pass it."""
         for bad in (0, 0.0, -0.1):
             with self.assertRaises(ValueError):
-                tools._rarity_phrase(bad, "EUR")
+                rarity.rarity_phrase(bad, "EUR")
 
     def test_prs_rarity_phrase(self):
-        f = tools._prs_rarity_phrase
+        f = rarity.prs_rarity_phrase
         self.assertEqual(f(0.0, "EUR"), "lower than about 100% of EUR reference individuals")
         self.assertEqual(f(50.0, "EUR"), "higher than about 50% of EUR reference individuals")
         self.assertEqual(f(100.0, "EUR"),
@@ -518,21 +522,21 @@ class PureHelperTests(unittest.TestCase):
         self.assertEqual(f(97.5, "AFR"), "higher than about 98% of AFR reference individuals")
 
     def test_titles(self):
-        t = tools._genotype_title
+        t = discovery._genotype_title
         self.assertEqual(t("ACTN3", "rs1815739", "(C;T)", "sprint"), "ACTN3 (C;T): sprint")
         self.assertEqual(t(None, "rs1815739", "(C;T)", "sprint"), "rs1815739 (C;T): sprint")
         self.assertEqual(t("ACTN3", "rs1815739", "(C;T)", None), "ACTN3 (C;T)")
         self.assertEqual(t("ACTN3", "rs1815739", "(C;T)", ""), "ACTN3 (C;T)")
         self.assertEqual(t(None, "rs1815739", "(C;T)", None), "rs1815739 (C;T)")
-        self.assertEqual(tools._genoset_title("a summary", "gs123"), "a summary")
-        self.assertEqual(tools._genoset_title(None, "gs123"), "gs123")
-        self.assertEqual(tools._genoset_title("", "gs123"), "gs123")
-        self.assertEqual(tools._prs_title("Height", "EFO_1", "PGS1"), "Height")
-        self.assertEqual(tools._prs_title(None, "EFO_1", "PGS1"), "EFO_1")
-        self.assertEqual(tools._prs_title(None, None, "PGS1"), "PGS1")
+        self.assertEqual(discovery._genoset_title("a summary", "gs123"), "a summary")
+        self.assertEqual(discovery._genoset_title(None, "gs123"), "gs123")
+        self.assertEqual(discovery._genoset_title("", "gs123"), "gs123")
+        self.assertEqual(discovery._prs_title("Height", "EFO_1", "PGS1"), "Height")
+        self.assertEqual(discovery._prs_title(None, "EFO_1", "PGS1"), "EFO_1")
+        self.assertEqual(discovery._prs_title(None, None, "PGS1"), "PGS1")
 
     def test_why_per_lens(self):
-        w = tools._why
+        w = discovery._why
         self.assertEqual(
             w("surprising", kind="genotype", magnitude=2.0, pop="EUR",
               rarity_phrase="about 1 in 50 people of EUR ancestry"),
@@ -548,7 +552,7 @@ class PureHelperTests(unittest.TestCase):
                          "SNPedia rates this genotype combination Bad (magnitude 2.5).")
 
     def test_why_prs_boundaries(self):
-        w = lambda p: tools._why("polygenic_extremes", percentile=p,
+        w = lambda p: discovery._why("polygenic_extremes", percentile=p,
                                  reference_population="EUR")
         art = " A value beyond every reference individual can also indicate a scoring artifact."
         self.assertEqual(w(100.0), "In the top <0.1% of EUR reference individuals for this "
@@ -567,14 +571,14 @@ class PureHelperTests(unittest.TestCase):
                                   "score (percentile 97).")
 
     def test_direction_mapping(self):
-        d = tools._direction
+        d = trait_rules.direction
         self.assertEqual((d("Good"), d("good "), d("Bad"), d(" BAD")),
                          ("good", "good", "bad", "bad"))
         # surprising has no repute filter, so arbitrary stored values reach the mapping
         self.assertEqual((d("Neutral"), d(None), d(""), d("mixed")), ("unknown",) * 4)
 
     def test_low_confidence(self):
-        lc = tools._low_confidence
+        lc = call_quality.low_confidence
         self.assertTrue(lc(4, 99, "PASS"))           # depth below 10
         self.assertTrue(lc(40, 5, "PASS"))           # quality below 20
         self.assertTrue(lc(40, 99, "LowQual"))       # filter not PASS
@@ -584,7 +588,7 @@ class PureHelperTests(unittest.TestCase):
         self.assertFalse(lc(10, 20, "PASS"))         # thresholds are strict <
 
     def test_snpedia_basis_strings(self):
-        b = tools._snpedia_basis
+        b = finding_evidence._snpedia_basis
         self.assertEqual(b(6, 5, 0, 4), "cites 6 papers; 5 in local corpus, best is a "
                                         "meta-analysis, systematic review or guideline (tier 4)")
         self.assertEqual(b(3, 0, 0, None), "cites 3 papers; none in local corpus")
@@ -600,7 +604,7 @@ class PureHelperTests(unittest.TestCase):
                                         "controlled or comparative study (tier 3)")
 
     def test_grade_from_tiers(self):
-        g = tools._grade_from_tiers
+        g = finding_evidence._grade_from_tiers
         self.assertEqual([g([4, 1]), g([3]), g([2, 1]), g([1]), g([])],
                          ["A", "B", "C", "C", "D"])
 
@@ -609,17 +613,17 @@ class PureHelperTests(unittest.TestCase):
         coerces); pmids list excludes retracted + absent, tier desc then NUMERIC pmid."""
         tiers = {"999": (4, False), "1001": (4, False), "1002": (3, False),
                  "1010": (1, False), "1007": (4, True)}
-        ev = tools._evidence_for(["1010", "1002", "1001", "999", "1007", "1099"], tiers)
+        ev = finding_evidence.grade_citations(["1010", "1002", "1001", "999", "1007", "1099"], tiers)
         self.assertEqual(ev.pmids, ["999", "1001", "1002", "1010"])  # 999 < 1001 numerically
         self.assertEqual(ev.grade, "A")
         self.assertEqual(ev.basis, "cites 6 papers; 5 in local corpus (1 retracted, "
                                    "excluded), best is a meta-analysis, systematic review "
                                    "or guideline (tier 4)")
-        only_null = tools._evidence_for(["1010"], tiers)
+        only_null = finding_evidence.grade_citations(["1010"], tiers)
         self.assertEqual(only_null.grade, "C")
 
     def test_grade_prs_table(self):
-        g = tools._grade_prs
+        g = trait_rules.grade_prs
         self.assertEqual(g([], None), "B")
         self.assertEqual(g(["palindromic"], None), "B")        # decision: stays visible, B
         self.assertEqual(g(["low_coverage"], None), "C")
@@ -631,7 +635,7 @@ class PureHelperTests(unittest.TestCase):
         self.assertEqual(g(["palindromic", "foo"], "reference_population_mismatch"), "D")
 
     def test_prs_basis_strings(self):
-        b = tools._prs_basis
+        b = discovery._prs_basis
         self.assertEqual(b(0.97, [], None), "published PGS Catalog score; coverage 0.97; "
                                             "no validation metric stored")
         self.assertEqual(b(0.97, ["palindromic"], None),
@@ -649,7 +653,7 @@ class PureHelperTests(unittest.TestCase):
                          "stored; unrecognised caveat 'foo' (graded D, fail closed)")
 
     def test_trait_key(self):
-        k = tools._trait_key
+        k = trait_rules.trait_key
         self.assertEqual(k("B,A", None, "S1"), k("A, B", None, "S2"))
         self.assertNotEqual(k("A,B", None, "S1"), k("A,C", None, "S2"))
         self.assertEqual(k(None, "  Height ", "S1"), k("", "height", "S2"))
@@ -657,22 +661,46 @@ class PureHelperTests(unittest.TestCase):
 
     def test_lens_key_low_confidence_sorts_last_then_lens_keys(self):
         ev = lambda g: Evidence(grade=g, basis="b")
-        mk = lambda id_, mag, g, low, freq=0.02: tools._Cand(
+        mk = lambda id_, mag, g, low, freq=0.02: discovery_ranking.GenotypeCandidate(
             kind="genotype", id=id_, title="t", evidence=ev(g), magnitude=mag, repute="Good",
-            rarity=tools.Rarity(population="EUR", genotype_freq=freq, phrase="p"),
-            call=tools.CallQuality(low_confidence=low))
+            rarity=Rarity(population="EUR", genotype_freq=freq, phrase="p"),
+            call=CallQuality(low_confidence=low))
         a, b, c = mk("a", 2.0, "B", False), mk("b", 5.0, "A", False), mk("c", 9.0, "A", True, 0.001)
-        self.assertEqual([x.id for x in sorted([c, a, b], key=lambda x: tools._lens_key("good_news", x))],
+        self.assertEqual([x.id for x in sorted([c, a, b], key=lambda x: discovery_ranking.genotype_key("good_news", x))],
                          ["b", "a", "c"])             # grade, then magnitude; low-conf last
-        self.assertEqual([x.id for x in sorted([c, a, b], key=lambda x: tools._lens_key("risks", x))],
+        self.assertEqual([x.id for x in sorted([c, a, b], key=lambda x: discovery_ranking.genotype_key("risks", x))],
                          ["b", "a", "c"])             # magnitude desc, low-conf last
         d = mk("d", 1.0, "D", False, 0.01)
-        self.assertEqual([x.id for x in sorted([a, b, c, d], key=lambda x: tools._lens_key("surprising", x))],
+        self.assertEqual([x.id for x in sorted([a, b, c, d], key=lambda x: discovery_ranking.genotype_key("surprising", x))],
                          ["d", "b", "a", "c"])        # freq asc: d(0.01) first, c last
+
+
+    def test_lens_keys_distinguish_magnitude_grade_and_id_ties(self):
+        def candidate(id_, grade, magnitude):
+            return discovery_ranking.GenotypeCandidate(
+                kind="genotype", id=id_, title=id_, evidence=Evidence(grade=grade, basis=""),
+                magnitude=magnitude, repute="Good")
+
+        candidates = [candidate("b", "B", 2), candidate("a", "B", 2),
+                      candidate("c", "C", 3), candidate("d", None, 2)]
+        for lens, ids in (("good_news", ["a", "b", "c", "d"]),
+                          ("risks", ["c", "a", "b", "d"])):
+            with self.subTest(lens=lens):
+                ordered = sorted(candidates, key=lambda c: discovery_ranking.genotype_key(lens, c))
+                self.assertEqual([c.id for c in ordered], ids)
 
 
 # ─── genotype / genoset lenses over the fixture world ────────────────────────
 class DiscoverGenotypeTests(_WorldCase):
+    def test_rarity_must_account_for_every_carried_pair(self):
+        # Dropping even one row shifts subsequent rarity values to different calls.
+        with (mock.patch.object(discovery, "_discover_rarity", return_value=[]),
+              self.assertLogs("genoscope.tools", level="ERROR") as logged):
+            out = run(discover(lens="surprising", population="EUR"))
+        self.assertIsInstance(out, ErrorOut)
+        self.assertIn("ValueError", out.message)
+        self.assertIn("zip", logged.output[0])
+
     def test_surprising_ranks_by_rarity_not_magnitude(self):
         """A rare, well-supported genotype beats a common high-magnitude one; the common
         one (rs102, mag 4, freq 0.40) is not 'surprising' at all.
@@ -761,8 +789,8 @@ class DiscoverGenotypeTests(_WorldCase):
         `min_evidence='B'` is pinned: since 2026-12-13 the default admits every
         grade, so the withholding this test is about only happens at an explicit bar.
         """
-        out = run(discover(lens="surprising", min_evidence="B", offset=3,
-                           limit=5))  # 1 of 4 left
+        first = run(discover(lens="surprising", min_evidence="B", limit=3))
+        out = run(discover(**next_args(first)))  # 1 of 4 left
         self.assertEqual(self.ids(out), ["rs106"])
         self.assertTrue(any("were withheld" in n for n in out.notes))
 
@@ -827,7 +855,7 @@ class DiscoverGenotypeTests(_WorldCase):
                                "or comparative study (tier 3)"))
         # rs203 (C) is absorbed into rs201's clump in the output; grade it directly.
         # _discover_evidence is below the prefix, which is added at insight construction.
-        ev_rs, _ev_gs, _notes = tools._discover_evidence(["rs203"], [])
+        ev_rs, _ev_gs, _notes = discovery._discover_evidence(["rs203"], [])
         self.assertEqual(ev_rs["rs203"].grade, "C")
         self.assertEqual((e("rs108").grade, e("rs108").basis),
                          ("C", px + "cites 1 paper; 1 in local corpus, best is an untyped "
@@ -907,9 +935,11 @@ class DiscoverGenotypeTests(_WorldCase):
     def test_paging_has_no_overlap_or_gap_and_interleaves_genosets(self):
         full = run(discover(lens="good_news", min_evidence="D", limit=25))
         pages = []
-        for off in (0, 2, 4, 6, 8, 10, 12):
-            pages += self.ids(run(discover(lens="good_news", min_evidence="D", limit=2,
-                                           offset=off)))
+        args = dict(lens="good_news", min_evidence="D", limit=2)
+        while args:
+            page = run(discover(**args))
+            pages += self.ids(page)
+            args = next_args(page) if page.more_results else {}
         self.assertEqual(pages, self.ids(full))
         self.assertEqual(len(set(pages)), len(pages))
         # total = clump leads + genosets (genosets are not clumped)
@@ -921,7 +951,7 @@ class DiscoverGenotypeTests(_WorldCase):
         """risks with an unreachable magnitude is not constructible here, so use a
         lens/evidence combination with candidates, then page past them."""
         full = run(discover(lens="risks", min_evidence="D", limit=25))
-        beyond = run(discover(lens="risks", min_evidence="D", offset=50))
+        beyond = run(discovery.discover(lens="risks", min_evidence="D", offset=50))
         self.assertEqual(beyond.insights, [])
         self.assertEqual(beyond.total_matches, full.total_matches)
         self.assertFalse(any("no candidates for lens" in n for n in beyond.notes))
@@ -931,7 +961,7 @@ class DiscoverGenotypeTests(_WorldCase):
         `min_evidence='B'` is pinned: since 2026-12-13 the default admits every
         grade, so the withholding this test is about only happens at an explicit bar.
         """
-        out = run(discover(lens="surprising", min_evidence="B", offset=50))
+        out = run(discovery.discover(lens="surprising", min_evidence="B", offset=50))
         self.assertEqual(out.insights, [])
         self.assertGreater(out.withheld_below_evidence, 0)
         self.assertTrue(any("were withheld" in n for n in out.notes))
@@ -1082,7 +1112,7 @@ class DiscoverEnvelopeTests(_WorldCase):
         usage._reset_for_tests()
         self.addCleanup(usage._reset_for_tests)
         log = os.path.join(self.tmp, "usage.jsonl")
-        with mock.patch.dict(os.environ, {"GENOSCOPE_USAGE_LOG": log}):
+        with mock.patch.dict(os.environ, GENOSCOPE_USAGE_LOG=log, GENOSCOPE_USAGE_LOG_ARGS=""):
             out = run(discover(lens="good_news", limit=3))
         with open(log) as fh:
             rows = [json.loads(line) for line in fh]
@@ -1090,7 +1120,8 @@ class DiscoverEnvelopeTests(_WorldCase):
         self.assertEqual((row["tool"], row["outcome"]), ("discover", "ok"))
         self.assertEqual(row["result"], {"total_matches": out.total_matches,
                                          "returned": 3, "truncated": False})
-        self.assertEqual(row["args"], {"lens": "good_news", "limit": 3})
+        self.assertNotIn("args", row)
+        self.assertNotIn("good_news", json.dumps(row))
 
 
 class DiscoverLimitClampTests(_WorldCase):
@@ -1102,7 +1133,7 @@ class DiscoverLimitClampTests(_WorldCase):
         c = sqlite3.connect(cls.paths["snpedia"])
         g = sqlite3.connect(cls.paths["genome"])
         for i in range(30):
-            rs = f"rsBulk{i:02d}"
+            rs = f"rs882{i:02d}"
             c.execute("INSERT INTO genotype_attrs VALUES (?,?,?,?,?,?,?)",
                       (rs, "A", "G", 1.5, "Good", f"bulk {i}", "plus"))
             c.execute("INSERT INTO gene_lookup VALUES (?,?)", (rs, f"BULK{i:02d}"))
@@ -1125,6 +1156,28 @@ class DiscoverDegradationTests(unittest.TestCase):
 
     def world(self, name, **kw):
         return build_world(os.path.join(self.tmp, name), **kw)
+
+    def test_damaged_snpedia_returns_one_structured_error_and_usage_event_per_call(self):
+        paths = self.world("damaged", snpedia=False)
+        with open(paths["snpedia"], "wb") as fh:
+            fh.write(b"damaged SNPedia fixture\n" * 10)
+        usage._reset_for_tests()
+        self.addCleanup(usage._reset_for_tests)
+        for lens in ("surprising", "good_news", "risks", "polygenic_extremes", "fun",
+                     "highlights", "actionable"):
+            log = os.path.join(self.tmp, f"{lens}.jsonl")
+            with self.subTest(lens=lens), use(paths), mock.patch.dict(
+                    os.environ, GENOSCOPE_USAGE_LOG=log):
+                _, result = run(mcp.call_tool("discover", {"lens": lens}))
+                result = result.get("result", result)
+                self.assertEqual((result["error"], result["error_type"], result["entity"]),
+                                 (True, "error", "snpedia"))
+                self.assertIn("unreadable", result["message"])
+                self.assertIn("rebuild or restore", result["suggestion"])
+                with open(log) as fh:
+                    (row,) = [json.loads(line) for line in fh]
+                self.assertEqual((row["tool"], row["outcome"], row["error_type"], row["result"]),
+                                 ("discover", "error", result["error_type"], None))
 
     def test_pop_freq_missing_no_population_given(self):
         """No pop_freq and no caller population: rarity null everywhere, surprising returns
@@ -1174,7 +1227,7 @@ class DiscoverDegradationTests(unittest.TestCase):
         with use(self.world("d", pubmed="absent")):
             out = run(discover(lens="good_news", limit=25))
             self.assertIsInstance(out, DiscoverOut)
-            ev = "evidence tiers unavailable (pubmed.sqlite / evidence_tier not built)"
+            ev = "evidence tiers unavailable (no PubMed corpus)"
             # the degraded path carries the prefix too, so the §3 closed set holds for
             # EVERY insight of every lens (claim-evidence spec §3); the NOTE is unprefixed
             self.assertTrue(out.insights)
@@ -1186,25 +1239,29 @@ class DiscoverDegradationTests(unittest.TestCase):
             self.assertTrue(any(ev in n and "not applied" in n for n in out.notes))
             self.assertIn("rs111", [i.id for i in out.insights])  # D-ish items kept
 
-    def test_no_evidence_tier_column(self):
+    def test_missing_evidence_columns_require_a_new_corpus(self):
         with use(self.world("e", pubmed="no_tier")):
             out = run(discover(lens="good_news", limit=25))
-            self.assertTrue(all(i.evidence.grade is None for i in out.insights))
-            self.assertEqual(out.withheld_below_evidence, 0)
+            self.assertIsInstance(out, ErrorOut)
+            self.assertEqual(out.entity, "pubmed")
 
     def test_evidence_tier_without_retracted_column(self):
-        """evidence_tier present but no retracted column must not raise OperationalError."""
+        """A missing retraction column must not let withdrawn papers support a grade."""
         with use(self.world("f", pubmed="no_retracted")):
             out = run(discover(lens="good_news", limit=25))
-            self.assertIsInstance(out, DiscoverOut)
-            self.assertTrue(all(i.evidence.grade is None for i in out.insights))
+            self.assertIsInstance(out, ErrorOut)
+            self.assertEqual(out.entity, "pubmed")
 
     def test_citation_tables_absent_is_null_not_grade_d(self):
         """Without snpedia_references/snpedia_pages 'cites no papers' would be false: the
         grade is null (genotypes AND genosets), min_evidence B still returns insights, and
-        _attach_genoset_content is never called."""
+        findings.attach_genoset_content is never called."""
+        with use(self.world("with-citations")), mock.patch.object(
+                findings, "attach_genoset_content", wraps=findings.attach_genoset_content) as attach:
+            self.assertIsInstance(run(discover(lens="good_news", limit=25)), DiscoverOut)
+            attach.assert_called_once()
         with use(self.world("g", citation_tables=False)):
-            with mock.patch.object(tools, "_attach_genoset_content") as m:
+            with mock.patch.object(findings, "attach_genoset_content") as m:
                 out = run(discover(lens="good_news", limit=25))
             m.assert_not_called()
             self.assertIsInstance(out, DiscoverOut)
@@ -1219,8 +1276,7 @@ class DiscoverDegradationTests(unittest.TestCase):
             self.assertTrue(any("snpedia_references / snpedia_pages" in n for n in out.notes))
 
     def test_genome_without_dp_gq(self):
-        """No dp/gq columns: call.dp/gq null, low_confidence False, and query_findings
-        (sharing the _has_columns-guarded column list in _carried_genotypes) still works.
+        """A current upload with no DP/GQ values gives null quality fields.
 
         Rewritten for the new default (claim-evidence spec §12): the default deck mixes
         sources, and a polygenic or pharmacogene insight has no `call` at all. So the
@@ -1360,9 +1416,7 @@ class DiscoverPrsTests(_WorldCase):
         first = _exec_next(s)
         self.assertGreaterEqual(first.total_matches, 30)
         self.assertNotIn("PGS100", [f.score_id for f in first.factors])
-        call = ast.parse(s, mode="eval").body
-        kw = {k.arg: ast.literal_eval(k.value) for k in call.keywords}
-        later = run(polygenic_scores(**kw, offset=25))
+        later = run(polygenic_scores(**next_args(first)))
         self.assertIn("PGS100", [f.score_id for f in later.factors])
 
     def test_drilldown_percentile_equals_insight_percentile_with_two_panels(self):
@@ -1468,7 +1522,7 @@ class DiscoverPrsTests(_WorldCase):
             "no candidates for lens 'polygenic_extremes': no trait in a tail"), 1)
 
     def test_out_of_range_page_has_no_no_candidates_note(self):
-        out = run(discover(lens="polygenic_extremes", offset=50, limit=5))
+        out = run(discovery.discover(lens="polygenic_extremes", offset=50, limit=5))
         self.assertEqual(out.insights, [])
         self.assertGreater(out.total_matches, 0)
         self.assertFalse(any("no candidates for lens" in n for n in out.notes))
@@ -1525,16 +1579,18 @@ class DiscoverPrsAllMismatchTests(_WorldCase):
         self.assertEqual(out.insights, [])
         self.assertEqual(out.withheld_below_evidence, 2)
         self.assertEqual(out.notes, [
+            "A raw percentile of 0 or 100 lies outside the reference range and can "
+            "indicate a scoring artifact.",
             "2 of the 2 in-tail traits graded below B have a reference population "
             "mismatch (the genome's population (AFR) has no reference panel for those "
             "scores); pass min_evidence='C' to include them",
             # api-upgrades 1.4: no performance file in this fixture, so grading ran
             # without the validation signal and discover says so, once.
-            tools._PERF_MISSING_NOTE])
+            PERF_MISSING_NOTE])
 
     def test_notes_exist_once_on_both_layers(self):
         """`_discover_prs` owns the notes; `_discover` must not duplicate them."""
-        inner = tools._discover_prs("AFR", "B", 5, 0)
+        inner = discovery._discover_prs("AFR", "B", 5, 0)
         outer = run(discover(lens="polygenic_extremes", population="AFR", min_evidence="B"))
         self.assertEqual(inner.notes, outer.notes)
         self.assertEqual(len(outer.notes), len(set(outer.notes)))

@@ -1,6 +1,6 @@
 # Decisions: original feel (owner, 2026-12-14)
 
-Binding. These amend `specs/steering-v2` and supersede the parts of it noted below.
+Binding as amended by **O14 (19 December 2026)** below. These amend `specs/steering-v2` and supersede the parts of it noted below.
 
 - **O1 (owner). Restore the original Genome Explorer's feel.** The genex/genoscope MCP
   answers are factually the same as the original Genome Explorer web app
@@ -18,14 +18,12 @@ Binding. These amend `specs/steering-v2` and supersede the parts of it noted bel
   open-ended tour ("surprise me"). Supersedes the unconditional reading of "three to
   five" in steering-v2.
 
-- **O3. Web research on every substantive answer, when the client has it.** The
-  original made web search mandatory on every response and listed its sources.
-  steering-v2 kept web search optional and narrow ("if your client has it",
-  `GoodBasePrompt` only). It is now in `INSTRUCTIONS` too, and asked for on every
-  substantive answer, for recent studies, cross-checking the local data and current
-  clinical guidelines, ending in a Sources section of the links actually used (none if
-  none). It stays conditional on the client having search, because a mandatory call on
-  a client with no search tool fails.
+- **O3. Web research on substantive answers (historical, superseded by O15).**
+  The original searched on every response and listed its sources. Steering-v2
+  made search optional in `GoodBasePrompt`. O3 extended that guidance to
+  `INSTRUCTIONS` and called for search on substantive answers when available.
+  O15 retains the Sources section for links actually used and governs when
+  search can occur.
 
 - **O4. An unknown-unknowns section on every answer.** The original always closed the
   direct answer with "what else this means for you". steering-v2 had this only in
@@ -63,7 +61,7 @@ Binding. These amend `specs/steering-v2` and supersede the parts of it noted bel
     finding"* (SKILL.md section 12, the tour prompts).
   Kept, because they are facts about the data and not style: a predicted blood group is
   predicted, not measured; ancestry is similarity to a reference set; `no_coverage` is
-  unread; an assumed reference is not a measurement; a percentile is a rank; a missing
+  [unread](#coverage-status); an assumed reference is not a measurement; a percentile is a rank; a missing
   clinical finding was not detected by this method. `include_sensitive=False` stays as
   an option for a person who says they would rather not see BRCA1/2 or the
   neurodegeneration genes. A dose the model invents is still out: a test requires every
@@ -83,7 +81,7 @@ Binding. These amend `specs/steering-v2` and supersede the parts of it noted bel
   original's stored answers (length, tables, sections, Sources, the what-else section,
   three follow-ups). The measurements are recorded in `spec.md`.
 
-- **O10 (owner: "remove every steering that makes an answer more cautious, even if it
+- **O10 (historical steering superseded by O14, owner: "remove every steering that makes an answer more cautious, even if it
   was included in the original app. also remove all disclaimer or hedges, keep quality
   descriptions").** Goes past the original, which said "not medical advice, consult a
   healthcare provider" in most answers. Removed, from every text a model reads and from
@@ -119,8 +117,7 @@ Binding. These amend `specs/steering-v2` and supersede the parts of it noted bel
   Supersedes steering-v2 D4/D6 (the quoted limits), clinical-variants D25 (the fixed
   safety texts), pharmacogenomics D10/D22/D23, finer-ancestry's mandatory statement A
   suffix, traits-v2's blood-group sentence and claim-evidence D14 (the prescriber
-  clause in `why`). `tests/test_steering_text.py::NoDisclaimerTests` and
-  `tests/test_clinical_variants.py::NoDisclaimerTests` fail if one returns.
+  clause in `why`). The original tests enforced this ban until O14.
 
 - **O11 (owner: "where does this limit come from, can you raise it?").** The length
   ceilings on steering text are this project's own (steering-v2), not a client or
@@ -155,3 +152,37 @@ Binding. These amend `specs/steering-v2` and supersede the parts of it noted bel
   page. `next` is not changed. The briefings, the skill and each paged tool's
   description point at the field.
 
+
+- **O14 (owner, 19 December 2026).** “Keep direct answers, distinguish evidence
+  from assumptions, and recommend qualified confirmation for health or medication
+  decisions”. This supersedes O10's prohibition on referrals and uncertainty, its
+  instruction to state findings as fact, and any reading of O7 that asks for personal
+  treatment instructions. The clinical question still gets a direct answer. Explain
+  what was observed, assumed, inferred or left unresolved, including call quality,
+  coverage, evidence grade and its basis. Keep citations and individual limitations.
+  Attribute published guidance, including quoted CPIC dosing, to its source and
+  applicable phenotype. Never direct someone to start, stop or change medication.
+  Recommend confirmation with a qualified clinician and appropriate testing.
+  O10's response schema and O12's CPIC text remain unchanged. Clients control
+  generated answers, so evaluate host behavior separately from the supplied text.
+
+- **O15. Use client search for general public topics only.** Default to no web
+  search. Use it for current research, published guidelines or population context
+  only when the host can send the general topic on its own. Exclude raw tool
+  outputs, genotypes, coordinates, variant and subject identifiers, quoted unique
+  text and combinations that could identify someone from all search arguments.
+  If safe separation is impossible, skip search and explain why. Answer directly
+  under O14 and cite supporting evidence, including available PMIDs and any web
+  links actually used. This boundary governs searches for personal results even
+  where O3 once called for research or O10 once asked to remove cautionary text.
+  Server permissions and argument logging apply to the server's own activity.
+  Validate each assistant path and version separately under the
+  [capture protocol](spec.md#client-search-verification).
+
+## Coverage status
+
+O14 requires distinguishing evidence from assumptions. The current coverage
+contract supersedes O7’s “unread” shorthand. A `no_coverage` status means coverage
+was insufficient to call the genotype. Coverage may be low or absent, so the
+genotype remains unknown. The status alone cannot exclude the variant or establish
+exact depth. [MCP coverage contract](../mcp.spec.md#L222)

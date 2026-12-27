@@ -6,20 +6,30 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections.abc import Callable
 from contextlib import closing
 
-from . import config, tools, usage
+from . import config, coordinates, usage
 from .app import mcp
+from .coverage import chrom_aliases
 from .errors import GenoscopeError, error_payload
-from .tools import _row, query_findings, query_variant, search_literature
+from .retrieval import pubmed
+from .sqlite_checks import has_table, row_dict
+from .tools import query_findings, query_variant, search_literature
+
+_REGION_LIMIT = 1000
 
 
-async def _emit_resource(name: str, args: dict, thunk) -> dict:
+async def _emit_resource(name: str, args: dict, thunk: Callable[[], dict]) -> dict:
     """Run a non-tool resource's blocking work off the event loop and log one usage
     event for it ([[usage-logging]]) — these bypass tool_guard, so they're instrumented
     here. Returns the payload dict unchanged."""
     t0 = time.perf_counter()
-    payload = await asyncio.to_thread(thunk)
+    try:
+        async with config.request_scope(name, args):
+            payload = await asyncio.to_thread(thunk)
+    except GenoscopeError as exc:
+        payload = error_payload(exc)
     usage.record_resource(name, args, payload, (time.perf_counter() - t0) * 1000)
     return payload
 
@@ -77,37 +87,43 @@ async def region_resource_build(build: str, chrom: str, start: str,
         "genome://region", args, lambda: _region(chrom, start, end, build)))
 
 
-def _region(chrom, start, end, build="GRCh37") -> dict:
-    try:
-        s, e = int(start), int(end)
-    except (ValueError, TypeError):
-        return error_payload(GenoscopeError("start and end must be integers"))
+def _region(chrom: str, start: str | int, end: str | int, build: str = "GRCh37") -> dict:
     lifted_from = None
     try:
-        b = tools._normalize_build(build)
+        s = coordinates.public_position(start)
+        e = coordinates.public_position(end)
+        if s > e:
+            raise GenoscopeError("region start must be less than or equal to end",
+                                 entity="coordinate")
+        b = coordinates.normalize_build(build)
         if b == "GRCh38":  # lift BOTH endpoints to GRCh37 before querying
-            c1, s = tools._lift_to_grch37(chrom, s)
-            c2, e = tools._lift_to_grch37(chrom, e)
+            c1, s = coordinates.lift_to_grch37(chrom, s)
+            c2, e = coordinates.lift_to_grch37(chrom, e)
             if str(c1) != str(c2):
                 raise GenoscopeError(
                     f"region endpoints lift to different chromosomes ({c1}, {c2})",
                     suggestion="query a smaller GRCh38 region, or use GRCh37")
             lifted_from, chrom = f"GRCh38 {chrom}:{start}-{end}", c1
+            # Reverse-strand mappings swap the order of valid input endpoints.
             s, e = min(s, e), max(s, e)
     except GenoscopeError as ex:
         return error_payload(ex)
     try:
         with closing(config.connect_ro("genome")) as c:
-            rows = c.execute(
-                "SELECT chrom,pos,rsid,ref,alt,gt,filter FROM variants "
-                "WHERE chrom=? AND pos BETWEEN ? AND ? ORDER BY pos LIMIT 1000",
-                (str(chrom), s, e)).fetchall()
+            names = chrom_aliases(chrom)
+            # Merge the ordered (chrom,pos) index scans. An IN query sorts
+            # the entire region before applying LIMIT on large chromosomes.
+            scan = ("SELECT chrom,pos,rsid,ref,alt,gt,filter FROM variants "
+                    "WHERE chrom=? AND pos BETWEEN ? AND ?")
+            sql = " UNION ALL ".join([scan] * len(names)) + " ORDER BY pos LIMIT ?"
+            args = [v for name in names for v in (name, s, e)]
+            rows = c.execute(sql, [*args, _REGION_LIMIT + 1]).fetchall()
     except GenoscopeError as ex:
         return error_payload(ex)
     return _cap_region(
         {"chrom": chrom, "start": s, "end": e, "query_build": b,
          "lifted_from": lifted_from, "count": len(rows),
-         "variants": [_row(r) for r in rows]},
+         "variants": [row_dict(r) for r in rows]},
         config.max_response_chars())
 
 
@@ -127,7 +143,7 @@ def _prs_topics() -> dict:
     label, most scores first. Capped to the response budget (never a silent cut)."""
     try:
         with closing(config.connect_ro("prs")) as prs:
-            if not tools._has_table(prs, "prs_score_topics"):
+            if not has_table(prs, "prs_score_topics"):
                 return {"total": 0, "topics": [],
                         "note": "no PRS source built (run build_prs_models.py)"}
             rows = prs.execute(
@@ -156,14 +172,12 @@ def _mesh_vocabulary() -> dict:
     frequent first. Capped to the response budget (most-frequent kept) — never a
     silent cut. {total_descriptors:0, descriptors:[]} when the corpus has no MeSH."""
     try:
-        with closing(config.connect_ro("pubmed")) as pm:
-            if not tools._has_table(pm, "mesh"):
+        with pubmed() as pm:
+            if not has_table(pm, "mesh"):
                 return {"total_descriptors": 0, "descriptors": [],
                         "note": "this corpus carries no MeSH data"}
-            # A corpus built before build_mesh.py has no `ui` column.
-            ui = "MAX(ui)" if tools._has_columns(pm, "mesh", "ui") else "NULL"
             rows = pm.execute(
-                f"SELECT descriptor, {ui} AS ui, count(*) AS n, "
+                "SELECT descriptor, MAX(ui) AS ui, count(*) AS n, "
                 "COALESCE(sum(major),0) AS major_n FROM mesh "
                 "GROUP BY descriptor ORDER BY n DESC, descriptor").fetchall()
     except GenoscopeError as ex:
@@ -212,19 +226,25 @@ def _cap_region(payload: dict, budget: int) -> dict:
     trailing variants until the JSON fits, lower `count`, and surface `truncated`/
     `truncation`. A narrower window is the way to get the rest."""
     full = payload.get("variants")
-    if not full or len(json.dumps(payload)) <= budget:
+    if not full:
         return payload
     n = len(full)
+    if n <= _REGION_LIMIT and len(json.dumps(payload)) <= budget:
+        return payload
+    # One extra row detects truncation without counting an entire chromosome.
+    total = f"at least {n}" if n > _REGION_LIMIT else str(n)
 
     def measure(k: int) -> int:  # include the marker — it costs budget too
         payload["variants"], payload["count"] = full[:k], k
         payload["truncated"] = True
         payload["truncation"] = (
-            f"response capped at {budget} chars: returned {k} of {n} variants in this "
-            "window; query a narrower region for the rest")
+            f"Returned {k} of {total} variants under the {_REGION_LIMIT}-row and "
+            f"{budget}-character limits. Query a narrower region for the rest.")
         return len(json.dumps(payload))
 
-    lo, hi, best = 0, n, 0
+    lo, hi, best = 0, min(n, _REGION_LIMIT), 0
+    if n > _REGION_LIMIT and measure(hi) <= budget:
+        return payload
     while lo <= hi:
         mid = (lo + hi) // 2
         if measure(mid) <= budget:

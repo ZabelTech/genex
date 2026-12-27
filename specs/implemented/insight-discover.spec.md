@@ -1,13 +1,42 @@
 # Spec: `discover` tool + insight envelope
 
-Status: **implemented.** Additive: one new MCP tool (`discover`) and new output models. The
-five existing tools, their output models (`Finding`, `RiskFactor`, ...), `INSTRUCTIONS`,
-`GoodBasePrompt` and existing tool descriptions are unchanged. Local data only: no
-external call, no new build step, no new data file. Touches `mcp_server/tools.py`,
-`mcp_server/schemas.py`, a new `tests/test_discover.py`, and (after implementation)
-`specs/mcp.spec.md` §8. Builds on [[evidence-tier]], [[ancestry-frequencies]],
-[[prs-scoring]], [[response-size-limit]], [[usage-logging]]. Relates to
-`specs/backlog/genotype-confidence.spec.md` (see "Call confidence").
+## Current contract
+
+`discover` ranks insights from the selected genome and its local catalogs.
+The default lens is `highlights` with a limit of 8. The six other lenses
+default to 5, and the maximum limit is 25. The minimum evidence grade defaults
+to D. The `sensitivity` field labels items and leaves them eligible for all
+lenses. ClinVar findings are available through `clinical_variants`. The
+`evidence.basis` prefix identifies whether the grade describes the claim,
+the cited paper types or a score's validation and coverage.
+[Current lenses and evidence contract](../mcp.spec.md#8-tools-in-scope--local-data-only)
+
+Follow the exact call in `more_results` when paging. Genome-dependent queries
+require the issued continuation for positive offsets. The continuation
+covers the complete order before slicing or response truncation. For
+`highlights` and `polygenic_extremes` it also covers score availability
+and the completed refresh revision. On `invalid_continuation`, discard
+earlier pages and repeat the original request from offset 0. Reinitialize
+on `reconnect_required` if the selection changes.
+[Continuation and session rules](../mcp.spec.md#continuing-a-list)
+
+`mcp_server/discovery.py` and `mcp_server/findings.py` coordinate queries
+and assemble responses. `mcp_server/finding_evidence.py` handles SNPedia
+annotation membership, citations, PMID matching, retractions and the
+minimum grade. `mcp_server/discovery_ranking.py` selects genotype clump
+leads and owns the PRS, pharmacogenomics and panel keys and deck ordering.
+`mcp_server/schemas.py` owns the output shapes.
+
+Run `python -m unittest -v tests.test_discover tests.test_review_evidence
+tests.test_import_boundaries tests.test_claim_evidence_review` in the
+[isolated contributor environment](../../tests/README.md).
+
+## Original four-lens design
+
+The sections below record the initial design for `surprising`, `good_news`,
+`risks` and `polygenic_extremes`. Their defaults, module layout, test plan
+and calibration describe that revision. Use the current contract above
+for implementation and operations.
 
 ## Goal
 
@@ -30,7 +59,7 @@ best-per-trait collapse option on `polygenic_scores`; rewriting `INSTRUCTIONS`,
 2.x work; adding `dp`/`gq` to the existing `Finding` model or `min_dp`/`pass_only` filters
 to `query_findings`; new prompts or resources.
 
-## Current behaviour (grounded)
+## Behavior before discovery
 
 - Five tools in `mcp_server/tools.py`, each `@mcp.tool()` over `@tool_guard`, blocking
   SQLite work via `asyncio.to_thread`, errors via `GenoscopeError` -> `ErrorOut`
@@ -51,12 +80,12 @@ to `query_findings`; new prompts or resources.
   `_infer_ancestry` returns `AncestryOut.superpopulation` (None below 20 markers; NotFound
   when `pop_freq` is absent).
 - LD clumping: `_assign_clumps(findings, blocks)` stamps `clump_id`/`clump_size` using
-  `_load_ld_blocks` (optional `ld_blocks` table; falls back to gene, then a 500 kb window).
+  `_load_ld_blocks` (optional population-specific `ld_blocks` table).
   `_collapse_clumps` picks the lead by **magnitude**, which is wrong for lenses that rank
   by something else, so `discover` reuses `_assign_clumps` only.
 - Evidence: `_findings_pmids(sn, rsids)` maps rsid -> PMIDs cited by the SNPedia page;
   `_attach_genoset_content` does the same for genosets. `pubmed.sqlite` `articles` has
-  `evidence_tier` (1..4) and `retracted` once `build_pubtypes.py` has run; the corpus is
+  `evidence_tier` (1..4) and `retracted` on ingestion. The corpus is
   per-genome and may not hold every cited PMID. `prs_scores` has no validation metric
   (no AUC / R^2).
 - PRS: `_polygenic_scores(topics, score_id, trait, min_coverage, population, order_by,
@@ -277,9 +306,8 @@ or replication count exists in the server).
 (genotypes: `_findings_pmids`; genosets: see "Genoset citations" below). Look each up in `pubmed.sqlite`
 `articles(pmid, evidence_tier, retracted)`; retracted papers are excluded from the grade
 and counted in `basis`. Grade by the **maximum** `evidence_tier` among the non-retracted
-cited PMIDs found in the corpus. **NULL handling** (`build_pubtypes.py` adds both columns by
-`ALTER TABLE`, so a row added after the build has NULLs while the columns exist, and the
-`_has_columns` degradation below does not trigger): a NULL `evidence_tier` counts as tier 1
+cited PMIDs found in the corpus. **NULL handling.** Both evidence columns are
+required. Within them a NULL `evidence_tier` counts as tier 1
 (the table's "untyped papers", grade C) for both the maximum and the `pmids` ordering; a NULL
 `retracted` counts as not retracted. Code must coerce before comparing so None is never
 compared with int.
@@ -369,15 +397,12 @@ panel used)"`; D `"...; coverage 0.98; no validation metric stored; unrecognised
 'foo' (graded D, fail closed)"`. `pmids` = [] in v1 (PGS publication PMIDs are not carried in the tables
 `_polygenic_scores` reads).
 
-**Degradation.** Detection is exact: `connect_ro('pubmed')` raising `NotFound` (file absent)
-is caught, not propagated as `ErrorOut`, and the degraded state also holds unless
-`_has_columns(pm, 'articles', 'evidence_tier', 'retracted')` is true (both columns, as at
-tools.py:698), so a DB with `evidence_tier` but no `retracted` column never raises
-`OperationalError`. If `pubmed.sqlite` or those columns are unavailable, genotype and
-genoset insights get `grade=None`, `basis="evidence tiers unavailable (pubmed.sqlite /
-evidence_tier not built)"`, `min_evidence` is **not applied** to them, and `notes` says
-so. (Rule 11: a missing source degrades and says so; it neither crashes nor silently
-filters everything out.) The same applies when `snpedia_references` / `snpedia_pages` are
+**Missing and incompatible sources.** A present PubMed corpus requires
+`articles.evidence_tier` and `articles.retracted`. An incompatible corpus produces
+a structured error with a rebuild suggestion. If the file itself is absent,
+genotype and genoset insights have `grade=None` with the basis
+`evidence tiers unavailable (no PubMed corpus)`. The notes explain why
+`min_evidence` was skipped. The same applies when `snpedia_references` / `snpedia_pages` are
 absent: `_findings_pmids` then returns `{}` (tools.py:553), which would otherwise grade every
 genotype D with the false basis "cites no papers". In that case genotype and genoset insights
 get `grade=None`, `basis="citation tables unavailable (snpedia_references / snpedia_pages
@@ -411,21 +436,15 @@ is defined per lens in §7/§8.
 
 ### 5. Call confidence (genotype insights)
 
-`CallQuality` comes from the genome row that produced the match: `dp`, `gq`, `filter`.
-`low_confidence = (filter not in (None, "PASS")) or (dp is not None and dp < 10) or (gq is
-not None and gq < 20)`, thresholds as module constants `_DP_MIN=10`, `_GQ_MIN=20` in
-tools.py (the values proposed in `genotype-confidence.spec.md`). `None` dp/gq mean unknown,
-not high quality: `low_confidence` stays False and the nulls stay visible. A low-confidence
-insight gets caveat `low_confidence_call`. `filter` is always `PASS` on stored rows; it is
-returned anyway so the field means the same thing if ingest ever stores non-PASS rows.
-If the genome `variants` table lacks `dp`/`gq` (`_has_columns`), those fields are null.
+`CallQuality` comes from the genome row that produced the match. The current
+upload schema requires `dp`, `gq` and `filter`. Missing measurements remain
+NULL. A missing column requires reprocessing the original VCF.
 
-**Relation to `genotype-confidence.spec.md`:** `discover` implements the `dp`/`gq`/`filter`
-/`low_confidence` design **for its own envelope only**. That backlog spec (adding the fields
-and `min_dp`/`pass_only` to `Finding`/`query_findings`) stays in `backlog/`, unbuilt,
-and unaffected; if it is later built, it should reuse the same `_DP_MIN`/`_GQ_MIN` constants
-and the low-confidence predicate introduced here. Update its status line only to say
-`discover` carries the same signal.
+`discover` and `query_findings` use the same low-confidence predicate.
+A non-PASS filter, a malformed count, depth below 10 or genotype quality
+below 20 triggers it. A NULL measurement alone leaves confidence unknown
+and does not trigger the flag. Low-confidence insights carry the
+`low_confidence_call` caveat.
 
 ### 6. Shared candidate helper (the one touch on existing code)
 
@@ -436,16 +455,13 @@ into `_carried_genotypes(rsid, gene, chrom, min_mag, max_mag, repute)` returning
 `(pairs, blocks, n_candidates)` where `pairs` is `[(Finding, genome_row), ...]`, `blocks`
 the LD blocks and `n_candidates` the number of `genotype_attrs` candidate rows before the
 genome join. `_query_findings` calls it and uses `[f for f, _ in pairs]`. The genome column
-list gains `dp,gq` (guarded by `_has_columns`). Two behaviours the extraction must preserve,
+list includes `dp,gq`. Two behaviours the extraction must preserve,
 checkable beyond "tests pass":
 
-1. **Early return.** `_query_findings` today returns `FindingsOut(total_matches=0,
-   findings=[], clumped=clump)` when the candidate set is empty, *before* genosets are
-   added (tools.py:1113). The helper returns `([], blocks, 0)` in that case and
-   `_query_findings` keeps the early return keyed on `n_candidates == 0` (not on empty
-   `pairs`: candidates that match no genome row still fall through to genoset/pmid
-   handling as today). A test with a filter matching no `genotype_attrs` row but a firing
-   genoset asserts the response is still empty.
+1. **Independent genoset filtering.** Whole-genome searches evaluate qualifying
+   genosets even when no single-site annotation passes the same magnitude or repute
+   filter. Only `rsid`, `gene` or `chrom` searches can return early on zero single-site
+   candidates, because these filters exclude multi-site rules.
 2. **`kw_snpedia`.** The keyword is not a helper parameter (candidates are deliberately
    filtered *without* it). `_query_findings` computes `kw_snpedia =
    _snpedia_keyword_rsids(sn, keyword) if _terms(keyword) else None` itself on its own
@@ -490,8 +506,11 @@ that rarity could not be computed; it does not fall back to magnitude order sile
 its constituent genotypes). v1 does not de-duplicate them; the genoset's `title` comes from
 its own SNPedia summary and is distinct from the genotype's. Noted as a known overlap.
 
-**Clumping.** After eligibility, run `_assign_clumps` over the genotype `Finding`s (reusing
-`_load_ld_blocks` via the helper), then keep **one lead per `clump_id`: the first by the
+**Clumping.** Select the caller's population or the inferred population. EUR is
+the default only when neither is available. If this LD map is missing, keep all
+eligible genotypes and warn in `notes`. A site outside the map remains ungrouped.
+After eligibility, run `_assign_clumps` over the genotype `Finding`s (reusing
+`_load_ld_blocks` via the helper), then keep **one lead per non-null `clump_id`: the first by the
 lens ordering above** (not `_collapse_clumps`, which leads by magnitude). The lead carries
 `clump_size` and, when > 1, caveat `correlated_with_{n-1}_other_findings` so the model does
 not present them as independent. Genosets and PRS are not clumped.
@@ -584,41 +603,25 @@ here because `instructions` may be dropped by clients. Required content:
 | bad `lens` / `min_evidence` / `population` | `ErrorOut` (`GenoscopeError`) listing valid values |
 | `pop_freq` absent or ancestry uncertain, no `population` | rarity null, note; `surprising` returns 0 with a note |
 | caller `population` given but `pop_freq` absent (`_has_table`) | rarity null, population kept as `"caller"`, note naming the missing table (every lens); `surprising` returns 0 with that note, not the "frequency below 5%" text |
-| `pubmed.sqlite` / `evidence_tier` absent | grade null, `min_evidence` not applied, note |
+| `pubmed.sqlite` absent | grade null, `min_evidence` not applied, note |
+| PubMed schema missing required evidence columns | `ErrorOut` recommending a rebuild |
 | `snpedia_references` / `snpedia_pages` absent | grade null (not D), `min_evidence` not applied, note naming the missing citation tables |
-| `ld_blocks` absent | `_assign_clumps` fallback (gene / 500 kb window), as `query_findings` |
-| genome lacks `dp`/`gq` | `call.dp`/`gq` null |
+| LD map absent for selected population | Leave genotypes ungrouped and warn in `notes` |
+| VCF lacks DP or GQ measurements | corresponding `call.dp` or `call.gq` null |
+| Genome database lacks `dp` or `gq` columns | `ErrorOut` recommending reprocessing |
 | `prs.db` absent / not precomputed, lens `polygenic_extremes` | `ErrorOut` (fail loud) |
 | zero results (`total_matches == 0`) | empty `insights`, `withheld_below_evidence`, and a `notes` entry for the cause: evidence withholding (§4), no population for `surprising` (§7), PRS reference mismatch (§4), missing `pop_freq` (§3.2), or otherwise no lens-eligible candidates: `"no candidates for lens '{lens}': {reason}"` with reason `no carried genotype or genoset rated Good with magnitude >= 1` (`good_news`), same with `Bad` (`risks`), `no carried genotype with magnitude >= 1 and a population frequency below 5%` (`surprising`), `no trait in a tail` (`polygenic_extremes`) |
 | empty page, `offset >= total_matches > 0` | empty `insights`; the zero-result cause note (`no candidates for lens ...`) is **not** emitted (not a zero-result case; `total_matches` shows the size). Every other note follows its own rule: the §4 withheld-below-evidence note is emitted when `withheld_below_evidence > 0` (the page is short), and the inferred-population and degradation notes are present as usual, so `notes` need not be empty |
 | genome DB absent | `ErrorOut` as for existing tools (`config.connect_ro`) |
 
-## Files in play
+## Original verification cases
 
-- `mcp_server/schemas.py`: `Rarity`, `Evidence`, `CallQuality`, `Insight`, `BaseRate`,
-  `DiscoverOut`.
-- `mcp_server/tools.py`: `_carried_genotypes` extraction from `_query_findings`;
-  `_discover` + helpers (`_rarity_phrase`, `_grade_from_tiers`, `_snpedia_basis`,
-  `_grade_prs`, `_lens_key`, `_genotype_title`, `_genoset_title`, `_prs_title`, `_why`);
-  the `discover` tool; constants `_DP_MIN`, `_GQ_MIN`, `_DISCOVER_RARE_FREQ`, `_DISCOVER_MIN_MAGNITUDE`,
-  `_DISCOVER_TAIL_PERCENT`, `_DISCOVER_LIMIT_MAX`; helpers also `_trait_key`.
-- `tests/test_discover.py` (new, self-contained fixtures; also holds the two
-  `_carried_genotypes` regression tests of §6, early-return with a firing genoset and the
-  `kw_snpedia` split; do **not** edit
-  `tests/test_tools.py`, which has an unrelated pending merge).
-- After implementation: copy to `specs/implemented/insight-discover.spec.md`; add the tool
-  entry to `specs/mcp.spec.md` §8; one-line note on `genotype-confidence.spec.md`.
-
-## Verification
-
-Tests are hermetic over fixture DBs and run the CI way:
-`GENOSCOPE_USAGE_LOG=off python -m unittest discover -s tests -v` and
-`GENOSCOPE_REQUIRE_AUTH=0 python tests/test_upload.py`. Each test encodes the reason:
+These cases record expectations for the original four lenses.
 
 1. **Regression guard (why the refactor is safe):** the full existing `test_tools.py` /
    `test_prs.py` suites pass unmodified; `query_findings` output shape has no new fields;
-   a filter matching no `genotype_attrs` row still returns `total_matches=0` before
-   genosets are added; a `keyword` query returns the same snpedia/pmid split as before
+   a filter matching no `genotype_attrs` row still returns qualifying genosets
+   in a whole-genome search. A `keyword` query keeps the same snpedia/pmid split
    (`kw_snpedia` computed by the caller).
 2. `surprising` ranks by rarity: a rare, well-supported genotype beats a common
    high-magnitude one; a genotype absent from the pop table is not returned as rare; a
@@ -642,9 +645,11 @@ Tests are hermetic over fixture DBs and run the CI way:
    (`basis` = the exact retracted-only string in §4); a corpus row with NULL `evidence_tier`
    and NULL `retracted` (columns present) -> graded as tier 1 / not retracted (C, no
    TypeError), sorted last in `pmids`, `basis` ending `best is an untyped paper (tier 1)`;
-   `basis` strings asserted exactly per the §4 templates, including the singular `paper`; no
-   `evidence_tier` column, or `evidence_tier` present but no `retracted` column, or an absent
-   `pubmed.sqlite` file -> degraded with no exception and no `ErrorOut`; grade null, `pmids=[]`, and the filter not applied; absent `snpedia_references`/`snpedia_pages` -> grade null (not D), filter not applied, note names the citation tables (item 17). Also:
+   `basis` strings asserted exactly per the §4 templates, including the singular `paper`.
+   Missing `evidence_tier` or `retracted` columns produce a PubMed schema error.
+   With no `pubmed.sqlite`, expect null grades, `pmids=[]` and no evidence filtering.
+   Missing `snpedia_references` or `snpedia_pages` also produce null grades with
+   no filtering and a note naming the missing tables (item 17).
    `Evidence.pmids` holds only non-retracted in-corpus PMIDs, ordered tier desc then PMID asc.
    PRS grades: no caveats -> B; `palindromic` alone -> B; `low_coverage` (+/- `palindromic`)
    -> C; `ancestry_flag` alone -> C; a synthetic unknown caveat -> D. PRS `basis` asserted exactly per the §4 template for each of B, both C causes, and D.
@@ -727,9 +732,7 @@ Tests are hermetic over fixture DBs and run the CI way:
   `polygenic_extremes` call returns nothing for them until `min_evidence='C'`; the note says
   why. Panels may be EUR-only (`panel_build_eur.sh`).
 
-## Open questions
-
-All earlier open questions are resolved by `decisions.md` (2026-12-10); none remain.
+## Original design decisions
 
 - **MCP SDK bump:** out of scope. `mcp>=1.30,<2` is already committed on `integration`
   (`68d0fd7`) and ships with this feature in one later pull request; this spec does not
@@ -747,7 +750,7 @@ All earlier open questions are resolved by `decisions.md` (2026-12-10); none rem
 
 ### Calibration (read-only, one genome, `genoscope-rz` deployment; sanity check, not constants)
 
-- Ancestry EUR, confidence 1.0. 1,445 carried findings, 431 with magnitude >= 1; no genoset
+- 1,445 carried findings, 431 with magnitude >= 1; no genoset
   fired, so genoset paths need fixtures. Citation coverage 99.5% of cited PMIDs in corpus;
   grade D comes from pages citing nothing (29 of 431).
 - Grades (magnitude >= 1): A 188, B 96, C 118, D 29. A is common (44%), so the proxy-limit

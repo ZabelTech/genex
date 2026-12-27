@@ -48,10 +48,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from datetime import datetime, timezone
+from functools import partial
 from itertools import islice
+from typing import NotRequired, TypedDict
 
 import ncbi_eutils as ncbi
+from mcp_server.artifacts import Counts
 
 IDCONV = "https://www.ncbi.nlm.nih.gov/pmc/utils/idconv/v1.0/"
 USER_AGENT = "pmc_fulltext/1.0 (+https://github.com/; stdlib urllib)"
@@ -127,26 +131,59 @@ def read_sqlite_pmids(path: str) -> list[tuple[str, str | None]]:
 
 
 # ─── PMID -> PMCID via the ID Converter ───────────────────────────────────
+def _pmcid_record(record: object, requested: set[str]) -> tuple[str, str | None] | None:
+    if not isinstance(record, dict):
+        return None
+    pmid = str(record.get("pmid") or record.get("requested-id"))
+    if pmid not in requested:
+        return None
+    identifier: object = record.get("pmcid")
+    if identifier not in (None, ""):
+        if isinstance(identifier, (int, str)) and re.fullmatch(r"(?:PMC)?[0-9]+", str(identifier)):
+            return pmid, str(identifier)
+        return None
+
+    error = record.get("errmsg")
+    status = record.get("status")
+    if error == "not found":
+        return pmid, None
+    if error in (None, "") and (status == "ok" or (status is None and "pmcid" in record)):
+        return pmid, None
+    return None
+
+
+def _decode_pmcids(data: object, batch: list[str]) -> dict[str, str | None]:
+    if not isinstance(data, dict) or data.get("status", "ok") != "ok":
+        return {}
+    records: object = data.get("records")
+    if not isinstance(records, list):
+        return {}
+    requested = set(batch)
+    found: dict[str, str | None] = {}
+    for record in records:
+        decoded = _pmcid_record(record, requested)
+        if decoded is not None:
+            pmid, pmcid = decoded
+            found[pmid] = pmcid
+    return found
+
+
 def resolve_pmcids(pmids: list[str], params: dict[str, str],
-                   interval: float) -> dict[str, str]:
-    """Map PMID -> PMCID for as many as PMC knows. Missing ones are simply absent
-    from the result. A failed batch warns and is skipped."""
-    found: dict[str, str] = {}
+                   interval: float) -> dict[str, str | None]:
+    """Return None for a confirmed miss. Omitted IDs failed resolution."""
+    found: dict[str, str | None] = {}
     for i in range(0, len(pmids), IDCONV_BATCH):
         batch = pmids[i:i + IDCONV_BATCH]
         q = {**params, "ids": ",".join(batch), "idtype": "pmid",
              "versions": "no", "format": "json"}
         url = IDCONV + "?" + urllib.parse.urlencode(q)
         try:
-            data = ncbi.get_json(url, user_agent=USER_AGENT, min_interval=interval)
-        except Exception as e:  # noqa: BLE001 — degrade this batch, keep going
+            data: object = ncbi.get_json(url, user_agent=USER_AGENT, min_interval=interval)
+        except (OSError, http.client.HTTPException, ValueError) as e:
             print(f"WARNING: ID Converter batch failed ({len(batch)} PMIDs): {e}",
                   file=sys.stderr)
             continue
-        for rec in data.get("records", []):
-            pmid, pmcid = rec.get("pmid"), rec.get("pmcid")
-            if pmid and pmcid:
-                found[str(pmid)] = str(pmcid)
+        found.update(_decode_pmcids(data, batch))
     return found
 
 
@@ -161,10 +198,10 @@ def extract_license(article: ET.Element) -> tuple[str | None, str | None]:
     lic = article.find(".//permissions/license")
     if lic is None:
         return None, None
-    url = (lic.get(f"{_XLINK}href")
-           or (lic.findtext(f"{_ALI}license_ref") or None)
-           or (lic.find(f"{_ALI}license_ref").get(f"{_XLINK}href")
-               if lic.find(f"{_ALI}license_ref") is not None else None))
+    reference = lic.find(f"{_ALI}license_ref")
+    url = lic.get(f"{_XLINK}href") or None
+    if not url and reference is not None:
+        url = reference.text or reference.get(f"{_XLINK}href")
     label = lic.get("license-type")
     if not label:
         text = " ".join("".join(p.itertext()) for p in lic.findall("license-p"))
@@ -230,8 +267,8 @@ def _s3_latest_xml_key(pmc: str) -> str | None:
     # happen in practice; not worth a continuation-token loop.
     url = f"{S3_BASE}/?list-type=2&prefix={urllib.parse.quote(pmc + '.')}"
     code, body = _s3_http(url)
-    if code != 200 or not body:
-        return None
+    if code != 200 or not body or not ET.fromstring(body).tag.endswith("ListBucketResult"):
+        raise ValueError(f"S3 listing failed (HTTP {code})")
     best_ver, best_key = -1, None
     for key in re.findall(r"<Key>([^<]+)</Key>", body.decode("utf-8", "replace")):
         m = _S3_VER_RE.match(key)
@@ -263,15 +300,16 @@ def s3_fetch_fulltext(pmcid: str) -> tuple[str, bytes | None, str | None,
         code, raw = _s3_http(f"{S3_BASE}/{urllib.parse.quote(key)}")
     if code != 200 or raw is None:
         return "error", None, None, None, f"S3 HTTP {code}"
-    # Best-effort license; the bytes are saved regardless (bucket == OA).
+    # Reject truncated downloads even on HTTP success.
     lic = lic_url = None
     try:
         root = ET.fromstring(raw)
         article = root if root.tag == "article" else root.find(".//article")
-        if article is not None:
-            lic, lic_url = extract_license(article)
+        if article is None:
+            return "error", None, None, None, "no article"
+        lic, lic_url = extract_license(article)
     except ET.ParseError:
-        pass
+        return "error", None, None, None, "invalid XML"
     return "downloaded", raw, lic, lic_url, None
 
 
@@ -293,13 +331,120 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 """
 
 
-def record(conn: sqlite3.Connection, row: dict) -> None:
+class _ManifestRow(TypedDict):
+    pmid: str
+    pmcid: str | None
+    status: str
+    fetched_utc: str
+    format: NotRequired[str]
+    path: NotRequired[str]
+    license: NotRequired[str | None]
+    license_url: NotRequired[str | None]
+    bytes: NotRequired[int]
+    note: NotRequired[str | None]
+
+
+_BackendResult = tuple[str, bytes | None, str | None, str | None, str | None]
+_Article = tuple[_ManifestRow, bytes | None]
+
+
+def record(conn: sqlite3.Connection, row: _ManifestRow) -> None:
     conn.execute(
         "INSERT OR REPLACE INTO fulltext(pmid,pmcid,status,format,path,license,"
         "license_url,bytes,fetched_utc,note) VALUES (?,?,?,?,?,?,?,?,?,?)",
         (row["pmid"], row.get("pmcid"), row["status"], row.get("format"),
          row.get("path"), row.get("license"), row.get("license_url"),
          row.get("bytes"), row["fetched_utc"], row.get("note")))
+
+
+def _read_pmc_inputs(paths: list[str], input_db: str | None
+                     ) -> tuple[dict[str, str | None], set[str]]:
+    """Read deduplicated PMIDs and identify authoritative SQLite assignments."""
+    pmcid_map: dict[str, str | None] = {}
+    sqlite_pmids: set[str] = set()
+    if input_db:
+        for pmid, pmcid in read_sqlite_pmids(input_db):
+            pmcid_map.setdefault(pmid, None)
+            if pmcid:
+                pmcid_map[pmid] = pmcid
+            sqlite_pmids.add(pmid)
+    input_pmids, _ = extract_pmids(read_lines(paths))
+    for pmid in input_pmids:
+        pmcid_map.setdefault(pmid, None)
+    return pmcid_map, sqlite_pmids
+
+
+def _fetch_article(pmid: str, pmcid: str | None, unresolved: bool, now: str,
+                   fetch: Callable[[str], _BackendResult]) -> _Article:
+    """Resolve the outcome for one PMID in a worker, without writing files or SQL."""
+    row: _ManifestRow = {"pmid": pmid, "pmcid": pmcid, "fetched_utc": now, "status": "error"}
+    if unresolved or (pmcid and not re.fullmatch(r"(?:PMC)?[0-9]+", pmcid)):
+        row["note"] = "PMCID resolution failed"
+        return row, None
+    if not pmcid:
+        row["status"] = "no_pmcid"
+        return row, None
+    try:
+        status, raw, license_label, license_url, note = fetch(pmcid)
+    except Exception as e:  # noqa: BLE001 — record the error, keep going
+        row["note"] = str(e)
+        return row, None
+    row.update({"status": status, "license": license_label, "license_url": license_url,
+                "note": note})
+    return row, (raw if status == "downloaded" else None)
+
+
+def _write_article(conn: sqlite3.Connection, outdir: str, article: _Article) -> None:
+    row, raw = article
+    if raw is not None:
+        pmcid = row["pmcid"]
+        assert pmcid is not None
+        fname = f"{pmcid if pmcid.upper().startswith('PMC') else 'PMC' + pmcid}.xml"
+        with open(os.path.join(outdir, fname), "wb") as fh:
+            fh.write(raw)
+        row.update({"format": "jats-xml", "path": fname, "bytes": len(raw)})
+    record(conn, row)
+
+
+def _collect_results(conn: sqlite3.Connection, outdir: str, pmids: list[str], workers: int,
+                     fetch_one: Callable[[str], _Article]) -> dict[str, int]:
+    counts = {"downloaded": 0, "not_open_access": 0, "no_pmcid": 0, "error": 0}
+    done = 0
+    t0 = time.monotonic()
+    n = len(pmids)
+    # Bounded sliding window. Submitting all PMIDs up front and holding their
+    # futures retains every downloaded article's raw XML bytes until the loop
+    # ends, so memory grows with the corpus and OOMs at whole-genome scale
+    # (worker count is irrelevant — it's the retained results, not concurrency).
+    # Keep only ~2x workers in flight; each result is freed as its future is popped.
+    win = max(2, workers) * 2
+    pending = iter(pmids)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        inflight = {ex.submit(fetch_one, p): p for p in islice(pending, win)}
+        while inflight:
+            completed, _ = concurrent.futures.wait(
+                inflight, return_when=concurrent.futures.FIRST_COMPLETED)
+            for fut in completed:
+                inflight.pop(fut)
+                article = fut.result()
+                _write_article(conn, outdir, article)
+                status = article[0]["status"]
+                counts[status] = counts.get(status, 0) + 1
+                done += 1
+                if done % 200 == 0 or done == n:
+                    conn.commit()
+                    rate = done / max(1e-9, time.monotonic() - t0)
+                    print(f"\r  {done}/{n} ({rate:.0f}/s) "
+                          f"downloaded={counts['downloaded']} "
+                          f"oa_no={counts['not_open_access']} "
+                          f"no_pmcid={counts['no_pmcid']} err={counts['error']}",
+                          end="", file=sys.stderr)
+                nxt = next(pending, None)
+                if nxt is not None:
+                    inflight[ex.submit(fetch_one, nxt)] = nxt
+    print(file=sys.stderr)
+
+    return counts
 
 
 # ─── main ──────────────────────────────────────────────────────────────────
@@ -325,26 +470,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--workers", type=int, default=0,
                     help="concurrent fetches (default: 200 for s3, 1 for efetch; "
                          "efetch stays under NCBI's global rate cap regardless)")
+    ap.add_argument("--report", metavar="PATH", help="write JSON item counts")
     args = ap.parse_args(argv)
     workers = args.workers or (S3_WORKERS if args.source == "s3" else 1)
 
-    # Gather {pmid: pmcid_or_None}, deduped by PMID. PMIDs that came from the
-    # metadata DB are recorded so they're treated as authoritative below.
-    pmcid_map: dict[str, str | None] = {}
-    sqlite_pmids: set[str] = set()
     try:
-        if args.from_sqlite:
-            for pmid, pmcid in read_sqlite_pmids(args.from_sqlite):
-                pmcid_map.setdefault(pmid, None)
-                if pmcid:
-                    pmcid_map[pmid] = pmcid
-                sqlite_pmids.add(pmid)
-        stdin_pmids, skipped = extract_pmids(read_lines(args.paths))
+        pmcid_map, sqlite_pmids = _read_pmc_inputs(args.paths, args.from_sqlite)
     except (sqlite3.Error, OSError) as e:
         print(f"ERROR: could not read input: {e}", file=sys.stderr)
         return 2
-    for pmid in stdin_pmids:
-        pmcid_map.setdefault(pmid, None)
 
     pmids = list(pmcid_map)
     if not pmids:
@@ -361,38 +495,24 @@ def main(argv: list[str] | None = None) -> int:
     # idconv pass entirely when metadata (which captures pmcid) ran first; only
     # PMIDs that metadata missed fall through to resolution.
     need = [p for p, c in pmcid_map.items() if not c and p not in sqlite_pmids]
+    unresolved = set(need)
     if need:
         print(f"Resolving PMCIDs for {len(need)} PMID(s) ...", file=sys.stderr)
         for pmid, pmcid in resolve_pmcids(need, params, interval).items():
             pmcid_map[pmid] = pmcid
+            unresolved.discard(pmid)
 
     outdir = args.outdir
     os.makedirs(outdir, exist_ok=True)
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    counts = {"downloaded": 0, "not_open_access": 0, "no_pmcid": 0, "error": 0}
-
     print(f"Fetching full text for {len(pmids)} PMID(s) into {outdir}/ via "
           f"{args.source} ({workers} worker(s)) ...", file=sys.stderr)
 
-    def fetch_one(pmid: str) -> tuple[dict, bytes | None]:
-        """Worker: resolve one PMID's outcome. Returns (manifest_row, xml_bytes).
-        No SQLite/file I/O here — the main thread is the sole writer."""
-        pmcid = pmcid_map[pmid]
-        row = {"pmid": pmid, "pmcid": pmcid, "fetched_utc": now}
-        if not pmcid:
-            row["status"] = "no_pmcid"
-            return row, None
-        try:
-            if args.source == "s3":
-                status, raw, lic, lic_url, note = s3_fetch_fulltext(pmcid)
-            else:
-                status, raw, lic, lic_url, note = fetch_fulltext(
-                    pmcid, params, interval)
-        except Exception as e:  # noqa: BLE001 — record the error, keep going
-            row.update(status="error", note=str(e))
-            return row, None
-        row.update(status=status, license=lic, license_url=lic_url, note=note)
-        return row, (raw if status == "downloaded" else None)
+    fetch = (s3_fetch_fulltext if args.source == "s3"
+             else partial(fetch_fulltext, params=params, interval=interval))
+
+    def fetch_one(pmid: str) -> _Article:
+        return _fetch_article(pmid, pmcid_map[pmid], pmid in unresolved, now, fetch)
 
     conn = sqlite3.connect(os.path.join(outdir, "manifest.sqlite"))
     try:
@@ -400,46 +520,7 @@ def main(argv: list[str] | None = None) -> int:
         conn.execute("PRAGMA synchronous=OFF")
         conn.executescript(DDL)
 
-        done = 0
-        t0 = time.monotonic()
-        n = len(pmids)
-        # Bounded sliding window. Submitting all PMIDs up front and holding their
-        # futures retains every downloaded article's raw XML bytes until the loop
-        # ends, so memory grows with the corpus and OOMs at whole-genome scale
-        # (worker count is irrelevant — it's the retained results, not concurrency).
-        # Keep only ~2x workers in flight; each result is freed as its future is popped.
-        win = max(2, workers) * 2
-        pending = iter(pmids)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-            inflight = {ex.submit(fetch_one, p): p for p in islice(pending, win)}
-            while inflight:
-                completed, _ = concurrent.futures.wait(
-                    inflight, return_when=concurrent.futures.FIRST_COMPLETED)
-                for fut in completed:
-                    inflight.pop(fut)
-                    row, raw = fut.result()
-                    if raw is not None:
-                        pmcid = row["pmcid"]
-                        fname = f"{pmcid if pmcid.upper().startswith('PMC') else 'PMC' + pmcid}.xml"
-                        with open(os.path.join(outdir, fname), "wb") as fh:
-                            fh.write(raw)
-                        row.update(format="jats-xml", path=fname, bytes=len(raw))
-                    record(conn, row)
-                    counts[row["status"]] = counts.get(row["status"], 0) + 1
-                    done += 1
-                    if done % 200 == 0 or done == n:
-                        conn.commit()
-                        rate = done / max(1e-9, time.monotonic() - t0)
-                        print(f"\r  {done}/{n} ({rate:.0f}/s) "
-                              f"downloaded={counts['downloaded']} "
-                              f"oa_no={counts['not_open_access']} "
-                              f"no_pmcid={counts['no_pmcid']} err={counts['error']}",
-                              end="", file=sys.stderr)
-                    nxt = next(pending, None)
-                    if nxt is not None:
-                        inflight[ex.submit(fetch_one, nxt)] = nxt
-        print(file=sys.stderr)
-
+        counts = _collect_results(conn, outdir, pmids, workers, fetch_one)
         conn.executemany("INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)", [
             ("updated_utc", now), ("requested", str(len(pmids))),
             ("backend", args.source),
@@ -465,6 +546,8 @@ def main(argv: list[str] | None = None) -> int:
               "open-access full text, verify the PMC XML format (namespace?).",
               file=sys.stderr)
 
+    Counts(len(pmids), counts["downloaded"], counts["not_open_access"] + counts["no_pmcid"],
+           counts["error"]).write(args.report)
     # Fail loud only if every attempt errored.
     if counts["error"] == len(pmids):
         print("ERROR: all PMIDs errored.", file=sys.stderr)

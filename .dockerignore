@@ -32,3 +32,6 @@ __pycache__/
 
 # Tests aren't needed at runtime
 tests/
+
+# Local test evidence
+test-results/

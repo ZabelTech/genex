@@ -5,6 +5,9 @@ on:
     branches: ["**"]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: tests-${{ github.ref }}
   cancel-in-progress: true
@@ -15,36 +18,64 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v6
+      - uses: ./.github/actions/setup-tests
+
+      - name: Run required suites with loopback only
+        run: tests/offline.sh env TMPDIR="$RUNNER_TEMP" python -m tests.run_suite
+      - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          python-version: "3.12"
-          cache: pip
+          name: required-${{ github.sha }}
+          path: test-results/*.json
+          if-no-files-found: error
 
-      # bcftools/samtools/tabix/bgzip are required by the VCF-ingest tests
-      # (test_upload, test_e2e_ingest); bgzip ships in the tabix package.
-      - name: Install bioinformatics tools
+      - name: Check static scope, lint and types with loopback only
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bcftools samtools tabix
+          tests/offline.sh python -m tests.check_static_scope
+          tests/offline.sh python -m ruff check
+          tests/offline.sh python -m mypy
 
-      - name: Install Python dependencies
+      - name: Check that the tests catch deliberate faults with loopback only
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          tests/offline.sh python -m tests.check_candidate
+          tests/offline.sh python -m tests.check_mutations
 
-      - name: Run tests
-        # Usage logging is on by default (usage-logging.spec.md); disable it so the
-        # suite doesn't write events to data/usage.jsonl (test_usage sets its own path).
-        env:
-          GENOSCOPE_USAGE_LOG: "off"
-        run: python -m unittest discover -s tests -v
+      # A release should not be the first to find out that its pinned client is gone.
+      - uses: ./.github/actions/setup-flyctl
+      - name: Start the release client
+        run: flyctl version
 
-      # test_upload.py uses bare test functions (not unittest.TestCase), so
-      # `unittest discover` does not collect it — run its standalone runner too.
-      # It posts to /upload, which is behind the fail-closed auth gate; these tests
-      # exercise upload behaviour (the gate itself is covered by test_webapp_auth),
-      # so run them with auth disabled — as the local .env does.
-      - name: Run standalone test_upload
-        env:
-          GENOSCOPE_REQUIRE_AUTH: "0"
-        run: python tests/test_upload.py
+  browser:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-tests
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "26.15.0"
+      - name: Install the upload exercise and pinned Chrome for Testing
+        run: |
+          python -m pip install -c constraints.txt -r tests/requirements-browser.txt
+          python -m pip check
+          archive="$RUNNER_TEMP/chrome-linux64.zip"
+          curl --fail --location --silent --show-error --retry 2 --max-time 180 \
+            https://storage.googleapis.com/chrome-for-testing-public/147.0.7727.15/linux64/chrome-linux64.zip -o "$archive"
+          echo "04883e331b31448d6255fa058f0e1c7e8657c004da1f8a1c04eb28855a37ec6c  $archive" | sha256sum --check
+          unzip -q "$archive" -d "$RUNNER_TEMP/browser"
+          browser="$RUNNER_TEMP/browser/chrome-linux64/chrome"
+          test -x "$browser"
+          echo "BROWSER_PATH=$browser" >> "$GITHUB_ENV"
+      - name: Check upload and cleanup in one tab with loopback only
+        run: |
+          tests/offline.sh env TMPDIR="$RUNNER_TEMP" PYTHONPATH="$PWD/tests/isolated:$PWD" PYTHONHASHSEED=37 \
+            python -m tests.test_upload_browser --handlers
+          tests/offline.sh env TMPDIR="$RUNNER_TEMP" PYTHONPATH="$PWD/tests/isolated:$PWD" PYTHONHASHSEED=37 \
+            python -m tests.browser_upload --browser "$BROWSER_PATH" --browser-version Chrome/147.0.7727.15
+
+  # Gate PR merge revisions and every main push with the image probe.
+  # Main also runs the full candidate verification.
+  candidate:
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    uses: ./.github/workflows/candidate.yml

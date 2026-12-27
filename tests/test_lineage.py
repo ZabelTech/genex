@@ -19,10 +19,12 @@ import os
 import re
 import shutil
 import sqlite3
+import tarfile
 import tempfile
 import unittest
 import zipfile
 from contextlib import closing, contextmanager
+from itertools import permutations
 from unittest import mock
 
 try:                      # one module object under both run modes (as test_fun_traits.py)
@@ -31,10 +33,12 @@ except ImportError:
     from tests import test_discover as td
 
 import build_lineage_data as B
-from mcp_server import config, finer_ancestry, lineage as L, tools
+from mcp_server import genome_context, summary_checks, trait_panel
+from mcp_server import config, finer_ancestry, lineage as L, variant_stats
 from mcp_server.schemas import ErrorOut
 from mcp_server.server import mcp
 from mcp_server.tools import discover, genome_summary, infer_ancestry
+from tests import stamp_coverage
 
 for _name in ("genoscope.lineage", "genoscope.panel"):
     logging.getLogger(_name).propagate = False   # expected warnings stay off stderr
@@ -57,15 +61,13 @@ def _read(path, mode="r"):
 
 
 # ── fixtures ──────────────────────────────────────────────────────────────────────────
-def _write_genome(path, rows, *, total_variants=None, autosomes=False, callable=None,
-                  dpgq=True):
+def _write_genome(path, rows, *, total_variants=None, autosomes=False, callable=None):
     """rows: (chrom, pos, ref, alt, gt[, filter[, dp, gq]]). `total_variants` writes the meta
-    value `_looks_like_wgs` reads; `autosomes` adds one row on every autosome."""
+    value `looks_like_wgs` reads; `autosomes` adds one row on every autosome."""
     c = sqlite3.connect(path)
-    extra = ", dp INTEGER, gq INTEGER" if dpgq else ""
-    c.executescript(f"""
+    c.executescript("""
         CREATE TABLE variants (id INTEGER PRIMARY KEY, chrom TEXT, pos INTEGER, rsid TEXT,
-            ref TEXT, alt TEXT, qual REAL, filter TEXT, gt TEXT{extra}, info TEXT);
+            ref TEXT, alt TEXT, qual REAL, filter TEXT, gt TEXT, dp INTEGER, gq INTEGER, info TEXT);
         CREATE INDEX idx_pos ON variants(chrom, pos);""")
     allrows = list(rows)
     if autosomes:
@@ -74,19 +76,17 @@ def _write_genome(path, rows, *, total_variants=None, autosomes=False, callable=
         chrom, pos, ref, alt, gt = r[:5]
         filt = r[5] if len(r) > 5 else "PASS"
         dp, gq = (r[6], r[7]) if len(r) > 7 else (40, 99)
-        if dpgq:
-            c.execute("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt,dp,gq) "
-                      "VALUES (?,?,NULL,?,?,60,?,?,?,?)", (chrom, pos, ref, alt, filt, gt, dp, gq))
-        else:
-            c.execute("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt) "
-                      "VALUES (?,?,NULL,?,?,60,?,?)", (chrom, pos, ref, alt, filt, gt))
-    if total_variants is not None:
-        c.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
-        c.execute("INSERT INTO meta VALUES ('total_variants', ?)", (str(total_variants),))
+        c.execute("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt,dp,gq) "
+                  "VALUES (?,?,NULL,?,?,60,?,?,?,?)", (chrom, pos, ref, alt, filt, gt, dp, gq))
+    c.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+    c.execute("INSERT INTO meta VALUES ('build', 'GRCh37')")
+    count = len(allrows) if total_variants is None else total_variants
+    c.execute("INSERT INTO meta VALUES ('total_variants', ?)", (str(count),))
     if callable is not None:
         c.execute("CREATE TABLE callable_regions (chrom TEXT, start INTEGER, end INTEGER, "
                   "status TEXT, mean_dp REAL)")
         c.executemany("INSERT INTO callable_regions VALUES (?,?,?,?,30.0)", callable)
+        stamp_coverage(c)
     c.commit()
     c.close()
     return path
@@ -107,14 +107,14 @@ class _Base(unittest.TestCase):
         self._paths = (L._MT_PATH, L._Y_PATH, L._ARCHAIC_PATH)
         L._reset_caches()
         finer_ancestry.clear_panel_cache()
-        tools._REF_MISMATCH_LOGGED.clear()
-        tools._PANEL_CACHE = None
+        genome_context.REF_MISMATCH_LOGGED.clear()
+        trait_panel._PANEL_CACHE = None
 
     def tearDown(self):
         L._MT_PATH, L._Y_PATH, L._ARCHAIC_PATH = self._paths
         L._reset_caches()
         finer_ancestry.clear_panel_cache()
-        tools._PANEL_CACHE = None
+        trait_panel._PANEL_CACHE = None
         for k, v in self._prev_env.items():
             if v is None:
                 os.environ.pop(k, None)
@@ -607,6 +607,43 @@ class BuildYTests(unittest.TestCase):
         b, _ = B.build_y(*_tiny_y_inputs(), limits=_TINY_LIMITS)
         self.assertEqual(B.dumps(a), B.dumps(b))
 
+    def test_yfull_reader_rejects_bad_shapes_but_keeps_empty_defaults(self):
+        """Why: a bad source must use the build failure path before emitting a partial tree."""
+        for data, reason in [
+            (None, "node 0 is not an object"),
+            ({"id": 2}, "node 0 has invalid id or snps"),
+            ({"snps": ["a"]}, "node 0 has invalid id or snps"),
+            ({"children": "abc"}, "node 0 has invalid children"),
+            ({"children": [{}, None]}, "node 2 is not an object"),
+        ]:
+            with self.subTest(data=data), self.assertRaisesRegex(B.BuildError, reason):
+                B.read_yfull_tree(data)
+        for root in ({}, {"id": None, "snps": None, "children": None}):
+            self.assertEqual(B.read_yfull_tree(root), _ytree([("Y-Adam", -1, [])]))
+
+    def test_poznik_expected_members_must_be_files(self):
+        """Why: a matching directory name cannot supply a branch or ancestral allele."""
+        branch = "snps.unpolarized.a.txt"
+        ancestral = "snps.global.ancestral.alleles.txt"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "input.tar.gz")
+            for directory in (None, branch, ancestral):
+                with tarfile.open(path, "w:gz") as archive:
+                    for name, body in [(branch, b"3 100 C T ."), (ancestral, b"100 C")]:
+                        member = tarfile.TarInfo(name)
+                        if name == directory:
+                            member.type = tarfile.DIRTYPE
+                            archive.addfile(member)
+                        else:
+                            member.size = len(body)
+                            archive.addfile(member, io.BytesIO(body))
+                if directory is None:
+                    self.assertEqual(B.read_poznik_tar(path), (["3 100 C T ."], "100 C"))
+                else:
+                    with self.subTest(name=directory), self.assertRaisesRegex(
+                            B.BuildError, re.escape(directory) + " is not a readable file"):
+                        B.read_poznik_tar(path)
+
     def test_yfull_version_is_measured(self):
         """Why: the YFull tree updates monthly; the recorded version must be the file's."""
         self.assertEqual(B.check_yfull_version("14.06.0\n"), "14.06.0")
@@ -674,6 +711,43 @@ class PlaceYTests(unittest.TestCase):
 
 # ── maternal line (shipped tree) ──────────────────────────────────────────────────────
 class MaternalTests(_Base):
+    def test_conflicting_maternal_calls_do_not_support_a_mutation(self):
+        tree = _mt()
+        observed = _mrow(8860, "A", "G", "1")
+        for alt, gt, usable in [("G", "0/0", False), ("G", "0/1", False),
+                                ("C", "1", False), ("G", "1/1", True),
+                                ("C", "0", True), ("<NON_REF>", "0/0", True),
+                                ("<NON_REF>", "0/1", False)]:
+            for rows in permutations([observed, _mrow(8860, "A", alt, gt)]):
+                with self.subTest(rows=rows):
+                    result = L.maternal_from_rows(rows, tree)
+                    self.assertEqual(result.profile.used, int(usable))
+                    self.assertEqual("8860G" in result.supporting, usable)
+                    if not usable:
+                        self.assertFalse(result.available)
+
+    def test_disputed_mutation_cannot_favor_the_reference_branch(self):
+        tree = self._mini_tree([["H2a2a1", -1, []], ["A", 0, ["100G"]], ["A1", 1, ["200T"]]],
+                               {"100G": 5.0, "200T": 5.0})
+        shared = _mrow(100, "A", "G")
+        mutation = _mrow(200, "A", "T")
+        self.assertEqual(L.maternal_from_rows([shared], tree).haplogroup, "A")
+        self.assertEqual(L.maternal_from_rows([shared, mutation], tree).haplogroup, "A1")
+        for gt in ("1/1", "0/1"):
+            for rows in permutations([shared, _mrow(200, "A", "T", gt), _mrow(200, "A", "T", "0/0")]):
+                result = L.maternal_from_rows(rows, tree)
+                self.assertFalse(result.available)
+                self.assertIn("Conflicting", result.reason)
+                self.assertEqual(result.profile.used, 1)
+                self.assertIsNone(result.haplogroup)
+        # A filtered row, an unweighted mutation or an ignored hotspot cannot
+        # suppress a placement that rests on independent evidence.
+        for extra in [[_mrow(200, "A", "T", "0/0", filt="q10")],
+                      [_mrow(300, "A", "G"), _mrow(300, "A", "G", "0/0")],
+                      [_mrow(16519, "A", "C"), _mrow(16519, "A", "C", "0/0")]]:
+            result = L.maternal_from_rows([shared, mutation, *extra], tree)
+            self.assertEqual(result.haplogroup, "A1")
+
     def test_empty_profile_scores_rcrs_root_but_section_never_does(self):
         """Why: the rCRS is H2a2a1, so an empty call set scores H2a2a1 at 0.5; reporting that
         for a genome with no chrM rows would invent a haplogroup."""
@@ -682,11 +756,36 @@ class MaternalTests(_Base):
         self.assertEqual((t.names[top], score), ("H2a2a1", 0.5))
         self.genome([("1", 100, "A", "G", "0/1")])
         with closing(config.connect_ro("genome")) as gn:
-            sec = L._section_maternal(gn, L._Ctx(population=None, fun_ctx=L._FunCtx()))
+            sec = L._section_maternal(
+                gn, L._Ctx(population=None, fun_ctx=genome_context.GenotypeContext()))
         self.assertFalse(sec.available)
         self.assertIsNone(sec.haplogroup)
         self.assertIn("no mitochondrial", sec.reason)
         self.assertIsNone(sec.profile)
+
+    def test_unweighted_mutation_alone_cannot_name_the_reference_lineage(self):
+        # A nonempty profile can carry exactly as much evidence as an empty one.
+        tree = _mt()
+        self.assertNotIn("1A", tree.weights)
+        out = L.maternal_from_rows([_mrow(1, "G", "A")], tree)
+        self.assertFalse(out.available)
+        self.assertIn("weighted", out.reason)
+        self.assertEqual(out.profile.used, 1)
+        self.assertEqual(out.path, [])
+        self.assertIsNone(out.haplogroup)
+        self.assertIsNone(out.runner_up)
+        self.assertIsNone(out.confidence)
+
+    def test_weighted_marker_must_support_the_winning_node(self):
+        # A weighted mutation outside the winning node cannot rescue a match
+        # that consists entirely of unweighted mutations.
+        tree = self._mini_tree([["H2a2a1", -1, []], ["U", 0, ["100G"]],
+                                ["V", 0, ["200T"]]], {"200T": 5.0, "300G": 4.0})
+        out = L.maternal_from_rows([_mrow(100, "A", "G"), _mrow(300, "A", "G")], tree)
+        self.assertFalse(out.available)
+        self.assertIsNone(out.haplogroup)
+        supported = L.maternal_from_rows([_mrow(200, "A", "T")], tree)
+        self.assertEqual(supported.haplogroup, "V")
 
     HAPLOGROUPS = ("H1", "U5a1", "L0a1", "B4", "A2", "J1c", "K1a", "T2b")
 
@@ -822,6 +921,18 @@ class MaternalTests(_Base):
         self.assertEqual(out.profile.skipped_unparseable, 2)
         self.assertEqual(out.uncertain_heterozygous, [])
         self.assertIn("8860G", out.missing_expected)
+
+    def test_unsupported_ploidy_cannot_supply_a_maternal_marker(self):
+        tree = _mt()
+        rows = [r for r in _rows_from_tokens(_expected(tree, "H1"), tree.rcrs)
+                if r["pos"] != 8860]
+        for gt in ("1/1/1", "1|1|1", "0/1/1", "-1/-1"):
+            with self.subTest(gt=gt):
+                out = L.maternal_from_rows(rows + [_mrow(8860, "A", "G", gt)], tree)
+                self.assertEqual(out.profile.skipped_unparseable, 1)
+                self.assertIn("8860G", out.missing_expected)
+        haploid = L.maternal_from_rows(rows + [_mrow(8860, "A", "G", "1")], tree)
+        self.assertIn("8860G", haploid.supporting)
 
     def test_truncated_lists_state_the_total(self):
         """Why: a cut list must never be silent (Rule 11)."""
@@ -1012,6 +1123,27 @@ class MaternalTests(_Base):
         self.assertEqual(tracked.confidence, "high")
         self.assertFalse([c for c in tracked.caveats if "capped at low" in c])
 
+    def test_whole_genome_signal_cannot_override_contradictory_chrM_coverage(self):
+        tree = _mt()
+        rows = _rows_from_tokens(_expected(tree, "H1"), tree.rcrs)
+        calls = [("chrM", r["pos"], r["ref"], r["alt"], r["gt"]) for r in rows]
+        # 10 is a weighted marker on a competing branch, absent from H1.
+        # 1 is unscored. Silence there has no bearing on the placement.
+        for track, confidence in [
+                ([("MT", 1, 16569, "no_coverage")], "low"),
+                ([("chrM", 10, 10, "low_coverage")], "low"),
+                ([("M", 10, 10, "filtered")], "low"),
+                ([("chrMT", 1, 1, "no_coverage")], "high"),
+                ([("chr1", 1, 16569, "no_coverage")], "high"),
+                ([("MT", 1, 16569, "callable")], "high")]:
+            with self.subTest(track=track):
+                self.genome(calls, autosomes=True, total_variants=2_000_000, callable=track)
+                out = self.tool().maternal
+                self.assertEqual((out.haplogroup, out.score), ("H1", 1.0))
+                self.assertEqual(out.confidence, confidence)
+                self.assertEqual(L.MT_UNVERIFIED_REFERENCE_CAVEAT in out.caveats,
+                                 confidence == "low")
+
     def test_section_reads_prefixed_and_unprefixed_contigs(self):
         """Why: production stores `chrM`; fixtures and other uploads use `MT` or `M`."""
         t = _mt()
@@ -1178,6 +1310,20 @@ class PaternalTests(_Base):
 
     MALE = [_der("b1"), _der("c1"), _der("c2"), _der("d1"), _der("d2"), _der("d3")]
 
+    def test_conflicts_cannot_count_as_observed_or_assumed_y_markers(self):
+        pos = M["d1"][1]
+        base = self.MALE[:3] + [_der("d2"), _der("d3")] + _filler()
+        for alt, gt, usable in [("G", "0/0", False), ("C", "1", False),
+                                ("G", "1/1", True), ("C", "0/0", True),
+                                ("<NON_REF>", "0", True), ("<NON_REF>", "1", False)]:
+            for rows in permutations([_der("d1", gt="1"), ("Y", pos, "A", alt, gt)]):
+                with self.subTest(rows=rows):
+                    result = self.paternal(base + list(rows), callable=[("Y", pos, pos, "callable")])
+                    step = next(s for s in result.path if s.haplogroup == "B1a")
+                    self.assertEqual((step.derived_called, step.derived_assumed, step.no_call_count),
+                                     (2 + usable, 0, int(not usable)))
+                    self.assertEqual(result.stats.nonhet_calls_in_mask, len(base) + usable)
+
     def test_path_places_at_the_deepest_reportable_node(self):
         """Why: the walk must reach the deepest well-supported branch and word it as a branch,
         never a leaf; c3 (ref is derived) has no row, which off-WGS is no_call."""
@@ -1238,10 +1384,12 @@ class PaternalTests(_Base):
         with closing(config.connect_ro("genome")) as gn:
             seen = []
             gn.set_trace_callback(seen.append)
-            sec = L._section_paternal(gn, L._Ctx(population=None, fun_ctx=L._FunCtx(),
-                                                 has_track=True))
+            sec = L._section_paternal(
+                gn, L._Ctx(population=None, fun_ctx=genome_context.GenotypeContext(),
+                           has_track=True))
             gn.set_trace_callback(None)
-        hits = [s for s in seen if "callable_regions" in s and "sqlite_master" not in s]
+        hits = [s for s in seen if "callable_regions" in s and "sqlite_master" not in s
+                and "callable_regions_meta" not in s]
         self.assertLessEqual(len(hits), len(L._Y_CHROMS), hits)   # one read per spelling
         self.assertTrue(sec.available, sec.reason)
         self.assertEqual(sec.haplogroup, "B1a")
@@ -1249,19 +1397,19 @@ class PaternalTests(_Base):
 
     def test_bulk_track_lookup_answers_what_the_per_site_probe_would(self):
         """Why: D17 is a speed fix, not a behaviour change: the bulk read must give exactly
-        `_callable_status`'s answer, including its preference for a `callable` interval where
-        several overlap and its contig-spelling order."""
-        from mcp_server.tools import _callable_status
+        `callable_status`'s answer on validated non-overlapping intervals, including
+        at boundaries and across chromosome spellings."""
+        from mcp_server.coverage import callable_status
         cov = [("chrY", 3_000_100, 3_000_200, "callable"),
                ("chrY", 3_000_300, 3_000_400, "no_coverage"),
-               ("chrY", 3_000_150, 3_000_250, "no_coverage"),     # overlaps a callable one
+               ("chrY", 3_000_201, 3_000_250, "no_coverage"),
                ("Y", 3_000_500, 3_000_600, "callable")]
         self.genome(_filler(), callable=cov)
         with closing(config.connect_ro("genome")) as gn:
             track = L._y_track(gn, MASK)
             for pos in (3_000_099, 3_000_100, 3_000_200, 3_000_250, 3_000_350, 3_000_450,
                         3_000_550, 3_000_700):
-                probe = _callable_status(gn, [("Y", pos), ("chrY", pos)])
+                probe = callable_status(gn, [("Y", pos), ("chrY", pos)])
                 self.assertEqual(L._y_track_status(track, pos),
                                  probe[0] if probe else None, pos)
 
@@ -1449,6 +1597,15 @@ class PaternalTests(_Base):
         self.assertEqual(p.stats.nonhet_calls_in_mask, 0)
         self.assertIsNone(p.haplogroup)
 
+    def test_placeholders_and_unusable_genotypes_cannot_lift_the_y_evidence_floor(self):
+        for alt, gt in (("G", "1/1/1"), ("G", "-1/-1"), (".", "1"),
+                        ("<NON_REF>", "1/1"), ("<*>", "1"), ("*", "1")):
+            with self.subTest(alt=alt, gt=gt):
+                extra = [("chrY", FILLER_BASE + i, "A", alt, gt) for i in range(1000)]
+                result = self.paternal(self.MALE + extra)
+                self.assertFalse(result.available)
+                self.assertEqual(result.stats.nonhet_calls_in_mask, len(self.MALE))
+
     # R's markers can be observed (the reference carries the ancestral base); R1's cannot
     # (the reference already carries the derived base), so R1 is only ever assumed derived.
     R_OBSERVABLE = [("q1", 3_000_701, "C", "C", "T"), ("q2", 3_000_702, "C", "C", "T"),
@@ -1594,7 +1751,7 @@ class PaternalTests(_Base):
                    for i in range(40)])
 
     def test_sex_check_answers_without_the_full_table_aggregate(self):
-        """Why: D28 - `tools._variant_stats` is one grouped scan over every row of the
+        """Why: D28 - `variant_stats.variant_stats` is one grouped scan over every row of the
         genome, and on the real 85-million-row genome it cost 14.6 s of a 17.4 s
         `lineage()` call, to answer two questions about chrX and chrY whose own marker work
         costs 0.1 s. With no precomputed statistics the section answers them from bounded
@@ -1602,16 +1759,18 @@ class PaternalTests(_Base):
         path = self.genome(self.MALE + _filler() + self.SEX_ROWS)
         with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as gn:
             gn.row_factory = sqlite3.Row
-            _, sx_full, _, _ = L._fold_stats(tools._variant_stats(gn))
+            _, sx_full, _ = variant_stats.fold_stats(
+                variant_stats.variant_stats(gn), no_rsid_note=summary_checks.NO_RSID_NOTE)
             sx_cheap, sampled = L._sex_inputs_bounded(gn)
             self.assertFalse(sampled)          # this fixture fits in the sample: exact
             for k, v in sx_full.items():          # every input the sex check reads
                 self.assertEqual(sx_cheap[k], v, k)
-            self.assertEqual(L._sex_check(sx_cheap, None), L._sex_check(sx_full, None))
+            self.assertEqual(summary_checks.sex_check(sx_cheap, None),
+                             summary_checks.sex_check(sx_full, None))
         # and the aggregate is not reachable from this module at all
-        self.assertFalse(hasattr(L, "_variant_stats"),
+        self.assertFalse(hasattr(L, "variant_stats"),
                          "lineage must not hold a reference to the full-table aggregate")
-        with mock.patch.object(tools, "_variant_stats",
+        with mock.patch.object(variant_stats, "variant_stats",
                                side_effect=AssertionError("full-table aggregate called")):
             p = self.paternal(self.MALE + _filler() + self.SEX_ROWS)
         self.assertEqual(p.y_check.y_calls, 1006)      # 6 markers + 1,000 filler rows
@@ -1621,15 +1780,13 @@ class PaternalTests(_Base):
         """Why: D28 - the cheap path is for genomes with nothing precomputed; where
         `genome_summary` has already stored the statistics they are exact and paid for, so
         they are used and the sampled path is not."""
-        from mcp_server import tools
         self.genome(self.MALE + _filler() + self.SEX_ROWS)
         path = os.environ["GENOME_DB"]
         with sqlite3.connect(path) as w:
             w.row_factory = sqlite3.Row
-            stats = tools._variant_stats(w)
-            stats["stats_version"] = tools.STATS_VERSION
+            stats = variant_stats.variant_stats(w)
+            stats["stats_version"] = variant_stats.STATS_VERSION
             stats["row_count"] = w.execute("SELECT count(*) FROM variants").fetchone()[0]
-            w.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
             w.execute("INSERT OR REPLACE INTO meta VALUES ('genome_summary_stats', ?)",
                       (json.dumps(stats),))
         with mock.patch.object(L, "_sex_inputs_bounded",
@@ -1670,10 +1827,9 @@ class PaternalTests(_Base):
         `build_genome_summary.py` does."""
         with sqlite3.connect(path) as w:
             w.row_factory = sqlite3.Row
-            stats = tools._variant_stats(w)
+            stats = variant_stats.variant_stats(w)
             stats["row_count"] = w.execute(
                 "SELECT count(*) FROM variants").fetchone()[0] + bump_rows
-            w.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
             w.execute("INSERT OR REPLACE INTO meta VALUES ('genome_summary_stats', ?)",
                       (json.dumps(stats),))
         return stats
@@ -1692,27 +1848,30 @@ class PaternalTests(_Base):
             gn.row_factory = sqlite3.Row
             seen = []
             gn.set_trace_callback(seen.append)
-            self.assertIsNotNone(tools._stored_stats(gn, raw))        # fresh: accepted
+            self.assertIsNotNone(variant_stats.stored_stats(gn, raw))        # fresh: accepted
             self.assertFalse([s for s in seen if "count(*) from variants" in
                               " ".join(s.split()).lower()], seen)
             # a wrong row count is still stale, in both directions
-            self.assertIsNone(tools._stored_stats(gn, json.dumps(
+            self.assertIsNone(variant_stats.stored_stats(gn, json.dumps(
                 dict(stats, row_count=stats["row_count"] + 1))))
-            self.assertIsNone(tools._stored_stats(gn, json.dumps(
+            self.assertIsNone(variant_stats.stored_stats(gn, json.dumps(
                 dict(stats, row_count=stats["row_count"] - 1))))
-            self.assertIsNone(tools._stored_stats(gn, json.dumps(
+            self.assertIsNone(variant_stats.stored_stats(gn, json.dumps(
                 dict(stats, row_count=None))))
-            self.assertIsNone(tools._stored_stats(gn, json.dumps(
-                dict(stats, stats_version=tools.STATS_VERSION + 1))))
+            self.assertIsNone(variant_stats.stored_stats(gn, json.dumps(
+                dict(stats, stats_version=variant_stats.STATS_VERSION + 1))))
         # a row appended after the statistics were stored: detected
         with sqlite3.connect(path) as w:
             w.execute("INSERT INTO variants(chrom,pos,ref,alt,gt) VALUES ('1',99,'A','G','0/1')")
+            w.execute("UPDATE meta SET value=? WHERE key='total_variants'", (stats["row_count"]+1,))
+        fresh = self._store_stats(path)
         with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as gn:
             gn.row_factory = sqlite3.Row
-            self.assertIsNone(tools._stored_stats(gn, raw))
-            # and the statistics for the new state are accepted again
-            self.assertIsNotNone(tools._stored_stats(gn, json.dumps(
-                dict(stats, row_count=stats["row_count"] + 1))))
+            self.assertIsNone(variant_stats.stored_stats(gn, raw))
+            # Updating only the total leaves stale per-contig counts.
+            self.assertIsNone(variant_stats.stored_stats(gn, json.dumps(
+                dict(stats, row_count=fresh["row_count"]))))
+            self.assertEqual(variant_stats.stored_stats(gn, json.dumps(fresh)), fresh)
 
     def test_the_recorded_upload_count_is_the_free_witness(self):
         """Why: D30 - `meta.total_variants` is written by the uploader in the same
@@ -1729,7 +1888,7 @@ class PaternalTests(_Base):
             gn.row_factory = sqlite3.Row
             seen = []
             gn.set_trace_callback(seen.append)
-            self.assertFalse(tools._row_count_matches(gn, stats["row_count"]))
+            self.assertFalse(variant_stats.row_count_matches(gn, stats["row_count"]))
             self.assertFalse([s for s in seen if "from variants" in s.lower()], seen)
         with closing(sqlite3.connect(path)) as w:            # agreeing again: accepted
             w.execute("INSERT OR REPLACE INTO meta VALUES ('total_variants', ?)",
@@ -1737,7 +1896,7 @@ class PaternalTests(_Base):
             w.commit()
         with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as gn:
             gn.row_factory = sqlite3.Row
-            self.assertTrue(tools._row_count_matches(gn, stats["row_count"]))
+            self.assertTrue(variant_stats.row_count_matches(gn, stats["row_count"]))
 
     def test_statistics_for_a_table_with_gaps_in_its_ids_are_still_checked(self):
         """Why: D30 - `max(rowid)` decides the dense table every upload produces, but it is
@@ -1749,13 +1908,14 @@ class PaternalTests(_Base):
             w.execute("DELETE FROM variants WHERE rowid IN (2, 4, 6)")
             n = w.execute("SELECT count(*) FROM variants").fetchone()[0]
             m = w.execute("SELECT max(rowid) FROM variants").fetchone()[0]
+            w.execute("UPDATE meta SET value=? WHERE key='total_variants'", (n,))
         self.assertNotEqual(n, m)                       # gaps: the cheap fact cannot decide
         with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as gn:
             gn.row_factory = sqlite3.Row
-            self.assertTrue(tools._row_count_matches(gn, n))
-            self.assertFalse(tools._row_count_matches(gn, n + 1))
-            self.assertFalse(tools._row_count_matches(gn, n - 1))
-            self.assertFalse(tools._row_count_matches(gn, 0))
+            self.assertTrue(variant_stats.row_count_matches(gn, n))
+            self.assertFalse(variant_stats.row_count_matches(gn, n + 1))
+            self.assertFalse(variant_stats.row_count_matches(gn, n - 1))
+            self.assertFalse(variant_stats.row_count_matches(gn, 0))
 
     def test_the_one_stale_state_the_bounded_check_cannot_see(self):
         """Why: D30 asks for the contract kept, and this is the single place it is narrowed,
@@ -1774,13 +1934,13 @@ class PaternalTests(_Base):
             w.commit()
         with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as gn:
             gn.row_factory = sqlite3.Row
-            self.assertTrue(tools._row_count_matches(gn, before))   # the accepted narrowing
+            self.assertTrue(variant_stats.row_count_matches(gn, before))   # the accepted narrowing
         with closing(sqlite3.connect(path)) as w:
             w.execute("DELETE FROM variants WHERE rowid = (SELECT max(rowid) FROM variants)")
             w.commit()
         with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as gn:
             gn.row_factory = sqlite3.Row
-            self.assertFalse(tools._row_count_matches(gn, before))  # still detected
+            self.assertFalse(variant_stats.row_count_matches(gn, before))  # still detected
 
     def test_sex_check_genotype_reads_are_bounded_per_contig(self):
         """Why: D28 - "bounded" has to mean bounded: the genotype column is not in any index,
@@ -1957,6 +2117,17 @@ class ArchaicTests(_Base):
     def item(self, out, id_):
         return next(i for i in out.archaic.items if i.id == id_)
 
+    def test_contradiction_at_an_archaic_tag_is_not_coverage_confirmed(self):
+        for alt, gt, copies in [("C", "0/0", None), ("C", "1/1", None),
+                                ("C", "1|0", 1), ("G", "0/0", 1), ("<*>", "0/0", 1)]:
+            for rows in permutations([("3", 1000, "T", "C", "0/1"), ("chr3", 1000, "T", alt, gt)]):
+                with self.subTest(rows=rows):
+                    out = self.arch([_item()], rows, callable=[("3", 1000, 1000, "callable")])
+                    tag = self.item(out, "synthetic_haplo")
+                    self.assertEqual((tag.copies, tag.basis), (copies, "called" if copies else None))
+                    if copies is None:
+                        self.assertIn("conflicting", tag.reason)
+
     def test_zero_one_two_copies(self):
         """Why: the count of the archaic allele is the whole result for an item."""
         for gt, copies in (("0/0", 0), ("0/1", 1), ("1/1", 2)):
@@ -2017,7 +2188,7 @@ class ArchaicTests(_Base):
         """Why: D16 names observed *and* coverage-confirmed tags as deciding. Here the first
         tag is outside the track (undetermined) and the second is inside it, so the decision
         must come from the second with basis `coverage_confirmed` - never from an assumption
-        (with a track present, `_determine_genotype` never assumes at all)."""
+        (with a track present, `determine_genotype` never assumes at all)."""
         out = self.arch([_two_tag()], [], total_variants=2_000_000, autosomes=True,
                         callable=[("5", 3400, 3600, "callable")])
         it = self.item(out, "synthetic_twotag")
@@ -2079,6 +2250,29 @@ class ArchaicTests(_Base):
         self.assertEqual([i.id for i in out.archaic.items], ["synthetic_haplo"])
         self.assertTrue(any("synthetic_refarch" in n and "bad_source" in n for n in out.notes))
 
+    def test_malformed_tags_and_citations_leave_other_panel_items_available(self):
+        tag, evidence = _item()["snps"][0], _item()["evidence"]
+        cases = [
+            ("bad_snps", _item(snps=[])),
+            ("bad_snps", _item(snps=[{}])),
+            ("bad_snps.rsid", _item(snps=[dict(tag, rsid="unknown")])),
+            ("bad_snps.chrom", _item(snps=[dict(tag, chrom="unknown")])),
+            ("bad_snps.alleles", _item(snps=[dict(tag, ref=tag["alt"])])),
+            ("bad_snps.strand", _item(snps=[dict(tag, strand="-")])),
+            ("bad_snps.archaic_allele", _item(snps=[dict(tag, archaic_allele="both")])),
+            ("bad_evidence", _item(evidence={})),
+            ("bad_evidence", _item(evidence=dict(evidence, phenotype="unknown-grade"))),
+            ("bad_pmids", _item(evidence=dict(evidence, pmids=["11", "11"]))),
+            ("bad_caveats", _item(caveats=[" "])),
+            ("bad_curator_note", _item(curator_note=" ")),
+        ]
+        for reason, broken in cases:
+            with self.subTest(reason=reason, broken=broken):
+                out = self.arch([broken, _item()], [("3", 1000, "T", "C", "0/1")])
+                self.assertEqual([(i.id, i.copies) for i in out.archaic.items],
+                                 [("synthetic_haplo", 1)])
+                self.assertTrue(any(note.endswith("): " + reason) for note in out.notes), out.notes)
+
     def test_missing_panel_file_is_unavailable_and_population_still_set(self):
         """Why: a missing panel is a server fault reported per section; the other sections
         and the resolved population are unaffected."""
@@ -2095,11 +2289,13 @@ class ArchaicTests(_Base):
         """Why: the inference can be wrong, so the caller's value wins; a bad code fails loud."""
         L._ARCHAIC_PATH = self.write("panel.json", _panel([_item()]))
         self.genome([("3", 1000, "T", "C", "0/1")])
-        with mock.patch.object(L, "_infer_ancestry",
-                               return_value=mock.Mock(superpopulation="AFR")):
-            self.assertEqual(self.tool().population, "AFR")
-            self.assertEqual(self.tool().population_source, "inferred")
+        with mock.patch.object(L, "infer_population",
+                               return_value=mock.Mock(superpopulation="AFR")) as infer:
+            inferred = self.tool()
+            self.assertEqual(inferred.population, "AFR")
+            self.assertEqual(inferred.population_source, "inferred")
             self.assertEqual(self.tool("EAS").population, "EAS")
+        infer.assert_called_once_with()
         err = run(L.lineage(population="EURO"))
         self.assertIsInstance(err, ErrorOut)
         self.assertIn("AFR, AMR, EAS, EUR, SAS", err.message)
@@ -2226,8 +2422,8 @@ class ArchaicTests(_Base):
         self.assertIn("%", _read(SHIPPED_ARCHAIC))
         self.assertNotIn("curator_note", text)
         # every refusal text the module can produce, scanned directly
-        chk0 = L.YCheck(y_detected=False, y_calls=0, y_calls_min=L.Y_CALLS_MALE_MIN)
-        chk1 = L.YCheck(y_detected=False, y_calls=500, y_calls_min=L.Y_CALLS_MALE_MIN)
+        chk0 = L.YCheck(y_detected=False, y_calls=0, y_calls_min=summary_checks.Y_CALLS_MALE_MIN)
+        chk1 = L.YCheck(y_detected=False, y_calls=500, y_calls_min=summary_checks.Y_CALLS_MALE_MIN)
         st = L.YStats(markers_in_bundle=24_625, derived=160, ancestral=4, no_call=24_461)
         walk = {"walked_path": [0], "counts": [(160, 4, 0)]}
         refusals = [L._paternal_reason_no_y(chk0, True), L._paternal_reason_no_y(chk0, False),
@@ -2279,6 +2475,61 @@ class ArchaicTests(_Base):
 
 # ── tool level ────────────────────────────────────────────────────────────────────────
 class ToolTests(_Base):
+    def test_missing_panels_keep_section_defaults_and_y_check(self):
+        """Why: a missing panel must not look like a negative result or hide the Y check."""
+        self.genome([])
+        L._MT_PATH, L._Y_PATH, L._ARCHAIC_PATH = [
+            os.path.join(self.tmp, name) for name in ("mt", "y", "archaic")]
+        out = run(L.lineage(population=" eur "))
+        self.assertEqual((out.population, out.population_source, out.notes), ("EUR", "caller", []))
+        self.assertEqual(out.maternal, L.MaternalSection(
+            reason="the mitochondrial tree bundle (lineage_mt.json) is not available on this server"))
+        self.assertEqual(out.paternal, L.PaternalSection(
+            reason="the paternal-line marker bundle (lineage_y.json) is not available on this server",
+            y_check=L.YCheck(y_detected=False, y_calls=0, y_calls_min=1000)))
+        self.assertEqual(out.archaic, L.ArchaicSection(
+            reason="the archaic-allele panel is not available on this server"))
+        self.assertEqual(out.finer_ancestry, L.FinerAncestrySection(
+            reason=finer_ancestry.REASON_NOT_INSTALLED))
+
+    def test_first_invalid_field_wins_and_only_valid_items_reserve_sites(self):
+        """Why: operators need the same first repair to make for each broken bundle."""
+        self.genome([("3", 1000, "T", "C", "0/1")])
+        mt, _ = B.build_mt(_tiny_files(), expected=_NO_EXPECT)
+        mt.update(weights={"100G": True}, rules=[[[], []]], nodes=[None])
+        y = dict(_y_bundle(), callable_mask=[[True, 1]], nodes=[None])
+        L._MT_PATH = self.write("mt.json", mt)
+        L._Y_PATH = self.write("y.json", y)
+        L._ARCHAIC_PATH = self.write("panel.json", _panel([
+            _item(id="broken", snps=[dict(_item()["snps"][0], pos=True, strand="-")],
+                  frequency={}),
+            _item(sentence="", caveats=[]), _item(), _item(), _item(id="duplicate")]))
+        out = run(L.lineage(population="EUR"))
+        self.assertTrue(out.maternal.reason.endswith("invalid: weight '100G'"))
+        self.assertTrue(out.paternal.reason.endswith("invalid: callable_mask malformed"))
+        self.assertEqual([(i.id, i.copies) for i in out.archaic.items], [("synthetic_haplo", 1)])
+        self.assertEqual(out.notes, [
+            "4 archaic panel items skipped as malformed (broken, synthetic_haplo, "
+            "synthetic_haplo, duplicate): bad_sentence, bad_snps.pos, duplicate_id, duplicate_site"])
+        L._reset_caches()
+        self.write("mt.json", dict(mt, weights={}))
+        self.write("y.json", dict(y, callable_mask=MASK))
+        out = run(L.lineage(population="EUR"))
+        self.assertTrue(out.maternal.reason.endswith("invalid: rule 0"))
+        self.assertTrue(out.paternal.reason.endswith("invalid: node 0"))
+
+    def test_filtered_y_rows_and_split_calls_keep_their_own_classification(self):
+        """Why: a dropped row cannot take a usable sibling's place or lower its quality."""
+        self.genome(_filler() + [_der("a1", filt="FAIL", dp=1),
+                                ("chrY", M["a1"][1], "C", "G", "0/0", "PASS", 1, 1),
+                                _der("a1"), _der("a2")])
+        L._Y_PATH = self.write("y.json", _y_bundle())
+        p = run(L.lineage(population="EUR")).paternal
+        self.assertEqual(p.haplogroup, "A")
+        self.assertEqual(p.path[-1].derived_markers, ["a1", "a2"])
+        self.assertEqual(p.stats.low_confidence_rows, 0)
+        self.assertEqual(p.stats.nonhet_calls_in_mask, 1002)
+
     def test_finer_ancestry_without_a_panel_says_so_and_claims_nothing(self):
         """Why: the panel is a separate download (D7/D14), so until it is installed the
         section must say that plainly and leave every other field empty rather than offer a
@@ -2319,8 +2570,9 @@ class ToolTests(_Base):
     def test_population_inference_failure_is_noted(self):
         """Why: missing frequencies must be explained, never silent."""
         self.genome([("chrM", 73, "A", "G", "1/1")])
-        with mock.patch.object(L, "_infer_ancestry", side_effect=RuntimeError("x")):
+        with mock.patch.object(L, "infer_population", side_effect=RuntimeError("x")) as infer:
             out = self.tool()
+        infer.assert_called_once_with()
         self.assertIsNone(out.population)
         self.assertTrue(any("population could not be inferred" in n for n in out.notes))
 
@@ -2371,15 +2623,17 @@ class ToolTests(_Base):
             for s in out.next:
                 self.assertNotIsInstance(exec_hook(s), ErrorOut, s)
             self.assertNotIn("infer_ancestry()", self.tool("EUR").next)
-            with mock.patch.object(L, "_has_pop_freq", return_value=False):
+            with mock.patch.object(L, "has_pop_freq", return_value=False) as has_freq:
                 self.assertNotIn("infer_ancestry()", self.tool().next)
-            with mock.patch.object(L, "_load_panel", return_value=mock.Mock(traits=[])):
+            has_freq.assert_called_once_with()
+            with mock.patch.object(L, "load_panel", return_value=mock.Mock(traits=[])) as load:
                 self.assertNotIn("discover(lens='fun')", self.tool().next)
+            load.assert_called_once_with()
             # D23: every genome in this test had no Y, so the `genome_summary()` condition
             # (offered only to show the numbers behind a missing Y signal) was always true
             # and could not fail. A genome whose Y is detected must not get the entry.
             with mock.patch.object(L, "_y_check", return_value=L.YCheck(
-                    y_detected=True, y_calls=5000, y_calls_min=L.Y_CALLS_MALE_MIN)):
+                    y_detected=True, y_calls=5000, y_calls_min=summary_checks.Y_CALLS_MALE_MIN)):
                 withy = self.tool()
             self.assertTrue(withy.paternal.y_check.y_detected)
             self.assertNotIn("genome_summary()", withy.next)
@@ -2649,7 +2903,7 @@ class ToolTests(_Base):
                 self.assertIn(" limit ", one, f"unbounded SUM over variants: {one[:160]}")
 
     def test_no_statement_in_a_call_aggregates_the_whole_variants_table(self):
-        """Why: D28 - a single full-table aggregate (`_variant_stats`, for the chrX/chrY
+        """Why: D28 - a single full-table aggregate (`variant_stats`, for the chrX/chrY
         signal) was 14.6 s of a 17.4 s call on the real genome, and nothing in the result
         said so: the cost is invisible until someone profiles it. This traces every SQL
         statement a whole call issues and fails if any of them scans the table to the end,
@@ -2674,9 +2928,10 @@ class ToolTests(_Base):
         must be decided once per call and shared, not re-derived per section, however cheap
         each derivation has become."""
         self.genome(PaternalTests.MALE + _filler() + PaternalTests.SEX_ROWS)
-        with mock.patch.object(L, "_looks_like_wgs", wraps=L._looks_like_wgs) as probe:
+        with mock.patch.object(genome_context, "looks_like_wgs",
+                               wraps=genome_context.looks_like_wgs) as probe:
             out = self.tool()
-        self.assertLessEqual(probe.call_count, 1, "the WGS flag was derived more than once")
+        probe.assert_called_once()
         self.assertTrue(out.maternal.available or out.maternal.reason)
 
     def test_registered_with_a_short_honest_description(self):

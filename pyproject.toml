@@ -1,0 +1,41 @@
+[tool.ruff]
+target-version = "py312"
+include = ["*.py", "mcp_server/**/*.pyi", "mcp_oauth/**/*.pyi", "pyliftover/**/*.pyi"]
+respect-gitignore = false
+# Ruff's "*.py" also matches nested files. Anchor exclusions at the root so
+# future server subpackages with these names are still checked.
+exclude = [
+    "./.claude",
+    "./.git",
+    "./.github",
+    "./.mypy_cache",
+    "./.ruff_cache",
+    "./.venv",
+    "./build",
+    "./data",
+    "./dist",
+    "./docs",
+    "./evals",
+    "./ref",
+    "./research",
+    "./skills",
+    "./specs",
+    "./templates",
+    "./test-results",
+    "./tests",
+    "./uploads",
+    "__pycache__",
+]
+
+[tool.ruff.lint]
+select = ["F", "B", "C901"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 20
+
+[tool.mypy]
+python_version = "3.12"
+files = ["*.py", "mcp_server", "mcp_oauth", "pyliftover"]
+follow_imports = "silent"
+disallow_untyped_defs = true
+check_untyped_defs = true

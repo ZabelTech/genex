@@ -92,8 +92,9 @@ markers_used }`, and let other tools read the inferred population.
 
 - `build_pop_freq.py` / `build_aim_panel.py` (new) — ingest per-population AFs and
   the AIM reference frequencies into `data/`.
-- `mcp_server/tools.py` — `infer_ancestry`; frequency annotation in
-  `_query_findings` (reuse the position join).
+- `mcp_server/tools.py` registers `infer_ancestry`. Its worker in `mcp_server/ancestry.py`
+  adds follow-up calls to the estimate from `mcp_server/ancestry_inference.py`.
+  `mcp_server/findings.py` adds frequency annotations using the position join.
 - `mcp_server/schemas.py` — `AncestryOut`, `Finding.population_af`/`frequency_flag`.
 - `mcp.spec.md` §8/§17 — add local ancestry + frequency tools; keep external gnomAD
   deferred.

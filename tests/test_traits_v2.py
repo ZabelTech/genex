@@ -12,7 +12,6 @@ import asyncio
 import copy
 import itertools
 import json
-import logging
 import os
 import sqlite3
 import unittest
@@ -23,9 +22,11 @@ try:
 except ImportError:
     from tests import test_fun_traits as tf
 
-from mcp_server import tools
+from mcp_server import genome_context, trait_panel
+from mcp_server import config, discovery
 from mcp_server.schemas import DiscoverOut
 from mcp_server.tools import discover
+from tests import stamp_coverage
 
 ROOT = tf.ROOT
 VERIFIED = os.path.join(ROOT, "specs", "traits-v2", "panel.verified.json")
@@ -108,7 +109,7 @@ class ModelCase(tf.FunCase):
                     pop_freq=None, prefix=False):
         self.world(SHIP if panel is None else panel, rows=rows, wgs=wgs, freq=freq,
                    pop_freq=bool(freq) if pop_freq is None else pop_freq)
-        p = mock.patch.object(tools, "_INDEL_EVIDENCE_MIN", 1)
+        p = mock.patch.object(genome_context, "INDEL_EVIDENCE_MIN", 1)
         p.start()
         self.addCleanup(p.stop)
         if indel:
@@ -122,7 +123,7 @@ class ModelCase(tf.FunCase):
             g.execute("UPDATE variants SET chrom='chr'||chrom")
             g.commit(); g.close()
 
-    def set_rows(self, rows, callable=None):
+    def set_rows(self, rows, callable=None, source="provided"):
         g = sqlite3.connect(self.paths["genome"])
         g.execute("DELETE FROM variants WHERE rsid='rsGENOME'")
         for chrom, pos, ref, alt, gt, *rest in rows:
@@ -131,17 +132,19 @@ class ModelCase(tf.FunCase):
                       "VALUES (?,?,'rsGENOME',?,?,60,'PASS',?,?,?)",
                       (("chr" if self.prefix else "") + chrom, pos, ref, alt, gt, dp, gq))
         g.execute("DROP TABLE IF EXISTS callable_regions")
+        g.execute("DROP TABLE IF EXISTS callable_regions_meta")
         if callable is not None:
             g.execute("CREATE TABLE callable_regions (chrom TEXT, start INTEGER, end INTEGER,"
                       " status TEXT, mean_dp REAL)")
             g.executemany("INSERT INTO callable_regions VALUES (?,?,?,?,30.0)",
                           [(("chr" if self.prefix else "") + c, a, b, st)
                            for c, a, b, st in callable])
+            stamp_coverage(g, source)
         g.commit(); g.close()
 
-    def one(self, mid, rows=(), pop="EUR", callable=None, infer=False, **kw):
+    def one(self, mid, rows=(), pop="EUR", callable=None, infer=False, source="provided", **kw):
         """Set the genome rows, run the lens, return the insight with id `mid`."""
-        self.set_rows(rows, callable)
+        self.set_rows(rows, callable, source)
         out = self.fun(population=pop, **kw) if pop else self.fun(**kw)
         if pop is None and not infer:
             self.assertIsNone(out.population, "population must be unresolved here")
@@ -237,6 +240,21 @@ class ReferenceTrapTests(ModelCase):
         self.assertTrue(i.outcome.endswith(NOT_A_BLOOD_TEST))
         self.assertIn("Blood group A (predicted)", self.one("abo_blood_group", [row(ABO_F, "0/1")]).title)
 
+    def test_estimated_depth_is_an_assumption_for_models_too(self):
+        """Why: an upload without a coverage file carries an estimated track. It permits the
+        same assumption as no track and must be named; a site in one of its gaps is unread."""
+        self.setup_world()
+        sites = cover(ABO_F, ABO_B, ABO_B2, ABO_O2)
+        i = self.one("abo_blood_group", callable=sites, source="estimated")
+        self.assertIn("Blood group O (predicted)", i.title)
+        self.assertIn("assumed_reference_estimated_coverage", i.caveats)
+        self.assertNotIn("confirmed_reference_by_coverage", i.caveats)
+        i = self.one("abo_blood_group", callable=sites[1:], source="estimated")
+        self.assertNotDetermined(i, "no_coverage")
+        taste = cover(TAS_P49, TAS_ALA, TAS_VAL)
+        self.assertNotDetermined(self.one("bitter_taste_ptc", callable=taste, source="estimated"),
+                                 "all_sites_assumed")
+
     def test_abo_non_wgs_is_never_o(self):
         """Why: without a whole genome a missing row means nothing; the indel gate ends
         evaluation before any site is read, whatever the indel count."""
@@ -304,6 +322,34 @@ class ReferenceTrapTests(ModelCase):
 
 # ─── C. the six ABO conditions ───────────────────────────────────────────────
 class AboConditionTests(ModelCase):
+    def test_split_sibling_at_a_model_site_requires_a_compatible_call(self):
+        self.setup_world()
+        observed = row(ABO_B, "0/1")
+        covered = cover(*ABO_SITES)
+        other = [row(ABO_F, "0/1"), row(ABO_B2, "0/1")]
+        expected = self.one("abo_blood_group", other + [observed], callable=covered)
+        self.assertIn("Blood group B", expected.title)
+        for alt, gt, reason in [("A", "0/0", None), ("T", "1|0", None),
+                                (".", "0/0", None), ("<NON_REF>", "0/0", None),
+                                ("T", "0/0", "conflicting_rows"),
+                                ("T", "1/1", "conflicting_rows"),
+                                ("A", "0/1", "unexpected_allele")]:
+            sibling = ("9", ABO_B[1], "G", alt, gt)
+            for order in itertools.permutations([observed, sibling]):
+                with self.subTest(order=order):
+                    result = self.one("abo_blood_group", other + list(order), callable=covered)
+                    if reason:
+                        self.assertNotDetermined(result, reason)
+                    else:
+                        self.assertEqual(result.title, expected.title)
+        for extra in [("9", ABO_B[1], "G", "A", "0/0"),
+                      ("9", ABO_B[1], "G", "GA", "0/0")]:
+            result = self.one("abo_blood_group", other + [extra], callable=covered)
+            self.assertNotDetermined(result, "unexpected_allele")
+        conflict = ("Chr9", ABO_B[1], "g", "t", "0/0")
+        result = self.one("abo_blood_group", other + [observed, conflict], callable=covered)
+        self.assertNotDetermined(result, "conflicting_rows")
+
     def test_1_exact_insertion_row_only(self):
         """Why (J1.1): only the exact T>TC row is the insertion; any other ALT at the
         site (longer, deletion, other base, spanning) must not be read as a genotype."""
@@ -317,7 +363,7 @@ class AboConditionTests(ModelCase):
     def test_2_indel_evidence_gate(self):
         """Why (J1.2): an SNV-only or non-WGS upload cannot show an insertion, so its
         missing ABO row says nothing; the default threshold is pinned."""
-        self.assertEqual(tools._INDEL_EVIDENCE_MIN, 10_000)
+        self.assertEqual(genome_context.INDEL_EVIDENCE_MIN, 10_000)
         self.setup_world(indel=False)
         for rows in ([], [row(ABO_B, "0/1")]):
             i = self.one("abo_blood_group", rows)
@@ -404,7 +450,7 @@ class AboConditionTests(ModelCase):
         model = SHIP_MODELS["abo_blood_group"]
         for pop in (None, "EUR", "AFR", "EAS"):
             for t in itertools.product(range(3), repeat=4):
-                got = tools._apply_rule(model, dict(zip("f b b2 o2".split(), t)), pop)
+                got = discovery._apply_rule(model, dict(zip("f b b2 o2".split(), t)), pop)
                 r = table.get(t)
                 want = (r.get("outcome_if_ancestry", {}).get(pop or "unknown", r["outcome"])
                         if r else "indeterminate")
@@ -426,7 +472,7 @@ class AboConditionTests(ModelCase):
                  ("TT", "GG", 100, "unexpected_allele")]
         for ref, alt, pos, want in cases:
             with self.subTest(ref=ref, alt=alt):
-                self.assertEqual(tools._classify_model_row(
+                self.assertEqual(discovery._classify_model_row(
                     {"pos": pos, "ref": ref, "alt": alt}, site), want)
 
 
@@ -494,7 +540,7 @@ class PolicyTests(ModelCase):
                     for unread in itertools.combinations(rsids, n):
                         known = [r for r in rsids if r not in unread]
                         for vals in itertools.product(range(3), repeat=len(known)):
-                            key = tools._resolve_unread(model, dict(zip(known, vals)),
+                            key = discovery._resolve_unread(model, dict(zip(known, vals)),
                                                         list(unread), pop)
                             with self.subTest(mid=mid, pop=pop, unread=unread, vals=vals):
                                 if key is not None:
@@ -678,6 +724,9 @@ class ModelLoaderTests(unittest.TestCase):
             ("bad_rule.counters", M, lambda e: e["rule"].update(counters=["a", "zzz"])),
             ("bad_rule.counter", T, lambda e: e["rule"].update(counter="zzz")),
             ("bad_rule.counter", A, lambda e: e["rule"].pop("counter")),
+            ("bad_rule.rows", M, lambda e: e["rule"].update(rows={})),
+            ("bad_rule.rows", M, lambda e: e["rule"].update(rows=[None])),
+            ("bad_rule.rows", M, lambda e: e["rule"]["rows"][0].update(note=" ")),
             ("bad_rule.rows", M, lambda e: e["rule"]["rows"][0].pop("when")),
             ("bad_rule.rows", M, lambda e: e["rule"]["rows"][0].update(when=[0])),
             ("bad_rule.rows", M, lambda e: e["rule"]["rows"][0].update(when=[0, 3])),
@@ -774,14 +823,14 @@ class ModelLoaderTests(unittest.TestCase):
         self.assertEqual((p.fatal, p.models, len(p.traits)), (None, [], 3))
         p = tf.load(mpanel([model_entry()]))                   # traits may be empty
         self.assertEqual((p.fatal, len(p.models)), (None, 1))
-        self.assertEqual(tools._Panel([1], [], None).models, [])    # positional construction
+        self.assertEqual(trait_panel.Panel([1], [], None).models, [])    # positional construction
 
     def test_error_logged_once_per_load(self):
         """Why: a malformed model must be visible in the server log, once per load."""
         with self.assertLogs("genoscope.panel", level="ERROR") as cm:
             with tf.with_panel(mpanel([model_entry(), model_entry(1, category="x")])):
-                tools._load_panel()
-                tools._load_panel()
+                trait_panel.load_panel()
+                trait_panel.load_panel()
         self.assertEqual(len(cm.records), 1)
         self.assertIn("synthetic_model_1: bad_category", cm.output[0])
 
@@ -805,7 +854,7 @@ class ModelLensTests(ModelCase):
                                   "can check against your own experience (curated evidence "
                                   "grade A).")
         self.assertEqual(abo.self_check, SHIP_MODELS["abo_blood_group"]["self_check"])
-        self.assertTrue(abo.evidence.basis.startswith(tools._FUN_BASIS_PREFIX))
+        self.assertTrue(abo.evidence.basis.startswith(discovery._FUN_BASIS_PREFIX))
 
     def test_ordering_counts_and_invariant(self):
         """Why: results with a determinate outcome come first, then indeterminate ones and
@@ -841,8 +890,8 @@ class ModelLensTests(ModelCase):
         bad = model_entry(9, category="x")
         self.setup_world(mpanel(models + [bad], [tf._entry()]), wgs=False)
         evals = iter(reasons[::-1])
-        with mock.patch.object(tools, "_determine_model",
-                               side_effect=lambda *a: tools._ModelEval(reason=next(evals))):
+        with mock.patch.object(discovery, "_determine_model",
+                               side_effect=lambda *a: discovery._ModelEval(reason=next(evals))):
             out = self.fun(population="EUR")
         want = ("9 model(s) were not determined from this genome and are listed after every "
                 "result with a determinate outcome (" + ", ".join(f"{r}: 1" for r in reasons) + ")")
@@ -941,7 +990,7 @@ class ModelLensTests(ModelCase):
         out = self.fun(population="EUR", limit=25)
         self.assertEqual(len(out.insights), 21)
         self.assertFalse(out.truncated)
-        self.assertLessEqual(len(out.model_dump_json()), tools.config.max_response_chars())
+        self.assertLessEqual(len(out.model_dump_json()), config.max_response_chars())
 
     def test_ref_mismatch_hard_stop_logs_once(self):
         """Why: a wrong panel reference base must stop the model and be logged once per
@@ -966,9 +1015,9 @@ class ModelLensTests(ModelCase):
 class ShippedPanelV2Tests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        tools._PANEL_CACHE = None
-        cls.panel = tools._load_panel()
-        tools._PANEL_CACHE = None
+        trait_panel._PANEL_CACHE = None
+        cls.panel = trait_panel.load_panel()
+        trait_panel._PANEL_CACHE = None
 
     def test_loads_clean_with_expected_content(self):
         """Why: a bad commit to the panel must fail CI, not degrade production."""
@@ -1020,7 +1069,7 @@ class AncestryInferenceTests(ModelCase):
         """Per-marker frequency of the user's A;G genotype for EUR and AFR (20 markers)."""
         s = sqlite3.connect(self.paths["snpedia"])
         for pop, f in (("EUR", eur), ("AFR", afr)):
-            s.execute("UPDATE pop_freq SET freq=? WHERE rsid LIKE 'rsM%' AND population=?",
+            s.execute("UPDATE pop_freq SET freq=? WHERE rsid LIKE 'rs880%' AND population=?",
                       (f, pop))
         s.commit(); s.close()
 
@@ -1069,10 +1118,10 @@ class AncestryInferenceTests(ModelCase):
         def anc(conf, afr, pop="EUR"):
             return AncestryOut(superpopulation=pop, confidence=conf, markers_used=30,
                                posteriors={"AFR": afr, "EUR": conf})
-        self.assertTrue(tools._ancestry_decisive(anc(0.99, 0.01)))
-        self.assertFalse(tools._ancestry_decisive(anc(0.989, 0.01)))
-        self.assertFalse(tools._ancestry_decisive(anc(0.99, 0.011)))
-        self.assertFalse(tools._ancestry_decisive(anc(0.999, 0.0, pop=None)))
+        self.assertTrue(discovery._ancestry_decisive(anc(0.99, 0.01)))
+        self.assertFalse(discovery._ancestry_decisive(anc(0.989, 0.01)))
+        self.assertFalse(discovery._ancestry_decisive(anc(0.99, 0.011)))
+        self.assertFalse(discovery._ancestry_decisive(anc(0.999, 0.0, pop=None)))
 
 
 class ChrPrefixedGenomeTests(ModelCase):
@@ -1108,10 +1157,10 @@ class IndelEvidenceTests(ModelCase):
         small indels. Placeholders, spanning deletions, symbolic or unsplit multi-allelic
         ALTs, MNVs and empty ALTs are not evidence; 9,999 clean rows are not enough and
         10,000 are."""
-        self.assertEqual(tools._INDEL_EVIDENCE_MIN, 10_000)
-        self.assertFalse(tools._FunCtx().indel_evidence(self.conn(9_999)))
-        self.assertTrue(tools._FunCtx().indel_evidence(self.conn(10_000)))
-        self.assertFalse(tools._FunCtx().indel_evidence(self.conn(9_999, junk=True)))
+        self.assertEqual(genome_context.INDEL_EVIDENCE_MIN, 10_000)
+        self.assertFalse(genome_context.GenotypeContext().indel_evidence(self.conn(9_999)))
+        self.assertTrue(genome_context.GenotypeContext().indel_evidence(self.conn(10_000)))
+        self.assertFalse(genome_context.GenotypeContext().indel_evidence(self.conn(9_999, junk=True)))
 
     def test_deletion_starting_900bp_upstream_overlaps_the_site(self):
         """Why (J1.4): a long deletion that starts far upstream still removes the base;
@@ -1127,20 +1176,20 @@ class RobustnessTests(unittest.TestCase):
         breaking the lens for everyone; both validators bound it."""
         for pos in (10 ** 30, 2 ** 31):
             m = model_entry(); m["sites"][0]["pos"] = pos
-            self.assertEqual(tools._validate_model(m, 0), (None, "bad_site.pos"))
+            self.assertEqual(trait_panel._validate_model(m, 0), (None, "bad_site.pos"))
             t = tf._entry(); t["snp"]["pos"] = pos
-            self.assertEqual(tools._validate_trait(t, 0), (None, "bad_snp.pos"))
+            self.assertEqual(trait_panel._validate_trait(t, 0), (None, "bad_snp.pos"))
         m = model_entry(); m["sites"][0]["pos"] = 2 ** 31 - 1
-        self.assertIsNone(tools._validate_model(m, 0)[1])
+        self.assertIsNone(trait_panel._validate_model(m, 0)[1])
 
     def test_unreadable_reason_never_raises(self):
         """Why (D15): a bare next() raised StopIteration inside the worker thread, which
         never resolves the awaiting Future: the tool call hung forever. It must give a
         fixed token instead."""
-        model = tools._validate_model(model_entry(), 0)[0]
+        model = trait_panel._validate_model(model_entry(), 0)[0]
         conn = tf._genome([("11", 50000, "G", "A", "0/0"), ("11", 50050, "T", "C", "0/0")])
-        with mock.patch.object(tools, "_resolve_unread", return_value=None):
-            ev = tools._determine_model(conn, model, tools._FunCtx(), None)
+        with mock.patch.object(discovery, "_resolve_unread", return_value=None):
+            ev = discovery._determine_model(conn, model, genome_context.GenotypeContext(), None)
         self.assertEqual((ev.outcome_key, ev.reason), (None, "no_call"))
 
 

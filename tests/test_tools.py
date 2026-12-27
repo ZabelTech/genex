@@ -16,13 +16,20 @@ import os
 import sqlite3
 import tempfile
 import unittest
-from contextlib import contextmanager
+from unittest import mock
+from contextlib import closing, contextmanager
+from pathlib import Path
 
+from tests.test_variant_identity import CATALOG_SCHEMA
+from tests.interface_contract import next_args
+from mcp_server import config, coordinates
+from mcp_server.app import mcp
 from mcp_server.resources import _cap_region, mesh_vocabulary_resource
 from mcp_server.schemas import (Article, ErrorOut, Finding, FindingsOut,
                                 LiteratureOut, VariantOut, VariantsOut)
-from mcp_server.tools import (_cap_response, query_findings, query_variant,
-                              search_literature)
+from mcp_server.tool_guard import cap_response
+from mcp_server.tools import query_findings, query_variant, search_literature
+from tests import stamp_coverage
 
 
 def run(coro):
@@ -47,12 +54,15 @@ def budget(n):
 def _build_genome(path):
     c = sqlite3.connect(path)
     c.executescript("""
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+        INSERT INTO meta VALUES ('build', 'GRCh37');
         CREATE TABLE variants (id INTEGER PRIMARY KEY, chrom TEXT, pos INTEGER,
             rsid TEXT, ref TEXT, alt TEXT, qual REAL, filter TEXT, gt TEXT,
             dp INTEGER, gq INTEGER, info TEXT);
         CREATE INDEX idx_rsid ON variants(rsid);
         CREATE INDEX idx_pos ON variants(chrom,pos);
     """)
+    c.executescript(CATALOG_SCHEMA)
     c.executemany("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt,dp,gq) "
                   "VALUES (?,?,?,?,?,?,?,?,?,?)", [
         ("3", 8762685, "rs53576", "A", "G", 60.0, "PASS", "1/1", 40, 99),   # G/G
@@ -87,6 +97,7 @@ def _build_genome(path):
         ("21", 1, 100, "no_coverage", 0.0),        # site not read
         ("21", 200, 300, "low_coverage", 3.0),     # read too shallowly to call
     ])
+    stamp_coverage(c)
     c.commit(); c.close()
 
 
@@ -190,7 +201,8 @@ def _build_pubmed(path):
     # evidence_tier/retracted columns from <PublicationTypeList>, end to end.
     c.executescript("""
         CREATE TABLE articles (pmid TEXT PRIMARY KEY, title TEXT, abstract TEXT,
-            journal TEXT, year INTEGER, doi TEXT, pmcid TEXT, raw_xml TEXT);
+            journal TEXT, year INTEGER, doi TEXT, pmcid TEXT, raw_xml TEXT,
+            evidence_tier INTEGER, retracted INTEGER);
         CREATE TABLE authors (pmid TEXT, ord INTEGER, last_name TEXT,
             initials TEXT);
         CREATE TABLE pub_types (pmid TEXT, pub_type TEXT);
@@ -252,7 +264,8 @@ def _build_pubmed(path):
         ("301", "an unrelated heading", "a study of the powerword mechanism",
          "J", 2024, None, "PMC301", _pubtype_xml("Meta-Analysis")),     # tier 4
     ]
-    c.executemany("INSERT INTO articles VALUES (?,?,?,?,?,?,?,?)", rows)
+    c.executemany("INSERT INTO articles(pmid,title,abstract,journal,year,doi,pmcid,raw_xml) "
+                  "VALUES (?,?,?,?,?,?,?,?)", rows)
     c.execute("INSERT INTO authors VALUES (?,?,?,?)", ("123", 1, "Smith", "J"))
     c.commit(); c.close()
     # Materialize evidence_tier + retracted from raw_xml (the standalone build path).
@@ -279,7 +292,7 @@ def _build_manifest(path):
 class ToolTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tmp = tempfile.mkdtemp(prefix="genoscope-test-")
+        cls.tmp = cls.enterClassContext(tempfile.TemporaryDirectory(prefix="genoscope-test-"))
         cls.genome = os.path.join(cls.tmp, "genome.db")
         cls.snpedia = os.path.join(cls.tmp, "snpedia.db")
         cls.pubmed = os.path.join(cls.tmp, "pubmed.db")
@@ -294,10 +307,9 @@ class ToolTests(unittest.TestCase):
         import build_search_index
         build_search_index.build_pubmed_index(cls.pubmed)
         build_search_index.build_snpedia_index(cls.snpedia)
-        os.environ["GENOME_DB"] = cls.genome
-        os.environ["SNPEDIA_DB"] = cls.snpedia
-        os.environ["PUBMED_DB"] = cls.pubmed
-        os.environ["FULLTEXT_MANIFEST"] = cls.manifest
+        cls.enterClassContext(mock.patch.dict(
+            os.environ, GENOME_DB=cls.genome, SNPEDIA_DB=cls.snpedia,
+            PUBMED_DB=cls.pubmed, FULLTEXT_MANIFEST=cls.manifest))
 
     # ── query_variant ──
     def test_variant_by_rsid(self):
@@ -348,6 +360,28 @@ class ToolTests(unittest.TestCase):
     def test_variant_requires_input(self):
         e = run(query_variant())
         self.assertIsInstance(e, ErrorOut)
+
+    def test_variant_rejects_mixed_and_partial_forms_before_query_or_liftover(self):
+        cases = ({"rsid": "rs53576", "chrom": "3", "pos": 8762685},
+                 {"rsid": "rs53576", "chrom": "3"},
+                 {"rsid": "rs53576", "pos": 8762685},
+                 {"rsid": "rs53576", "chrom": ""},
+                 {"chrom": "3"}, {"pos": 8762685})
+        for args in cases:
+            with self.subTest(args=args), mock.patch.object(
+                    config, "connect_ro", wraps=config.connect_ro) as connect, mock.patch.object(
+                    coordinates, "lift_to_grch37", return_value=("3", 8762685)) as lift:
+                _, result = run(mcp.call_tool("query_variant", {**args, "build": "GRCh38"}))
+                result = result.get("result", result)
+                self.assertEqual((result["error"], result["error_type"]), (True, "error"))
+                self.assertIn("provide either rsid, or both chrom and pos", result["message"])
+                connect.assert_not_called()
+                lift.assert_not_called()
+
+    def test_bad_lookup_id_has_same_tool_and_resource_error(self):
+        _, result = run(mcp.call_tool("query_variant", {"rsid": "gs12"}))
+        (resource,) = run(mcp.read_resource("genome://variants/gs12"))
+        self.assertEqual(result.get("result", result), json.loads(resource.content))
 
     # ── coverage track: disambiguate "not found" (mcp.spec.md §7.2) ──
     def test_variant_present_has_variant_status(self):
@@ -417,7 +451,7 @@ class ToolTests(unittest.TestCase):
         # (seen on a real 30x WGS), so the default must bridge it. Only a gap wider
         # than --max-gap stays untracked, as does any stretch with a low-depth end.
         import estimate_callable_regions as ecr
-        from mcp_server.tools import _build_callable_lookup
+        from mcp_server.coverage import build_callable_lookup
         vcf = os.path.join(self.tmp, "est.vcf")
         hdr = ("##fileformat=VCFv4.2\n##FORMAT=<ID=DP,Number=1,Type=Integer,"
                "Description=\"Read depth\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\t"
@@ -438,7 +472,7 @@ class ToolTests(unittest.TestCase):
         con = sqlite3.connect(db)
         rows = con.execute("SELECT chrom,start,end,status FROM callable_regions "
                            "ORDER BY start").fetchall()
-        ca = _build_callable_lookup(con)
+        ca = build_callable_lookup(con)
         con.close()
         self.assertEqual(rows, [("chr7", 100, 599, "callable"),
                                 ("chr7", 600, 1199, "low_coverage"),
@@ -505,13 +539,10 @@ class ToolTests(unittest.TestCase):
         # A GRCh38 coordinate is lifted to GRCh37 before the lookup. Stub the lift
         # (no pyliftover/chain needed) to map a GRCh38 position to rs1801133's GRCh37
         # site; the variant is then found, with provenance recorded.
-        from mcp_server import tools
-        orig = tools._lift_to_grch37
-        tools._lift_to_grch37 = lambda chrom, pos: ("1", 11796321)
-        try:
+        from mcp_server import coordinates
+        with mock.patch.object(coordinates, "lift_to_grch37", return_value=("1", 11796321)) as lift:
             v = run(query_variant(chrom="1", pos=99999999, build="GRCh38"))
-        finally:
-            tools._lift_to_grch37 = orig
+        lift.assert_called_once_with("1", 99999999)
         self.assertIsInstance(v, VariantsOut)
         self.assertEqual(v.variants[0].rsid, "rs1801133")          # GRCh37 site
         self.assertEqual((v.query_build, v.lifted_from),
@@ -748,7 +779,7 @@ class ToolTests(unittest.TestCase):
         full = [f.id for f in run(query_findings(limit=100)).findings]
         self.assertGreaterEqual(len(full), 6)
         a = run(query_findings(limit=3, offset=0))
-        b = run(query_findings(limit=3, offset=3))
+        b = run(query_findings(**next_args(a)))
         self.assertEqual([f.id for f in a.findings], full[:3])
         self.assertEqual([f.id for f in b.findings], full[3:6])
         self.assertEqual((a.total_matches, b.total_matches), (len(full), len(full)))
@@ -779,7 +810,8 @@ class ToolTests(unittest.TestCase):
         both = [a.pmid for a in run(search_literature(query="pagingdoc",
                                                       max_results=10)).articles]
         self.assertEqual(both, ["125", "126"])          # 2021 before 2020
-        pg = run(search_literature(query="pagingdoc", max_results=1, offset=1))
+        first = run(search_literature(query="pagingdoc", max_results=1))
+        pg = run(search_literature(**next_args(first)))
         self.assertEqual((pg.total_matches, [a.pmid for a in pg.articles]),
                          (2, ["126"]))
 
@@ -888,18 +920,62 @@ class ToolTests(unittest.TestCase):
     def test_region_grch38_lifts_both_endpoints(self):
         # A GRCh38 window is lifted (both endpoints) onto the chr6 GRCh37 block before
         # the lookup. Stub the lift so no pyliftover/chain is needed.
-        from mcp_server import tools
-        from mcp_server.resources import _region
-        orig = tools._lift_to_grch37
-        tools._lift_to_grch37 = lambda chrom, pos: (
-            "6", 31000000 if pos < 50_000_000 else 33000000)
-        try:
-            out = _region("6", 40000000, 60000000, build="GRCh38")
-        finally:
-            tools._lift_to_grch37 = orig
+        from mcp_server.resources import region_resource_build
+        with mock.patch.object(coordinates, "lift_to_grch37",
+                               side_effect=[("6", 31000000), ("6", 33000000)]) as lift:
+            out = json.loads(run(region_resource_build("GRCh38", "6", "40000000", "60000000")))
+        self.assertEqual(lift.call_args_list, [mock.call("6", 40000000), mock.call("6", 60000000)])
         self.assertEqual(out["query_build"], "GRCh38")
         self.assertEqual(out["lifted_from"], "GRCh38 6:40000000-60000000")
         self.assertEqual({v["rsid"] for v in out["variants"]}, {"rs6001", "rs6002"})
+
+    def test_coordinate_bounds_match_between_tool_and_resources(self):
+        for build in ("GRCh37", "GRCh38"):
+            for value in (0, -1, 2**31, 10**20):
+                with self.subTest(build=build, value=value), mock.patch.object(
+                        config, "connect_ro", wraps=config.connect_ro) as connect, mock.patch.object(
+                        coordinates, "lift_to_grch37", return_value=("6", 32000000)) as lift:
+                    _, result = run(mcp.call_tool(
+                        "query_variant", {"chrom": "6", "pos": value, "build": build}))
+                    result = result.get("result", result)
+                    self.assertEqual((result["error"], result["error_type"], result["entity"]),
+                                     (True, "error", "coordinate"))
+                    prefix = "genome://region" if build == "GRCh37" else "genome://region/GRCh38"
+                    for bounds in (f"{value}/32000000", f"1/{value}"):
+                        (region,) = run(mcp.read_resource(f"{prefix}/6/{bounds}"))
+                        payload = json.loads(region.content)
+                        for key in ("error", "error_type", "entity", "message"):
+                            self.assertEqual(payload[key], result[key])
+                    connect.assert_not_called()
+                    lift.assert_not_called()
+
+    def test_region_rejects_reversed_or_malformed_input_before_query_or_liftover(self):
+        for prefix in ("genome://region", "genome://region/GRCh38"):
+            for bounds, message in (("60000000/40000000", "start must be less than or equal to end"),
+                                    ("1.5/40000000", "must be integers")):
+                with self.subTest(prefix=prefix, bounds=bounds), mock.patch.object(
+                        config, "connect_ro", wraps=config.connect_ro) as connect, mock.patch.object(
+                        coordinates, "lift_to_grch37",
+                        side_effect=[("6", 33000000), ("6", 31000000)]) as lift:
+                    (region,) = run(mcp.read_resource(f"{prefix}/6/{bounds}"))
+                    payload = json.loads(region.content)
+                    self.assertEqual((payload["error"], payload["error_type"], payload["entity"]),
+                                     (True, "error", "coordinate"))
+                    self.assertIn(message, payload["message"])
+                    connect.assert_not_called()
+                    lift.assert_not_called()
+
+    def test_region_preserves_reverse_strand_liftover(self):
+        chain = Path(self.enterContext(tempfile.TemporaryDirectory())) / "reverse.chain"
+        chain.write_text("chain 1 chr6 100000000 + 39999999 42000000 "
+                         "chr6 100000000 - 67000000 69000001 1\n2000001\n\n")
+        with mock.patch.dict(os.environ, LIFTOVER_CHAIN=str(chain)), mock.patch.dict(
+                coordinates._LIFTOVER, clear=True):
+            (region,) = run(mcp.read_resource("genome://region/GRCh38/6/40000000/42000000"))
+        payload = json.loads(region.content)
+        self.assertEqual((payload["start"], payload["end"]), (31000000, 33000000))
+        self.assertEqual(payload["lifted_from"], "GRCh38 6:40000000-42000000")
+        self.assertEqual([v["rsid"] for v in payload["variants"]], ["rs6001", "rs6002"])
 
     def test_region_unknown_build_is_structured_error(self):
         from mcp_server.resources import _region
@@ -1010,9 +1086,8 @@ class ToolTests(unittest.TestCase):
         self.assertEqual([a.pmid for a in r.articles], ["301"])
 
     def test_findings_keyword_sanitization_no_syntax_error(self):
-        # The query_findings keyword leg routes through _fts_query/_snpedia_keyword_rsids
-        # over snpedia_fts; FTS5 metacharacters must be sanitized to a safe query, never
-        # raise 'fts5: syntax error'. An empty/whole result is fine; an ErrorOut fails.
+        # The SNPedia prose search uses retrieval.fts_query to sanitize FTS5
+        # metacharacters. The tool should return FindingsOut even for these inputs.
         for q in ("-786 T/C", 'a "b', "AND OR"):
             r = run(query_findings(keyword=q))
             self.assertIsInstance(r, FindingsOut, f"keyword {q!r} raised")
@@ -1151,11 +1226,11 @@ class ToolTests(unittest.TestCase):
         out = self._lit(3, abstract_len=50)
         exact = len(out.model_dump_json())
         with budget(exact):                                   # exactly N fits
-            r = _cap_response(self._lit(3, abstract_len=50), {})
+            r = cap_response(self._lit(3, abstract_len=50), {})
         self.assertFalse(r.truncated)
         self.assertEqual(r.returned, 3)
         with budget(exact - 1):                               # N-1 forces a shed
-            r2 = _cap_response(self._lit(3, abstract_len=50), {})
+            r2 = cap_response(self._lit(3, abstract_len=50), {})
         self.assertTrue(r2.truncated)
         self.assertLess(r2.returned, 3)
 
@@ -1165,7 +1240,7 @@ class ToolTests(unittest.TestCase):
         out = self._lit(8)
         full = len(out.model_dump_json())
         with budget(full // 2):
-            r = _cap_response(out, {})
+            r = cap_response(out, {})
         self.assertTrue(r.truncated)
         self.assertEqual(r.total_matches, 8)                  # full count untouched
         self.assertTrue(0 < len(r.articles) < 8)
@@ -1185,7 +1260,7 @@ class ToolTests(unittest.TestCase):
             full = len(out.model_dump_json())
             tot = out.total_matches
             with budget(full // 2):
-                r = _cap_response(out, {})
+                r = cap_response(out, {})
             lst = getattr(r, type(r).LIST_FIELD)
             self.assertTrue(r.truncated, type(r).__name__)
             self.assertTrue(0 < len(lst) < 6, type(r).__name__)
@@ -1198,20 +1273,20 @@ class ToolTests(unittest.TestCase):
         out = self._lit(8)
         full = len(out.model_dump_json())
         with budget(full // 2):
-            r = _cap_response(out, {"offset": 10})
+            r = cap_response(out, {"offset": 10})
         self.assertIn(f"offset={10 + r.returned}", r.truncation)
 
     def test_cap_hard_errors_on_irreducible_item(self):
         # Criterion 4: a single item bigger than the whole budget can't be returned
         # inline (no clamped half-prose) -> ErrorOut naming the by-id retrieval.
         with budget(500):
-            r = _cap_response(FindingsOut(total_matches=1, findings=[
+            r = cap_response(FindingsOut(total_matches=1, findings=[
                 Finding(type="snpedia", id="rs1815739", content="z" * 5000)]), {})
         self.assertIsInstance(r, ErrorOut)
         self.assertEqual(r.error_type, "response_too_large")
         self.assertIn("query_findings(rsid='rs1815739')", r.suggestion)
         with budget(500):
-            r2 = _cap_response(LiteratureOut(query="q", total_matches=1, returned=1, articles=[
+            r2 = cap_response(LiteratureOut(query="q", total_matches=1, returned=1, articles=[
                 Article(pmid="999", authors=[], has_fulltext=False, abstract="z" * 5000)]), {})
         self.assertIsInstance(r2, ErrorOut)
         self.assertIn("search_literature(pmid='999')", r2.suggestion)
@@ -1272,6 +1347,21 @@ class ToolTests(unittest.TestCase):
         self.assertGreater(hit.total_matches, 0)
         self.assertIsNone(hit.suggestion)               # a hit gets no nudge
 
+    def test_literature_without_full_text_names_that_cause(self):
+        # The same query finds papers above. Asking for another wording would send the
+        # client in circles, because no word can match while nothing is cached.
+        empty = os.path.join(self.tmp, "nothing-downloaded.db")
+        with closing(sqlite3.connect(empty)) as db, db:
+            db.execute("CREATE TABLE fulltext (pmid TEXT, pmcid TEXT, status TEXT)")
+            db.execute("INSERT INTO fulltext VALUES ('300','PMC300','not_open_access')")
+        for manifest in (empty, os.path.join(self.tmp, "missing.db")):
+            with self.subTest(manifest=manifest), \
+                    mock.patch.dict(os.environ, FULLTEXT_MANIFEST=manifest):
+                miss = run(search_literature(query="powerword"))
+                self.assertEqual((miss.total_matches, miss.articles), (0, []))
+                self.assertIn("No full text is cached", miss.suggestion)
+                self.assertNotIn("MeSH", miss.suggestion)
+
     def test_query_findings_zero_result_suggestion(self):
         miss = run(query_findings(keyword="zzznosuchterm"))
         self.assertEqual(miss.total_matches, 0)
@@ -1286,7 +1376,7 @@ class GenosetEvalTests(unittest.TestCase):
     atom types, boolean combinators, orientation handling, nesting and edge cases."""
 
     def _fires(self, criteria, alleles, orient=None, gcrit=None):
-        from mcp_server.tools import _gs_fires
+        from mcp_server.findings import _gs_fires
         g = {"gs1": criteria}
         if gcrit:
             g.update(gcrit)
@@ -1359,30 +1449,30 @@ class AncestryTests(unittest.TestCase):
         self.assertNotIn("YRI", pops)            # all-zero -> no data -> dropped
 
     def test_score_ancestry_picks_top(self):
-        from mcp_server.tools import _score_ancestry
+        from mcp_server.ancestry_inference import score_ancestry
         freq, user = {}, {}
         for i in range(25):                       # >= the marker floor, EUR-favouring
             rs = f"rs{1000 + i}"
             freq[rs] = {"A;G": {"EUR": 0.6, "AFR": 0.02, "AMR": 0.05,
                                 "EAS": 0.03, "SAS": 0.04}}
             user[rs] = "A;G"
-        a = _score_ancestry(user, freq)
+        a = score_ancestry(user, freq)
         self.assertEqual(a.superpopulation, "EUR")
         self.assertGreater(a.confidence, 0.9)
         self.assertEqual(a.markers_used, 25)
 
     def test_score_ancestry_uncertain_below_floor(self):
-        from mcp_server.tools import _score_ancestry
+        from mcp_server.ancestry_inference import score_ancestry
         freq = {"rs1": {"A;G": {p: 0.2 for p in
                                 ("AFR", "AMR", "EAS", "EUR", "SAS")}}}
-        a = _score_ancestry({"rs1": "A;G"}, freq)
+        a = score_ancestry({"rs1": "A;G"}, freq)
         self.assertIsNone(a.superpopulation)      # 1 marker < floor
         self.assertEqual(a.markers_used, 1)
 
     def test_score_ancestry_skips_partial_coverage(self):
-        from mcp_server.tools import _score_ancestry
+        from mcp_server.ancestry_inference import score_ancestry
         # a marker without data for all five superpops can't be compared -> skipped
-        a = _score_ancestry({"rs1": "A;G"}, {"rs1": {"A;G": {"EUR": 0.5}}})
+        a = score_ancestry({"rs1": "A;G"}, {"rs1": {"A;G": {"EUR": 0.5}}})
         self.assertEqual(a.markers_used, 0)
 
 

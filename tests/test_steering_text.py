@@ -11,11 +11,15 @@ import asyncio
 import json
 import os
 import re
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from mcp_server import app, clinical, config, finer_ancestry, pgx, prompts, tools
+from mcp_server import (
+    app, clinical, config, discovery, finer_ancestry, pgx, prompts, scoring, trait_panel,
+)
 from mcp_server.server import mcp   # registers tools, resources and prompts
 
 _PROMPT_ARGS = {"deep_dive": {"topic": "caffeine"}, "variant_briefing": {"rsid": "rs762551"}}
@@ -112,7 +116,7 @@ def _has(word: str, text: str) -> bool:
 def _blood_group_sentences():
     """The outcome sentences of the `abo_blood_group` panel model that predict a group
     (the two `indeterminate` outcomes word it differently and are not the source)."""
-    path = Path(tools.__file__).with_name("traits_panel.json")
+    path = Path(trait_panel.__file__).with_name("traits_panel.json")
     panel = json.loads(path.read_text(encoding="utf-8"))
     entry = next(m for m in panel["models"] if m["id"] == "abo_blood_group")
     return [o["sentence"] for o in entry["outcomes"].values()
@@ -138,11 +142,10 @@ LIMIT_FRAGMENTS = (
 # D6: both full statements carry every fragment, plus the dosing rule itself. Since D49
 # the skill's own limits section is held to this same list (`SkillTextTests`), so all
 # three surfaces quote one source.
-# original-feel O7 withdrew "no dosing" and the never-advise clause; O10 (owner,
-# 2026-12-14) withdrew every disclaimer, the original app's own included. What every
-# copy carries instead is the instruction to state findings as fact.
 BOTH_COPIES = tuple(f for f, _, _ in LIMIT_FRAGMENTS) + (
-    "State findings as fact", "no disclaimers", "only as data quality")
+    "Separate observations from assumptions and inferences",
+    "Recommend confirming health or medication decisions with a qualified clinician",
+    "Never tell someone to start, stop or change medication")
 # Stated in INSTRUCTIONS only: the mechanics a client needs, not the honesty quotations.
 INSTRUCTIONS_ONLY = ("no_coverage", "not read", "cannot_see",
                      "clinical_variants", "100,000", "truncated", "response_too_large",
@@ -228,6 +231,14 @@ class PromptRenderTests(unittest.TestCase):
 
 
 class ToolAndLensReferenceTests(unittest.TestCase):
+    def test_paging_examples_follow_the_generated_call(self):
+        for where, text in {**_all_texts(), **_skill_files()}.items():
+            self.assertNotRegex(text, r"offset\s*=\s*[1-9]", where)
+        for text in (app.INSTRUCTIONS, prompts._GOOD_BASE_PROMPT,
+                     _render("fun_traits"), *_skill_files().values()):
+            self.assertIn("continuation", text)
+            self.assertIn("more_results", text)
+
     def test_every_called_tool_exists_with_the_named_parameters(self):
         """Why: a renamed tool or parameter leaves text telling models to make calls
         that fail. Every `name(...)` in the text must be a registered tool, and every
@@ -257,14 +268,14 @@ class ToolAndLensReferenceTests(unittest.TestCase):
         seen = set()
         for where, text in _all_texts().items():
             for lens in _LENS.findall(text):
-                self.assertIn(lens, tools._DISCOVER_LENSES, where)
+                self.assertIn(lens, discovery._DISCOVER_LENSES, where)
                 seen.add(lens)
         self.assertTrue({"fun", "good_news", "polygenic_extremes"} <= seen)
 
     def test_instructions_list_every_lens(self):
         """Why: a lens the instructions do not name is a capability no client finds.
         `highlights` is the default and `actionable` was added with it."""
-        for lens in tools._DISCOVER_LENSES:
+        for lens in discovery._DISCOVER_LENSES:
             self.assertTrue(_has(lens, _norm(app.INSTRUCTIONS)), lens)
 
 
@@ -274,6 +285,57 @@ class ToolContractTests(unittest.TestCase):
         text being written. Every other test in this class then runs over the new tool,
         so the docstring cannot stay silent about it."""
         self.assertEqual(set(_tools()), EXPECTED_TOOLS)
+
+    def test_percentile_descriptions_match_support_gate(self):
+        """One threshold governs the rank gate and all three descriptions."""
+        tools = _tools()
+        tool = tools["polygenic_scores"]
+        deck = tools["discover"]
+        support = f"{scoring.MIN_SUPPORTED_PERCENT}%"
+        self.assertIn(f"at least {support} of published variants observed or supported "
+                      "by supplied callable intervals", _norm(tool.description))
+        self.assertIn(f"{support} support", _norm(deck.description))
+        factor = tool.outputSchema["$defs"]["RiskFactor"]
+        self.assertIn(f"A percentile needs {support} support and a current panel",
+                      _norm(factor["description"]))
+
+        # Registration builds both descriptions once. Change only the owner in a
+        # fresh interpreter so a hard-coded copy cannot pass by coincidence.
+        probe = """
+import asyncio
+import json
+from mcp_server import scoring
+threshold = scoring.MIN_SUPPORTED_PERCENT
+scoring.MIN_SUPPORTED_PERCENT = threshold + 1
+from mcp_server.server import mcp
+tools = {t.name: t for t in asyncio.run(mcp.list_tools())}
+tool = tools["polygenic_scores"]
+reasons = [scoring.rank_eligibility(scoring.EvidenceCounts(observed=n), n, 100).reason
+           for n in (threshold - 1, threshold, threshold + 1)]
+print(json.dumps([tool.description, tools["discover"].description,
+                  tool.outputSchema["$defs"]["RiskFactor"]["description"], reasons]))
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", probe], cwd=Path(__file__).resolve().parents[1],
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        description, discover_description, schema, reasons = json.loads(result.stdout)
+        self.assertEqual(reasons, ["insufficient_support", "insufficient_support", None])
+        alternate = f"{scoring.MIN_SUPPORTED_PERCENT + 1}%"
+        for name, actual, original in (("tool", description, tool.description),
+                                      ("discover", discover_description, deck.description),
+                                      ("RiskFactor", schema, factor["description"])):
+            with self.subTest(description=name):
+                self.assertEqual(actual, original.replace(support, alternate))
+
+    def test_score_descriptions_distinguish_withheld_ranks_from_excluded_selection(self):
+        tools = _tools()
+        for where in ("polygenic_scores", "discover"):
+            with self.subTest(where=where):
+                text = _norm(tools[where].description)
+                for phrase in ("selection_eligible", "rank_withheld_reason",
+                               "selection_excluded_reason", "stable", "ranked_excluded"):
+                    self.assertTrue(_has(phrase, text), phrase)
 
     def test_every_description_opens_with_when_to_use_the_tool(self):
         """Why: models pick tools from the first sentence; implementation detail there
@@ -315,19 +377,23 @@ class ToolContractTests(unittest.TestCase):
         self.assertEqual(
             sorted(exempt),
             sorted(["clinical_variants.gene (no default)",
+                    "clinical_variants.continuation (no default)",
                     "clinical_variants.offset (zero default)",
                     "discover.limit (no default)",
                     "discover.population (no default)",
+                    "discover.continuation (no default)",
                     "discover.offset (zero default)",
                     "lineage.population (no default)",
                     "list_vocabulary.contains (no default)",
                     "list_vocabulary.kind (no default)",
+                    "list_vocabulary.continuation (no default)",
                     "list_vocabulary.offset (zero default)",
                     "pharmacogenomics.gene (no default)",
                     # 0.0 since 2026-12-13 (owner decision: no quality floor by
                     # default); a zero default cannot be checked by regex, so the
                     # docstring's "0.0" is pinned by test_tool_descriptions_* instead.
                     "polygenic_scores.min_coverage (zero default)",
+                    "polygenic_scores.continuation (no default)",
                     "polygenic_scores.offset (zero default)",
                     "polygenic_scores.population (no default)",
                     "polygenic_scores.score_id (no default)",
@@ -339,6 +405,7 @@ class ToolContractTests(unittest.TestCase):
                     "query_findings.keyword (no default)",
                     "query_findings.max_magnitude (no default)",
                     "query_findings.min_magnitude (no default)",
+                    "query_findings.continuation (no default)",
                     "query_findings.offset (zero default)",
                     "query_findings.population (no default)",
                     "query_findings.repute (no default)",
@@ -346,6 +413,7 @@ class ToolContractTests(unittest.TestCase):
                     "query_variant.chrom (no default)",
                     "query_variant.pos (no default)",
                     "query_variant.rsid (no default)",
+                    "search_literature.continuation (no default)",
                     "search_literature.offset (zero default)",
                     "search_literature.pmid (no default)",
                     "search_literature.query (no default)"]),
@@ -421,7 +489,7 @@ class LimitsPinnedTests(unittest.TestCase):
 
     def test_every_quotation_still_matches_its_source(self):
         """Why: D4 asks for quotations, not paraphrases. If finer_ancestry or the
-        pharmacogenomics disclaimer is reworded, a paraphrase here would drift silently
+        blood group prediction is reworded, a paraphrase here would drift silently
         and the model would be told something the tool no longer says."""
         for frag, label, source in LIMIT_FRAGMENTS:
             self.assertTrue(any(_has(frag, _norm(s)) for s in source()),
@@ -513,8 +581,7 @@ class PromptCoverageTests(unittest.TestCase):
         """Why: removing the question must not remove what it told the person. The report
         still has to say what a clinical finding means (carrier status), what the method
         cannot detect, and what can be done, and keep the one opt-out a person can ask
-        for. original-feel O10 took out the laboratory-confirmation and counselling
-        lines; `NoDisclaimerTests` keeps them out."""
+        for. The answer must also recommend qualified confirmation."""
         text = _render("clinical_check")
         for carried in ("carrier status", "`cannot_see`", "not detected, not absent",
                         "what can be done", "treatment options", "BRCA1/2",
@@ -641,36 +708,38 @@ class OriginalFeelTests(unittest.TestCase):
             self.assertIn("Your genotype", t, where)
             self.assertIn("not a sample", t, where)
 
-    def test_both_briefings_ask_for_web_research_on_every_substantive_answer(self):
-        """Why: O3. The original searched the web on every reply and listed its sources;
-        "if your client has it" alone let the model skip it. It must stay conditional on
-        the client having search (a mandatory call fails without one), so the sentence
-        names search, every substantive answer, and Sources."""
-        for where, t in self._both().items():
-            self.assertTrue(_has("web search", t), where)
-            self.assertIn("every substantive answer", t, where)
-            self.assertIn("Sources", t, where)
+    def test_every_search_entry_point_carries_the_privacy_boundary(self):
+        """A host can receive only initialization, a selected prompt or the skill."""
+        surfaces = {"initialize": mcp._mcp_server.create_initialization_options().instructions,
+                    **_prompt_texts(), **_skill_files()}
+        for where, text in surfaces.items():
+            with self.subTest(where=where):
+                text = _norm(text)
+                required = ("Skip web search by default", "general public topic",
+                            "raw tool outputs", "genotypes", "coordinates",
+                            "variant and subject identifiers", "quoted unique text",
+                            "combinations that could identify someone",
+                            "skip search and explain why", "limitations of genetic testing",
+                            "Sources")
+                self.assertEqual([phrase for phrase in required if phrase not in text], [])
+                self.assertNotIn("every substantive answer", text)
 
-    def test_both_briefings_ask_for_concrete_actionable_advice(self):
-        """Why: O7. The original told people what to do (lifestyle, screening,
-        supplements, medicines); the restrained text only described. Each of those must
-        be named, or the answer drifts back to description."""
+    def test_both_briefings_cover_concrete_options(self):
+        """Keep practical information while leaving personal decisions to clinical review."""
         for where, t in self._both().items():
-            for term in ("Be concrete about what to do", "lifestyle", "screening",
-                         "supplements", "which medicines are affected and how"):
+            for term in ("Explain options", "lifestyle", "screening", "supplements",
+                         "medicines"):
                 self.assertIn(term, t, f"{where} is missing {term!r}")
 
-    def test_no_briefing_still_gates_or_softens_a_health_answer(self):
-        """Why: O7. These are the exact sentences the owner asked to remove; a later edit
-        that reintroduces one silently restores the behaviour they disliked."""
+    def test_no_briefing_reintroduces_the_clinical_gate(self):
+        """Recommending confirmation must not stop clients answering directly."""
         texts = dict(_all_texts())
         texts.update({f"skill:{k}": v for k, v in _skill_files().items()})
         for where, text in texts.items():
             t = _norm(text)
-            for gone in ("only when the person asks", "and only when", "no dosing",
+            for gone in ("only when the person asks", "and only when",
                          "open with serious disease risk", "lead with serious disease risk",
-                         "open a tour with serious", "Ask before going into",
-                         "never suggest starting"):
+                         "open a tour with serious", "Ask before going into"):
                 self.assertNotIn(gone.lower(), t.lower(), f"{where} still says {gone!r}")
 
     def test_both_briefings_add_the_what_else_section(self):
@@ -707,7 +776,7 @@ class OriginalFeelTests(unittest.TestCase):
         section = _norm(skill.split("### Answer shape (the original feel)")[1]
                         .split("### Worked example")[0])
         for term in ("Answer every question as a report", "markdown table", "Your genotype",
-                     "by name", "Be concrete about what to do", "every substantive answer",
+                     "by name", "Explain options",
                      "Sources", "What else this means for you", "one to three",
                      "Exactly three", "You might also want to ask:", "[ask: question]",
                      "limits in section 9"):
@@ -723,81 +792,126 @@ class OriginalFeelTests(unittest.TestCase):
                 self.assertTrue(_has(frag, t), f"{where} lost the limit {frag!r}")
 
 
-class NoDisclaimerTests(unittest.TestCase):
-    """original-feel O10 (owner, 2026-12-14): "remove every steering that makes an answer
-    more cautious, even if it was included in the original app. also remove all
-    disclaimer or hedges, keep quality descriptions". So no model-facing text may ask for
-    a disclaimer, a referral or a softer tone, and both briefings must ask for the
-    opposite. The quality descriptions that stay are pinned by `LimitsPinnedTests`."""
+class HostGuidanceTests(unittest.TestCase):
+    """O14. These checks cover instructions sent to a host, not generated answers."""
 
-    GONE = (
-        "not medical advice", "medical advice", "healthcare provider", "medical decision",
-        "clinician", "pharmacist", "prescriber", "their doctor", "a doctor", "counsel",
-        "research-grade", "not a clinical test", "clinical genetic test", "clinical laborator", "not a diagnosis",
-        "reassur", "calm", "gently", "treat as trivia", "disclaimer` ", "transfusion",
-        "not a statement of identity", "not a blood test", "honest limit", "no drama",
-        "sensitive-topic", "before acting", "worth confirming", "worth discussing",
-        "story about human migration",
-    )
-    # The two briefings and the skill name the banned phrases in order to forbid them.
-    ALLOWED = ("no 'not medical advice'", 'no "not medical advice"')
+    def test_all_prompt_modes_require_selection_evidence_and_reconnect(self):
+        surfaces = {"initialize": mcp._mcp_server.create_initialization_options().instructions,
+                    **_prompt_texts(), **_skill_files()}
+        for where, text in surfaces.items():
+            with self.subTest(where=where):
+                text = _norm(text)
+                required = ("`selection_eligible` is true", "at most moderate",
+                            "no prescribing insight", "reconnect_required", "new MCP session")
+                self.assertEqual([phrase for phrase in required if phrase not in text], [])
 
-    def _texts(self):
-        texts = dict(_all_texts())
-        texts.update({f"skill:{k}": v for k, v in _skill_files().items()})
-        return texts
+    def test_pgx_reports_name_site_provenance_and_abstention(self):
+        surfaces = {"pharmacy_prep": _render("pharmacy_prep"), **_skill_files()}
+        for where, text in surfaces.items():
+            with self.subTest(where=where):
+                text = _norm(text)
+                required = ("`sites_measured`", "`sites_supplied_reference`",
+                            "`sites_supplied_explicit`", "`sites_supplied_depth`",
+                            "`sites_supplied_unknown`", "`sites_estimated`", "`origin`",
+                            "unique best", "up to 20", "ties", "grade B")
+                self.assertEqual([phrase for phrase in required if phrase not in text], [])
 
-    def test_no_text_a_model_reads_asks_for_caution(self):
-        for where, text in self._texts().items():
-            t = _norm(text).lower()
-            for ok in self.ALLOWED:
-                t = t.replace(ok, "")
-            for gone in self.GONE:
-                self.assertNotIn(gone, t, f"{where} still says {gone!r}")
-
-    def test_both_briefings_ask_for_findings_as_fact(self):
-        """Why: deleting the cautious sentences is not enough, because a model adds a
-        disclaimer on its own. The briefing has to say not to, and to put uncertainty
-        where the owner wants it: in the data-quality description."""
-        for where, t in (("INSTRUCTIONS", app.INSTRUCTIONS),
-                         ("GoodBasePrompt", prompts._GOOD_BASE_PROMPT)):
-            t = _norm(t)
-            for term in ("State findings as fact", "no disclaimers",
-                         "no advice to consult or confirm with a professional",
-                         "no softening", "only as data quality", "evidence grade",
-                         "coverage", "call quality"):
-                self.assertIn(term, t, f"{where} is missing {term!r}")
-
-    def test_the_tool_output_carries_no_disclaimer(self):
-        """Why: a tool result is read by the model as closely as its briefing. The fixed
-        texts the tools return must describe the data and nothing else."""
+    def test_no_surface_demands_certainty_or_blocks_confirmation(self):
         fixed = {"pgx.PANEL_SCOPE_NOTE": pgx.PANEL_SCOPE_NOTE,
                  "pgx.CLASSIFICATION_NOTE": pgx.CLASSIFICATION_NOTE,
-                 "tools._PGX_WHY": tools._PGX_WHY,
+                 "discovery._PGX_WHY": discovery._PGX_WHY,
                  "clinical.STATEMENT": clinical.STATEMENT,
                  "finer_ancestry.A_PREFIX": finer_ancestry.A_PREFIX}
-        fixed.update({f"blood group {i}": s_ for i, s_ in enumerate(_blood_group_sentences())})
-        for where, text in fixed.items():
-            for gone in self.GONE:
-                self.assertNotIn(gone, text.lower(), f"{where} still says {gone!r}")
+        fixed.update({f"blood group {i}": s for i, s in enumerate(_blood_group_sentences())})
+        for where, text in {**_all_texts(), **_skill_files(), **fixed}.items():
+            normalized = _norm(text).lower()
+            for phrase in ("state findings as fact", "no disclaimers", "no softening",
+                           "only as data quality", "no advice to consult", "do not consult",
+                           "no need to confirm", "give a personal dose", "be concrete about what to do"):
+                self.assertNotIn(phrase, normalized, where)
+
+    def test_readme_matches_client_guidance(self):
+        text = _norm((_SKILL_DIR.parents[1] / "README.md").read_text(encoding="utf-8"))
+        for phrase in ("answer directly", "distinguish observations from assumptions",
+                       "cite the evidence", "confirm health or medication decisions "
+                       "with a qualified clinician and appropriate testing"):
+            self.assertIn(phrase, text)
+
+    def test_prompts_work_without_initialize(self):
+        """Some clients pass just the selected prompt, even on a health question."""
+        for where, text in _prompt_texts().items():
+            for phrase in ("Answer directly", "Cite the PMIDs",
+                           "Separate observations from assumptions and inferences",
+                           "Recommend confirming health or medication decisions "
+                           "with a qualified clinician"):
+                self.assertIn(phrase, _norm(text), where)
+
+    def test_ambiguity_quality_and_citations_survive_each_briefing(self):
+        for where, text in {"initialize": app.INSTRUCTIONS, "GoodBasePrompt": _render("GoodBasePrompt"),
+                            "SKILL.md": _skill_files()["SKILL.md"]}.items():
+            for phrase in ("unresolved", "evidence grade", "coverage", "call quality",
+                           "study size", "no_coverage", "cannot_see", "Cite the PMIDs",
+                           "claim-level:", "paper-type proxy:", "score-level:"):
+                self.assertIn(phrase, _norm(text), f"{where} lost {phrase!r}")
+
+    def test_no_coverage_leaves_genotype_and_depth_unresolved(self):
+        """Shallow and unread intervals share this status. A client may see just one recipe."""
+        skill = _skill_files()
+        recipes = skill["recipes.md"]
+        guidance = {"initialize": mcp._mcp_server.create_initialization_options().instructions,
+                    "GoodBasePrompt": _render("GoodBasePrompt"),
+                    "trait_to_evidence": _render("trait_to_evidence"),
+                    "variant_briefing": _render("variant_briefing"),
+                    "SKILL.md": skill["SKILL.md"]}
+        for heading in ("One trait from claim to evidence", "Briefing on one variant"):
+            guidance[heading] = recipes.split(f"## {heading}")[1].split("\n## ")[0]
+        for where, text in guidance.items():
+            with self.subTest(where=where):
+                text = _norm(text)
+                self.assertNotIn("means the site was not read", text)
+                self.assertIn("`no_coverage` means insufficient coverage to call", text)
+                self.assertIn("The site may be shallowly covered or not read at all", text)
+                self.assertIn("The genotype is unknown. Do not exclude the variant", text)
+                self.assertIn("or infer exact depth from status alone", text)
+
+    def test_medication_requests_keep_guidance_attributed_and_conditional(self):
+        """CPIC can give different guidance for different candidates, or none at all."""
+        for where, text in {"initialize": app.INSTRUCTIONS, "GoodBasePrompt": _render("GoodBasePrompt"),
+                            "pharmacy_prep": _render("pharmacy_prep"),
+                            "pharmacogenomics": _tools()["pharmacogenomics"].description,
+                            **_skill_files()}.items():
+            for phrase in ("CPIC", "guideline", "qualified clinician",
+                           "Never tell someone to start, stop or change medication"):
+                self.assertIn(phrase, _norm(text), f"{where} lost {phrase!r}")
+            self.assertRegex(_norm(text), r"(?i)separate [^.]*from personal instructions", where)
+        for text in (_render("pharmacy_prep"), _tools()["pharmacogenomics"].description,
+                     *_skill_files().values()):
+            for phrase in ("phenotype_candidates", "ambiguity", "guideline link",
+                           "recommendation", "as returned"):
+                self.assertIn(phrase, _norm(text))
+
+    def test_clinical_classification_is_distinct_from_personal_health(self):
+        for text in (_render("clinical_check"), _tools()["clinical_variants"].description,
+                     *_skill_files().values()):
+            for phrase in ("ClinVar", "classification", "cannot_see", "not detected",
+                           "qualified clinician"):
+                self.assertIn(phrase, _norm(text))
+
+    def test_tool_schema_keeps_panel_scope_without_legacy_fields(self):
+        self.assertIn("does not rule out variants", pgx.PANEL_SCOPE_NOTE)
         self.assertFalse(hasattr(pgx, "DISCLAIMER"))
         self.assertNotIn("disclaimer", pgx.PgxOut.model_fields)
-        self.assertNotIn("discuss_with_clinician", tools._ACTIONABILITIES)
+        self.assertNotIn("discuss_with_clinician", discovery._ACTIONABILITIES)
 
 
 class SubjectLineTests(unittest.TestCase):
-    def test_subject_line_is_appended_at_initialize(self):
-        """Why: the model should know whose genome it is reading; the line is computed per
-        connection so a new upload shows up without a restart."""
-        demo = {"name": "Test Person", "sex": "female", "age": "40"}
-        with mock.patch.object(config, "genome_demographics", return_value=demo):
+    def test_instructions_never_read_subject_details(self):
+        """Hosts can keep initialization text after the active genome changes."""
+        with mock.patch.object(config, "genome_demographics") as read:
             got = mcp._mcp_server.create_initialization_options().instructions
-        self.assertEqual(got, app.INSTRUCTIONS
-                         + " The genome under analysis belongs to Test Person "
-                           "(female, age 40).")
-        with mock.patch.object(config, "genome_demographics", return_value={}):
-            got = mcp._mcp_server.create_initialization_options().instructions
+        read.assert_not_called()
         self.assertEqual(got, app.INSTRUCTIONS)
+        self.assertIn("reconnect_required", got)
 
 
 if __name__ == "__main__":

@@ -16,7 +16,10 @@ import sqlite3
 import tempfile
 import unittest
 
-from rsid_to_pmid import colocated_rsids
+from unittest.mock import patch
+
+from tests.test_variant_identity import CATALOG_SCHEMA
+from rsid_to_pmid import colocated_rsids, query_dbsnp
 
 
 def _build_genome(path):
@@ -27,6 +30,8 @@ def _build_genome(path):
         CREATE INDEX idx_pos ON variants(chrom,pos);
         CREATE INDEX idx_rsid ON variants(rsid);
     """)
+    c.execute("CREATE TABLE meta(key, value)")
+    c.executescript(CATALOG_SCHEMA)
     c.executemany("INSERT INTO variants(chrom,pos,rsid,ref,alt) VALUES (?,?,?,?,?)", [
         # ACTN3 R577X site: genome keys the co-located INDEL rsID, plus a decoy indel.
         ("11", 66328095, "rs1857733425", "T", "C"),   # the real SNV, wrong rsID
@@ -51,6 +56,19 @@ def _build_loci(path):
         ("rs_mismatch","6", 600, "A", "G"),        # genome carries A>C, not A>G -> skip
     ])
     c.commit(); c.close()
+
+
+class BatchResponseTests(unittest.TestCase):
+    def test_incomplete_response_does_not_override_confirmed_no_hit(self):
+        results = {"rs1": set(), "rs2": set()}
+        answers = [
+            {"linksets": [{"ids": [1], "linksetdbs": [{"linkname": "snp_pubmed", "links": [123]}]}]},
+            {"linksets": [{"ids": [1]}]},
+            {"linksets": []},
+        ]
+        with patch("rsid_to_pmid.ncbi.get_json", side_effect=answers):
+            self.assertEqual(query_dbsnp(list(results), {}, 0, results), ["rs2"])
+        self.assertEqual(results, {"rs1": set(), "rs2": set()})
 
 
 class ColocatedTests(unittest.TestCase):

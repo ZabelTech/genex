@@ -472,6 +472,12 @@ descending (deeper wins ties), then name ascending (determinism). The scoring fu
 pure `score_profile(profile_set, tree) -> ranked list` so it is unit-testable without a
 genome.
 
+The maternal section names a branch only if at least one mutation in the intersection of
+the observed profile and the highest-scoring node's expected set has a positive weight.
+Otherwise the section is unavailable, with the profile counts and a reason. This prevents
+an unweighted mutation alone from yielding the reference lineage. The pure ranking
+function still returns all scores.
+
 Result fields: `haplogroup` = top node; `score` rounded to 3 dp; `supporting` = `F`
 ordered by weight descending then position, truncated to `MT_LIST_MAX = 50` with the full
 size in `supporting_total`; `missing_expected` = `E − S` (same order and cap, full size in `missing_expected_total`);
@@ -492,19 +498,15 @@ bands: `MT_SCORE_LOW = 0.80`, `MT_SCORE_HIGH = 0.90`, `MT_GAP_MIN = 0.02`.
 maternal line only and that a profile of this size cannot separate sibling sub-branches
 beyond what the listed mutations support.
 
-**Unverified reference: confidence capped at `low` (D20).** The scorer treats every chrM
-position with no stored row as the rCRS base, which is the only thing it can do. On an upload
-that `_looks_like_wgs` rejects **and** that has no `callable_regions` table, nothing says those
-positions were tested at all, so a high score can be the reference's own lineage read back
-(the review scored `H2a2` at 1.0 and `high` from three rows). In that case — and only in that
-case; a coverage track or whole-genome-like data counts as evidence the genome was read —
-`confidence` is forced to `low` and `caveats` gain `MT_UNVERIFIED_REFERENCE_CAVEAT`, which
-says that positions with no row were read as the reference with no evidence that they were
-tested. `score`, `supporting`, `missing_expected` and the rest are unchanged: the score is
-what it is, only the confidence claim is withdrawn. This is the same honesty rule the Y
-section applies to assumed markers (D5, D18). `_section_maternal` computes the flag from the
-context and passes it to `maternal_from_rows(rows, tree, unverified_reference=...)`, which
-stays pure.
+**Unverified reference (D20).** The scorer treats chrM positions without a stored row as
+matching the rCRS reference. An explicit `filtered`, `low_coverage` or `no_coverage` interval
+covering a weighted marker caps confidence at `low` even on a whole-genome-like upload.
+Check markers across all branches because absent mutations affect competing branches.
+Whole-genome-like uploads retain their usual confidence bands in the absence of contrary
+coverage evidence. Sparse uploads require measured callable coverage across all those
+positions to lift the cap. Interpolated depth alone cannot establish that coverage.
+`MT_UNVERIFIED_REFERENCE_CAVEAT` explains the cap. The score and mutation lists remain
+unchanged.
 
 ### Agreement with HaploGrep's own examples (required check)
 
@@ -722,8 +724,9 @@ Precedence for a marker's position, applied to the **usable** rows at it, first 
 (rows at the position are never judged one at a time):
 
 0. **A called deletion spans the marker base (D24).** A usable row at an earlier position
-   whose `ref` covers the marker position and whose genotype is hom-alt or heterozygous with
-   `len(alt) < len(ref)` says the base is not there, so it cannot be an assumed reference:
+   whose `ref` covers the marker position and whose ALT is called (`genotypes.replaced_span`,
+   the span rule every tool shares, mcp.spec.md section 7.2; it includes multi-base
+   replacements) says the reference base is not there, so it cannot be an assumed reference:
    the marker is `no_call`, counted in `stats.no_call_rows` (a site the caller spoke about).
    Reporting `high` confidence for "I or one of its sub-branches" when every defining call was
    deleted is not acceptable at any incidence, and the fix is cheap. The spans are collected
@@ -1246,7 +1249,8 @@ copied to `specs/implemented/lineage.spec.md` per repo practice (orchestrator's 
 | list truncated at its cap | `*_total` field plus a "showing N of M" caveat |
 | archaic panel over the size budget | items beyond the budget skipped, ids named in `notes` |
 | result still over budget after the shrink loop | `ErrorOut(error_type="response_too_large")` (D22) |
-| not whole-genome-like, no coverage track, chrM scored | maternal confidence capped at `low` plus a caveat (D20) |
+| sparse upload lacking measured chrM coverage or explicit evidence of unreliable coverage at a weighted chrM marker | maternal confidence capped at `low` plus a caveat (D20) |
+| no positively weighted mutation supports the highest-scoring maternal branch | maternal unavailable, no label |
 | a called deletion spans a Y marker base | marker `no_call`, never an assumed reference (D24) |
 | no observed derived call on the result path | paternal unavailable, reference-lineage wording (D18) |
 | the bundle has no marker below the result node | caveat naming that limit of the marker set (D26) |
@@ -1349,9 +1353,9 @@ reference (D24); a result with no bundled marker below it carries the caveat tha
 one with markers below it does not (D26); the shipped bundle's two anchor markers (M253 at
 15,022,707 C>T on I1, M269 at 22,739,367 T>C on R-M269) are compared with the published
 values, and a synthetic genome built from the shipped bundle's own I1 path places at I1, with
-`derived_called` falling by exactly one when the literal M253 row is dropped (D19); a chip-like
-upload caps maternal confidence at `low` with its caveat while whole-genome-like data or a
-coverage track does not (D20); a called tag outranks an assumed one and a coverage-confirmed
+`derived_called` falling by exactly one when the literal M253 row is dropped (D19).
+The maternal section caps confidence when the coverage evidence contradicts the inference
+and withholds a label without weighted support (D20). A called tag outranks an assumed one and a coverage-confirmed
 tag counts as observed, and an assumed first tag contradicted by an observed one leaves the
 item undetermined with the disagreement reason (D16); every shipped archaic item is compared
 field by field with `specs/lineage/archaic.verified.json` - site, alleles, archaic allele,

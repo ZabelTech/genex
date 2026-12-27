@@ -1,5 +1,18 @@
 # Spec: `pharmacogenomics(gene=None)` — CPIC star-allele calling from a variants-only genome
 
+**Current guidance (19 December 2026).** [Original feel, O10, O12 and O14](../original-feel/decisions.md)
+override the original schema and steering decisions below. Attribute quoted
+recommendations to CPIC and keep alternatives conditional on phenotype and population.
+Separate observed calls from assumptions and inferred phenotypes. Explain unresolved
+matches, panel scope and individual quality limitations. Recommend confirming medication
+decisions with a qualified clinician and appropriate testing.
+
+**Evidence update, 20 December 2026.** [Policy v1](../plans/evidence-policy.md)
+governs the provisional source labels, direct counts, D18 and D23(b).
+The historical design below predates the new fields. Refresh schemas and
+discard old results before using the counts. A missing provenance field
+cannot establish direct support.
+
 Status: **draft.** Stream S3 of insight surface v2 (`specs/plans/insight-surface-v2.plan.md`).
 Additive: one new tool in a new module, one new checked-in data bundle, one development-time
 build script. No change to existing tools, models, `INSTRUCTIONS`, prompts or skills.
@@ -33,8 +46,8 @@ ambiguity, genes needing copy-number or HLA typing).
 - CYP2D6, G6PD, HLA-A, HLA-B, MT-RNR1, CFTR, RYR1, CACNA1S, NAT2, CYP2B6, IFNL3, and any gene
   needing copy-number, structural or HLA typing. They are listed under `not_callable` (D3, D4);
   no SNV-only diplotype is ever emitted for CYP2D6.
-- Guideline recommendation prose, dosing advice, drug-interaction logic. Links and CPIC's
-  one-word classification only (D2).
+- Personal prescribing instructions and drug-interaction logic. CPIC's own recommendation
+  and implication text are included when available (O12).
 - Reading the raw DeepVariant VCF's RefCall records to confirm reference sites (first follow-up).
 - Showing results in `discover` (stream S7 reads this tool's output).
 - Instructions, prompts, skill text, other tools' docstrings (stream S8).
@@ -79,7 +92,8 @@ defaulting to today, so a rebuild with unchanged inputs and the same flag value 
 | `panel_version` | string, `cpic-<CPIC version>+pharmcat-<PharmCAT version>`, e.g. `cpic-1.61.0+pharmcat-3.4.0` |
 | `provenance` | `cpic_version`, `cpic_data_release_date`, `date_accessed` (ISO date), `pharmcat_version`, `pharmcat_positions_file`, `source_urls`, `genome_build` (`GRCh37`), `licence_note` (one sentence pointing to `PGX_DATA.md`) |
 | `counts` | `genes`, `sites`, `snv_sites`, `non_snv_sites`, `lifted`, `ref_verified`, `inverted_sites`, `skipped_alleles` (definition-less, with names), `skipped_structural`, `single_variant_dropped_sites`, `single_variant_dropped_alleles`, `drug_pairs`, `pairs_without_guideline_url`, `non_numeric_activity_alleles` (object gene -> count) |
-| `disclaimer` | the D10 wording, once, so the tool and tests read it from one place |
+
+Legacy `disclaimer` keys are ignored.
 
 ### Genes
 
@@ -105,7 +119,7 @@ defaulting to today, so a rebuild with unchanged inputs and the same flag value 
   explicit `null` value, and `phenotype_gaps` maps that key to a reason (build step 8); the loader
   accepts an explicit null and rejects only an absent key.
 - `drugs`: list of `{drug, rxnorm, level, guideline_name, guideline_url, classification,
-  other_genes}`. Only pairs with CPIC level `A`, `A/B` or `B` are bundled (D2; an `A/B` pair counts
+  recommendation, implication, other_genes}`. Only pairs with CPIC level `A`, `A/B` or `B` are bundled (D2; an `A/B` pair counts
   as both and is kept; the 52 pairs in research are A, A/B and B together), with `guideline_url`
   null when CPIC has none (such a pair is kept, shown without a link, and counted in
   `counts.pairs_without_guideline_url`).
@@ -277,8 +291,8 @@ did. It is run by a developer, never by the server. **The tool never calls an ou
    `/allele_definition` with nested `allele_location_value(sequence_location)`, `/allele`
    (function, activity value), `/gene_result` and `/gene_result_lookup` (function pair or
    activity score to phenotype), `/pair_view` (gene-drug pairs, CPIC level, guideline name and
-   URL, RxNorm id), and `/recommendation_view` read only for `classification` per
-   phenotype key (the prose is discarded, D2). Record the CPIC release (from the cpic-data
+   URL, RxNorm id), and `/recommendation_view` read for `classification`, `recommendation` and
+   `implication` per phenotype key (O12). Record the CPIC release (from the cpic-data
    repo's latest release tag) and the date accessed.
 2. **Positions.** Normalised GRCh38 REF/ALT per defining position from PharmCAT's
    `pharmcat_positions_<ver>.vcf` (release asset, `--pharmcat-positions` path or download into the
@@ -367,11 +381,12 @@ pharmacogenomics(gene: str | None = None) -> PgxOut | ErrorOut
 in `server.py` (`from . import pgx as _pgx  # noqa: E402,F401`). The sync worker runs under
 `asyncio.to_thread` like other tools, opens `config.connect_ro("genome")` and closes it.
 
-Docstring: opens "Use when ...", at most 1,500 characters after whitespace normalisation, and
+Docstring: opens "Use when ...", at most 2,000 characters after whitespace normalisation, and
 every `name(arg=...)` written in it is a real tool and parameter (`tests/test_steering_text.py`
 enforces). It names the tool's scope (star-allele phenotypes for the supported genes), says CYP2D6
-is reported as not callable, and carries the research-grade warning in one clause. It does not
-promise anything this spec does not.
+is reported as not callable, and asks for CPIC's guidance with its source. Clients must
+keep published guidance separate from personal instructions and recommend qualified
+confirmation before medication decisions.
 
 ### Arguments
 
@@ -391,14 +406,12 @@ promise anything this spec does not.
 | `not_callable` | list of `{gene, reason}` |
 | `bundle` | `{panel_version, cpic_version, date_accessed, pharmcat_version}` |
 | `genome` | `{looks_like_wgs, coverage_track, reference_assumption}` where `reference_assumption` is `"coverage_track"`, `"assumed_on_wgs_like_genome"` or `"none"` |
-| `disclaimer` | the D10 text (below) |
 | `notes` | degradations and explanations (Rule 11) |
 | `next` | ready-to-call follow-ups |
 
-The `disclaimer` states, in plain words: this is research-grade sequencing, not a clinical
-pharmacogenomic test; never start, stop or change a medicine on this basis without a clinician or
-pharmacist; a normal result does not rule out variants this panel does not cover. The disclaimer appears exactly once, at top level, and
-is not repeated inside any gene.
+The response has no `disclaimer` field. The first entry in `notes` states that a
+normal result cannot rule out variants outside this panel. The host guidance
+explains when to seek qualified confirmation.
 
 Model shape: one `PgxGene` model for all gene kinds. The fields in the tables below are common;
 the gene-specific fields are optional on that model (default `None`, omitted or null for other
@@ -425,15 +438,19 @@ chosen so the base prefix fits but the longer note does not).
 |---|---|
 | `gene`, `kind` | `"diplotype"` |
 | `sites` | `PgxSite` list, compact by default (below) |
-| `sites_total`, `sites_measured`, `sites_assumed`, `sites_undetermined`, `sites_not_covered` | integers; `measured + assumed + undetermined = total`; `sites_not_covered` is the plain-`not_covered` subset of undetermined |
-| `diplotypes` | list of `{diplotype, function_pair, activity_score, phenotype, score, conventional_call, frequency_note}` for every consistent candidate (`score` is PharmCAT's match score, D17; `conventional_call` is `true` only on the single candidate with the strictly highest score when exactly one has it, and its phenotype is the reported one, D18; `frequency_note` is set on listed alternatives only, D19), ordered by score descending, then natural sort of the diplotype string (digit runs compared numerically, so `*2/*2` precedes `*10/*10`); at most 20 listed |
+| `sites_total` | `sites_measured + sites_supplied_reference + sites_assumed + sites_undetermined` |
+| `sites_measured` | Resolved genotype rows only, including direct reference calls |
+| `sites_supplied_reference` | `sites_supplied_explicit + sites_supplied_depth + sites_supplied_unknown`. All are inferred |
+| `sites_assumed` | WGS-like reference assumptions. `sites_estimated` counts those using estimated depth |
+| `sites_undetermined` | Includes disjoint `sites_not_covered` and `sites_filtered` subsets |
+| `diplotypes` | Up to 20 consistent pairs, descending match score then natural order. Each has `diplotype`, `function_pair`, `activity_score`, `phenotype`, `score`, `conventional_call` and `frequency_note` |
 | `diplotypes_total` | the true number consistent; if above 20 a caveat says the list is truncated and why |
 | `phenotype` | string or `null` (rule below); for a SLCO1B1 fallback see that section |
-| `phenotype_candidates` | the distinct phenotypes among all consistent diplotypes, with the diplotypes giving each |
-| `phenotype_range` | a **string** or null (D12). Set when `phenotype` is null and at least two distinct non-null, non-`Indeterminate` candidate phenotypes exist; else null. Order and format: see "Phenotype range" below |
+| `phenotype_candidates` | all distinct candidate phenotypes including unknowns, with up to 20 pair names and a true total per group |
+| `phenotype_range` | a **string** or null (D12). Set when candidates disagree and at least two distinct non-null, non-`Indeterminate` candidate phenotypes exist; else null. Order and format: see "Phenotype range" below |
 | `ambiguity` | plain-English sentence when `phenotype` is null or there are several diplotypes; else null |
-| `drugs` | list of `{drug, level, guideline_url, classification}`, filtered by the "Drug relevance predicate". When `phenotype` is set: the pairs relevant to it. When candidates disagree (D12): not empty unless the predicate excludes every pair for every candidate; the pairs relevant to any candidate phenotype, each entry also carrying `applies_to_phenotypes` (exactly the candidates it is relevant to) and its `classification` per phenotype where bundled. Empty, with `drugs_note`, when: no candidate has a non-null phenotype (phenotype unresolved); the phenotype is withheld under D5 (calling step 6, withheld case); no defining site is determined (step 2a); or the predicate excludes every pair |
-| `drugs_note` | string or null; set whenever `drugs` is empty for a reason above, when candidates disagree (the list spans several possible phenotypes), for `activity_score` genes when the candidates' score keys differ (the list spans several activity scores; entries carry `applies_to_scores`), and for the SLCO1B1 fallback; templates in "Confidence vocabulary" and calling steps 2a, 6, 8 |
+| `drugs` | list of `{drug, level, guideline_url, classification, recommendation, implication}`, filtered by the "Drug relevance predicate". When `phenotype` is set: the pairs relevant to it. When disagreement is unresolved (D12): not empty unless the predicate excludes every pair for every candidate; the pairs relevant to any candidate phenotype, each entry also carrying `applies_to_phenotypes` (exactly the candidates it is relevant to) and its `classification` per phenotype where bundled. Empty, with `drugs_note`, when: no candidate has a non-null phenotype (phenotype unresolved); the phenotype is withheld under D5 (calling step 6, withheld case); no defining site is determined (step 2a); or the predicate excludes every pair |
+| `drugs_note` | string or null; set whenever `drugs` is empty for a reason above, when a conventional call has alternatives or several phenotypes remain unresolved, for `activity_score` genes when the candidates' score keys differ (the list spans several activity scores; entries carry `applies_to_scores`), and for the SLCO1B1 fallback; templates in "Confidence vocabulary" and calling steps 2a, 6, 8 |
 | `confidence` | closed vocabulary (below) |
 | `caveats` | list of strings |
 | `next` | list of ready-to-call strings |
@@ -460,31 +477,26 @@ severity logic) and says so in the hand-back.
 
 Single-variant genes and DPYD carry the diplotype-table fields as follows: `diplotypes` `[]`,
 `diplotypes_total` 0, `phenotype_range` null, `ambiguity` null; `phenotype_candidates` is `[]`
-except that DPYD and ABCG2 list their single phenotype when set; `sites_total`, `sites_measured`,
-`sites_assumed`, `sites_undetermined`, `sites_not_covered` apply unchanged (single-variant genes
+except that DPYD and ABCG2 list their single phenotype when set; all site counts apply unchanged (single-variant genes
 have `sites_total` 1). `drugs_note` applies to them too (DPYD per step 2a and the Drug relevance
 predicate; single-variant genes with no phenotype list their link-only pairs).
 
-`PgxSite`: `{rsid, pos37, ref37, alts37, genotype, call, quality, defines}` where `genotype` is
-the person's two alleles on the plus strand (for example `"G/A"`), `call` is one of `"measured"`,
+`PgxSite`: `{rsid, chrom, pos37, ref37, alts37, genotype, call, origin, quality, inverted, defines, defines_more}` where `genotype` is
+the resolved or inferred pair on the plus strand (for example `"G/A"`), `call` is one of `"measured"`, `"supplied_reference"`,
 `"assumed_reference"`, `"not_covered"`, `"no_call"`, `"conflicting"`, `"unexpected_allele"`, `"ref_mismatch"`,
 `quality` is `"ok"`, `"low_confidence"` or `null` (not measured; no dp, gq or filter fields are carried), and `defines` lists the alleles
 for which this site is defining (capped at 8 with a count).
-For an inverted site the genotype of an assumed-reference row is `ref37/ref37` (for
+For an inverted site the supplied or assumed reference genotype is `ref37/ref37` (for
 CYP3A5 rs776746, `C/C`), and the caveat for that site says the GRCh37 reference base is the
 star-allele base.
 
-Compact sites rule (keeps a full response under the 50,000-character cap, whatever the genome
-type). Without `gene`, `sites` lists only: sites with a stored genome row (any call); undetermined
-sites other than plain `not_covered`; and inverted sites (whatever their call). `assumed_reference`
-sites, plain `not_covered` sites and track-confirmed reference sites (`measured` with no row) are
-reported only as counts (`sites_assumed`, `sites_measured`, `sites_not_covered`); the plain
-`not_covered` sites are never listed individually, in `sites` or in caveats. With `gene` set, `sites` holds all defining sites of that
-gene. `sites_total`, `sites_measured`, `sites_assumed`, `sites_undetermined` are always the full
-counts. Tests (under the cap on `config.max_response_chars()`, all-genes call): the all-reference
-WGS-like fixture; a fixture with many variants; a non-WGS fixture with no track (every site
-`not_covered`); a non-WGS fixture with a `callable_regions` track covering every site (every
-no-row site `measured`). Separately, `gene="CYP2C9"` and `gene="DPYD"` (the largest site lists)
+The compact panel lists stored rows, inverted sites and undetermined calls
+other than plain `not_covered`. Counts always cover all defining sites.
+The single-gene request gives every site, including supplied, assumed and
+unread positions. Single-variant genes use `site`. Keep source caveats on
+the compact result so readers can see when a call depends on inference.
+The all-reference, mixed, non-WGS and supplied-only panel controls fit the
+default character budget. `gene="CYP2C9"` and `gene="DPYD"` (the largest site lists)
 each fit as a single item under the cap.
 
 ### Site resolution (per defining site)
@@ -532,22 +544,38 @@ A longer-REF indel row whose first base equals `S.ref37`'s first base is therefo
    `conflicting` (undetermined); if fewer than two the remaining copies are `ref37`. This
    reconstructs the genotype of a split multi-allelic site (UGT1A1 rs3064744 and NUDT15
    rs746071566 are the cases; research pitfall 8).
-2. **No matching row and no undetermined row, `callable_regions` table present.** The track decides, exactly as fun-traits does via
-   `_callable_status`: `homozygous_reference` gives `call = "measured"`, genotype `ref37/ref37`;
-   otherwise `not_covered`.
-3. **No matching row and no undetermined row, no track, genome not WGS-like.** `not_covered`. Nothing is assumed (D5).
-4. **No matching row and no undetermined row, no track, WGS-like (`_looks_like_wgs`).** `call = "assumed_reference"`, genotype
-   `ref37/ref37`, counted in `sites_assumed` (D5). This holds at inverted sites too: the assumed
-   genotype is the GRCh37 base, which for CYP3A5 rs776746 is the `*3` base.
-5. **Quality.** A measured call whose row fails `_low_confidence(dp, gq, filter)` has
-   `quality = "low_confidence"`; when several rows match, the site is `low_confidence` if
-   **any** matching row fails (the cautious reading). `PgxSite` carries only the resulting
-   `quality`, not dp, gq or filter. A genome whose `variants` table lacks `dp` or `gq` columns is
-   tolerated (guard with `_has_columns`, precedent `_site_rows` in `tools.py`; select the missing
-   column as NULL): a missing value is unknown and never low, so such a row is `ok` unless its
-   `filter` fails. Sites flagged `repeat` in the bundle are always
-   `"low_confidence"` when measured, whatever DP/GQ say (short-read STR genotyping is the weakest
-   link, research §Unverified), and carry a caveat naming the repeat.
+2. **No matching or unresolved row.** The shared rule for sites without a row
+   applies ([mcp.spec.md](../mcp.spec.md), section 7.2). A called deletion from
+   upstream that covers the site gives `unexpected_allele` with origin
+   `deleted`, with or without a track. Steps 3 and 4 cover a missing track.
+   With a track, a verified supplied
+   callable interval gives `supplied_reference`, genotype `ref37/ref37` and
+   null quality. Origin is `supplied_explicit` for status-only or explicit
+   callable with positive mean, `supplied_depth` for derived numeric callability
+   and `supplied_unknown` for legacy layouts. A regional mean alone cannot
+   distinguish the two input forms. A filtered point gives `no_call` with
+   origin `filtered`. A gap or low/absent coverage gives `not_covered` with
+   origin `track_gap` or `no_coverage`. An estimated callable interval has
+   origin `estimated` and permits `assumed_reference` on a WGS-like genome
+   only. Otherwise the site stays unread.
+3. **No track on a non-WGS-like genome.** `not_covered` with origin `no_track`.
+4. **No track on a WGS-like genome.** `assumed_reference` has origin
+   `assumed` and uses `ref37/ref37` even at inverted sites. For example,
+   CYP3A5 rs776746 has genotype `C/C` under either reference inference.
+5. **Rows and quality.** Origin `row` includes failed resolutions. Only a
+   measured genotype has quality. Retain the weakest matching observation
+   and the repeat caveat. Missing DP or GQ values are unknown. Missing
+   required columns fail schema validation. D21 governs conflicting and
+   selected observations.
+
+New supplied imports store each callable fragment's origin by chromosome
+and start in `coverage_origins`. Its generation marker and mutation triggers
+are verified alongside the five-column track and its witness. Replacement
+changes the shared revision and removes dependent scores in the transaction.
+A lost or changed origin table on a marked generation blocks reads, refresh
+and export. Old tracks without this feature retain unknown origin even
+after score refresh. Replay verified original inputs to recover it. The PRS
+epoch stays at 5 for this change, scoring and stored summary stats at 4.
 
 Undetermined = `not_covered`, `no_call`, `conflicting`, `unexpected_allele`, `ref_mismatch`.
 
@@ -585,20 +613,11 @@ For each diplotype gene:
    With this rule the CYP2C19 `*2` heterozygote scores `*1/*2` 38 against `*2/*35` 4, matching
    PharmCAT's `docs/Disclaimers.md` Table 2. Every Table 1 and Table 2 row that covers a v1 gene is
    pinned as a test with the expectation hand-written from that document.
-4. Report **every** surviving diplotype (up to the listing cap), ordered by score then natural sort.
-   When exactly one candidate has the top score it is flagged `conventional_call: true` and **its
-   phenotype is reported** (D18): it is the call a standard pharmacogenomic tool makes from unphased
-   data, and what a clinical laboratory working from the same genotypes would report. Then
-   `confidence` is at most `moderate`; `phenotype_range`, `phenotype_candidates` and every other
-   candidate stay in the response; `ambiguity` carries the fixed sentence that the unphased calls
-   also fit the alternatives; `drugs` are listed for the reported phenotype with the alternatives'
-   phenotypes named in `drugs_note`. When the top score is **tied**, `phenotype` stays null as in
-   D12 and drugs are listed per candidate phenotype. The D5 withholding rule still wins: if the
-   reported phenotype would be the gene's normal phenotype and any defining site could not be read,
-   `phenotype` stays null and drug guidance is not listed.
-   Each listed **alternative** candidate carries a templated `frequency_note` naming its rarest
-   allele's CPIC frequencies by population group (D19, display only - frequencies never change a
-   call, a score or an order; the words "improbable" and "most likely" are never generated).
+4. Sort all surviving pairs by score then natural order. Flag the unique
+   highest score, if any, as `conventional_call`. Display up to 20 with the
+   true count and a truncation note. Up to eight listed alternatives get
+   display-only frequency notes. Both phenotype selection and group totals
+   use the complete candidate set.
 5. Map each diplotype to a function pair (the two alleles' `function` values, order-normalised)
    and to a phenotype through the bundled lookup (`function_pair` genes), or sum the two alleles'
    activity values (with `Decimal`) and map `canonical_score(sum)` through the lookup (`activity_score` genes: CYP2C9;
@@ -607,20 +626,16 @@ For each diplotype gene:
    CPIC's non-numeric key (`n/a`), expected to map to Indeterminate, `activity_score` is that
    key, and a caveat names the allele. A function pair or score key with a `null` or absent lookup
    entry has `phenotype: null` for that candidate and a caveat.
-6. **Phenotype rule.** `phenotype` is set only when all consistent diplotypes map to the same
-   non-null phenotype (consequence: a real CYP2C19 `*2` heterozygote, het at both rs4244285 and the
-   `R` wildcard site rs12769205, fits `*1/*2` and `*2/*35`, so `phenotype` is null; `phenotype_range` and `drugs` still
-   carry the candidates per D12), **and** (D5) either no defining site is undetermined or that phenotype is
-   the gene's normal phenotype (defined next). Otherwise `phenotype = null`, the distinct
-   candidates are listed in `phenotype_candidates`, and `ambiguity` explains in plain words: for
-   example "Two diplotypes fit these unphased calls: *1/*3A (Intermediate Metabolizer) and
-   *3B/*3C (Poor Metabolizer). Unphased data cannot tell them apart, so no single phenotype is
-   given." **Withheld case** (all consistent diplotypes agree on the all-normal phenotype but a defining site is undetermined): `phenotype` null; `phenotype_candidates` holds that one phenotype with its diplotypes (so the reader sees what the determined sites imply); `phenotype_range` null; `drugs` is **empty** (listing drugs for a "normal" phenotype that is being withheld would imply the result); `drugs_note` is "phenotype withheld: sites <ids per the Caveats rule> could not be read, so a normal result cannot be concluded; drug guidance is not listed". When the cause is undetermined sites the sentence says that these sites could not be
-   read and that a normal result cannot be concluded. The ambiguity text also explains in one or two plain sentences why the data cannot tell (the two variants may sit on the same or on different copies of the gene) and that a clinical test can. **Normal phenotype (one derivation, from the data, not a name):** for a `function_pair` gene it is
-   the bundled `phenotypes` lookup value for the pair (`Normal function`, `Normal function`); for an
-   `activity_score` gene it is the lookup value for `canonical_score` of twice the reference
-   allele's activity. The D5 withhold applies when the agreed phenotype equals that value. The
-   DPYD path's "all-normal phenotype" (step 4 of its section) is this same definition.
+6. **Phenotype rule (D18).** Report a shared known result even if the
+   diplotype is ambiguous. Otherwise only a unique best match with a
+   known phenotype can supply the result. A top tie across phenotypes or
+   a lookup gap on the winner leaves it unresolved. Multiple matches cap
+   confidence at moderate. Show alternative groups, any range and the
+   ambiguity. When the conventional call resolves disagreement, list its
+   applicable guidance and name alternatives in `drugs_note`. D5 withholds
+   any otherwise normal phenotype if a defining site is unread, including
+   a normal unique winner. Withhold drug guidance too. Derive normal from
+   the bundled reference pair or activity key. Keep DPYD's separate rule.
 7. **No candidate survives** (for example three distinct alleles observed at one site, an observed
    allele that no definition uses, or calls that only fit a skipped structural allele): `diplotypes`
    is empty, `phenotype` null, `confidence` per the ladder (`not_determined`; SLCO1B1 may fall back, below), caveat "no known allele pair fits the
@@ -630,17 +645,17 @@ For each diplotype gene:
    (`A`, `A/B` or `B`), guideline URL, and `classification` for that phenotype/score key when bundled
    (string if all populations agree, else the per-population map; absent otherwise or when the pair
    has `other_genes`, never an empty string; with `other_genes`, the fixed caveat is added).
-   When candidates disagree (D12), list the pairs relevant to at least one candidate phenotype, each with
+   When disagreement is unresolved (D12), list the pairs relevant to at least one candidate phenotype, each with
    `applies_to_phenotypes` = exactly the candidate phenotypes for which the predicate holds (so a pair can apply to only some candidates); `drugs_note` says the list spans several possible phenotypes.
    For `activity_score` genes (CYP2C9) relevance and `classification` are evaluated per distinct
-   candidate score key (see "Drug relevance predicate"); when the score keys differ, `drugs` is the
+   applicable score key. For a conventional call resolving disagreement only its key applies. Otherwise when the keys differ, `drugs` is the
    union with `applies_to_scores` on each entry and `drugs_note` says the list spans several activity
    scores, even when `phenotype` is set.
 
 ### SLCO1B1 fallback (D8)
 
 Applies when SLCO1B1 has no surviving star diplotype, or only candidates that all lack a phenotype,
-**and** rs4149056 is determined (measured, track-confirmed or assumed reference). If rs4149056 is
+**and** rs4149056 is determined (measured, supplied reference or assumed reference). If rs4149056 is
 undetermined there is no fallback: `confidence` `not_determined`, `phenotype` null.
 
 - Interpretation derived from the bundle, not code: treat the rs4149056 `T` allele as having the
@@ -759,27 +774,19 @@ site is always `low_confidence` when measured.
    `drugs_note` says why: "phenotype unresolved: no CPIC phenotype is published for <function
    pair or score key>" for a lookup gap (the `phenotype_gaps` reason is appended), or "phenotype
    unresolved: candidate diplotypes disagree" for disagreement (the `drugs` list is still populated per D12 when candidates have phenotypes).
-3. `moderate`: more than one consistent diplotype (all agree on the phenotype); or any
-   contributing site has `quality = low_confidence`.
-4. `high`: otherwise (one consistent diplotype; every site measured or assumed on a WGS-like
-   genome; no low-quality or repeat contributing site).
+3. `moderate` for multiple consistent pairs, no direct genotype, or a weak or quality-selected measured site.
+4. `high` for a single resolved match passing the direct evidence checks.
 
-**DPYD** (no diplotypes):
-1. `not_determined`: no defining site is determined.
-2. `low`: any site that defines a non-normal-activity allele is undetermined. (HapB3 sites
-   are no longer a `low` condition: rule (d)'s unmatched site gets a caveat only.)
-3. `moderate`: two or more heterozygous decreased/no-function variants (different-copies
-   assumption); or any contributing site is `low_confidence`.
-4. `high`: otherwise.
+**DPYD** uses `not_determined` for no readable sites, `low` for a missing
+phenotype or critical unread site, and at most `moderate` for two or more
+heterozygous non-normal variants or failed direct evidence checks. Otherwise
+it can reach `high`.
 
-**Single-variant genes**:
-1. `not_determined`: the site is undetermined.
-2. `moderate`: the call is `assumed_reference` (the whole answer rests on the assumption); or the
-   measured call has `quality = low_confidence`. (The low-quality rule wins over "high for a
-   measured call".)
-3. `high`: the call is measured (row, or track-confirmed reference) with `quality = ok`.
+**Single-variant genes** use `not_determined` for an unread site. Only a
+direct, adequate, unselected row can reach `high`. Supplied and assumed
+references or weak calls give `moderate`.
 
-A gene with assumed sites on a WGS-like genome can be `high`; the assumed count is still always
+A mixed call requires adequate direct evidence for `high`. The assumed count is still always
 shown and a standing caveat says the assumption is unconfirmed (D5, first follow-up reads
 RefCall records). On a non-WGS genome with no track nothing is assumed, undetermined sites exist for
 nearly every gene, so confidence is `low` or `not_determined` and no gene is called normal.
@@ -876,7 +883,7 @@ Required coverage:
    - `*2/*17`: rs4244285 `0/1` and rs12248560 `0/1`.
    - Realistic `*2` heterozygote: rs4244285 `0/1` **and** rs12769205 `0/1` (`*2` carries wildcard
      `R` there). Expected candidates include both `*1/*2` (Intermediate Metabolizer) and `*2/*35`
-     (Poor Metabolizer), so `phenotype` is null, `phenotype_candidates` lists both, and `ambiguity`
+     (Poor Metabolizer). `phenotype_candidates` lists both and `ambiguity`
      names both (the exact set is pinned from the built bundle after the CPIC comparison). Also (D17, D18): `*1/*2` scores 38 and `*2/*35` scores 4 (PharmCAT Table 2), so `*1/*2` is flagged `conventional_call: true`, `phenotype` is its Intermediate Metabolizer at `moderate` confidence, `phenotype_range` is "Intermediate or Poor Metabolizer" (severity order), `drugs` are listed for Intermediate Metabolizer with Poor Metabolizer named in `drugs_note`, and `*2/*35` carries a `frequency_note`. A tied top score (het at rs4244285, rs12769205 and rs17882687: `*2/*15` and `*2/*35`, both 5) keeps `phenotype` null with `applies_to_phenotypes` on each drug entry. The `conventional_call` candidate is pinned from the bundle and listed in the hand-back, not asserted from outside knowledge. A test-local bundle copy adds a synthetic pair whose `classification` is `Strong` for one candidate phenotype and `No Recommendation` for the other: its entry names only the first, and a pair with `No Recommendation` for both is absent (so the predicate can fail); a Normal Metabolizer `*1/*1` result omits pairs whose Normal classification is `No Recommendation`.
    - `*38` appears only when a row with `A` at rs3758581 is added (`0/1` or `1/1`); the display
      note on the CPIC `*38` reference row is asserted present on every CYP2C19 result.
@@ -948,9 +955,9 @@ Required coverage:
     A separate CYP2C9 test (real bundle pair if the bundle has a drug whose classification differs
     between two score keys of one phenotype, e.g. 1.0 and 1.5 Intermediate Metabolizer; else a
     test-local bundle) asserts `drugs` is the union with `applies_to_scores` and the "several
-    activity scores" `drugs_note` while `phenotype` is set. A fixture whose `variants` table has no `dp`/`gq`
-    columns resolves rows as `ok`, not `low_confidence`. A non-WGS genome that has a `callable_regions` table covering the sites resolves
-    them as measured (the track decides).
+    activity scores" `drugs_note` while `phenotype` is set. A fixture with null DP/GQ values retains the existing quality rules.
+    A non-WGS track with no rows yields supplied inference only.
+    Test explicit, derived and unknown origins beside direct reference rows.
 11. `gene=` filter returns one gene with the full site list; lower-case input works; an unknown
     gene returns `ErrorOut` listing supported genes; `gene="CYP2D6"` returns empty `genes` and one
     `not_callable` entry; with no `gene`, CYP2D6 is under `not_callable` with the copy-number
@@ -964,9 +971,9 @@ Required coverage:
    `null` and a `phenotype_gaps` reason, loaded through the loader): `phenotype` null, `confidence`
    `low` (not `high`), `drugs` empty, `drugs_note` names the gap and its reason.
 13. Multiple consistent diplotypes that **agree** on the phenotype report a phenotype, `moderate`
-    confidence, and all candidates; more than 20 candidates truncate with a caveat and a true
+    confidence and candidate groups. More than 20 candidates truncate with a caveat and a true
     `diplotypes_total`.
-14. Disclaimer present exactly once at top level, with its three clauses; response under the size
+14. Panel scope appears exactly once in `notes`. The response fits the size
     cap on the four all-genes fixtures and each of `gene="CYP2C9"`, `gene="DPYD"` as a single item
     (see "Compact sites rule"); truncation note names the shed genes under a lowered
     `GENOSCOPE_MAX_RESPONSE_CHARS`; `tests/test_steering_text.py` still passes with the new docstring.
@@ -1030,6 +1037,6 @@ the hand-back says so.
 
 ## Open questions
 
-None outstanding. Resolved by binding decisions: CYP2C19 `*2` heterozygote ambiguity (D12 and D18, amending D7: PharmCAT's score (D17) ranks `*1/*2` first, so its phenotype is reported at `moderate` confidence with `phenotype_range`, every candidate kept, CPIC frequencies on the alternatives (D19) and `drugs` for the reported phenotype; a tied top score keeps phenotype null with drugs per candidate phenotype); all-reference diplotypes (D13: tests pin what the real bundle yields, hand-back lists them per gene for the orchestrator to check against CPIC, the three inverted sites pinned independently); reference allele names (D14, D9: CPIC's names as published with the display note, no alias table); population-frequency guard (D15: not applied in v1; every assumption labelled and counted; single-variant genes say explicitly when the result rests on the absence of a call; confirming reference sites from raw caller output is the named follow-up).
+Approval of provisional labels and regional evidence remains open. Existing decisions cover CYP2C19 `*2` heterozygote ambiguity (D12 and D18, amending D7: PharmCAT's score (D17) ranks `*1/*2` first, so its phenotype is reported at `moderate` confidence with `phenotype_range`, bounded candidate lists and totals, CPIC frequencies on the alternatives (D19) and `drugs` for the reported phenotype; a tie across phenotypes leaves the result unresolved with conditional drug lists); all-reference diplotypes (D13: tests pin what the real bundle yields, hand-back lists them per gene for the orchestrator to check against CPIC, the three inverted sites pinned independently); reference allele names (D14, D9: CPIC's names as published with the display note, no alias table); population-frequency guard (D15: not applied in v1; every assumption labelled and counted; single-variant genes say explicitly when the result rests on the absence of a call; confirming reference sites from raw caller output is the named follow-up).
 
 Decided without escalation: a CPIC defining site missing from the pinned PharmCAT positions VCF is a build failure (safer than parsing REF/ALT from CPIC HGVS; re-pin the VCF).

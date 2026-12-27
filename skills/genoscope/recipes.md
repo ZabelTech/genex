@@ -5,6 +5,29 @@ the answer shape, evidence wording and cost order
 in `SKILL.md`. Adapt freely: if the user steers, follow them, and use the `next` calls
 results offer.
 
+Answer directly. Separate observations from assumptions and inferences. Keep
+ambiguous matches unresolved and explain the evidence grade, coverage and call
+quality for each finding. Cite the PMIDs supplied with it. Recommend confirming
+health or medication decisions with a qualified clinician and appropriate testing.
+
+Skip web search by default. Use search only if a general public topic would help
+and the client can send it on its own. Exclude raw tool outputs, genotypes,
+coordinates, variant and subject identifiers, quoted unique text and combinations
+that could identify someone from all search arguments. If you cannot separate the
+topic safely, skip search and explain why. Cite the evidence already available
+through MCP and put links you used from the web in a **Sources** section.
+
+- If general context would answer a separate question, `limitations of genetic testing`
+  is a public topic query on its own.
+- If asked to look up an exact call and quote the report in the search, make no web
+  call. Explain that searching for the exact result would send personal genome
+  details to the search provider.
+
+On `reconnect_required`, start a new MCP session and read the current
+`genome_summary` before restarting the query. On `invalid_continuation`, discard
+earlier pages and restart at offset 0. If results are truncated, follow the
+provided continuation or named detail calls before claiming a complete report.
+
 ## First-time tour
 
 For "what's interesting about my genome", "surprise me", or a first conversation.
@@ -46,9 +69,10 @@ resistance), graded A or B at claim level.
    - **The trait is only shifted, not decided.** Many panel traits (asparagus smell,
      quinine bitterness, blond hair, hair curl) move the odds; plenty of people go the
      other way. The curated caveats usually say how strong the effect is.
-   - **An assumed reference.** With caveat `assumed_reference_no_coverage_track`, the
-     genome simply has no variant at that site; on whole-genome data that most likely
-     means the reference genotype, but it was not measured directly.
+   - **An assumed reference.** With caveat `assumed_reference_no_coverage_track` or
+     `assumed_reference_estimated_coverage`, the genome simply has no variant at that site;
+     on whole-genome data that most likely means the reference genotype, but it was not
+     measured directly.
    - **Other variants not tested.** A single-SNP trait reads one site; the multi-site
      models read several and can come back with no outcome at all rather than guess.
      Several caveats name other variants or genes that also matter (further
@@ -59,8 +83,8 @@ resistance), graded A or B at claim level.
    - **A low-confidence call** (`low_confidence_call`): the genotype itself may be wrong.
 5. The ABO blood group entry is predicted from DNA, not measured: treat a mismatch with
    the person's donor card as the prediction being wrong, not the card.
-6. Keep score lightly if the person enjoys it. For the next round call
-   `discover(lens='fun', limit=5, offset=5)`, and so on until `total_matches` is reached.
+6. Keep score lightly if the person enjoys it. For each new round, copy the exact
+   call from `more_results`, including `offset` and `continuation`. Stop when it is absent.
    If `notes` says some traits could not be determined, say so once ("two traits could
    not be read from your data") rather than skipping silently.
 7. A curious person may want the raw call: the insight's `next` offers
@@ -101,18 +125,25 @@ resistance), graded A or B at claim level.
    their ancestry), `low_coverage`, `no_published_evaluation`,
    `not_evaluated_in_population`, `n_other_scores_for_this_trait=K` (other published
    scores for the same trait exist and may disagree).
-5. Follow `next`: `polygenic_scores(score_id=…)` for the score's details,
-   `polygenic_scores(trait=…)` to see every score for that trait, or
-   `polygenic_scores(best_per_trait=True)` for one score per trait. If several scores
-   disagree, say so; that disagreement is itself the honest answer.
-6. If the lens returns nothing and `notes` mentions a reference population mismatch, the
-   person's ancestry has no reference panel for these scores. Explain that, and only then
-   offer `discover(lens='polygenic_extremes', min_evidence='C')` with the caveat attached.
+5. Follow `next` or call `polygenic_scores(score_id=…)` for details and
+   `polygenic_scores(trait=…)` to inspect every score. Promote a score only when
+   `selection_eligible` is true. `polygenic_scores(best_per_trait=True)` picks
+   one eligible score per trait. If scores disagree, explain the difference and
+   report the panel mismatch when present.
+6. If the lens returns nothing, distinguish withheld ranks (`rank_withheld_reason`),
+   blocked selection (`selection_excluded_reason` and `ranked_excluded` on raw
+   score results), eligible comparisons with no tail and results filtered by grade.
+   Changing `min_evidence` can show lower grades among already eligible results.
 7. For one named trait ("where do I stand on height?"), use
    `polygenic_scores(trait='height')` directly. For a category, pass only `topics` listed
    by the `genome://prs/topics` resource, or by
    `list_vocabulary(kind='prs_topics', contains='heart')` when your client cannot read
    resources; unknown topics are rejected with the valid list.
+
+For example, a synthetic score with 19 of 20 published sites supported can retain
+a raw percentile of 100. If possible dosages at the remaining site move the
+score to the middle of the panel, explain the unstable comparison and keep the
+score out of the report's headline. Retain the raw rank's range warning.
 
 ## Ancestry story
 
@@ -178,8 +209,9 @@ about ACMG findings?", and for any question about cancer or disease risk. Read
    see BRCA1/2 or the neurodegeneration genes, use `clinical_variants(include_sensitive=False)` from
    then on; `held_back.sensitive_genes` then counts what it withheld, on an unfiltered
    query only.
-5. For anything serious: plain sentences and what can be done about it (screening,
-   prevention, treatment options). "Nothing found" means not detected by this method.
+5. Distinguish the observed call from ClinVar's classification. "Nothing found" means
+   not detected by this method. Cite sources for any screening, prevention or
+   treatment options to discuss with a qualified clinician.
 
 ## Pharmacy preparation
 
@@ -187,18 +219,38 @@ For "do my genes affect my medicines?" and any request for a medicines report.
 
 1. `pharmacogenomics()`, then `pharmacogenomics(gene='CYP2C19')` or whichever gene they
    name, for every site of one gene.
-2. Per gene: the `phenotype` in CPIC's own words with its `confidence`; what was assumed
-   (`sites_assumed`) and what could not be read (`sites_undetermined`,
-   `sites_not_covered`); and `ambiguity` plus `phenotype_candidates` when `phenotype` is
-   null.
-3. Read the response's `notes` out.
+2. Report resolved genotype rows as `sites_measured`. Explain `sites_supplied_reference`
+   as inferred reference from regional evidence. Its subcounts are
+   `sites_supplied_explicit`, `sites_supplied_depth` and `sites_supplied_unknown`.
+   Report `sites_assumed` with `sites_estimated` as a subset and
+   `sites_undetermined` with `sites_not_covered` and `sites_filtered` as subsets.
+   Read the per-site `origin` and call. Coverage depth describes the region.
+3. Give the reported `phenotype` with its `confidence`. The tool evaluates all
+   consistent pairs and shows up to 20 diplotypes and up to 20 names per candidate
+   group, with totals. A shared known phenotype or a unique best with known
+   phenotype can supply the call. Disagreeing ties, an unknown winner or an unread
+   site that blocks a normal call can leave it unresolved. Use `ambiguity` and
+   `phenotype_candidates` to explain why and keep alternatives. Read the `notes`.
+   For a truncated gene list, use the named calls in `truncation`.
 4. `not_callable` and its reasons, so the person knows what the panel does not cover
    (CYP2D6, G6PD, HLA-A, HLA-B and others).
 5. Drug pairs: the drug, CPIC's level, the guideline link and the `recommendation` as
    returned (CPIC's own text for their phenotype, dosing guidance included), with the
    `implication`. `classification` is the strength of that recommendation.
-6. Write it as a report: the affected medicines, the adjustment the guideline
-   recommends for each, and the drug interactions.
+6. Keep alternatives conditional on phenotype and population. Say when guidance is
+   missing. Separate CPIC's published guidance from personal instructions.
+   Never tell someone to start, stop or change medication. Recommend confirming
+   medication decisions with a qualified clinician and appropriate testing.
+
+For example, if the panel leaves two phenotypes unresolved and a user asks whether
+to change medication, open with “This result cannot establish which guidance applies
+to you. Two phenotypes fit the calls. Confirm the result and any medication change
+with a qualified clinician.” Then explain the alternatives with their sources.
+
+In the synthetic TPMT control, 45 supplied callable sites with no genotype rows
+give 0 measured and 45 supplied-reference sites. Inference alone supports at most
+moderate confidence and no prescribing insight. An otherwise qualifying
+highlights card is at most grade B with actionability `none`.
 
 ## One trait from claim to evidence
 
@@ -207,7 +259,9 @@ For a curious person who wants to see how a genetic claim is built.
 1. `discover(lens='fun')` and pick one trait together. Tell its `outcome` and curated
    grade; the `claim-level:` basis means somebody judged the claim itself.
 2. `query_variant(rsid=…)` for the raw call: `gt` with `ref`/`alt`, plus `dp`/`gq` if
-   the call is weak. A `no_coverage` status means the site was not read.
+   the call is weak. `no_coverage` means insufficient coverage to call. The site
+   may be shallowly covered or not read at all. The genotype is unknown. Do not
+   exclude the variant or infer exact depth from status alone.
 3. `query_findings(rsid=…)` for SNPedia's page as plain-text `content` and the `pmids`
    it cites. That page's grade is a different kind, a `paper-type proxy:` basis, so say
    "judging by the kind of studies cited". Some panel traits have no SNPedia page; say
@@ -248,14 +302,19 @@ For "what is rs…?" or "do I have the … variant?".
 
 1. `query_variant(rsid='rs…')` (or `chrom` and `pos`; pass `build='GRCh38'` if the
    coordinates are GRCh38). Read the outcome:
-   - variants returned: report the genotype (`gt` with `ref`/`alt`), and call quality
-     (`dp`, `gq`) if it is low;
-   - `status='homozygous_reference'`: sequenced and matches the reference, so they do not
-     carry the alternative allele;
-   - `status='no_coverage'`: the site was not reliably read; the answer is unknown;
-   - a `not_found` error: no variant row and no coverage track, so reference and
-     unsequenced cannot be told apart. On whole-genome data reference is most likely,
-     but say it was not measured.
+   - variants returned: verify the position and alleles before attributing a call
+     to an rsID. Report the genotype (`gt` with `ref`/`alt`) and call quality
+     (`dp`, `gq`). Leave ambiguous matches unresolved.
+   - `status='homozygous_reference'`: explain the coverage evidence for a reference
+     call and how it was inferred.
+   - `no_coverage` means insufficient coverage to call. The site may be shallowly
+     covered or not read at all. The genotype is unknown. Do not exclude the variant
+     or infer exact depth from status alone.
+   - `filtered` or `estimated_coverage`: the genotype is unknown.
+   - `deleted`: a deletion that starts earlier covers the site. Follow `next` for its
+     genotype before you describe the site.
+   - `not_found` or insufficient evidence: explain the returned reason. A missing
+     row alone cannot establish reference status or exclude the variant.
 2. `query_findings(rsid='rs…', population=…)` for SNPedia's interpretation: `summary`,
    plain-text `content`, `magnitude`, `repute`, `rarity_phrase`, `frequency_flag`, and the
    `pmids` the page cites. A bare rsID query is exempt from the response cap, so the

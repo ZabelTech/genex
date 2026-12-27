@@ -1,7 +1,6 @@
 """End-to-end ingest test: fake genome VCF -> the real pipeline -> MCP tools.
 
-Exercises the actual ingest code end-to-end with only the external (NCBI network)
-call mocked — NO pipeline stage is skipped:
+Exercises every ingest stage with NCBI responses served on loopback.
 
   1. a small UN-annotated VCF (ID='.') + a tiny fake reference and dbSNP cache;
   2. annotate_vcf.sh        -> rsID-annotated VCF (real; bcftools norm + annotate
@@ -9,7 +8,7 @@ call mocked — NO pipeline stage is skipped:
   3. webapp.parse_to_sqlite -> result.sqlite                (real; uses bcftools);
   4. rsid_to_pmid.main      -> pmids.tsv  (real; LOCAL rsid2pmid join, no network);
   5. pmid_metadata.main     -> pubmed.sqlite + articles_fts + mesh_fts
-                               (real; ncbi_eutils.request monkeypatched to canned XML);
+                               (real; ncbi_eutils.request fetches local XML);
   6. fake static snpedia.db + a full-text manifest (reference data, not per-upload);
   7. the MCP tools (query_variant / query_findings / search_literature) over the
      generated DBs — including MeSH-tag recall and the list-keyword OR.
@@ -31,7 +30,10 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs
 from pathlib import Path
 from unittest import mock
 
@@ -68,6 +70,7 @@ chr1\t10\t.\tG\tA\t55\tPASS\t.\tGT:DP:GQ\t1/1:25:90
 # Tiny reference whose bases at the variant positions match the input REF
 # (chr3:5=A, chr1:10=G) so `bcftools norm -f` doesn't flag a ref mismatch.
 REFERENCE = {"chr3": "GGGG" + "A" + "T" * 7, "chr1": "C" * 9 + "G" + "C" * 5}
+GRCH37_CHR1_LENGTH = 249250621
 
 # Tiny dbSNP cache: records at the variant sites carrying the rsIDs annotate copies
 # into the ID column (matched by CHROM/POS/REF/ALT).
@@ -81,18 +84,32 @@ chr1\t10\trs1801133\tG\tA\t.\t.\t.
 """
 
 
-def _build_reference(fa: Path) -> Path:
+def _write_fasta(fa: Path, sequences: dict[str, str], *, chr1_length: int | None = None) -> None:
+    """Optionally pad chr1 with Ns using short lines and bounded memory."""
+    with fa.open("wb") as out:
+        for chrom, sequence in sequences.items():
+            length = chr1_length if chrom == "chr1" and chr1_length else len(sequence)
+            if length < len(sequence):
+                raise ValueError("FASTA length would truncate the fixture")
+            bases = sequence.encode("ascii")
+            out.write(f">{chrom}\n".encode("ascii"))
+            for start in range(0, length, 80):
+                line = bases[start:start + 80]
+                out.write(line.ljust(min(80, length - start), b"N") + b"\n")
+
+
+def _build_reference(fa: Path, *, chr1_length: int | None = None) -> Path:
     """Write + bgzip + faidx a tiny reference FASTA; return the .fa.gz path."""
-    fa.write_text("".join(f">{c}\n{s}\n" for c, s in REFERENCE.items()))
+    _write_fasta(fa, REFERENCE, chr1_length=chr1_length)
     subprocess.run(["bgzip", "-f", str(fa)], check=True)
     gz = fa.with_name(fa.name + ".gz")
     subprocess.run(["samtools", "faidx", str(gz)], check=True)  # .fai + .gzi
     return gz
 
 
-def _build_dbsnp(vcf: Path) -> Path:
+def _build_dbsnp(vcf: Path, records: str = DBSNP_VCF) -> Path:
     """Write + sort/bgzip + index a tiny dbSNP cache; return the .vcf.gz path."""
-    vcf.write_text(DBSNP_VCF)
+    vcf.write_text(records)
     gz = vcf.with_name(vcf.name + ".gz")
     subprocess.run(["bcftools", "sort", str(vcf), "-O", "z", "-o", str(gz)], check=True)
     subprocess.run(["bcftools", "index", "-t", str(gz)], check=True)
@@ -135,12 +152,21 @@ ARTICLES = {
 }
 
 
-def _fake_request(url, *, user_agent, min_interval, data=None, timeout=120):
-    """Stand-in for ncbi_eutils.request: return canned efetch XML for the requested
-    PMIDs (the only network call in the pipeline)."""
-    ids = (data or {}).get("id", "").split(",")
-    body = "".join(ARTICLES[p] for p in ids if p in ARTICLES)
-    return (f'<?xml version="1.0"?><PubmedArticleSet>{body}</PubmedArticleSet>').encode()
+class EFetch(BaseHTTPRequestHandler):
+    def do_POST(self):
+        params = parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode())
+        if (self.path != "/efetch.fcgi" or params.get("db") != ["pubmed"]
+                or params.get("retmode") != ["xml"] or "id" not in params):
+            self.send_error(400)
+            return
+        body = "".join(ARTICLES[p] for p in params["id"][0].split(",") if p in ARTICLES)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/xml")
+        self.end_headers()
+        self.wfile.write(f"<PubmedArticleSet>{body}</PubmedArticleSet>".encode())
+
+    def log_message(self, *args):
+        pass
 
 
 def _build_snpedia(path):
@@ -251,8 +277,8 @@ class E2EIngestTests(unittest.TestCase):
         # carrying the subject demographics captured at upload (-> the MCP description)
         cls.genome = cls.job / "result.sqlite"
         cls.total, cls.with_rsid = webapp.parse_to_sqlite(
-            annotated, cls.genome, meta={
-                "source": "e2e-test", "subject_name": "Ada Lovelace",
+            annotated, cls.genome, annotated=True, meta={
+                "source": "e2e-test", "build": "GRCh37", "subject_name": "Ada Lovelace",
                 "subject_sex": "female", "subject_age": "36"})
 
         # static reference data (snpedia.db) + the local rsid->PMID index
@@ -266,10 +292,18 @@ class E2EIngestTests(unittest.TestCase):
                                 "-o", str(cls.pmids_tsv)])
         assert rc == 0, f"rsid_to_pmid rc={rc}"
 
-        # (5) real pmid_metadata with the NCBI call mocked -> pubmed.sqlite (+fts+mesh_fts)
+        # (5) real pmid_metadata against a local NCBI fixture -> pubmed.sqlite (+fts+mesh_fts)
         cls.pubmed = cls.job / "pubmed.sqlite"
-        with mock.patch.object(pmid_metadata.ncbi, "request", _fake_request):
-            rc = pmid_metadata.main([str(cls.pmids_tsv), "-o", str(cls.pubmed)])
+        with ThreadingHTTPServer(("127.0.0.1", 0), EFetch) as server:
+            thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
+            thread.start()
+            try:
+                endpoint = f"http://127.0.0.1:{server.server_port}"
+                with mock.patch.object(pmid_metadata.ncbi, "EUTILS", endpoint):
+                    rc = pmid_metadata.main([str(cls.pmids_tsv), "-o", str(cls.pubmed)])
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
         assert rc == 0, f"pmid_metadata rc={rc}"
 
         # (6) full-text manifest (per-upload, normally written by pmc_fulltext.py)
@@ -295,6 +329,23 @@ class E2EIngestTests(unittest.TestCase):
         # The input VCF had ID='.'; annotate_vcf.sh must have filled both rsIDs from
         # the fake dbSNP cache (proves the real annotate stage ran, not pre-seeded IDs).
         self.assertIn("+2 new", self.annotate_log)
+
+    def test_reference_mismatch_stops_before_either_annotation_path(self):
+        faulty = INPUT_VCF.replace("chr3\t5\t.\tA", "chr3\t5\t.\tC")
+        for rows, vcf in enumerate((faulty.split("chr1\t10")[0], faulty), 1):
+            with self.subTest(rows=rows):
+                source = self.tmp / "faulty.vcf"
+                output = self.tmp / f"faulty-{rows}.rsid.vcf.gz"
+                source.write_text(vcf)
+                result = subprocess.run(
+                    ["bash", str(webapp.ANNOTATE), str(source), str(output),
+                     str(self.tmp / "ref.fa.gz"), str(self.tmp / "dbsnp.vcf.gz")],
+                    capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 3)
+                self.assertIn("reference allele mismatch", result.stderr.lower())
+                self.assertNotIn("chr3:5", result.stderr)
+                self.assertNotIn("=== Stage 2", result.stdout)
+                self.assertFalse(output.exists())
 
     def test_genome_db_built_correctly(self):
         self.assertEqual((self.total, self.with_rsid), (2, 2))
@@ -433,18 +484,17 @@ class E2EIngestTests(unittest.TestCase):
         self.assertIsNone(a.superpopulation)
         self.assertLess(a.markers_used, 20)
 
-    def test_demographics_in_mcp_description(self):
-        # The subject captured at upload flows to the genome meta, then into the MCP
-        # server's initialize-time `instructions` (the description) right away.
+    def test_demographics_available_only_on_genome_reads(self):
+        # Demographics are scoped to this genome and never enter session instructions.
         import mcp_server.config as config
         from mcp_server.app import mcp
         self.assertEqual(
             config.genome_demographics(),
             {"name": "Ada Lovelace", "sex": "female", "age": "36"})
         instructions = mcp._mcp_server.create_initialization_options().instructions
-        self.assertIn("Ada Lovelace", instructions)
-        self.assertIn("female", instructions)
-        self.assertIn("age 36", instructions)
+        self.assertNotIn("Ada Lovelace", instructions)
+        self.assertNotIn("female", instructions)
+        self.assertNotIn("age 36", instructions)
 
 
 if __name__ == "__main__":

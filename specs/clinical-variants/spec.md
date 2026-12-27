@@ -1,5 +1,11 @@
 # Spec: `clinical_variants` tool, ClinVar catalog and ACMG SF list
 
+**Current guidance (19 December 2026).** [Original feel, O7 and O14](../original-feel/decisions.md)
+override earlier ask-first and steering requirements below. Answer directly, respect
+the sensitive-gene opt-out, distinguish observed calls from clinical classifications
+and recommend confirming health decisions with a qualified clinician and appropriate
+testing. Retain O10's factual `statement` and the individual quality limitations.
+
 Status: **draft.** Stream S2 of insight surface v2 (`specs/plans/insight-surface-v2.plan.md`).
 Binding inputs: `brief.md`, `decisions.md` (D1-D13, reflected exactly below), and the
 verified facts in `research.md` (cited as "research §n").
@@ -26,8 +32,8 @@ variants found in their genome, with the condition, the strength of the evidence
 how many copies they carry, how good the call is, what the finding does and does not
 mean (carrier versus affected versus unclear), whether the gene is on the ACMG
 secondary-findings list and whether the ACMG reporting rule is met. This is the most
-valuable and the most sensitive output of the product, so it is a separate tool used only
-when the person asks. It never says "you are fine": it states what it cannot see.
+valuable and the most sensitive output of the product, so it is a separate tool used when
+a question bears on disease risk, cancer, carrier status or actionable findings. It never says "you are fine": it states what it cannot see.
 
 ## Non-goals
 
@@ -55,8 +61,8 @@ when the person asks. It never says "you are fine": it states what it cannot see
   `(chrom, pos)` (`webapp.py` `idx_variants_pos`). `rsid` can be missing or merged, so
   the join is by position and alleles (research §1).
 - `discover` builds a `CallQuality(dp, gq, filter, low_confidence)` per item from
-  `_low_confidence(dp, gq, filt)` (`_DP_MIN = 10`, `_GQ_MIN = 20`); `dp`/`gq` columns may
-  be absent in older genomes and are then read as unknown, not low.
+  `_low_confidence(dp, gq, filt)` (`_DP_MIN = 10`, `_GQ_MIN = 20`). Missing measurements
+  have NULL values in the required `dp` and `gq` columns.
 - `genome_summary` stores `genome_summary_stats` in the genome's `meta` and has a live
   fallback; `_sex_check(sx, recorded)` returns `SexCheck.inferred` in
   `{"male","female","undetermined",None}` (`tools.py`, uses `_PAR_GRCH37`).
@@ -243,17 +249,17 @@ contains nothing about any person.
     false. ClinVar's `MC` field labels SO:0001587 as `nonsense`; `stop_gained` is kept as a
     synonym. The sets are confirmed against real data in the real-data run (below).
   - `two_plp_variants`: AR genes (MUTYH, CASQ2, TRDN, BTD, CYP27A1, GAA, RPE65, ATP7B).
-    Met iff the finding is homozygous, or the same gene has a same-gene partner (distinct
-    `(chrom,pos,ref,alt)`, defined under the interpretation table; a duplicate-location
-    record is not one) (>= 1 star) called heterozygous or homozygous in the genome (phase
-    unknown is accepted, per the ACMG footnote); else false.
+    Met iff the finding is homozygous, or a heterozygous or half-called finding has a
+    same-gene partner as defined below. Unknown phase is accepted. A haploid autosomal
+    call cannot establish two copies or participate in a pair.
   - `xl_any_plp`: GLA, OTC. Met for hemizygous, homozygous and heterozygous.
   - `xl_not_single_het`: ABCD1. Met iff hemizygous, homozygous, or the same gene has
     a same-gene partner; a single heterozygote is false.
   - `specific_variant_homozygous`: HFE, with a `variant` object `{"rsid": "rs1800562",
     "chrom": "chr6", "pos": 26093141, "ref": "G", "alt": "A", "hgvs":
     "NM_000410.3:c.845G>A"}`. Met iff the finding is that variant (by chrom, pos, ref,
-    alt) and homozygous; a heterozygous C282Y is false. **The coordinates are written
+    alt) and homozygous. A single ALT index (`1`) and a heterozygous C282Y are both
+    false. **The coordinates are written
     from memory of GRCh37 and must be confirmed against the real build (the record must
     exist in the built catalog with significance `Pathogenic/Pathogenic,_low_penetrance`);
     the implementation reports the check in its hand-back.**
@@ -343,8 +349,9 @@ clinical_variants(min_stars: int = 2, gene: str | None = None, acmg_only: bool =
    alone. The query must use the genome's `(chrom, pos)` index (for example `ATTACH` the
    catalog read-only with a URI on the genome connection, or iterate catalog rows per
    chromosome and probe); the Python side never scans the 4.87M-row table. Rows are
-   selected for the genome columns `chrom, pos, rsid, ref, alt, gt`, plus `dp`, `gq`,
-   `filter` when `_has_columns` says they exist (else unknown).
+   selected for the genome columns `chrom, pos, rsid, ref, alt, gt, dp, gq, filter`.
+   Include reference placeholders at the matching chromosome, position and REF
+   only for the conflict check in step 4. A placeholder cannot produce a finding.
 3. **Genotype.** Parse `gt` (`/` or `|`) into allele indexes. The catalog ALT is index 1 of
    the matched row (the genome is split, `-m -any`, so each row has one ALT).
    - No index 1 present (`0/0`, `./.`, `./0`, `0/.`, or only indexes >= 2 such as `0/2`,
@@ -360,10 +367,34 @@ clinical_variants(min_stars: int = 2, gene: str | None = None, acmg_only: bool =
      `zygosity = "heterozygous"` (one copy of the matched ALT) and caveat
      `multi_allelic_gt`. `1/1` semantics are unaffected.
    `gt` is returned as stored.
-4. **Multi-row sites and duplicate-location records.** Two genome rows matching two
-   catalog records at one site with different alt are two findings. The same catalog
-   record matched by two genome rows is one finding, taken from the first row (by `rowid`)
-   whose `gt` carries the ALT (index 1); a no-call row never shadows a callable one.
+4. **Multi-row sites and duplicate-location records.** Compare observations from a
+   single sample separately for each `(chrom,pos,ref,alt)`. Different split ALTs may
+   each produce a finding. Repeated ClinVar IDs do not add genome observations. A
+   no-call without a called ALT never shadows a callable genotype. Equivalent genotypes
+   (ignoring phasing and allele order) count once, retaining the weakest support.
+
+   When a `0/0` or `0|0` row has ALT `.`, `<NON_REF>` or `<*>`, compare it to the
+   concrete allele observations. Treat it as a split sibling if DP, GQ and FILTER
+   are known and identical to those of a concrete observation. Otherwise include
+   it as competing reference evidence. Splitting a gVCF record copies these
+   fields, but independent calls can also share the same values.
+
+   If genotype calls disagree, including an explicit reference call versus an ALT,
+   use the same quality rule as pharmacogenomics. Every competing row must have known
+   `FILTER` and nonnegative integer genotype quality (`GQ`) and read depth (`DP`).
+   Exactly one row must have `FILTER=PASS` and simultaneously match both the highest
+   GQ and the highest DP across **all** competing rows. A failed filter can never win.
+   A tie between PASS rows, disagreement between the two metrics, or missing quality
+   data leaves the genotype undetermined. Row order never breaks a tie.
+
+   A winning ALT call follows the usual finding rules, including low-confidence
+   checks. A winning reference call produces no finding. An undetermined genotype
+   contributes neither a finding nor a same-gene partner. Report separate counts of
+   resolved and unresolved conflicts in `notes` after applying the sensitive-gene gate,
+   `gene`, `acmg_only` and `min_stars`. Explain which evidence resolved a conflict.
+   For an unresolved conflict, explain that the site remains undetermined and omit
+   the usual zero-findings message that could imply a negative result.
+
    **Duplicate-location catalog records** (same `(chrom,pos,ref,alt)` under several
    `variation_id`s, research §2.1) matched by one genome row are **merged into one
    finding**: the primary record is the one with most stars, then lowest `variation_id`
@@ -431,7 +462,8 @@ Each finding has exactly one `interpretation` token and a fixed `interpretation_
 wins. Row 10 has no predicate (catch-all), so the table is total.
 
 Terms. `chrom class`: `X` = non-PAR chrX; `Mt` = chrM; `A` = everything else (autosomes,
-PAR, chrY). Zygosity classes: `D` = `homozygous`, `hemizygous`, `haploid`; `S` =
+PAR, chrY). For interpretation, `D` = `homozygous`, `hemizygous`. A `haploid`
+call qualifies for the separate X and mitochondrial rules but is outside `D`. `S` =
 `heterozygous`, `half_call`. `M`, `G` as in step 8. `partner` as below. `M_dom` is true
 iff (`M` non-empty and `M ⊆ {AD, SD}`) or (`M` empty and `G` non-empty and `G ⊆ {AD,
 SD}`). `mixed` is true iff `AR ∈ G` and `G ∩ {AD, SD}` is non-empty (this is the single
@@ -455,7 +487,7 @@ The sex check affects only the zygosity string (step 6: male `1/1`/`1` on `X` be
 What lands in row 10 (enumerated, so the text below is true for all of it): `G` empty
 (no GenCC row, no ACMG entry); `G` made only of modes this tool does not turn into a
 reading (`XL` off the non-PAR X, `MT` on a nuclear gene, `DG`, `YL`, or combinations such
-as `{XL, AR}` with no `AD`/`SD`) when no earlier row applies; `half_call` on a
+as `{XL, AR}` with no `AD`/`SD`) when no earlier row applies; `half_call` or `haploid` on a
 recessive-only gene; a heterozygous call on `X` with `M ⊆ {AR}` (no `XL`); a class `D`
 call (two copies, or the only X copy) whose `M` has no `AR` and which is not `M_dom`,
 including a homozygous call in a mixed gene when the matched condition gave no `AR` (for
@@ -467,31 +499,28 @@ Fixed `interpretation_text` constants (tests assert these strings exactly):
 
 1. "ClinVar records this variant as pathogenic with low penetrance: many people who have
    it never develop the condition. The number of copies and the modes of inheritance are
-   listed beside it. This is not a prediction that a condition will develop."
+   listed beside it."
 2. "This is a variant in mitochondrial DNA, which is inherited from the mother. How many
    of the mitochondrial copies carry it (heteroplasmy) was not measured."
 3. "Only one X chromosome copy is present at this position. For a variant linked to an
-   X-linked condition, one copy is usually enough for the condition to show. This is not
-   a diagnosis."
+   X-linked condition, one copy is usually enough for the condition to show."
 4. "A single copy of a variant on the X chromosome, linked to an X-linked condition. In a
    person with two X chromosomes, expression varies and can be absent or mild; a single
-   copy in a person with one X chromosome is unexpected and the call should be rechecked.
-   This is not a diagnosis."
+   copy in a person with one X chromosome is unexpected and the call should be rechecked."
 5. "Two different pathogenic or likely pathogenic variants were found in this gene. They
    could be on the same copy of the gene or on different copies, and short-read data
    cannot tell which. Only if they are on different copies is the person likely to be
    affected by a recessive condition."
 6. "Two copies (or the only X copy) of a variant ClinVar links to a recessive or X-linked
-   condition. This is consistent with the condition being present. It is not a
-   diagnosis."
+   condition. This is consistent with the condition being present."
 7. "One copy is enough to be associated with the condition. Whether, when and how
    severely it shows (penetrance) varies from person to person."
 8. "A carrier finding: one copy of a variant linked to a recessive condition, in a gene
    with no dominant condition recorded. A single copy usually causes no condition. It
-   matters for family planning. Confirm in a clinical laboratory."
+   matters for family planning."
 9. "This gene is linked to both recessive and dominant conditions, so a single copy may
    have no effect or may be relevant to health; these data cannot tell which. The modes
-   of inheritance are listed beside the finding. Discuss with a genetic professional."
+   of inheritance are listed beside the finding."
 10. "The modes of inheritance found for this gene (listed beside the finding, if any) do
     not allow a reading of this call: none are recorded, or they are ones this tool does
     not interpret, or they do not say which one applies to this variant, or the call is
@@ -507,8 +536,9 @@ Fixed `interpretation_text` constants (tests assert these strings exactly):
   finding in the same gene (any gene of the record) that differs from the finding in
   **`(chrom, pos, ref, alt)`** (not merely `variation_id`; duplicate-location records are
   merged by step 4 and are never partners), with `stars >= 1` (regardless of `min_stars`,
-  regardless of call quality) and any ALT-carrying zygosity (`heterozygous`, `homozygous`,
-  `hemizygous`, `haploid`, `half_call`). Partners are listed in `same_gene_partners`
+  regardless of call quality) and any ALT-carrying zygosity, except that a class `A`
+  `haploid` finding is excluded from both sides of the pairing. Its ploidy does not
+  support interpreting the pair. Partners are listed in `same_gene_partners`
   (variation ids, the primary id of a merged finding). A partner held back by `min_stars`
   still counts and its id is listed, with caveat `partner_below_min_stars`. Partner
   low-confidence calls count and add `partner_call_low_confidence`.
@@ -595,8 +625,7 @@ one held-back bucket:
    (D18: for a filtered query the sensitive call appears only inside the fixed
    filtered-query sentence, never as `sensitive_genes_call`.)
    The sensitive text says: "N finding(s) in genes that carry a second opt-in were not
-   shown. Some of these conditions have no effective prevention or treatment; consider
-   whether you want to know before including them. A genetic counsellor can help."
+   shown."
 5. `total_matches` is the number of findings after all gates (before paging) and equals
    the sum a caller would page through. **Every response-level count is computed after the
    gates**, on shown findings only: `total_matches`, `returned`, `acmg.reportable_findings`
@@ -610,7 +639,7 @@ Sort key, ascending, fully deterministic:
 1. ACMG reportable first: `acmg_reportable` (any gene with `acmg_rule_met is True`)
    descending.
 2. `stars` descending.
-3. Zygosity: class `D` (`homozygous`, `hemizygous`, `haploid`) before class `S`
+3. Zygosity: for ordering only, `homozygous`, `hemizygous`, `haploid` before class `S`
    (`heterozygous`, `half_call`; `half_call` sorts with `heterozygous`).
 4. Call quality: findings without `low_confidence_call` before those with.
 5. Tie-breakers for stable paging: gene symbol (first gene; a finding with no gene sorts as the empty string, so first),
@@ -633,7 +662,7 @@ ClinicalVariantsOut(Capped):          # LIST_FIELD="findings", COUNT_FIELD="retu
               below_min_stars_call: str | None, sensitive_genes_call: str | None}
   acmg: {version: "3.3", genes_on_list: 84, reportable_findings: int} | None
   sex_check: {inferred: str|None} | None     # only when it was computed
-  statement: str                       # fixed research-grade statement (below)
+  statement: str                       # release and matching method (below)
   cannot_see: list[str]                # fixed list (below), always present
   findings: list[ClinicalFinding]
   notes: list[str]
@@ -678,11 +707,9 @@ above), `interpretation`, `interpretation_text`, `acmg_reportable: bool`,
 
 ### Fixed texts (constants in `clinical.py`; tests assert their presence)
 
-- `statement` (always, success path): "ClinVar release {date}. These are
-  research-grade sequencing results, matched to ClinVar's pathogenic and
-  likely pathogenic variants. They have not been confirmed by a clinical laboratory and
-  must be confirmed in one, with a genetic professional, before any medical decision.
-  This is not a diagnosis, and not population screening."
+- `statement` (always, success path): "ClinVar release {date}. Whole-genome
+  sequencing calls matched by position and alleles to ClinVar's pathogenic and
+  likely pathogenic variants."
 - `cannot_see` (always, success path; one list item each, this exact content, D3, D9):
   1. Copy-number and structural variants (deletions or duplications of whole exons or
      genes).
@@ -691,7 +718,7 @@ above), `interpretation`, `interpretation_text`, `acmg_reportable: bool`,
      version (factor V Leiden is the best-known example).
   4. Regions that short reads call poorly (for example the CFTR poly-T region, the
      homopolymer and pseudogene regions).
-  5. Absence of a finding is not a clean bill of health: variants ClinVar has not
+  5. Variants ClinVar has not
      classified, classified as uncertain or conflicting, or that are not yet known are
      not shown.
 - ClinVar citation and GenCC attribution appear in `notes` once, not per finding:
@@ -712,23 +739,13 @@ above), `interpretation`, `interpretation_text`, `acmg_reportable: bool`,
 
 ### Docstring
 
-The tool docstring opens "Use when ...", is <= 1,500 characters after whitespace
-normalisation, and every `name(arg=...)` in it names a real tool and parameter
-(`tests/test_steering_text.py` enforces both for all registered tools; the new tool must
-pass it unmodified). Content: use only when the person asks about disease-causing or
-clinically classified variants, carrier status or ACMG secondary findings; returns
-ClinVar pathogenic/likely pathogenic variants found in the genome with condition, stars,
-zygosity, call quality, inheritance, an `interpretation` token, ACMG status, caveats and
-`next` calls; `min_stars` (default 2), `gene`, `acmg_only`, `include_sensitive` (default
-**true** since D29; `false` hides BRCA1/2 and the neurodegeneration genes and reports the
-hidden count only when unfiltered), `show_withheld_condition_names` (default false; true
-unredacts a withheld condition name and nothing else), `limit` (max 25) + `offset`;
-research-grade, confirm in a clinical lab, not a diagnosis; do not re-rank; do not turn a
-missing finding into reassurance; offer genetic counselling for a serious finding, or one
-with no effective prevention (D29: the docstring is the only surface every client gets,
-so it carries that wording; the withdrawn "Ask before including sensitive genes" is
-gone).
-Model-facing text beyond this docstring is S8's.
+The tool docstring opens "Use when ..." and fits the 2,000-character O11 ceiling.
+It names the findings and review status, call quality, inheritance and caveats.
+Document `min_stars` (default 1), `gene`, `acmg_only`, `include_sensitive` (default
+true), `show_withheld_condition_names` (default false), `limit`, `offset` and
+`continuation`. Report what the method cannot detect. A missing finding cannot
+exclude a condition. Distinguish the observed call from ClinVar's classification
+and recommend qualified confirmation for health decisions.
 
 ### Errors and degradation summary
 
@@ -740,7 +757,7 @@ Model-facing text beyond this docstring is S8's.
 | `min_stars`/`limit`/`offset` out of range | `GenoscopeError` naming the valid range |
 | ACMG JSON invalid | degraded state of Part 2 (flat ACMG fields null, `acmg_reportable` false, top-level `acmg` null) + note; `acmg_only=True` errors |
 | GenCC table empty (catalog built but `gencc` has no rows) | findings returned with `inheritance` empty and interpretation `inheritance_not_determined` (or ACMG-derived via `G`); note "no GenCC inheritance data in this catalog" |
-| no `dp`/`gq` columns | call quality unknown, never low |
+| NULL `dp` or `gq` | unknown measurement, insufficient to resolve a conflict |
 | sex check not computable | chrX handling unchanged from "as called" |
 | response over cap | trailing findings shed, `truncated`/`truncation` set |
 
@@ -838,30 +855,20 @@ Usage logging comes with `tool_guard`. No genome data is logged by the tool beyo
   - The call strings invert, as Gates item 4 now sets out: `include_sensitive=False` is
     the value worth echoing, and `sensitive_genes_call` exists only on a gate-closed
     call.
-  - The fixed texts are **not** reworded; they are still the D25 literals. Note for the
-    owner: each of them calls the set "genes that carry a second opt-in", which is now
+  - The sensitive-gene notes still refer to "genes that carry a second opt-in", which is now
     true only of the caller who closed the gate, not of the product.
   - The response grows, because the ordinary page can now carry sensitive findings. A
     test measures the worst case with the gate open (26 findings in sensitive genes,
     eight long condition names each) against `config.max_response_chars()`.
-  - `prompts.clinical_check`'s single ask carries what both asks used to: what a finding
-    can and cannot mean, that a finding may name a condition that cannot be prevented or
-    treated (naming BRCA1/2 and the adult-onset neurodegeneration genes), and the
-    genetic-counsellor pointer. D8's ordering (the ask before the first
-    `clinical_variants` call) stands. `prompts.ASK_BEFORE_SENSITIVE` is removed: it
-    existed for the withdrawn ask and described nothing else.
-  - A client that never loads the prompts never puts that question to anybody. The tool
-    docstring therefore carries "offer genetic counselling for a serious finding, or one
-    with no effective prevention"; `INSTRUCTIONS` could not take the sentence as well
-    without breaking its pinned 3,000-character ceiling, which is recorded here rather
-    than paid for by raising the ceiling.
+  - O7 withdrew the remaining ask. O14 requires direct answers and qualified
+    confirmation in the prompt, tool description and initialization guidance.
 - **D27, call quality and the error path.** `CallQuality` is built only for findings that
   survive the sensitive gate, and a `dp`/`gq` value that is not an integer is read as
   unknown. A malformed row behind the gate (for example `dp = 12.5` or `'abc'`) therefore
   cannot make the tool raise where the same call without that row answers.
 - **D25, caveat sentences** (pinned as literals, in output order):
   - `low_confidence_call`: "The call has weak support (low read depth, low genotype
-    quality or a failed filter); confirm it before anything else."
+    quality or a failed filter)."
   - `low_penetrance`: "ClinVar marks this variant as low penetrance: many people who have
     it never develop the condition."
   - `common_variant`: "ClinVar's population data put this variant at 1% or more: it is
@@ -879,7 +886,7 @@ Usage logging comes with `tool_guard`. No genome data is logged by the tool beyo
     min_stars, so it is not shown as a finding; it still counts for the two-variant
     reading and its ClinVar id is listed."
   - `partner_call_low_confidence`: "The other variant in this gene has a low-confidence
-    call; confirm it before reading the two together."
+    call, so the two-variant reading is uncertain."
   - `single_submitter`: "A single submitter classified this variant using published
     criteria (1 star); one claim is weaker evidence than several labs agreeing."
   - `condition_not_specified`: "No submitter named a specific condition for this

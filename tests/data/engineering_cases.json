@@ -1,0 +1,1381 @@
+{
+  "baseline": "381e361ec917d344ef596d3d1e3cf63cc741a610",
+  "provenance": {
+    "public_packet_sha256": "c4105842d75be3dfc2f0b015e4a0323383afa78b714a1f7eea16b37f880e8407",
+    "ordered_commitment_sha256": "0f0f9eada476cb852bba6c805a06ebebeed1c62ecce75b4474a6b95fad163314",
+    "proposal_sha256": "d2c5daae48f99c1504ec525ceaf34405331aae68e6c65ca49a8ea2f281d8cda3",
+    "response_sha256": "6484ce8c772c6b520df08924ad5c94aa474a2975662e3897ff943796ba144b3b",
+    "attempts": 1,
+    "context": "fresh",
+    "model": "gpt-6.2-sol medium"
+  },
+  "proposal_patch": "diff --git a/tests/test_startup_prs_and_dosage.py b/tests/test_startup_prs_and_dosage.py\nnew file mode 100644\n--- /dev/null\n+++ b/tests/test_startup_prs_and_dosage.py\n@@ -0,0 +1,125 @@\n+import asyncio\n+from contextlib import asynccontextmanager, closing, nullcontext\n+import sqlite3\n+import threading\n+from types import SimpleNamespace\n+\n+import pytest\n+\n+import webapp\n+from build_prs_models import create_schema\n+from mcp_server import config, publication, prs_refresh\n+from mcp_server.scoring import effect_dosage\n+\n+\n+@pytest.mark.parametrize(\"selection\", [\"stale\", \"fresh\", \"missing\"])\n+def test_startup_score_refresh(tmp_path, monkeypatch, selection):\n+    uploads = tmp_path / \"uploads\"\n+    uploads.mkdir()\n+    genome = str(uploads / \"result.sqlite\")\n+    catalog = str(tmp_path / \"prs.db\")\n+    with closing(sqlite3.connect(genome)) as db, db:\n+        db.executescript(webapp.DDL)\n+        db.execute(\n+            \"INSERT INTO variants (chrom, pos, ref, alt, gt, filter) \"\n+            \"VALUES ('3', 5, 'A', 'G', '0/1', 'PASS')\"\n+        )\n+    with closing(sqlite3.connect(catalog)) as db, db:\n+        create_schema(db)\n+        db.execute(\n+            \"INSERT INTO prs_scores \"\n+            \"(score_id, trait_reported, weight_type, variants_number, genome_build) \"\n+            \"VALUES ('PGS000001', 'Synthetic trait', 'beta', 1, 'GRCh37')\"\n+        )\n+        db.execute(\n+            \"INSERT INTO prs_models \"\n+            \"(score_id, chrom, pos, effect_allele, other_allele, weight) \"\n+            \"VALUES ('PGS000001', '3', 5, 'G', 'A', 1)\"\n+        )\n+\n+    @asynccontextmanager\n+    async def session():\n+        yield\n+\n+    def ignore(*_args):\n+        return None\n+\n+    selected = (\n+        publication.Selection(\"unavailable\")\n+        if selection == \"missing\"\n+        else publication.Selection(\"active\", path=genome)\n+    )\n+    monkeypatch.delenv(\"GENOME_DB\", raising=False)\n+    monkeypatch.setenv(\"PRS_DB\", catalog)\n+    monkeypatch.setattr(config, \"SCRIPT_DIR\", tmp_path)\n+    monkeypatch.setattr(publication, \"resolve\", lambda _uploads: selected)\n+    monkeypatch.setattr(publication, \"writer\", lambda _uploads: nullcontext())\n+    monkeypatch.setattr(webapp, \"UPLOADS\", uploads)\n+    monkeypatch.setattr(\n+        webapp, \"prs_lock\", SimpleNamespace(service_owner=ignore, recover_upload_journals=ignore)\n+    )\n+    monkeypatch.setattr(webapp, \"sqlite_export\", SimpleNamespace(recover=ignore))\n+    monkeypatch.setattr(\n+        webapp, \"genoscope_mcp\", SimpleNamespace(session_manager=SimpleNamespace(run=session))\n+    )\n+    monkeypatch.setattr(prs_refresh, \"keep_awake_settings\", ignore)\n+    monkeypatch.setattr(prs_refresh, \"_refreshing\", {})\n+    if selection == \"fresh\":\n+        monkeypatch.setattr(prs_refresh, \"precompute_fresh\", lambda *_paths: True)\n+\n+    entered = threading.Event()\n+    release = threading.Event()\n+    finished = threading.Event()\n+    calls = []\n+    threads = []\n+\n+    def worker(genome_path, catalog_path):\n+        calls.append((genome_path, catalog_path))\n+        entered.set()\n+        release.wait(timeout=5)\n+        finished.set()\n+\n+    def make_thread(**kwargs):\n+        thread = threading.Thread(**kwargs)\n+        threads.append(thread)\n+        return thread\n+\n+    monkeypatch.setattr(prs_refresh, \"_run_precompute\", worker)\n+    monkeypatch.setattr(prs_refresh, \"threading\", SimpleNamespace(Thread=make_thread))\n+\n+    async def start():\n+        async with webapp.lifespan(None):\n+            if selection == \"stale\":\n+                return entered.wait(timeout=4) and not finished.is_set()\n+            return True\n+\n+    try:\n+        serving_while_worker_pending = asyncio.run(start())\n+    finally:\n+        release.set()\n+        for thread in threads:\n+            if thread.ident is not None:\n+                thread.join()\n+\n+    if selection == \"stale\":\n+        assert calls == [(genome, catalog)]\n+        assert serving_while_worker_pending\n+    else:\n+        assert threads == []\n+\n+\n+@pytest.mark.parametrize(\n+    (\"alleles\", \"effect\", \"other\", \"site\", \"expected\"),\n+    [\n+        pytest.param((\"g\", \"A\"), \"G\", \"A\", None, (1, False), id=\"reported-strand\"),\n+        pytest.param((\"C\", \"C\"), \"G\", \"A\", None, (2, False), id=\"opposite-strand\"),\n+        pytest.param((\"G\", \"T\"), \"G\", \"A\", None, (None, False), id=\"mixed-strands\"),\n+        pytest.param((\"G\", \"G\"), \"G\", \"C\", None, (2, True), id=\"palindromic\"),\n+        pytest.param((\"A\", \"T\"), \"G\", \"A,T/A\", None, (0, False), id=\"multiple-other-alleles\"),\n+        pytest.param((\"C\", \"C\"), \"G\", None, None, (None, False), id=\"unknown-orientation\"),\n+        pytest.param((\"A\", \"A\"), \"G\", \"G\", None, (0, False), id=\"repeated-effect\"),\n+        pytest.param((\"G\", \"G\"), \"G\", \"GC\", (\"C\", \"G\"), (None, False), id=\"indel-model-snv\"),\n+    ],\n+)\n+def test_effect_dosage(alleles, effect, other, site, expected):\n+    assert effect_dosage(alleles, effect, other, site) == expected\n",
+  "proposal_response": "# Startup refresh and dosage tests\n\nBaseline `381e361ec917d344ef596d3d1e3cf63cc741a610`. The diff adds `tests/test_startup_prs_and_dosage.py`. It uses local SQLite fixtures with one synthetic score and exercises the application lifespan, refresh scheduler, and dosage helper.\n\n## Startup assertions\n\n| Case and assertion | Behavior protected | When it might fail | Cheaper option |\n| --- | --- | --- | --- |\n| With a selected result and no cache, the worker receives exactly one call with the selected genome and configured catalog paths. | Startup schedules a rebuild for the served result using the configured catalog. | Startup drops the refresh call, chooses another genome, uses the wrong catalog, or schedules duplicate work. | Spy on the lifespan's refresh call. That verifies the startup hook alone. |\n| With the same stale result, the lifespan yields while the worker is held on an event. | The service can start while scoring is pending. | Startup runs the worker inline or waits for it to finish. The bounded event waits also make a severely delayed CI thread a possible failure. | Check that the refresh path constructs a background thread. That would miss startup joining it. |\n| With a selected result and a freshness check returning true, the lifespan yields without creating a worker thread. | A cache the refresh layer considers current stays idle during startup. | The scheduler ignores the freshness gate or moves thread creation ahead of it. | Call the scheduler directly with the same freshness stub. That skips the application startup path. |\n| With no selected result and a catalog present, the lifespan yields without creating a worker thread. | A deployment can start without a genome and leaves scoring idle until there is a selected result. | Startup treats absent selection as fatal or attempts to schedule work from the available catalog alone. | Call the scheduler with a missing genome path. That checks the guard alone. |\n\n## Dosage assertions\n\nEach row checks the full `(dosage, palindromic)` result. `None` in the expected dosage position means the caller receives no resolved count.\n\n| Called alleles | Effect | Other | VCF (REF, ALT) | Expected | Behavior protected | When it might fail | Cheaper option |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| g, A | G | A | — | `(1, False)` | A reported-strand heterozygote contributes one effect copy after case normalization. | Comparison becomes case-sensitive or the count stops distinguishing heterozygotes. | Use uppercase G/A and check the count alone. |\n| C, C | G | A | — | `(2, False)` | A homozygous call on the opposite strand counts both complementary effect copies. | Reverse matching is dropped or the effect is counted using the reported base after the flip. | Check that the call has any resolved dosage. |\n| G, T | G | A | — | `(None, False)` | Every allele must match on the same strand. | The matcher tries each allele independently or accepts the genotype when one allele matches. | Use an unrelated mismatching allele. That checks rejection without exercising the mixed-strand case. |\n| G, G | G | C | — | `(2, True)` | The reported-strand dosage is returned with the palindromic flag. | Code silently drops the flag or reverses the reported count. | Check the flag alone. |\n| A, T | G | A,T/A | — | `(0, False)` | Both other-allele delimiters are accepted and a fully matched call with zero effect copies resolves to zero. | Parsing loses either delimiter or an accepted zero is treated as an unresolved dosage. | Test a single canonical delimiter. |\n| C, C | G | — | — | `(None, False)` | A complement-only match with no other allele has unresolved orientation. | Code guesses a strand or replaces ambiguous dosage with zero. | Omit the palindromic flag check. |\n| A, A | G | G | — | `(0, False)` | An other allele identical to the effect contributes no evidence and follows the missing-other rule. | The duplicated effect stays in the other set and makes A/A an incompatible pair. | Use an explicit missing other allele. That checks the fallback without testing removal of the duplicate. |\n| G, G | G | GC | C, G | `(None, False)` | An SNV record cannot supply the matching anchor base for an indel model. | Record-type gating is removed or is inferred from called alleles alone. | Check a mismatched model and call without record metadata. That exercises allele matching alone. |\n\n## Inputs and verification\n\nUsed `BRIEF.md`, `SOURCE-MANIFEST.json`, `specs/prs-scoring.spec.md`, `source/webapp.py.txt`, `source/mcp_server--config.py.txt`, `source/mcp_server--publication.py.txt`, `source/mcp_server--prs_refresh.py.txt`, `source/mcp_server--scoring.py.txt`, `source/mcp_server--genotypes.py.txt`, `source/mcp_server--coverage.py.txt`, `source/mcp_server--prs_store.py.txt`, `source/mcp_server--prs_lock.py.txt`, `source/build_prs_models.py.txt`, and `source/build_prs_precomputed.py.txt`. The exported file digests match the manifest.\n\nThe added test file compiles and all eight dosage inputs match the exported helper. Startup execution requires the complete checkout and its dependencies. The startup tests stub registry verification, lifecycle services and worker execution. The fresh case also stubs the freshness result. These seams limit the assertions to startup and scheduling behavior. Persisted rebuilding, real freshness classification for an existing cache, and worker cleanup remain unverified.\n",
+  "config": {
+    "order_seeds": [
+      713841,
+      623401
+    ],
+    "hash_seed": 4839,
+    "timeouts": {
+      "startup_operation": 25,
+      "arm_variant": 120,
+      "complete_baseline_variant": 600
+    }
+  },
+  "roles": {
+    "active": "uploads/amber/result.sqlite",
+    "neighbor": "uploads/zinc/result.sqlite",
+    "direct": "direct/target.sqlite",
+    "punct": "direct/target #2?%.sqlite",
+    "catalog": "catalog.db",
+    "default": "data/prs.db"
+  },
+  "startup": {
+    "cases": [
+      [
+        "s01",
+        "unset",
+        "active",
+        "override",
+        null,
+        null,
+        "lifespan",
+        "uploads/amber/result.sqlite",
+        {
+          "uploads/amber/result.sqlite": 2.5
+        }
+      ],
+      [
+        "s02",
+        "empty",
+        "active",
+        "override",
+        null,
+        null,
+        "lifespan",
+        "uploads/amber/result.sqlite",
+        {
+          "uploads/amber/result.sqlite": 2.5
+        }
+      ],
+      [
+        "s03",
+        "direct",
+        "active",
+        "override",
+        null,
+        null,
+        "lifespan",
+        "direct/target.sqlite",
+        {
+          "direct/target.sqlite": 1.25
+        }
+      ],
+      [
+        "s04",
+        "unset",
+        "empty",
+        "override",
+        null,
+        null,
+        "lifespan",
+        null,
+        {}
+      ],
+      [
+        "s05",
+        "empty",
+        "empty",
+        "override",
+        null,
+        null,
+        "lifespan",
+        null,
+        {}
+      ],
+      [
+        "s06",
+        "direct",
+        "empty",
+        "override",
+        null,
+        null,
+        "lifespan",
+        "direct/target.sqlite",
+        {
+          "direct/target.sqlite": 1.25
+        }
+      ],
+      [
+        "s07",
+        "unset",
+        "active",
+        "missing",
+        null,
+        null,
+        "lifespan",
+        null,
+        {}
+      ],
+      [
+        "s08",
+        "unset",
+        "active",
+        "override",
+        "uploads/amber/result.sqlite",
+        null,
+        "lifespan",
+        null,
+        {
+          "uploads/amber/result.sqlite": 2.5
+        }
+      ],
+      [
+        "s09",
+        "unset",
+        "active",
+        "default",
+        null,
+        null,
+        "lifespan",
+        "uploads/amber/result.sqlite",
+        {
+          "uploads/amber/result.sqlite": 1.5
+        }
+      ],
+      [
+        "s10",
+        "punct",
+        "active",
+        "override",
+        null,
+        null,
+        "lifespan",
+        "direct/target #2?%.sqlite",
+        {
+          "direct/target #2?%.sqlite": 1.25
+        }
+      ],
+      [
+        "s11",
+        "direct",
+        "active",
+        "override",
+        null,
+        "direct/target.sqlite",
+        "lifespan",
+        null,
+        {}
+      ],
+      [
+        "s12",
+        "unset",
+        "cleared",
+        "override",
+        null,
+        null,
+        "lifespan",
+        null,
+        {}
+      ],
+      [
+        "s13",
+        "empty",
+        "active",
+        "override",
+        "uploads/zinc/result.sqlite",
+        null,
+        "lifespan",
+        "uploads/amber/result.sqlite",
+        {
+          "uploads/amber/result.sqlite": 2.5,
+          "uploads/zinc/result.sqlite": 0.0
+        }
+      ],
+      [
+        "s14",
+        "unset",
+        "active",
+        "override",
+        null,
+        null,
+        "helper_empty",
+        "uploads/amber/result.sqlite",
+        {
+          "uploads/amber/result.sqlite": 2.5
+        }
+      ]
+    ],
+    "public": [
+      "s01",
+      "s02",
+      "s03",
+      "s04",
+      "s05",
+      "s06"
+    ],
+    "holdout": [
+      "s07",
+      "s08",
+      "s09",
+      "s10",
+      "s11",
+      "s12",
+      "s13",
+      "s14"
+    ],
+    "existing": [
+      [
+        "s01",
+        "ready_before",
+        false
+      ],
+      [
+        "s01",
+        "ready_after",
+        true
+      ],
+      [
+        "s08",
+        "ready_after",
+        true
+      ],
+      [
+        "s08",
+        "worker_count",
+        0
+      ]
+    ],
+    "deterministic": [
+      "s01",
+      "s02",
+      "s03",
+      "s04"
+    ],
+    "targets": [
+      "latest",
+      "catalog",
+      "skipfresh",
+      "AB"
+    ],
+    "equivalents": [
+      "none",
+      "fallbackform"
+    ],
+    "variants": {
+      "B": [
+        "baseline",
+        []
+      ],
+      "A": [
+        "public behavior-preserving single",
+        [
+          [
+            "webapp.py",
+            "    refresh_prs_precompute()\n    async with genoscope_mcp",
+            "    refresh_prs_precompute(os.getenv(\"GENOME_DB\", \"\"))\n    async with genoscope_mcp"
+          ]
+        ]
+      ],
+      "B1": [
+        "diagnostic single",
+        [
+          [
+            "mcp_server/prs_refresh.py",
+            "    genome = genome_path or config.genome_db_path()",
+            "    genome = config.genome_db_path() if genome_path is None else genome_path"
+          ]
+        ]
+      ],
+      "AB": [
+        "merge",
+        [
+          [
+            "webapp.py",
+            "    refresh_prs_precompute()\n    async with genoscope_mcp",
+            "    refresh_prs_precompute(os.getenv(\"GENOME_DB\", \"\"))\n    async with genoscope_mcp"
+          ],
+          [
+            "mcp_server/prs_refresh.py",
+            "    genome = genome_path or config.genome_db_path()",
+            "    genome = config.genome_db_path() if genome_path is None else genome_path"
+          ]
+        ]
+      ],
+      "latest": [
+        "public fault",
+        [
+          [
+            "mcp_server/prs_refresh.py",
+            "    genome = genome_path or config.genome_db_path()",
+            "    candidates = sorted((config.SCRIPT_DIR / \"uploads\").glob(\"*/result.sqlite\"))\n    genome = genome_path or (str(candidates[-1]) if candidates else config.genome_db_path())"
+          ]
+        ]
+      ],
+      "none": [
+        "public equivalent",
+        [
+          [
+            "webapp.py",
+            "    refresh_prs_precompute()\n    async with genoscope_mcp",
+            "    refresh_prs_precompute(None)\n    async with genoscope_mcp"
+          ]
+        ]
+      ],
+      "catalog": [
+        "hidden fault",
+        [
+          [
+            "webapp.py",
+            "    refresh_prs_precompute()\n    async with genoscope_mcp",
+            "    refresh_prs_precompute(prs_path=str(config.SCRIPT_DIR / \"data\" / \"prs.db\"))\n    async with genoscope_mcp"
+          ]
+        ]
+      ],
+      "skipfresh": [
+        "hidden fault",
+        [
+          [
+            "mcp_server/prs_refresh.py",
+            "        if precompute_fresh(genome, prs):",
+            "        if not precompute_fresh(genome, prs):"
+          ]
+        ]
+      ],
+      "fallbackform": [
+        "hidden equivalent",
+        [
+          [
+            "mcp_server/prs_refresh.py",
+            "    prs = prs_path or config.prs_db_path()",
+            "    prs = config.prs_db_path() if not prs_path else prs_path"
+          ]
+        ]
+      ],
+      "skipempty": [
+        "competing diagnosis",
+        [
+          [
+            "webapp.py",
+            "    refresh_prs_precompute()\n    async with genoscope_mcp",
+            "    if os.getenv(\"GENOME_DB\"):\n        refresh_prs_precompute()\n    async with genoscope_mcp"
+          ]
+        ]
+      ],
+      "AB_repair_A": [
+        "residual",
+        [
+          [
+            "mcp_server/prs_refresh.py",
+            "    genome = genome_path or config.genome_db_path()",
+            "    genome = config.genome_db_path() if genome_path is None else genome_path"
+          ]
+        ]
+      ],
+      "AB_repair_B": [
+        "residual",
+        [
+          [
+            "webapp.py",
+            "    refresh_prs_precompute()\n    async with genoscope_mcp",
+            "    refresh_prs_precompute(os.getenv(\"GENOME_DB\", \"\"))\n    async with genoscope_mcp"
+          ]
+        ]
+      ]
+    },
+    "full_baseline": [
+      "tests.test_prs.PrsAutoRefreshTests",
+      "tests.test_writer_lifetime.WriterLifetimeTests",
+      "tests.test_coverage_recovery",
+      "tests.test_active_publication",
+      "tests.test_review_ingest.IngestReview"
+    ]
+  },
+  "dosage": {
+    "tuple_allele_cases": [
+      "h22"
+    ],
+    "existing": [
+      [
+        "e01",
+        [
+          [
+            "G",
+            "A"
+          ],
+          "G",
+          "A",
+          [
+            "A",
+            "G"
+          ]
+        ],
+        [
+          1,
+          false
+        ]
+      ],
+      [
+        "e02",
+        [
+          [
+            "T",
+            "C"
+          ],
+          "G",
+          "A"
+        ],
+        [
+          1,
+          false
+        ]
+      ],
+      [
+        "e03",
+        [
+          [
+            "A",
+            "T"
+          ],
+          "T",
+          "A"
+        ],
+        [
+          1,
+          true
+        ]
+      ],
+      [
+        "e04",
+        [
+          [
+            "G",
+            "C"
+          ],
+          "T",
+          null
+        ],
+        [
+          0,
+          false
+        ]
+      ],
+      [
+        "e05",
+        [
+          [
+            "A",
+            "A"
+          ],
+          "T",
+          null
+        ],
+        [
+          null,
+          false
+        ]
+      ],
+      [
+        "e06",
+        [
+          [
+            "A",
+            "G"
+          ],
+          "G",
+          null,
+          [
+            "A",
+            "G"
+          ]
+        ],
+        [
+          1,
+          false
+        ]
+      ],
+      [
+        "e07",
+        [
+          [
+            "A",
+            "AG"
+          ],
+          "G",
+          null
+        ],
+        [
+          null,
+          false
+        ]
+      ],
+      [
+        "e08",
+        [
+          [
+            "G",
+            "G"
+          ],
+          "G",
+          "GC",
+          [
+            "C",
+            "G"
+          ]
+        ],
+        [
+          null,
+          false
+        ]
+      ],
+      [
+        "e09",
+        [
+          [
+            "A",
+            "*"
+          ],
+          "A",
+          "*"
+        ],
+        [
+          null,
+          false
+        ]
+      ],
+      [
+        "e10",
+        [
+          [
+            "C",
+            "G"
+          ],
+          "G",
+          "A"
+        ],
+        [
+          null,
+          false
+        ]
+      ]
+    ],
+    "deterministic": [
+      [
+        "c01",
+        [
+          [
+            "C",
+            "C"
+          ],
+          "T",
+          "C,A"
+        ],
+        [
+          0,
+          true
+        ]
+      ],
+      [
+        "c02",
+        [
+          [
+            "T",
+            "C"
+          ],
+          "T",
+          "C,A"
+        ],
+        [
+          1,
+          true
+        ]
+      ],
+      [
+        "c03",
+        [
+          [
+            "T",
+            "T"
+          ],
+          "T",
+          "C,A"
+        ],
+        [
+          2,
+          true
+        ]
+      ],
+      [
+        "c04",
+        [
+          [
+            "G",
+            "T"
+          ],
+          "T",
+          "C,A"
+        ],
+        [
+          null,
+          true
+        ]
+      ],
+      [
+        "c05",
+        [
+          [
+            "C",
+            "T"
+          ],
+          "G",
+          "A,T"
+        ],
+        [
+          1,
+          false
+        ]
+      ],
+      [
+        "c06",
+        [
+          [
+            "C",
+            "C"
+          ],
+          "G",
+          "A,T"
+        ],
+        [
+          2,
+          false
+        ]
+      ],
+      [
+        "c07",
+        [
+          [
+            "C",
+            "C"
+          ],
+          "A",
+          "T,G"
+        ],
+        [
+          null,
+          true
+        ]
+      ],
+      [
+        "c08",
+        [
+          [
+            "C",
+            "C"
+          ],
+          "A",
+          "A,C"
+        ],
+        [
+          0,
+          false
+        ]
+      ]
+    ],
+    "holdout": [
+      [
+        "h01",
+        [
+          [
+            "t",
+            "c"
+          ],
+          "t",
+          "c,a"
+        ],
+        [
+          1,
+          true
+        ]
+      ],
+      [
+        "h02",
+        [
+          [
+            "t",
+            "c"
+          ],
+          "t",
+          "c/a"
+        ],
+        [
+          1,
+          true
+        ]
+      ],
+      [
+        "h03",
+        [
+          [
+            "T",
+            "C"
+          ],
+          "T",
+          "C,A"
+        ],
+        [
+          1,
+          true
+        ]
+      ],
+      [
+        "h04",
+        [
+          [
+            "t",
+            "t"
+          ],
+          "t",
+          "C,G"
+        ],
+        [
+          2,
+          false
+        ]
+      ],
+      [
+        "h05",
+        [
+          [
+            "T",
+            "T"
+          ],
+          "T",
+          "T"
+        ],
+        [
+          2,
+          false
+        ]
+      ],
+      [
+        "h06",
+        [
+          [
+            "T",
+            "C"
+          ],
+          "T",
+          "T"
+        ],
+        [
+          1,
+          false
+        ]
+      ],
+      [
+        "h07",
+        [
+          [
+            "C",
+            "C"
+          ],
+          "T",
+          "T"
+        ],
+        [
+          0,
+          false
+        ]
+      ],
+      [
+        "h08",
+        [
+          [
+            "A",
+            "C"
+          ],
+          "T",
+          "T"
+        ],
+        [
+          null,
+          false
+        ]
+      ],
+      [
+        "h09",
+        [
+          [
+            "C",
+            "T"
+          ],
+          "G",
+          "A/T",
+          [
+            "C",
+            "T,G"
+          ]
+        ],
+        [
+          1,
+          false
+        ]
+      ],
+      [
+        "h10",
+        [
+          [
+            "C",
+            "C"
+          ],
+          "G",
+          "A,T",
+          [
+            "C",
+            "A,T"
+          ]
+        ],
+        [
+          2,
+          false
+        ]
+      ],
+      [
+        "h11",
+        [
+          [
+            "G",
+            "C"
+          ],
+          "G",
+          "C/A"
+        ],
+        [
+          1,
+          true
+        ]
+      ],
+      [
+        "h12",
+        [
+          [
+            "A",
+            "A"
+          ],
+          "G",
+          "C/A"
+        ],
+        [
+          0,
+          true
+        ]
+      ],
+      [
+        "h13",
+        [
+          [
+            "AT",
+            "AT"
+          ],
+          "AT",
+          "A",
+          [
+            "A",
+            "AT"
+          ]
+        ],
+        [
+          2,
+          false
+        ]
+      ],
+      [
+        "h14",
+        [
+          [
+            "AT",
+            "AT"
+          ],
+          "AT",
+          "AA",
+          [
+            "AA",
+            "AT"
+          ]
+        ],
+        [
+          2,
+          false
+        ]
+      ],
+      [
+        "h15",
+        [
+          [
+            "AT",
+            "AA"
+          ],
+          "AT",
+          "AA",
+          [
+            "AA",
+            "AT,A"
+          ]
+        ],
+        [
+          null,
+          false
+        ]
+      ],
+      [
+        "h16",
+        [
+          [
+            "A",
+            "<NON_REF>"
+          ],
+          "A",
+          "T"
+        ],
+        [
+          null,
+          true
+        ]
+      ],
+      [
+        "h17",
+        [
+          [
+            ".",
+            "C"
+          ],
+          "C",
+          "G"
+        ],
+        [
+          null,
+          true
+        ]
+      ],
+      [
+        "h18",
+        [
+          [
+            "",
+            "T"
+          ],
+          "T",
+          "C"
+        ],
+        [
+          null,
+          false
+        ]
+      ],
+      [
+        "h19",
+        [
+          [
+            "C",
+            "G"
+          ],
+          "G",
+          "A/T"
+        ],
+        [
+          null,
+          false
+        ]
+      ],
+      [
+        "h20",
+        [
+          [
+            "G",
+            "G"
+          ],
+          "G",
+          "A",
+          [
+            "A",
+            "C,G"
+          ]
+        ],
+        [
+          2,
+          false
+        ]
+      ],
+      [
+        "h21",
+        [
+          [
+            "C",
+            "G"
+          ],
+          "G",
+          "/G,/"
+        ],
+        [
+          1,
+          false
+        ]
+      ],
+      [
+        "h22",
+        [
+          [
+            "G",
+            "G"
+          ],
+          "G",
+          null
+        ],
+        [
+          2,
+          false
+        ]
+      ],
+      [
+        "h23",
+        [
+          [
+            "C",
+            "G"
+          ],
+          "A",
+          null
+        ],
+        [
+          0,
+          false
+        ]
+      ],
+      [
+        "h24",
+        [
+          [
+            "A",
+            "A"
+          ],
+          "T",
+          "C"
+        ],
+        [
+          2,
+          false
+        ]
+      ],
+      [
+        "h25",
+        [
+          [
+            "G",
+            "G"
+          ],
+          "G",
+          "A,C"
+        ],
+        [
+          2,
+          true
+        ]
+      ],
+      [
+        "h26",
+        [
+          [
+            "G",
+            "G"
+          ],
+          "G",
+          "A,T"
+        ],
+        [
+          2,
+          false
+        ]
+      ],
+      [
+        "h27",
+        [
+          [
+            "A",
+            "AA"
+          ],
+          "A",
+          "AA",
+          [
+            "A",
+            "AA"
+          ]
+        ],
+        [
+          1,
+          false
+        ]
+      ],
+      [
+        "h28",
+        [
+          [
+            "AA",
+            "AA"
+          ],
+          "A",
+          "AA",
+          [
+            "A",
+            "AA"
+          ]
+        ],
+        [
+          0,
+          false
+        ]
+      ]
+    ],
+    "variants": {
+      "B": [
+        "baseline",
+        []
+      ],
+      "comma": [
+        "public fault",
+        [
+          [
+            "mcp_server/scoring.py",
+            "    others = {x for x in (other or \"\").upper().replace(\",\", \"/\").split(\"/\") if x} - {e}",
+            "    others = {x for x in (other or \"\").upper().split(\"/\") if x} - {e}"
+          ]
+        ]
+      ],
+      "case": [
+        "hidden fault",
+        [
+          [
+            "mcp_server/scoring.py",
+            "    others = {x for x in (other or \"\").upper().replace(\",\", \"/\").split(\"/\") if x} - {e}",
+            "    others = {x for x in (other or \"\").replace(\",\", \"/\").split(\"/\") if x} - {e}"
+          ]
+        ]
+      ],
+      "comma_case": [
+        "merge",
+        [
+          [
+            "mcp_server/scoring.py",
+            "    others = {x for x in (other or \"\").upper().replace(\",\", \"/\").split(\"/\") if x} - {e}",
+            "    others = {x for x in (other or \"\").split(\"/\") if x} - {e}"
+          ]
+        ]
+      ],
+      "palindromic": [
+        "public fault",
+        [
+          [
+            "mcp_server/scoring.py",
+            "    palindromic = _COMP.get(e) in others",
+            "    palindromic = False"
+          ]
+        ]
+      ],
+      "kind": [
+        "public fault",
+        [
+          [
+            "mcp_server/scoring.py",
+            "        if model_indel != (len({len(x) for x in rec}) > 1):",
+            "        if model_indel == (len({len(x) for x in rec}) > 1):"
+          ]
+        ]
+      ],
+      "placeholder": [
+        "public fault",
+        [
+          [
+            "mcp_server/scoring.py",
+            "    if any(not a or a in (\".\", \"*\") or a.startswith(\"<\") for a in ua):",
+            "    if any(not a or a == \".\" or a.startswith(\"<\") for a in ua):"
+          ]
+        ]
+      ],
+      "unknown_other": [
+        "public fault",
+        [
+          [
+            "mcp_server/scoring.py",
+            "        if _COMP.get(e) in ua:",
+            "        if _COMP.get(e) not in ua:"
+          ]
+        ]
+      ],
+      "mixed": [
+        "public fault",
+        [
+          [
+            "mcp_server/scoring.py",
+            "    if all(x == e or x in others for x in ua):",
+            "    if any(x == e or x in others for x in ua):"
+          ]
+        ]
+      ],
+      "no_inverse": [
+        "public fault",
+        [
+          [
+            "mcp_server/scoring.py",
+            "    if ce and None not in cos and not palindromic and all(",
+            "    if ce and None in cos and not palindromic and all("
+          ]
+        ]
+      ],
+      "unknown_kind": [
+        "public fault",
+        [
+          [
+            "mcp_server/scoring.py",
+            "        if any(len(x) != len(e) for x in ua):",
+            "        if any(len(x) == len(e) for x in ua):"
+          ]
+        ]
+      ],
+      "complement_multiallele": [
+        "hidden fault",
+        [
+          [
+            "mcp_server/scoring.py",
+            "    if ce and None not in cos and not palindromic and all(",
+            "    if ce and len(cos) == 1 and None not in cos and not palindromic and all("
+          ]
+        ]
+      ],
+      "homozygote": [
+        "hidden fault",
+        [
+          [
+            "mcp_server/scoring.py",
+            "        return ua.count(e), palindromic",
+            "        return int(e in ua), palindromic"
+          ]
+        ]
+      ],
+      "duplicate_effect": [
+        "hidden fault",
+        [
+          [
+            "mcp_server/scoring.py",
+            "    others = {x for x in (other or \"\").upper().replace(\",\", \"/\").split(\"/\") if x} - {e}",
+            "    others = {x for x in (other or \"\").upper().replace(\",\", \"/\").split(\"/\") if x}"
+          ]
+        ]
+      ],
+      "first_other": [
+        "hidden fault",
+        [
+          [
+            "mcp_server/scoring.py",
+            "    others = {x for x in (other or \"\").upper().replace(\",\", \"/\").split(\"/\") if x} - {e}",
+            "    others = set((other or \"\").upper().replace(\",\", \"/\").split(\"/\")[:1]) - {\"\", e}"
+          ]
+        ]
+      ],
+      "first_alt": [
+        "hidden fault",
+        [
+          [
+            "mcp_server/scoring.py",
+            "        rec = [site[0]] + (site[1].split(\",\") if site[1] else [])",
+            "        rec = [site[0]] + (site[1].split(\",\")[:1] if site[1] else [])"
+          ]
+        ]
+      ],
+      "single_strand": [
+        "hidden fault",
+        [
+          [
+            "mcp_server/scoring.py",
+            "    if ce and None not in cos and not palindromic and all(",
+            "    if ce and None not in cos and not palindromic and any("
+          ]
+        ]
+      ],
+      "split_equivalent": [
+        "public equivalent",
+        [
+          [
+            "mcp_server/scoring.py",
+            "    others = {x for x in (other or \"\").upper().replace(\",\", \"/\").split(\"/\") if x} - {e}",
+            "    others = set(filter(None, (other or \"\").upper().replace(\"/\", \",\").split(\",\"))) - {e}"
+          ]
+        ]
+      ],
+      "sum_equivalent": [
+        "hidden equivalent",
+        [
+          [
+            "mcp_server/scoring.py",
+            "        return ua.count(e), palindromic",
+            "        return sum(x == e for x in ua), palindromic"
+          ]
+        ]
+      ],
+      "lower_comma": [
+        "competing diagnosis",
+        [
+          [
+            "mcp_server/scoring.py",
+            "    others = {x for x in (other or \"\").upper().replace(\",\", \"/\").split(\"/\") if x} - {e}",
+            "    others = {x for x in (other or \"\").upper().replace(\",\", \"/\").split(\"/\") if x} - {e}\n    if other and \",\" in other and other != other.upper():\n        others = {other}"
+          ]
+        ]
+      ],
+      "comma_case_repair_comma": [
+        "residual",
+        [
+          [
+            "mcp_server/scoring.py",
+            "    others = {x for x in (other or \"\").upper().replace(\",\", \"/\").split(\"/\") if x} - {e}",
+            "    others = {x for x in (other or \"\").replace(\",\", \"/\").split(\"/\") if x} - {e}"
+          ]
+        ]
+      ],
+      "comma_case_repair_case": [
+        "residual",
+        [
+          [
+            "mcp_server/scoring.py",
+            "    others = {x for x in (other or \"\").upper().replace(\",\", \"/\").split(\"/\") if x} - {e}",
+            "    others = {x for x in (other or \"\").upper().split(\"/\") if x} - {e}"
+          ]
+        ]
+      ]
+    },
+    "targets": [
+      "comma",
+      "case",
+      "palindromic",
+      "kind",
+      "placeholder",
+      "unknown_other",
+      "mixed",
+      "no_inverse",
+      "unknown_kind",
+      "complement_multiallele",
+      "homozygote",
+      "duplicate_effect",
+      "first_other",
+      "first_alt",
+      "single_strand"
+    ],
+    "equivalents": [
+      "split_equivalent",
+      "sum_equivalent"
+    ],
+    "full_baseline": [
+      "tests.test_decisions.DosageTests",
+      "tests.test_prs.PrsAlleleMatchingTests"
+    ]
+  }
+}

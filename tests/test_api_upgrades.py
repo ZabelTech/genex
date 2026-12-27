@@ -22,6 +22,7 @@ import unittest
 import asyncio
 
 import build_prs_performance as bpp
+from tests.interface_contract import next_args
 from mcp_server import config
 
 import json
@@ -483,10 +484,11 @@ class VocabularyTests(unittest.TestCase):
         self.assertEqual((len(out.entries), out.total_matches), (50, 51))
         self.assertEqual(out.next, ["list_vocabulary(kind='mesh', offset=50)"])
 
-    def test_mesh_lists_on_a_corpus_without_ui_column(self):
-        """The deployed corpus predates build_mesh.py: its mesh table has no `ui` column.
-        The vocabulary must still list (ui null) instead of failing with a SQL error;
-        found by running the tool against the real corpus."""
+    def test_mesh_readers_reject_a_corpus_without_ui_column(self):
+        """A missing column indicates an obsolete corpus, unlike a missing value."""
+        from mcp_server.resources import mesh_vocabulary_resource
+        from mcp_server.schemas import ErrorOut
+
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         paths = build_world(d)
@@ -497,8 +499,12 @@ class VocabularyTests(unittest.TestCase):
                        ("2", "Milk", 0)])
         c.commit(); c.close()
         out = self.lv(paths, kind="mesh", contains="lactose")
-        self.assertEqual([(e.name, e.ui, e.n, e.major_n) for e in out.entries],
-                         [("Lactose Intolerance", None, 2, 1)])
+        self.assertIsInstance(out, ErrorOut)
+        self.assertEqual(out.entity, "pubmed")
+        with use(paths):
+            payload = json.loads(run(mesh_vocabulary_resource()))
+        self.assertTrue(payload["error"])
+        self.assertEqual(payload["entity"], "pubmed")
 
     def test_response_cap_truncates_page_and_resumes_after_kept(self):
         """A page over the response cap sheds trailing entries with the truncation signal,
@@ -540,10 +546,10 @@ class VocabularyTests(unittest.TestCase):
     def test_full_lists_equal_the_resources(self):
         """The tool must not drift from the resources it stands in for: same entries, same
         order, same values (the resources are capped, so lift the cap)."""
-        from mcp_server import resources
+        from mcp_server.resources import mesh_vocabulary_resource, prs_topics_resource
         with use(self.paths), budget(10**9):
-            topics = resources._prs_topics()["topics"]
-            mesh = resources._mesh_vocabulary()["descriptors"]
+            topics = json.loads(run(prs_topics_resource()))["topics"]
+            mesh = json.loads(run(mesh_vocabulary_resource()))["descriptors"]
         t = self.lv(kind="prs_topics", limit=200).entries
         self.assertEqual([(e.name, e.score_count, e.traits) for e in t],
                          [(x["topic"], x["score_count"], x["traits"]) for x in topics])
@@ -559,78 +565,61 @@ class VocabularyTests(unittest.TestCase):
         self.assertTrue(tools_["list_vocabulary"].description.startswith("Use when"))
 
 
-def rf(sid, efo="EFO_1", rep="T", pct=50.0, cov=0.99, caveats=(), flag=None):
-    from mcp_server.schemas import RiskFactor
-    return RiskFactor(score_id=sid, trait_reported=rep, trait_efo=efo, raw_score=1.0,
+def rf(sid, efo="EFO_1", rep="T", pct=50.0, cov=0.99, caveats=(), flag=None, eligible=True):
+    from mcp_server.schemas import PrsEvidence, RiskFactor
+    from mcp_server.scoring import EvidenceCounts
+    return RiskFactor(evidence=PrsEvidence(**EvidenceCounts(observed=1)._asdict()), score_id=sid, trait_reported=rep, trait_efo=efo, raw_score=1.0,
                       variants_used=1, variants_mapped=1, variants_total=1, coverage=cov,
-                      percentile=pct, ancestry_flag=flag, caveats=list(caveats))
-
-
-def discover_set(factors):
-    """discover's collapse input: a percentile and not homref_sensitive; NO grade filter
-    (min_evidence is applied only after the collapse)."""
-    return [f for f in factors if f.percentile is not None
-            and "homref_sensitive" not in f.caveats]
+                      percentile=pct, ancestry_flag=flag, caveats=list(caveats), selection_eligible=eligible)
 
 
 class CollapseHelperTests(unittest.TestCase):
     def collapse(self, factors):
-        from mcp_server.tools import _collapse_best_per_trait, _prs_grade
+        from mcp_server.trait_rules import collapse_best_per_trait, prs_grade
         return {(f.trait_efo or f.trait_reported): (f.score_id, k)
-                for f, k in _collapse_best_per_trait(factors, _prs_grade)}
+                for f, k in collapse_best_per_trait(factors, prs_grade)}
 
     def test_tie_on_grade_and_coverage_resolved_by_lowest_score_id(self):
         """The tie-break must be deterministic and identical for both tools, or the same
         question gets different scores depending on the tool."""
         fs = [rf("PGS3"), rf("PGS1"), rf("PGS2")]
         self.assertEqual(self.collapse(fs), {"EFO_1": ("PGS1", 2)})
-        self.assertEqual(self.collapse(discover_set(fs)), {"EFO_1": ("PGS1", 2)})
 
-    def test_extras_do_not_change_the_kept_score_but_raise_k(self):
-        """A no-percentile score is graded D and a homref_sensitive one C (registered in
-        `_PRS_CAVEAT_CAP`), so a B member keeps winning in both tools; K differs by
-        exactly the two extras (documented)."""
-        fs = [rf("PGS5", cov=0.97), rf("PGS1", pct=None, cov=1.0,
-                                      caveats=["no_reference_distribution"]),
-              rf("PGS2", cov=1.0, caveats=["homref_sensitive"])]
-        self.assertEqual(self.collapse(fs), {"EFO_1": ("PGS5", 2)})
-        self.assertEqual(self.collapse(discover_set(fs)), {"EFO_1": ("PGS5", 0)})
+        # Exact equality at different denominators still reaches the ID
+        # tie-break. Two distinct fractions can even share one binary64 value.
+        def supported(sid, used, total, caveats=()):
+            f = rf(sid, cov=round(used / total, 4), caveats=caveats)
+            f.variants_used = f.evidence.observed = used
+            f.variants_mapped = f.variants_total = total
+            f.evidence.assumed = total - used
+            return f
 
-    def test_trait_only_in_extras_is_absent_from_discover(self):
-        """polygenic_scores(best_per_trait) lists a trait whose scores all lack a percentile
-        or are homref_sensitive; discover never evaluates it. Documented divergence."""
-        fs = [rf("PGS1", efo="EFO_9", pct=None, caveats=["no_reference_distribution"]),
-              rf("PGS2", efo="EFO_9", caveats=["homref_sensitive"]), rf("PGS3")]
-        self.assertEqual(set(self.collapse(fs)), {"EFO_9", "EFO_1"})
-        self.assertEqual(set(self.collapse(discover_set(fs))), {"EFO_1"})
+        self.assertEqual(self.collapse([supported("B", 38, 40), supported("A", 19, 20)]),
+                         {"EFO_1": ("A", 1)})
+        n = 10**9
+        self.assertEqual((n-1)/n, n/(n+1))
+        self.assertEqual(self.collapse([supported("A", n-1, n), supported("B", n, n+1)]),
+                         {"EFO_1": ("B", 1)})
+        self.assertEqual(self.collapse([supported("A", 1, 1, ["no_published_evaluation"]),
+                                        supported("B", 19, 20)]), {"EFO_1": ("B", 1)})
 
-    def test_all_c_group_may_differ_now_that_homref_is_registered_at_c(self):
-        """The cost of capping `homref_sensitive` at C instead of leaving it to the
-        fail-closed D: in a trait group whose best discover member is C, an X-only
-        homref member is also C and can win on coverage. Spec 1.1's invariant therefore
-        holds for a B member, no longer for "a B or C member". Pinned so the narrowing is
-        a decision on record, not something a later reader has to rediscover. Both are C,
-        so neither reaches the default `min_evidence='B'` deck, and the kept factor still
-        carries `homref_sensitive` in `caveats`."""
-        fs = [rf("PGS1", cov=0.92, caveats=["low_coverage"]),
-              rf("PGS2", cov=0.99, caveats=["homref_sensitive"])]
-        self.assertEqual(self.collapse(fs), {"EFO_1": ("PGS2", 1)})
-        self.assertEqual(self.collapse(discover_set(fs)), {"EFO_1": ("PGS1", 0)})
+    def test_excluded_scores_never_count_as_other_or_win_on_coverage(self):
+        for caveats in ([], ["low_coverage"]):
+            fs = [rf("PGS5", cov=0.92, caveats=caveats),
+                  rf("PGS1", pct=None, cov=1.0, eligible=False, caveats=["no_reference_distribution"]),
+                  rf("PGS2", cov=1.0, eligible=False, caveats=["homref_sensitive"])]
+            self.assertEqual(self.collapse(fs), {"EFO_1": ("PGS5", 0)})
 
-    def test_all_d_group_may_differ_by_documented_divergence(self):
-        """When every discover member is D, an extra D member with higher coverage wins in
-        polygenic_scores. Accepted behaviour (spec 1.1 invariant), pinned so a change is
-        deliberate, not a bug fix by accident."""
-        fs = [rf("PGS1", cov=0.92, caveats=["weird"]),
-              rf("PGS2", pct=None, cov=0.99, caveats=["no_reference_distribution"])]
-        self.assertEqual(self.collapse(fs), {"EFO_1": ("PGS2", 1)})
-        self.assertEqual(self.collapse(discover_set(fs)), {"EFO_1": ("PGS1", 0)})
+    def test_no_winner_for_excluded_group(self):
+        fs = [rf("PGS1", efo="EFO_9", eligible=False, caveats=["weird"]),
+              rf("PGS2", efo="EFO_9", eligible=False, caveats=["homref_sensitive"]), rf("PGS3")]
+        self.assertEqual(self.collapse(fs), {"EFO_1": ("PGS3", 0)})
 
     def test_first_seen_trait_order_preserved(self):
         """Stable trait order keeps offset paging over collapsed results consistent."""
-        from mcp_server.tools import _collapse_best_per_trait, _prs_grade
+        from mcp_server.trait_rules import collapse_best_per_trait, prs_grade
         fs = [rf("PGS1", efo="EFO_B"), rf("PGS2", efo="EFO_A"), rf("PGS3", efo="EFO_B")]
-        kept = _collapse_best_per_trait(fs, _prs_grade)
+        kept = collapse_best_per_trait(fs, prs_grade)
         self.assertEqual([f.score_id for f, _ in kept], ["PGS1", "PGS2"])
 
 
@@ -724,13 +713,14 @@ class ValidationTests(_PerfWorld):
     def test_zero_evaluations(self):
         """No published evaluation is a fact about the score: C at most, whatever the
         person's population (D10), with the reason named."""
-        from mcp_server.tools import _grade_prs, _prs_basis
+        from mcp_server.discovery import _prs_basis
+        from mcp_server.trait_rules import grade_prs
         for pop in ("EUR", None):
             f = self.by_id(self.scores(population=pop))["PGS003"]
             self.assertEqual(f.validation.evaluations, 0)
             self.assertIsNone(f.validation.headline)
             self.assertIn("no_published_evaluation", f.caveats)
-            self.assertEqual(_grade_prs(f.caveats, f.ancestry_flag), "C")
+            self.assertEqual(grade_prs(f.caveats, f.ancestry_flag), "C")
             self.assertEqual(f.validation.note, "no published evaluation in the PGS Catalog")
             self.assertEqual(_prs_basis(f.coverage, f.caveats, f.ancestry_flag,
                                         f.validation, pop),
@@ -740,8 +730,8 @@ class ValidationTests(_PerfWorld):
     def test_ancestry_mismatch_downgrades_to_c(self):
         """B needs an evaluation in the person's superpopulation: a score evaluated only in
         AFR must not be B for an EUR person. Unknown population: no downgrade."""
-        from mcp_server.tools import _grade_prs
-        g = lambda f: _grade_prs(f.caveats, f.ancestry_flag)
+        from mcp_server.trait_rules import grade_prs
+        g = lambda f: grade_prs(f.caveats, f.ancestry_flag)
         eur = self.by_id(self.scores(population="EUR"))
         self.assertEqual(g(eur["PGS001"]), "B")
         self.assertEqual(g(eur["PGS002"]), "C")
@@ -788,7 +778,7 @@ class ValidationTests(_PerfWorld):
     def test_metric_values_never_change_the_grade(self):
         """A tiny AUROC and a big one grade identically: metric values are not comparable
         across scores (covariate-adjusted, unit-less OR/HR/Beta), so they never set a grade."""
-        from mcp_server.tools import _grade_prs
+        from mcp_server.trait_rules import grade_prs
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         weak = build_perf(d, [_m("PPM1", "PGS001", "PSSE", "PGPA", auroc="0.501")], _PSS, _DEV,
@@ -798,7 +788,7 @@ class ValidationTests(_PerfWorld):
         grades = []
         for p in (weak, strong):
             f = self.by_id(self.scores(perf=p, population="EUR"))["PGS001"]
-            grades.append(_grade_prs(f.caveats, f.ancestry_flag))
+            grades.append(grade_prs(f.caveats, f.ancestry_flag))
         self.assertEqual(grades, ["B", "B"])
 
     def test_headline_order_size_then_id_null_size_last_and_not_reported(self):
@@ -847,8 +837,8 @@ class ValidationTests(_PerfWorld):
     def test_malformed_performance_values_degrade_with_unreadable_note(self):
         """A file whose values have the wrong type must not crash polygenic_scores,
         discover or genome_summary; the note says unreadable (not 'not built')."""
-        from mcp_server.tools import (_PERF_UNREADABLE_NOTE, discover, genome_summary,
-                                      polygenic_scores)
+        from mcp_server.polygenic_scores import PERF_UNREADABLE_NOTE
+        from mcp_server.tools import discover, genome_summary, polygenic_scores
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         bad = build_perf(d, _PPM, _PSS, _DEV)
@@ -859,14 +849,14 @@ class ValidationTests(_PerfWorld):
             out = run(polygenic_scores(limit=100, population="EUR"))
             di = run(discover(lens="polygenic_extremes", population="EUR"))
             gs = run(genome_summary())
-        self.assertEqual(out.notes, [_PERF_UNREADABLE_NOTE])
+        self.assertEqual(out.notes, [PERF_UNREADABLE_NOTE])
         self.assertTrue(all(f.validation is None for f in out.factors))
-        self.assertIn(_PERF_UNREADABLE_NOTE, di.notes)
+        self.assertIn(PERF_UNREADABLE_NOTE, di.notes)
         self.assertFalse(any("polygenic scores are not precomputed" in n for n in gs.notes))
 
     def test_no_note_when_file_present_even_for_empty_page(self):
         """The 'not built' note is only for a missing file/table, not an empty page."""
-        for kw in ({"offset": 99}, {"trait": "nomatchtrait"}, {"min_coverage": 1.5}):
+        for kw in ({"trait": "nomatchtrait"}, {"min_coverage": 1.5}):
             out = self.scores(population="EUR", **kw)
             self.assertEqual(out.notes, [], kw)
 
@@ -876,43 +866,45 @@ class PerfMissingTests(_PerfWorld):
         """With the performance file absent, validation is null, grades are exactly the
         pre-feature ones, and a single note says so on every path including empty ones
         (an empty result must not look like a clean bill)."""
-        from mcp_server.tools import _PERF_MISSING_NOTE, _grade_prs
+        from mcp_server.polygenic_scores import PERF_MISSING_NOTE
+        from mcp_server.trait_rules import grade_prs
         out = self.scores(perf=False, population="EUR")
-        self.assertEqual(out.notes, [_PERF_MISSING_NOTE])
+        self.assertEqual(out.notes, [PERF_MISSING_NOTE])
         for f in out.factors:
             self.assertIsNone(f.validation)
-            self.assertEqual(_grade_prs(f.caveats, f.ancestry_flag), "B")
+            self.assertEqual(grade_prs(f.caveats, f.ancestry_flag), "B")
             self.assertEqual(f.caveats, [])
-        for kw in ({"trait": "nomatchtrait"}, {"offset": 99}, {"min_coverage": 1.5},
+        for kw in ({"trait": "nomatchtrait"}, {"min_coverage": 1.5},
                    {"best_per_trait": True}):
             o = self.scores(perf=False, **kw)
-            self.assertEqual(o.notes[0], _PERF_MISSING_NOTE, kw)
-            self.assertEqual(o.notes.count(_PERF_MISSING_NOTE), 1, kw)
+            self.assertEqual(o.notes[0], PERF_MISSING_NOTE, kw)
+            self.assertEqual(o.notes.count(PERF_MISSING_NOTE), 1, kw)
 
     def test_missing_table_is_treated_as_missing_file(self):
         """A file without the table (corrupt or wrong file) degrades the same way."""
-        from mcp_server.tools import _PERF_MISSING_NOTE
+        from mcp_server.polygenic_scores import PERF_MISSING_NOTE
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         bad = os.path.join(d, "bad.db")
         c = sqlite3.connect(bad); c.execute("CREATE TABLE other(x)"); c.commit(); c.close()
         out = self.scores(perf=bad)
-        self.assertEqual(out.notes, [_PERF_MISSING_NOTE])
+        self.assertEqual(out.notes, [PERF_MISSING_NOTE])
         self.assertTrue(all(f.validation is None for f in out.factors))
         junk = os.path.join(d, "junk.db")
         with open(junk, "wb") as fh:
             fh.write(b"not a sqlite file" * 100)
-        self.assertEqual(self.scores(perf=junk).notes, [_PERF_MISSING_NOTE])
+        self.assertEqual(self.scores(perf=junk).notes, [PERF_MISSING_NOTE])
 
     def test_discover_carries_the_note_once_on_every_path(self):
         """discover grades without the validation signal in this state, so it must say so
         once, even when there is nothing in a tail (fail loud)."""
-        from mcp_server.tools import _PERF_MISSING_NOTE, discover
+        from mcp_server.polygenic_scores import PERF_MISSING_NOTE
+        from mcp_server.tools import discover
         with use(self.paths), perf_db(_NO_PERF):
             out = run(discover(lens="polygenic_extremes", population="EUR"))
-        self.assertEqual(out.notes.count(_PERF_MISSING_NOTE), 1)
+        self.assertEqual(out.notes.count(PERF_MISSING_NOTE), 1)
         self.assertIn("no trait in a tail", " ".join(out.notes))
-        self.assertEqual(out.notes[-1], _PERF_MISSING_NOTE)
+        self.assertEqual(out.notes[-1], PERF_MISSING_NOTE)
         for i in out.insights:
             self.assertIn("no validation metric stored", i.evidence.basis)
 
@@ -961,7 +953,7 @@ class GradeRuleTests(unittest.TestCase):
     def test_grade_table(self):
         """The grade is a pure function of caveats and the mismatch flag: each new token
         gives C alone, an unknown token still fails closed to D, nothing gives A."""
-        from mcp_server.tools import _grade_prs
+        from mcp_server.trait_rules import grade_prs
         for caveats, flag, want in [
                 ([], None, "B"), (["palindromic"], None, "B"),
                 (["no_published_evaluation"], None, "C"),
@@ -970,13 +962,13 @@ class GradeRuleTests(unittest.TestCase):
                 (["no_published_evaluation", "palindromic"], None, "C"),
                 (["something_new"], None, "D"),
                 (["no_published_evaluation", "something_new"], None, "D")]:
-            self.assertEqual(_grade_prs(caveats, flag), want, (caveats, flag))
+            self.assertEqual(grade_prs(caveats, flag), want, (caveats, flag))
 
     def test_basis_pins(self):
         """`_prs_basis` keeps the old string without validation; with validation it never
         also says 'no validation metric stored'."""
         from mcp_server.schemas import PrsValidation
-        from mcp_server.tools import _prs_basis
+        from mcp_server.discovery import _prs_basis
         self.assertEqual(_prs_basis(0.99, [], None),
                          "published PGS Catalog score; coverage 0.99; no validation metric stored")
         v = PrsValidation(evaluations=1, external_evaluations=0, ancestries=["EUR"],
@@ -993,13 +985,13 @@ class GradeRuleTests(unittest.TestCase):
         self.assertTrue(s.endswith("; low coverage (below 0.95)"))
 
 
-def _tail_specs():
-    """Every trait in a tail so discover drops nothing; several multi-score traits."""
-    return [_spec("PGS001", "Trait One", "EFO_1", 2), _spec("PGS002", "Trait One", "EFO_1", 99),
-            _spec("PGS003", "Trait One", "EFO_1", 98),
-            _spec("PGS004", "Trait Two", "EFO_2", 97), _spec("PGS005", "Trait Two", "EFO_2", 3),
+def _tail_specs(*, disputed=False):
+    """Five traits, with three multi-score groups whose directions we can reverse."""
+    return [_spec("PGS001", "Trait One", "EFO_1", 2), _spec("PGS002", "Trait One", "EFO_1", 99 if disputed else 1),
+            _spec("PGS003", "Trait One", "EFO_1", 98 if disputed else 2),
+            _spec("PGS004", "Trait Two", "EFO_2", 97), _spec("PGS005", "Trait Two", "EFO_2", 3 if disputed else 96),
             _spec("PGS006", "Trait Six", "EFO_6", 1),
-            _spec("PGS007", None, "EFO_Y,EFO_X", 96), _spec("PGS008", None, "EFO_X, EFO_Y", 4),
+            _spec("PGS007", None, "EFO_Y,EFO_X", 96), _spec("PGS008", None, "EFO_X, EFO_Y", 4 if disputed else 97),
             _spec("PGS009", "no efo", None, 99)]
 
 
@@ -1022,16 +1014,36 @@ class BestPerTraitTests(unittest.TestCase):
         with use(paths or self.paths):
             return run(polygenic_scores(**kw))
 
+    def test_opposite_tails_preserve_details_and_withhold_only_disputed_traits(self):
+        from mcp_server.tools import discover
+
+        with tempfile.TemporaryDirectory() as root:
+            paths = build_world(root, prs=_tail_specs(disputed=True))
+            details = self.ps(paths)
+            collapsed = self.ps(paths, best_per_trait=True)
+            with use(paths):
+                discovery = run(discover(lens="polygenic_extremes", min_evidence="D", limit=100))
+        self.assertEqual(details.disputed_traits, 3)
+        self.assertEqual({f.score_id: f.percentile for f in details.factors}, {
+            "PGS001": 2, "PGS002": 99, "PGS003": 98, "PGS004": 97, "PGS005": 3,
+            "PGS006": 1, "PGS007": 96, "PGS008": 4, "PGS009": 99})
+        self.assertEqual((collapsed.disputed_traits, collapsed.total_matches), (3, 2))
+        expected = {"PGS006", "PGS009"}
+        self.assertEqual({f.score_id for f in collapsed.factors}, expected)
+        self.assertEqual({i.id for i in discovery.insights}, expected)
+        self.assertTrue(any("3 disputed trait(s)" in note for note in discovery.notes))
+
     def test_equals_discover_choice(self):
         """The brief's requirement: best_per_trait keeps the score discover keeps for each
         trait (one shared helper), compared end to end on a fixture where discover drops
         nothing."""
-        from mcp_server.tools import _trait_key, discover
+        from mcp_server.tools import discover
+        from mcp_server.trait_rules import trait_key
         with use(self.paths):
             d = run(discover(lens="polygenic_extremes", min_evidence="D", limit=100))
         self.assertEqual(d.total_matches, 5)
         ps = self.ps(best_per_trait=True)
-        key = lambda f: _trait_key(f.trait_efo, f.trait_reported, f.score_id)
+        key = lambda f: trait_key(f.trait_efo, f.trait_reported, f.score_id)
         by_id = {f.score_id: key(f) for f in self.ps().factors}
         self.assertEqual({(by_id[i.id], i.id) for i in d.insights},
                          {(key(f), f.score_id) for f in ps.factors})
@@ -1052,12 +1064,14 @@ class BestPerTraitTests(unittest.TestCase):
         exactly once in the unpaged order."""
         whole = [f.score_id for f in self.ps(best_per_trait=True).factors]
         paged = []
-        for off in range(5):
-            out = self.ps(best_per_trait=True, limit=1, offset=off)
+        args = dict(best_per_trait=True, limit=1)
+        for _ in range(5):
+            out = self.ps(**args)
+            args = next_args(out) if out.more_results else {}
             self.assertEqual(out.total_matches, 5)
             paged += [f.score_id for f in out.factors]
         self.assertEqual(paged, whole)
-        self.assertEqual(self.ps(best_per_trait=True, limit=1, offset=5).factors, [])
+        self.assertIsNone(out.more_results)
 
     def test_collapse_note_iff_something_collapsed(self):
         """The note exists to tell the model results were reduced; with nothing reduced,
@@ -1070,8 +1084,8 @@ class BestPerTraitTests(unittest.TestCase):
         self.assertFalse(any("one score per trait" in n for n in one.notes))
 
     def test_empty_paths_with_best_per_trait(self):
-        """Early return, beyond-end offset and min_coverage all-drop still behave."""
-        for kw in ({"trait": "nomatchtrait"}, {"offset": 50}, {"min_coverage": 1.5}):
+        """Early return and min_coverage all-drop still behave."""
+        for kw in ({"trait": "nomatchtrait"}, {"min_coverage": 1.5}):
             out = self.ps(best_per_trait=True, **kw)
             self.assertEqual(out.factors, [], kw)
 
@@ -1098,8 +1112,8 @@ class FindingCallTests(unittest.TestCase):
         unknown = fs["rs107"].call
         self.assertEqual((unknown.dp, unknown.gq, unknown.low_confidence), (None, None, False))
 
-    def test_call_without_dp_gq_columns(self):
-        """A genome without dp/gq columns must not fail; unknown depth/quality is None
+    def test_call_without_dp_gq_measurements(self):
+        """A VCF without DP/GQ must still work, unknown depth/quality is None
         (unknown, not low) and only the filter decides low_confidence."""
         fs = self._findings(False)
         c = fs["rs106"].call
@@ -1125,7 +1139,7 @@ class FindingCallTests(unittest.TestCase):
                          ("LowQual", True))
         self.assertFalse(fs["rs102"].call.low_confidence)
 
-    def test_non_pass_filter_without_dp_gq_columns(self):
+    def test_non_pass_filter_without_dp_gq_measurements(self):
         """On a genome without dp/gq the filter alone still decides low_confidence."""
         fs = self._edited(False, "UPDATE variants SET filter='LowQual' WHERE rsid='rs101'")
         c = fs["rs101"].call

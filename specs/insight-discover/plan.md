@@ -424,7 +424,7 @@ Each new test states, in a comment or name, the reason it matters (Rule 8): e.g.
 3. Execute the emitted `next` strings (done in tests, Step 8).
 4. Optional read-only smoke on a real genome only if the user supplies a local DB path via
    `GENOME_DB`/`SNPEDIA_DB`/`PUBMED_DB`/`PRS_DB`; compare against `decisions.md` Calibration
-   (EUR/1.0; B-graded candidates per lens, 40 B / 4 C tail traits). Not touching Fly apps or
+   (B-graded candidates per lens, 40 B / 4 C tail traits). Not touching Fly apps or
    `/home/robert/genex`.
 5. Register-time check: start the module (`$PY -c "import mcp_server.tools"`) and list tools to
    confirm `discover` appears with a valid output schema.

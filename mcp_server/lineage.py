@@ -19,23 +19,38 @@ import json
 import logging
 import os
 import re
+from collections import Counter
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
-from typing import Literal
+from sqlite3 import Connection, Row
+from typing import Literal, NamedTuple, NotRequired, TypedDict, TypeGuard, TypeVar, cast
 
 from pydantic import BaseModel, Field
 
 from . import config
 from . import finer_ancestry
+from .ancestry_inference import infer_population
 from .app import mcp
+from .availability import has_pop_freq, hint
+from .call_quality import low_confidence
+from .coverage import coverage_source, merge_intervals as _merge_intervals, variant_chrom_aliases
 from .errors import GenoscopeError
 from .finer_ancestry import FinerAccuracy, FinerProvenance
+from .genome_context import Genotype, GenotypeContext, determine_genotype
+from .genotype_calls import PLACEHOLDER_ALTS
+from .genotypes import gt_alleles, replaced_span, resolved_pair
+from .lineage_placement import (
+    MarkerState, Mask, YNode, YWalk,
+    Y_ANCESTRAL_DENOM, Y_MAX_ANCESTRAL as Y_MAX_ANCESTRAL, Y_MIN_DERIVED,
+    in_mask as _in_mask, max_emitted_steps as _max_emitted_steps, place_y, y_allowed_ancestral,
+)
 from .schemas import Capped, ErrorOut
-from .tools import (Y_CALLS_MALE_MIN, _determine_genotype, _fold_stats,
-                    _FunCtx, _gt_alleles, _has_columns, _has_pop_freq, _has_table, _hint,
-                    _HAP, _HET, _infer_ancestry, _load_panel, _looks_like_wgs,
-                    _low_confidence, _meta_values, _PAR_GRCH37, _sex_check, _stored_stats,
-                    tool_guard)
+from .sqlite_checks import has_table
+from .summary_checks import NO_RSID_NOTE, Y_CALLS_MALE_MIN, sex_check
+from .tool_guard import tool_guard
+from .trait_panel import load_panel
+from .variant_stats import HAP, HET, PAR_GRCH37, fold_stats, meta_values, stored_stats
 
 _log = logging.getLogger("genoscope.lineage")
 
@@ -43,9 +58,9 @@ _DIR = os.path.dirname(os.path.abspath(__file__))
 _MT_PATH = os.path.join(_DIR, "lineage_mt.json")
 _Y_PATH = os.path.join(_DIR, "lineage_y.json")
 _ARCHAIC_PATH = os.path.join(_DIR, "archaic_panel.json")
-_MT_CACHE = None          # _MtTree | str (failure reason); tests reset via _reset_caches()
-_Y_CACHE = None           # _YTree | str
-_ARCHAIC_CACHE = None     # _ArchaicPanel
+_MT_CACHE: _MtTree | str | None = None
+_Y_CACHE: _YTree | str | None = None
+_ARCHAIC_CACHE: _ArchaicPanel | None = None
 
 # ── named constants (unvalidated heuristics where marked) ──────────────────────────────
 MT_LIST_MAX = 50
@@ -60,13 +75,6 @@ MT_SCORE_LOW = 0.80
 MT_SCORE_HIGH = 0.90
 MT_GAP_MIN = 0.02
 Y_INMASK_CALLS_MIN = 20            # unvalidated heuristic
-Y_MIN_DERIVED = 2
-Y_MAX_ANCESTRAL = 0
-# D15: ancestral markers are tolerated in proportion to a node's own evidence, never as an
-# absolute ceiling (a 160-derived-to-4-ancestral node is better supported than a 3-to-0 one).
-# `max(Y_MAX_ANCESTRAL, (d + a) // denom)` with the denominators below; measured in
-# specs/lineage/spec.md ("Error-rate sweep").
-Y_ANCESTRAL_DENOM = 20             # result rule: at most 1 ancestral marker in 20
 Y_CONF_HIGH_ANCESTRAL_DENOM = 50   # `high` needs at most 1 in 50 on the path
 Y_CONF_LOW_ANCESTRAL_DENOM = 10    # over 1 in 10 on the path is `low`
 Y_CONF_HIGH_DERIVED = 3            # unvalidated heuristics
@@ -171,7 +179,7 @@ class YStats(BaseModel):
     no_call: int = 0
     assumed_reference: int = 0
     heterozygous_sites_ignored: int = 0
-    no_call_rows: int = Field(0, description="sites (positions), not rows, counted once each")
+    no_call_rows: int = Field(default=0, description="sites (positions), not rows, counted once each")
     low_confidence_rows: int = 0
     nonhet_calls_in_mask: int = 0
 
@@ -246,7 +254,7 @@ class FinerAncestrySection(_Section):
     accuracy_note: str | None = None
     # Added by the finer-ancestry stream (specs/finer-ancestry/spec.md section 3); all
     # additive, so the field names and meanings above are unchanged.
-    status: Literal["placed", "between_or_outside_reference", "not_placed"] | None = None
+    status: finer_ancestry.PlacementStatus | None = None
     status_reason: str | None = None
     group: str | None = None
     group_label: str | None = None
@@ -277,12 +285,12 @@ class LineageOut(Capped):
     next: list[str] = Field(default_factory=list)
 
 
-def _reset_caches():
+def _reset_caches() -> None:
     global _MT_CACHE, _Y_CACHE, _ARCHAIC_CACHE
     _MT_CACHE = _Y_CACHE = _ARCHAIC_CACHE = None
 
 
-def _row_passes_filter(filt) -> bool:
+def _row_passes_filter(filt: object) -> bool:
     """The one row predicate of the tool: FILTER NULL, empty, '.' or PASS (any case)."""
     if filt is None:
         return True
@@ -290,7 +298,7 @@ def _row_passes_filter(filt) -> bool:
     return s in ("", ".") or s.upper() == "PASS"
 
 
-def _read_json(path, label):
+def _read_json(path: str, label: str) -> tuple[object, str | None]:
     """-> (object, None) or (None, failure reason). Never raises."""
     if not os.path.exists(path):
         return None, f"{label} is not available on this server"
@@ -302,32 +310,36 @@ def _read_json(path, label):
 
 
 # ── maternal line: bundle ─────────────────────────────────────────────────────────────
+_Rule = tuple[tuple[str, ...], tuple[str, ...]]
+_Confidence = Literal["high", "moderate", "low"]
+
+
 @dataclass
 class _MtTree:
-    names: list
-    parents: list
-    depth: list
-    expected: list          # frozenset per node
-    wsum: list              # sum of weights of each expected set
-    weights: dict
-    rules: list             # [(src tuple, dst tuple)] sorted for application
-    ignored: frozenset
-    ignored_positions: frozenset
+    names: list[str]
+    parents: list[int]
+    depth: list[int]
+    expected: list[frozenset[str]]
+    wsum: list[float]        # sum of weights of each expected set
+    weights: dict[str, float]
+    rules: list[_Rule]       # sorted for application
+    ignored: frozenset[str]
+    ignored_positions: frozenset[int]
     rcrs: str
     tree_name: str
 
 
-def _parse_form(tok):
+def _parse_form(tok: object) -> re.Match[str] | None:
     m = _FORM_TOKEN.match(tok) if isinstance(tok, str) else None
     return m
 
 
-def _token_pos(tok):
+def _token_pos(tok: str) -> int | None:
     m = re.match(r"^(\d+)", tok)
     return int(m.group(1)) if m else None
 
 
-def _load_mt():
+def _load_mt() -> _MtTree | str:
     global _MT_CACHE
     if _MT_CACHE is None:
         try:
@@ -339,10 +351,12 @@ def _load_mt():
     return _MT_CACHE
 
 
-def _read_mt():
+def _read_mt() -> _MtTree | str:
     data, err = _read_json(_MT_PATH, "the mitochondrial tree bundle (lineage_mt.json)")
-    if err:
-        return err
+    return err or _parse_mt(data)
+
+
+def _parse_mt(data: object) -> _MtTree | str:
     bad = "the mitochondrial tree bundle (lineage_mt.json) is invalid: "
     if not isinstance(data, dict) or data.get("schema_version") != 1 or data.get("kind") != "mtdna":
         return bad + "wrong schema"
@@ -372,56 +386,72 @@ def _read_mt():
         if not m or m.group(8) or isinstance(v, bool) or not isinstance(v, (int, float)) \
                 or not 1.0 <= v <= 10.0:
             return bad + f"weight {k!r}"
-    rules = []
-    for i, r in enumerate(data.get("rules") or []):
+    rules = _mt_rules(data.get("rules") or [])
+    if isinstance(rules, str):
+        return bad + rules
+    tree = _MtTree([], [], [], [], [], weights, rules, ignored, ig_pos, rcrs,
+                   str(data.get("tree_name") or "PhyloTree Build 17.3"))
+    error = _index_mt(tree, nodes)
+    return bad + error if error else tree
+
+
+def _mt_rules(raw: Iterable[object]) -> list[_Rule] | str:
+    rules: list[_Rule] = []
+    for i, r in enumerate(raw):
         if not (isinstance(r, list) and len(r) == 2 and all(isinstance(x, list) and x for x in r)):
-            return bad + f"rule {i}"
+            return f"rule {i}"
         for t in r[0] + r[1]:
             m = _parse_form(t)
             if not m or m.group(8):
-                return bad + f"rule token {t!r}"
-        rules.append((i, tuple(r[0]), tuple(r[1])))
-    rules.sort(key=lambda x: (-len(x[1]), x[0]))
-    names, parents, depth, expected = [], [], [], []
+                return f"rule token {t!r}"
+        rules.append((tuple(r[0]), tuple(r[1])))
+    # Stable sort preserves file order for equally long source lists.
+    rules.sort(key=lambda pair: -len(pair[0]))
+    return rules
+
+
+def _index_mt(tree: _MtTree, nodes: Sequence[object]) -> str | None:
+    """Validate preorder and build each expected set from its parent's mutations."""
+    root_has_polys = False
     for i, nd in enumerate(nodes):
         if not (isinstance(nd, list) and len(nd) == 3 and isinstance(nd[0], str) and nd[0]
                 and isinstance(nd[1], int) and isinstance(nd[2], list)):
-            return bad + f"node {i}"
+            return f"node {i}"
         name, parent, polys = nd
+        if i == 0:
+            root_has_polys = bool(polys)
         if (i == 0) != (parent == -1) or parent >= i:
-            return bad + f"node {name!r} parent index"
-        cur = set(expected[parent]) if parent >= 0 else set()
+            return f"node {name!r} parent index"
+        cur = set(tree.expected[parent]) if parent >= 0 else set()
         for t in polys:
             m = _parse_form(t)
             if not m:
-                return bad + f"poly {t!r} on {name}"
+                return f"poly {t!r} on {name}"
             base, suffix = t.rstrip("!"), m.group(8)
-            if base in ignored or int(m.group(1)) in ig_pos:
-                return bad + f"ignored poly {t!r} on {name}"
+            if base in tree.ignored or int(m.group(1)) in tree.ignored_positions:
+                return f"ignored poly {t!r} on {name}"
             if suffix == "!":
                 if base not in cur:
-                    return bad + f"unmatched back-mutation {t!r} on {name}"
+                    return f"unmatched back-mutation {t!r} on {name}"
                 cur.discard(base)
             else:
                 cur.add(base)
-        names.append(name)
-        parents.append(parent)
-        depth.append(depth[parent] + 1 if parent >= 0 else 1)
-        expected.append(frozenset(cur))
-    if nodes[0][2] or nodes[0][0] != "H2a2a1":
-        return bad + "the root must be H2a2a1 without polys"
-    if max(depth) > MT_MAX_PATH:
-        return bad + f"a path has {max(depth)} names (> {MT_MAX_PATH})"
-    wsum = [sum(weights.get(t, 0.0) for t in e) for e in expected]
-    return _MtTree(names, parents, depth, expected, wsum, weights,
-                   [(s, d) for _, s, d in rules], ignored, ig_pos, rcrs,
-                   str(data.get("tree_name") or "PhyloTree Build 17.3"))
+        tree.names.append(name)
+        tree.parents.append(parent)
+        tree.depth.append(tree.depth[parent] + 1 if parent >= 0 else 1)
+        tree.expected.append(frozenset(cur))
+    if root_has_polys or tree.names[0] != "H2a2a1":
+        return "the root must be H2a2a1 without polys"
+    if max(tree.depth) > MT_MAX_PATH:
+        return f"a path has {max(tree.depth)} names (> {MT_MAX_PATH})"
+    tree.wsum = [sum(tree.weights.get(t, 0.0) for t in e) for e in tree.expected]
+    return None
 
 
 # ── maternal line: profile and scoring (pure) ─────────────────────────────────────────
-def expand_insertion_tokens(tokens):
+def expand_insertion_tokens(tokens: Iterable[str]) -> list[str]:
     """Per-base form: `p.nXY..` -> `p.nX`, `p.(n+1)Y`, ... (other tokens unchanged)."""
-    out = []
+    out: list[str] = []
     for t in tokens:
         m = re.match(r"^(\d+)\.(\d+)([ACGT]+)$", t)
         if m and len(m.group(3)) > 1:
@@ -432,7 +462,7 @@ def expand_insertion_tokens(tokens):
     return out
 
 
-def apply_rules(tokens, tree):
+def apply_rules(tokens: Iterable[str], tree: _MtTree) -> set[str]:
     """Each rule (sorted by source size, then file order) fires at most once when all its
     source tokens are present: sources removed, targets added."""
     s = set(tokens)
@@ -443,18 +473,18 @@ def apply_rules(tokens, tree):
     return s
 
 
-def drop_ignored(tokens, tree):
+def drop_ignored(tokens: Iterable[str], tree: _MtTree) -> tuple[set[str], int]:
     """-> (kept set, number dropped as unreliable hotspots / ignored positions)."""
     kept = {t for t in tokens if t not in tree.ignored and _token_pos(t) not in tree.ignored_positions}
     return kept, len(set(tokens)) - len(kept)
 
 
-def normalise_profile(tokens, tree):
+def normalise_profile(tokens: Iterable[str], tree: _MtTree) -> tuple[set[str], int]:
     """Steps 5-7 of the spec on raw tokens: per-base expansion, rules, drop ignored."""
     return drop_ignored(apply_rules(expand_insertion_tokens(tokens), tree), tree)
 
 
-def row_tokens(pos, ref, allele):
+def row_tokens(pos: int, ref: str, allele: str) -> list[str] | None:
     """Step 4: one hom-alt row -> mutation tokens, or None when not convertible."""
     R, A = (ref or "").upper(), (allele or "").upper()
     if not R or not A or set(R) - set("ACGTN") or set(A) - set("ACGT"):
@@ -471,7 +501,7 @@ def row_tokens(pos, ref, allele):
     return None
 
 
-def score_profile(profile_set, tree):
+def score_profile(profile_set: Iterable[str], tree: _MtTree) -> list[tuple[int, float]]:
     """HaploGrep's weighted Kulczynski over every node. -> ranked [(node index, score)]:
     score descending, then depth descending (deeper wins ties), then name ascending."""
     S = frozenset(profile_set)
@@ -488,7 +518,7 @@ def score_profile(profile_set, tree):
     return scored
 
 
-def _ancestors(tree, i):
+def _ancestors(tree: _MtTree, i: int) -> set[int]:
     out = set()
     while i >= 0:
         out.add(i)
@@ -496,7 +526,7 @@ def _ancestors(tree, i):
     return out
 
 
-def _runner_up(ranked, tree):
+def _runner_up(ranked: list[tuple[int, float]], tree: _MtTree) -> tuple[int, float] | None:
     top = ranked[0][0]
     anc = _ancestors(tree, top)
     for i, s in ranked[1:]:
@@ -506,7 +536,7 @@ def _runner_up(ranked, tree):
     return None
 
 
-def mt_confidence(score, gap):
+def mt_confidence(score: float, gap: float) -> _Confidence:
     if score < MT_SCORE_LOW:
         return "low"
     if score >= MT_SCORE_HIGH and gap >= MT_GAP_MIN:
@@ -514,58 +544,120 @@ def mt_confidence(score, gap):
     return "moderate"
 
 
-def _token_sort_key(tree):
+def _token_sort_key(tree: _MtTree) -> Callable[[str], tuple[float, int, str]]:
     return lambda t: (-tree.weights.get(t, 0.0), _token_pos(t) or 0, t)
 
 
-def _cap(items, n, label, caveats):
+_T = TypeVar("_T")
+
+
+def _cap(items: list[_T], n: int, label: str, caveats: list[str]) -> list[_T]:
     if len(items) > n:
         caveats.append(f"The {label} list is truncated: showing {n} of {len(items)}.")
     return items[:n]
 
 
-def _mt_rows(gn):
-    dpgq = _has_columns(gn, "variants", "dp", "gq")
-    cols = "chrom, pos, ref, alt, gt, filter" + (", dp, gq" if dpgq else ", NULL dp, NULL gq")
-    return gn.execute(f"SELECT {cols} FROM variants WHERE chrom IN (?,?,?,?) ORDER BY pos, rowid",
-                      _MT_CHROMS).fetchall()
+class _Call(TypedDict):
+    pos: int
+    ref: str
+    alt: str | None
+    gt: str | None
+    filter: object
+    dp: object
+    gq: object
 
 
-def _section_maternal(gn, ctx) -> MaternalSection:
+def _call(row: Row) -> _Call:
+    """Shared projection of the two variants queries. Leave GT and quality nullable."""
+    return {"pos": row["pos"], "ref": row["ref"], "alt": row["alt"], "gt": row["gt"],
+            "filter": row["filter"], "dp": row["dp"], "gq": row["gq"]}
+
+
+def _mt_rows(gn: Connection) -> list[_Call]:
+    names = variant_chrom_aliases("MT")
+    marks = ",".join("?" * len(names))
+    rows = gn.execute("SELECT chrom, pos, ref, alt, gt, filter, dp, gq FROM variants "
+                      f"WHERE chrom IN ({marks}) ORDER BY pos, ref, alt, gt, chrom", names)
+    return [_call(r) for r in rows]
+
+
+def _mt_reference_covered(gn: Connection, tree: _MtTree, looks_wgs: bool) -> bool:
+    """Whole-genome data supports a reference assumption only in the absence
+    of contrary evidence. A sparse sample needs measured coverage.
+
+    Check all branches, since an absent mutation also counts against a competing
+    branch. The mitochondrial chromosome is small enough for a single bulk read.
+    """
+    if not looks_wgs and coverage_source(gn) == "estimated":
+        return False
+    rows = gn.execute(
+        "SELECT start,end,status FROM callable_regions WHERE chrom IN (?,?,?,?)", _MT_CHROMS)
+    covered: list[tuple[int, int]] = []
+    unreliable: list[tuple[int, int]] = []
+    for start, end, status in rows:
+        target = covered if status == "callable" else unreliable
+        target.append((int(start), int(end)))
+    if looks_wgs and not unreliable:
+        return True
+    expected = frozenset[str]().union(*tree.expected)
+    positions = {pos for t in expected if t in tree.weights and (pos := _token_pos(t)) is not None}
+    excluded = _merge_intervals(unreliable)
+    if any(_in_mask(pos, excluded) for pos in positions):
+        return False
+    if looks_wgs:
+        return True
+    intervals = _merge_intervals(covered)
+    return bool(positions) and all(_in_mask(pos, intervals) for pos in positions)
+
+
+def _section_maternal(gn: Connection, ctx: _Ctx) -> MaternalSection:
     tree = _load_mt()
     if isinstance(tree, str):
         return MaternalSection(reason=tree)
     rows = _mt_rows(gn)
-    # D20: off whole-genome-like data and with no coverage track, every chrM position with no
-    # stored row is read as the rCRS base with no evidence that it was tested at all.
-    return maternal_from_rows(rows, tree,
-                              unverified_reference=not ctx.looks_wgs(gn) and not ctx.has_track)
+    wgs = ctx.looks_wgs(gn)
+    verified = _mt_reference_covered(gn, tree, wgs) if ctx.has_track else wgs
+    return maternal_from_rows(rows, tree, unverified_reference=not verified)
 
 
-def maternal_from_rows(rows, tree, unverified_reference=False) -> MaternalSection:
+def maternal_from_rows(
+    rows: Sequence[_Call], tree: _MtTree, unverified_reference: bool = False,
+) -> MaternalSection:
     """Steps 1-8 of the spec, then scoring. Rows are mappings with chrom, pos, ref, alt, gt,
     filter, dp, gq. `unverified_reference` caps confidence at `low` (D20)."""
     sec, profile, st, uncertain, caveats = _mt_profile(rows, tree)
     if sec is not None:
         return sec
+    assert profile is not None
     return _score_section(profile, st, uncertain, caveats, tree, unverified_reference)
 
 
-def _mt_profile(rows, tree):
-    """Steps 1-8. -> (unavailable section or None, profile set, stats, uncertain, caveats)."""
-    st = ProfileStats(rows_read=len(rows))
-    sec = MaternalSection(tree=tree.tree_name)
-    if not rows:
-        return (MaternalSection(reason="no mitochondrial (chrM) calls in this genome"),
-                None, st, [], [])
-    kept = [r for r in rows if _row_passes_filter(r["filter"])]
-    st.failed_filter = len(rows) - len(kept)
-    if not kept:
-        sec.profile = st
-        sec.reason = (f"all {len(rows)} chrM calls in this genome failed the quality filter "
-                      "(FILTER is not PASS), so no haplogroup can be scored")
-        return sec, None, st, [], []
-    # step 2: reference check over the filter-kept rows
+def _lineage_alleles(row: _Call) -> list[str] | None:
+    """chrM and chrY callers emit haploid or diploid GTs. An index selecting
+    a missing allele or a spanning deletion cannot support a lineage marker."""
+    al = gt_alleles(row["gt"], row["ref"], row["alt"])
+    if not al or len(al) > 2:
+        return None
+    al = [(a or "").upper() for a in al]
+    if any(not a or a == "*" or a in PLACEHOLDER_ALTS for a in al):
+        return None
+    return al
+
+
+def _lineage_pair(rows: Sequence[_Call]) -> tuple[str, str] | None:
+    """Compare haploid 1 with diploid 1/1 as the same lineage observation."""
+    records = []
+    for r in rows:
+        called = _lineage_alleles(r)
+        if not called:
+            return None
+        records.append((r["ref"], r["alt"], (called[0], called[-1])))
+    return resolved_pair(records)
+
+
+def _match_reference(
+    kept: list[_Call], tree: _MtTree,
+) -> tuple[list[_Call], int, bool]:
     mism, beyond, good = 0, False, []
     for r in kept:
         try:
@@ -581,72 +673,139 @@ def _mt_profile(rows, tree):
             mism += 1
         else:
             good.append(r)
-    if mism > MT_REF_MISMATCH_MAX or mism > MT_REF_MISMATCH_FRACTION * len(kept):
-        sec.profile = ProfileStats(rows_read=len(rows), failed_filter=st.failed_filter,
-                                   unconvertible=mism)
-        sec.reason = ("the genome's chrM does not match the rCRS reference (16,569 bp) that "
-                      "the haplogroup tree uses; a haplogroup from it would be wrong"
-                      + (" (positions beyond 16,569 were present)" if beyond else ""))
-        return sec, None, st, [], []
-    st.unconvertible = mism
-    caveats = []
-    if mism:
-        caveats.append(f"{mism} chrM {'calls' if mism > 1 else 'call'} did not match the rCRS "
-                       "reference base and were left out.")
-    # step 3: genotype class
-    tokens, uncertain = [], []
+    return good, mism, beyond
+
+
+def _mt_observations(
+    good: list[_Call], st: ProfileStats,
+) -> tuple[list[str], list[str], list[UncertainCall]]:
+    # step 3: genotype class. Reconcile calls before emitting mutation tokens.
+    by_pos: dict[int, list[_Call]] = {}
+    for r in good:
+        by_pos.setdefault(int(r["pos"]), []).append(r)
+    conflicts = {p for p, rows_at_p in by_pos.items()
+                 if len(rows_at_p) > 1 and _lineage_pair(rows_at_p) is None}
+    tokens: list[str] = []
+    disputed: list[str] = []
+    uncertain: list[UncertainCall] = []
     for r in good:
         ref = (r["ref"] or "").upper()
-        alleles = _gt_alleles(r["gt"], r["ref"], r["alt"])
-        if alleles is None:
+        al = _lineage_alleles(r)
+        if al is None:
             st.skipped_unparseable += 1
             continue
-        al = [a.upper() for a in alleles]
-        if not al or all(a == ref for a in al):
+        if all(a == ref for a in al):
             continue                                    # 0/0: reference, not a call
         if len(set(al)) == 1:
             toks = row_tokens(int(r["pos"]), ref, al[0])
             if toks is None:
                 st.unconvertible += 1
                 continue
-            if _low_confidence(r["dp"], r["gq"], None):  # FILTER already judged above
+            if int(r["pos"]) in conflicts:
+                disputed.extend(toks)
+                continue
+            if low_confidence(r["dp"], r["gq"], None):  # FILTER already judged above
                 st.low_confidence_rows_used += 1
             tokens.extend(toks)
         else:
             st.heterozygous_excluded += 1
+            if int(r["pos"]) in conflicts:
+                # The disputed ALT must not become an implicit reference
+                # just because heterozygous chrM calls cannot add support.
+                for allele in set(al) - {ref}:
+                    disputed.extend(row_tokens(int(r["pos"]), ref, allele) or [])
             if len(uncertain) < MT_LIST_MAX:
                 uncertain.append(UncertainCall(position=int(r["pos"]), ref=(r["ref"] or "")[:10],
                                                alt=(r["alt"] or "")[:10],
                                                gt=(str(r["gt"])[:7] if r["gt"] is not None else None)))
+    return tokens, disputed, uncertain
+
+
+class _MtProfile(NamedTuple):
+    unavailable: MaternalSection | None
+    profile: set[str] | None
+    stats: ProfileStats
+    uncertain: list[UncertainCall]
+    caveats: list[str]
+
+
+def _mt_profile(rows: Sequence[_Call], tree: _MtTree) -> _MtProfile:
+    """Steps 1-8. -> (unavailable section or None, profile set, stats, uncertain, caveats)."""
+    st = ProfileStats(rows_read=len(rows))
+    sec = MaternalSection(tree=tree.tree_name)
+    if not rows:
+        return _MtProfile(MaternalSection(reason="no mitochondrial (chrM) calls in this genome"),
+                          None, st, [], [])
+    kept = [r for r in rows if _row_passes_filter(r["filter"])]
+    st.failed_filter = len(rows) - len(kept)
+    if not kept:
+        sec.profile = st
+        sec.reason = (f"all {len(rows)} chrM calls in this genome failed the quality filter "
+                      "(FILTER is not PASS), so no haplogroup can be scored")
+        return _MtProfile(sec, None, st, [], [])
+    # step 2: reference check over the filter-kept rows
+    good, mism, beyond = _match_reference(kept, tree)
+    if mism > MT_REF_MISMATCH_MAX or mism > MT_REF_MISMATCH_FRACTION * len(kept):
+        sec.profile = ProfileStats(rows_read=len(rows), failed_filter=st.failed_filter,
+                                   unconvertible=mism)
+        sec.reason = ("the genome's chrM does not match the rCRS reference (16,569 bp) that "
+                      "the haplogroup tree uses; a haplogroup from it would be wrong"
+                      + (" (positions beyond 16,569 were present)" if beyond else ""))
+        return _MtProfile(sec, None, st, [], [])
+    st.unconvertible = mism
+    caveats = []
+    if mism:
+        caveats.append(f"{mism} chrM {'calls' if mism > 1 else 'call'} did not match the rCRS "
+                       "reference base and were left out.")
+    tokens, disputed, uncertain = _mt_observations(good, st)
     # steps 5-7
     profile, dropped = normalise_profile(tokens, tree)
     st.ignored_positions = dropped
     st.used = len(profile)
-    if not profile:
+    if disputed:
+        # Dropping a scored mutation would favor branches carrying the reference.
+        # Compare after the same token rules and hotspot exclusions as scoring.
+        alternative, _ = normalise_profile(tokens + disputed, tree)
+        if any(t in tree.weights for t in alternative ^ profile):
+            sec.reason = ("Conflicting chrM calls affect the scored mutations. "
+                          "The maternal haplogroup cannot be determined.")
+        else:
+            caveats.append("Conflicting chrM calls outside the scored mutations were omitted.")
+    if not profile or sec.reason:
         sec.profile = st
         sec.uncertain_heterozygous = uncertain
         sec.caveats = caveats
-        sec.reason = ("the chrM calls in this genome were all heterozygous, in unreliable "
-                      "positions or could not be expressed as mutations, so no haplogroup "
-                      "can be scored")
-        return sec, None, st, uncertain, caveats
-    return None, profile, st, uncertain, caveats
+        sec.reason = sec.reason or (
+            "the chrM calls in this genome were all heterozygous, in unreliable "
+            "positions or could not be expressed as mutations, so no haplogroup "
+            "can be scored")
+        return _MtProfile(sec, None, st, uncertain, caveats)
+    return _MtProfile(None, profile, st, uncertain, caveats)
 
 
 MT_UNVERIFIED_REFERENCE_CAVEAT = (
-    "This upload does not look like whole-genome data and has no coverage track, so chrM "
-    "positions with no stored row were read as matching the rCRS reference with no evidence "
-    "that they were tested; confidence is capped at low.")
+    "The coverage evidence does not support reliable calls across all scored chrM markers. "
+    "Missing calls were treated as matching the rCRS reference, so confidence is capped at low.")
 
 
-def _score_section(profile, st, uncertain, caveats, tree, unverified_reference=False) \
-        -> MaternalSection:
+def _score_section(
+    profile: set[str], st: ProfileStats, uncertain: list[UncertainCall], caveats: list[str],
+    tree: _MtTree, unverified_reference: bool = False,
+) -> MaternalSection:
     sec = MaternalSection(tree=tree.tree_name)
     ranked = score_profile(profile, tree)
     top, score = ranked[0]
+    E = tree.expected[top]
+    if not any(tree.weights.get(t, 0) > 0 for t in E & profile):
+        # A nonempty but unweighted profile can tie the reference root.
+        sec.profile = st
+        sec.uncertain_heterozygous = uncertain
+        sec.caveats = caveats
+        sec.reason = ("No positively weighted mutation supports the highest-scoring "
+                      "branch, so no maternal haplogroup can be named.")
+        return sec
     ru = _runner_up(ranked, tree)
     gap = score - ru[1] if ru else score
-    E = tree.expected[top]
     key = _token_sort_key(tree)
     supporting = sorted(E & profile, key=key)
     missing = sorted(E - profile, key=key)
@@ -701,19 +860,28 @@ def _score_section(profile, st, uncertain, caveats, tree, unverified_reference=F
 
 
 # ── paternal line: bundle ─────────────────────────────────────────────────────────────
+class _Marker(TypedDict):
+    name: str
+    pos: int
+    ref: str
+    anc: str
+    der: str
+    node: int
+
+
 @dataclass
 class _YTree:
-    names: list
-    parents: list
-    reportable: list
-    node_markers: list      # per node: list of marker indexes
-    markers: list           # dicts: name, pos, ref, anc, der, node
-    mask: list
+    names: list[str]
+    parents: list[int]
+    reportable: list[bool]
+    node_markers: list[list[int]]
+    markers: list[_Marker]
+    mask: list[list[int]]
     tree_name: str
-    skipped: dict = field(default_factory=dict)
+    skipped: dict[str, int] = field(default_factory=dict)
 
 
-def _load_y():
+def _load_y() -> _YTree | str:
     global _Y_CACHE
     if _Y_CACHE is None:
         try:
@@ -725,32 +893,16 @@ def _load_y():
     return _Y_CACHE
 
 
-def _in_mask(pos, mask):
-    lo, hi = 0, len(mask)
-    while lo < hi:
-        mid = (lo + hi) // 2
-        if mask[mid][1] < pos:
-            lo = mid + 1
-        else:
-            hi = mid
-    return lo < len(mask) and mask[lo][0] <= pos <= mask[lo][1]
+_Y_LABEL = "the paternal-line marker bundle (lineage_y.json)"
 
 
-def _max_emitted_steps(parents, marker_counts, reportable):
-    steps, best = [0] * len(parents), 0
-    for i, p in enumerate(parents):
-        steps[i] = (steps[p] if p >= 0 else 0) + (1 if marker_counts[i] else 0)
-        if reportable[i]:
-            best = max(best, steps[i])
-    return best
+def _read_y() -> _YTree | str:
+    data, err = _read_json(_Y_PATH, _Y_LABEL)
+    return err or _parse_y(data)
 
 
-def _read_y():
-    label = "the paternal-line marker bundle (lineage_y.json)"
-    data, err = _read_json(_Y_PATH, label)
-    if err:
-        return err
-    bad = label + " is invalid: "
+def _parse_y(data: object) -> _YTree | str:
+    bad = _Y_LABEL + " is invalid: "
     if not isinstance(data, dict) or data.get("schema_version") != 1 or data.get("kind") != "ydna" \
             or data.get("build") != "GRCh37":
         return bad + "wrong schema"
@@ -774,40 +926,10 @@ def _read_y():
         names.append(nd["name"])
         parents.append(nd["parent"])
         reportable.append(nd["reportable"])
-    skipped, cand = {}, []
-
-    def skip(reason):
-        skipped[reason] = skipped.get(reason, 0) + 1
-
-    for m in data.get("markers") or []:
-        if not isinstance(m, dict) or not isinstance(m.get("name"), str) or not m["name"] \
-                or len(m["name"]) > Y_MARKER_NAME_MAX:
-            skip("bad_name")
-            continue
-        anc, der, ref = m.get("anc"), m.get("der"), m.get("ref")
-        if not (anc in ("A", "C", "G", "T") and der in ("A", "C", "G", "T") and anc != der):
-            skip("bad_alleles")
-        elif ref not in (anc, der):
-            skip("ref_not_an_allele")
-        elif type(m.get("pos")) is not int or not _in_mask(m["pos"], mask):
-            skip("outside_mask")
-        elif type(m.get("node")) is not int or not 0 <= m["node"] < len(nodes):
-            skip("bad_node")
-        else:
-            cand.append({"name": m["name"], "pos": m["pos"], "ref": ref, "anc": anc,
-                         "der": der, "node": m["node"]})
-    count = {}
-    for m in cand:
-        count[m["pos"]] = count.get(m["pos"], 0) + 1
-    markers = []
-    for m in cand:
-        if count[m["pos"]] > 1:
-            skip("duplicate_position")
-        else:
-            markers.append(m)
-    node_markers = [[] for _ in nodes]
-    for i, m in enumerate(markers):
-        node_markers[m["node"]].append(i)
+    markers, skipped = _y_markers(data.get("markers") or [], mask, len(nodes))
+    node_markers: list[list[int]] = [[] for _ in nodes]
+    for i, marker in enumerate(markers):
+        node_markers[marker["node"]].append(i)
     steps = _max_emitted_steps(parents, [len(x) for x in node_markers], reportable)
     if steps * Y_STEP_MAX_CHARS > Y_PATH_MAX_CHARS:
         return bad + f"a reportable path has {steps} marker steps (over the size bound)"
@@ -817,67 +939,41 @@ def _read_y():
                   str(data.get("tree_name") or "YFull YTree"), skipped)
 
 
-# ── paternal line: placement (pure) ───────────────────────────────────────────────────
-def y_allowed_ancestral(d, a, denom=Y_ANCESTRAL_DENOM):
-    """D15: how many ancestral markers a node (or a path) may carry, in proportion to the
-    markers that have a state at all. An absolute ceiling of zero rejects exactly the
-    best-supported nodes: a node with 160 derived against 4 ancestral is better evidence
-    than a three-marker node with 3 against 0, and the result must say so."""
-    return max(Y_MAX_ANCESTRAL, (d + a) // denom)
+def _y_markers(
+    raw: Iterable[object], mask: Mask, node_count: int,
+) -> tuple[list[_Marker], dict[str, int]]:
+    """Only valid candidates compete for a position. Drop every tied marker."""
+    skipped: dict[str, int] = {}
+    cand: list[_Marker] = []
 
+    def skip(reason: str) -> None:
+        skipped[reason] = skipped.get(reason, 0) + 1
 
-def place_y(nodes, marker_states):
-    """Walk a Y tree. `nodes`: preorder dicts {name, parent, reportable, markers: [keys]};
-    `marker_states`: key -> 'derived' | 'ancestral' | 'no_call' (missing keys are no_call).
-    A child is a candidate when d >= 1 and d > a; a child with d == a == 0 is transparent
-    and replaced by its own children (it joins the walked path when passed through); any
-    other child is a dead end. Descend into the candidate with the largest d - a, then the
-    larger d, then the name. The result is the deepest reportable node on the walked path
-    with d >= Y_MIN_DERIVED and a <= y_allowed_ancestral(d, a) (D15: proportional to the
-    node's own evidence, not an absolute ceiling of zero).
-    -> {"counts": [(d, a, n)], "walked_path": [idx], "result": idx | None}."""
-    counts = []
-    children = [[] for _ in nodes]
-    for i, nd in enumerate(nodes):
-        d = a = n = 0
-        for k in nd["markers"]:
-            s = marker_states.get(k, "no_call")
-            if s == "derived":
-                d += 1
-            elif s == "ancestral":
-                a += 1
-            else:
-                n += 1
-        counts.append((d, a, n))
-        if nd["parent"] >= 0:
-            children[nd["parent"]].append(i)
-
-    def gather(i, via, out):
-        for c in children[i]:
-            d, a, _ = counts[c]
-            if d >= 1 and d > a:
-                out.append((c, via))
-            elif d == 0 and a == 0:
-                gather(c, via + [c], out)
-
-    path, cur = [0], 0
-    while True:
-        cands = []
-        gather(cur, [], cands)
-        if not cands:
-            break
-        best = min(cands, key=lambda x: (-(counts[x[0]][0] - counts[x[0]][1]),
-                                         -counts[x[0]][0], nodes[x[0]]["name"]))
-        path.extend(best[1])
-        path.append(best[0])
-        cur = best[0]
-    result = None
-    for i in reversed(path):
-        d, a, _ = counts[i]
-        if nodes[i]["reportable"] and d >= Y_MIN_DERIVED and a <= y_allowed_ancestral(d, a):
-            result = i
-            break
-    return {"counts": counts, "walked_path": path, "result": result}
+    for m in raw:
+        if not isinstance(m, dict) or not isinstance(m.get("name"), str) or not m["name"] \
+                or len(m["name"]) > Y_MARKER_NAME_MAX:
+            skip("bad_name")
+            continue
+        anc, der, ref = m.get("anc"), m.get("der"), m.get("ref")
+        if not (anc in ("A", "C", "G", "T") and der in ("A", "C", "G", "T") and anc != der):
+            skip("bad_alleles")
+        elif ref is None or ref not in (anc, der):
+            skip("ref_not_an_allele")
+        elif type(m.get("pos")) is not int or not _in_mask(m["pos"], mask):
+            skip("outside_mask")
+        elif type(m.get("node")) is not int or not 0 <= m["node"] < node_count:
+            skip("bad_node")
+        else:
+            cand.append({"name": m["name"], "pos": m["pos"], "ref": ref, "anc": anc,
+                         "der": der, "node": m["node"]})
+    count = Counter(marker["pos"] for marker in cand)
+    markers = []
+    for marker in cand:
+        if count[marker["pos"]] > 1:
+            skip("duplicate_position")
+        else:
+            markers.append(marker)
+    return markers, skipped
 
 
 # ── paternal line: section ────────────────────────────────────────────────────────────
@@ -885,34 +981,36 @@ _FORBIDDEN_SAFE_NOT_WGS = ("This does not look like whole-genome data, so a miss
                            "may reflect what was tested.")
 
 
-def _nonpar_sql(key):
-    """SQL excluding the GRCh37 pseudo-autosomal blocks of chrX or chrY, as `_variant_stats`
+def _nonpar_sql(key: str) -> str:
+    """SQL excluding the GRCh37 pseudo-autosomal blocks of chrX or chrY, as `variant_stats`
     excludes them by subtracting its own PAR counts."""
-    return "".join(f" AND NOT (pos BETWEEN {lo} AND {hi})" for lo, hi in _PAR_GRCH37[key])
+    return "".join(f" AND NOT (pos BETWEEN {lo} AND {hi})" for lo, hi in PAR_GRCH37[key])
 
 
-def _contig_rows(gn, chroms, key=None):
+def _contig_rows(gn: Connection, chroms: tuple[str, str], key: str | None = None) -> int:
     """Rows on one contig (both spellings), exact, answered from the (chrom, pos) index."""
     return gn.execute("SELECT count(*) FROM variants WHERE chrom IN (?,?)"
                       + (_nonpar_sql(key) if key else ""), chroms).fetchone()[0]
 
 
-def _gt_counts(gn, chroms, key=None, limit=SEX_SAMPLE_ROWS):
+def _gt_counts(
+    gn: Connection, chroms: tuple[str, str], key: str | None = None, limit: int = SEX_SAMPLE_ROWS,
+) -> tuple[int, int, int, int]:
     """(rows read, het, hom-alt, haploid) over at most `limit` rows of one contig. Exact
     whenever the contig holds no more than `limit` rows, which covers every genotyping array
     and every test fixture; above that it is a sample, which is all the sex check needs
     because it uses these counts as a *share* (D28). `rows read == limit` is how the caller
     knows the cap was reached, and so whether to call the result sampled (D29)."""
-    r = gn.execute(f"SELECT count(*), SUM(gt IN {_HET}), SUM(gt IN ('1/1','1|1')), "
-                   f"SUM({_HAP}) FROM "
+    r = gn.execute(f"SELECT count(*), SUM(gt IN {HET}), SUM(gt IN ('1/1','1|1')), "
+                   f"SUM({HAP}) FROM "
                    "(SELECT gt FROM variants WHERE chrom IN (?,?)"
                    + (_nonpar_sql(key) if key else "") + " LIMIT ?)",
                    (*chroms, limit)).fetchone()
-    return tuple(int(x or 0) for x in r)
+    return int(r[0]), int(r[1] or 0), int(r[2] or 0), int(r[3] or 0)
 
 
-def _sex_inputs_bounded(gn) -> tuple[dict, bool]:
-    """D28: the sex check's inputs without `_variant_stats`, whose one grouped scan over
+def _sex_inputs_bounded(gn: Connection) -> tuple[dict[str, int], bool]:
+    """D28: the sex check's inputs without `variant_stats`, whose one grouped scan over
     every row cost 14.6 s of a 17.4 s `lineage()` call on a real 85-million-row genome -
     to decide whether a genome has a Y and how heterozygous its X is. Both chrY and chrX
     row counts are exact (an indexed count on two contigs); the genotype shares come from
@@ -934,51 +1032,45 @@ def _sex_inputs_bounded(gn) -> tuple[dict, bool]:
             "a_homalt": a_homalt}, capped
 
 
-def _y_check(gn) -> YCheck:
-    meta = _meta_values(gn)
-    stats = _stored_stats(gn, meta.get("genome_summary_stats"))
+def _y_check(gn: Connection) -> YCheck:
+    meta = meta_values(gn)
+    stats = stored_stats(gn, meta.get("genome_summary_stats"))
     if stats is not None:                      # precomputed: exact, and already paid for
-        _, sx, _, _ = _fold_stats(stats)
+        _, sx, _ = fold_stats(stats, no_rsid_note=NO_RSID_NOTE)
         sampled = False
     else:                                      # D28: never the full-table aggregate
         sx, sampled = _sex_inputs_bounded(gn)
-    chk = _sex_check(sx, None)
+    chk = sex_check(sx, None)
     return YCheck(y_detected=chk.y_calls >= Y_CALLS_MALE_MIN, y_calls=chk.y_calls,
                   y_calls_min=Y_CALLS_MALE_MIN, x_het_ratio=chk.x_het_ratio,
                   x_het_ratio_basis=None if chk.x_het_ratio is None       # D29
                   else ("sampled" if sampled else "exact"))
 
 
-def _y_rows_by_pos(gn, mask):
-    dpgq = _has_columns(gn, "variants", "dp", "gq")
-    cols = "pos, ref, alt, gt, filter" + (", dp, gq" if dpgq else ", NULL dp, NULL gq")
-    by_pos = {}
+_CallsBySite = dict[int, list[_Call]]
+_Track = dict[str, dict[str, list[list[int]]]]
+
+
+def _y_rows_by_pos(gn: Connection, mask: Mask) -> _CallsBySite:
+    by_pos: _CallsBySite = {}
+    names = variant_chrom_aliases("Y")
+    marks = ",".join("?" * len(names))
     for s, e in mask:
-        for r in gn.execute(f"SELECT {cols} FROM variants WHERE chrom IN (?,?) AND pos BETWEEN ? AND ?",
-                            (*_Y_CHROMS, s, e)):
-            by_pos.setdefault(int(r["pos"]), []).append(r)
+        for r in gn.execute("SELECT pos, ref, alt, gt, filter, dp, gq FROM variants "
+                            f"WHERE chrom IN ({marks}) AND pos BETWEEN ? AND ?",
+                            (*names, s, e)):
+            by_pos.setdefault(int(r["pos"]), []).append(_call(r))
     return by_pos
 
 
-def _merge_intervals(ivs):
-    """Sorted, disjoint union of 1-based inclusive intervals, for `_in_mask` lookups."""
-    out = []
-    for s, e in sorted(ivs):
-        if out and s <= out[-1][1] + 1:
-            out[-1][1] = max(out[-1][1], e)
-        else:
-            out.append([s, e])
-    return out
-
-
-def _y_track(gn, mask):
+def _y_track(gn: Connection, mask: Mask) -> _Track:
     """D17: read the chrY coverage-track intervals overlapping the callable mask **once**,
     instead of one indexed probe per marker (23 s per call with a 20,000-interval track).
     -> {contig spelling: {"callable": merged, "any": merged}} in the spelling order
-    `_callable_status` tries, so `_y_track_status` answers exactly what it would."""
+    `coverage.callable_status` tries, so `_y_track_status` answers exactly what it would."""
     lo, hi = mask[0][0], max(e for _, e in mask)
     track = {}
-    for ch in _Y_CHROMS[::-1]:                     # ("Y", "chrY"), as _callable_status asks
+    for ch in _Y_CHROMS[::-1]:                     # ("Y", "chrY"), as callable_status asks
         rows = gn.execute("SELECT start, end, status FROM callable_regions WHERE chrom=? "
                           "AND end >= ? AND start <= ?", (ch, lo, hi)).fetchall()
         if rows:
@@ -988,7 +1080,7 @@ def _y_track(gn, mask):
     return track
 
 
-def _y_track_status(track, pos):
+def _y_track_status(track: _Track, pos: int) -> str | None:
     """'homozygous_reference' | 'no_coverage' | None for one chrY site, from `_y_track`."""
     for ch in _Y_CHROMS[::-1]:
         t = track.get(ch)
@@ -1001,71 +1093,83 @@ def _y_track_status(track, pos):
     return None
 
 
-def _y_deleted_spans(by_pos):
+def _y_deleted_spans(by_pos: _CallsBySite) -> list[list[int]]:
     """D24: the base positions covered by a called deletion in the batch-read rows. A base
     the caller reports as deleted is not an assumed reference: the marker is a no-call."""
-    spans = []
-    for pos, rows in by_pos.items():
-        for r in rows:
-            R, A = (r["ref"] or "").upper(), (r["alt"] or "").upper()
-            if len(R) > 1 and len(A) < len(R) and _row_passes_filter(r["filter"]) \
-                    and _y_row_kind(r) in ("homalt", "het"):
-                spans.append((pos + 1, pos + len(R) - 1))
-    return _merge_intervals(spans)
+    return _merge_intervals(
+        span for pos, rows in by_pos.items() for r in rows if _row_passes_filter(r["filter"])
+        if (span := replaced_span(pos, r["ref"] or "", r["gt"])))
 
 
-def _y_row_kind(r):
+def _y_row_kind(r: _Call) -> Literal["nocall", "het", "homref", "homalt"]:
     """-> 'het' | 'nocall' | 'homref' | 'homalt' for one usable chrY row."""
-    al = _gt_alleles(r["gt"], r["ref"], r["alt"])
+    al = _lineage_alleles(r)
     if al is None:
         return "nocall"
-    al = [a.upper() for a in al]
     if len(set(al)) > 1:
         return "het"
     return "homref" if al[0] == (r["ref"] or "").upper() else "homalt"
 
 
-def _marker_state(m, rows, gn, ctx, st, track=None, deleted=()):
-    """Spec precedence 0-6 for one marker. -> (state, assumed, rule) with state in
+def _y_observations(rows: list[_Call]) -> tuple[bool, list[_Call]]:
+    """Return whether the site is heterozygous and its usable hom-alt rows.
+
+    Apply the same conflict check to individual markers and the evidence floor.
+    Even a stored reference by itself remains a no-call under the chrY policy.
+    """
+    usable = [r for r in rows if _row_passes_filter(r["filter"])]
+    kinds = [_y_row_kind(r) for r in usable]
+    if "het" in kinds:
+        return True, []
+    if "homalt" not in kinds or (len(usable) > 1 and _lineage_pair(usable) is None):
+        return False, []
+    # Each filter-passing row produced exactly one classification above.
+    return False, [r for r, k in zip(usable, kinds, strict=True) if k == "homalt"]
+
+
+_Assumption = Literal["track", "wgs"]
+
+
+def _marker_state(
+    m: _Marker, rows: list[_Call], st: YStats, track: _Track | None, deleted: Mask, wgs: bool,
+) -> tuple[MarkerState, _Assumption | None]:
+    """Spec precedence 0-6 for one marker. -> (state, rule) with state in
     derived | ancestral | no_call; rule names the assumed-reference rule used."""
     if not rows:                                            # 1: assumed-reference rule
         if deleted and _in_mask(m["pos"], deleted):         # 0 (D24): the base was deleted
             st.no_call_rows += 1
-            return "no_call", False, None
-        if ctx.has_track:
-            if _y_track_status(track or {}, m["pos"]) != "homozygous_reference":
-                return "no_call", False, None
+            return "no_call", None
+        rule: _Assumption
+        if track is not None:
+            if _y_track_status(track, m["pos"]) != "homozygous_reference":
+                return "no_call", None
             rule = "track"
-        elif ctx.looks_wgs(gn):
+        elif wgs:
             rule = "wgs"
         else:
-            return "no_call", False, None
+            return "no_call", None
         obs = m["ref"]
-        return ("derived" if obs == m["der"] else "ancestral"), True, rule
-    usable = [r for r in rows if _row_passes_filter(r["filter"])]
-    if not usable:                                          # 2
+        return ("derived" if obs == m["der"] else "ancestral"), rule
+    heterozygous, usable = _y_observations(rows)
+    if heterozygous:                                        # 3 (site counted elsewhere)
+        return "no_call", None
+    if not usable:                                          # 2, 4
         st.no_call_rows += 1
-        return "no_call", False, None
-    kinds = [_y_row_kind(r) for r in usable]
-    if "het" in kinds:                                      # 3 (site counted elsewhere)
-        return "no_call", False, None
-    if "nocall" in kinds or "homref" in kinds:              # 4
-        st.no_call_rows += 1
-        return "no_call", False, None
+        return "no_call", None
     for r in usable:                                        # 5
         R, A = (r["ref"] or "").upper(), (r["alt"] or "").upper()
         if len(R) != 1 or len(A) != 1 or "*" in A or R != m["ref"] or A not in (m["anc"], m["der"]):
             st.no_call_rows += 1
-            return "no_call", False, None
+            return "no_call", None
     alts = {(r["alt"] or "").upper() for r in usable}       # 6
     if len(alts) != 1:
-        return "no_call", False, None
-    st.low_confidence_rows += sum(1 for r in usable if _low_confidence(r["dp"], r["gq"], None))
+        return "no_call", None
+    st.low_confidence_rows += sum(1 for r in usable if low_confidence(r["dp"], r["gq"], None))
     a = alts.pop()
-    return ("derived" if a == m["der"] else "ancestral"), False, None
+    return ("derived" if a == m["der"] else "ancestral"), None
 
 
-def _paternal_reason_no_y(chk, wgs):
+def _paternal_reason_no_y(chk: YCheck, wgs: bool) -> str:
     if chk.y_calls == 0:
         text = ("No Y chromosome was detected in this data (0 non-PAR chrY calls). This "
                 "describes the data, not the person, so no paternal haplogroup is reported.")
@@ -1077,7 +1181,7 @@ def _paternal_reason_no_y(chk, wgs):
     return text if wgs else text + " " + _FORBIDDEN_SAFE_NOT_WGS
 
 
-def _markers_below(ytree, node):
+def _markers_below(ytree: _YTree, node: int) -> int:
     """D26: the number of bundled markers strictly below `node`. When it is zero the answer
     could not have been narrower, whatever the genome showed, and the caveat says so."""
     below = [0] * len(ytree.names)
@@ -1086,7 +1190,7 @@ def _markers_below(ytree, node):
     return below[node]
 
 
-def _paternal_reason_unsupported(st, walk):
+def _paternal_reason_unsupported(st: YStats, walk: YWalk) -> str:
     """D15: the "nothing was supported" reason states the rule that was not met and the
     counts behind it, so it can never claim an absence the counts contradict (the old text
     said no marker was supported while the walked path held 160 derived markers)."""
@@ -1102,7 +1206,7 @@ def _paternal_reason_unsupported(st, walk):
             f"and {pa} ancestral of them on the branches the walk followed")
 
 
-def _paternal_reason_no_observed_call(st, path_assumed):
+def _paternal_reason_no_observed_call(st: YStats, path_assumed: int) -> str:
     """D18: a placement whose every supporting marker was assumed from the reference genome
     is the reference's own lineage read back, not a haplogroup."""
     return (f"no Y marker on the branch this genome places on was observed in a stored call "
@@ -1113,30 +1217,29 @@ def _paternal_reason_no_observed_call(st, path_assumed):
             "lineage.")
 
 
-def _section_paternal(gn, ctx) -> PaternalSection:
-    chk = _y_check(gn)                                       # (1) raises -> generic reason
-    sec = PaternalSection(y_check=chk)
-    ytree = _load_y()
-    if isinstance(ytree, str):                               # (2) bundle reason first
-        sec.reason = ytree
-        return sec
-    sec.tree = ytree.tree_name
-    if not chk.y_detected:                                   # (3)
-        sec.reason = _paternal_reason_no_y(chk, ctx.looks_wgs(gn))
-        return sec
+@dataclass
+class _YEvidence:
+    stats: YStats
+    states: dict[int, MarkerState]
+    assumed: set[int]
+    rules: set[_Assumption]
+
+
+def _y_evidence(
+    ytree: _YTree, by_pos: _CallsBySite, track: _Track | None, deleted: Mask, wgs: bool,
+) -> _YEvidence:
     st = YStats(markers_in_bundle=len(ytree.markers))
-    by_pos = _y_rows_by_pos(gn, ytree.mask)
     het_sites = nonhet = 0
     for rows in by_pos.values():
-        kinds = [_y_row_kind(r) for r in rows if _row_passes_filter(r["filter"])]
-        het_sites += "het" in kinds
-        nonhet += "homalt" in kinds
+        heterozygous, usable = _y_observations(rows)
+        het_sites += heterozygous
+        nonhet += bool(usable)
     st.heterozygous_sites_ignored, st.nonhet_calls_in_mask = het_sites, nonhet
-    track = _y_track(gn, ytree.mask) if ctx.has_track else {}     # D17: one bulk read
-    deleted = _y_deleted_spans(by_pos)                           # D24
-    states, assumed, rules_used = {}, set(), set()
+    states: dict[int, MarkerState] = {}
+    assumed: set[int] = set()
+    rules_used: set[_Assumption] = set()
     for m in ytree.markers:
-        s, asm, rule = _marker_state(m, by_pos.get(m["pos"], []), gn, ctx, st, track, deleted)
+        s, rule = _marker_state(m, by_pos.get(m["pos"], []), st, track, deleted, wgs)
         states[m["pos"]] = s
         if s == "derived":
             st.derived += 1
@@ -1144,37 +1247,18 @@ def _section_paternal(gn, ctx) -> PaternalSection:
             st.ancestral += 1
         else:
             st.no_call += 1
-        if asm:
+        if rule is not None:
             assumed.add(m["pos"])
             rules_used.add(rule)
     st.assumed_reference = len(assumed)
-    if nonhet < Y_INMASK_CALLS_MIN:                          # (4) in-mask floor
-        sec.stats = st
-        sec.reason = (f"Too few usable Y calls inside the well-covered Y regions ({nonhet}; at "
-                      f"least {Y_INMASK_CALLS_MIN} are needed) to name a haplogroup from this "
-                      "data. Without them the result would reflect only the reference genome, "
-                      "which is itself on one Y lineage.")
-        return sec
-    nodes = [{"name": ytree.names[i], "parent": ytree.parents[i],
-              "reportable": ytree.reportable[i],
-              "markers": [ytree.markers[k]["pos"] for k in ytree.node_markers[i]]}
-             for i in range(len(ytree.names))]
-    walk = place_y(nodes, states)
-    caveats = []
-    if rules_used:
-        how = ("the genome's coverage track marks these sites as callable" if "track" in rules_used
-               else "this looks like whole-genome data, where a site with no stored row is "
-                    "usually the reference")
-        caveats.append(f"{len(assumed)} Y markers with no stored row were assumed to match the "
-                       f"reference genome because {how}. This is an assumption, not an "
-                       "observed call; the reference Y carries derived alleles along its own "
-                       "lineage, so a missing row can mean derived.")
-    if walk["result"] is None:                               # (5)
-        sec.stats = st
-        sec.caveats = caveats
-        sec.reason = _paternal_reason_unsupported(st, walk)
-        return sec
-    res = walk["result"]
+    return _YEvidence(st, states, assumed, rules_used)
+
+
+def _y_path(
+    ytree: _YTree, evidence: _YEvidence, walk: YWalk, res: int,
+) -> tuple[list[YStep], list[ConflictingMarker], YSupport]:
+    """Collect support only through the reported node, observed markers first."""
+    states, assumed = evidence.states, evidence.assumed
     rpath = walk["walked_path"][:walk["walked_path"].index(res) + 1]
     counts = walk["counts"]
     steps, conflicts = [], []
@@ -1199,12 +1283,76 @@ def _section_paternal(gn, ctx) -> PaternalSection:
                      derived_assumed=n_asm, ancestral_count=counts[i][1],
                      no_call_count=counts[i][2])
         while step.derived_markers and len(step.model_dump_json()) > Y_STEP_MAX_CHARS:
-            step.derived_markers.pop()      # long names: fewer of them, step stays <= 300
+            step.derived_markers.pop()      # long names: fewer of them, step stays within Y_STEP_MAX_CHARS
         steps.append(step)
     rder = [m for m in by_node_pos[res] if states[m["pos"]] == "derived"]
     r_called = sum(1 for m in rder if m["pos"] not in assumed)
     support = YSupport(result_called=r_called, result_assumed=len(rder) - r_called,
                        path_called=path_called, path_assumed=path_assumed)
+    return steps, conflicts, support
+
+
+def _section_paternal(gn: Connection, ctx: _Ctx) -> PaternalSection:
+    chk = _y_check(gn)                                       # (1) raises -> generic reason
+    sec = PaternalSection(y_check=chk)
+    ytree = _load_y()
+    if isinstance(ytree, str):                               # (2) bundle reason first
+        sec.reason = ytree
+        return sec
+    sec.tree = ytree.tree_name
+    if not chk.y_detected:                                   # (3)
+        sec.reason = _paternal_reason_no_y(chk, ctx.looks_wgs(gn))
+        return sec
+    by_pos = _y_rows_by_pos(gn, ytree.mask)
+    track = _y_track(gn, ytree.mask) if ctx.has_track else None   # D17: one bulk read
+    deleted = _y_deleted_spans(by_pos)                            # D24
+    # A missing row can require the genome-wide fallback only in the absence of a track.
+    needs_wgs = track is None and any(
+        m["pos"] not in by_pos and not _in_mask(m["pos"], deleted) for m in ytree.markers)
+    evidence = _y_evidence(ytree, by_pos, track, deleted, needs_wgs and ctx.looks_wgs(gn))
+    st = evidence.stats
+    nonhet = st.nonhet_calls_in_mask
+    if nonhet < Y_INMASK_CALLS_MIN:                          # (4) in-mask floor
+        sec.stats = st
+        sec.reason = (f"Too few usable Y calls inside the well-covered Y regions ({nonhet}; at "
+                      f"least {Y_INMASK_CALLS_MIN} are needed) to name a haplogroup from this "
+                      "data. Without them the result would reflect only the reference genome, "
+                      "which is itself on one Y lineage.")
+        return sec
+    nodes: list[YNode[int]] = [
+        {"name": name, "parent": ytree.parents[i], "reportable": ytree.reportable[i],
+         "markers": [ytree.markers[k]["pos"] for k in ytree.node_markers[i]]}
+        for i, name in enumerate(ytree.names)]
+    walk = place_y(nodes, evidence.states)
+    estimated = "track" in evidence.rules and coverage_source(gn) == "estimated"
+    return _render_paternal(sec, ytree, evidence, walk, estimated)
+
+
+def _render_paternal(
+    sec: PaternalSection, ytree: _YTree, evidence: _YEvidence, walk: YWalk, estimated: bool,
+) -> PaternalSection:
+    st = evidence.stats
+    caveats = []
+    if evidence.rules:
+        if "track" in evidence.rules:
+            how = ("the estimated coverage track suggests these sites were read"
+                   if estimated
+                   else "the genome's coverage track marks these sites as callable")
+        else:
+            how = ("this looks like whole-genome data, where a site with no stored row is "
+                   "usually the reference")
+        caveats.append(f"{st.assumed_reference} Y markers with no stored row were assumed to match the "
+                       f"reference genome because {how}. This is an assumption, not an "
+                       "observed call; the reference Y carries derived alleles along its own "
+                       "lineage, so a missing row can mean derived.")
+    if walk["result"] is None:                               # (5)
+        sec.stats = st
+        sec.caveats = caveats
+        sec.reason = _paternal_reason_unsupported(st, walk)
+        return sec
+    res = walk["result"]
+    steps, conflicts, support = _y_path(ytree, evidence, walk, res)
+    path_called, path_assumed = support.path_called, support.path_assumed
     if path_called < Y_MIN_PATH_CALLED:                      # (6, D18)
         sec.stats = st
         sec.caveats = caveats
@@ -1212,16 +1360,17 @@ def _section_paternal(gn, ctx) -> PaternalSection:
         return sec
     total_d = path_called + path_assumed
     path_a = len(conflicts)
+    conf: _Confidence
     if path_a > y_allowed_ancestral(total_d, path_a, Y_CONF_LOW_ANCESTRAL_DENOM) \
             or total_d < Y_CONF_LOW_TOTAL_DERIVED:           # D15: proportional bands
         conf = "low"
-    elif counts[res][0] >= Y_CONF_HIGH_DERIVED \
+    elif walk["counts"][res][0] >= Y_CONF_HIGH_DERIVED \
             and path_a <= y_allowed_ancestral(total_d, path_a, Y_CONF_HIGH_ANCESTRAL_DENOM) \
             and total_d >= Y_CONF_HIGH_TOTAL_DERIVED:
         conf = "high"
     else:
         conf = "moderate"
-    if r_called == 0:
+    if support.result_called == 0:
         conf = "low"
         caveats.append("The placement rests on markers assumed from the reference genome, not "
                        "on any observed call at the reported branch, so confidence is low.")
@@ -1299,19 +1448,89 @@ _ARCH_SECTION_CAVEAT = ("These are specific alleles on single haplotypes; they s
                         "about what proportion of a genome is archaic.")
 
 
+class _Tag(TypedDict):
+    rsid: str
+    chrom: str
+    pos: int
+    ref: str
+    alt: str
+    strand: Literal["+"]
+    archaic_allele: Literal["ref", "alt"]
+
+
+class _Evidence(TypedDict):
+    archaic_origin: str
+    phenotype: str
+    pmids: list[str]
+
+
+class _Entry(TypedDict):
+    id: str
+    title: str
+    source: Literal["neanderthal", "denisovan", "archaic_unspecified"]
+    gene: NotRequired[str]
+    snps: list[_Tag]
+    sentence: str
+    frequency: dict[str, float]
+    informative_populations: list[str]
+    evidence: _Evidence
+    caveats: list[str]
+    curator_note: NotRequired[str]
+
+
 @dataclass
 class _ArchaicPanel:
-    items: list
-    skipped: list           # [(id or #index, reason token)]
+    items: list[_Entry]
+    skipped: list[tuple[str, str]]   # (id or #index, reason token)
     fatal: str | None
     panel_version: str | None = None
 
 
-def _nb(s, maxlen=None):
+def _nb(s: object, maxlen: int | None = None) -> TypeGuard[str]:
     return isinstance(s, str) and bool(s.strip()) and (maxlen is None or len(s) <= maxlen)
 
 
-def _validate_archaic(e):
+def _tag_error(snps: object) -> str | None:
+    if not (isinstance(snps, list) and 1 <= len(snps) <= 6):
+        return "bad_snps"
+    for s in snps:
+        if not (isinstance(s, dict) and set(s) == _ARCH_SNP_KEYS):
+            return "bad_snps"
+        if not (isinstance(s["rsid"], str) and _ARCH_RSID.fullmatch(s["rsid"])):
+            return "bad_snps.rsid"
+        if not (isinstance(s["chrom"], str) and s["chrom"] in _ARCH_CHROMS):
+            return "bad_snps.chrom"
+        if not (type(s["pos"]) is int and s["pos"] > 0):
+            return "bad_snps.pos"
+        if s["ref"] not in ("A", "C", "G", "T") or s["alt"] not in ("A", "C", "G", "T") \
+                or s["ref"] == s["alt"]:
+            return "bad_snps.alleles"
+        if s["strand"] != "+":
+            return "bad_snps.strand"
+        if s["archaic_allele"] not in ("ref", "alt"):
+            return "bad_snps.archaic_allele"
+    return None
+
+
+def _evidence_error(e: dict[str, object]) -> str | None:
+    ev = e["evidence"]
+    if not (isinstance(ev, dict) and set(ev) == {"archaic_origin", "phenotype", "pmids"}):
+        return "bad_evidence"
+    if ev["archaic_origin"] not in _ARCH_ORIGIN or ev["phenotype"] not in _ARCH_PHENO:
+        return "bad_evidence"
+    pm = ev["pmids"]
+    if not (isinstance(pm, list) and 1 <= len(pm) <= 8 and len(set(map(str, pm))) == len(pm)
+            and all(isinstance(p, str) and re.fullmatch(r"[0-9]+", p) for p in pm)):
+        return "bad_pmids"
+    cv = e["caveats"]
+    if not (isinstance(cv, list) and 1 <= len(cv) <= 5 and all(_nb(c, 200) for c in cv)):
+        return "bad_caveats"
+    if "curator_note" in e and not _nb(e["curator_note"]):
+        return "bad_curator_note"
+    return None
+
+
+def _validate_archaic(e: object) -> tuple[_Entry | None, str | None]:
     """-> (item, None) or (None, reason token)."""
     if not isinstance(e, dict):
         return None, "not_object"
@@ -1329,25 +1548,9 @@ def _validate_archaic(e):
         return None, "bad_source"
     if "gene" in e and not _nb(e["gene"]):
         return None, "bad_gene"
-    snps = e["snps"]
-    if not (isinstance(snps, list) and 1 <= len(snps) <= 6):
-        return None, "bad_snps"
-    for s in snps:
-        if not (isinstance(s, dict) and set(s) == _ARCH_SNP_KEYS):
-            return None, "bad_snps"
-        if not (isinstance(s["rsid"], str) and _ARCH_RSID.fullmatch(s["rsid"])):
-            return None, "bad_snps.rsid"
-        if not (isinstance(s["chrom"], str) and s["chrom"] in _ARCH_CHROMS):
-            return None, "bad_snps.chrom"
-        if not (type(s["pos"]) is int and s["pos"] > 0):
-            return None, "bad_snps.pos"
-        if s["ref"] not in ("A", "C", "G", "T") or s["alt"] not in ("A", "C", "G", "T") \
-                or s["ref"] == s["alt"]:
-            return None, "bad_snps.alleles"
-        if s["strand"] != "+":
-            return None, "bad_snps.strand"
-        if s["archaic_allele"] not in ("ref", "alt"):
-            return None, "bad_snps.archaic_allele"
+    error = _tag_error(e["snps"])
+    if error:
+        return None, error
     if not (_nb(e["sentence"], 240) and e["sentence"].strip().endswith(".")):
         return None, "bad_sentence"
     fr = e["frequency"]
@@ -1359,24 +1562,18 @@ def _validate_archaic(e):
     if not (isinstance(ip, list) and ip and len(set(map(str, ip))) == len(ip)
             and all(p in _SUPERPOPS for p in ip)):
         return None, "bad_informative_populations"
-    ev = e["evidence"]
-    if not (isinstance(ev, dict) and set(ev) == {"archaic_origin", "phenotype", "pmids"}):
-        return None, "bad_evidence"
-    if ev["archaic_origin"] not in _ARCH_ORIGIN or ev["phenotype"] not in _ARCH_PHENO:
-        return None, "bad_evidence"
-    pm = ev["pmids"]
-    if not (isinstance(pm, list) and 1 <= len(pm) <= 8 and len(set(map(str, pm))) == len(pm)
-            and all(isinstance(p, str) and re.fullmatch(r"[0-9]+", p) for p in pm)):
-        return None, "bad_pmids"
-    cv = e["caveats"]
-    if not (isinstance(cv, list) and 1 <= len(cv) <= 5 and all(_nb(c, 200) for c in cv)):
-        return None, "bad_caveats"
-    if "curator_note" in e and not _nb(e["curator_note"]):
-        return None, "bad_curator_note"
-    return e, None
+    error = _evidence_error(e)
+    if error:
+        return None, error
+    # All required and optional keys and their nested values have now been checked.
+    return cast(_Entry, e), None
 
 
-def _archaic_decide(decided):
+_Decision = tuple[int, Genotype]
+_Basis = Literal["coverage_confirmed", "assumed_reference", "called"]
+
+
+def _archaic_decide(decided: list[_Decision]) -> tuple[_Decision | None, bool]:
     """D16: a called tag outranks an assumed one. `decided` is [(copies, _Geno)] in panel
     priority order for the tags that have a genotype. -> (deciding (copies, geno) or None,
     blocked). Reporting "You do not carry the Neanderthal-origin allele (inferred from no
@@ -1395,7 +1592,7 @@ def _archaic_decide(decided):
     return observed, False
 
 
-def _status_text(copies, source, assumed):
+def _status_text(copies: int, source: str, assumed: bool) -> str:
     word = _ARCH_ORIGIN_WORD[source]
     base = {0: f"You do not carry the {word}-origin allele",
             1: f"You carry one copy of the {word}-origin allele",
@@ -1420,12 +1617,17 @@ def _read_archaic() -> _ArchaicPanel:
     data, err = _read_json(_ARCHAIC_PATH, "archaic_panel.json")
     if err:
         return _ArchaicPanel([], [], err)
+    return _parse_archaic(data)
+
+
+def _parse_archaic(data: object) -> _ArchaicPanel:
     if not (isinstance(data, dict) and data.get("schema_version") == 1
             and type(data.get("schema_version")) is int and data.get("build") == "GRCh37"
             and isinstance(data.get("items"), list) and _nb(data.get("panel_version"))):
         return _ArchaicPanel([], [], "archaic_panel.json has the wrong shape")
     items, skipped = [], []
-    seen_id, seen_site = set(), set()
+    seen_id: set[str] = set()
+    seen_site: set[tuple[str, int]] = set()
     for i, e in enumerate(data["items"]):
         item, reason = _validate_archaic(e)
         if item is not None:
@@ -1436,6 +1638,7 @@ def _read_archaic() -> _ArchaicPanel:
                 item, reason = None, "duplicate_site"
         if item is None:
             tid = e.get("id") if isinstance(e, dict) else None
+            assert reason is not None
             skipped.append((tid if _nb(tid) else f"#{i}", reason))
             continue
         seen_id.add(item["id"])
@@ -1444,7 +1647,72 @@ def _read_archaic() -> _ArchaicPanel:
     return _ArchaicPanel(items, skipped, None, data["panel_version"].strip())
 
 
-def _section_archaic(gn, ctx) -> ArchaicSection:
+class _TagCalls(NamedTuple):
+    tags: list[TagSnp]
+    decided: list[_Decision]
+    first_reason: str | None
+
+
+def _read_tags(gn: Connection, e: _Entry, fctx: GenotypeContext) -> _TagCalls:
+    tags: list[TagSnp] = []
+    decided: list[_Decision] = []
+    first_reason = None
+    for s in e["snps"]:
+        snp = {"rsid": s["rsid"], "chrom": s["chrom"], "pos": s["pos"],
+               "ref": s["ref"], "alt": s["alt"], "strand": s["strand"]}
+        g = determine_genotype(gn, {"id": f"{e['id']}:{s['rsid']}", "snp": snp}, fctx)
+        copies = None
+        if g.cls is not None:
+            arch_alt = s["archaic_allele"] == "alt"
+            copies = {"hom_ref": 0 if arch_alt else 2, "het": 1,
+                      "hom_alt": 2 if arch_alt else 0}[g.cls]
+        tags.append(TagSnp(rsid=s["rsid"], copies=copies, determined=copies is not None))
+        if copies is not None:
+            decided.append((copies, g))
+        if first_reason is None:
+            first_reason = g.reason
+    return _TagCalls(tags, decided, first_reason)
+
+
+def _render_archaic_item(e: _Entry, pop: str | None, calls: _TagCalls) -> ArchaicItem:
+    tags, decided, first_reason = calls
+    first, blocked = _archaic_decide(decided)
+    caveats = list(e["caveats"])
+    determined = [t.copies for t in tags if t.determined]
+    disagree = len(set(determined)) > 1
+    if e["evidence"]["archaic_origin"] == "contested":
+        caveats.append(_ARCH_CONTESTED)
+    if disagree:
+        caveats.append(_ARCH_DISAGREE)
+    freq = informative = None
+    if pop:
+        freq = float(e["frequency"][pop])
+        informative = pop in e["informative_populations"]
+        if not informative:
+            caveats.append(_ARCH_NOT_INFORMATIVE)
+    copies = None
+    basis: _Basis | None = None
+    reason = None
+    if blocked:                                     # D16: never a carrier status here
+        reason = _ARCH_TAG_CONFLICT_REASON
+        status = _ARCH_TAG_CONFLICT_STATUS
+    elif first is None:
+        reason = _ARCH_REASON_TEXT.get(first_reason or "", "this site could not be read")
+        status = _ARCH_UNDETERMINED_STATUS
+    else:
+        copies, g = first
+        basis = ("coverage_confirmed" if g.confirmed else
+                 "assumed_reference" if g.assumed else "called")
+        status = _status_text(copies, e["source"], g.assumed)
+    return ArchaicItem(
+        id=e["id"], title=e["title"], source=e["source"], sentence=e["sentence"],
+        allele_frequency=freq, frequency_population=pop, informative_in_population=informative,
+        evidence=ArchaicEvidence(**e["evidence"]), caveats=caveats,
+        tag_snps=tags, tags_disagree=disagree, copies=copies, determined=copies is not None,
+        basis=basis, reason=reason, status=status)
+
+
+def _section_archaic(gn: Connection, ctx: _Ctx) -> ArchaicSection:
     panel = _load_archaic()
     if panel.fatal:
         return ArchaicSection(reason=_ARCH_UNAVAILABLE)
@@ -1454,72 +1722,21 @@ def _section_archaic(gn, ctx) -> ArchaicSection:
         sec.reason = ("the archaic-allele panel on this server has no usable items"
                       + (f" ({len(panel.skipped)} skipped as malformed)" if panel.skipped else ""))
         return sec
-    fctx = ctx.fun_ctx
-    out = []
-    for e in panel.items:
-        tags, decided, first_reason = [], [], None
-        for s in e["snps"]:
-            snp = {k: s[k] for k in ("rsid", "chrom", "pos", "ref", "alt", "strand")}
-            g = _determine_genotype(gn, {"id": f"{e['id']}:{s['rsid']}", "snp": snp}, fctx)
-            copies = None
-            if g.cls is not None:
-                arch_alt = s["archaic_allele"] == "alt"
-                copies = {"hom_ref": 0 if arch_alt else 2, "het": 1,
-                          "hom_alt": 2 if arch_alt else 0}[g.cls]
-            tags.append(TagSnp(rsid=s["rsid"], copies=copies, determined=copies is not None))
-            if copies is not None:
-                decided.append((copies, g))
-            if first_reason is None:
-                first_reason = g.reason
-        first, blocked = _archaic_decide(decided)
-        caveats = list(e["caveats"])
-        determined = [t.copies for t in tags if t.determined]
-        disagree = len(set(determined)) > 1
-        if e["evidence"]["archaic_origin"] == "contested":
-            caveats.append(_ARCH_CONTESTED)
-        if disagree:
-            caveats.append(_ARCH_DISAGREE)
-        freq = informative = None
-        if pop:
-            freq = float(e["frequency"][pop])
-            informative = pop in e["informative_populations"]
-            if not informative:
-                caveats.append(_ARCH_NOT_INFORMATIVE)
-        common = dict(id=e["id"], title=e["title"], source=e["source"], sentence=e["sentence"],
-                      allele_frequency=freq, frequency_population=pop,
-                      informative_in_population=informative,
-                      evidence=ArchaicEvidence(**e["evidence"]), caveats=caveats,
-                      tag_snps=tags, tags_disagree=disagree)
-        if blocked:                                     # D16: never a carrier status here
-            item = ArchaicItem(**common, determined=False, reason=_ARCH_TAG_CONFLICT_REASON,
-                               status=_ARCH_TAG_CONFLICT_STATUS)
-        elif first is None:
-            item = ArchaicItem(**common, determined=False,
-                               reason=_ARCH_REASON_TEXT.get(first_reason,
-                                                            "this site could not be read"),
-                               status=_ARCH_UNDETERMINED_STATUS)
-        else:
-            copies, g = first
-            basis = ("coverage_confirmed" if g.confirmed else
-                     "assumed_reference" if g.assumed else "called")
-            item = ArchaicItem(**common, copies=copies, determined=True, basis=basis,
-                               status=_status_text(copies, e["source"], g.assumed))
-        out.append(item)
     sec.available = True
-    sec.items = out
+    sec.items = [_render_archaic_item(e, pop, _read_tags(gn, e, ctx.fun_ctx)) for e in panel.items]
     sec.caveats = [_ARCH_SECTION_CAVEAT]
     return sec
 
 
 # ── finer ancestry ────────────────────────────────────────────────────────────────────
-def _section_finer_ancestry(gn, ctx) -> FinerAncestrySection:
+def _section_finer_ancestry(gn: Connection, ctx: _Ctx) -> FinerAncestrySection:
     """Places the genome among the merged reference groups of the finer-ancestry panel, or
     says why it cannot (specs/finer-ancestry/spec.md).
 
     The rule, every number and every sentence live in `finer_ancestry`, which reads them
     from the panel db; this body only passes the two facts about the genome that the
     section needs and turns the returned fields into the response model."""
-    return FinerAncestrySection(**finer_ancestry.compute(
+    return FinerAncestrySection.model_validate(finer_ancestry.compute(
         gn, looks_wgs=ctx.looks_wgs(gn), has_track=ctx.has_track))
 
 
@@ -1527,29 +1744,29 @@ def _section_finer_ancestry(gn, ctx) -> FinerAncestrySection:
 @dataclass
 class _Ctx:
     population: str | None
-    fun_ctx: _FunCtx
+    fun_ctx: GenotypeContext
     has_track: bool = False
 
-    def looks_wgs(self, gn) -> bool:
+    def looks_wgs(self, gn: Connection) -> bool:
         return self.fun_ctx.looks_wgs(gn)
 
 
-_SECTIONS = (("maternal", "_section_maternal", MaternalSection),
-             ("paternal", "_section_paternal", PaternalSection),
-             ("archaic", "_section_archaic", ArchaicSection),
-             ("finer_ancestry", "_section_finer_ancestry", FinerAncestrySection))
+_SectionT = TypeVar("_SectionT", bound=_Section)
 
 
-def _isolated(name, fn_name, model, gn, ctx, notes):
+def _isolated(
+    name: str, fn: Callable[[Connection, _Ctx], _SectionT], model: type[_SectionT],
+    gn: Connection, ctx: _Ctx, notes: list[str],
+) -> _SectionT:
     try:
-        return globals()[fn_name](gn, ctx)
+        return fn(gn, ctx)
     except Exception as e:   # noqa: BLE001 - one section never fails the tool
         _log.warning("lineage %s section failed: %s: %s", name, type(e).__name__, e)
         notes.append(f"{name} section failed: {type(e).__name__}")
         return model(reason=f"this section could not be computed ({type(e).__name__})")
 
 
-def _id_list(ids, budget):
+def _id_list(ids: list[str], budget: int) -> str:
     """`a, b, c` or `a, b and N more` so the line fits `budget` characters."""
     for k in range(len(ids), 0, -1):
         s = ", ".join(ids[:k]) + (f" and {len(ids) - k} more" if k < len(ids) else "")
@@ -1558,7 +1775,7 @@ def _id_list(ids, budget):
     return f"{len(ids)} items"
 
 
-def _finish_notes(lines):
+def _finish_notes(lines: list[str]) -> list[str]:
     out = []
     for ln in lines:
         out.append(ln if len(ln) <= NOTE_MAX_CHARS else ln[:NOTE_MAX_CHARS - 1] + "…")
@@ -1567,7 +1784,7 @@ def _finish_notes(lines):
     return out
 
 
-def _panel_notes(panel):
+def _panel_notes(panel: _ArchaicPanel) -> list[str]:
     lines = []
     if panel.skipped:
         ids = [str(i) for i, _ in panel.skipped]
@@ -1579,19 +1796,19 @@ def _panel_notes(panel):
     return lines
 
 
-def _next_calls(out):
+def _next_calls(out: LineageOut) -> list[str]:
     nxt = []
-    if out.population_source != "caller" and _has_pop_freq():
+    if out.population_source != "caller" and has_pop_freq():
         nxt.append("infer_ancestry()")
     yc = out.paternal.y_check
     if yc is not None and not yc.y_detected:
         nxt.append("genome_summary()")
-    if _hint("fun panel", lambda: bool(_load_panel().traits)):
+    if hint("fun panel", lambda: bool(load_panel().traits)):
         nxt.append("discover(lens='fun')")
     return nxt[:NEXT_MAX]
 
 
-def _enforce_budget(out, notes):
+def _enforce_budget(out: LineageOut, notes: list[str]) -> LineageOut | ErrorOut:
     """Last guard (a bug path, not a design path): drop archaic items from the end until
     the serialised result fits, saying so in `notes`; everything is measured with the note
     already in place. D22: if it still does not fit, the result is **not** returned with
@@ -1602,7 +1819,7 @@ def _enforce_budget(out, notes):
         return out
     out.truncated = True                     # set before measuring, so it is counted
     out.truncation = "archaic items dropped to fit the response size limit"
-    dropped = []
+    dropped: list[str] = []
     while out.archaic.items and len(out.model_dump_json()) > budget:
         dropped.insert(0, out.archaic.items.pop().id)
         head = f"{len(dropped)} archaic items dropped to fit the response size limit: "
@@ -1619,7 +1836,7 @@ def _enforce_budget(out, notes):
     return out
 
 
-def _lineage(population):
+def _lineage(population: str | None) -> LineageOut | ErrorOut:
     pop_in = None
     if population is not None:
         pop_in = str(population).strip().upper()
@@ -1629,14 +1846,16 @@ def _lineage(population):
                                  entity="population",
                                  suggestion="e.g. population='EUR', or omit it to use the "
                                             "inferred superpopulation")
-    notes = []
+    notes: list[str] = []
+    pop: str | None
+    source: Literal["caller", "inferred"] | None
     with closing(config.connect_ro("genome")) as gn:          # NotFound -> ErrorOut
         if pop_in:
             pop, source = pop_in, "caller"
         else:
             pop = source = None
             try:
-                inferred = _infer_ancestry().superpopulation
+                inferred = infer_population().superpopulation
                 if inferred:
                     pop, source = inferred, "inferred"
             except Exception as e:   # noqa: BLE001 - inference is optional here
@@ -1644,15 +1863,19 @@ def _lineage(population):
             if pop is None:
                 notes.append("population could not be inferred; archaic allele frequencies "
                              "and the informative-population check are not shown")
-        ctx = _Ctx(population=pop, fun_ctx=_FunCtx(),
-                   has_track=_has_table(gn, "callable_regions"))
-        sections = {name: _isolated(name, fn, model, gn, ctx, notes)
-                    for name, fn, model in _SECTIONS}
+        ctx = _Ctx(population=pop, fun_ctx=GenotypeContext(),
+                   has_track=has_table(gn, "callable_regions"))
+        maternal = _isolated("maternal", _section_maternal, MaternalSection, gn, ctx, notes)
+        paternal = _isolated("paternal", _section_paternal, PaternalSection, gn, ctx, notes)
+        archaic = _isolated("archaic", _section_archaic, ArchaicSection, gn, ctx, notes)
+        finer = _isolated("finer_ancestry", _section_finer_ancestry,
+                          FinerAncestrySection, gn, ctx, notes)
     try:
         notes += _panel_notes(_load_archaic())
     except Exception:   # noqa: BLE001
         pass
-    out = LineageOut(**sections, population=pop, population_source=source)
+    out = LineageOut(maternal=maternal, paternal=paternal, archaic=archaic,
+                     finer_ancestry=finer, population=pop, population_source=source)
     out.next = _next_calls(out)
     out.notes = _finish_notes(notes)
     return _enforce_budget(out, notes)

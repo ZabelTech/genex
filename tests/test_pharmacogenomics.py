@@ -24,13 +24,17 @@ import subprocess
 import tempfile
 import unittest
 from decimal import Decimal
+from pathlib import Path
 from unittest import mock
 
+import build_callable_regions
 import build_pgx_data as bpd
-from mcp_server import pgx, tools
+from mcp_server import genome_context
+from mcp_server import pgx
 from mcp_server.pgx import pharmacogenomics
 from mcp_server.schemas import Capped
 from mcp_server.server import mcp
+from tests import stamp_coverage
 
 logging.getLogger("genoscope.pgx").propagate = False      # expected ERROR logs off stderr
 logging.getLogger("genoscope.pgx").addHandler(logging.NullHandler())
@@ -85,32 +89,33 @@ class PgxCase(unittest.TestCase):
         self._dirs.append(d)
         return d
 
-    def make_genome(self, rows=(), wgs=True, track=None, dpgq=True, chr_prefix=True):
-        """WGS-like = meta.total_variants >= _WGS_MIN_VARIANTS plus one row per autosome
-        (the `_looks_like_wgs` rule). `track`: [(chrom, start, end, status)]."""
+    def make_genome(self, rows=(), wgs=True, track=None, chr_prefix=True):
+        """WGS-like = meta.total_variants >= WGS_MIN_VARIANTS plus one row per autosome
+        (the `genome_context.looks_like_wgs` rule). `track`: [(chrom, start, end, status)]."""
         path = os.path.join(self.tmpdir(), "result.sqlite")
         c = sqlite3.connect(path)
-        extra = ", dp INTEGER, gq INTEGER" if dpgq else ""
-        c.executescript(f"""CREATE TABLE variants (id INTEGER PRIMARY KEY, chrom TEXT,
-            pos INTEGER, rsid TEXT, ref TEXT, alt TEXT, qual REAL, filter TEXT, gt TEXT{extra},
-            info TEXT); CREATE TABLE meta (key TEXT, value TEXT);""")
-        cols = "chrom,pos,ref,alt,filter,gt" + (",dp,gq" if dpgq else "")
-        ph = ",".join("?" * (8 if dpgq else 6))
+        c.executescript("""CREATE TABLE variants (id INTEGER PRIMARY KEY, chrom TEXT,
+            pos INTEGER, rsid TEXT, ref TEXT, alt TEXT, qual REAL, filter TEXT, gt TEXT,
+            dp INTEGER, gq INTEGER, info TEXT); CREATE TABLE meta (key TEXT, value TEXT);
+            INSERT INTO meta VALUES ('build', 'GRCh37');""")
 
         def ins(ch, pos, ref, alt, gt, dp=30, gq=50, filt="PASS"):
-            vals = [ch, pos, ref, alt, filt, gt] + ([dp, gq] if dpgq else [])
-            c.execute(f"INSERT INTO variants({cols}) VALUES ({ph})", vals)
+            c.execute("INSERT INTO variants(chrom,pos,ref,alt,filter,gt,dp,gq) "
+                      "VALUES (?,?,?,?,?,?,?,?)", (ch, pos, ref, alt, filt, gt, dp, gq))
         if wgs:
             c.execute("INSERT INTO meta VALUES ('total_variants', ?)",
-                      (str(tools._WGS_MIN_VARIANTS),))
+                      (str(genome_context.WGS_MIN_VARIANTS),))
             for i in range(1, 23):
                 ins(f"chr{i}", 5, "A", "G", "0/1")
+        else:
+            c.execute("INSERT INTO meta VALUES ('total_variants', ?)", (str(len(rows)),))
         for ch, pos, ref, alt, gt, dp, gq, filt in rows:
             ins(f"chr{ch}" if chr_prefix else ch, pos, ref, alt, gt, dp, gq, filt)
         if track is not None:
             c.execute("CREATE TABLE callable_regions (chrom TEXT, start INTEGER, end INTEGER, "
                       "status TEXT, mean_dp REAL)")
             c.executemany("INSERT INTO callable_regions VALUES (?,?,?,?,30.0)", track)
+            stamp_coverage(c)
         c.commit()
         c.close()
         os.environ["GENOME_DB"] = path
@@ -148,6 +153,38 @@ class PgxCase(unittest.TestCase):
     @staticmethod
     def site_of(g, rsid):
         return next(s for s in (g.sites or [g.site]) if s.rsid == rsid)
+
+
+class ZeroDepthPgxTests(PgxCase):
+    def test_zero_depth_import_cannot_turn_unmeasured_tpmt_into_reference(self):
+        genome = self.make_genome(wgs=False)
+        bed = Path(genome).with_suffix(".bed")
+        sites = RAW["genes"]["TPMT"]["sites"]
+
+        def upload_track(tail):
+            bed.write_text("".join(f"{s['chrom']}\t{s['pos37'] - 1}\t{s['pos37']}\t{tail}\n"
+                                   for s in sites))
+            return build_callable_regions.build(str(bed), genome)
+
+        def result():
+            gene, = self.call_mcp({"gene": "TPMT"})["genes"]
+            return gene["sites_measured"], gene.get("phenotype"), gene["confidence"]
+
+        self.assertEqual(upload_track("0"), 45)
+        self.assertEqual(result()[:2], (0, None))
+        with self.assertRaisesRegex(ValueError, "callable interval has zero depth"):
+            upload_track("callable\t0")
+        self.assertEqual(result()[:2], (0, None))
+        self.assertEqual(upload_track("callable\t30"), 45)
+        self.assertEqual(result(), (0, "Normal Metabolizer", "moderate"))
+
+        # A previous importer could write this track with valid stamps and
+        # zero at every defining site. A bare VCF has no replacement evidence.
+        with contextlib.closing(sqlite3.connect(genome)) as db, db:
+            db.execute("UPDATE callable_regions SET mean_dp=0")
+        held = self.call_mcp({"gene": "TPMT"})
+        self.assertEqual((held["error"], held["entity"]), (True, "genome"))
+        self.assertNotIn("genes", held)
 
 
 # ─── 1. all-reference WGS-like genome ────────────────────────────────────────
@@ -199,6 +236,22 @@ class AllReferenceTests(PgxCase):
         self.assertEqual(g.phenotype, "Poor Metabolizer")
         s = self.site_of(g, "rs776746")
         self.assertEqual((s.call, s.genotype, s.inverted), ("assumed_reference", "C/C", True))
+
+    def test_inverted_reference_with_supplied_coverage_and_direct_control(self):
+        for rows, call in (([], "supplied_reference"),
+                           ([row("CYP3A5", "rs776746", "0/0")], "measured")):
+            with self.subTest(call=call):
+                genome = self.make_genome(rows, wgs=False)
+                bed = Path(genome).with_suffix(".bed")
+                bed.write_text("chr7\t99200000\t99300000\tcallable\n")
+                build_callable_regions.build(bed, genome)
+                gene, = self.call_mcp({"gene": "CYP3A5"})["genes"]
+                site, = [s for s in gene["sites"] if s["rsid"] == "rs776746"]
+                self.assertEqual((site["call"], site["genotype"], site["inverted"]),
+                                 (call, "C/C", True))
+                self.assertEqual(gene["sites_measured"], len(rows))
+                self.assertEqual([d["diplotype"] for d in gene["diplotypes"]], ["*3/*3"])
+                self.assertEqual(gene["phenotype"], "Poor Metabolizer")
 
     def test_inverted_sites_assumed_as_grch37_base_and_listed(self):
         """Why: each inverted site must show the assumed GRCh37 genotype and stay visible in
@@ -651,6 +704,36 @@ class RepeatAndIndelTests(PgxCase):
                           gene="NUDT15")
             self.assertEqual(self.site_of(g, "rs746071566").genotype, f"AGGAGTC/{ins}")
 
+    def test_split_placeholder_can_use_the_insertions_minimal_reference(self):
+        """A normalized insertion and its placeholder may share only the anchor base."""
+        for gene, rsid, alt in (("UGT1A1", "rs3064744", "CATAT"),
+                                ("NUDT15", "rs746071566", "AGGAGTCGGAGTC")):
+            s = bsite(gene, rsid)
+            ref = s["ref37"]
+            minimal = s["min"][alt]
+            for R, A in (minimal, (ref, alt)):
+                variant = row(gene, rsid, "0/1", ref=R, alt=A)
+                for gt, dp, expected in (("0/0", 30, f"{ref}/{alt}"),
+                                         ("0/0", 40, f"{ref}/{ref}"),
+                                         ("0/1", 30, None)):
+                    p = row(gene, rsid, gt, ref=minimal[0], alt="<NON_REF>", dp=dp)
+                    for pair in ([variant, p], [p, variant]):
+                        with self.subTest(gene=gene, rows=pair):
+                            g = self.gene(pair, gene=gene)
+                            site = self.site_of(g, rsid)
+                            self.assertEqual(site.call, "measured" if expected else "unexpected_allele")
+                            self.assertEqual(site.genotype, expected)
+                            self.assertEqual("repeated calls" in " ".join(g.caveats), dp == 40)
+
+    def test_anchor_alone_cannot_confirm_a_repeat(self):
+        """A minimal REF only applies beside the matching concrete insertion."""
+        for rows in ([("C", "<NON_REF>", "0/0")],
+                     [("CAT", "C", "0/1"), ("C", "<NON_REF>", "0/0")],
+                     [("C", "CAT", "0/1"), ("CG", "<NON_REF>", "0/0")]):
+            _, site = self.ugt(rows)
+            self.assertEqual(site.call, "unexpected_allele")
+            self.assertIsNone(site.genotype)
+
 
 class SiteResolutionTests(PgxCase):
     def test_ignore_only_row_is_resolved_as_no_row(self):
@@ -711,9 +794,9 @@ class SiteResolutionTests(PgxCase):
         g = self.gene([row("CYP2C19", "rs4244285", "0/1", filt="LowQual")])
         self.assertEqual(g.confidence, "moderate")
 
-    def test_missing_dp_gq_columns_are_ok(self):
-        """Why: older genomes lack dp/gq; unknown is not low."""
-        g = self.gene([row("CYP2C19", "rs4244285", "0/1")], dpgq=False)
+    def test_unknown_dp_gq(self):
+        """A VCF without DP or GQ yields NULL measurements, not low quality."""
+        g = self.gene([row("CYP2C19", "rs4244285", "0/1", dp=None, gq=None)])
         self.assertEqual(self.site_of(g, "rs4244285").quality, "ok")
         self.assertEqual(g.confidence, "high")
 
@@ -785,6 +868,28 @@ class SingleVariantTests(PgxCase):
         self.assertIsNone(warf.recommendation)
         self.assertTrue(warf.guideline_url)
 
+    def test_supplied_single_site_and_old_payloads(self):
+        from pydantic import ValidationError
+
+        site = bsite("ABCG2", "rs2231142")
+        pos = site["pos37"]
+        genome = self.make_genome(wgs=False)
+        bed = Path(genome).with_suffix(".bed")
+        bed.write_text(f"{site['chrom']}\t{pos-1}\t{pos}\t30\n")
+        build_callable_regions.build(bed, genome)
+        g, = self.call_mcp({"gene": "ABCG2"})["genes"]
+        self.assertEqual((g["site"]["origin"], g["site"]["call"]),
+                         ("supplied_depth", "supplied_reference"))
+        self.assertEqual((g["sites_measured"], g["sites_supplied_reference"], g["confidence"]),
+                         (0, 1, "moderate"))
+        self.assertIn("inferred", " ".join(g["caveats"]))
+        legacy = dict(g, sites_measured=1)
+        del legacy["sites_supplied_reference"]
+        with self.assertRaises(ValidationError):
+            pgx.PgxGene.model_validate(legacy)
+        with self.assertRaises(ValidationError):
+            pgx.PgxGene.model_validate(dict(g, sites_measured=True))
+
     def test_undetermined_single_site(self):
         """Why: with no row on a non-WGS genome nothing is known."""
         g = self.gene(gene="VKORC1", wgs=False)
@@ -839,16 +944,75 @@ class NonWgsTests(PgxCase):
                          "this genome could not be read, so a normal result cannot be "
                          "concluded; drug guidance is not listed")
 
-    def test_track_covering_every_site_measures_them(self):
-        """Why: a coverage track turns no-row sites into measured reference."""
+    def test_legacy_track_infers_reference_with_unknown_origin(self):
+        """A legacy mean cannot distinguish supplied status from derived callability."""
         sites = RAW["genes"]["TPMT"]["sites"]
         track = [(s["chrom"], s["pos37"], s["pos37"] + len(s["ref37"]) - 1, "callable")
                  for s in sites]
         out = self.call(gene="TPMT", wgs=False, track=track)
         g = out.genes[0]
-        self.assertEqual(g.sites_measured, g.sites_total)
+        self.assertEqual((g.sites_measured, g.sites_supplied_reference, g.sites_supplied_unknown),
+                         (0, 45, 45))
+        self.assertEqual({s.origin for s in g.sites}, {"supplied_unknown"})
+        self.assertIn("unknown", " ".join(g.caveats))
         self.assertEqual(g.phenotype, "Normal Metabolizer")
         self.assertEqual(out.genome.reference_assumption, "coverage_track")
+
+    def test_tpmt_evidence_partition_and_quality(self):
+        sites = RAW["genes"]["TPMT"]["sites"]
+        rows = [(s["chrom"], s["pos37"], s["ref37"], s["alts37"][0],
+                 "0/0", 30, 99, "PASS") for s in sites]
+        for n, weak, confidence in ((0, False, "moderate"), (1, False, "high"),
+                                    (1, True, "moderate"), (45, False, "high")):
+            with self.subTest(n=n, weak=weak):
+                records = rows[:n]
+                if weak:
+                    records[0] = (*records[0][:-3], 3, 99, "PASS")
+                genome = self.make_genome(records, wgs=False)
+                bed = Path(genome).with_suffix(".bed")
+                forms = ["callable", "30", "callable\t30", "callable\t1", "callable\t."]
+                bed.write_text("".join(
+                    f"{s['chrom']}\t{s['pos37']-1}\t{s['pos37']}\t{forms[i%5]}\n"
+                    for i, s in enumerate(sites)))
+                build_callable_regions.build(bed, genome)
+                g, = pgx._pharmacogenomics("TPMT").genes
+                compact = next(x for x in pgx._pharmacogenomics(None).genes if x.gene == "TPMT")
+                self.assertEqual(g.model_dump(exclude={"sites"}), compact.model_dump(exclude={"sites"}))
+                self.assertEqual(g.confidence, confidence)
+                self.assertEqual((g.sites_measured, g.sites_supplied_reference, g.sites_assumed,
+                                  g.sites_undetermined), (n, 45-n, 0, 0))
+                self.assertEqual((g.sites_supplied_explicit, g.sites_supplied_depth,
+                                  g.sites_supplied_unknown),
+                                 (36-n, 9, 0) if n < 45 else (0, 0, 0))
+                for i, site in enumerate(g.sites):
+                    if i < n:
+                        self.assertEqual((site.call, site.origin), ("measured", "row"))
+                        self.assertEqual(site.quality, "low_confidence" if weak else "ok")
+                    else:
+                        self.assertEqual((site.call, site.quality), ("supplied_reference", None))
+                        self.assertEqual(site.origin, "supplied_depth" if i%5 == 1
+                                         else "supplied_explicit")
+                if n < 45:
+                    self.assertIn("inferred", " ".join(compact.caveats))
+                    self.assertIn("supplied", " ".join(compact.caveats))
+                self.assertTrue(g.drugs)
+
+    def test_estimated_or_filtered_single_site_is_never_measured(self):
+        site = bsite("ABCG2", "rs2231142")
+        pos, chrom = site["pos37"], site["chrom"]
+        for wgs, status, call, origin in ((False, "callable", "not_covered", "estimated"),
+                                          (True, "callable", "assumed_reference", "estimated"),
+                                          (True, "filtered", "no_call", "filtered"),
+                                          (True, "no_coverage", "not_covered", "no_coverage")):
+            with self.subTest(wgs=wgs, status=status):
+                genome = self.make_genome(wgs=wgs, track=[(chrom, pos, pos, status)])
+                with contextlib.closing(sqlite3.connect(genome)) as db, db:
+                    stamp_coverage(db, source="estimated")
+                g, = pgx._pharmacogenomics("ABCG2").genes
+                self.assertEqual((g.site.call, g.site.origin, g.sites_measured), (call, origin, 0))
+                self.assertEqual(g.sites_estimated, int(call == "assumed_reference"))
+                self.assertEqual(g.sites_filtered, int(status == "filtered"))
+                self.assertEqual(g.confidence, "moderate" if g.sites_assumed else "not_determined")
 
     def test_lookup_gap_gives_null_phenotype_low_confidence(self):
         """Why: CPIC has no phenotype for some function pairs; never invent one. The real
@@ -970,18 +1134,13 @@ class ArgumentAndErrorTests(PgxCase):
 # ─── 14. disclaimer, size, truncation, steering ──────────────────────────────
 class ResponseShapeTests(PgxCase):
     def test_no_disclaimer_only_the_panel_scope(self):
-        """Why: original-feel O10 withdrew D10/D23. The response carries no disclaimer
-        field and no "ask a clinician" wording; what stays, once, is the sentence that
-        describes the data: what a normal result does and does not cover."""
+        """O14 keeps the response schema and the explanation of panel limits."""
         out = self.call()
         text = out.model_dump_json()
         self.assertNotIn("disclaimer", text)
         self.assertEqual(text.count(pgx.PANEL_SCOPE_NOTE), 1)
         self.assertIn(pgx.PANEL_SCOPE_NOTE, out.notes)
         self.assertIn("does not rule out variants", pgx.PANEL_SCOPE_NOTE)
-        for gone in ("clinician", "pharmacist", "prescriber", "research-grade",
-                     "not a clinical", "never start"):
-            self.assertNotIn(gone, text.lower())
 
     def test_responses_fit_the_cap(self):
         """Why: an over-cap response is truncated or refused; the default answers must fit."""
@@ -1040,6 +1199,11 @@ class ResponseShapeTests(PgxCase):
         self.assertTrue(d.startswith("Use when"))
         self.assertLessEqual(len(d), 2000)
         self.assertIn("CYP2D6", d)
+        self.assertIn("up to 20", d)
+        self.assertIn("supplied_reference", d)
+        self.assertIn("unique", d)
+        self.assertNotIn("every CPIC diplotype", d)
+        self.assertNotIn("only when they all agree", pgx.__doc__)
 
 
 # ─── bundle integrity ────────────────────────────────────────────────────────
@@ -1070,6 +1234,9 @@ class BundleIntegrityTests(unittest.TestCase):
             ids = {s["id"]: s for s in e["sites"]}
             ref = e["alleles"][e["reference_allele"]]
             self.assertEqual(set(ref["defs"]), set(ids), g)
+            for sid, site in ids.items():
+                if site["type"] == "snv":
+                    self.assertEqual(ref["defs"][sid], site["grch38"]["ref"], (g, sid))
             for n, a in e["alleles"].items():
                 self.assertIn("function", a, (g, n))
                 if e["lookup"] == "activity_score":
@@ -1112,7 +1279,9 @@ class BundleIntegrityTests(unittest.TestCase):
         for v in (1, "1.00", "1.0", Decimal("1")):
             self.assertEqual(pgx.canonical_score(v), "1.0")
         self.assertEqual(pgx.canonical_score("0.50"), "0.5")
-        self.assertEqual(pgx.canonical_score("n/a"), "n/a")
+        for value in ("n/a", "NaN", "Infinity"):
+            self.assertFalse(pgx.is_numeric(value))
+            self.assertEqual(pgx.canonical_score(value), value)
 
     def test_null_phenotypes_have_reasons(self):
         for g, e in RAW["genes"].items():
@@ -1376,6 +1545,15 @@ class BuildScriptTests(unittest.TestCase):
         self.assertEqual(stats, {"structural": 1, "definitionless": 1, "skew": 1})
         self.assertIsNone(entry["phenotypes"]["No function / Normal function"])
 
+    def test_a_site_without_its_grch37_sequence_is_not_verified(self):
+        """Why: the first pass collects the regions and has no sequence yet. Its sites were
+        marked as verified all the same, so the check before writing could never fail."""
+        cpic, rows = self._mini_cpic()
+        for sequence, failures in (("C", []), (None, ["CYP3A5 site 7:1200:C not verified"])):
+            entry, _ = bpd.assemble_gene("CYP3A5", cpic, rows, lambda c, p, n: ("7", p + 1000),
+                                         lambda c, p, n: sequence, "3.4.0", lambda *_: None)
+            self.assertEqual(bpd.check_sites({"CYP3A5": entry}), failures)
+
     def test_core_allele_presence(self):
         genes = copy.deepcopy(RAW["genes"])
         self.assertEqual(bpd.check_core_alleles(genes), [])
@@ -1429,6 +1607,14 @@ class BuildScriptTests(unittest.TestCase):
         got = {(g, s.get("rsid")) for g, e in RAW["genes"].items() for s in e["sites"]
                if s.get("inverted")}
         self.assertEqual(got, bpd.INVERTED_ALLOWED)
+
+    def test_assemble_gene_rejects_mismatched_snv_reference_before_lift(self):
+        """A swapped GRCh38 REF/ALT can map two distinct definitions to the same base."""
+        cpic, rows = self._mini_cpic()
+        rows["CYP3A5"][1].update(ref="T", alts=["C"])
+        with self.assertRaisesRegex(bpd.BuildError, "rs2.*CPIC reference"):
+            bpd.assemble_gene("CYP3A5", cpic, rows, lambda c, p, n: ("7", p + 1000),
+                              lambda c, p, n: "T", "3.4.0", lambda *_: None)
 
     def test_assemble_gene_fails_on_an_unlisted_inverted_site(self):
         """Why: the same rule reached through the real assembly path, where the GRCh37 base
@@ -1802,16 +1988,19 @@ class DuplicateRowTests(PgxCase):
         self.assertEqual(g.drugs, [])
 
     def test_distinct_alleles_and_reference_rows_still_combine(self):
-        """Why: the rule must not break the real cases: two rows naming different site
-        alleles are two copies, and a reference row beside a variant row is one copy."""
+        """A split reference row for a different ALT does not contradict a variant."""
         s = bsite("UGT1A1", "rs3064744")
+        alts = [(s["chrom"], s["pos37"], "C", "CAT", "0/1", 30, 50, "PASS"),
+                (s["chrom"], s["pos37"], "C", "CATAT", "0/1", 30, 50, "PASS")]
+        sibling = row("UGT1A1", "rs3064744", "0/0", alt="<NON_REF>")
+        for rows in (alts, alts + [sibling], [sibling] + alts[::-1]):
+            g = self.gene(rows, gene="UGT1A1")
+            self.assertEqual(self.site_of(g, "rs3064744").genotype, "CATAT/CATATAT")
+            self.assertNotIn("repeated calls", " ".join(g.caveats))
         g = self.gene([(s["chrom"], s["pos37"], "C", "CAT", "0/1", 30, 50, "PASS"),
-                       (s["chrom"], s["pos37"], "C", "CATAT", "0/1", 30, 50, "PASS")],
+                       (s["chrom"], s["pos37"], "C", "CATAT", "0/0", 30, 50, "PASS")],
                       gene="UGT1A1")
-        self.assertEqual(self.site_of(g, "rs3064744").genotype, "CATAT/CATATAT")
-        g = self.gene([row("CYP2C19", "rs4244285", "0/1"), row("CYP2C19", "rs4244285", "0/0")])
-        self.assertEqual(self.site_of(g, "rs4244285").genotype, "G/A")
-        self.assertEqual(self.dips(g), ["*1/*2"])
+        self.assertEqual(self.site_of(g, "rs3064744").genotype, "CAT/CATAT")
 
     def test_one_homozygous_row_is_still_homozygous(self):
         """Why: 1/1 in a single row is two copies from one piece of evidence, which is
@@ -1854,16 +2043,14 @@ class WordingConstantTests(PgxCase):
         self.assertFalse(hasattr(pgx, "DISCLAIMER"))
 
     def test_docstring_asks_for_the_recommendation_itself(self):
-        """Why: original-feel O7 and O10. The model reports CPIC's recommendation for the
-        phenotype, dosing included, as fact; the description must ask for that and must
-        not route it through a prescriber or call the data research-grade."""
+        """O14 preserves attributed CPIC guidance and separates personal decisions."""
         d = " ".join(pharmacogenomics.__doc__.split())
         self.assertIn("`recommendation` (CPIC's text for that phenotype, dosing included)", d)
         self.assertIn("give CPIC's `recommendation` for the phenotype as returned", d)
         self.assertFalse(hasattr(pgx, "NEVER_ADVISE"))
-        for gone in ("never suggest", "prescriber", "not a clinical test", "research-grade",
-                     "never an instruction"):
-            self.assertNotIn(gone, d.lower())
+        self.assertIn("Cite the guideline link and keep alternatives conditional", d)
+        self.assertIn("Never tell someone to start, stop or change medication", d)
+        self.assertIn("confirming medication decisions with a qualified clinician", d)
         self.assertIn("X-linked", d)                      # G6PD's real reason (D3)
         self.assertNotIn("HLA typing would be needed", d)
         self.assertIn("X-linked", pgx.NOT_CALLABLE["G6PD"])

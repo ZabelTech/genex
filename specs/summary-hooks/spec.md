@@ -95,7 +95,7 @@ clients drop server `instructions`), and until now results steer only on errors.
   `_infer_ancestry()` (NotFound without `pop_freq`); pubmed `articles` table.
 - Production genome (measured 2026-12-10): ~4.9 million variant rows in ~500 MB; 1,445
   carried SNPedia genotypes (431 with magnitude >= 1: 93 Good, 267 Bad), no firing
-  genosets, 2,051 scores at coverage >= 0.9, 157,908 articles, ancestry EUR at 1.0.
+  genosets, 2,051 scores at coverage >= 0.9, 157,908 articles.
 
 ## Decisions taken in this spec
 
@@ -269,8 +269,7 @@ FROM variants GROUP BY chrom
 ```
 
 The `ti` term repeats the SNV test so a multi-character or symbolic allele can never match
-the concatenation test. `dp`/`gq` columns absent (`_has_columns`) -> the statement omits the
-corresponding terms. The result is about 25 to 50 rows.
+the concatenation test. The query always reads the nullable quality columns. The result is about 25 to 50 rows.
 
 **PAR range queries.** For each group whose `_norm_chrom(chrom).upper()` is `X` or `Y`, run
 two indexed queries using that group's raw stored `chrom` string (so `chrX` and `X` both
@@ -293,7 +292,7 @@ the chromosome totals minus the `par` aggregate; no PAR flag is computed per row
 **Result dict** (this is also the stored form, 1.7): `{"stats_version": STATS_VERSION,
 "row_count": <total n>, "chroms": [{"chrom", "n", "snv", "ti", "het", "homalt", "homref", "hap",
 "norsid", "dp_sum", "dp_n", "gq_sum", "gq_n", "par": {"n","het","homalt","hap"} | null}, ...],
-"has_dp": bool, "has_gq": bool}`. `par` is non-null only for X and Y groups.
+"frequency": <bands or null>, "freq_built_at": <stamp or null>}`. `par` is non-null only for X and Y groups.
 
 **Python fold.** `_norm_chrom(chrom).upper()` maps each group to autosome (`1`..`22`), `X`,
 `Y`, `M` (`M` or `MT`), else `other_contigs`; `chr_x`/`chr_y` totals include PAR rows. The sex
@@ -307,10 +306,9 @@ survives `bcftools norm -m -any` on GATK-style uploads), `alt='.'`, `N` and any 
 non-nucleotide allele fall into `indel_other` and never into `transversions`.
 `ti_tv = transitions / transversions` (null when 0 transversions); reported for the whole
 genome and not interpreted in code (a model may mention ~2.0 to 2.1 for whole-genome data and
-a higher value for exome data, but the server does not judge). Missing `dp` / `gq` column ->
-the corresponding stats are null, `rows_with_dp` / `rows_with_gq` are `0`, and `notes` gets one
-fixed entry per missing column: "the genome has no dp column; mean read depth is not available"
-and "the genome has no gq column; mean genotype quality is not available". Rounding: `ti_tv` to
+a higher value for exome data, but the server does not judge). When a whole measurement is absent from the VCF,
+the column contains NULL, the row count for that measurement is zero and
+its mean is null. Round `ti_tv` to
 3 decimals, `mean_dp` and `mean_gq` to 1 decimal (`round(x, n)` on the Python float; `mean_dp =
 dp_sum / dp_n`, null when `dp_n == 0`), so Verification 1 asserts exact rounded values. The
 fold from the dict to `VariantCounts`, `SexCheck` and `CallQualityStats` is one pure function
@@ -478,8 +476,7 @@ nothing is saved by trusting `meta`; **reported counts come from the scan/precom
 - `other_gt = total - heterozygous - homozygous_alt - hom_ref_rows` (the scan `total`, never the
   `meta` one). `haploid` stays a subset of `other_gt`; `hom_ref_rows` is a separate field, not
   part of `other_gt`, so `total == heterozygous + homozygous_alt + hom_ref_rows + other_gt`.
-- When the `meta` table is absent (`_has_table(gn,'meta')` false) there is no cross-check and no
-  note. When `meta` has numeric `total_variants` and `variants_with_rsid` (both parse as `int`),
+- When `meta` has numeric `total_variants` and `variants_with_rsid` (both parse as `int`),
   the expected values are `meta_total = total_variants` and `meta_no_rsid = total_variants -
   variants_with_rsid` (on the production genome `total_variants`=4,870,614 and `variants_with_rsid`=4,859,556 give 11,058, equal to the stats).
   If `meta_total != total` or `meta_no_rsid != no_rsid`, `notes` gets exactly one entry: "meta
@@ -508,7 +505,7 @@ the first `genome_summary` of almost every session would pay the full scan.)
 on `build_prs_precomputed.py`: imports `_variant_stats` (1.3) from `mcp_server.tools`; opens
 the genome read-only to compute it; then writes the result as one JSON value in the genome
 `meta` table, key `genome_summary_stats`, with `INSERT OR REPLACE INTO meta(key, value)` in a
-short write transaction, preceded by `CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)` in the same transaction (a genome without a `meta` table, as every existing test fixture is, then still gets the row; no new exit code). `--genome` defaults to `config.genome_db_path()`. Exit codes follow
+short write transaction. The uploader creates the required metadata table. `--genome` defaults to `config.genome_db_path()`. Exit codes follow
 the PRS script: 0 written; 1 genome not found (message on stderr); 2 nothing to do (genome has
 no `variants` table). The JSON carries `stats_version`: a module constant `STATS_VERSION` (an
 integer, initially 1) in `tools.py`, to be bumped whenever the set or meaning of the statistics
@@ -531,10 +528,9 @@ script takes (`prs_precompute` already shows its outcome and `pmids` is still pe
 `webapp.py` diff is therefore exactly the one `_safe_step` call and its comment.
 
 **Read path.** `genome_summary` reads `meta.genome_summary_stats` with a keyed read on the
-genome connection (milliseconds), guarded by `_has_table(gn,'meta')`: an absent `meta` table is
-treated as "key absent" (live fallback plus the computed-live note below). The stored statistics are used only when the value parses as
-JSON, `stats_version == STATS_VERSION`, and `row_count` equals `SELECT count(*) FROM variants`
-(0.07 s measured; guards against a genome file rewritten without re-running the script).
+genome connection. A cache entry needs valid JSON, the current statistics version,
+a row count matching the upload metadata and the bounded table check, and a
+matching allele-frequency build stamp. A missing metadata table requires reprocessing.
 Otherwise (key absent, unparsable, other version, or row count differs) `_genome_summary`
 calls `_variant_stats` live on the same connection (shared code) and adds exactly one `notes`
 entry: "variant statistics were computed live because they are not precomputed for this
@@ -564,9 +560,8 @@ fallback path** (12.5 s scan plus about 4 s live parts plus the row count). If V
 measures the fallback over 20 s, that is reported as a finding to the user rather than
 accepted silently.
 
-**Rollout.** The orchestrator runs `build_genome_summary.py` once per existing genome at
-deploy time (webapp.py only covers new uploads); until then, an existing genome takes the
-live fallback and shows the "computed live" note.
+**Rollout.** Reprocess incompatible uploads with the current uploader. A valid
+upload whose optional summary step was skipped still supports the live scan.
 
 **Whole-table reads.** A cold fallback call issues exactly one whole-table `variants`
 statement (the 1.3 scan; the PAR queries and `count(*)` are not counted, see Verification 6);
@@ -945,9 +940,9 @@ builders by import only where they are importable without editing the source fil
    matches) -> no `notes` entry; (ii) `meta` totals deliberately different -> the scan/precompute values are
    reported, `total == autosomes + chr_x + chr_y + chr_m + other_contigs == snv + indel_other`,
    `other_gt == total - heterozygous - homozygous_alt - hom_ref_rows`, and `notes` contains exactly the one
-   fixed mismatch entry; (iii) `meta` keys absent or non-numeric -> no note. A genome without
-   `dp` and/or `gq` columns -> null means, `rows_with_dp`/`rows_with_gq` `0`, and the fixed
-   notes of 1.3; an empty or zero-width `callable_regions` -> `fraction_callable=None`, no
+   fixed mismatch entry; (iii) `meta` keys absent or non-numeric -> no note. A VCF without DP or GQ
+   yields a null mean and zero rows with that measurement. For coverage,
+   an empty or zero-width `callable_regions` -> `fraction_callable=None`, no
    exception, and the fixed note of 1.5. Why: the chromosome-prefix bug class would silently zero
    the sex check. The same fixture run through the stored path (after `build_genome_summary.py`) and the live path gives identical `VariantCounts`/`SexCheck`/`CallQualityStats`.
 2. **No-rsID wording**: `no_rsid_note` contains "not matched to a dbSNP record" and no
@@ -972,7 +967,7 @@ builders by import only where they are importable without editing the source fil
    Ancestry: `pop_freq` absent -> `ancestry is None` and the exact (a) note of 1.5; too few
    markers -> `ancestry == AncestrySummary(superpopulation=None, confidence=0.0,
    markers_used=n)` and the exact (b) note; the two notes differ.
-   Meta table absent and meta rows absent -> `subject=None` with the fixed note; subject
+   Missing optional subject fields -> `subject=None` with the fixed note; subject
    `line` for all/no-name/only-age/only-name. A simulated `sqlite3.OperationalError`
    ("database is locked") raised from a source read is **raised from the tool coroutine**
    (`assertRaises(sqlite3.OperationalError)`, not an `ErrorOut`). The 2.1 hook checks are the
@@ -988,7 +983,9 @@ builders by import only where they are importable without editing the source fil
    stored value -> live fallback and the note; (iv) `row_count` differing from `count(*)` (a row
    inserted after the script ran) -> live fallback and the note; (v) unparsable JSON -> live
    fallback and the note; (vi) re-running the script replaces the value (one `meta` row);
-   script exit codes 0, 1 (missing genome), 2 (no `variants` table); (vii) on a fixture genome with **no `meta` table**: `build_genome_summary.py` exits 0 and creates `meta` with one `genome_summary_stats` row; and `genome_summary` on such a genome without the script run returns the live values with the computed-live note, no `OperationalError`, no meta cross-check and no meta-mismatch note; (vii-b) `genome_summary` never writes to the genome DB (the file's bytes are unchanged); (viii) no module-level memo
+   script exit codes 0, 1 (missing genome), 2 (no `variants` table); (vii) an upload without the metadata
+   table is rejected by the builder and the server. Neither creates a new table.
+   (vii-b) `genome_summary` never writes to the genome DB (the file's bytes are unchanged); (viii) no module-level memo
    exists: a new `GENOME_DB` path or a changed file is reflected on the next call without a
    restart.
 6. **Scan count**: `sqlite3.Connection.execute` cannot be patched on an instance, so the test
@@ -1043,7 +1040,7 @@ builders by import only where they are importable without editing the source fil
 10. **Hook content**: `query_findings` with `population='EUR'` carries `rarity_phrase`
     equal to discover's `_rarity_phrase(freq, 'EUR')`, and `None` when freq is 0;
     `evidence_label` equals `_TIER_LABEL[tier]` for tiers 1..4 and `None` when the tier
-    column is absent; by-PMID fetch and keyword search both carry it on `Article`.
+    value is null; by-PMID fetch and keyword search both carry it on `Article`.
 11. **`_wikitext_to_text`** (table-driven): `{{PMID|123|OA=1}}` -> `PMID 123`;
     `{{PMID Auto|PMID=123|Title=A study|OA=1}}` -> `PMID 123: A study`;
     `{{PMID Auto|PMID=123}}` -> `PMID 123`; `{{PMID|123}}` positional -> `PMID 123`;

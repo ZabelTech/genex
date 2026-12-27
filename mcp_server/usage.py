@@ -2,8 +2,8 @@
 patterns ([[usage-logging]] spec).
 
 **On by default** (disable with a falsey GENOSCOPE_USAGE_LOG; see config.usage_log_path).
-Records the full call — tool, argument values, outcome, result size, latency — because
-this is a single-user, operator-controlled server where privacy is not a concern.
+Events contain metadata only unless the operator explicitly enables argument
+logging. Continuations and response contents stay out of both modes.
 
 **Never breaks a tool (Rule 11).** Building/writing an event is wrapped so a failure
 cannot propagate into the tool result; the first failure logs one WARNING and disables
@@ -17,7 +17,10 @@ import json
 import logging
 import os
 import threading
+from collections.abc import Callable
 from datetime import datetime, timezone
+
+from pydantic import BaseModel
 
 from . import config
 from .schemas import Capped, ErrorOut
@@ -64,19 +67,21 @@ def _now_iso() -> str:
 
 def _event(tool: str, args: dict, outcome: str, error_type: str | None,
            result: dict | None, duration_ms: float) -> dict:
-    return {
-        "v": 1,
+    row = {
+        "v": 2,
         "ts": _now_iso(),
         "tool": tool,
         "outcome": outcome,
         "error_type": error_type,
         "duration_ms": round(duration_ms, 1),
-        "args": {k: v for k, v in args.items() if v is not None},
         "result": result,
     }
+    if config.usage_log_args():
+        row["args"] = {k: v for k, v in args.items() if k != "continuation" and v is not None}
+    return row
 
 
-def _model_result(final) -> dict | None:
+def _model_result(final: BaseModel) -> dict | None:
     """Generic result shape off the Capped base — total_matches/returned/truncated, no
     per-type branch. None for a non-Capped success (e.g. infer_ancestry's AncestryOut)."""
     if isinstance(final, Capped):
@@ -89,7 +94,7 @@ def _model_result(final) -> dict | None:
     return None
 
 
-def event(tool: str, kwargs: dict, final, duration_ms: float) -> dict:
+def event(tool: str, kwargs: dict, final: BaseModel, duration_ms: float) -> dict:
     """Build the event for a tool call. `final` is the returned model (ErrorOut on a
     handled error, else the success model)."""
     if isinstance(final, ErrorOut):
@@ -97,7 +102,7 @@ def event(tool: str, kwargs: dict, final, duration_ms: float) -> dict:
     return _event(tool, kwargs, "ok", None, _model_result(final), duration_ms)
 
 
-def resource_event(tool: str, args: dict, payload, duration_ms: float) -> dict:
+def resource_event(tool: str, args: dict, payload: dict, duration_ms: float) -> dict:
     """Build the event for a non-tool resource (region/mesh), whose `payload` is a plain
     dict — either an error_payload (has an `error` key) or the result dict."""
     if isinstance(payload, dict) and payload.get("error"):
@@ -111,7 +116,7 @@ def resource_event(tool: str, args: dict, payload, duration_ms: float) -> dict:
     return _event(tool, args, "ok", None, result, duration_ms)
 
 
-def _write(build) -> None:
+def _write(build: Callable[[], dict]) -> None:
     """Build (via `build`) and append one event; never raises (Rule 11)."""
     global _disabled
     if _disabled:
@@ -132,12 +137,12 @@ def _write(build) -> None:
             pass
 
 
-def record(tool: str, kwargs: dict, final, duration_ms: float) -> None:
+def record(tool: str, kwargs: dict, final: BaseModel, duration_ms: float) -> None:
     """Emit a tool-call event (called from tool_guard)."""
     _write(lambda: event(tool, kwargs, final, duration_ms))
 
 
-def record_resource(tool: str, args: dict, payload, duration_ms: float) -> None:
+def record_resource(tool: str, args: dict, payload: dict, duration_ms: float) -> None:
     """Emit a non-tool resource event (called from resources._emit_resource)."""
     _write(lambda: resource_event(tool, args, payload, duration_ms))
 

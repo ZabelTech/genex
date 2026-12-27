@@ -24,8 +24,9 @@ ENV PYTHONUNBUFFERED=1
 WORKDIR /app
 
 # Dependencies first for layer caching (requirements change rarely vs. app code).
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+COPY requirements.txt constraints.txt ./
+RUN python -m pip install --no-cache-dir -c constraints.txt -r requirements.txt \
+    && python -m pip check
 
 # App code. ref/, data/, uploads/, .env, .venv are excluded via .dockerignore —
 # the data lives on the volume, secrets come from `fly secrets`.

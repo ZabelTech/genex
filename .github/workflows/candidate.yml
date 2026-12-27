@@ -1,0 +1,77 @@
+name: Candidate checks
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 3 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+      - uses: ./.github/actions/setup-tests
+      - name: Record the candidate and its seed
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          seed=$((GITHUB_RUN_ID % 4294967296))
+          echo "Candidate $GITHUB_SHA with seed $seed"
+          echo "SEED=$seed" >> "$GITHUB_ENV"
+          git ls-files -z tests/data 'mcp_server/*.json' | xargs -0 -r sha256sum
+
+      - name: Shuffle the full suite including independent reference comparisons
+        run: tests/offline.sh env TMPDIR="$RUNNER_TEMP" python -m tests.run_suite --shuffle "$SEED"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shuffled-${{ github.sha }}
+          path: test-results/*.json
+          if-no-files-found: error
+
+  # New advisories appear without any change here, so this also runs daily.
+  advisories:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Compare pinned versions with published advisories
+        run: python -m tests.check_advisories
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-tests
+      - name: Check the deployed image on isolated Docker volumes
+        run: python -m tests.check_image
+
+  performance:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-tests
+      - name: Measure cold and warm ancestry calls
+        run: |
+          tests/offline.sh env GENOSCOPE_CHECK_TIMING=1 PYTHONHASHSEED=37 python -m unittest -v \
+            tests.test_finer_ancestry.SizeAndSpeedTests.test_full_size_panel_returns_a_result_or_reason
+      - name: Compare five clean uploads per revision
+        run: tests/offline.sh python -m tests.check_scale

@@ -3,11 +3,12 @@
 Status: **implemented.** Source: `improvements.spec.md` B, superseding the v2
 single-trait sketch. Ships `build_prs_models.py` + `build_prs_distributions.py`, the
 `prs` data source (`mcp_server/config.py`), `RiskFactor`/`PrsOut` (`schemas.py`), the
-`polygenic_scores` tool + directional dosage helper (`tools.py`), the
+`polygenic_scores` tool (`polygenic_scores.py`, registered in `tools.py`) and directional dosage helper (`scoring.py`), the
 `genome://prs/topics` resource (`resources.py`), a server-instructions line (`app.py`),
-and `tests/test_prs.py`. Reuses the existing position-join + strand machinery
-(`_gt_alleles` + the `_COMP` complement and the `snpedia_loci` position-join in
-`_query_findings`); effect-allele *dosage* uses a new directional helper (Design step 2).
+and `tests/test_prs.py`. Scoring reuses `genotypes.gt_alleles`, `genotypes.COMPLEMENT`
+and the position-join pattern that `findings.carried_genotypes` uses through
+`genotype_calls.resolved_genotypes`. A directional helper computes effect-allele
+*dosage* (Design step 2).
 
 ## Motivation
 
@@ -90,8 +91,9 @@ through and are summed as-is. Stored, not inferred. Scores whose `weight_type` i
      score_id TEXT, chrom TEXT, pos INTEGER,   -- GRCh37 (hm_chr / hm_pos)
      effect_allele TEXT, other_allele TEXT, weight REAL,
      effect_allele_freq REAL,                  -- allelefrequency_effect; mean-imputation
-     PRIMARY KEY (score_id, chrom, pos)
+     ref_allele TEXT
    );
+   CREATE INDEX idx_prs_models_score ON prs_models(score_id,chrom,pos);
    -- populated in-scope by build_prs_distributions.py (step 5), per superpopulation:
    CREATE TABLE prs_distributions (
      score_id TEXT, reference_population TEXT,  -- EUR/AFR/EAS/SAS/AMR (1000G superpops)
@@ -111,20 +113,17 @@ through and are summed as-is. Stored, not inferred. Scores whose `weight_type` i
    query-time stays single-build GRCh37 — consistent with the `snpedia_loci` invariant;
    **the v2 sketch's build-time liftover is unnecessary** and dropped.
 
-2. **Score at query time, by position.** Resolve all in-scope scores' model variants to
-   the genome in **one bulk position-join** over the union of their GRCh37 positions (the
-   `_query_findings` candidate pattern, `tools.py:1107-1129`), then aggregate per score —
-   not 5,000 per-score loops (the no-filter call scores every model, so this is the hot
-   path). For each model variant compute the **effect-allele dosage** — the *count* of
-   `effect_allele` copies (0/1/2), strand-aware: reuse `_gt_alleles` to read the called
-   alleles and the `_COMP` complement to strand-normalise, in a **new directional dosage
+2. **Precompute by position.** Resolve each mapped GRCh37 model position against
+   the genome. For each model variant compute the **effect-allele dosage** — the *count* of
+   `effect_allele` copies (0/1/2), strand-aware: reuse `genotypes.gt_alleles` to read the called
+   alleles and the `genotypes.COMPLEMENT` complement to strand-normalise, in a **new directional dosage
    helper**. `_alleles_match` is an unordered-pair *equality* test, not a per-allele
    count, so it is **not** reused here. **Palindromic SNPs (A/T, C/G) can't be
    strand-resolved by complement alone**, so they are aligned by effect-allele frequency
    or flagged (`palindromic`), never silently mis-dosed. Apply `weight_type`
    (`OR`/`HR` → `log(weight)`) and sum `Σ wᵢ · dosageᵢ`.
 
-   **Allele-matching rules (`_effect_dosage`, shared by genome and panel).** PGS Catalog
+   **Allele-matching rules (`scoring.effect_dosage`, shared by genome and panel).** PGS Catalog
    `other_allele` is not always one allele: it can be a multi-allelic set (`C/A`, `C,A`),
    equal to `effect_allele`, or NULL. An `other` equal to `effect` is dropped (no
    information), so `A`/`A` is the missing case.
@@ -141,47 +140,47 @@ through and are summed as-is. Stored, not inferred. Scores whose `weight_type` i
      1) only matches an indel record, a SNV/MNV model only a non-indel record. Stops e.g.
      effect `G` / other `GC` counting the `G` of a `C>G` SNV call, or a SNP matching an
      indel record's anchor base.
-   "No match" means the site is **mean-imputed** (never 0, never hom-ref — below).
 
-   **Uncalled sites: homozygous-reference where the panel knows the site, else
-   mean-imputed (resolves the percentile-bias gap).** The genome is a **variant-only WGS
-   store** — homozygous-reference sites are simply absent rows, not "unknown". So a mapped
-   model variant the genome has **no record for** is handled in two ways (a site the
-   genome *does* have a record for that can't be matched — no-call, haploid, an allele
-   outside the model's set, an indel record at a SNP — is **mean-imputed**, never
-   hom-ref: the record proves it is not an omitted hom-ref site, and the panel imputes the
-   matching unmatched genotypes the same way):
-   - **In the reference panel** (`prs_models.ref_allele` populated from 1000G, step 5):
-     scored as **homozygous-reference** — dosage of the effect allele in `(REF, REF)`,
-     via the same directional helper. This is the **same observation model the panel
-     uses** (the panel carries explicit `0|0` rows), so the user and panel are scored
-     symmetrically. **Critical:** when the **effect allele *is* the reference**, hom-ref
-     is dosage **2**, not 0 — mean-imputing it (often `2·freq ≈ 0`, or 0 when the file has
-     no frequency) silently drops a large real contribution and pushes the score off the
-     panel distribution. Counted as **observed** (`variants_used`), not imputed.
-   - **Not in the panel** (no `ref_allele`): dosed at its **population expected dosage**
-     `2 · effect_allele_freq` — *not* 0 — so the score still spans the full mapped variant
-     set. Counted as imputed.
+   **What supports a contribution?** `scoring.score_evidence` assigns each
+   mapped model row one category. `scoring.site_evidence` resolves explicit
+   diploid calls first. Concordant duplicates count once. An unused split ALT
+   can coexist with a different called ALT. A competing call, a no-call, a
+   haploid call or an incompatible record cannot be rescued by coverage.
 
-   Either way the user's score spans the **full mapped variant set** and is directly
-   comparable to the panel distribution (step 5). Observed-vs-imputed counts feed coverage
-   (step 3); imputation is surfaced, never hidden as a real call.
+   | Category | Rule for the raw sum | Counts toward coverage |
+   |---|---|---|
+   | `observed` | Use the resolved genotype, including an explicit `0/0`. | Yes |
+   | `supplied_reference` | An absent record lies in a supplied callable interval and the model has a compatible panel reference. Use the dosage of (REF, REF). | Yes |
+   | `assumed` | With no track or only estimated callable depth, use that same reference dosage for an absent record with a compatible panel reference. | No |
+   | `imputed` | If no dosage resolves, use twice the catalog or panel frequency. A known frequency of zero is valid. | No |
+   | `unusable` | Without a usable frequency or with an invalid ratio weight, the term adds zero. After a panel build this includes every row that the panel lacks, whatever the genome reads there. | No |
 
-   **Coverage-aware hom-ref (calibration fix).** The hom-ref assumption above is only
-   valid where the genome was *actually sequenced*. A variant-only store can't, on its
-   own, tell genuine hom-ref from **no-coverage** — so a no-coverage in-panel site would
-   be wrongly asserted hom-ref, and where the **effect allele == reference** (dosage 2,
-   the max) this systematically pins such scores to the distribution extremes (observed
-   in prod: ~40/2173 at percentile 100, correlated with effect==ref fraction). When the
-   genome carries the optional **`callable_regions`** track (built by
-   `build_callable_regions.py` from a mosdepth/GATK/gVCF coverage track, ingested by the
-   upload pipeline's `callable` phase), `_score_models` asserts hom-ref **only on
-   `callable` intervals**; no-coverage/low-coverage/untracked sites fall through to
-   mean-imputation — matching how the panel mean-imputes a sample's missing genotype, so
-   no-coverage sites no longer skew the percentile. The lookup (`_build_callable_lookup`)
-   is an in-memory sorted-interval bisect, passed through `build_prs_precomputed`. With
-   no track present, behaviour is unchanged (assume hom-ref) — the only option for a
-   coverage-less variant-only VCF, which is what most uploads are.
+   When REF is the effect allele, a reference pair contributes two copies.
+   An assumed pair preserves this arithmetic even though neither a large
+   variant count nor an estimated interval establishes a measured call.
+   `estimated` counts absent sites in estimated callable intervals separately.
+   `filtered`, `no_coverage` and `unresolved_split` describe subsets of
+   imputed or unusable rows. These details never add to the number mapped.
+   A track gap, a missing chromosome or low depth counts as `no_coverage`.
+   A called deletion from upstream that covers the site outranks its depth.
+   No reference pair remains, so the row is imputed like one with an
+   incompatible record.
+
+   Uploads retain PASS rows. For a compatible direct database, disregard
+   explicitly failed rows. A failed-only site remains filtered even inside a
+   callable interval. A retained genotype at the same position must still
+   resolve independently. Older direct databases may lack FILTER metadata
+   (`NULL`, blank or `.`). A resolved explicit call still counts as observed
+   and also increments `unknown_filter`. A caveat and note report the missing
+   metadata. Conflicting retained records cannot become reference calls.
+
+   **Supplying coverage.** Include a matching coverage BED with the VCF in
+   the upload. For example, `chr3<TAB>4<TAB>5<TAB>callable` covers position 5
+   on chromosome 3. Use intervals derived from the same sample and assembly,
+   for example from mosdepth on its aligned reads. The importer masks failed
+   calls in the raw VCF. `coverage.build_coverage_lookup` snapshots intervals
+   with their recorded source. It preserves those masks and distinguishes a
+   provided track from depth interpolated between VCF rows.
 
    **Imputation frequency (calibration fix 2).** `effect_allele_freq` is NULL for ~98% of
    catalog rows, so mean-imputation on both sides was dosage 0 — wrong wherever the
@@ -190,15 +189,27 @@ through and are summed as-is. Stored, not inferred. Scores whose `weight_type` i
    (mean matched dosage / 2 over that population's samples) and persists it into a
    **separate column `prs_models.panel_eaf`** (rows without a catalog frequency; keyed on
    chrom, pos, effect and other allele). Every imputing reader — panel build and genome
-   precompute — uses `COALESCE(effect_allele_freq, panel_eaf)` (`tools._prs_freq_expr`),
+   precompute — uses `COALESCE(effect_allele_freq, panel_eaf)` (`prs_store.freq_expr`),
    so the genome is imputed with the **same number** the panel used. The separate column
    is provenance: catalog values are never touched, and a later rebuild (e.g. a new
    panel, backlog `prs-high-coverage-panel`) clears and refreshes every panel value.
-   Rows not in the panel stay NULL (imputed 0 on both sides, a uniform shift).
+
+   **Rows that the panel lacks.** If the catalog names no frequency and no panel
+   sample can be scored, the row stays NULL and adds zero to every panel sample.
+   It must add zero to the genome as well, or the genome's own copies shift only
+   the genome. Measured on 503 real EUR haplotype pairs with 640 positive weights:
+   with 1% such rows 22% of the people landed in a tail instead of 10%, and half
+   of these tails were wrong. With 5% such rows it was 84%, and 94% were wrong.
+   `score_evidence(compared=True)` counts such a row as `unusable`. It lowers
+   coverage since the published model contains it. The panel leaves the row out
+   for everyone and stays complete. This holds for scores with a distribution
+   from the current `--fill-eaf` build (`prs_store.compared_scores`). A score
+   imported later keeps its observed sum and has no percentile yet.
 
    **Version gate.** A successful `--fill-eaf` run rebuilds every distribution and stamps
-   `prs_meta.distributions_version = _PRS_SCORING_VERSION` (the stamp is dropped at the
-   start of the run, so an interrupted run leaves prs.db unstamped). The tool serves
+   `prs_meta.distributions_version = scoring.SCORING_VERSION` (version 6). A single SQLite transaction publishes
+   the distributions, reference alleles, panel frequencies and stamp together. A failed
+   rebuild preserves the prior complete artifact. An initial failed fill remains unstamped. The tool serves
    percentiles only from stamped distributions; otherwise it returns `percentile=null`
    with a `reference_distribution_outdated` caveat. Measured on a real genome, new
    scoring code against unrebuilt distributions was far worse calibrated (26.5% of
@@ -213,32 +224,60 @@ through and are summed as-is. Stored, not inferred. Scores whose `weight_type` i
    reason names that instead of "no trait in a tail" (Rule 11: never a silent
    measured-looking negative).
 
-3. **Report coverage honestly** (Rule 11; ties into mcp.spec.md §7.2 coverage track).
-   `coverage = variants_used / variants_total`, where **`variants_total` is the published
-   `variants_number`** (so coverage reflects *both* harmonisation loss and genome
-   no-calls — the honest denominator) and `variants_used` is the count the genome
-   actually **observed** (not imputed). `variants_mapped` (rows ingested into
-   `prs_models`) is surfaced too, so the loss sources separate cleanly:
-   `variants_total − variants_mapped` = harmonisation loss; `variants_mapped −
-   variants_used` = imputed no-calls (mapped sites the panel doesn't cover, so hom-ref
-   can't be resolved). In-panel uncalled sites resolve to hom-ref and count as observed. `min_coverage` (default 0.9) **drops** scores
-   whose observed fraction is so low the (imputed) score rests mostly on population
-   averages; a fixed `LOW_COVERAGE = 0.95` bar attaches a `low_coverage` caveat to the
-   rest — two distinct, non-overlapping behaviours. The raw score still uses the imputed
-   full set (step 2); coverage gates how far to trust it.
+3. **Check eligibility before ranking.** `scoring.rank_eligibility` uses
+   `variants_used = observed + supplied_reference` and divides by the
+   published `variants_number`. A catalog row lost during harmonisation
+   remains in the denominator. The five category counts must sum to
+   `variants_mapped`, which cannot exceed the published count. An invalid or
+   missing denominator, inconsistent counts, zero support or **less than 90%
+   supported coverage** withholds the percentile. Compare counts before any
+   display rounding. Exactly 90% qualifies if the panel is current and usable.
+
+   The caller's `min_coverage` filter defaults to 0.0 so raw results, reasons
+   and counts remain inspectable. Raising it can remove results. Lowering it
+   never enables a rank. The stricter `low_coverage` caveat still applies below
+   95%. Even a ranked mixed model can depend on assumed or imputed terms.
+   A threshold on sites says nothing about the share of total weight held by
+   those terms.
+
+   **Availability example.** The 22-autosome synthetic control in
+   [test_review_prs.py](../../tests/test_review_prs.py) has 2,200 model sites.
+   Its variant-only representation retains 440 calls and omits 1,760 reference
+   calls. Supported coverage falls from 100% to 20%, so the one eligible
+   rank is lost. A supplied callable BED restores 100% support and the 50th
+   percentile. The raw sum is 1,980 in all three cases. This fixture measures
+   the trade-off for one constructed score. Population-wide availability
+   depends on the upload and model.
+
+   **Public interpretation.** `rank_withheld_reason` reports
+   `invalid_denominator`, `inconsistent_counts`, `no_support` or
+   `insufficient_support`. With zero support, a single cause covering the
+   entire mapped model is named more specifically as `estimated_coverage`,
+   `filtered`, `no_coverage` or `unresolved_split`. An unsupported score
+   carries `unsupported_rank` and stays outside trait selection.
+   Coverage is null for an invalid denominator or inconsistent published
+   count. With sufficient support, a missing or outdated panel gives
+   `no_reference_distribution` or `reference_distribution_outdated`.
+   Every withheld score has null percentile and reference population.
 
 4. **Percentile from the reference distribution.** With `prs_distributions` populated
    (step 5, in scope), map the raw score to a percentile by binary search over the
-   matching `(score_id, reference_population)` quantile lattice. Because the user's score
-   and every panel score are computed over the **same mapped variant set with the same
-   mean-imputation**, the percentile is **comparable** — no partial-vs-full bias;
-   coverage stays a separate reliability signal. **Ancestry picks the reference**: pass
-   `population` (from `infer_ancestry`) → use that superpopulation's distribution and set
-   `ancestry_flag` when the score's development ancestry differs (a EUR-derived score read
-   against an AFR genome is poorly calibrated, [[ancestry-frequencies]]). With no
-   `population`, default to the score's majority development ancestry and say so. A score
-   with **no** distribution row (panel coverage gap) returns `percentile=null` with
-   `no_reference_distribution` — never a fabricated percentile.
+   matching `(score_id, reference_population)` quantile lattice. The percentile
+   counts each strictly lower sample plus half of each tie, divided by the number
+   of lattice entries and multiplied by 100. Values within eight units in the
+   last place at the scale of the summed absolute contributions count as ties
+   to allow for summation order and cancellation. There is no fixed absolute
+   tolerance for small scores. A constant panel tied with the sample
+   gives 50. Only scores strictly below its minimum or above its maximum give
+   0 or 100. For in-range ranks, round to one decimal within 0.1–99.9. Empty
+   panels provide no percentile. Only apply this calculation to eligible
+   scores. Use the requested panel when available. Otherwise select the
+   largest available panel and flag a mismatch if the caller specified a
+   population. With no valid panel, return `percentile=null` and
+   `no_reference_distribution`. Recompute the decision for each panel.
+   When the coverage track was estimated from the variant file, mark scores
+   with `estimated_coverage` and cap their discovery grade at C. Interpolated
+   depth can leave gaps in the evidence for individual sites.
    An extreme percentile (≤1 or ≥99) on a **reference-allele-dominated** score (effect
    allele == REF at ≥95% of in-panel sites, `ref_frac` in `prs_precomputed`) carries a
    `platform_sensitive` caveat, with or without a coverage track; the percentile itself
@@ -250,6 +289,62 @@ through and are summed as-is. Stored, not inferred. Scores whose `weight_type` i
    bimodal (368 of 2,697 scores ≥0.95, only 11 in 0.7–0.95), so the threshold sits in
    the gap. The proper fix is a high-coverage panel — backlog spec
    `prs-high-coverage-panel`.
+
+   **Check stability before trait selection.** The
+   [provisional policy](../plans/evidence-policy.md#2-prs-rank-and-promotion)
+   fixes observed and supplied reference dosages. Supplied evidence remains
+   inference. Each assumed, imputed or unusable term can take zero, one or
+   two effect copies independently. In scoring units its contribution lies
+   between `min(0, 2w)` and `max(0, 2w)`. For a row that the panel lacks the
+   copies of the panel samples are unread too, so it lies between `-2|w|` and
+   `2|w|`. Missing published terms, unknown units, invalid weights and
+   nonfinite bounds prevent selection.
+
+   **Up to five unread weights** (`FEW_TERMS`): check every completion.
+   **More than five:** check the likely range. The range of all completions
+   grows with the number of unread weights, the error of their sum only with
+   its root. At 1% unread weights the full range kept 24% of the tails for 645
+   weights, 5% for 26,884 and 1% for 60,488. That favored small scores over
+   larger ones. The likely range kept 29, 51 and 43%, and none of these tails
+   was wrong. It is
+
+   `mean ± (3 · max(sd, share · panel_sd) + largest)`
+
+   - `mean` is the sum with twice the frequency for each unread weight.
+   - `sd` is the deviation of the unread part for independent sites, from
+     `2f(1-f)w²` per weight. A weight without a frequency takes the mean value
+     per `w²` of the rows that have one.
+   - `share` is `sd` over the deviation of the whole model calculated the same
+     way. `panel_sd` is half the distance between the 16th and 84th percentile
+     of the panel. Neighboring sites are inherited together. Without this
+     calibration the range held the true sum in only 60 to 89% of the cases
+     when the gaps of a large model were clustered.
+   - `largest` is the largest unread `|w|`. A carrier of a rare allele lies far
+     outside its small deviation.
+
+   The range always includes the raw sum and never exceeds all completions.
+   Without any known frequency only the range of all completions remains.
+   `Bounds.near` applies the range per panel, both for the class and for the
+   flags of extreme ranks. These figures come from 503 EUR members of 1000
+   Genomes on chromosomes 21 and 22 with simulated weights and gaps.
+
+   Add the two extreme contributions in model order and separately add
+   bounds on their absolute values. Rounded addition is monotone, so these
+   bounds survive cancellation. With a fixed tie tolerance, the two
+   endpoint ranks bound the whole range. When tolerance can
+   change, replay all completions for models of at most 256 rows with
+   at most five unresolved nonzero weights. Otherwise bound each end
+   of the tie window independently. For sum bounds `[l,h]` and tolerance
+   bounds `[a,b]`, the left search key lies in `[l-b,h-a]` and the right
+   key in `[l+a,h+b]`. Both counts and the displayed midrank are monotone
+   in these keys. A proof must keep the original class throughout, including
+   ties at the inclusive lower and upper cutoffs. An inconclusive large
+   case stays excluded as `stability_unproved`.
+
+   Apply the existing extreme-rank reference flags using unrounded
+   `ref_frac`. At ≤1 or ≥99, a fraction of at least 0.30 without supplied
+   coverage excludes the score as `homref_sensitive`. The 0.95 platform
+   flag caps grade at C. Unregistered caveats block selection.
 
 5. **Build the reference distribution from a public panel (in scope).**
    `build_prs_distributions.py` runs each ingested scoring file over the **1000 Genomes**
@@ -296,18 +391,22 @@ topic, first read `genome://prs/topics` and pass only those values.*
 ## Schema / API changes
 
 - **New tool** `polygenic_scores(topics: list[str] | None = None, score_id: str | None
-  = None, trait: str | None = None, min_coverage: float = 0.9, population: str | None =
-  None, order_by: str = "percentile_then_coverage", limit: int = 25, offset: int = 0)`
-  → `PrsOut`. Returns an **ordered list of evaluated risk factors**, one `RiskFactor`
-  per in-scope score the genome can be evaluated against:
+  = None, trait: str | None = None, min_coverage: float = 0.0, population: str | None =
+  None, order_by: str = "percentile_then_coverage", limit: int = 25, offset: int = 0,
+  best_per_trait: bool = False)` → `PrsOut`. Returns ordered `RiskFactor` records,
+  including raw results for which a rank has been withheld.
 
   ```
-  PrsOut { total_matches, factors: [RiskFactor], truncated, truncation }   # Capped
+  PrsOut { total_matches, ranked_excluded, factors: [RiskFactor], notes, next, truncated, truncation }   # Capped
   RiskFactor {
     score_id, trait_reported, trait_efo, topics: [str], weight_type,
     raw_score,
-    variants_used, variants_mapped, variants_total, coverage,
-    # variants_total = published variants_number; variants_used = observed (non-imputed)
+    variants_used, variants_mapped, variants_total | null, coverage | null,
+    evidence: { observed, supplied_reference, assumed, imputed, unusable,
+                estimated, filtered, no_coverage, unresolved_split, unknown_filter },
+    rank_withheld_reason | null, selection_eligible, selection_excluded_reason | null,
+    # variants_total = published variants_number
+    # variants_used = observed + supplied_reference
     percentile | null, reference_population | null,
     ancestry_flag | null,        # "reference_population_mismatch" when applicable
     caveats: [str]               # e.g. "low_coverage", "no_reference_distribution", "palindromic",
@@ -319,8 +418,29 @@ topic, first read `genome://prs/topics` and pass only those values.*
     category is kept), validated against `genome://prs/topics`. `score_id` narrows to one
     score (the by-id path); `trait` matches `trait_efo` (the stable EFO id —
     `trait_reported` is display-only) and may select **several** scores.
-  - `min_coverage` (default 0.9) **drops** scores below it; a fixed `LOW_COVERAGE=0.95`
-    bar **flags** (not drops) the rest as `low_coverage` — two distinct behaviours.
+  - `min_coverage` (default 0.0) filters by supported fraction. Step 3 sets
+    the independent eligibility threshold and the stricter coverage caveat.
+  - Uncollapsed results retain supported ranks including excluded scores.
+    `ranked_excluded` counts them across the query before paging. See
+    `selection_excluded_reason` for `rank_withheld`, `unmapped_weights`,
+    `unknown_bounds`, `unstable_class`, `stability_unproved`,
+    `homref_sensitive`, `panel_tail_unproved`, `ambiguous_population` or `unknown_caveat`. A missing decision cannot
+    authorize selection. Inspect the uncollapsed factors for range warnings,
+    counts and withholding details.
+  - With `best_per_trait=True`, discovery and the score tool use the same
+    eligible group. Keep the highest grade, then the greatest exact fraction
+    `variants_used / variants_total`, then the lowest score ID. This comparison
+    uses integer counts. The displayed `coverage` stays rounded to four decimal
+    places and the uncollapsed ordering stays unchanged. Count only eligible
+    siblings in `other_scores_for_trait`. Equal best grade and coverage across
+    opposite tails suppress the directional headline. `disputed_traits` counts
+    these groups before pagination. Raw details include all contenders. When
+    artifact flags can change across completions, compare each contender’s
+    possible grade to the best assured grade and coverage before breaking ties.
+    A group with no eligible score disappears. The summary preserves raw
+    percentile and withholding counts and reports
+    `polygenic_scores_ranked_excluded` for the default panel separately.
+    This count is null when scores are unavailable.
   - **Default ordering `percentile_then_coverage` (decided):** the interpretable block
     first — scores with a percentile, most-elevated risk first — then the
     `percentile=null` scores ranked by `coverage` desc. `score_id` is the final
@@ -372,23 +492,89 @@ Rule 6.)
   `weight_type`, `trait_reported`, `trait_efo`) → one `prs_scores` row; map each
   `trait_efo` to its PGS `trait_category` → `prs_score_topics` rows (many-to-many). Parse
   the body columns (`hm_chr`, `hm_pos`, `effect_allele`, `other_allele`, `effect_weight`,
-  `allelefrequency_effect`) → `prs_models` rows. Drop body rows whose harmonisation code
-  is an `hm_match_*` failure; **skip whole scores** whose
+  `allelefrequency_effect`) → `prs_models` rows. Harmonised files require both
+  target coordinates, with no row-level fallback to the original build. Native
+  files must declare GRCh37 or hg19. Report discarded rows by score and retain
+  the published total for coverage, falling back to the input row count.
+  Drop rows flagged `is_dominant`, `is_recessive` or `is_interaction` in the
+  same way. The sum adds weight times copies. A dominant weight counts once
+  for one or two copies, a recessive one only for two, and an interaction
+  needs several sites. No column stores this, so such rows used to count
+  twice or at the wrong genotype. A catalog imported before this rule needs
+  a fresh import. `--incremental` skips scores that are already present.
+  **Skip whole scores** whose
   `weight_type ∉ {beta, OR, HR, log(OR), ln(OR), log(HR)}` (logged). `variants_number` is
   stored as published (the coverage denominator).
+- **Model identity.** Preserve additive terms at the same coordinate, including contig
+  aliases. Each imported score stores a SHA-256 digest of its decompressed UTF-8 input.
+  A matching ID can resume only with the same digest. Streaming completion markers
+  carry this digest. A legacy position-keyed catalog requires reimport from the
+  original sources before a reference fill.
+- **Safe resume.** Both importers commit metadata, topic links and weights in
+  one transaction per score. They name the model columns so imports also work
+  after `--fill-eaf` adds `panel_eaf`. A score with no weights is incomplete even
+  if a legacy done marker exists. Reload these scores from their source files.
+  Compare any declared row count with the source rows before harmonisation
+  losses. Defer short rows and incomplete files. Incremental plain-text
+  imports also require a terminating newline since a truncated last number
+  can be valid on its own. Gzip files have their own completeness check.
+  Missing or invalid effect frequencies use panel fallback. The streaming
+  importer returns 3 for download failures and deferred files. Replace any
+  corrupt cached download before retrying or remove it to fetch a fresh copy.
+  For catalogs built with the former cross-build fallback, rebuild from the
+  original harmonised files, then regenerate the panel distributions and genome
+  precomputes. Incremental mode cannot identify incorrect coordinates in already
+  imported models.
 - **Indexes:** `prs_models(chrom,pos)` (the query-time join) and `prs_score_topics(topic)`
   (the resource + filter).
 - **CLI:** `--scores-dir DIR`, `-o/--output data/prs.db`, `--force`.
 
 ### `build_prs_distributions.py` → `prs_distributions`
 
+- **Panel evidence (since version 5).** A fully observed panel of at most 1,001 members stores
+  `{"lattice": [...], "complete": true}`. The sample count must match the full array.
+  A bare array may supply a displayed percentile only. It carries no
+  evidence for promoting a tail. An older catalog withholds percentiles through
+  the scoring-version gate. A sampled panel or one with unresolved calls stores a JSON
+  object with the displayed `lattice` and full sorted `lower` and `upper` arrays. Each
+  person contributes an interval from their own missing sites, before sorting. With up to
+  five missing sites it holds every completion. With more it is the raw sum
+  `± 3·√(Σw²/2)` within all completions, where `w²/2` is the largest variance of a
+  dosage. Count the missing sites over all regions before choosing. Rows left out for
+  everyone (design step 2) are not missing calls.
+  Selection requires the displayed direction throughout both the complete panel and
+  the sampled panel, across supported target completions. A tied-largest fallback
+  population uses lexical population order for display. Disagreement across the tied
+  populations blocks directional selection unless the caller requests a valid population.
+  Each native fill installs SQLite triggers that mark changed models. A genome refresh
+  keeps their raw details visible and withholds the previous reference until a panel rebuild.
+  Dropping the native publication guards invalidates the version check.
+- **Numerical pilot.** The binary64 scoring and partition merge are still in service.
+  The development-only integer accumulator in `tests/bench_rank.py` preserves exact
+  products of the imported binary numbers, merges totals in any order, and rounds once.
+  Native partition-dependent discrepancies on long sums remain a release blocker pending
+  the measured pilot and the ensuing numerical migration.
 - **Inputs (local):** the built `data/prs.db` (`--prs-db`), a 1000 Genomes **GRCh37**
   genotype panel (`--panel`, VCF/plink) and its sample→superpopulation map (`--samples`)
   — all downloaded out-of-band.
 - **Dosage:** each biallelic panel site's three genotypes are scored once with the shared
-  `_effect_dosage` (passing the panel record's REF/ALT) and mapped over the samples, so
+  `scoring.effect_dosage` (passing the panel record's REF/ALT) and mapped over the samples, so
   every orientation — incl. multi-allelic/missing `other_allele` — is vectorised and
-  identical to the genome path; multi-allelic/indel panel records are scored per sample.
+  identical to the genome path. Only complete diploid genotypes contribute.
+  Multi-allelic and indel panel records are scored per sample. For split rows,
+  a called allele takes precedence over a reference genotype for another ALT.
+  Conflicting or incomplete calls are imputed on both sides. Both builders
+  match contig aliases, keep all stored model weights and persist frequencies
+  under the stored catalog label. A reference allele is stored per position
+  and model allele pair only when that model could score the panel record as
+  a diploid reference call. A deletion anchored at a SNP cannot establish
+  its reference genotype. Selected symbolic alleles are imputed.
+  A fill build checks for distinct sample names and a population meeting
+  the minimum sample count before clearing the previous distributions.
+  A plain build that writes distributions invalidates an old fill stamp.
+  A cached population subset is reusable only while its input VCF and sample
+  map are unchanged. Version 3 requires a fresh `--fill-eaf` build and clears
+  both reference alleles and frequencies for sites dropped from the new panel.
 - **Per `(score_id, superpopulation)`:** score every panel sample with the *same*
   directional dosage + mean-imputation as query time (`2·effect_allele_freq` where the
   panel lacks a variant for that sample), collect the raw scores, and store a quantile
@@ -404,37 +590,72 @@ The original design scored **at query time** by position-join against the genome
 does not survive dense/genome-wide scores: a topic/trait query materialises every matched
 score's `prs_models` rows plus a genome lookup per position, which hangs the tool (it took
 a session down in practice). Since a genome is fixed, the raw score per `score_id` is
-fixed too — so it is **precomputed once per genome**, and the query becomes a keyed
-lookup.
+fixed too. Precompute it once per genome. Queries read the small, complete
+set of per-score results without another scan of the model sites.
 
-- **Inputs:** the served `prs.db` (`--prs`, default `config.prs_db_path()`) and the genome
-  (`--genome`, default `config.genome_db_path()`).
-- **Method:** load the genome's calls into memory once (it is the small side, ~5M), stream
-  `prs_models`, and sum each score with `mcp_server.tools._score_models` — **the same**
-  function the query path was extracted to, so a precomputed value can never drift from a
-  live computation (asserted by cross-check). Writes
-  `prs_precomputed(score_id, raw_score, variants_used, variants_mapped, palindromic,
-  catalog_sig)` **into the genome DB** so a new upload (new genome) has no precompute and
-  is recomputed; `catalog_sig` = `tools._prs_precompute_sig(prs.db)` =
-  `"size:mtime:vN"` (`config.catalog_sig` + `_PRS_SCORING_VERSION`) so a rebuilt catalog
-  **or a scoring-code change** (bump the version) invalidates stale rows.
-- **Query-time policy (skip-misses, degrade gracefully):** the tool reads only rows whose
-  `catalog_sig` matches the served `prs.db`. A score with no fresh precompute is **skipped**
-  (not scored live — the live scan is gone); but if matched scores exist and *none* are
-  precomputed, that is stale/missing precompute, not "no matches", so the tool raises an
-  actionable error pointing at this script. Only `raw_score` + coverage counts are
-  precomputed; percentile, coverage caveats and ancestry flags stay at query time (they
-  read the small `prs_distributions`), so a distribution rebuild needs no precompute rerun.
-- **Automatic refresh** (`mcp_server/prs_refresh.py`). The webapp's startup, and a query
-  that hits the stale/missing case above, call `refresh_prs_precompute()`. It runs this
-  script with `--if-stale` for the served genome in a background thread (deduplicated
-  in-process); the error's suggestion then says a refresh is running. The script takes
-  an exclusive lock file next to the genome, so it serialises with the upload pipeline's
-  own precompute step, and `--if-stale` skips when a fresh precompute (all scores, current
-  signature) already exists. While it (or an upload pipeline) runs, `keep_awake()` pings
-  the app's public `/health` through the Fly proxy, so a scale-to-zero machine is not
-  stopped mid-job.
-- **CLI:** `--genome`, `--prs`, `--if-stale`.
+- **Inputs.** Use the served `prs.db` (`--prs`, default `config.prs_db_path()`)
+  and the genome (`--genome`, default `config.genome_db_path()`).
+- **Calculation.** Read the genome's calls, coverage source, revision and
+  intervals in one snapshot. Stream `prs_models` by score through
+  `scoring.score_evidence`. Persist `score_id`, `raw_score`, `variants_used`,
+  `variants_mapped`, `palindromic`, `ref_frac`, `abs_sum`, `catalog_sig`,
+  `refresh_revision`, the ten `evidence` counts and a `stability` payload
+  in `prs_precomputed`. A content checksum detects damage to the bounds
+  or score fields. The refresh revision is checked independently against
+  the completion record. These checks assume trusted database provenance.
+  Percentiles, coverage, grading and ancestry caveats are computed at query time.
+- **Publication.** Recheck the genome file identity, catalog signature and
+  coverage stamps under the genome write lock. Abort on change. Publish
+  all rows and one `prs_precompute_meta` record with `revision`, `catalog_sig`,
+  `coverage_source`, `coverage_revision` and `score_count` in the same SQLite
+  transaction. Every completed refresh receives a fresh UUID even when the
+  catalog stays the same. A fresh `--if-stale` skip preserves the revision.
+  Replacing the coverage track drops both tables in the track transaction.
+- **Versions.** The signature includes device, inode, size, mtime and ctime,
+  the same fields for a nonempty SQLite WAL, and `:v6:coverage6`. Coverage version 6 recomputes scores that read a
+  deleted base as reference.
+  Rebuild v5 and older reference catalogs from verified models and panel inputs, then
+  regenerate genome caches. Stored variant summary statistics remain v4.
+  PRS page policy revision 5 invalidates prior score, extremes and highlights
+  continuations even when their score IDs and order are identical.
+- **Query-time policy.** When catalog scores match, read the completion
+  record and every cached row in a single snapshot. Validate the entire
+  catalog ID set, signature, revision, track stamps and evidence counts,
+  including scores outside the caller's filters. Recheck the catalog
+  signature after the read. A missing, old, partial or inconsistent cache
+  yields a `prs_precomputed` error and a refresh attempt. No ranks are
+  served from that cache. The suggestion reports whether to wait for an
+  active rebuild or retry and run the builder manually on repeated failure.
+  A query matching no catalog scores stays empty. The private snapshot
+  revision supports continuation checks without exposing it in the tool
+  payload.
+- **Automatic refresh.** Web startup and the stale query case above call
+  `mcp_server.prs_refresh.refresh_prs_precompute()`. One background thread
+  per genome path runs the builder with `--if-stale` in each process.
+  Finishing workers remove their own entries, so a later trigger can retry.
+  Both upload and background precompute allow six hours including lock
+  wait. On timeout the supervisor kills and reaps the child. After a failed
+  run it tries to acquire the writer lock without waiting. If a rollback
+  journal remains, SQLite can then restore the last committed result.
+  Web startup tries recovery before automatic selection, even without
+  a catalog. An explicit `GENOME_DB` limits startup recovery to that file.
+  An unreadable publication marker blocks automatic selection until it
+  can be checked. The next trigger rechecks freshness, including
+  a commit that completed just before timeout. The web worker treats PRS
+  enrichment as optional. Keep-awake requests are best effort.
+- **Writer contract.** Every writer takes an exclusive `flock` on
+  `<genome>.prs-precompute.lock` beside the resolved genome before scoring
+  and holds it through publication. The builder encodes literal paths in
+  SQLite URIs so filenames containing `#`, `?` or `%` reach the intended
+  database. Keep the lock file in place. The app user must be able to create
+  or reopen it for writing. After waiting, `--if-stale` checks the complete
+  catalog again. If the lock cannot be opened or acquired, only a read-only
+  `--if-stale` check with a fresh cache and compatible genome can succeed.
+- **CLI.** `--genome`, `--prs` and `--if-stale` select the inputs and skip
+  policy. Exit 0 means rebuilt or verified fresh. With an existing genome,
+  a missing catalog returns 2. A required write without a lock, an invalid
+  upload schema or an input change at publication returns 1. See the
+  [recovery procedure](../../DEPLOY.md#automatic-scoring-and-recovery).
 
 Run order: `build_prs_models.py`, then `build_prs_distributions.py` (reads the former's
 output), then — **per genome** — `build_prs_precomputed.py` (reads the catalog + that
@@ -449,11 +670,15 @@ precompute is a per-genome step (run on upload / when the catalog changes), not 
 - `build_prs_distributions.py` (new) — score the 1000G panel per superpopulation →
   `prs_distributions` quantile lattices (the percentile reference).
 - `build_prs_precomputed.py` (new) — per-genome raw-score precompute → `prs_precomputed`
-  in the genome DB, via the shared `tools._score_models`; replaces query-time scoring.
+  in the genome DB. It uses `scoring.score_evidence` to precompute scores for the reader.
 - `tests/` — fixture builder imports `build_prs_models.SCHEMA` (no hand-rolled DDL).
-- `mcp_server/tools.py` — `polygenic_scores`; reuse `_gt_alleles` + `_COMP` and the
-  position-join pattern, plus a **new directional dosage helper** (not `_alleles_match`);
-  topic-validation error like the `order_by` whitelist.
+- `mcp_server/tools.py` registers the guarded `polygenic_scores` adapter.
+  `mcp_server/polygenic_scores.py` validates topics and reads scores. Summary and
+  discovery call its `read_scores` operation without adding navigation hints.
+- `mcp_server/scoring.py` owns dosage, raw scores, percentile ranks and the scoring version.
+- `mcp_server/genotypes.py` decodes calls and supplies the complement map.
+- `mcp_server/coverage.py` provides chromosome keys and the callable interval lookup.
+- `mcp_server/prs_store.py` owns the cache signature, projection, frequency SQL and freshness checks.
 - `mcp_server/resources.py` — `genome://prs/topics`.
 - `mcp_server/schemas.py` — `RiskFactor`, `PrsOut`.
 - `mcp_server/config.py` — `prs` source + `prs_db_path()`.
@@ -466,17 +691,21 @@ precompute is a per-genome step (run on upload / when the catalog changes), not 
   strand-flipped effect alleles dosed correctly via the directional helper (not
   `_alleles_match`); a palindromic (A/T) variant is frequency-aligned or `palindromic`-
   flagged, never silently mis-dosed; an `OR` fixture is summed in **log** space.
-- A mapped variant absent from the genome **and not in the panel** (`ref_allele` NULL) →
-  **mean-imputed** at `2·effect_allele_freq` (verify the imputed term is in `raw_score`,
-  *not* 0); excluded from `variants_used`, counted in `variants_mapped`.
-- A mapped variant absent from the genome **but in the panel** (`ref_allele` set) →
-  scored **homozygous-reference**, counted in `variants_used`. Decisive case
-  (`test_uncalled_panel_site_scored_as_homref`): effect allele == REF → dosage **2**, so
-  `raw_score` carries `weight·2`, *not* the imputed `2·freq` — proves an in-panel hom-ref
-  site is observed, not imputed. `coverage` uses the published `variants_number`, so a
-  score with harmonisation drops shows `variants_mapped < variants_total`. A score below
-  `min_coverage` is **dropped**; one between `min_coverage` and `LOW_COVERAGE` is **kept
-  with** `low_coverage` — verify both.
+- For a fictional one-site score at chr3 position 5, use effect G,
+  reference A, frequency 0.8, weight 1 and a panel of one zero, eight
+  ones and sixteen twos. An explicit `0/0` or supplied callable coverage
+  at an absent site yields the second percentile. An explicit `0/1` yields
+  the 20th. The missing, estimated, filtered, uncovered and conflicting
+  controls have no rank. Verify counts, raw sums and both coverage filters
+  in [ScoreTests](../../tests/test_decisions.py). Repeat these controls from
+  [multipart upload through both MCP transports](../../tests/test_score_evidence.py),
+  including discovery and summary counts.
+- Compare the [independent exhaustive controls](../../tests/test_score_stability.py)
+  with the reader, including signed tie windows, raw 43 versus observed 31,
+  threshold neighbors, within-trait competition and both transports.
+- Verify support just below, at and above 90%, including missing catalog
+  rows and fractions that round to the same displayed value. Check that a
+  callable interval cannot resolve an absent or ambiguous panel reference.
 - `build_prs_distributions.py` over a fixture panel (with some samples missing a variant,
   mean-imputed identically) → a known raw score maps to the hand-computed percentile (the
   panel median → ~50th even with imputation); the right superpopulation lattice is
@@ -491,17 +720,6 @@ precompute is a per-genome step (run on upload / when the catalog changes), not 
 - **Fixture parity:** the test fixture builds its `prs.db` from `build_prs_models.SCHEMA`
   (the same DDL prod uses), and a parity check asserts each table's `PRAGMA table_info`
   matches the build script's output — a fixture can't pass while diverging from prod shape.
-
-## Potential improvements (not in scope for the first build)
-
-- **Best-per-trait collapse.** "All scores" means a popular trait (CAD, T2D) appears as
-  many near-duplicate `RiskFactor`s. The `topics` filter + pagination tame this *across*
-  traits but not *within* one. A later opt-in `best_per_trait` flag could collapse a
-  trait's scores to one lead `RiskFactor` (proposed rule: **highest coverage** per
-  `trait_efo`, with the folded `score_id`s named in a note — modelled on the existing
-  LD-clump collapse, `_collapse_clumps`). **Deliberately deferred:** the first build
-  returns all scores, ordered and paginated; revisit only if the redundancy proves
-  unwieldy in practice.
 
 ## Resolved decisions
 
@@ -522,11 +740,9 @@ precompute is a per-genome step (run on upload / when the catalog changes), not 
 - **Percentile is relative to the reference panel** (1000G), not an absolute or clinical
   risk; a 90th-percentile PRS is "high vs this panel," not a diagnosis. Informational
   only, not a medical device (§17.C).
-- **Low coverage leans on imputation.** Missing variants are mean-imputed at the
-  population expected dosage, so a low-`coverage` score's percentile rests largely on
-  population averages rather than this genome — `low_coverage` flags it, and below
-  `min_coverage` the score is dropped entirely. Imputation keeps the percentile
-  *comparable*; it does not make a sparsely-covered score *reliable*.
+- **A raw score can contain assumptions.** The evidence counts let a reader
+  distinguish measured calls, reference inference and fallback terms. A
+  withheld percentile gives no evidence about the person's rank.
 - No PRS **distribution generation at query time / per user** (§17.C, as narrowed) — the
   panel build is offline and static; query time only *reads* `prs_distributions`.
 - No live PGS Catalog / GWAS Catalog / panel calls at query time — all network access is

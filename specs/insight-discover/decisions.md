@@ -2,6 +2,40 @@
 
 Every decision here is binding for all later agents.
 
+## 2026-12-20 — PGx provenance and continuations
+
+Apply [claim-evidence D23(b)](../claim-evidence/decisions.md) in the shared
+PGx source before ranking either deck. A qualifying result supported entirely
+by inferred sites has grade B, no action and an explicit inference label.
+Do not promote undetermined or inconsistent evidence. Bind highlights and
+actionable pages to PGx policy version 1 alongside the bundle and coverage
+generation. Reject earlier continuations even when order and IDs match and
+there is no PRS revision. Restart from the first page. Unrelated pages
+retain their existing bindings. Domain approval remains open.
+
+## 2026-12-20 — exact support for tied grades
+
+Two eligible scores with the same grade can both display coverage 0.9907.
+The score with 107 of 108 supported sites beats the one with 106 of 107
+because 107 × 107 exceeds 106 × 108 by one. This remains true when the
+winner is central and its sibling is extreme. Both raw ranks remain
+inspectable. Select the lower ID only when the exact fractions agree.
+Discard PRS policy version 1 pages and restart with version 2.
+
+## 2026-12-20 — provisional PRS selection rule
+
+[Evidence policy §2](../plans/evidence-policy.md#2-prs-rank-and-promotion)
+governs raw ranks, stable classes and exclusion before grading or collapse.
+A synthetic score with 19 of 20 sites supported has raw sum 43 and rank 100.
+Its unresolved weight permits sum 31 and rank 50. Exclude that score on
+this panel and allow a stable sibling to represent the trait. Preserve
+the original rank, a reason and the outside-range warning for inspection.
+
+Use eligible collapsed traits as the base-rate denominator before applying
+the grade filter. The historical calibration below predates this rule.
+Approval of the cutoffs, fixed supplied reference dosages, interpretation
+and broader performance claims remains with product and domain owners.
+
 ## 2026-12-10 — spec round
 
 - **Q:** Should this feature's spec and plan cover the MCP SDK bump?
@@ -44,7 +78,6 @@ Measured with the deployed code's own internals (`_infer_ancestry`, `_query_find
 `_polygenic_scores`) and the spec's grade rules. These numbers describe one genome; use
 them as a sanity check, not as constants.
 
-- Ancestry: EUR, confidence 1.0 (10,855 markers).
 - Carried SNPedia genotype findings: 1,445; with magnitude >= 1: 431. **No genoset fired**
   for this genome, so genoset paths must be exercised by fixtures, not assumed from data.
 - Citation coverage: 9,971 distinct cited PMIDs, 9,921 (99.5%) present in the per-genome
@@ -58,7 +91,7 @@ them as a sanity check, not as constants.
     would be 28 candidates (B: 22).
   - `good_news`: 93 candidates; A 43 [39], B 62 [54], C 88 [78], D 93 [82].
   - `risks`: 267 candidates; A 124 [104], B 184 [154], C 250 [210], D 267 [224].
-- Polygenic scores: 2,051 scores with coverage >= 0.9, all with a EUR percentile; 65
+- Polygenic scores: 2,051 scores with coverage >= 0.9, all with a percentile; 65
   `homref_sensitive` dropped; 1,986 scores collapse to 404 traits. In the 5% tails: 44
   traits, against 40.4 expected by chance. So being in a tail is, in aggregate, exactly
   what chance predicts; `base_rate` is essential, not decoration.

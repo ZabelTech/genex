@@ -46,3 +46,6 @@ pubmed_all.sqlite
 
 # Claude Code local config + runtime state (machine-local, not project code)
 .claude/
+
+# Local test evidence
+/test-results/

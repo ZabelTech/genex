@@ -1,0 +1,38 @@
+{
+  "source": "Genex synthetic placement worksheet",
+  "version": 1,
+  "contract": "specs/plans/release-readiness.plan.md PLACE at 26e7da9c94f6a0bf3e49b4cc6eaa10ef15e7c3c7",
+  "assembly_labels": "GRCh37",
+  "samples": 1,
+  "source_calls": 3,
+  "excluded_from_pass": [["chr2", 107, "LowQual"]],
+  "excluded_queries": [],
+  "calls": {
+    "chr1:103": ["G", "T", "0/1", 32, 60],
+    "chr2:103": ["G", "T", "1/1", 10, 50]
+  },
+  "boundaries": {
+    "chr2:98": ["not_found", null],
+    "chr2:99": ["no_coverage", 9],
+    "chr2:101": ["no_coverage", 9],
+    "chr2:102": ["homozygous_reference", 10],
+    "chr2:104": ["homozygous_reference", 10],
+    "chr2:105": ["not_found", null],
+    "chr2:106": ["homozygous_reference", 31],
+    "chr2:107": ["filtered", null],
+    "chr2:108": ["homozygous_reference", 31],
+    "chr2:109": ["no_coverage", 0],
+    "chr2:110": ["no_coverage", 1],
+    "chr2:111": ["homozygous_reference", 10],
+    "chr2:112": ["not_found", null]
+  },
+  "placements": {
+    "rs901": {"sites": ["2:102", "ChR2:102", "2:102"], "alt": "A", "expected": ["homozygous_reference", 10]},
+    "rs902": {"sites": ["chr1:102", "2:102"], "alt": "A", "expected": ["insufficient_evidence", null]},
+    "rs903": {"sites": ["1:102", "chr2:101"], "alt": "A", "expected": ["insufficient_evidence", null]},
+    "rs904": {"sites": ["chr1:102", "2:105"], "alt": "A", "expected": ["insufficient_evidence", null]},
+    "rs905": {"sites": ["chr1:102", "2:107"], "alt": "A", "expected": ["insufficient_evidence", null]},
+    "rs906": {"sites": ["1:102", "chr1:102", "2:103"], "alt": "A", "expected": ["insufficient_evidence", null]},
+    "rs907": {"sites": ["1:103", "chr2:103", "2:103"], "alt": "T", "expected": ["variant", ["chr1:103", "chr2:103"]]}
+  }
+}

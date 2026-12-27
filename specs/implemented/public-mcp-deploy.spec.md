@@ -48,16 +48,18 @@ surfaces, because the clients differ:
 - **The browser upload UI** can't put an `Authorization: Bearer` header on a normal
   navigation, so bearer-only verification doesn't secure it. **Built** (`auth_server.py`
   `WebappSessionMiddleware` + `/login`/`/logout`, wired in `webapp.py`): a first-party
-  **session login** against the same fixed credential sets a signed cookie, and the gate
-  admits a request with **either a valid session cookie or a bearer token** — so the
-  browser UI and MCP/CLI clients are both covered by one gate.
+  **session login** against the same fixed credential sets a signed cookie. The gate
+  admits **every request with a valid session cookie, and GET/HEAD with a bearer token**.
+  Each connected AI app holds a bearer and is promised read access, so uploading and
+  clearing take the owner's session.
 
 This gate wraps the whole app: every path except `/health`, the login pages, and the
 auth bootstrap (`/.well-known/*`, `/authorize`, `/token`, and `/mcp` which keeps its own
 bearer gate) requires auth; an unauthenticated **browser** GET is **redirected to
 `/login`**, a programmatic request gets `401`. It self-bypasses when
-`GENOSCOPE_REQUIRE_AUTH=0` (local single-user), so the existing local experience is
-unchanged. (`tests/test_webapp_auth.py`.)
+`GENOSCOPE_REQUIRE_AUTH=0` (local single-user). Any website open on the same computer can
+reach such a server, so it then answers `403` to a request with a foreign `Origin` and to a
+domain name in `Host`. Localhost and IP addresses work. (`tests/test_auth_wiring.py`.)
 
 ## 2. Data + tooling — volume and image both grow
 
@@ -78,17 +80,23 @@ unchanged. (`tests/test_webapp_auth.py`.)
 - Budget a **~64 GB+ volume**: ~34 GB static + headroom for uploads and the full-text
   bundles (the `_make_tgz` path can produce tens of GB).
 
-## 3. Fly topology — bigger, always-on, single machine
+## 3. Fly topology — one machine per app, with idle stop
 
 - **Dockerfile**: `webapp/` + `mcp_server/` + the annotation/literature tooling; run
   `uvicorn webapp:app --host 0.0.0.0 --port 8080`.
 - **Machine size**: annotation is CPU/RAM-heavy and **multi-hour**; size for a real
   `bcftools` pass + the literature fetch — not the "one small machine" of the slim plan.
-- **Single machine, always on.** Two in-memory states force this: FastMCP's
-  streamable-HTTP session manager **and** the webapp's job registry (`_jobs`). Set
-  `min_machines_running = 1` and **no scale-to-zero** — a scale-down mid-annotation
-  would kill a running job. `uploads/` on the volume + `_recover_jobs_from_disk()` lets
-  the registry survive a restart.
+- **One machine per app.** The checked-in `fly.toml` supersedes this spec's
+  original always-on guidance. It sets `auto_stop_machines = "stop"`,
+  `auto_start_machines = true` and `min_machines_running = 0`. During annotation
+  or PRS refresh, the app sends best-effort public `/health` requests through
+  the Fly proxy every minute by default.
+- **Restart recovery.** FastMCP sessions and the webapp's job registry are in
+  memory. Status and downloads recover published jobs from the `uploads/`
+  volume. A newer incomplete upload can appear in the web status UI with an
+  error and no downloads. Automatic MCP selection continues to serve the
+  newest published genome. Reprocess interrupted annotations from the original
+  VCF and any supplied coverage BED. See the [deployment guide](../../DEPLOY.md).
 - Long jobs don't fight Fly request timeouts: `/upload` returns **202** and the pipeline
   runs as a background subprocess (existing webapp design), so the HTTP request is
   short-lived.
@@ -99,6 +107,11 @@ unchanged. (`tests/test_webapp_auth.py`.)
   resource-server side (`GENOSCOPE_OAUTH_ISSUER`/`_JWKS_URL`/`_RESOURCE` pointed at our
   own URL, `GENOSCOPE_ALLOWED_SUBJECTS`); and `NCBI_EMAIL`/`NCBI_API_KEY` for the
   literature pipeline. **Never** set the `GENOSCOPE_REQUIRE_AUTH` bypass.
+- **Credential lifetimes.** `fly.toml` enables the refresh grant. Genoscope's
+  source default is off. The browser session cookie defaults to eight hours,
+  the OAuth access token to one hour in either refresh mode, and the static
+  refresh token to 30 days when issued. See the
+  [lifetime overrides](../../DEPLOY.md#credential-lifetimes).
 
 ## 4. Security hardening (inbound, expanded for upload)
 
@@ -114,9 +127,10 @@ unchanged. (`tests/test_webapp_auth.py`.)
   job — revises the slim plan's "no runtime external calls" (true for MCP queries, not
   for annotation). The `pmids` phase can resolve locally against the seeded
   litvar/snpedia maps (no NCBI); `metadata`/`fulltext` hit NCBI.
-- Run uvicorn **non-root**; reference/corpus mounted **read-only**, `uploads/` writable;
-  **request logging on** (audit: subject + tool + rsIDs); **rate-limit/shield** (Fly
-  limits or Cloudflare). Per-MCP-call payload is already bounded by
+- Run uvicorn **non-root** with reference and corpus mounted **read-only**
+  and `uploads/` writable. Keep [[usage-logging]] at its metadata-only default.
+  Password guessing is throttled in the app ([[self-hosted-oauth-as]]).
+  Apply other rate limits through Fly or Cloudflare. Per-call payload is bounded by
   [[response-size-limit]].
 - Re-check that `query_findings` content and `genome://literature/{pmid}` expose only
   what a remote connector should see.
@@ -137,7 +151,7 @@ unchanged. (`tests/test_webapp_auth.py`.)
 ## 6. Open decisions
 
 - ~~Browser session vs CLI-only upload~~ — *resolved & built* (§1): a session-cookie
-  login plus bearer, one gate admitting either.
+  login for everything, a bearer for reading.
 - **`uploads/` retention / volume size** — how many genomes + full-text bundles to keep.
 - **Seed reference data vs first-run auto-download** (~25 GB either way).
 - **Single-genome semantics:** `genome_db_path()` serves the *newest* upload, so a new

@@ -5,9 +5,12 @@ a union and the structured error payload (§7/§13) is preserved."""
 
 from __future__ import annotations
 
-from typing import ClassVar
+from typing import ClassVar, Literal
 
 from pydantic import BaseModel, Field, PrivateAttr
+
+from .score_stability import SelectionBlock
+from .scoring import MIN_SUPPORTED_PERCENT, RankBlock
 
 
 class ErrorOut(BaseModel):
@@ -23,7 +26,7 @@ class Capped(BaseModel):
     response-size cap (response-size-limit spec). A subclass declares its sheddable
     list (`LIST_FIELD`) and, if it has a per-page count to keep in sync, `COUNT_FIELD`
     (`total_matches` always stays the true full count and is never touched). When a
-    response is over budget, `tool_guard` calls `cap()`, which drops trailing items;
+    response is over budget, `Page.fit` or the unpaged `cap()` drops trailing items;
     `truncated`/`truncation` surface that so it's never a silent drop (Rule 11).
 
     `_cap_exempt` marks an exact by-id result (e.g. search_literature(pmid=...)) the
@@ -42,8 +45,12 @@ class Capped(BaseModel):
     LIST_FIELD: ClassVar[str | None] = None
     COUNT_FIELD: ClassVar[str | None] = None
     _cap_exempt: bool = PrivateAttr(False)
+    _page_order: bytes = PrivateAttr(default=b"")
 
-    def cap(self, budget: int, offset: int = 0):
+    def page_hook(self, call: str) -> None:
+        """Adjust tool-specific fields for a page with more results."""
+
+    def cap(self, budget: int, offset: int = 0) -> object | None:
         """Shed trailing items from the declared list until the serialized JSON is
         ≤ `budget`. Returns None when it fits — leaving the model trimmed with
         `truncated`/`truncation` set, the note naming the resume offset (`offset` +
@@ -106,6 +113,10 @@ class VariantOut(BaseModel):
     chrom: str
     pos: int
     rsid: str | None = None
+    submitted_id: str | None = Field(default=None, description="Submitted identifier, unverified.")
+    rsid_status: Literal["matched", "unmatched", "unverified"] = "unverified"
+    rsid_source: str | None = None
+    rsid_bundle: str | None = None
     ref: str
     alt: str
     gt: str | None = None
@@ -123,8 +134,9 @@ class VariantsOut(Capped):
     # Coverage disambiguation (mcp.spec.md §7.2): "variant" when matches are
     # present; on a no-variant lookup the callable_regions track resolves it to
     # "homozygous_reference" (callable, matches the reference) or "no_coverage" (the
-    # site wasn't reliably sequenced — we don't know). Absent track / uncovered site
-    # stays a not_found error, never a fabricated negative.
+    # site wasn't reliably sequenced). "filtered" and "estimated_coverage" also
+    # leave the genotype unresolved, as does "deleted" (a called deletion from upstream
+    # covers the site). An uncovered site stays a not_found error.
     status: str = "variant"
     region_mean_dp: float | None = None
     # Build provenance (mcp.spec.md §8): query_build echoes the requested
@@ -186,13 +198,12 @@ class Finding(BaseModel):
     pub_types: list[str] | None = None
     # Intrinsic evidence strength from <PublicationType> (1..4; 4 = meta-analysis/
     # systematic review, 1 = no qualifying signal). A returned field the model
-    # weighs — NOT a hidden multiplier (evidence-tier.spec.md §3). None when the
-    # build hasn't run (column absent) — graceful degradation, no fabricated tier.
+    # weighs — NOT a hidden multiplier (evidence-tier.spec.md §3). None if unknown.
     evidence_tier: int | None = None
     evidence_label: str | None = None      # plain-words label of evidence_tier
     # type='pmid' only: whether the corpus marks the cited paper retracted. Carried for
     # the same reason as Article.retracted -- since 2026-12-14 these are returned rather
-    # than dropped, so the label must come with them. None when the column is absent.
+    # than dropped, so the label must come with them. None if unknown.
     retracted: bool | None = None
 
     # LD clumping (mcp.spec.md §7.2; snpedia findings only — odds ratios that share a
@@ -265,7 +276,7 @@ class Article(BaseModel):
     # PMID fetch or in the LIKE fallback; more negative = more relevant.
     score: float | None = None
     # Intrinsic evidence strength from <PublicationType> (1..4; see Finding).
-    # None when the build hasn't populated the column (graceful degradation).
+    # None when this paper has no recorded tier.
     evidence_tier: int | None = None
     evidence_label: str | None = None
     # Whether the corpus marks this paper retracted. Since `include_retracted` defaults
@@ -273,7 +284,7 @@ class Article(BaseModel):
     # dropped, so the label has to travel with it: `retracted_excluded` goes to 0
     # exactly when they are included, and an unmarked retraction would be served with a
     # title, an abstract and an `evidence_tier` saying how strong the evidence is.
-    # None when build_pubtypes.py has not added the column (graceful degradation).
+    # None when the status of this paper is unknown.
     retracted: bool | None = None
 
     def by_id_hint(self) -> str:
@@ -293,7 +304,8 @@ class LiteratureOut(Capped):
     # silent drop; evidence-tier.spec.md §3). include_retracted=True keeps them.
     retracted_excluded: int = 0
     # In-band nudge on a zero-result query: reformulate a lay term to formal MeSH
-    # vocabulary and retry (see mesh-entry-expansion.spec).
+    # vocabulary and retry (see mesh-entry-expansion.spec). Without any cached full
+    # text it names that cause instead, because no wording could match.
     suggestion: str | None = None
     next: list[str] = []
 
@@ -323,33 +335,63 @@ class PrsValidation(BaseModel):
     note: str
 
 
+class PrsEvidence(BaseModel):
+    """The first five counts partition mapped sites. Only observed calls and
+    references inferred from supplied callable intervals support a rank.
+    Estimated depth marks a subset of unsupported sites. Filtered, uncovered
+    and unresolved split sites are subsets of the imputed or unusable terms.
+    Unusable sites include those that the reference panel cannot score. They
+    count for neither side. Unknown filter status marks observed sites where the direct database
+    lacks FILTER metadata.
+    """
+    observed: int
+    supplied_reference: int
+    assumed: int
+    imputed: int
+    unusable: int
+    estimated: int
+    filtered: int
+    no_coverage: int
+    unresolved_split: int
+    unknown_filter: int  # observed sites missing FILTER metadata in a direct database
+
+
+RankWithheldReason = RankBlock | Literal["no_reference_distribution", "reference_distribution_outdated"]
+
+
 class RiskFactor(BaseModel):
-    """One published PGS Catalog score evaluated against this genome. `raw_score` is
-    `Σ wᵢ·dosageᵢ` over the model's variants (OR/HR weights summed in log space). The
-    genome is variant-only, so an uncalled site is scored as homozygous-reference when the
-    1000G panel knows the site (counted in variants_used, same observation model as the
-    panel) and mean-imputed at `2·effect_allele_freq` otherwise — never dropped, so the
-    score spans the full mapped variant set and is comparable to the panel distribution.
-    `coverage` = variants_used / variants_total (the published variants_number) — the
-    honest reliability signal. `percentile` is the standing within `reference_population`'s 1000G
-    distribution, or null when no distribution is present (`no_reference_distribution`)."""
+    __doc__ = f"""One published score. The raw sum includes assumed and imputed terms.
+    Coverage divides observed plus supplied-reference sites by the published
+    count, before rounding. A percentile needs {MIN_SUPPORTED_PERCENT}% support and a current panel.
+    A rank alone does not qualify a score for selection. Selection needs a stable
+    tail or central class over the likely range of unresolved dosages and known
+    weights for the full model. Supplied reference dosages are provisionally fixed. Inspect
+    selection_excluded_reason separately from rank_withheld_reason.
+    """
+    _possible_grade: str | None = PrivateAttr(default=None)
+    _assured_grade: str | None = PrivateAttr(default=None)
+    _direction_disputed: bool = PrivateAttr(default=False)
     score_id: str
     trait_reported: str | None = None
     trait_efo: str | None = None
     topics: list[str] = []
     weight_type: str | None = None
     raw_score: float
-    variants_used: int          # observed (genuinely called), not imputed
-    variants_mapped: int        # rows ingested into prs_models for this score
-    variants_total: int         # the published variants_number (coverage denominator)
-    coverage: float
+    variants_used: int
+    variants_mapped: int
+    variants_total: int | None
+    coverage: float | None
+    evidence: PrsEvidence
+    rank_withheld_reason: RankWithheldReason | None = None
+    selection_eligible: bool = False
+    selection_excluded_reason: SelectionBlock | None = None
     percentile: float | None = None
     reference_population: str | None = None
     ancestry_flag: str | None = None   # "reference_population_mismatch" when applicable
     caveats: list[str] = []            # "low_coverage", "no_reference_distribution",
-    # "palindromic", or "homref_sensitive" (an extreme percentile that may be a hom-ref-
-    # assumption artifact: a reference-allele-dominated score on a genome with no coverage
-    # track, so uncalled sites are assumed hom-ref rather than imputed), or
+    # "estimated_coverage" (interpolated depth), "palindromic", or "homref_sensitive"
+    # (an extreme percentile that may reflect assumed reference genotypes when
+    # coverage is absent or estimated), or
     # "platform_sensitive" (an extreme percentile on a score whose effect allele is the
     # reference allele at >=95% of sites: effectively an ALT-allele count, sensitive to
     # calling differences between the user's platform and the low-coverage reference
@@ -358,9 +400,9 @@ class RiskFactor(BaseModel):
     # scoring code; the percentile is withheld until they are rebuilt), or (only when the
     # PGS Catalog performance data is built) "no_published_evaluation" /
     # "not_evaluated_in_population" (the person's superpopulation was never evaluated).
-    # Every token here is registered in tools._PRS_CAVEAT_CAP with the grade cap its
+    # Every token here is registered in trait_rules.PRS_CAVEAT_CAP with the grade cap its
     # meaning justifies: at most C where the published evidence is weak or this genome's
-    # reading of the score is unreliable, no cap for "palindromic", and D for the two that
+    # reading of the score is unreliable, no cap for "palindromic", and D for those that
     # leave no percentile at all. A token NOT in that table is graded D, fail closed —
     # that net is for a caveat from data or from unclassified code, never for one this
     # server writes.
@@ -370,8 +412,11 @@ class RiskFactor(BaseModel):
 
 
 class PrsOut(Capped):
+    _revision: str | None = PrivateAttr(default=None)
     LIST_FIELD: ClassVar[str | None] = "factors"  # response-size-limit spec
     total_matches: int
+    disputed_traits: int = 0
+    ranked_excluded: int = 0  # full matching set, before collapse or paging
     factors: list[RiskFactor]
     next: list[str] = []
     notes: list[str] = []
@@ -449,6 +494,9 @@ class AncestrySummary(BaseModel):
 class AnnotationSummary(BaseModel):
     snpedia: SnpediaCounts | None
     polygenic_scores_evaluated: int | None
+    polygenic_scores_withheld: int | None
+    polygenic_scores_ranked_excluded: int | None = None
+    polygenic_scores_disputed_traits: int | None = None
     literature_articles: int | None
     ancestry: AncestrySummary | None
 
@@ -605,6 +653,7 @@ class BaseRate(BaseModel):           # polygenic_extremes only
 
 
 class DiscoverOut(Capped):
+    _revision: str | None = PrivateAttr(default=None)
     LIST_FIELD: ClassVar[str | None] = "insights"
     total_matches: int               # eligible insights after clumping/collapse, before paging
     lens: str
@@ -621,7 +670,11 @@ class DiscoverOut(Capped):
     # capping never sheds it.
     next: list[str] = []
 
-    def cap(self, budget: int, offset: int = 0):
+    def page_hook(self, call: str) -> None:
+        if not any(i.kind == "polygenic_score" for i in self.insights):
+            self.base_rate = None
+
+    def cap(self, budget: int, offset: int = 0) -> object | None:
         """Shed trailing insights like the base class, then drop `base_rate` if no
         polygenic insight survived (claim-evidence D30). `base_rate` exists to be read
         AGAINST the extreme percentiles on the page; left behind alone it is a statement

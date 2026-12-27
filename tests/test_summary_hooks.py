@@ -30,16 +30,24 @@ except ImportError:  # pragma: no cover — `python -m unittest tests.test_summa
                                      _build_prs, _spec, budget, build_world, run, use)
 
 import build_genome_summary
-from mcp_server import config, tools
+from tests.test_variant_identity import CATALOG_SCHEMA
+from tests.interface_contract import next_args
+from mcp_server import findings, literature
+from mcp_server import ancestry_inference, availability, retrieval, summary_checks, trait_panel
+from mcp_server import config, prs_store
 from mcp_server.app import mcp
-from mcp_server.schemas import (AncestrySummary, ErrorOut, Finding, GenomeSummaryOut)
-from mcp_server.tools import (_TIER_LABEL, STATS_VERSION, X_RATIO_FEMALE_MIN,
-                              X_RATIO_MALE_MAX, Y_CALLS_MALE_MIN, _fold_stats,
-                              _genome_summary, _rarity_phrase, _sex_check,
-                              _variant_stats, _wikitext_to_text, discover,
-                              genome_summary, infer_ancestry, polygenic_scores,
+from mcp_server.errors import NotFound
+from mcp_server.schemas import AncestryOut, AncestrySummary, ErrorOut, Finding, GenomeSummaryOut, VariantCounts
+from mcp_server.retrieval import TIER_LABEL
+from mcp_server.summary_checks import (NO_RSID_NOTE, X_RATIO_FEMALE_MIN, X_RATIO_MALE_MAX,
+                                       Y_CALLS_MALE_MIN, sex_check)
+from mcp_server.findings import _wikitext_to_text
+from mcp_server.rarity import rarity_phrase
+from mcp_server.tools import (discover, genome_summary, infer_ancestry, polygenic_scores,
                               query_findings, query_variant, search_literature)
+from mcp_server.variant_stats import STATS_VERSION, fold_stats, variant_stats
 from mcp_server.vocabulary import list_vocabulary
+from tests import stamp_coverage
 
 _TOOLS = {"query_variant": query_variant, "query_findings": query_findings,
           "infer_ancestry": infer_ancestry, "search_literature": search_literature,
@@ -76,26 +84,20 @@ def _all_strings(model) -> list[str]:
 
 
 # ─── small genome builder ────────────────────────────────────────────────────
-def make_genome(path, rows, dpgq=True, meta=None):
-    """rows: (chrom, pos, rsid, ref, alt, gt, dp, gq). `meta`: dict, or None for no
-    `meta` table at all (as in every discover fixture)."""
+def make_genome(path, rows, meta=None):
+    """Use the upload schema even when the VCF has no quality measurements."""
     c = sqlite3.connect(path)
-    extra = ", dp INTEGER, gq INTEGER" if dpgq else ""
-    c.executescript(f"""
+    c.executescript("""
         CREATE TABLE variants (id INTEGER PRIMARY KEY, chrom TEXT, pos INTEGER,
-            rsid TEXT, ref TEXT, alt TEXT, qual REAL, filter TEXT, gt TEXT{extra}, info TEXT);
-        CREATE INDEX idx_variants_pos ON variants(chrom,pos);""")
-    for chrom, pos, rsid, ref, alt, gt, dp, gq in rows:
-        if dpgq:
-            c.execute("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt,dp,gq) "
-                      "VALUES (?,?,?,?,?,60,'PASS',?,?,?)",
-                      (chrom, pos, rsid, ref, alt, gt, dp, gq))
-        else:
-            c.execute("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt) "
-                      "VALUES (?,?,?,?,?,60,'PASS',?)", (chrom, pos, rsid, ref, alt, gt))
-    if meta is not None:
-        c.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
-        c.executemany("INSERT INTO meta VALUES (?,?)", list(meta.items()))
+            rsid TEXT, ref TEXT, alt TEXT, qual REAL, filter TEXT, gt TEXT,
+            dp INTEGER, gq INTEGER, info TEXT);
+        CREATE INDEX idx_variants_pos ON variants(chrom,pos);
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);""")
+    c.executescript(CATALOG_SCHEMA)
+    c.executemany("INSERT INTO variants(chrom,pos,rsid,ref,alt,qual,filter,gt,dp,gq) "
+                  "VALUES (?,?,?,?,?,60,'PASS',?,?,?)", rows)
+    values = {"build": "GRCh37", "total_variants": str(len(rows)), **(meta or {})}
+    c.executemany("INSERT INTO meta VALUES (?,?)", values.items())
     c.commit()
     c.close()
 
@@ -164,10 +166,10 @@ def _edge_rows():
     for chrom, key in (("chrX", "X"), ("X", "X"), ("chrx", "X"), ("chrY", "Y"), ("Y", "Y")):
         for (lo, hi) in _PARS[key]:
             for pos in (lo - 1, lo, hi, hi + 1):            # edges of each window
-                rows.append((chrom, pos, f"rsE{pos}", "A", "G", "0/1", 30, 60))
-        rows.append((chrom, 5_000_000, "rsH", "A", "G", "1", 30, 60))   # haploid, non-PAR
-        rows.append((chrom, 6_000_000, "rsN", "A", "G", "./.", 30, 60))  # no-call
-        rows.append((chrom, 7_000_000, "rsA", "C", "T", "1/1", 30, 60))
+                rows.append((chrom, pos, f"rs70{pos}", "A", "G", "0/1", 30, 60))
+        rows.append((chrom, 5_000_000, "rs701", "A", "G", "1", 30, 60))   # haploid, non-PAR
+        rows.append((chrom, 6_000_000, "rs702", "A", "G", "./.", 30, 60))  # no-call
+        rows.append((chrom, 7_000_000, "rs703", "C", "T", "1/1", 30, 60))
     return rows
 
 
@@ -181,8 +183,8 @@ class VariantStatsTests(unittest.TestCase):
         make_genome(cls.path, cls.rows)
         with closing(sqlite3.connect(cls.path)) as c:
             c.row_factory = sqlite3.Row
-            cls.stats = _variant_stats(c)
-        cls.counts, cls.sx, cls.quality, cls.notes = _fold_stats(cls.stats)
+            cls.stats = variant_stats(c)
+        cls.counts, cls.sx, cls.quality = fold_stats(cls.stats, no_rsid_note=NO_RSID_NOTE)
         cls.o = _oracle(cls.rows)
 
     @classmethod
@@ -220,7 +222,7 @@ class VariantStatsTests(unittest.TestCase):
         c = self.counts
         self.assertEqual(c.hom_ref_rows, 2)      # one '0/0' and one '0|0'
         # neither het nor other_gt: other_gt holds only haploid + no-call rows
-        self.assertEqual(c.other_gt, 10)         # 'rsH' and './.' on each of 5 X/Y names
+        self.assertEqual(c.other_gt, 10)         # 'rs701' and './.' on each of 5 X/Y names
         self.assertEqual(c.haploid, 5)
 
     def test_star_dot_n_alleles_are_indel_other_not_transversions(self):
@@ -230,7 +232,7 @@ class VariantStatsTests(unittest.TestCase):
         make_genome(p, rows)
         with closing(sqlite3.connect(p)) as c:
             c.row_factory = sqlite3.Row
-            cnt, *_ = _fold_stats(_variant_stats(c))
+            cnt, *_ = fold_stats(variant_stats(c), no_rsid_note=NO_RSID_NOTE)
         self.assertEqual((cnt.snv, cnt.indel_other, cnt.transitions, cnt.transversions),
                          (1, 3, 0, 1))
 
@@ -241,7 +243,7 @@ class VariantStatsTests(unittest.TestCase):
         make_genome(p, rows)
         with closing(sqlite3.connect(p)) as c:
             c.row_factory = sqlite3.Row
-            cnt, _sx, q, _n = _fold_stats(_variant_stats(c))
+            cnt, _sx, q = fold_stats(variant_stats(c), no_rsid_note=NO_RSID_NOTE)
         self.assertEqual(cnt.ti_tv, 2.0)
         self.assertEqual((q.mean_dp, q.mean_gq), (11.0, 20.3))   # 20.333.. -> 1 decimal
         self.assertEqual((q.rows_with_dp, q.rows_with_gq), (3, 3))
@@ -252,26 +254,23 @@ class VariantStatsTests(unittest.TestCase):
         make_genome(p, [("1", 1, "rs1", "A", "G", "0/1", 1, 1)])
         with closing(sqlite3.connect(p)) as c:
             c.row_factory = sqlite3.Row
-            cnt, *_ = _fold_stats(_variant_stats(c))
+            cnt, *_ = fold_stats(variant_stats(c), no_rsid_note=NO_RSID_NOTE)
         self.assertIsNone(cnt.ti_tv)
 
-    def test_missing_dp_gq_columns_give_null_means_and_fixed_notes(self):
+    def test_missing_dp_gq_values_give_null_means(self):
         p = os.path.join(self.tmp, "nodpgq.db")
-        make_genome(p, [("1", 1, "rs1", "A", "G", "0/1", None, None)], dpgq=False)
+        make_genome(p, [("1", 1, "rs1", "A", "G", "0/1", None, None)])
         with closing(sqlite3.connect(p)) as c:
             c.row_factory = sqlite3.Row
-            _c, _sx, q, notes = _fold_stats(_variant_stats(c))
+            _c, _sx, q = fold_stats(variant_stats(c), no_rsid_note=NO_RSID_NOTE)
         self.assertEqual((q.mean_dp, q.mean_gq, q.rows_with_dp, q.rows_with_gq),
                          (None, None, 0, 0))
-        self.assertEqual(notes, [
-            "the genome has no dp column; mean read depth is not available",
-            "the genome has no gq column; mean genotype quality is not available"])
 
     def test_stats_are_json_safe_and_versioned(self):
         back = json.loads(json.dumps(self.stats))
         self.assertEqual(back["stats_version"], STATS_VERSION)
         self.assertEqual(back["row_count"], len(self.rows))
-        self.assertEqual(_fold_stats(back)[0], self.counts)
+        self.assertEqual(fold_stats(back, no_rsid_note=NO_RSID_NOTE)[0], self.counts)
         self.assertTrue(all(c["par"] is None or set(c["par"]) == {"n", "het", "homalt", "hap"}
                             for c in back["chroms"]))
 
@@ -293,7 +292,7 @@ class VariantStatsTests(unittest.TestCase):
             if s != out.variants.no_rsid_note:
                 self.assertNotIn("novel", low)
                 self.assertNotIn("private mutation", low)
-        for f in (tools.VariantCounts, GenomeSummaryOut):
+        for f in (VariantCounts, GenomeSummaryOut):
             self.assertNotIn("carries", json.dumps(f.model_json_schema()).lower()
                              .replace("carried", ""))
 
@@ -318,52 +317,52 @@ class SexCheckTests(unittest.TestCase):
     def test_boundaries_use_named_constants(self):
         eps = 0.01
         below = X_RATIO_MALE_MAX - eps
-        self.assertEqual(_sex_check(self.ratio_sx(below, Y_CALLS_MALE_MIN), "male").inferred,
+        self.assertEqual(sex_check(self.ratio_sx(below, Y_CALLS_MALE_MIN), "male").inferred,
                          "male")
-        self.assertEqual(_sex_check(self.ratio_sx(below, Y_CALLS_MALE_MIN - 1),
+        self.assertEqual(sex_check(self.ratio_sx(below, Y_CALLS_MALE_MIN - 1),
                                     "male").inferred, "undetermined")
-        at = _sex_check(self.ratio_sx(X_RATIO_MALE_MAX, Y_CALLS_MALE_MIN), "male")
+        at = sex_check(self.ratio_sx(X_RATIO_MALE_MAX, Y_CALLS_MALE_MIN), "male")
         self.assertEqual(at.x_het_ratio, X_RATIO_MALE_MAX)
         self.assertEqual(at.inferred, "undetermined")                 # strict <
-        self.assertEqual(_sex_check(self.ratio_sx(X_RATIO_FEMALE_MIN, 0), None).inferred,
+        self.assertEqual(sex_check(self.ratio_sx(X_RATIO_FEMALE_MIN, 0), None).inferred,
                          "female")                                    # >= is inclusive
-        self.assertEqual(_sex_check(self.ratio_sx(X_RATIO_FEMALE_MIN, Y_CALLS_MALE_MIN),
+        self.assertEqual(sex_check(self.ratio_sx(X_RATIO_FEMALE_MIN, Y_CALLS_MALE_MIN),
                                     None).inferred, "undetermined")
         for y in (0, Y_CALLS_MALE_MIN, 10 * Y_CALLS_MALE_MIN):
             mid = (X_RATIO_MALE_MAX + X_RATIO_FEMALE_MIN) / 2
-            self.assertEqual(_sex_check(self.ratio_sx(mid, y), None).inferred,
+            self.assertEqual(sex_check(self.ratio_sx(mid, y), None).inferred,
                              "undetermined")
 
     def test_bands_move_with_the_constants(self):
         """The decision is made through the named constants, not inline literals."""
         s = self.ratio_sx(0.5, Y_CALLS_MALE_MIN)
-        self.assertEqual(_sex_check(s, None).inferred, "undetermined")
-        with mock.patch.object(tools, "X_RATIO_MALE_MAX", 0.6):
-            self.assertEqual(_sex_check(s, None).inferred, "male")
-        with mock.patch.object(tools, "Y_CALLS_MALE_MIN", Y_CALLS_MALE_MIN + 1):
-            self.assertEqual(_sex_check(self.ratio_sx(0.1, Y_CALLS_MALE_MIN), None).inferred,
+        self.assertEqual(sex_check(s, None).inferred, "undetermined")
+        with mock.patch.object(summary_checks, "X_RATIO_MALE_MAX", 0.6):
+            self.assertEqual(sex_check(s, None).inferred, "male")
+        with mock.patch.object(summary_checks, "Y_CALLS_MALE_MIN", Y_CALLS_MALE_MIN + 1):
+            self.assertEqual(sex_check(self.ratio_sx(0.1, Y_CALLS_MALE_MIN), None).inferred,
                              "undetermined")
 
     def test_female_branch_with_no_ratio_does_not_raise(self):
         for sx in (_sx(a_het=0, a_homalt=0), _sx(), _sx(a_het=0, a_homalt=10)):
-            out = _sex_check(sx, "female")
+            out = sex_check(sx, "female")
             self.assertEqual((out.inferred, out.x_het_ratio), ("undetermined", None))
 
     def test_haploid_calls_count_as_called_not_zero_denominator(self):
-        out = _sex_check(_sx(x_hap=100, y=Y_CALLS_MALE_MIN), None)
+        out = sex_check(_sx(x_hap=100, y=Y_CALLS_MALE_MIN), None)
         self.assertEqual((out.inferred, out.x_het_ratio, out.x_haploid_calls),
                          ("male", 0.0, 100))
 
     def test_no_chrx_rows_is_none_not_undetermined(self):
-        self.assertIsNone(_sex_check(_sx(x_rows=0), "male").inferred)
+        self.assertIsNone(sex_check(_sx(x_rows=0), "male").inferred)
 
     def test_recorded_vs_inferred_consistency(self):
         male = self.ratio_sx(0.1, Y_CALLS_MALE_MIN)
-        self.assertIs(_sex_check(male, "Male").consistent, True)
-        self.assertIs(_sex_check(male, "f").consistent, False)
-        self.assertIsNone(_sex_check(male, None).consistent)
-        self.assertIsNone(_sex_check(male, "unknown").consistent)
-        self.assertIsNone(_sex_check(_sx(), "male").consistent)   # undetermined
+        self.assertIs(sex_check(male, "Male").consistent, True)
+        self.assertIs(sex_check(male, "f").consistent, False)
+        self.assertIsNone(sex_check(male, None).consistent)
+        self.assertIsNone(sex_check(male, "unknown").consistent)
+        self.assertIsNone(sex_check(_sx(), "male").consistent)   # undetermined
 
     def test_note_table_every_cell_exact(self):
         mismatch = ("inferred sex (male) differs from the recorded sex (female); the "
@@ -391,13 +390,13 @@ class SexCheckTests(unittest.TestCase):
                          "infer from"),
         ]
         for sx, rec, note in cases:
-            self.assertEqual(_sex_check(sx, rec).note, note, (rec, sx))
-        fem = _sex_check(self.ratio_sx(1.0, 0), "female")
+            self.assertEqual(sex_check(sx, rec).note, note, (rec, sx))
+        fem = sex_check(self.ratio_sx(1.0, 0), "female")
         self.assertEqual(fem.note, "inferred sex (female) matches the recorded sex")
 
 
 class SexScenarioTests(unittest.TestCase):
-    """End-to-end: fixture genome -> _variant_stats -> _fold_stats -> _sex_check (V3)."""
+    """End-to-end: fixture genome -> variant_stats -> fold_stats -> sex_check (V3)."""
 
     @classmethod
     def setUpClass(cls):
@@ -418,8 +417,8 @@ class SexScenarioTests(unittest.TestCase):
         make_genome(p, rows)
         with closing(sqlite3.connect(p)) as c:
             c.row_factory = sqlite3.Row
-            _c, sx, _q, _n = _fold_stats(_variant_stats(c))
-        return _sex_check(sx, recorded)
+            _c, sx, _q = fold_stats(variant_stats(c), no_rsid_note=NO_RSID_NOTE)
+        return sex_check(sx, recorded)
 
     def test_a_diploid_only_male_like(self):
         out = self.infer("a", ["1/1"] * 95 + ["0/1"] * 5, y_rows=Y_CALLS_MALE_MIN)
@@ -443,8 +442,8 @@ class SexScenarioTests(unittest.TestCase):
         make_genome(p, rows)
         with closing(sqlite3.connect(p)) as c:
             c.row_factory = sqlite3.Row
-            _c, sx, _q, _n = _fold_stats(_variant_stats(c))
-        out = _sex_check(sx, "female")
+            _c, sx, _q = fold_stats(variant_stats(c), no_rsid_note=NO_RSID_NOTE)
+        out = sex_check(sx, "female")
         self.assertEqual((out.inferred, out.x_het_ratio), ("undetermined", None))
         self.assertEqual(out.note, "recorded sex is female; the chrX/chrY signal is "
                                    "ambiguous, so it can neither confirm nor contradict it")
@@ -590,10 +589,11 @@ class DegradationTests(unittest.TestCase):
     def test_operational_error_is_raised_not_an_error_out(self):
         paths = build_world(os.path.join(self.tmp, "w"))
         with use(paths), mock.patch.object(
-                tools, "_carried_genotypes",
-                side_effect=sqlite3.OperationalError("database is locked")):
+                findings, "carried_genotypes",
+                side_effect=sqlite3.OperationalError("database is locked")) as carried:
             with self.assertRaises(sqlite3.OperationalError):
                 run(genome_summary())
+            carried.assert_called_once()
 
     def test_coverage_three_cases(self):
         out, paths = self.summary()
@@ -603,6 +603,7 @@ class DegradationTests(unittest.TestCase):
         with closing(sqlite3.connect(paths["genome"])) as c:
             c.execute("CREATE TABLE callable_regions (chrom TEXT, start INTEGER, "
                       "end INTEGER, status TEXT, mean_dp REAL)")
+            stamp_coverage(c)
             c.commit()
         with use(paths):
             empty = run(genome_summary())
@@ -660,7 +661,7 @@ class DegradationTests(unittest.TestCase):
                                  "differ from the scanned counts (total=2, no_rsid=1); "
                                  "the scanned counts are reported")
 
-    def test_no_meta_table_gives_subject_none_with_note(self):
+    def test_missing_subject_details_give_subject_none_with_note(self):
         out, _ = self.summary()
         self.assertIsNone(out.subject)
         self.assertIn("subject details are not recorded in this genome", out.notes)
@@ -706,18 +707,47 @@ class StoredStatsTests(unittest.TestCase):
         self.assertEqual(build_genome_summary.main(["--genome", self.genome]), 0)
         st = json.loads(self.stored()[0][0])
         self.assertEqual(st["stats_version"], STATS_VERSION)
-        stored = self.get()
+        with mock.patch("mcp_server.genome_summary.variant_stats",
+                        side_effect=AssertionError("valid cache triggered a live scan")):
+            stored = self.get()
         self.assertNotIn(self.LIVE, stored.notes)
         self.assertEqual(self.core(stored), self.core(live))
 
-    def test_no_meta_table_script_creates_one_row_and_rerun_replaces(self):
-        with closing(sqlite3.connect(self.genome)) as c:
-            self.assertIsNone(c.execute("SELECT 1 FROM sqlite_master WHERE name='meta'"
-                                        ).fetchone())
-        self.get()   # no OperationalError, no meta cross-check, no mismatch note
-        build_genome_summary.main(["--genome", self.genome])
-        build_genome_summary.main(["--genome", self.genome])
+    def test_one_row_with_empty_cached_contigs_reports_the_live_count(self):
+        self.paths["genome"] = os.path.join(self.tmp, "one-row.db")
+        damaged = {"stats_version": STATS_VERSION, "row_count": 1, "chroms": []}
+        make_genome(self.paths["genome"], [("chr1", 1, "rs1", "A", "G", "0/1", 10, 20)],
+                    {"genome_summary_stats": json.dumps(damaged)})
+        out = self.get()
+        self.assertEqual(out.variants.total, 1)
+        self.assertIn(self.LIVE, out.notes)
+
+    def test_impossible_subgroup_counts_use_the_live_result(self):
+        live = self.get()
+        self.assertEqual(build_genome_summary.main(["--genome", self.genome]), 0)
+        damaged = json.loads(self.stored()[0][0])
+        contig = damaged["chroms"][0]
+        contig["ti"] = contig["snv"] + 1
+        with closing(sqlite3.connect(self.genome)) as c, c:
+            c.execute("UPDATE meta SET value=? WHERE key='genome_summary_stats'",
+                      (json.dumps(damaged),))
+        out = self.get()
+        self.assertEqual(self.core(out), self.core(live))
+        self.assertIn(self.LIVE, out.notes)
+
+    def test_summary_replaces_the_cache_without_creating_a_missing_meta_table(self):
+        for _ in range(2):
+            self.assertEqual(build_genome_summary.main(["--genome", self.genome]), 0)
         self.assertEqual(len(self.stored()), 1)
+        with closing(sqlite3.connect(self.genome)) as c, c:
+            c.execute("DROP TABLE meta")
+        self.assertEqual(build_genome_summary.main(["--genome", self.genome]), 1)
+        with closing(sqlite3.connect(self.genome)) as c:
+            self.assertIsNone(c.execute("SELECT 1 FROM sqlite_master WHERE name='meta'").fetchone())
+        with use(self.paths):
+            result = run(genome_summary())
+        self.assertEqual(result.entity, "genome")
+        self.assertIn("Reprocess", result.suggestion)
 
     def test_stale_or_broken_stored_value_falls_back_with_note(self):
         build_genome_summary.main(["--genome", self.genome])
@@ -849,7 +879,7 @@ class NextHookTests(_LitCase):
                          ["query_findings(rsid='rs101')"])
         # a stored variant SNPedia has no genotype row for: no string
         out = run(query_variant(chrom="19", pos=2001))
-        self.assertEqual(out.next, [])            # rsP2001 not in genotype_attrs
+        self.assertEqual(out.next, [])            # rs8812001 not in genotype_attrs
 
     def test_query_variant_position_recovery_uses_queried_rsid(self):
         out = run(query_variant(rsid="rs1815739"))     # genome stores rs1857733425
@@ -867,6 +897,7 @@ class NextHookTests(_LitCase):
             c.execute("CREATE TABLE callable_regions (chrom TEXT, start INTEGER, "
                       "end INTEGER, status TEXT, mean_dp REAL)")
             c.execute("INSERT INTO callable_regions VALUES ('1', 4000, 6000, 'callable', 31)")
+            stamp_coverage(c)
             c.commit()
         os.environ["GENOME_DB"] = g
         out = run(query_variant(chrom="1", pos=5000))
@@ -890,15 +921,15 @@ class NextHookTests(_LitCase):
         out = run(query_findings(rsid="rs110"))      # cites only 1099, not in articles
         self.assertEqual([s for s in out.next if s.startswith("search_literature")], [])
         f = Finding(type="snpedia", id="rs1", pmids=["555", "1001", "1003"])
-        nxt = tools._findings_next([f], "rs1", None, None, None, "EUR")
+        nxt = findings._findings_next([f], "rs1", None, None, None, "EUR")
         self.assertEqual(nxt, ["search_literature(pmid='1001')"])   # later present wins
 
     def test_pmid_lookup_is_chunked_and_str_typed(self):
         pm = [str(i) for i in range(2000, 3500)] + ["1001", "1002"]
-        self.assertEqual(tools._pmids_in_corpus(pm), {"1001", "1002"})
-        self.assertEqual(tools._pmids_in_corpus([1001, 424242]), {"1001"})
+        self.assertEqual(findings._pmids_in_corpus(pm), {"1001", "1002"})
+        self.assertEqual(findings._pmids_in_corpus([1001, 424242]), {"1001"})
         f = Finding(type="snpedia", id="rs1", pmids=pm)
-        self.assertEqual(tools._findings_next([f], "rs1", None, None, None, "EUR"),
+        self.assertEqual(findings._findings_next([f], "rs1", None, None, None, "EUR"),
                          ["search_literature(pmid='1001')"])
 
     def test_pubmed_without_articles_table_is_no_corpus(self):
@@ -907,16 +938,16 @@ class NextHookTests(_LitCase):
             c.execute("CREATE TABLE x (y)")
             c.commit()
         os.environ["PUBMED_DB"] = odd
-        self.assertEqual(tools._pmids_in_corpus(["1001"]), set())
+        self.assertEqual(findings._pmids_in_corpus(["1001"]), set())
         out = run(query_findings(rsid="rs101"))
         self.assertEqual([s for s in out.next if s.startswith("search_literature")], [])
 
     def test_empty_pages_have_empty_next(self):
-        out = run(query_findings(limit=10, offset=1000))
+        out = run(findings.query_findings(limit=10, offset=1000))
         self.assertGreater(out.total_matches, 0)
         self.assertEqual((out.findings, out.next), ([], []))
         self.fts()
-        lit = run(search_literature(query="zebrafishword", offset=1000))
+        lit = run(literature.search_literature(query="zebrafishword", offset=1000))
         self.assertGreater(lit.total_matches, 0)
         self.assertEqual((lit.articles, lit.next), ([], []))
 
@@ -949,9 +980,10 @@ class NextHookTests(_LitCase):
         self.assertEqual(len(attrs), len(_ATTRS))
 
     def test_infer_ancestry_null_population_has_no_next(self):
-        with mock.patch.object(tools, "_infer_ancestry", return_value=tools.AncestryOut(
-                superpopulation=None, confidence=0.0, markers_used=3)):
+        unknown = AncestryOut(superpopulation=None, confidence=0.0, markers_used=3)
+        with mock.patch.object(ancestry_inference, "infer_population", return_value=unknown) as infer:
             self.assertEqual(run(infer_ancestry()).next, [])
+        infer.assert_called_once_with()
 
     def test_polygenic_scores_precompute_gate(self):
         for sig in ("missing table", "stale sig"):
@@ -973,7 +1005,7 @@ class NextHookTests(_LitCase):
                         # the signature build_prs_precomputed stamps: catalog + scoring
                         # version ([[prs-scoring]]), not config.catalog_sig alone
                         c.execute("UPDATE prs_precomputed SET catalog_sig=?",
-                                  (tools._prs_precompute_sig(self.paths["prs"]),))
+                                  (prs_store.precompute_sig(self.paths["prs"]),))
                     c.commit()
         os.environ["PRS_DB"] = os.path.join(self.tmp, "no_prs.db")      # prs.db absent
         self.assertNotIn("polygenic_scores(population='EUR')", run(infer_ancestry()).next)
@@ -998,6 +1030,11 @@ class NextHookTests(_LitCase):
         self.assertIsNotNone(fts.articles[0].score)                   # FTS5 path
         self.assertEqual(fts.next, [f"search_literature(pmid={fts.articles[0].pmid!r})",
                                     "query_findings(keyword='zebrafishword')"])
+        # A malformed MATCH must still return the same page as the LIKE path.
+        with mock.patch.object(retrieval, "fts_query", return_value='"') as malformed:
+            fallback = run(search_literature(query="zebrafishword", include_abstract=False))
+        malformed.assert_called_once_with("zebrafishword")
+        self.assertEqual(fallback, like)
 
     def test_search_literature_with_abstract_omits_the_pmid_hint(self):
         out = run(search_literature(query=["zebrafishword", "other"]))
@@ -1058,12 +1095,12 @@ class NextHookTests(_LitCase):
 
     def test_genome_summary_omits_fun_when_the_panel_is_unusable(self):
         # Offering a lens that can only answer "panel unavailable" wastes the opening call.
-        prev = tools._PANEL_PATH
-        tools._PANEL_PATH, tools._PANEL_CACHE = os.path.join(self.tmp, "none.json"), None
+        prev = trait_panel.PANEL_PATH
+        trait_panel.PANEL_PATH, trait_panel._PANEL_CACHE = os.path.join(self.tmp, "none.json"), None
         try:
             out = run(genome_summary())
         finally:
-            tools._PANEL_PATH, tools._PANEL_CACHE = prev, None
+            trait_panel.PANEL_PATH, trait_panel._PANEL_CACHE = prev, None
         self.assertNotIn("discover(lens='fun')", out.next)
         self.assertEqual(out.next[:2], ["discover()", "discover(lens='good_news')"])
 
@@ -1080,7 +1117,7 @@ class MoreResultsTests(_LitCase):
         left = out.total_matches - 2
         self.assertIn(f"results 1-2 of {out.total_matches}: {left} more not returned",
                       out.more_results)
-        self.assertIn("Next page: query_findings(limit=2, offset=2).", out.more_results)
+        self.assertIn("Next page: query_findings(limit=2, offset=2, continuation=", out.more_results)
         self.assertIn("tell the person how many results you left out", out.more_results)
 
     def test_the_flag_says_when_every_page_must_be_fetched(self):
@@ -1088,7 +1125,7 @@ class MoreResultsTests(_LitCase):
         a "comprehensive" answer is owed every result, not the first page and a count, so
         the flag itself, both briefings and the skill say to fetch every page then."""
         out = run(query_findings(limit=2))
-        skill = (pathlib.Path(tools.__file__).parent.parent / "skills" / "genoscope"
+        skill = (pathlib.Path(__file__).resolve().parents[1] / "skills" / "genoscope"
                  / "SKILL.md").read_text(encoding="utf-8")
         from mcp_server import app, prompts
         for where, text in (("more_results", out.more_results),
@@ -1118,19 +1155,21 @@ class MoreResultsTests(_LitCase):
         call that spells out all fourteen defaults is noise the model has to parse."""
         out = run(query_findings(keyword="snp", limit=1, order_by="magnitude_desc"))
         if out.total_matches > 1:
-            self.assertIn("Next page: query_findings(keyword='snp', limit=1, offset=1).",
+            self.assertIn("Next page: query_findings(keyword='snp', limit=1, offset=1, continuation=",
                           out.more_results)
 
     def test_a_complete_answer_and_an_empty_page_carry_no_flag(self):
         whole = run(query_findings(limit=100))
         self.assertEqual(len(whole.findings), whole.total_matches)
         self.assertIsNone(whole.more_results)
-        self.assertIsNone(run(query_findings(limit=100, offset=1000)).more_results)
+        self.assertEqual(run(query_findings(limit=100, offset=1000)).error_type,
+                         "invalid_continuation")
         self.assertIsNone(run(query_findings(rsid="rs101")).more_results)
 
     def test_the_last_page_carries_no_flag(self):
         whole = run(query_findings(limit=100))
-        last = run(query_findings(limit=2, offset=whole.total_matches - 1))
+        first = run(query_findings(limit=whole.total_matches - 1))
+        last = run(query_findings(**next_args(first)))
         self.assertEqual(len(last.findings), 1)
         self.assertIsNone(last.more_results)
 
@@ -1147,7 +1186,7 @@ class MoreResultsTests(_LitCase):
         self.assertLess(kept, len(full.findings))
         self.assertIn(f"continue from offset={kept}", capped.truncation)
         self.assertIn(f"results 1-{kept} of {full.total_matches}", capped.more_results)
-        self.assertIn(f"Next page: query_findings(limit=100, offset={kept}).",
+        self.assertIn(f"Next page: query_findings(limit=100, offset={kept}, continuation=",
                       capped.more_results)
         self.assertLessEqual(len(capped.model_dump_json()), cap)
 
@@ -1159,10 +1198,10 @@ class MoreResultsTests(_LitCase):
         lit = run(search_literature(query="zebrafishword", max_results=1))
         if lit.total_matches > 1:
             self.assertIn("Next page: search_literature(query='zebrafishword', "
-                          "max_results=1, offset=1).", lit.more_results)
+                          "max_results=1, offset=1", lit.more_results)
         prs = run(polygenic_scores(limit=1))
         if prs.total_matches > 1:
-            self.assertIn("Next page: polygenic_scores(limit=1, offset=1).", prs.more_results)
+            self.assertIn("Next page: polygenic_scores(limit=1, offset=1, continuation=", prs.more_results)
         self.assertIsNone(run(query_variant(rsid="rs101")).more_results)   # no offset
         paged = {t.name for t in run(mcp.list_tools())
                  if "offset" in t.inputSchema["properties"]}
@@ -1203,31 +1242,32 @@ class HookFailureTests(_LitCase):
             if label == "pubmed" and state["on"]:
                 raise sqlite3.OperationalError("database is locked")
             return real(label)
-        orig = tools._findings_next
+        orig = findings._findings_next
 
         def arm(*a, **k):
             state["on"] = True
             return orig(*a, **k)
         with mock.patch.object(config, "connect_ro", fake), \
-                mock.patch.object(tools, "_findings_next", arm), \
+                mock.patch.object(findings, "_findings_next", arm), \
                 self.assertLogs("genoscope.tools", "WARNING"):
             out = run(query_findings(rsid="rs101"))
+        self.assertTrue(state["on"])
         self.assertEqual(out.total_matches, 1)
         self.assertEqual([s for s in out.next if s.startswith("search_literature")], [])
 
     def test_plain_not_found_logs_nothing(self):
         os.environ["SNPEDIA_DB"] = os.path.join(self.tmp, "gone.db")
-        with mock.patch.object(tools._log, "warning") as warn:
+        with mock.patch.object(availability._log, "warning") as warn:
             out = run(query_variant(rsid="rs101"))
         self.assertEqual(out.next, [])
         warn.assert_not_called()
 
     def test_hint_helper_contract(self):
-        self.assertEqual(tools._hint("x", lambda: 5), 5)
-        self.assertIsNone(tools._hint("x", lambda: (_ for _ in ()).throw(
-            tools.NotFound("absent"))))
+        self.assertEqual(availability.hint("x", lambda: 5), 5)
+        self.assertIsNone(availability.hint("x", lambda: (_ for _ in ()).throw(
+            NotFound("absent"))))
         with self.assertLogs("genoscope.tools", "WARNING") as cm:
-            self.assertIsNone(tools._hint("lbl", lambda: 1 / 0))
+            self.assertIsNone(availability.hint("lbl", lambda: 1 / 0))
         self.assertIn("'lbl'", cm.records[0].getMessage())
 
 
@@ -1240,7 +1280,7 @@ class HookContentTests(_LitCase):
         for f in got.values():
             if f.population_geno_freq:
                 self.assertEqual(f.rarity_phrase,
-                                 _rarity_phrase(f.population_geno_freq, "EUR"))
+                                 rarity_phrase(f.population_geno_freq, "EUR"))
                 checked += 1
         self.assertGreaterEqual(checked, 3)
         zero = got["rs104"]                 # stored with frequency 0.0
@@ -1254,31 +1294,35 @@ class HookContentTests(_LitCase):
         pm = [f for f in out.findings if f.type == "pmid"]
         self.assertGreater(len(pm), 3)
         for f in pm:
-            self.assertEqual(f.evidence_label, _TIER_LABEL.get(f.evidence_tier))
+            self.assertEqual(f.evidence_label, TIER_LABEL.get(f.evidence_tier))
         self.assertTrue({f.evidence_tier for f in pm} >= {2, 3, 4})
         for tier in (1, 2, 3, 4):
-            self.assertEqual(tools._tier_label(tier), _TIER_LABEL[tier])
-        self.assertIsNone(tools._tier_label(None))
-        self.assertIsNone(tools._tier_label(7))
+            self.assertEqual(retrieval.tier_label(tier), TIER_LABEL[tier])
+        self.assertIsNone(retrieval.tier_label(None))
+        self.assertIsNone(retrieval.tier_label(7))
         art = run(search_literature(pmid="1002")).articles[0]             # by-PMID
-        self.assertEqual(art.evidence_label, _TIER_LABEL[3])
+        self.assertEqual(art.evidence_label, TIER_LABEL[3])
         like = run(search_literature(query="zebrafishword")).articles      # LIKE path
         self.fts()
         fts = run(search_literature(query="zebrafishword")).articles       # FTS path
         for a in like + fts:
-            self.assertEqual(a.evidence_label, _TIER_LABEL.get(a.evidence_tier))
+            self.assertEqual(a.evidence_label, TIER_LABEL.get(a.evidence_tier))
         self.assertTrue(like and fts)
 
 
 class HookContentNoTierTests(_LitCase):
     world_kwargs = {"pubmed": "no_tier"}
 
-    def test_label_is_none_without_tier_column(self):
-        out = run(query_findings(keyword="zebrafishword", limit=100))
-        pm = [f for f in out.findings if f.type == "pmid"]
-        self.assertTrue(pm)
-        self.assertTrue(all(f.evidence_label is None for f in pm))
-        self.assertIsNone(run(search_literature(pmid="1001")).articles[0].evidence_label)
+    def test_no_evidence_column_is_a_schema_error_on_every_literature_path(self):
+        for indexed in (False, True):
+            if indexed:
+                self.fts()
+            for out in (run(query_findings(keyword="zebrafishword", limit=100)),
+                        run(search_literature(pmid="1001")),
+                        run(search_literature(query="zebrafishword"))):
+                self.assertIsInstance(out, ErrorOut)
+                self.assertEqual(out.entity, "pubmed")
+                self.assertIn("rebuild", out.suggestion)
 
 
 # ─── 11. wikitext converter ─────────────────────────────────────────────────
@@ -1333,7 +1377,7 @@ class WikitextToTextTests(unittest.TestCase):
         self.assertEqual(cv("4|5"),
                          "ClinVar (SNPedia snapshot, allele A): likely pathogenic/pathogenic")
         self.assertEqual(cv("42"), "ClinVar (SNPedia snapshot, allele A): 42")  # raw code
-        for code, word in tools._CLNSIG_WORDS.items():
+        for code, word in findings._CLNSIG_WORDS.items():
             self.assertIn(word, cv(code))
         self.check("{{ClinVar|CLNSIG=4|5|CLNDBN=Cond1|Cond2|CLNREVSTAT=a|b|"
                    "CLNACC=RCV1|RCV2|ALT=A|REF=G|VP=zzz|CAF=0.1}}",

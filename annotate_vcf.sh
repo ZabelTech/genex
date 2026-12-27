@@ -47,7 +47,11 @@ DBSNP="${4:-$DEFAULT_DBSNP}"
 command -v bcftools >/dev/null || { echo "ERROR: bcftools not installed" >&2; exit 1; }
 [[ -f "$INPUT"   ]] || { echo "ERROR: input not found: $INPUT" >&2; exit 1; }
 [[ -f "$REF"     ]] || { echo "ERROR: reference not found: $REF (run setup.sh?)" >&2; exit 1; }
-[[ -f "$REF.fai" ]] || { echo "ERROR: missing $REF.fai (run samtools faidx $REF)" >&2; exit 1; }
+[[ -s "$REF.fai" ]] || { echo "ERROR: missing or empty $REF.fai (run samtools faidx $REF)" >&2; exit 1; }
+[[ "$REF" != *.gz || -f "$REF.gzi" ]] || {
+    echo "ERROR: missing $REF.gzi (run samtools faidx $REF)" >&2
+    exit 1
+}
 [[ -f "$DBSNP"   ]] || { echo "ERROR: dbSNP not found: $DBSNP (run setup.sh?)" >&2; exit 1; }
 [[ -f "$DBSNP.tbi" || -f "$DBSNP.csi" ]] || {
     echo "ERROR: dbSNP missing index (.tbi/.csi). Run: bcftools index -t $DBSNP" >&2
@@ -58,31 +62,57 @@ OUTPUT="${OUTPUT_ARG:-${INPUT%.vcf*}.rsid.vcf.gz}"
 
 # ─── Build + naming detection ─────────────────────────────────────────
 
+# Read each header once. Keep the chr1/1 lengths and naming from its contig records.
+contigs() {
+    bcftools view -h "$1" | awk -F '[<,>]' '
+        /^##contig=</ {
+            name = len = ""
+            for (i = 2; i <= NF; i++) {
+                if ($i ~ /^ID=/) name = substr($i, 4)
+                if ($i ~ /^length=[0-9]+$/) len = substr($i, 8)
+            }
+            if (name != "") print name "\t" len
+        }'
+}
+
 detect_build() {
-    local len
-    len=$(bcftools view -h "$1" | grep -oP 'ID=(chr)?1,length=\K[0-9]+' | head -1)
-    case "$len" in
+    case "$1" in
         248956422) echo "GRCh38" ;;
         249250621) echo "GRCh37" ;;
         "")        echo "UNKNOWN_NO_CONTIG" ;;
-        *)         echo "UNKNOWN_LEN_$len" ;;
+        *)         echo "UNKNOWN_LEN_$1" ;;
     esac
 }
 
 detect_chr_style() {
-    local first
-    # Only look at ##contig lines — INFO/FORMAT/FILTER also use ID= and
-    # often appear before ##contig in the header.
-    first=$(bcftools view -h "$1" | grep '^##contig=' \
-            | grep -oP 'ID=\K[^,>]+' \
-            | grep -E '^(chr)?([0-9]+|X|Y|MT?)$' | head -1)
-    [[ "$first" == chr* ]] && echo "chr" || echo "nochr"
+    awk -F '\t' '
+        $1 ~ /^chr([0-9]+|X|Y|MT?)$/ { prefix = 1 }
+        $1 ~ /^([0-9]+|X|Y|MT?)$/ { plain = 1 }
+        END { print prefix ? (plain ? "mixed" : "chr") : "nochr" }' <<< "$1"
 }
 
-INPUT_BUILD=$(detect_build "$INPUT")
-INPUT_STYLE=$(detect_chr_style "$INPUT")
-DBSNP_BUILD=$(detect_build "$DBSNP")
-DBSNP_STYLE=$(detect_chr_style "$DBSNP")
+check_ref_lengths() {
+    local source="$1"
+    # Both headers can declare contigs without records. bcftools norm stops at a used one.
+    awk -F '\t' -v source="$source" '
+        NR == FNR { ref[$1] = $2; next }
+        !$1 { next }
+        !($1 in ref) && $1 ~ /^(chr)?1$/ {
+            printf "ERROR: reference missing %s contig %s\n", source, $1 > "/dev/stderr"
+            exit 1
+        }
+        ($1 in ref) && $2 != "" && $2 != ref[$1] {
+            printf "ERROR: reference length mismatch for %s (%s %s, FASTA %s)\n", $1, source, $2, ref[$1] > "/dev/stderr"
+            exit 1
+        }' "$REF.fai" -
+}
+
+INPUT_CONTIGS=$(contigs "$INPUT")
+DBSNP_CONTIGS=$(contigs "$DBSNP")
+INPUT_BUILD=$(detect_build "$(awk -F '\t' '$1 ~ /^(chr)?1$/ {print $2; exit}' <<< "$INPUT_CONTIGS")")
+DBSNP_BUILD=$(detect_build "$(awk -F '\t' '$1 ~ /^(chr)?1$/ {print $2; exit}' <<< "$DBSNP_CONTIGS")")
+INPUT_STYLE=$(detect_chr_style "$INPUT_CONTIGS")
+DBSNP_STYLE=$(detect_chr_style "$DBSNP_CONTIGS")
 
 echo "Input  : $INPUT (build=$INPUT_BUILD, naming=$INPUT_STYLE)"
 echo "Ref    : $REF"
@@ -96,18 +126,65 @@ elif [[ "$INPUT_BUILD" != "$DBSNP_BUILD" ]]; then
     echo "ERROR: build mismatch ($INPUT_BUILD vs $DBSNP_BUILD)" >&2
     exit 1
 fi
-if [[ "$INPUT_STYLE" != "$DBSNP_STYLE" ]]; then
+if [[ "$INPUT_STYLE" == mixed || "$DBSNP_STYLE" == mixed || "$INPUT_STYLE" != "$DBSNP_STYLE" ]]; then
     echo "ERROR: chromosome naming mismatch ($INPUT_STYLE vs $DBSNP_STYLE)" >&2
     exit 1
 fi
+check_ref_lengths input <<< "$INPUT_CONTIGS"
+check_ref_lengths dbSNP <<< "$DBSNP_CONTIGS"
 
 # ─── Stage 1: PASS-filter + normalize ─────────────────────────────────
 
 echo "=== Stage 1: PASS-filter + normalize ==="
 PREP="$TMPDIR/prepped.vcf.gz"
-bcftools view --threads "$THREADS" -f PASS -O u "$INPUT" \
-    | bcftools norm --threads "$THREADS" -f "$REF" -m -any -c w \
-        -O z -o "$PREP"
+# Identify this local deployment, including replacements under the same name.
+# Hash file metadata (not the 25 GB catalog) without publishing local paths.
+bundle_version() {
+    stat -Lc '%d:%i:%s:%y:%z' "$REF" "$DBSNP" | sha256sum | cut -d' ' -f1
+}
+BUNDLE=$(bundle_version)
+
+# Carry the original ID through splitting as one escaped INFO string. Clear
+# every working ID before either annotation path. No upload can supply the
+# reserved header or INFO field, including records without an ID.
+preserve_ids() {
+    awk -v bundle="$BUNDLE" '
+        BEGIN { FS = OFS = "\t" }
+        function collision() {
+            print "ERROR: reserved Genoscope identifier provenance field" > "/dev/stderr"
+            exit 1
+        }
+        /^##GenoscopeDbSnpBundle=/ || /^##INFO=<ID=GENOSCOPE_ID[,>]/ { collision() }
+        /^#CHROM/ {
+            print "##GenoscopeDbSnpBundle=" bundle
+            print "##INFO=<ID=GENOSCOPE_ID,Number=1,Type=String,Description=\"Percent-escaped submitted VCF ID (unverified). ID column contains only normalized dbSNP matches or dot for no match.\">"
+        }
+        !/^#/ {
+            if ($8 ~ /(^|;)GENOSCOPE_ID([=;]|$)/) collision()
+            if ($3 != ".") {
+                gsub(/%/, "%25", $3)
+                gsub(/;/, "%3B", $3)
+                gsub(/,/, "%2C", $3)
+                gsub(/=/, "%3D", $3)
+                $8 = ($8 == "." ? "" : $8 ";") "GENOSCOPE_ID=" $3
+                $3 = "."
+            }
+        }
+        { print }'
+}
+
+# PASS says nothing about agreement with this FASTA. Fail the whole upload.
+# Strip the site and alleles from the diagnostic before it reaches run.log.
+# pipefail propagates other failures even if bcftools changes its wording.
+bcftools view --threads "$THREADS" -f PASS -O v "$INPUT" \
+    | preserve_ids \
+    | bcftools norm --threads "$THREADS" -f "$REF" -m -any -c e \
+        -O z -o "$PREP" 2>&1 \
+    | awk '/^Reference allele mismatch/ {
+               print "ERROR: reference allele mismatch during normalization"
+               exit 3
+           }
+           { print }' >&2
 bcftools index -t --threads "$THREADS" "$PREP"
 echo
 
@@ -115,11 +192,8 @@ echo
 
 echo "=== Stage 2: rsID annotation ==="
 
-read -r TOTAL WITH_ID_BEFORE < <(
-    bcftools view -H "$PREP" \
-    | awk '{n++; if($3!="" && $3!=".") k++} END{print n+0, k+0}'
-)
-printf "Variants after PASS+norm: %d (already had ID: %d)\n" "$TOTAL" "$WITH_ID_BEFORE"
+TOTAL=$(bcftools index -n "$PREP")
+printf "Variants after PASS+norm: %d\n" "$TOTAL"
 
 # Contigs that actually contain variants, in original header order.
 # Using the index is O(contigs), not O(variants).
@@ -143,6 +217,8 @@ done < <(
         END { for (c in lo) print c"\t"lo[c]"\t"hi[c] }'
 )
 
+# Require compatible REF and ALT. "some" also handles a catalog with the
+# matching ALT among multiple alleles at this site.
 if [[ "$N_CONTIGS" -le 1 || "$WORKERS" -le 1 ]]; then
     REGIONS=""
     for chr in "${CONTIGS[@]}"; do
@@ -150,7 +226,7 @@ if [[ "$N_CONTIGS" -le 1 || "$WORKERS" -le 1 ]]; then
     done
     REGIONS="${REGIONS%,}"
     echo "Annotating (single pass, $N_CONTIGS contig(s), region: $REGIONS)..."
-    bcftools annotate --threads "$THREADS" -a "$DBSNP" -c ID \
+    bcftools annotate --threads "$THREADS" -a "$DBSNP" --pair-logic some -c ID \
         -r "$REGIONS" \
         -O z -o "$OUTPUT" "$PREP"
 else
@@ -175,7 +251,7 @@ else
         chr="$1"
         range="$2"
         safe="${chr//[^A-Za-z0-9_.-]/_}"
-        bcftools annotate -a "$DBSNP_ENV" -c ID -r "$range" \
+        bcftools annotate -a "$DBSNP_ENV" --pair-logic some -c ID -r "$range" \
             -O z -o "$TMP_ENV/part.${safe}.vcf.gz" "$INPUT_ENV"
     ' _
 
@@ -191,23 +267,27 @@ else
         -O z -o "$OUTPUT"
 fi
 
+if [[ "$(bundle_version)" != "$BUNDLE" ]]; then
+    echo "ERROR: reference bundle changed during annotation" >&2
+    exit 1
+fi
 bcftools index -t --threads "$THREADS" "$OUTPUT"
 
-WITH_ID_AFTER=$(
+# Count rows with a canonical catalog rsID once, including merged records.
+ADDED=$(
     bcftools view -H "$OUTPUT" \
-    | awk '{if($3!="" && $3!=".") k++} END{print k+0}'
+    | awk '$3 ~ /(^|;)rs[1-9][0-9]*(;|$)/ { k++ } END { print k+0 }'
 )
 unset DBSNP_ENV TMP_ENV INPUT_ENV 2>/dev/null || true
-ADDED=$((WITH_ID_AFTER - WITH_ID_BEFORE))
 # Explicit </dev/null + exit: awk with only BEGIN in $( ) would otherwise
 # block on stdin and silently produce no output.
-RATE=$(awk -v a="$WITH_ID_AFTER" -v t="$TOTAL" 'BEGIN{
+RATE=$(awk -v a="$ADDED" -v t="$TOTAL" 'BEGIN{
     if (t > 0) printf "%.1f", (a/t)*100; else printf "0.0"
     exit
 }' < /dev/null)
 
 printf "Done   : %s\n" "$OUTPUT"
-printf "         with ID after: %d (+%d new)\n" "$WITH_ID_AFTER" "$ADDED"
+printf "         matched dbSNP rows: %d (+%d new)\n" "$ADDED" "$ADDED"
 printf "         annotation rate: %s%%\n" "$RATE"
 
 if [[ "$TOTAL" -gt 100 && "$ADDED" -eq 0 ]]; then

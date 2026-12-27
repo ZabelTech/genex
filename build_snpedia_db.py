@@ -12,7 +12,8 @@ Two parts:
         genotype_attrs(rsid, allele1, allele2, magnitude, repute, summary, orientation)
      (gene is NOT taken from SNPedia — it comes from dbSNP via build_gene_lookup.py.)
 
-  build_snpedia_db.py                 # data/snpedia_mirror.sql.gz -> data/snpedia.db
+  build_snpedia_db.py                 # data/snpedia_mirror.sql.gz -> data/snpedia.db;
+                                      # an existing DB is re-derived without the dump
   build_snpedia_db.py --force         # rebuild even if data/snpedia.db exists
 
 Stdlib only (uses the system `sqlite3` CLI to load the dump robustly).
@@ -32,7 +33,6 @@ import time
 DUMP = "data/snpedia_mirror.sql.gz"
 OUT = "data/snpedia.db"
 
-RSID_RE = re.compile(r"(?:rs)?(\d+)", re.IGNORECASE)  # 'rs' optional: templates use bare digits
 # A SNPedia template body: {{Name |k=v |k=v ...}} — these two have no nested {{ }}.
 _GENO_RE = re.compile(r"\{\{\s*Genotype\b(.*?)\}\}", re.S | re.I)
 _RSNUM_RE = re.compile(r"\{\{\s*Rsnum\b(.*?)\}\}", re.S | re.I)
@@ -40,16 +40,17 @@ _GENOSET_RE = re.compile(r"\{\{\s*Genoset\b(.*?)\}\}", re.S | re.I)
 _REDIRECT_RE = re.compile(r"#REDIRECT\s*\[\[\s*([^\]]+?)\s*\]\]", re.I)
 
 
-def norm_gs(value) -> str | None:
+def norm_gs(value: object) -> str | None:
     """A genoset id 'Gs100'/'gs100' -> 'gs100' (lowercase); None if not a genoset."""
     m = re.match(r"\s*gs(\d+)\s*$", str(value or ""), re.I)
     return f"gs{int(m.group(1))}" if m else None
 
 
-def norm_rsid(value) -> str | None:
-    if value is None:
-        return None
-    m = RSID_RE.search(str(value))
+def page_rsid(field: str | None, title: str | None) -> str | None:
+    """The variant that a page describes. Templates may name an rsID by its bare digits.
+    A title may not: the digits of 'I5000123(A;G)', a 23andMe ID, belong to another variant."""
+    m = (re.fullmatch(r"(?:rs)?(\d+)", (field or "").strip(), re.I)
+         or re.match(r"rs(\d+)\b", (title or "").strip(), re.I))
     return f"rs{int(m.group(1))}" if m else None
 
 
@@ -63,28 +64,48 @@ def template_fields(body: str) -> dict[str, str]:
     return out
 
 
-def wikitext(raw_json: str) -> str | None:
+def _wiki_object(value: object) -> dict[object, object]:
+    if not isinstance(value, dict):
+        raise TypeError("expected an object in a SNPedia revision")
+    return value
+
+
+def wikitext(raw_json: str | bytes | bytearray | None) -> str | None:
+    """Extract the first revision's legacy or main-slot wikitext."""
+    if raw_json is None:
+        return None
     try:
-        j = json.loads(raw_json)
+        page: object = json.loads(raw_json)
     except (json.JSONDecodeError, TypeError):
         return None
-    revs = j.get("revisions") or []
-    if not revs:
+    revisions = _wiki_object(page).get("revisions")
+    if not revisions:
         return None
-    r = revs[0]
-    return r.get("*") or r.get("slots", {}).get("main", {}).get("*")
+    if not isinstance(revisions, list):
+        raise TypeError("expected a list of SNPedia revisions")
+    revision = _wiki_object(revisions[0])
+    text = revision.get("*")
+    if not text:
+        slots = _wiki_object(revision.get("slots", {}))
+        text = _wiki_object(slots.get("main", {})).get("*")
+    if text is not None and not isinstance(text, str):
+        raise TypeError("expected text in a SNPedia revision")
+    return text
 
 
 def load_dump(dump: str, out: str) -> None:
     """Load the .sql.gz mirror into `out` via `zcat | sqlite3` (robust, handles
-    the dump's quoting natively)."""
-    if os.path.exists(out):
-        os.remove(out)
+    the dump's quoting natively). Only a complete load replaces `out`."""
+    part = f"{out}.part"
+    if os.path.exists(part):
+        os.remove(part)
     print(f"Loading {dump} -> {out} (full mirror) ...", file=sys.stderr)
-    rc = subprocess.run(
-        f"zcat {dump!r} | sqlite3 {out!r}", shell=True).returncode
+    # sqlite3 cannot tell a truncated dump from a short one, so zcat must succeed too.
+    rc = subprocess.run(["bash", "-o", "pipefail", "-c", 'zcat "$1" | sqlite3 "$2"',
+                         "load", dump, part]).returncode
     if rc != 0:
         raise SystemExit(f"ERROR: loading dump failed (rc={rc})")
+    os.replace(part, out)
 
 
 def derive(out: str) -> tuple[int, int]:
@@ -111,7 +132,7 @@ def derive(out: str) -> tuple[int, int]:
             gm = _GENO_RE.search(wt)
             if gm:
                 f = template_fields(gm.group(1))
-                rsid = norm_rsid(f.get("rsid") or title)
+                rsid = page_rsid(f.get("rsid"), title)
                 if rsid:
                     mag = None
                     try:
@@ -123,7 +144,7 @@ def derive(out: str) -> tuple[int, int]:
             rm = _RSNUM_RE.search(wt)
             if rm:
                 f = template_fields(rm.group(1))
-                rsid = norm_rsid(f.get("rsid") or title)
+                rsid = page_rsid(f.get("rsid"), title)
                 if rsid:
                     # Prefer StabilizedOrientation (relative to the current
                     # reference); fall back to Orientation. plus/minus or None.
@@ -224,10 +245,10 @@ def main(argv: list[str] | None = None) -> int:
                     help="reload the dump even if the output DB exists")
     args = ap.parse_args(argv)
 
-    if not os.path.exists(args.dump):
-        print(f"ERROR: dump not found: {args.dump}", file=sys.stderr)
-        return 1
     if args.force or not os.path.exists(args.output):
+        if not os.path.exists(args.dump):
+            print(f"ERROR: dump not found: {args.dump}", file=sys.stderr)
+            return 1
         load_dump(args.dump, args.output)
     else:
         print(f"Using existing {args.output}; re-deriving tables. "

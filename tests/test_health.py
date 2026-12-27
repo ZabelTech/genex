@@ -34,6 +34,7 @@ class HealthCommitTests(unittest.TestCase):
         """/health reports the deployed build's SHA from GIT_COMMIT_SHA."""
         os.environ["GIT_COMMIT_SHA"] = "deadbeef123"
         body = self.client.get("/health").json()
+        self.assertEqual(body.keys(), {"ok", "commit", "dbsnp_ready"})
         self.assertEqual(body["commit"], "deadbeef123")
 
     def test_commit_defaults_to_unknown(self):

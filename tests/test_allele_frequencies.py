@@ -17,7 +17,6 @@ import re
 import shutil
 import signal
 import sqlite3
-import stat
 import struct
 import subprocess
 import sys
@@ -35,7 +34,9 @@ except ImportError:  # pragma: no cover
 
 import build_allele_freq
 import build_genome_summary
-from mcp_server import config, frequencies, tools
+from tests.test_variant_identity import CATALOG_SCHEMA
+from mcp_server import ancestry_inference, summary_checks
+from mcp_server import config, frequencies, tools, variant_stats
 from mcp_server.errors import GenoscopeError
 from mcp_server.schemas import GenomeSummaryOut, VariantsOut
 
@@ -90,6 +91,8 @@ def make_genome(path, rows, with_meta=True):
                       (r[0], r[1], r[4] if len(r) > 4 else None, r[2], r[3]))
         if with_meta:
             c.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+            c.executescript(CATALOG_SCHEMA)
+            c.execute("INSERT INTO meta VALUES ('build','GRCh37'), ('total_variants',?)", (str(len(rows)),))
         c.commit()
 
 
@@ -183,7 +186,7 @@ class HelperTests(Base):
         self.assertEqual([b(0.05), b(0.0499), b(0.01), b(0.0099), b(0.001), b(0.0009),
                           b(0), b(None)],
                          ["common", "low_frequency", "low_frequency", "rare", "rare",
-                          "very_rare", "very_rare", "very_rare"])
+                          "very_rare", "very_rare", "no_reference"])
 
     def test_not_built_without_table_and_not_in_genome_is_not_not_seen(self):
         """A caller asking about an allele the person lacks must never be told 'not seen
@@ -284,6 +287,25 @@ class HelperTests(Base):
             c.execute("DELETE FROM meta WHERE key='variant_freq_contigs'")
             c.commit()
         self.assertEqual(self.look("chr1", 100, "A", "G")["status"], "not_built")
+
+    def test_missing_frequency_stamps_cannot_invent_a_reference_panel(self):
+        """A rate without its cohort, source or build stamp cannot establish rarity."""
+        self.built()
+        with closing(sqlite3.connect(self.genome)) as db:
+            for key in ("variant_freq_samples", "variant_freq_source", "variant_freq_built_at"):
+                with self.subTest(key=key):
+                    db.execute("DELETE FROM meta WHERE key=?", (key,))
+                    self.assertIsNone(frequencies.freq_state(db))
+                    db.rollback()
+
+    def test_builder_never_adds_meta_to_an_incompatible_genome(self):
+        """Refuse the old database before staging or replacing any data."""
+        with closing(sqlite3.connect(self.genome)) as db, db:
+            db.execute("DROP TABLE meta")
+        self.assertEqual(build(self.genome, self.sites)[0], 1)
+        with closing(sqlite3.connect(self.genome)) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name "
+                                         "IN ('meta','variant_freq')").fetchone())
 
     def test_works_on_plain_tuple_and_row_connections(self):
         """config.connect_ro uses sqlite3.Row while other streams may pass tuple rows;
@@ -413,6 +435,114 @@ class BuildTests(Base):
         self.assertEqual(rc, 0)
         self.assertEqual(json.loads(meta(g)["variant_freq_counts"])["skipped_bad"], 2)
         self.assertEqual(len(table(g)), 4)
+        with closing(sqlite3.connect(g)) as c:
+            for pos in (1, 2):
+                result = frequencies.lookup_frequency(c, "chr1", pos, "A", "G")
+                self.assertEqual(result["status"], "no_reference")
+                self.assertNotIn("not seen", result["note"])
+            counts = frequencies.band_counts(c)["overall"]["snv"]
+            self.assertEqual((counts["no_reference"], counts["not_seen"]), (2, 0))
+
+    def test_invalid_frequencies_never_imply_rarity(self):
+        """A matching allele with unusable counts is distinct from an absent allele.
+        In particular, SQLite silently converts a floating NaN to a NULL."""
+        for ac, an, af in [(1, 5, "NaN"), (1, 5, "inf"), (1, 5, -0.5), (1, 5, 2),
+                           (-1, 5, 0.1), (6, 5, 1), (0, 0, 0), (0, 5, 0.2),
+                           (1, 2**64, 0.1)]:
+            with self.subTest(ac=ac, an=an, af=af):
+                bad = rec("chr1", 500, "T", "C", ac, af, an)
+                write_sites(self.sites, [SITES[0], bad])
+                self.built()
+                row = self.look("1", 500, "T", "C")
+                self.assertEqual((row["status"], row["band"]), ("no_reference", None))
+                counts = json.loads(meta(self.genome)["variant_freq_counts"])
+                self.assertEqual((counts["seen"], counts["skipped_bad"]), (1, 1))
+                for view in frequencies.band_counts(self.conn()).values():
+                    for field in ("not_seen", "no_reference"):
+                        self.assertEqual(sum(v[field] for v in view.values()), counts[field])
+        # A later clean build must retire obsolete rejection markers.
+        write_sites(self.sites, [SITES[0]])
+        self.built()
+        self.assertEqual(self.look("1", 500, "T", "C")["status"], "not_seen")
+
+    def test_every_matching_genome_row_receives_the_site_frequency(self):
+        genome = os.path.join(self.tmp, "repeated.sqlite")
+        make_genome(genome, [("1", 100, "A", "G"), ("chr1", 100, "a", "g"),
+                             ("1", 100, "A", "G"), ("1", 100, "A", "T")])
+        write_sites(self.sites, ["\n", "# comment\n", SITES[0]])
+        rc, _, err = build(genome, self.sites)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual([(r[0], r[1]) for r in table(genome)], [(1, 1507), (2, 1507), (3, 1507)])
+
+    def test_valid_duplicate_wins_and_only_usable_population_rates_survive(self):
+        bad = rec("chr1", 100, "A", "G", 3000, -0.3)
+        good = rec("chr1", 100, "A", "G", 1500, 0.3, pops=("inf", -1, 1.1, 0.4, "NaN"))
+        for pair in ((bad, good), (good, bad)):
+            write_sites(self.sites, pair)
+            self.built()
+            row = self.look("1", 100, "A", "G")
+            self.assertEqual((row["status"], row["af"]), ("seen", 0.3))
+            self.assertEqual(row["populations"], {"EUR": 0.4})
+            json.dumps(row, allow_nan=False)
+            bands = frequencies.band_counts(self.conn())
+            for pop in ("AFR", "AMR", "EAS", "SAS"):
+                self.assertEqual(bands[pop]["snv"]["very_rare"], 0)
+                self.assertEqual(bands[pop]["snv"]["no_reference"],
+                                 bands["overall"]["snv"]["no_reference"] + 1)
+
+    def test_rebuilds_in_same_second_invalidate_stored_counts(self):
+        """The summary is keyed by build time. Two distinct imports must not share it."""
+        import datetime
+        start = datetime.datetime(2025, 1, 1, tzinfo=datetime.timezone.utc)
+        with mock.patch.object(build_allele_freq.datetime, "datetime") as clock:
+            clock.now.side_effect = [start, start + datetime.timedelta(microseconds=1)]
+            self.built()
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(build_genome_summary.main(["--genome", self.genome]), 0)
+            write_sites(self.sites, [rec("chr1", 100, "A", "G", 1, 0.0002)])
+            self.built()
+        c = self.conn()
+        old = meta(self.genome)["genome_summary_stats"]
+        self.assertIsNone(variant_stats.stored_stats(c, old))
+        self.assertEqual(frequencies.band_counts(c)["overall"]["snv"]["common"], 0)
+
+    def test_replaced_genome_cannot_inherit_staged_frequencies_or_summary(self):
+        """IDs are local to a single upload. A second genome can reuse all of them."""
+        for module, target in ((build_allele_freq, "_stream_sites"),
+                               (build_genome_summary, "variant_stats")):
+            g = self.genome + target
+            make_genome(g, [("chr1", 100, "A", "G")])
+            make_genome(g + ".new", [("chr3", 42, "T", "C")])
+            replacement_meta = meta(g + ".new")
+            fn = getattr(module, target)
+
+            def replace(*args):
+                result = fn(*args)
+                os.replace(g + ".new", g)
+                return result
+
+            with self.subTest(target=target), mock.patch.object(module, target, side_effect=replace) as patched:
+                if module is build_allele_freq:
+                    rc = build(g, self.sites)[0]
+                else:
+                    with redirect_stderr(io.StringIO()):
+                        rc = module.main(["--genome", g])
+                self.assertEqual(rc, 1)
+                patched.assert_called_once()
+                self.assertEqual(meta(g), replacement_meta)
+                with closing(sqlite3.connect(g)) as c:
+                    self.assertIsNone(frequencies.freq_state(c))
+
+    def test_concurrent_build_cannot_remove_another_builds_staging_file(self):
+        import fcntl
+        with open(self.genome + ".freq.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with open(self.genome + ".freq.tmp", "wb") as stage:
+                stage.write(b"in progress")
+            self.assertEqual(build(self.genome, self.sites)[0], 1)
+            with open(self.genome + ".freq.tmp", "rb") as stage:
+                self.assertEqual(stage.read(), b"in progress")
+        self.built()
 
     def test_unsplit_and_symbolic_records_are_skipped(self):
         """The prep guarantees split records; if a multi-allelic, symbolic or '*' record
@@ -428,6 +558,10 @@ class BuildTests(Base):
         self.assertEqual(rc, 0)
         self.assertEqual(json.loads(meta(g)["variant_freq_counts"])["skipped_unsplit"], 3)
         self.assertEqual([r[0] for r in table(g)], [4])      # only the real record matched
+        with closing(sqlite3.connect(g)) as c:
+            row = frequencies.lookup_frequency(c, "chr1", 1, "A", "G")
+            self.assertEqual(row["status"], "no_reference")  # G appears in the unsplit record
+            self.assertEqual(frequencies.band_counts(c)["overall"]["snv"]["not_seen"], 0)
 
     def test_header_fallbacks_warn_and_store_basename(self):
         """A sites file lacking the genoscope header lines still builds with documented
@@ -478,6 +612,8 @@ class BuildTests(Base):
         before = (table(self.genome), meta(self.genome))
         bad = {
             "no header": ("##x\n", [rec("chr1", 100, "A", "G", 1, 0.1)]),
+            "metadata only": ("##x\n", []),
+            "header only": (HEADER, []),
             "reappearing contig": (HEADER, [rec("chr1", 100, "A", "G", 1, 0.1),
                                             rec("chr2", 1, "A", "G", 1, 0.1),
                                             rec("chr1", 200, "A", "G", 1, 0.1)]),
@@ -663,7 +799,7 @@ class ToolBase(Base):
         self.addCleanup(p.stop)
 
     def anc(self, sp="EUR", conf=0.9):
-        return mock.patch.object(tools, "_infer_ancestry", return_value=SimpleNamespace(
+        return mock.patch.object(ancestry_inference, "infer_population", return_value=SimpleNamespace(
             superpopulation=sp, confidence=conf, markers_used=20))
 
     def summary(self, sp="EUR"):
@@ -785,7 +921,7 @@ class GenomeSummaryTests(ToolBase):
         out, _ = self.summary(None)
         self.assertIsNone(out.frequency.population)
         self.assertIn("population view unavailable: ancestry could not be inferred", out.notes)
-        with mock.patch.object(tools, "_infer_ancestry", side_effect=GenoscopeError("x")):
+        with mock.patch.object(ancestry_inference, "infer_population", side_effect=GenoscopeError("x")):
             out = run(tools.genome_summary())
         self.assertIsNone(out.frequency.population)
         self.assertIn("population view unavailable: ancestry inference is not available "
@@ -834,12 +970,72 @@ class GenomeSummaryTests(ToolBase):
             out, _ = self.summary()
         self.assertIsNone(out.frequency)
 
+    def test_missing_population_rate_preserves_global_frequency_and_invalidates_v2(self):
+        """A missing EUR rate and a measured zero in AFR are different evidence.
+        A stale v2 summary must be rejected even when counts and build date match."""
+        write_sites(self.sites, [rec("chr1", 100, "A", "G", 1500, 0.3, pops=(0,))])
+        self.built()
+        row = self.look("1", 100, "A", "G")
+        self.assertEqual((row["status"], row["band"], row["populations"]),
+                         ("seen", "common", {"AFR": 0}))
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(build_genome_summary.main(["--genome", self.genome]), 0)
+        out, _ = self.summary("EUR")
+        self.assertNotIn(summary_checks.LIVE_NOTE, out.notes)
+        overall = out.frequency.overall.snv
+        eur = out.frequency.population.bands.snv
+        self.assertEqual((overall.common, eur.common, eur.very_rare), (1, 0, 0))
+        self.assertEqual(eur.no_reference, overall.no_reference + 1)
+        self.assertEqual(eur.not_seen, overall.not_seen)
+        other, _ = self.summary("AFR")
+        afr = other.frequency.population.bands.snv
+        self.assertEqual((afr.very_rare, afr.no_reference), (1, overall.no_reference))
+
+        old = json.loads(meta(self.genome)["genome_summary_stats"])
+        old["stats_version"] = 2
+        old["frequency"]["EUR"]["snv"].update(very_rare=1, no_reference=overall.no_reference)
+        with closing(sqlite3.connect(self.genome)) as c, c:
+            c.execute("UPDATE meta SET value=? WHERE key='genome_summary_stats'", (json.dumps(old),))
+        recomputed, _ = self.summary("EUR")
+        self.assertIn(summary_checks.LIVE_NOTE, recomputed.notes)
+        self.assertEqual(recomputed.frequency.population.bands.snv, eur)
+
+    def test_concurrent_refresh_keeps_frequency_counts_and_stamp_together(self):
+        from mcp_server import genome_summary
+
+        with closing(sqlite3.connect(self.genome)) as setup:
+            self.assertEqual(setup.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+        read_coverage = genome_summary._coverage
+
+        def refresh_after_counts(reader):
+            with closing(sqlite3.connect(self.genome)) as writer, writer:
+                writer.execute("DELETE FROM variant_freq")
+                writer.execute("UPDATE meta SET value='new-source' WHERE key='variant_freq_source'")
+                writer.execute("UPDATE meta SET value='new-build' WHERE key='variant_freq_built_at'")
+            return read_coverage(reader)
+
+        for stored in (False, True):
+            with self.subTest(stored=stored):
+                self.built()
+                if stored:
+                    self.assertEqual(build_genome_summary.main(["--genome", self.genome]), 0)
+                before, _ = self.summary()
+                self.assertEqual(summary_checks.LIVE_NOTE in before.notes, not stored)
+                with mock.patch.object(genome_summary, "_coverage", refresh_after_counts):
+                    during, _ = self.summary()
+                self.assertEqual(during.frequency, before.frequency)
+                after, _ = self.summary()
+                self.assertEqual((after.frequency.source, after.frequency.built_at),
+                                 ("new-source", "new-build"))
+                self.assertEqual(after.frequency.overall.snv.common, 0)
+                self.assertNotEqual(before.frequency.overall.snv.common, 0)
+
     def test_staleness_and_stored_path(self):
         """Stats stored before the frequencies were built (or at the old version) must
         be recomputed live, and a rebuild of the frequencies alone invalidates them
         until build_genome_summary runs again."""
-        self.assertEqual(tools.STATS_VERSION, 2)
-        live = tools._LIVE_NOTE
+        self.assertEqual(variant_stats.STATS_VERSION, 4)
+        live = summary_checks.LIVE_NOTE
         with redirect_stdout(io.StringIO()):
             build_genome_summary.main(["--genome", self.genome])   # stored, no frequencies
         out, _ = self.summary()
@@ -870,7 +1066,7 @@ class GenomeSummaryTests(ToolBase):
             c.commit()
         with closing(sqlite3.connect(self.genome)) as c:
             c.row_factory = sqlite3.Row
-            self.assertIsNone(tools._stored_stats(c, c.execute(
+            self.assertIsNone(variant_stats.stored_stats(c, c.execute(
                 "SELECT value FROM meta WHERE key='genome_summary_stats'").fetchone()[0]))
 
 
@@ -1044,14 +1240,28 @@ class SetupShTests(unittest.TestCase):
 
 class WiringTests(unittest.TestCase):
     def test_ingest_runs_allele_freq_before_genome_summary(self):
-        """The stored summary stats include frequency counts only if the frequencies are
-        built first, so the step order in webapp.py matters."""
-        with open(os.path.join(os.path.dirname(__file__), "..", "webapp.py")) as f:
-            src = f.read()
-        a = src.index('"allele_freq"')
-        b = src.index('"genome_summary", log_path')
-        self.assertLess(a, b)
-        self.assertIn('"build_allele_freq.py", "--genome", "result.sqlite"', src)
+        """Stored summary counts depend on frequencies built first in the same genome."""
+        from pathlib import Path
+
+        import webapp
+
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        upload = webapp._Upload("job", directory / "input.vcf", directory)
+        calls = []
+
+        def step(job, phase, log_path, job_dir, script, *args):
+            if phase in ("allele_freq", "genome_summary"):
+                calls.append((phase, job_dir, script, *args))
+            return 0
+
+        with mock.patch.object(webapp, "_jobs", {}), \
+                mock.patch.object(webapp, "_run_step", side_effect=step), \
+                mock.patch.object(webapp, "_run_literature", return_value=""):
+            upload.enrich(with_rsid=0)
+        self.assertEqual(calls, [
+            ("allele_freq", directory, "build_allele_freq.py", "--genome", "result.sqlite"),
+            ("genome_summary", directory, "build_genome_summary.py", "--genome", "result.sqlite"),
+        ])
 
     def test_default_sites_path(self):
         """The default prepared-file location and its env override are what setup.sh and

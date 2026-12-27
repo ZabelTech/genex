@@ -5,27 +5,37 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Connect an assistant</title>
 <style>
+  :root { --accent: #0f766e; --accent-dark: #0b5d57; --tint: #eef6f5;
+          --line: #d5dde2; --muted: #57606a; }
+  html { background: #f3f6f8; }
   body { font-family: system-ui, sans-serif; max-width: 760px; margin: 2rem auto;
-         padding: 0 1rem; color: #1a1a1a; }
-  h1 { font-size: 1.4rem; }
-  h2 { font-size: 1.1rem; margin-top: 2rem; }
-  .banner { padding: .6rem .8rem; border-radius: 6px; margin: 1rem 0; }
+         padding: 1.5rem 1.5rem 2rem; color: #1a1a1a; background: #fff;
+         border-top: 4px solid var(--accent); border-radius: 10px;
+         box-shadow: 0 1px 4px rgba(16, 24, 40, .08); line-height: 1.5; }
+  h1 { font-size: 1.5rem; color: var(--accent-dark); margin-top: 0; }
+  a { color: var(--accent); }
+  .banner { padding: .7rem .9rem; border-radius: 8px; margin: 1rem 0; }
+  h2 { font-size: 1.1rem; margin-top: 2rem; color: var(--accent-dark); }
   .banner.ok { background: #e6f4ea; border: 1px solid #b7dfc2; }
   .banner.warn { background: #fff3cd; border: 1px solid #ffe08a; }
   .muted { color: #57606a; font-size: .85rem; }
-  code { background: #f6f8fa; padding: .1rem .3rem; border-radius: 4px;
+  code { background: var(--tint); padding: .1rem .3rem; border-radius: 4px;
          font-size: .9em; }
   .urlrow { display: flex; gap: .5rem; align-items: stretch; margin: .6rem 0; }
   .urlrow input { flex: 1; font-family: ui-monospace, monospace; font-size: .95rem;
-                  padding: .5rem .6rem; border: 1px solid #d0d7de; border-radius: 6px;
-                  background: #f6f8fa; color: #1a1a1a; }
-  button { padding: .5rem 1rem; font-size: 1rem; cursor: pointer; }
+                  padding: .5rem .6rem; border: 1px solid var(--line); border-radius: 8px;
+                  background: var(--tint); color: #1a1a1a; min-width: 0; }
+  button { padding: .55rem 1.1rem; font: inherit; cursor: pointer; color: #fff;
+           background: var(--accent); border: 1px solid var(--accent);
+           border-radius: 8px; }
+  button:hover { background: var(--accent-dark); }
   [role="tablist"] { display: flex; gap: .25rem; border-bottom: 1px solid #d0d7de;
                      margin-top: 1rem; }
-  [role="tab"] { border: 1px solid transparent; border-bottom: none; background: none;
-                 border-radius: 6px 6px 0 0; margin-bottom: -1px; color: #57606a; }
-  [role="tab"][aria-selected="true"] { border-color: #d0d7de; background: #fff;
-                                      color: #1a1a1a; font-weight: 600; }
+  [role="tab"] { border: none; border-bottom: 3px solid transparent; background: none;
+                 border-radius: 0; margin-bottom: -1px; color: #57606a; }
+  [role="tab"]:hover { background: var(--tint); }
+  [role="tab"][aria-selected="true"] { border-bottom-color: var(--accent);
+                                      color: var(--accent-dark); font-weight: 600; }
   [role="tabpanel"] { padding-top: .2rem; }
   ol { line-height: 1.7; }
   ol code { overflow-wrap: anywhere; }
@@ -33,6 +43,11 @@
            padding: 2.2rem 1rem; text-align: center; color: #57606a; margin: 1rem 0; }
   footer { margin-top: 2.5rem; border-top: 1px solid #eef0f2; padding-top: 1rem; }
   a.back { text-decoration: none; }
+  @media (max-width: 600px) {
+    html { background: #fff; }
+    body { margin: 0; padding: 1rem 1rem 1.5rem; border-radius: 0; box-shadow: none; }
+    .urlrow { flex-direction: column; }
+  }
 </style>
 </head>
 <body>
@@ -56,6 +71,9 @@ findings, polygenic scores, pharmacogenomics and lineage.</p>
 </div>
 
 <h2>2. Add it to your assistant</h2>
+<p class="muted">Claude, ChatGPT, Codex and Gemini are admitted unless the server sets its own
+list. If sign-in stops with <code>client_id host is not allowlisted</code>, add the assistant to
+<code>GENOSCOPE_AS_CLIENT_ID_ALLOWLIST</code> on the server first.</p>
 <div role="tablist" aria-label="Assistant">
   <button type="button" role="tab" id="tab-claude" aria-controls="panel-claude"
           aria-selected="true">Claude</button>
@@ -90,8 +108,7 @@ one.</p>
     server URL.</li>
   <li>For authentication choose <strong>OAuth</strong> and leave the client ID and
     secret empty. ChatGPT then identifies itself with its published client
-    document, which this server accepts; a client ID typed in by hand is
-    refused.</li>
+    document. A client ID typed in by hand is refused.</li>
   <li>Review the risk warning, tick <strong>I understand and want to
     continue</strong>, then <strong>Create as a plugin</strong>.</li>
   <li>When the sign-in page opens, use the same username and password you used
@@ -112,10 +129,21 @@ also works in the Gemini mobile app.</p>
   <li>Enter <code>{{ mcp_url }}</code> as the MCP server URL.</li>
   <li>Follow the on-screen steps. When the sign-in page opens, use the same
     username and password you used for this page.</li>
-  <li>In the connector's permissions, set every tool to
+  <li>In the connector's permissions, set every Genoscope tool to
     <strong>Allow always</strong>. One answer takes many lookups, and Gemini
     otherwise stops to ask before each one.</li>
 </ol>
+</div>
+
+<div class="banner warn">
+  <strong>Keep personal genome details out of assistant web search.</strong>
+  Disable web search for genome conversations if the client might send personal
+  details or conversation context with a query. An optional search should contain
+  only a general public topic. Genoscope receives requests for its own MCP tools.
+  The assistant controls its web search, and Genoscope cannot see the search
+  arguments. Search privacy remains unverified for Claude connectors and Claude
+  mobile, ChatGPT web, and Gemini web and mobile. No client version has a
+  recorded capture for these connection paths.
 </div>
 
 <h2>3. Watch how it's done</h2>
@@ -126,8 +154,9 @@ also works in the Gemini mobile app.</p>
 </div>
 
 <footer>
-  <p class="muted">Signing in grants an assistant read access to your genome. It
-  can be withdrawn by changing the server's credentials.</p>
+  <p class="muted">Signing in lets an assistant read your genome. It cannot upload or
+  delete anything. To withdraw access, replace the server's signing key. Changing the
+  password does not end existing connections.</p>
   <p><a class="back" href="/">&larr; back to upload</a></p>
 </footer>
 
